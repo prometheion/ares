@@ -39,6 +39,7 @@ mod resume;
 mod tensor;
 
 use crate::blocks::forms::Reach;
+use crate::blocks::graphs::{self, GraphCounts, StepGraphs};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -59,6 +60,12 @@ pub use crate::blocks::mtp::MTP_KV;
 /// pool is sized for them: one per slot serves a conversation that goes on from
 /// its last answer (`blocks/slots.rs`, the same for every model).
 pub const TAILS_PER_SLOT: u32 = crate::blocks::slots::TAILS_PER_SLOT;
+
+/// The most rows of a step whose blocks run as CUDA graphs: the steps of a generating
+/// sequence and its draft windows. A wider step reads a prompt, whose row counts differ from
+/// step to step, and whose kernels are long enough that the time between them does not
+/// count.
+pub const GRAPH_ROWS: u32 = 16;
 
 /// The choices of a device implementation.
 #[derive(Clone, Debug)]
@@ -822,6 +829,10 @@ pub struct Part {
     /// A DFlash drafter from a file of its own, on the device of the draft
     /// plan.
     dflash: Option<crate::dflash::Drafter>,
+    /// The blocks of steps of few rows, recorded as CUDA graphs in pieces (by the piece's
+    /// first block and the step's rows), and whether steps use them.
+    graphs: StepGraphs<(usize, u32)>,
+    use_graphs: bool,
 }
 
 impl std::fmt::Debug for Part {
@@ -1186,6 +1197,8 @@ impl Part {
             page_bytes,
             mtp,
             dflash,
+            graphs: StepGraphs::default(),
+            use_graphs: true,
         })
     }
 
@@ -2012,9 +2025,7 @@ impl Part {
             self.enqueue_tensor(env)?;
         } else if self.groups.is_empty() {
             self.enqueue_input(env)?;
-            for i in 0..self.w.blocks.len() {
-                self.enqueue_block(env, i)?;
-            }
+            self.enqueue_blocks(env, |part, i| part.enqueue_block(env, i))?;
             self.enqueue_handover(env)?;
         } else {
             // The first device embeds the whole step; every device then takes
@@ -2311,6 +2322,42 @@ impl Part {
         }
         self.mark(stream, Phase::Weights)?;
         Ok(Some(Logits { ptr: logits, stride: head.n_out, first_token: head.first_token }))
+    }
+
+    /// Enqueues every block of the step with `block`: for a step of few rows (at most
+    /// [`GRAPH_ROWS`]) in pieces recorded as CUDA graphs (`blocks/graphs.rs`), otherwise
+    /// launch by launch. The profile's marks are events the
+    /// host reads, which a graph does not record: a part that keeps a profile launches.
+    pub(super) fn enqueue_blocks(
+        &mut self,
+        env: &StepEnv<'_>,
+        mut block: impl FnMut(&mut Self, usize) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        let n_blocks = self.w.blocks.len();
+        let rows = env.dims.n_rows;
+        if !self.use_graphs || self.marks.is_some() || rows > GRAPH_ROWS {
+            return (0..n_blocks).try_for_each(|i| block(self, i));
+        }
+        let mut step_graphs = std::mem::take(&mut self.graphs);
+        let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
+            step_graphs.run(env.stream, (piece.start, rows), self, |part| {
+                piece.clone().try_for_each(|i| block(part, i))
+            })
+        });
+        self.graphs = step_graphs;
+        result
+    }
+
+    /// Whether steps of few rows run their blocks as CUDA graphs ([`Part::enqueue_blocks`]):
+    /// on unless a test compares them with the launches.
+    pub fn set_graphs(&mut self, on: bool) {
+        self.use_graphs = on;
+    }
+
+    /// How many pieces of steps ran as graphs, and how many of them needed an instance of
+    /// their own.
+    pub fn graph_counts(&self) -> GraphCounts {
+        self.graphs.counts
     }
 
     /// Enqueues block `i` of this part for the rows of the step.

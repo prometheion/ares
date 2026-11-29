@@ -29,9 +29,10 @@ mod plan;
 mod runtime;
 mod session;
 
+pub use crate::blocks::graphs::GraphCounts;
 pub use crate::blocks::rows::EmbeddingReport;
 pub use choose::{Balance, LayoutProbe, LayoutReport, Layouts};
-pub use harness::Harness;
+pub use harness::{GraphProbe, Harness};
 pub use part::{
     CopyTimes, Exchange, MTP_KV, MtpBytes, MtpChain, MtpStep, MtpTimes, Options, PAGE_ENTRY,
     PHASES, Part, PartSetup, Phase, Profile, StepEnv, TAILS_PER_SLOT, attention_state_bytes,

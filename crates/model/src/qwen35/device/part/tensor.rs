@@ -131,20 +131,28 @@ impl Part {
             let group = self.enter(env, groups, g);
             self.post(&group, g as u32)?;
         }
-        for i in 0..self.w.blocks.len() {
-            let block: BlockW = self.w.blocks[i].clone();
+        let block = |part: &mut Self, i: usize| -> Result<(), ModelError> {
+            let block: BlockW = part.w.blocks[i].clone();
             for half in [Half::Mixer, Half::Ffn] {
-                let readers = self.readers(&block, half);
+                let readers = part.readers(&block, half);
                 for g in 0..count {
-                    let group = self.enter(env, groups, g);
-                    self.collect(&group, g as u32, readers)?;
+                    let group = part.enter(env, groups, g);
+                    part.collect(&group, g as u32, readers)?;
                     if half == Half::Mixer {
-                        self.dflash_tap(&group, i)?;
+                        part.dflash_tap(&group, i)?;
                     }
-                    self.half(&group, i, &block, half)?;
-                    self.post(&group, g as u32)?;
+                    part.half(&group, i, &block, half)?;
+                    part.post(&group, g as u32)?;
                 }
             }
+            Ok(())
+        };
+        // A step cut into groups crosses the link through the mesh's slots and copies, which
+        // a graph of the step's stream does not hold; a step that pushes its sums is kernels.
+        if groups.is_empty() && self.pushes(paths(env)?, dims.n_rows) {
+            self.enqueue_blocks(env, block)?;
+        } else {
+            (0..self.w.blocks.len()).try_for_each(|i| block(self, i))?;
         }
         for g in 0..count {
             let group = self.enter(env, groups, g);
