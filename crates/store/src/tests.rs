@@ -312,6 +312,49 @@ fn what_nothing_can_reach_goes_before_what_was_used_least_recently() {
 }
 
 #[test]
+fn a_state_written_alone_counts_as_reached_until_the_store_is_opened_again() {
+    let dir = TempDir::new("alone");
+    // Two records per segment.
+    let config = Config { max_bytes: 8 * RECORD, segment_bytes: 2 * RECORD };
+    let mut store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+    let page = vec![1u8; PAGE];
+    let pages = |base: u64| -> Vec<ChainHash> {
+        (1..=4u64).map(|i| root_hash().extend(&[base + i; 8])).collect()
+    };
+    let chain = |store: &mut PageStore, hashes: &[ChainHash]| {
+        for (i, hash) in hashes.iter().enumerate() {
+            let parent = if i == 0 { root_hash() } else { hashes[i - 1] };
+            put_page(store, *hash, parent, i as u32 + 1, &page);
+        }
+    };
+    let b = pages(10);
+    chain(&mut store, &b[..2]);
+    // Checkpoints whose pages the devices kept: the store has none of their
+    // pages (#90). The first two fill a segment of states.
+    let alone = pages(20);
+    for hash in &alone[..3] {
+        assert!(store.put(Kind::State, *hash, root_hash(), 1, &[Part::whole(&[5; 100])]).unwrap());
+    }
+    // New pages pass the limit: the pages used least recently go, not the
+    // checkpoints this process wrote after them.
+    let c = pages(30);
+    chain(&mut store, &c);
+    assert!(store.bytes() <= config.max_bytes);
+    assert!(!store.contains(Kind::Page, b[0]), "the segment used least recently went");
+    assert!(alone[..3].iter().all(|hash| store.contains(Kind::State, *hash)));
+
+    // Another process holds none of their pages: nothing reaches them, and
+    // they go first.
+    drop(store);
+    let mut store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+    let d = pages(40);
+    chain(&mut store, &d[..2]);
+    assert!(store.bytes() <= config.max_bytes);
+    assert!(store.states() < 3, "a segment of checkpoints went first");
+    assert!(c.iter().chain(&d[..2]).all(|hash| store.contains(Kind::Page, *hash)));
+}
+
+#[test]
 fn the_order_of_use_carries_over_a_restart() {
     let dir = TempDir::new("order");
     let config = Config { max_bytes: 6 * RECORD, segment_bytes: 2 * RECORD };

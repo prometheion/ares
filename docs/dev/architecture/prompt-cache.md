@@ -172,10 +172,17 @@ and after a restart of the server. Nothing is written as it is computed.
   mostly its checkpoint, which is as large as the pages of several thousand
   cells). Then all its pages are worth writing, from the first on, and a page
   that is written makes the one before it worth writing, so that a text on
-  the drive is found from its start. A checkpoint when it leaves RAM or the
-  index gives it up, if its text is worth writing (deep enough, or a page of
-  a text that is: `Cache::text_worth`), a tail's state under the tail's name
-  one deeper than its page. Later requests that left it behind do not keep it
+  the drive is found from its start. A checkpoint when it leaves RAM, if its
+  text is worth writing (deep enough, or a page of a text that is:
+  `Cache::text_worth`), and every checkpoint the index gives up while the
+  devices keep its pages, however short its text (`Cache::index_state_out`):
+  an agent's next turn makes the text long only after the first turn's
+  checkpoints have left the one place of the floor. A tail's state goes
+  under the tail's name one deeper than its page. The store counts a state
+  it keeps without its page as reached while the process that wrote it runs,
+  since the pages may be on its devices, and as reached by nothing once it
+  is opened again (`PageStore::victim`; until 2026-11-29 such a state was
+  the first to go once the store was full). Later requests that left it behind do not keep it
   from the drive: a turn that a client asks again, edits or forks resumes
   there and not at the conversation's newest checkpoint. Until 2026-11-29 a
   checkpoint left behind at deeper page boundaries
