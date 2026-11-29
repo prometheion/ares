@@ -58,6 +58,8 @@ use crate::stream::Stream;
 
 mod measure;
 
+pub use measure::ExpertSample;
+
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
 

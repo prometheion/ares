@@ -14,16 +14,20 @@
 //!   order: one of them runs for every number of rows, so that a row has the same bits alone
 //!   and in a batch.
 //!
-//! The probe times each on random weights of the shape, in turn, for steps of 1, 2, 4 and 8
-//! rows whose rows pick experts as a model's do (a row shares a fifth of its experts with the
-//! next: 10, 18, 34 and 66 experts of a step for a top 10), and keeps the faster; a kernel
-//! within [`AS_FAST_WITHIN`] of the other is not taken for it. Down in rows is taken only when
-//! it is faster over all numbers of rows and slower at none.
+//! The probe times each on the model's own experts ([`ExpertSample`]: how fast IQ2_S decodes
+//! depends on which rows of its codebook the weights name, and random bytes measured the second
+//! shape slower than the first at 4 rows where a real layer has it 6 % faster; random bytes only
+//! where no sample is given), in turn, for steps of 1, 2, 4 and 8 rows whose rows pick experts
+//! as a model's do (a row shares a fifth of its experts with the next: 10, 18, 34 and 66
+//! experts of a step for a top 10, each in a slot of its own, and no layer of a burst reads the
+//! experts of the layer before), and keeps the faster; a kernel within [`AS_FAST_WITHIN`] of the
+//! other is not taken for it. Down in rows is taken only when it is faster over all numbers of
+//! rows and slower at none by more than the probe's noise ([`NOISE`]).
 
 use std::sync::Mutex;
 
 use super::{EXPERT_ROWS, ExpertChoice, ExpertKernels, ExpertShape, HEADER_BYTES, Launch};
-use crate::error::Result;
+use crate::error::{Result, invalid};
 use crate::kernels::types;
 use crate::memory::DeviceBuffer;
 use crate::stream::{Event, Stream};
@@ -31,6 +35,21 @@ use crate::stream::{Event, Stream};
 /// The other kernel is taken only when it is faster than this factor of the first: the
 /// probe's noise is about a percent.
 const AS_FAST_WITHIN: f32 = 0.98;
+
+/// How much slower than the template's down the kernel in rows may measure at one number of
+/// rows and still be taken for all of them: the probe's noise (the two kernels at 8 rows of
+/// Q5_1 and Q8_0 measure 0.1 to 0.3 % apart either way, on real layers too).
+const NOISE: f32 = 1.01;
+
+/// The bytes of one of a model's experts, as a slot holds them: the probe of
+/// [`ExpertKernels::measure`] times the kernels on such experts.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertSample<'a> {
+    /// Gate, up and down, each the bytes of one expert's matrix in the shape's types.
+    pub gate: &'a [u8],
+    pub up: &'a [u8],
+    pub down: &'a [u8],
+}
 
 /// Every choice measured in this process, with the ordinal of its device: the kernels of a
 /// device loaded again (a part opened for a trial of its placement, then for good, or a model
@@ -44,12 +63,17 @@ impl ExpertKernels {
     /// its model, before the expert slots are filled and while the device is idle (a kernel of
     /// another context that runs at the same time is measured into the choice).
     ///
-    /// A shape whose types have one kernel each is not probed. Otherwise the probe takes as many
+    /// `samples` are some of the model's experts of the shape (8 are plenty; none: random
+    /// bytes). A shape whose types have one kernel each is not probed. Otherwise the probe takes as many
     /// slots of the shape as a step of 8 rows picks experts (66 for a top 10; more on a card
     /// whose L2 cache holds a third of them) and a few MiB beside them, freed on return: 100
     /// MiB for Flash-Next's IQ2_XS file, 200 to 290 MiB for its UD files; fewer slots when that
     /// much is not free. It takes 20 to 100 ms.
-    pub fn measure(&self, shape: &ExpertShape) -> Result<ExpertChoice> {
+    pub fn measure(
+        &self,
+        shape: &ExpertShape,
+        samples: &[ExpertSample<'_>],
+    ) -> Result<ExpertChoice> {
         let known = self.choice(shape);
         if known.measured {
             return Ok(known);
@@ -73,18 +97,18 @@ impl ExpertKernels {
         let in_rows = has(&self.down_rows, shape.down_ty) && !Self::fields(shape);
         let mut choice = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
         if shaped || in_rows {
-            let (gate_up_us, down_us) = self.probe(shape, shaped, in_rows)?;
+            let (gate_up_us, down_us) = self.probe(shape, samples, shaped, in_rows)?;
             choice.gate_up_us = gate_up_us;
             choice.down_us = down_us;
             for (rows, us) in gate_up_us.iter().enumerate() {
                 choice.gate_up_w4[rows] = shaped && us[1] < us[0] * AS_FAST_WITHIN;
             }
             // One down kernel for every number of rows: the kernel in rows when it is faster by
-            // the margin over all of them and slower at none.
+            // the margin over all of them and slower at none beyond the noise.
             let relative = down_us.map(|us| us[1] / us[0]);
             let mean = relative.iter().sum::<f32>() / relative.len() as f32;
             choice.down_rows =
-                in_rows && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= 1.0);
+                in_rows && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= NOISE);
         }
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((ordinal, *shape, choice));
         self.keep_choice(shape, choice);
@@ -98,6 +122,7 @@ impl ExpertKernels {
     fn probe(
         &self,
         shape: &ExpertShape,
+        samples: &[ExpertSample<'_>],
         shaped: bool,
         in_rows: bool,
     ) -> Result<([[f32; 2]; 4], [[f32; 2]; 4])> {
@@ -106,7 +131,7 @@ impl ExpertKernels {
         /// and is not counted.
         const ROUNDS: usize = 4;
         const BURST: u32 = 4;
-        /// The bytes of random data the weights are made of, repeated.
+        /// The bytes of random data the weights are made of without samples, repeated.
         const PATTERN: usize = 1 << 20;
         let device = &self.device;
         let k = shape.top_k;
@@ -127,17 +152,40 @@ impl ExpertKernels {
             }
         };
         let stream = Stream::new(device, 0)?;
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let pattern: Vec<u8> = (0..PATTERN.min(pool.len() as usize))
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state >> 32) as u8
-            })
-            .collect();
-        pool.write(0, &pattern)?;
-        let mut filled = pattern.len() as u64;
+        // The samples in the first slots, then copied into the others; or random bytes.
+        let mut filled = if samples.is_empty() {
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let pattern: Vec<u8> = (0..PATTERN.min(pool.len() as usize))
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 32) as u8
+                })
+                .collect();
+            pool.write(0, &pattern)?;
+            pattern.len() as u64
+        } else {
+            let parts = [
+                (0, shape.gate_bytes()),
+                (shape.up_offset().unwrap_or(0), shape.gate_bytes()),
+                (shape.down_offset().unwrap_or(0), shape.down_bytes()),
+            ];
+            let n = samples.len().min(n_slots as usize);
+            for (i, sample) in samples[..n].iter().enumerate() {
+                let data = [sample.gate, sample.up, sample.down];
+                for ((offset, bytes), data) in parts.iter().zip(data) {
+                    if *bytes != Some(data.len() as u64) {
+                        return Err(invalid(
+                            "expert sample",
+                            format!("{} bytes where the shape has {bytes:?}", data.len()),
+                        ));
+                    }
+                    pool.write(i as u64 * slot + offset, data)?;
+                }
+            }
+            n as u64 * slot
+        };
         while filled < pool.len() {
             let len = filled.min(pool.len() - filled);
             // SAFETY: both ranges are inside `pool` and do not overlap.
@@ -170,9 +218,11 @@ impl ExpertKernels {
         let mut gate_up_us = [[0.0f32; 2]; 4];
         let mut down_us = [[0.0f32; 2]; 4];
         for (index, &n_rows) in EXPERT_ROWS.iter().enumerate() {
-            // The layers of a burst start at other experts ([`probe_record`]).
+            // Each layer of a burst starts after the experts of the layer before
+            // ([`probe_record`]), so that it reads none of them from the L2 cache.
             for layer in 0..BURST {
-                let record = probe_record(shape, n_rows, layer * k, n_slots);
+                let first = layer * picked_by(k, n_rows);
+                let record = probe_record(shape, n_rows, first, n_slots);
                 records.write(u64::from(layer) * record_stride, &record)?;
             }
             let groups = Some(shape.top_k * n_rows);

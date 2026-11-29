@@ -1253,7 +1253,7 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
     let single = wide_shape(GgmlType::IQ2_XXS, GgmlType::Q2_0);
     for device in gpus {
         let kernels = ExpertKernels::load(device).unwrap();
-        let choice = kernels.measure(&probed).unwrap();
+        let choice = kernels.measure(&probed, &[]).unwrap();
         assert!(choice.measured);
         for rows in 0..4 {
             assert!(choice.gate_up_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
@@ -1261,8 +1261,8 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         }
         eprintln!("{}: {choice:?}", device.info().name);
         assert_eq!(kernels.choice(&probed), choice);
-        assert_eq!(ExpertKernels::load(device).unwrap().measure(&probed).unwrap(), choice);
-        let one = kernels.measure(&single).unwrap();
+        assert_eq!(ExpertKernels::load(device).unwrap().measure(&probed, &[]).unwrap(), choice);
+        let one = kernels.measure(&single, &[]).unwrap();
         assert!(one.measured);
         assert_eq!(one.gate_up_w4, [false; 4]);
         assert!(!one.down_rows);

@@ -23,8 +23,8 @@
 use std::time::Instant;
 
 use ares_cuda::{
-    Device, DeviceBuffer, Event, ExpertChoice, ExpertKernels, ExpertShape, Kernels, PinnedBuffer,
-    Result, RouteRecord, Stream, Wait, devices,
+    Device, DeviceBuffer, Event, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape, Kernels,
+    PinnedBuffer, Result, RouteRecord, Stream, Wait, devices,
 };
 use ares_gguf::Gguf;
 
@@ -178,9 +178,22 @@ fn main() -> Result<()> {
             };
             shape.check()?;
             let name = format!("blk.{index} {}/{}", gate.ty, down.ty);
-            // The kernels a model's load chooses for the shape on this device.
+            // The kernels a model's load chooses for the shape on this device, measured on the
+            // layer's first experts as a load does.
+            let (gate_bytes, down_bytes) = (
+                shape.gate_bytes().unwrap_or(0) as usize,
+                shape.down_bytes().unwrap_or(0) as usize,
+            );
+            let up = tensor("ffn_up_exps");
+            let samples: Vec<ExpertSample<'_>> = (0..8)
+                .map(|e| ExpertSample {
+                    gate: &gguf.data(gate)[e * gate_bytes..(e + 1) * gate_bytes],
+                    up: &gguf.data(up)[e * gate_bytes..(e + 1) * gate_bytes],
+                    down: &gguf.data(down)[e * down_bytes..(e + 1) * down_bytes],
+                })
+                .collect();
             let started = Instant::now();
-            let choice = kernels.measure(&shape)?;
+            let choice = kernels.measure(&shape, &samples)?;
             println!(
                 "    {name}: measured in {:.1} ms: gate and up in the second shape at 1/2/4/8 \
                  rows {:?} ({:?} us), down in rows {} ({:?} us)",
