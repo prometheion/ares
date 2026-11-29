@@ -128,6 +128,14 @@ one array per part, indexed by page number.
     the same prompt asked a second time, 6784 of its 6832 tokens cached,
     took 31.2 s against 30.3 s for the first ask: it replayed from the root.
     The host executor's test of the suite replayed 672 of 736 cached rows.)
+    With a level on SSD (`--cache`) the end state takes the place all the
+    same from an anchor at a page boundary whose copy has run: the anchor
+    goes to the drive and comes back alone for a turn that parts inside the
+    reply (`Cache::want_state`), and a turn that sends the reply back whole,
+    as an agent's does after a tool call, resumes at the end (#90: once the
+    agent's second turn kept its anchor, the third replayed the 245 rows of
+    the reply, 10.3 s to the first token against 3.9 s). An anchor that is a
+    tail's state stays: the drive keeps a tail's page only with its state.
     A root keeps its mark when its page goes to RAM and comes back, is
     written to the drive when it leaves RAM or the index (if its text is
     worth writing), and comes back from the drive as a plain checkpoint.
