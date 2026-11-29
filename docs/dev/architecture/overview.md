@@ -503,6 +503,26 @@ model whose step needs the host to go on while the device runs, because a layer
 waits for an expert that the host brings, also serves that in
 `DeviceModel::wait`, where the thread would otherwise block in the driver for the
 end of its step.
+**Steps of few rows run as CUDA graphs** (`blocks/graphs.rs`, 2026-11-29). A device runs
+the kernels of a graph with less time between them than kernels launched one by one: 1.0 to
+1.3 us less a kernel on the RTX 3060, 0.5 to 0.65 on the RTX 4070, where a step of the 27B has
+about 1 300 kernels on a device ([`kernel-profile.md`](../experiments/kernel-profile.md),
+"Lever 6"). A step's kernels take other arguments at every step, so the part records its
+launches into a graph at every step (recording runs nothing and costs the host about what
+launching does) and brings an instance it keeps for the piece up to date from it, the way of
+llama.cpp. An instance takes the arguments, grids and kernels of any recording of its piece
+with as many nodes, so a piece keeps one instance a shape (up to four: a step of more than
+eight rows launches twice, a window that crosses the edge of a tile converts it), not one a
+row count: an instance holds about 7 KiB of the device's memory a kernel, and instances by row
+count kept 200 MiB on each card for the 27B's steps with drafts. A shape a piece has no
+instance for is instantiated (1.5 to 3.5 ms for a whole step, once). The 27B records its blocks in pieces of 1, 2, 4 and then 8 blocks, so that
+the device starts on the first while the host records the next, in steps of up to 16 rows
+(`GRAPH_ROWS`) on one device and under a tensor split whose merges push their rows; Flash-Next
+records each layer of a step of the decode kernels, whose router's event the graph records for
+the copies of the route record and the predictions, which run on streams of their own behind
+the launch. Prompts, a step cut into groups, a pass and a part that keeps a profile launch
+kernel by kernel. The output is the launches' bit for bit (`qwen35_device`, `qwen4exp_device`,
+the 27B's fingerprint on two cards).
 A model whose device side carries out the step record's copies and replay
 segments says so (`Model::prefix_cache`, with the bytes of one checkpoint on
 each device) and takes part in the prefix cache; one that does not has none.

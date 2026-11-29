@@ -962,6 +962,110 @@ fn run_with_misses_tuned(
     (worst, stats)
 }
 
+/// The layers of steps of the decode kernels run as CUDA graphs recorded at every step: the
+/// logits are, to the bit, those of the same steps launched kernel by kernel, with misses
+/// uploaded or computed on the CPU while a layer's graph waits for them, in steps of eight
+/// rows, of one row and in draft windows with their commits.
+#[test]
+fn layers_in_graphs_give_the_bits_of_their_launches() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(37);
+    let gguf = open("graphs", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let text = synthetic.shape.tokens(64, 41);
+    let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    let run = |session: &mut Session<'_>| -> Vec<Vec<u32>> {
+        let mut logits = Vec::new();
+        for tokens in text[..32].chunks(8) {
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }]).unwrap();
+            logits.extend((0..tokens.len()).map(|row| bits(session.logits(row).unwrap())));
+        }
+        for token in text[32..40].chunks(1) {
+            session
+                .step(&[Rows { slot: 0, tokens: token, direct: true, wanted: Wanted::Last }])
+                .unwrap();
+            logits.push(bits(session.logits(0).unwrap()));
+        }
+        // Windows of four rows, two of them accepted each time.
+        let mut at = 40;
+        while at + 4 <= text.len() {
+            let tokens = &text[at..at + 4];
+            session.step(&[Rows { slot: 0, tokens, direct: false, wanted: Wanted::All }]).unwrap();
+            logits.extend((0..4).map(|row| bits(session.logits(row).unwrap())));
+            session.accept(&[2]).unwrap();
+            at += 2;
+        }
+        logits
+    };
+    for serve in [Serve::Stream, Serve::Cpu] {
+        // A run launched twice can differ: with the CPU serving misses the promotions between
+        // steps follow measured times, so the experts the CPU computes, whose rounding is not
+        // the device's, may differ, and with both devices on every layer a row's sums may meet
+        // in another order (seen once in four runs with uploads). Launches, graphs, launches
+        // again: where the launches agree, the graphs give their bits.
+        let mut runs = Vec::new();
+        for graphs in [false, true, false] {
+            // Half of every layer's experts in a slot: the steps miss.
+            let slots = c.experts.used * 8;
+            let shape = ExpertShape {
+                n_embd: c.n_embd as u32,
+                n_ff: c.experts.ff as u32,
+                n_experts: c.experts.count as u32,
+                top_k: c.experts.used as u32,
+                gate_ty: GgmlType::IQ2_S,
+                down_ty: GgmlType::Q2_0,
+            };
+            let per_device = layers_per_device(c.n_layer, devices.len());
+            let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+            opts.model.slot_bytes = Some((slots * per_device) as u64 * shape.slot_bytes().unwrap());
+            opts.model.serve = serve;
+            // The RAM tier holds a step's picks for every layer of the store, so that the CPU
+            // takes every miss with `Serve::Cpu` (as in `experts_computed_on_the_cpu_...`).
+            let store_layers = c.n_layer * if tensor().is_some() { devices.len() } else { 1 };
+            let ram = (store_layers * slots) as u64 * shape.slot_bytes().unwrap();
+            opts.ram_tier = opts.ram_tier.map(|tier| tier.max(ram));
+            let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+            let n_expert = c.experts.count as u32;
+            session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+            session.set_graphs(graphs);
+            session.take_store_stats();
+            let logits = run(&mut session);
+            let stats = session.take_store_stats();
+            let counts = session.graph_counts();
+            eprintln!(
+                "  {} device(s), {serve:?}, graphs {graphs}: {} misses, {} on the CPU; {counts:?}",
+                devices.len(),
+                stats.picks - stats.hits,
+                stats.cpu_experts
+            );
+            assert!(stats.picks - stats.hits > 50, "the run was to miss experts");
+            if graphs {
+                assert!(counts.pieces > 0 && counts.instantiated < counts.pieces, "{counts:?}");
+            } else {
+                assert_eq!(counts.pieces, 0);
+            }
+            runs.push(logits);
+        }
+        assert_eq!(runs[0].len(), runs[1].len());
+        if runs[0] == runs[2] {
+            for (row, (a, b)) in runs[0].iter().zip(&runs[1]).enumerate() {
+                assert!(a == b, "{serve:?}: row {row} differs between launches and graphs");
+            }
+        } else {
+            // Launched twice the runs differ: the graphs are held to the rounding a row may
+            // take from the order of its sums (`experts_computed_on_the_cpu_...`).
+            let floats = |row: &[u32]| row.iter().map(|b| f32::from_bits(*b)).collect::<Vec<_>>();
+            let worst = |x: &[Vec<u32>], y: &[Vec<u32>]| {
+                x.iter().zip(y).map(|(a, b)| rel_rms(&floats(a), &floats(b))).fold(0.0, f64::max)
+            };
+            let (graphs, again) = (worst(&runs[1], &runs[0]), worst(&runs[2], &runs[0]));
+            eprintln!("  launched twice {again:.2e} apart, graphs {graphs:.2e} from the first");
+            assert!(graphs < 1e-2, "{graphs:.2e}");
+        }
+    }
+}
+
 /// An expert that is in no slot when its layer runs is uploaded and waited
 /// for on the device: the logits are, to the bit, those of a run with every
 /// expert in its slot.

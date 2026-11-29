@@ -121,6 +121,8 @@ impl Part {
             saved: DeviceBuffer::new(device, saved)?,
         });
         part.set_inbox_ring(device, INBOX_RING)?;
+        // A chain's links run launch by launch (the layers of the model's steps run as graphs).
+        part.set_graphs(false);
         Ok(part)
     }
 
