@@ -292,13 +292,13 @@ impl Cache {
     /// The checkpoint in `place`, at the end of page or tail `hash`, goes to
     /// the drive when it leaves its place: there is a level on SSD, its text
     /// is worth writing ([`Cache::text_worth`]), and the drive does not have
-    /// it. Every checkpoint so goes, the ones later turns of a conversation
-    /// have left behind too: a client that asks a turn again, a turn edited
-    /// or forked from an earlier one, resumes there and not at the newest
-    /// (#90). Until 2026-11-29 a checkpoint that later requests had left
-    /// behind at deeper page boundaries was not written, and neither was one
-    /// shallower than the drive's least text, so the agent turns of the
-    /// Strata comparison asked again replayed 512 to 6784 rows.
+    /// it; the ones later turns of a conversation have left behind too: a
+    /// client that asks a turn again, a turn edited or forked from an earlier
+    /// one, resumes there and not at the newest (#90). Until 2026-11-29 a
+    /// checkpoint that later requests had left behind at deeper page
+    /// boundaries was not written, and neither was one shallower than the
+    /// drive's least text, so the agent turns of the Strata comparison asked
+    /// again replayed 512 to 6135 rows.
     pub(super) fn state_out(
         &self,
         place: u32,
@@ -323,15 +323,24 @@ impl Cache {
         due.then_some(StateOut { place, hash, parent, depth, keep: false })
     }
 
-    /// [`Cache::state_out`] for the checkpoint in `place` that hangs on the
-    /// page or the tail `hash` of the index: a tail's state is stored one
-    /// deeper than its page, under the tail's name, as the drain writes it.
+    /// The checkpoint in `place` that the index gives up from its page or
+    /// tail `hash` goes to the drive unless the drive has it, however short
+    /// its text: the devices still hold the pages, and while they do the
+    /// checkpoint alone saves replaying every row before it
+    /// ([`Cache::want_state`]). Which text is worth writing is known only
+    /// later: the first turn of an agent's conversation is shorter than the
+    /// drive's least text, and its checkpoints leave the one place of the
+    /// floor before the next turn has made it long. A tail's state is stored
+    /// one deeper than its page, under the tail's name, as the drain writes
+    /// it. When the pages leave the devices too, they go with the text's
+    /// worth, and a state the drive keeps without them is reached no more and
+    /// is the first to go when the store is full.
     pub(super) fn index_state_out(&self, place: u32, hash: ChainHash) -> Option<StateOut> {
         if let Some((_, parent, depth)) = self.index.page(hash) {
-            return self.state_out(place, hash, parent, depth);
+            return self.unless_stored(place, hash, parent, depth);
         }
         let (prior, depth, _) = self.index.tail(hash)?;
-        self.state_out(place, hash, prior, depth + 1)
+        self.unless_stored(place, hash, prior, depth + 1)
     }
 
     pub(super) fn state_out_of(
