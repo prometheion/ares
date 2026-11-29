@@ -934,7 +934,8 @@ fn experts_match_the_reference_on_generated_blocks() {
     {
         let layer = synthetic_layer(gate_ty, 100 + i as u64);
         let mut rng = Rng(0x9e3779b97f4a7c15 + i as u64);
-        for n_rows in [1u32, 2, 5, 8] {
+        // 3 and 4 rows run the kernels for up to 4 rows.
+        for n_rows in [1u32, 2, 3, 4, 5, 8] {
             let n = layer.shape.n_embd as usize;
             let mut x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
             if n_rows == 5 {
@@ -1022,7 +1023,7 @@ fn experts_of_every_weight_type_match_the_reference_at_real_widths() {
             let shape = wide_shape(gate_ty, down_ty);
             let name = format!("{gate_ty} and {down_ty}, {} x {}", shape.n_embd, shape.n_ff);
             let layer = layer_of(name, shape, 700 + i as u64, &mut random_blocks_of_one_size);
-            check_layer_of_types(gpus, &layer, 0x2545f4914f6cdd1d + i as u64, &[1, 8]);
+            check_layer_of_types(gpus, &layer, 0x2545f4914f6cdd1d + i as u64, &[1, 4, 8]);
         }
     }
 }
@@ -1069,70 +1070,99 @@ fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
     }
 }
 
+/// A layer of the model the kernels were written for, at its widths (rows of 2560 for gate and
+/// up, 640 for down: the down kernel of Q2_0 then has idle lanes and a partial last segment),
+/// with generated blocks.
+fn wide_layer(gate_ty: GgmlType, seed: u64) -> Layer<'static> {
+    let shape = wide_shape(gate_ty, GgmlType::Q2_0);
+    let name = format!("{gate_ty} and Q2_0, {} x {}", shape.n_embd, shape.n_ff);
+    layer_of(name, shape, seed, &mut random_blocks_of_one_size)
+}
+
+/// Steps of 2 rows on a small layer, and of 4 and 8 rows at the widths of the model: the
+/// kernels for up to 2, 4 and 8 rows, the last with 3 rows a lane in the down kernel of Q2_0.
+fn waiting_layers(gate_ty: GgmlType, seed: u64) -> [(Layer<'static>, u32); 3] {
+    [
+        (synthetic_layer(gate_ty, seed), 2),
+        (wide_layer(gate_ty, seed + 1), 4),
+        (wide_layer(gate_ty, seed + 2), 8),
+    ]
+}
+
 #[test]
 fn a_missing_expert_is_waited_for_on_the_device() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_XXS, 31);
+    // IQ2_XXS has the whole-row form of gate and up, IQ2_S the plain one.
+    for gate_ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_S] {
+        for (layer, n_rows) in waiting_layers(gate_ty, 31) {
+            for device in gpus {
+                check_missing_expert(device, &layer, n_rows);
+            }
+        }
+    }
+}
+
+/// A step of `n_rows` rows on `layer` with the last picked expert missing: the step waits for
+/// it, and when it is uploaded the result is the bits of a step that had it from the start.
+fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32) {
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
     let mut rng = Rng(7);
-    let x: Vec<f32> = (0..2 * n).map(|_| rng.activation()).collect();
-    for device in gpus {
-        let reference = run_layer(device, &layer, &x, 2, true);
+    let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
+    let reference = run_layer(device, layer, &x, n_rows, true);
 
-        let rig = Rig::new(device, &layer, 2, 16);
-        let record = rig.route(shape, &x, 2, 1);
-        let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, 2)
-            .unwrap()
-            .groups()
-            .map(|g| g.expert)
-            .collect();
-        // All but the last picked expert are there.
-        let (late, present) = picked.split_last().unwrap();
-        for (slot, expert) in present.iter().enumerate() {
-            rig.put_expert(shape, slot as u32, &(layer.expert)(*expert));
-            rig.set_entry(*expert, slot as i32);
-        }
-        rig.enqueue_experts(shape, 2, None);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        assert!(!rig.stream.is_idle().unwrap(), "the step must wait for the missing expert");
+    let rig = Rig::new(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+    let record = rig.route(shape, &x, n_rows, 1);
+    let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
+        .unwrap()
+        .groups()
+        .map(|g| g.expert)
+        .collect();
+    // All but the last picked expert are there.
+    let (late, present) = picked.split_last().unwrap();
+    for (slot, expert) in present.iter().enumerate() {
+        rig.put_expert(shape, slot as u32, &(layer.expert)(*expert));
+        rig.set_entry(*expert, slot as i32);
+    }
+    rig.enqueue_experts(shape, n_rows, None);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(
+        !rig.stream.is_idle().unwrap(),
+        "{}, {n_rows} rows: the step must wait for the missing expert",
+        layer.name
+    );
 
-        // The repair, as the store does it: the expert's bytes from pinned
-        // memory on another stream, then its table entry.
-        let upload = Stream::new(device, 0).unwrap();
-        let matrices = (layer.expert)(*late);
-        let slot = present.len() as u32;
-        let stride = shape.slot_bytes().unwrap();
-        let mut staging = PinnedBuffer::new(device, stride as usize + 4).unwrap();
-        let offsets = [0, shape.up_offset().unwrap(), shape.down_offset().unwrap()];
-        // SAFETY: the pinned buffer holds `stride + 4` bytes and lives until
-        // the stream has been synchronized below; the ranges are inside it
-        // and inside the pool's slot.
-        unsafe {
-            let base = staging.as_mut_ptr();
-            for (matrix, offset) in matrices.iter().zip(offsets) {
-                std::ptr::copy_nonoverlapping(
-                    matrix.as_ptr(),
+    // The repair, as the store does it: the expert's bytes from pinned
+    // memory on another stream, then its table entry.
+    let upload = Stream::new(device, 0).unwrap();
+    let matrices = (layer.expert)(*late);
+    let slot = present.len() as u32;
+    let stride = shape.slot_bytes().unwrap();
+    let mut staging = PinnedBuffer::new(device, stride as usize + 4).unwrap();
+    let offsets = [0, shape.up_offset().unwrap(), shape.down_offset().unwrap()];
+    // SAFETY: the pinned buffer holds `stride + 4` bytes and lives until
+    // the stream has been synchronized below; the ranges are inside it
+    // and inside the pool's slot.
+    unsafe {
+        let base = staging.as_mut_ptr();
+        for (matrix, offset) in matrices.iter().zip(offsets) {
+            std::ptr::copy_nonoverlapping(matrix.as_ptr(), base.add(offset as usize), matrix.len());
+            upload
+                .copy_from_host(
+                    rig.pool.ptr().offset(u64::from(slot) * stride + offset),
                     base.add(offset as usize),
                     matrix.len(),
-                );
-                upload
-                    .copy_from_host(
-                        rig.pool.ptr().offset(u64::from(slot) * stride + offset),
-                        base.add(offset as usize),
-                        matrix.len(),
-                    )
-                    .unwrap();
-            }
-            let entry = base.add(stride as usize);
-            std::ptr::copy_nonoverlapping((slot as i32).to_le_bytes().as_ptr(), entry, 4);
-            upload.copy_from_host(rig.table.ptr().offset(4 * u64::from(*late)), entry, 4).unwrap();
+                )
+                .unwrap();
         }
-        rig.stream.synchronize().unwrap();
-        upload.synchronize().unwrap();
-        let (_, out) = rig.read_out(shape, 2);
-        assert_eq!(out, reference.out, "waiting must not change the result");
+        let entry = base.add(stride as usize);
+        std::ptr::copy_nonoverlapping((slot as i32).to_le_bytes().as_ptr(), entry, 4);
+        upload.copy_from_host(rig.table.ptr().offset(4 * u64::from(*late)), entry, 4).unwrap();
     }
+    rig.stream.synchronize().unwrap();
+    upload.synchronize().unwrap();
+    let (_, out) = rig.read_out(shape, n_rows);
+    assert_eq!(out, reference.out, "{}, {n_rows} rows: waiting changed the result", layer.name);
 }
 
 /// The host computes an expert instead of uploading it: the kernels leave
@@ -1140,74 +1170,99 @@ fn a_missing_expert_is_waited_for_on_the_device() {
 #[test]
 fn a_claimed_expert_comes_from_the_host() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_S, 47);
+    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS] {
+        for (layer, n_rows) in waiting_layers(gate_ty, 47) {
+            for device in gpus {
+                check_claimed_expert(device, &layer, n_rows);
+            }
+        }
+    }
+}
+
+/// A step of `n_rows` rows on `layer` whose last group the host claims.
+fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32) {
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
+    let rows = n_rows as usize;
     let mut rng = Rng(11);
-    let x: Vec<f32> = (0..2 * n).map(|_| rng.activation()).collect();
-    for device in gpus {
-        let reference = run_layer(device, &layer, &x, 2, true);
+    let x: Vec<f32> = (0..rows * n).map(|_| rng.activation()).collect();
+    let reference = run_layer(device, layer, &x, n_rows, true);
 
-        // One step with the experts in `resident` in slots and the others
-        // claimed, the host delivering `sums`. Returns the output and
-        // whether the step waited for the host.
-        let run = |token: u32, resident: &dyn Fn(usize, usize) -> bool, sums: &[f32]| {
-            let rig = Rig::with_host(device, &layer, 2, 16);
-            let record = rig.route(shape, &x, 2, token);
-            let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, 2)
-                .unwrap()
-                .groups()
-                .map(|g| g.expert)
-                .collect();
-            let mut claimed = Vec::new();
-            for (group, expert) in picked.iter().enumerate() {
-                if resident(group, picked.len()) {
-                    rig.put_expert(shape, group as u32, &(layer.expert)(*expert));
-                    rig.set_entry(*expert, group as i32);
-                } else {
-                    claimed.push(group as u32);
-                }
+    // One step with the experts in `resident` in slots and the others
+    // claimed, the host delivering `sums`. Returns the output and
+    // whether the step waited for the host.
+    let run = |token: u32, resident: &dyn Fn(usize, usize) -> bool, sums: &[f32]| {
+        let rig = Rig::with_host(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+        let record = rig.route(shape, &x, n_rows, token);
+        let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
+            .unwrap()
+            .groups()
+            .map(|g| g.expert)
+            .collect();
+        let mut claimed = Vec::new();
+        for (group, expert) in picked.iter().enumerate() {
+            if resident(group, picked.len()) {
+                rig.put_expert(shape, group as u32, &(layer.expert)(*expert));
+                rig.set_entry(*expert, group as i32);
+            } else {
+                claimed.push(group as u32);
             }
-            rig.enqueue_experts(shape, 2, None);
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            let waited_for_claim = !rig.stream.is_idle().unwrap();
-            // A claim of an earlier record must not count.
-            rig.claim(token.wrapping_sub(1), &claimed, 0);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            assert_eq!(waited_for_claim, !rig.stream.is_idle().unwrap());
-            rig.claim(token, &claimed, 1);
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            let waited_for_sums = !rig.stream.is_idle().unwrap();
-            rig.deliver(token, sums);
-            rig.stream.synchronize().unwrap();
-            let (_, out) = rig.read_out(shape, 2);
-            (out, waited_for_claim, waited_for_sums)
-        };
+        }
+        rig.enqueue_experts(shape, n_rows, None);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let waited_for_claim = !rig.stream.is_idle().unwrap();
+        // A claim of an earlier record must not count.
+        rig.claim(token.wrapping_sub(1), &claimed, 0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(waited_for_claim, !rig.stream.is_idle().unwrap());
+        rig.claim(token, &claimed, 1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let waited_for_sums = !rig.stream.is_idle().unwrap();
+        rig.deliver(token, sums);
+        rig.stream.synchronize().unwrap();
+        let (_, out) = rig.read_out(shape, n_rows);
+        (out, waited_for_claim, waited_for_sums)
+    };
 
-        let zeros = vec![0.0f32; 2 * n];
-        let sums: Vec<f32> = (0..2 * n).map(|_| rng.activation()).collect();
-        let last = |group: usize, groups: usize| group + 1 < groups;
-        // Everything in slots: the share is never read, nothing waits.
-        let (all, waited, waited_for_sums) = run(5, &|_, _| true, &sums);
-        assert!(!waited && !waited_for_sums, "a layer without a miss must not wait for the host");
-        assert_eq!(all, reference.out, "a host share must not change a layer without a miss");
-        // The last group claimed: the step waits for the claim, then for
-        // the sums, and adds exactly them.
-        let (without, waited, waited_for_sums) = run(6, &last, &zeros);
-        assert!(waited && waited_for_sums, "the step must wait for the claim and for the sums");
-        let (with, _, _) = run(7, &last, &sums);
-        let expected: Vec<f32> = without.iter().zip(&sums).map(|(o, s)| o + s).collect();
-        assert_eq!(with, expected, "the host's sums are added to the rows as they are");
-        // The claimed group alone, by the device: both halves together are
-        // the whole layer, to the rounding of a different order of additions.
-        let (only, _, _) = run(8, &|group, groups| group + 1 == groups, &zeros);
-        let norm = reference.out.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
-        let err = (reference.out.iter().zip(without.iter().zip(&only)))
-            .map(|(r, (a, b))| (f64::from(*r) - f64::from(*a) - f64::from(*b)).powi(2))
-            .sum::<f64>();
-        assert!((err / norm).sqrt() < 1e-6, "the claimed and the computed part do not add up");
-        assert!(only.iter().any(|v| *v != 0.0), "the claimed expert contributes something");
-    }
+    let zeros = vec![0.0f32; rows * n];
+    let sums: Vec<f32> = (0..rows * n).map(|_| rng.activation()).collect();
+    let last = |group: usize, groups: usize| group + 1 < groups;
+    // Everything in slots: the share is never read, nothing waits.
+    let (all, waited, waited_for_sums) = run(5, &|_, _| true, &sums);
+    assert!(
+        !waited && !waited_for_sums,
+        "{}: a layer without a miss must not wait for the host",
+        layer.name
+    );
+    assert_eq!(
+        all, reference.out,
+        "{}: a host share must not change a layer without a miss",
+        layer.name
+    );
+    // The last group claimed: the step waits for the claim, then for
+    // the sums, and adds exactly them.
+    let (without, waited, waited_for_sums) = run(6, &last, &zeros);
+    assert!(
+        waited && waited_for_sums,
+        "{}: the step must wait for the claim and for the sums",
+        layer.name
+    );
+    let (with, _, _) = run(7, &last, &sums);
+    let expected: Vec<f32> = without.iter().zip(&sums).map(|(o, s)| o + s).collect();
+    assert_eq!(with, expected, "{}: the host's sums are added to the rows as they are", layer.name);
+    // The claimed group alone, by the device: both halves together are
+    // the whole layer, to the rounding of a different order of additions.
+    let (only, _, _) = run(8, &|group, groups| group + 1 == groups, &zeros);
+    let norm = reference.out.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+    let err = (reference.out.iter().zip(without.iter().zip(&only)))
+        .map(|(r, (a, b))| (f64::from(*r) - f64::from(*a) - f64::from(*b)).powi(2))
+        .sum::<f64>();
+    assert!(
+        (err / norm).sqrt() < 1e-6,
+        "{}: the claimed and the computed part do not add up",
+        layer.name
+    );
+    assert!(only.iter().any(|v| *v != 0.0), "the claimed expert contributes something");
 }
 
 #[test]
