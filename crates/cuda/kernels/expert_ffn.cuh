@@ -731,9 +731,13 @@ static __device__ __forceinline__ void ares_expert_down_rows(
                                           host, n_in, n_ff, n_rows, k, order);                   \
     }
 
-// The same in the plain form's second shape: 4 warps of 8 values, 2 at a time.
-#define ARES_EXPERT_GATE_UP_W4_KERNEL(NAME, T, NB)                                              \
-    extern "C" __global__ void __launch_bounds__(4 * 32) NAME(                                  \
+// The same in the plain form's second shape: 4 warps of 8 values, 2 at a time, with at least
+// MIN_BLOCKS blocks a multiprocessor (8: at most 64 registers a thread, so that 8 blocks share the
+// 65536 registers of a multiprocessor of these classes, and a step of one row of Flash-Next, 200
+// blocks, is one wave from 25 multiprocessors on; 1: what the kernel needs, for the kernels that
+// spill at 64).
+#define ARES_EXPERT_GATE_UP_W4_KERNEL(NAME, T, NB, MIN_BLOCKS)                                  \
+    extern "C" __global__ void __launch_bounds__(4 * 32, MIN_BLOCKS) NAME(                      \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
         const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
