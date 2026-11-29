@@ -23,9 +23,14 @@ use std::ops::Range;
 use ares_cuda::{GraphExec, Stream};
 use ares_runtime::ModelError;
 
-/// The instances a key keeps: a piece whose shape alternates (a window that crosses the edge
-/// of a tile converts it, the next steps do not) finds one of them to update.
-const PER_KEY: usize = 3;
+/// The instances a key keeps. An instance takes the arguments, the grids and even the kernels
+/// of another recording of its piece as long as the nodes are as many and ordered alike, so a
+/// key is a piece, not a piece and a row count: an instance takes about 7 KiB of the device's
+/// memory a kernel (`docs/dev/experiments/kernel-profile.md`, "Lever 6"), and the 27B's
+/// steps of 1 to 16 rows, windows and certain rows, would keep 200 MiB on each card in
+/// instances by rows. A piece has a few shapes (a window that crosses the edge of a tile
+/// converts it, a step of more than eight rows launches twice), each finds its instance.
+const PER_KEY: usize = 4;
 
 /// The pieces' instances by key, and what they did.
 #[derive(Debug)]

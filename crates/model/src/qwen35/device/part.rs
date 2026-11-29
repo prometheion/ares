@@ -830,8 +830,8 @@ pub struct Part {
     /// plan.
     dflash: Option<crate::dflash::Drafter>,
     /// The blocks of steps of few rows, recorded as CUDA graphs in pieces (by the piece's
-    /// first block and the step's rows), and whether steps use them.
-    graphs: StepGraphs<(usize, u32)>,
+    /// first block), and whether steps use them.
+    graphs: StepGraphs<usize>,
     use_graphs: bool,
 }
 
@@ -2340,7 +2340,7 @@ impl Part {
         }
         let mut step_graphs = std::mem::take(&mut self.graphs);
         let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
-            step_graphs.run(env.stream, (piece.start, rows), self, |part| {
+            step_graphs.run(env.stream, piece.start, self, |part| {
                 piece.clone().try_for_each(|i| block(part, i))
             })
         });
