@@ -226,6 +226,9 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
 6. **Gaps between launches**: 1.3 ms (RTX 4070) and 2.7 to 4.2 ms (RTX 3060) of every step of
    the 27B; Flash-Next's host takes 18 ms to enqueue a step of 22 ms. CUDA graphs or a step that
    overlaps the host's work with the device's (#18).
+   *Measured 2026-11-29 ("Lever 6" below): the host is behind neither model; the 27B's steps of
+   up to 16 rows run as CUDA graphs, 0.7 to 0.9 ms a step faster; Flash-Next's layers as graphs
+   stood still in the driver and are not taken.*
 7. **27B: the recurrent layers in windows**: the delta rule and the convolution grow from 0.6 to
    2.0 ms between one row and 16 (window and commit), the convolution's window kernel 4 times.
 8. **The MTP chain**: 1.7 ms a link where its bytes take 1.28 ms at the RTX 4070's bandwidth (75
@@ -398,3 +401,102 @@ UD-Q5_K_XL's) gains in a kernel of Q2_0's layout at 8 rows (the micro bench: 458
 RTX 3060, 304 -> 284 on the RTX 4070; from 1 % slower to 5 % faster at 1 to 4 rows), and Q5_1 on the
 RTX 3060 (43.4 -> 40.9 at one row, 426 -> 324 at eight) but not on the RTX 4070 (28.6 -> 30.1 at one
 row): a choice per device that is not built.
+
+## Lever 6: the host and the gaps between launches (2026-11-29, #18)
+
+The profile read the host as a bound in two places: Flash-Next's host "takes 18 ms to enqueue a
+step of 22 ms", and the 27B's devices idle 1.3 ms (RTX 4070) and 2.7 to 4.2 ms (RTX 3060) a step,
+with 1.3 to 1.7 ms between two steps in a trace. Measured without a tracer the host is behind
+neither. What is left is the device's own time between two kernels, which CUDA graphs take
+(`overview.md`, "Steps of few rows run as CUDA graphs").
+
+**Flash-Next: where the host's time of a step goes.** `qwen4exp_run` splits it now (the flow
+counts the layers' launches, the store's work and the wait for the lead; the session the step's
+beginning, the wait for the head and the end). Both cards, `--ram-gib 8`, decode at 1 000 cells,
+ms per step (start loads 1.4 to 1.5): the beginning 0.02, the launches 2.2 (one thread for both
+parts; the runtime has a thread per device), held back by the lead of six layers 3.7, the wait
+for the head 2.8 to 2.9, the end 0.40 to 0.47; the store's work, 12 to 16 ms, is served inside
+those waits (route records handed over, reads and copies polled). The "enqueue" of 18 ms was the
+host waiting behind the lead: it is ahead of the devices. A hit never waits for the host (the
+expert kernels read the slot table themselves), so the host is in a step's path only between two
+steps and for a miss. What bounds the step (main, the same runs): steps that missed nothing 15.1
+to 15.8 ms, steps whose misses came from RAM or the CPU only 15.3 to 15.4 ms (16 to 28 % of the
+steps), steps that read the file 19.4 to 20.4 ms (69 to 83 %); a step waits 5.9 ms for the file
+in 2.5 layers and 0.34 ms for the CPU in 4.1. The RTX 3060 alone reads the file in every step
+(84 to 95 misses a step) and is bound by it.
+
+**Between two steps.** The store's end of a step ran `promote_hot` over every expert of every
+layer and sorted each layer's candidates and members whole: 0.49 to 0.65 ms of the 0.76 to 0.82
+ms the end of a step took, while both devices wait (load 7, a probe of the store). It walks the
+slots now and passes over the layers where nothing can change (`experts.md`, "Promotions"): the
+store's end of a step 0.13 to 0.31 ms. The steps' medians do not show it above their spread,
+which the misses make: two cards, main / the change, alternating (start loads 1.1 to 1.5),
+decode at 1 000 18.86, 18.30 / 18.47, 19.46 ms, its steps with misses from RAM or the CPU only
+15.44, 15.29 / 15.30, 15.23; windows of 8 rows 52.86, 55.09 / 66.51, 67.98 in one pair of rounds
+and 57.73 / 56.32 (59.72 with the split of the host's time alone) in the next.
+
+**The 27B between two steps** (`qwen35_run --engine 1 --no-profile`, the production split, three
+requests of 300 tokens, start load 1.48): 41.0 tokens/s, a step 24.40 to 24.43 ms at the median,
+24.39 to 24.42 of it on each device; each device idles 0.011 to 0.019 ms between two steps (90 %
+below 0.024), the conductor turns around in 0.003 ms, and the host enqueues a step in 0.94 ms.
+The 1.3 to 1.7 ms of the trace were the tracer's (a launch costs 8 us under it).
+
+**What graphs save on a step.** One step of the 27B IQ2_XXS on one card at 1 000 cells,
+launched kernel by kernel / its blocks recorded in pieces of graphs / recorded whole into one
+graph (`examples/graph_probe.rs`, medians of 8, start load 1.49), ms:
+
+| | 1 row | 8 rows | 16 rows |
+| --- | ---: | ---: | ---: |
+| RTX 3060 | 36.83 / 35.45 / 35.47 | 73.81 / 72.33 / 72.19 | 150.50 / 149.47 / 149.07 |
+| RTX 4070 | 20.81 / 20.13 / 20.14 | 36.15 / 35.44 / 35.32 | 73.09 / 72.14 / 72.24 |
+
+1.0 to 1.3 us less a kernel on the RTX 3060 (on PCIe 3.0 x4) and 0.5 to 0.65 on the RTX 4070, of
+1 280 to 1 510 kernels a step. The host records a whole step in 0.39 to 0.51 ms, brings an
+instance up to date from it in 0.11 to 0.20 ms and makes a new one in 1.5 to 3.5 ms. An instance
+holds about 7 KiB of the device's memory a kernel (`graphmem`, 100 graphs of 25 to 1 300 kernel
+nodes on either card: 6.6 to 9.1 KiB a node), so instances are kept by piece and shape, not by
+row count.
+
+**The 27B at the production settings** (UD-Q4_K_S, tensor split 0.625 / 0.375, `q5`, main
+and the branch in turn, start loads 0.02 to 1.49; `--no-profile`, whose marks would keep the
+steps launching). With an instance kept per piece and row count:
+
+| | main | graphs |
+| --- | --- | --- |
+| decode at 1 000, ms a step | 24.79, 24.77 | 23.91, 23.89 |
+| window of 1 row | 24.79, 24.76 | 23.90, 23.89 |
+| window of 8 rows | 30.59, 30.38 | 29.40, 29.58 |
+| window of 16 rows | 43.15, 41.28 | 39.76, 41.92 |
+| `--engine 8` (MTP drafts), a step at the median | 31.19, 31.26, 31.36; 31.15, 31.20, 31.16 | 30.18, 30.23, 30.21; 30.16, 29.60, 30.27 |
+| its tokens/s (German, English, code) | 73.6, 80.2, 75.7; 73.8, 79.7, 77.5 | 76.8, 82.4, 80.0; 75.3, 90.6, 78.4 |
+| VRAM most held, RTX 4070 / RTX 3060, MiB (windows; drafts) | 9 757 / 5 623; 9 945 / 5 731 | 9 795 / 5 661; 10 147-10 167 / 5 935-5 949 |
+
+The 200 MiB on each card for the instances by row count are why a piece keeps one instance a
+shape (up to four) since: with drafts a step at the median 31.09 to 31.22 -> 30.42 to 30.49 ms
+(29.62 once), the devices' time of a verify step 26.05 to 26.09 -> 25.27 to 25.40 ms, tokens/s
+72.7, 79.4, 77.8 and 72.7, 79.5, 75.5 -> 75.6, 79.7, 79.8 and 72.2, 82.8, 74.4, VRAM 26 to 28
+MiB more on each card. (16 rows and the larger moves of tokens/s go with the layouts measured at
+each load: a load that chose others writes another text.) Loading 8.8 to 8.9 s either way (19.3
+s for the first load of the files). The output: the fingerprint of fixed steps (285 picks with
+their logits' bits, decode, windows, steps of 16 rows) on both cards is main's.
+
+**Flash-Next's layers as graphs: not taken.** Each layer of a decode step recorded as a graph,
+the copies of the route record and the predictions enqueued behind its launch (the router's
+event recorded inside the graph, `Event::record_in_graph`): the logits were the launches' bit for
+bit on the made-up model on every placement, with misses uploaded and on the CPU. On the real
+IQ2_XS on both cards the reading of a context stood still: the host waited inside
+`cuGraphInstantiateWithFlags` while both cards spun. A bench (a kernel spinning on a flag the host
+sets after 5 s, graphs of 400 kernels kept alive): one instantiation in about twenty waited
+4 977 ms, until the kernel ended; 200 updates of an instance and instantiations of graphs whose
+instances were freed before never waited. Flash-Next's queued kernels wait for experts the host
+brings, so an instantiation inside a step can wait for ever; making it on a thread of its own
+while the host served the store did not end the wait. What would: instances made only where no
+kernel can wait for the host (between steps, or at load for every shape), or the driver's memory
+for graphs grown at load. The 27B's queued kernels need nothing from the host, so its waits
+end.
+
+**What is left.** Flash-Next: the graphs above (the gain on its 1 900 kernels a step on two
+cards, on the step's path through both, is not measured); the misses from the file, which 70 to
+83 % of its steps on two cards wait 5.9 ms for, and every step of the RTX 3060 alone. The 27B:
+the MTP chain's links and the sampler outside the pieces. The test machine (RTX 4060 Ti) was not
+measured: another agent's A/Bs held it until it switched off.
