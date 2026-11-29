@@ -543,6 +543,65 @@ fn router_orders_equal_values_by_index() {
     }
 }
 
+/// The router of a layer of many experts, as Flash-Next's 512 with ten picks: more warps in
+/// the selection's block than picks, so that it ranks only the candidates at or above the
+/// tenth largest of the warps' maxima (`ares_expert_rank` in `kernels/expert_router.cuh`).
+/// Experts i, i + 160 and i + 320 have the same router row, so equal probabilities lie in
+/// different warps and the picks end inside such a run; with a router of zeros every expert
+/// has the same probability and every thread is a candidate.
+#[test]
+fn the_router_picks_among_many_experts_by_the_rule() {
+    let Some(gpus) = gpus() else { return };
+    let shape = ExpertShape {
+        n_embd: 512,
+        n_ff: 128,
+        n_experts: 512,
+        top_k: 10,
+        gate_ty: GgmlType::IQ2_S,
+        down_ty: GgmlType::Q2_0,
+    };
+    let mut layer = layer_of("many experts".into(), shape, 41, &mut random_blocks_of_one_size);
+    let n = shape.n_embd as usize;
+    for expert in 0..160 {
+        let row = layer.router[expert * n..(expert + 1) * n].to_vec();
+        for copy in [expert + 160, expert + 320] {
+            layer.router[copy * n..(copy + 1) * n].copy_from_slice(&row);
+        }
+    }
+    let zeros = Layer {
+        name: "a router of zeros".into(),
+        shape,
+        router: vec![0.0; layer.router.len()],
+        expert: Box::new(|_| unreachable!("no expert is computed")),
+    };
+    let mut rng = Rng(43);
+    for layer in [&layer, &zeros] {
+        for n_rows in [1u32, 3, 8] {
+            let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
+            for device in gpus {
+                let rig = Rig::new(device, layer, n_rows, 1);
+                let record = rig.route(&shape, &x, n_rows, 1);
+                let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
+                for row in 0..n_rows as usize {
+                    let (_, expected) = reference_route(layer, &x[row * n..(row + 1) * n]);
+                    let ids: Vec<u32> = record.ids(row).collect();
+                    let weights: Vec<f32> = record.weights(row).collect();
+                    let want: Vec<u32> = expected.iter().map(|(e, _)| *e).collect();
+                    assert_eq!(ids, want, "{}, row {row} of {n_rows}", layer.name);
+                    for (j, (_, weight)) in expected.iter().enumerate() {
+                        assert!(
+                            (weights[j] - weight).abs() <= 1e-4 * weight.max(1e-3),
+                            "{}, row {row} of {n_rows}, pick {j}: weight {} against {weight}",
+                            layer.name,
+                            weights[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_routers_of_later_layers_predict_what_they_would_pick() {
     let Some(gpus) = gpus() else { return };
