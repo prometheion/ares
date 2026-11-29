@@ -227,7 +227,7 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
    the 27B; Flash-Next's host takes 18 ms to enqueue a step of 22 ms. CUDA graphs or a step that
    overlaps the host's work with the device's (#18).
    *Measured 2026-11-29 ("Lever 6" below): the host is behind neither model; the 27B's steps of
-   up to 16 rows run as CUDA graphs, 0.7 to 0.9 ms a step faster; Flash-Next's layers as graphs
+   up to 16 rows run as CUDA graphs, 0.7 to 1.0 ms a step faster (3 %); Flash-Next's layers as graphs
    stood still in the driver and are not taken.*
 7. **27B: the recurrent layers in windows**: the delta rule and the convolution grow from 0.6 to
    2.0 ms between one row and 16 (window and commit), the convolution's window kernel 4 times.
@@ -472,12 +472,15 @@ steps launching). With an instance kept per piece and row count:
 | VRAM most held, RTX 4070 / RTX 3060, MiB (windows; drafts) | 9 757 / 5 623; 9 945 / 5 731 | 9 795 / 5 661; 10 147-10 167 / 5 935-5 949 |
 
 The 200 MiB on each card for the instances by row count are why a piece keeps one instance a
-shape (up to four) since: with drafts a step at the median 31.09 to 31.22 -> 30.42 to 30.49 ms
+shape (up to four) since (two more rounds each, start loads 1.39 to 1.46): decode at 1 000 24.78,
+24.77 -> 23.87, 23.90 ms (40.4 -> 41.8 to 41.9 tokens/s), a window of 8 rows 30.49, 30.50 ->
+29.44, 29.62, of 16 rows 41.37, 43.29 -> 40.09, 40.95, VRAM 24 to 28 MiB more on each card; with
+drafts a step at the median 31.09 to 31.22 -> 30.42 to 30.49 ms
 (29.62 once), the devices' time of a verify step 26.05 to 26.09 -> 25.27 to 25.40 ms, tokens/s
 72.7, 79.4, 77.8 and 72.7, 79.5, 75.5 -> 75.6, 79.7, 79.8 and 72.2, 82.8, 74.4, VRAM 26 to 28
 MiB more on each card. (16 rows and the larger moves of tokens/s go with the layouts measured at
-each load: a load that chose others writes another text.) Loading 8.8 to 8.9 s either way (19.3
-s for the first load of the files). The output: the fingerprint of fixed steps (285 picks with
+each load: a load that chose others writes another text.) Loading 6.6 to 6.7 s (8.8 to 8.9 s with
+the MTP block's runs) either way, 19.3 to 36.9 s for the first load of the files. The output: the fingerprint of fixed steps (285 picks with
 their logits' bits, decode, windows, steps of 16 rows) on both cards is main's.
 
 **Flash-Next's layers as graphs: not taken.** Each layer of a decode step recorded as a graph,
