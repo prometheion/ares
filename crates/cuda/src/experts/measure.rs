@@ -19,8 +19,9 @@
 //! shape slower than the first at 4 rows where a real layer has it 6 % faster; random bytes only
 //! where no sample is given), in turn, for steps of 1, 2, 4 and 8 rows whose rows pick experts
 //! as a model's do (a row shares a fifth of its experts with the next: 10, 18, 34 and 66
-//! experts of a step for a top 10, each in a slot of its own, and no layer of a burst reads the
-//! experts of the layer before), and keeps the faster; a kernel within [`AS_FAST_WITHIN`] of the
+//! experts of a step for a top 10, each in a slot of its own; no layer of a burst reads the
+//! experts of the layer before, and no burst finds the one before in the L2 cache, as a model's
+//! layers, whose experts are their own), and keeps the faster; a kernel within [`AS_FAST_WITHIN`] of the
 //! other is not taken for it. Down in rows is taken only when it is faster over all numbers of
 //! rows and slower at none by more than the probe's noise ([`NOISE`]).
 
@@ -206,14 +207,28 @@ impl ExpertKernels {
         )?;
         let hidden = DeviceBuffer::new(device, shape.hidden_bytes(max_rows))?;
         let out = DeviceBuffer::new(device, 4 * u64::from(max_rows) * u64::from(shape.n_embd))?;
-        // Numbers in every form, all of the byte 0x3c; no kernel's time depends on them.
+        // The rows' codes random, their scales and the hidden values of the byte 0x3c (finite
+        // numbers in every form).
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let codes = (crate::Kernels::quantized_activation_bytes(shape.n_embd, max_rows) as usize)
+            .min(max_rows as usize * shape.n_embd as usize);
+        let mut bytes = vec![0x3cu8; act.len() as usize];
+        for b in &mut bytes[..codes] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 32) as u8;
+        }
+        act.write(0, &bytes)?;
         // SAFETY: the whole of each buffer.
         unsafe {
-            stream.fill(act.ptr(), 0x3c, act.len() as usize)?;
             stream.fill(hidden.ptr(), 0x3c, hidden.len() as usize)?;
             stream.fill(out.ptr(), 0, out.len() as usize)?;
         }
         stream.synchronize()?;
+        // Written before every timed run, so that it finds nothing of the run before in the
+        // L2 cache (the runs of the two kernels take turns over the same slots).
+        let flush = DeviceBuffer::new(device, 2 * l2.max(1 << 20))?;
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
         let mut gate_up_us = [[0.0f32; 2]; 4];
         let mut down_us = [[0.0f32; 2]; 4];
@@ -227,6 +242,8 @@ impl ExpertKernels {
             }
             let groups = Some(shape.top_k * n_rows);
             let time = |choice: &ExpertChoice, launch: Launch| -> Result<f32> {
+                // SAFETY: the whole of the buffer.
+                unsafe { stream.fill(flush.ptr(), 0, flush.len() as usize)? };
                 start.record(&stream)?;
                 for layer in 0..BURST {
                     let record = records.ptr().offset(u64::from(layer) * record_stride);

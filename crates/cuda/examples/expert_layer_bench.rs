@@ -36,7 +36,7 @@ use common::{Rng, f32_bytes};
 const LAYERS: u32 = 48;
 const COPIES: u32 = 4;
 
-/// One layer on a device with the experts a set of rows picks, in `COPIES`
+/// One layer on a device with the experts a set of rows picks, in `copies`
 /// copies of its slots.
 struct Bench<'a> {
     kernels: &'a ExpertKernels,
@@ -44,10 +44,11 @@ struct Bench<'a> {
     shape: ExpertShape,
     n_rows: u32,
     groups: u32,
+    copies: u32,
     router: DeviceBuffer,
     act: DeviceBuffer,
     logits: DeviceBuffer,
-    /// `COPIES` tables.
+    /// `copies` tables.
     tables: DeviceBuffer,
     /// One record per layer of the pass.
     records: DeviceBuffer,
@@ -58,12 +59,14 @@ struct Bench<'a> {
 
 impl Bench<'_> {
     fn table(&self, layer: u32) -> ares_cuda::DevicePtr {
-        self.tables.ptr().offset(u64::from(layer % COPIES) * 4 * u64::from(self.shape.n_experts))
+        self.tables
+            .ptr()
+            .offset(u64::from(layer % self.copies) * 4 * u64::from(self.shape.n_experts))
     }
 
     fn pool(&self, layer: u32) -> ares_cuda::DevicePtr {
         let copy = u64::from(self.groups) * self.shape.slot_bytes().unwrap_or(0);
-        self.pool.ptr().offset(u64::from(layer % COPIES) * copy)
+        self.pool.ptr().offset(u64::from(layer % self.copies) * copy)
     }
 
     fn record(&self, layer: u32) -> ares_cuda::DevicePtr {
@@ -213,8 +216,18 @@ fn main() -> Result<()> {
                     let (first, rest) = x.split_at_mut(n);
                     rest.chunks_mut(n).for_each(|row| row.copy_from_slice(first));
                 }
-                let bench =
-                    prepare(&device, &dense, &kernels, &stream, &gguf, shape, *index, &x, n_rows)?;
+                let bench = prepare(
+                    &device,
+                    &dense,
+                    &kernels,
+                    &stream,
+                    &gguf,
+                    shape,
+                    *index,
+                    &x,
+                    n_rows,
+                    Some(COPIES),
+                )?;
                 let route = bench.time(|l| bench.route(l))?;
                 let experts = bench.time(|l| bench.experts(l, Some(bench.groups)))?;
                 let both = bench.time(|l| {
@@ -236,18 +249,26 @@ fn main() -> Result<()> {
                     bytes as f64 / 1e9 / (both / 1e3 / f64::from(LAYERS)),
                     if same_rows { "  (rows pick the same experts)" } else { "" }
                 );
-                // Every form the measurement compares, on the layer's own experts, in turn:
-                // what it should have chosen.
+                // Every form the measurement compares, on the layer's own experts in copies
+                // enough that no layer finds them in the L2 cache, in turn: what it should
+                // have chosen.
                 let forms = forms_of(&choice);
                 if forms.len() > 1 {
+                    let cold = prepare(
+                        &device, &dense, &kernels, &stream, &gguf, shape, *index, &x, n_rows, None,
+                    )?;
                     let mut times = Vec::new();
                     for (label, form) in &forms {
                         kernels.keep_choice(&shape, *form);
-                        let ms = bench.time(|l| bench.experts(l, Some(bench.groups)))?;
+                        let ms = cold.time(|l| cold.experts(l, Some(cold.groups)))?;
                         times.push(format!("{label} {:.1}", per_layer(ms)));
                     }
                     kernels.keep_choice(&shape, choice);
-                    println!("    forms, expert us: {}", times.join(", "));
+                    println!(
+                        "    forms, expert us, {} copies (no layer's experts in the L2 cache): {}",
+                        cold.copies,
+                        times.join(", ")
+                    );
                 }
                 if *index == layers[0].1 && (n_rows == 1 || (n_rows == 8 && !same_rows)) {
                     protocols(&device, &bench, both)?;
@@ -278,7 +299,8 @@ fn forms_of(choice: &ExpertChoice) -> Vec<(&'static str, ExpertChoice)> {
 }
 
 /// Loads the layer's router, routes `x` and puts the picked experts into
-/// slots, `COPIES` times.
+/// slots, `copies` times (none: as many as keep a pass from finding them in
+/// the L2 cache).
 #[allow(clippy::too_many_arguments)]
 fn prepare<'a>(
     device: &Device,
@@ -290,6 +312,7 @@ fn prepare<'a>(
     index: usize,
     x: &[f32],
     n_rows: u32,
+    copies: Option<u32>,
 ) -> Result<Bench<'a>> {
     let tensor =
         |suffix: &str| gguf.tensor(&format!("blk.{index}.{suffix}.weight")).expect("a tensor");
@@ -308,6 +331,7 @@ fn prepare<'a>(
         shape,
         n_rows,
         groups: 0,
+        copies: COPIES,
         router,
         act: DeviceBuffer::new(device, Kernels::quantized_activation_bytes(shape.n_embd, n_rows))?,
         logits: DeviceBuffer::new(device, shape.logits_bytes(n_rows))?,
@@ -330,8 +354,17 @@ fn prepare<'a>(
     let record = RouteRecord::parse(&record, shape.top_k, n_rows).expect("a route record");
     let picked: Vec<u32> = record.groups().map(|g| g.expert).collect();
     bench.groups = picked.len() as u32;
+    // Without a number of copies: enough that a pass reads four times the L2 cache before it
+    // reads a copy again, so that no layer finds its experts there (as in a model, whose
+    // layers have experts of their own).
+    let l2 = u64::from(device.info().l2_cache_bytes);
+    let copy_bytes = u64::from(bench.groups) * stride;
+    bench.copies =
+        copies.unwrap_or_else(|| (4 * l2).div_ceil(copy_bytes).clamp(1, u64::from(LAYERS)) as u32);
+    bench.tables = DeviceBuffer::new(device, u64::from(bench.copies) * table_bytes)?;
+    bench.tables.write(0, &vec![0xFF; (u64::from(bench.copies) * table_bytes) as usize])?;
 
-    bench.pool = DeviceBuffer::new(device, u64::from(COPIES) * u64::from(bench.groups) * stride)?;
+    bench.pool = DeviceBuffer::new(device, u64::from(bench.copies) * copy_bytes)?;
     let (gate_bytes, down_bytes) =
         (shape.gate_bytes().unwrap_or(0) as usize, shape.down_bytes().unwrap_or(0) as usize);
     let parts = [
@@ -339,7 +372,7 @@ fn prepare<'a>(
         (tensor("ffn_up_exps"), gate_bytes, shape.up_offset().unwrap_or(0)),
         (tensor("ffn_down_exps"), down_bytes, shape.down_offset().unwrap_or(0)),
     ];
-    for copy in 0..COPIES {
+    for copy in 0..bench.copies {
         let mut table = vec![0xFFu8; table_bytes as usize];
         for (i, expert) in picked.iter().enumerate() {
             // A different order in every copy.
