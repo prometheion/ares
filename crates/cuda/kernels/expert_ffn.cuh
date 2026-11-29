@@ -368,33 +368,60 @@ static __device__ __forceinline__ void ares_expert_gate_up(
             arow[b] = b;
         }
 
-        for (uint32_t v = 0; v < VALUES; v += P) {
-            // The gate and up rows of P values, each summed as alone.
-            const uint8_t* wrow[2 * P];
-#pragma unroll
-            for (int p = 0; p < P; p++) {
-                const uint32_t j = min(tile * 32 + warp * VALUES + v + p, n_ff - 1);
-                wrow[2 * p] = gate + j * row_bytes;
-                wrow[2 * p + 1] = up + j * row_bytes;
-            }
-            float acc[2 * P][ARES_MAX_BATCH];
-#pragma unroll
-            for (int r = 0; r < 2 * P; r++) {
+        if constexpr (WARPS == ARES_EXPERT_GU_WARPS && P == 1) {
+            // The first shape, as written before the second existed: the same code
+            // compiled to fewer registers than the general loop below.
+            for (uint32_t v = 0; v < ARES_EXPERT_GU_VALUES; v++) {
+                const uint32_t in_tile = warp * ARES_EXPERT_GU_VALUES + v;
+                const uint32_t j = min(tile * 32 + in_tile, n_ff - 1);
+                const uint8_t* wrow[2] = {gate + j * row_bytes, up + j * row_bytes};
+                float acc[2][ARES_MAX_BATCH];
 #pragma unroll
                 for (int b = 0; b < ARES_MAX_BATCH; b++) {
-                    acc[r][b] = 0.0f;
+                    acc[0][b] = 0.0f;
+                    acc[1][b] = 0.0f;
                 }
-            }
-            ares_expert_dots<T, 2 * P, NB>(wrow, aq, ad, arow, mask, n_in, lane, smem, acc);
-#pragma unroll
-            for (int p = 0; p < P; p++) {
+                ares_expert_dots<T, 2, NB>(wrow, aq, ad, arow, mask, n_in, lane, smem, acc);
 #pragma unroll
                 for (int b = 0; b < NB; b++) {
                     if ((mask >> b) & 1u) {
-                        const float g = ares_warp_sum(acc[2 * p][b]);
-                        const float u = ares_warp_sum(acc[2 * p + 1][b]);
+                        const float g = ares_warp_sum(acc[0][b]);
+                        const float u = ares_warp_sum(acc[1][b]);
                         if (lane == 0) {
-                            hidden[b][warp * VALUES + v + p] = ares_silu(g) * u;
+                            hidden[b][in_tile] = ares_silu(g) * u;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t v = 0; v < VALUES; v += P) {
+                // The gate and up rows of P values, each summed as alone.
+                const uint8_t* wrow[2 * P];
+#pragma unroll
+                for (int p = 0; p < P; p++) {
+                    const uint32_t j = min(tile * 32 + warp * VALUES + v + p, n_ff - 1);
+                    wrow[2 * p] = gate + j * row_bytes;
+                    wrow[2 * p + 1] = up + j * row_bytes;
+                }
+                float acc[2 * P][ARES_MAX_BATCH];
+#pragma unroll
+                for (int r = 0; r < 2 * P; r++) {
+#pragma unroll
+                    for (int b = 0; b < ARES_MAX_BATCH; b++) {
+                        acc[r][b] = 0.0f;
+                    }
+                }
+                ares_expert_dots<T, 2 * P, NB>(wrow, aq, ad, arow, mask, n_in, lane, smem, acc);
+#pragma unroll
+                for (int p = 0; p < P; p++) {
+#pragma unroll
+                    for (int b = 0; b < NB; b++) {
+                        if ((mask >> b) & 1u) {
+                            const float g = ares_warp_sum(acc[2 * p][b]);
+                            const float u = ares_warp_sum(acc[2 * p + 1][b]);
+                            if (lane == 0) {
+                                hidden[b][warp * VALUES + v + p] = ares_silu(g) * u;
+                            }
                         }
                     }
                 }
@@ -403,12 +430,11 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     }
     __syncthreads();
 
-    // Warp w quantizes the block's 32 values of rows w, w + WARPS, ...
-#pragma unroll
-    for (uint32_t row = warp; row < ARES_MAX_BATCH; row += WARPS) {
-        if (((mask >> row) & 1u) && tile * 32 + lane < n_ff) {
+    if constexpr (WARPS == ARES_MAX_BATCH) {
+        // Warp b quantizes the block's 32 values of row b.
+        if (((mask >> warp) & 1u) && tile * 32 + lane < n_ff) {
             // An expert that never arrived poisons the rows that wanted it.
-            const float v = slot >= 0 ? hidden[row][lane] : __int_as_float(0x7fc00000);
+            const float v = slot >= 0 ? hidden[warp][lane] : __int_as_float(0x7fc00000);
             float amax = fabsf(v);
             for (int offset = 16; offset > 0; offset >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
@@ -416,10 +442,32 @@ static __device__ __forceinline__ void ares_expert_gate_up(
             const float d = amax / 127.0f;
             const float code = amax > 0.0f ? roundf(v / d) : 0.0f;
             const float sum_codes = ares_warp_sum(code);
-            const size_t pair = first_pair + ares_pair_of_row(mask, row);
+            const size_t pair = first_pair + ares_pair_of_row(mask, warp);
             hq[pair * n_ff + tile * 32 + ares_hidden_position(lane, order)] = static_cast<int8_t>(code);
             if (lane == 0) {
                 hds[pair * (n_ff >> 5) + tile] = make_float2(d, d * sum_codes);
+            }
+        }
+    } else {
+        // In a shape of fewer warps, warp w quantizes rows w, w + WARPS, ...
+        static_assert(ARES_MAX_BATCH % WARPS == 0, "a warp quantizes whole rows");
+#pragma unroll
+        for (uint32_t r = 0; r < ARES_MAX_BATCH / WARPS; r++) {
+            const uint32_t row = warp + r * WARPS;
+            if (((mask >> row) & 1u) && tile * 32 + lane < n_ff) {
+                const float v = slot >= 0 ? hidden[row][lane] : __int_as_float(0x7fc00000);
+                float amax = fabsf(v);
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+                }
+                const float d = amax / 127.0f;
+                const float code = amax > 0.0f ? roundf(v / d) : 0.0f;
+                const float sum_codes = ares_warp_sum(code);
+                const size_t pair = first_pair + ares_pair_of_row(mask, row);
+                hq[pair * n_ff + tile * 32 + ares_hidden_position(lane, order)] = static_cast<int8_t>(code);
+                if (lane == 0) {
+                    hds[pair * (n_ff >> 5) + tile] = make_float2(d, d * sum_codes);
+                }
             }
         }
     }
