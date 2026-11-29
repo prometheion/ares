@@ -166,6 +166,31 @@ impl Against {
     }
 }
 
+/// Which rows of a chat predict a token of the assistant's turns: from the
+/// first token after `<|im_start|>assistant` to its `<|im_end|>`.
+fn assistant_rows(ids: &[u32], encode: &dyn Fn(&str) -> Vec<u32>) -> Vec<bool> {
+    let start = encode("<|im_start|>assistant");
+    let end = encode("<|im_end|>");
+    let mut rows = vec![false; ids.len()];
+    let (mut inside, mut j) = (false, 0);
+    while j < ids.len() {
+        if !inside && ids[j..].starts_with(&start) {
+            inside = true;
+            j += start.len();
+            continue;
+        }
+        if inside {
+            // Row j - 1 predicts token j.
+            rows[j - 1] = true;
+            if ids[j..].starts_with(&end) {
+                inside = false;
+            }
+        }
+        j += 1;
+    }
+    rows
+}
+
 /// The files of `dir` that end in `extension`, by name.
 fn files(dir: &Path, extension: &str) -> Vec<std::path::PathBuf> {
     let mut found: Vec<_> = std::fs::read_dir(dir)
@@ -184,6 +209,9 @@ pub fn run(session: &mut Session, dir: &Path, out: &Path, against: Option<&Path>
     let encode = |path: &Path| {
         let text = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         tokenizer.encode(&text, EncodeOptions { add_special: true, parse_special: true })
+    };
+    let encode_special = |text: &str| {
+        tokenizer.encode(text.as_bytes(), EncodeOptions { add_special: false, parse_special: true })
     };
     let chunk = args.quality_rows as usize;
     let mut all = Against::default();
@@ -244,16 +272,22 @@ pub fn run(session: &mut Session, dir: &Path, out: &Path, against: Option<&Path>
         if let Some(reference) = &reference {
             let mut text = Against::default();
             let mut last = Against::default();
+            let mut turns = Against::default();
             let quarter = rows.len() * 3 / 4;
+            let assistant = assistant_rows(&ids, &encode_special);
             for (i, (ours, theirs)) in rows.iter().zip(reference).enumerate() {
                 text.add(ours, &logits[i], theirs);
                 all.add(ours, &logits[i], theirs);
                 if i >= quarter {
                     last.add(ours, &logits[i], theirs);
                 }
+                if assistant[i] {
+                    turns.add(ours, &logits[i], theirs);
+                }
             }
             text.report(&name);
             last.report(&format!("{name}, last quarter"));
+            turns.report(&format!("{name}, the assistant's turns"));
         }
     }
     if against.is_some() {
