@@ -398,3 +398,80 @@ UD-Q5_K_XL's) gains in a kernel of Q2_0's layout at 8 rows (the micro bench: 458
 RTX 3060, 304 -> 284 on the RTX 4070; from 1 % slower to 5 % faster at 1 to 4 rows), and Q5_1 on the
 RTX 3060 (43.4 -> 40.9 at one row, 426 -> 324 at eight) but not on the RTX 4070 (28.6 -> 30.1 at one
 row): a choice per device that is not built.
+
+## Lever 1, the rest (2026-11-29, #18)
+
+What changed (`kernels.md`, "Experts in every weight type", *Measured per device*): the router
+ranks only the experts that can be picked and takes a warp per expert for its logits (the same
+picks and logits, bit for bit); gate and up of IQ2_S, Q4_K and Q5_K have a second shape (4 warps
+of 8 values, at one row held to 64 registers), down of Q5_1 and Q8_0 a kernel in rows; which of
+them runs is measured when a part opens, on 8 of the model's experts, per number of rows for gate
+and up (up to 4 rows), once for all numbers of rows for down.
+
+**The probe, and what it measured wrong first.** Three earlier probes chose against the layer:
+rows that shared half their experts and too few slots (a step of 8 rows read 21 to 45 experts,
+many twice: down in rows looked 25 % faster at 8 rows and was slower), random weights (IQ2_S
+decodes at another speed on them), and the L2 cache (the two kernels took turns over the same
+40 MB of slots on a 32 MB cache; the bench's 4 copies of one row's experts are 60 MB). The probe
+now reads its steps from memory as a model does (each timed run after twice the L2 cache's bytes
+are written, a group's experts scattered over the slots, bursts of 12 layers), and
+`expert_layer_bench` prints every form on copies of the layer's experts that span four times the
+L2 cache. At 8 rows the second shape's kernel (115 registers) ran 4 % faster than the first over
+192 MB of slots and 8 % slower over 384 MB, the first shape the same over both; a model's slots
+span gigabytes, so the second shape is not offered at 8 rows.
+
+**The layer on the RTX 4060 Ti** (`expert_layer_bench`, main ae4c72b7 and 01b7814f in turn, 2 runs
+each for IQ2_XS and 1 for UD-Q4_K_XL, loads 1.39 to 1.47 at the start; UD-Q5_K_XL's Q6_K layer
+from the run of a4e56fcf, whose kernels and choice for it are the same, loads 1.23 to 1.44;
+microseconds of a layer's experts, median; the forms are the bench's cold copies):
+
+| Layer | rows | main | branch | change | the choice |
+| --- | ---: | ---: | ---: | ---: | --- |
+| IQ2_S / Q2_0 | 1 | 62.5 | 62.2 | -0.6 % | first (second 58.5 against 62.3 in the forms; the probe saw them equal) |
+| | 2 | 116.8 | 116.7 | -0.1 % | first (second 110.2 against 116.5; the probe saw it 1.8 % faster, under its margin) |
+| | 4 | 196.1 | 185.6 | -5.4 % | second |
+| | 8 | 361.3 | 361.9 | +0.2 % | first (runs 360.0 to 362.6 and 360.8 to 362.9) |
+| | 8, the same 10 experts | 112.1 | 112.5 | +0.4 % | first |
+| IQ2_XXS / Q2_0 | 1 / 2 / 4 / 8 | 56.2 / 94.8 / 187.9 / 374.8 | 56.3 / 95.0 / 188.4 / 376.1 | +0.2 to +0.3 % | no choice: main's SASS |
+| IQ1_M / Q2_0 | 1 / 2 / 4 / 8 | 54.8 / 107.1 / 209.4 / 362.0 | 54.8 / 107.2 / 209.9 / 363.5 | 0 to +0.4 % | no choice: main's SASS |
+| Q4_K / Q5_1 | 1 | 122.8 | 117.6 | -4.2 % | down in rows |
+| | 2 | 243.7 | 231.7 | -4.9 % | |
+| | 4 | 401.3 | 392.2 | -2.3 % | |
+| | 8 | 733.6 | 737.1 | +0.5 % | (the forms: 737.8 against 737.0) |
+| | 8, the same 10 | 164.6 | 147.3 | -10.5 % | |
+| Q5_K / Q8_0 | 1 / 2 / 4 / 8 | 152.3 / 312.3 / 596.7 / 1051.0 | 151.5 / 299.0 / 595.6 / 1055.3 | -0.5 / -4.3 / -0.2 / +0.4 % | down in rows |
+| | 8, the same 10 | 172.1 | 167.0 | -3.0 % | |
+| Q6_K / Q8_0 | 1 / 2 / 4 / 8 | 168.8 / 344.4 / 662.5 / 1165.4 | 168.0 / 331.6 / 666.8 / 1170.9 | -0.5 / -3.7 / +0.6 / +0.5 % | down in rows |
+
+The gate and up and down kernels of IQ2_XXS and IQ1_M compile to main's SASS (all 236 of main's
+gate and up and down kernels compared with cuobjdump, sm_86); their 0.2 to 0.4 % are what the
+branch's bench process does before those layers (the probe's and the forms' allocations), not a
+kernel. Down in rows is one kernel for every number of rows (a row keeps its bits alone and in a
+batch), so at 8 rows of Q5_1 and Q8_0 it costs 0.4 to 0.5 % for 2 to 10 % at 1 to 4 rows and
+with shared experts: the probe takes it within 1 % of the template's at one number of rows.
+
+The router of a layer: 22.6 -> 12.6 us at one row and 33.6 -> 26.0 at eight on the RTX 4060 Ti
+(the bench's router weights stay in its L2 cache, so this is the selection and the launch shape);
+48 layers of blk.0 with the router, enqueued whole: 4.20 to 4.26 -> 3.59 ms at one row, 19.18 to
+19.20 -> 18.74 to 18.86 at eight; UD-Q4_K_XL 7.45 -> 6.71 and 37.02 -> 36.82.
+
+**Decode, RTX 4060 Ti, UD-Q4_K_XL** (`qwen4exp_run --devices 0 --decode-at 1000 --breakdown
+--windows 1,8`, main and 10a088d3 in turn, 2 pairs each; every run started below a 1-minute
+load of 1.5, 1.30 to 1.47; 10a088d3 makes the same choices for these types as the final tree but
+for a second shape of Q4_K at 2 rows that its forms have equal; ms per step):
+
+| `--ram-gib` | | decode at 1000 | RAM or CPU misses only (median) | window of 1 | window of 8 | the device's experts at 8 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 40 | main | 45.10, 45.96 | 40.36, 40.24 | 47.55, 48.73 | 128.09, 132.46 | 73.58, 75.93 |
+| | branch | 44.35, 46.23 | 38.40, 39.88 | 45.88, 44.75 | 124.19, 124.47 | 69.49, 69.97 |
+| 16 | main | 83.87, 76.73 | | 88.80, 82.22 | 284.33, 266.61 | 247.00, 217.24 |
+| | branch | 75.37, 82.55 | | 85.16, 78.25 | 270.21, 265.15 | 216.96, 207.23 |
+
+Most steps wait for the CPU's share of 150 to 190 misses a step; where they do not, a step is
+about 1 ms (2 to 5 %) faster, and windows of 8 rows 3 to 6 %. Open: 4.1 -> 4.4 to 4.9 s at 40 GiB,
+2.2 -> 2.5 to 2.6 s at 16 GiB (main's first run of each was from a cold page cache: 8.4 and 7.0 s):
+10a088d3's probe of the file's three shapes, 70 to 100 ms each, and the 24 experts it reads.
+Close: 0.50 and 0.39 s, unchanged. In the final tree the probe takes longer (bursts of 12 layers,
+the L2 cache written before each timed run): 67 ms for IQ2_XS's one probed shape, 150 and 195 ms
+for UD-Q4_K_XL's Q4_K / Q5_1 and Q5_K / Q8_0 (`expert_layer_bench`, RTX 4060 Ti), so about half a
+second more at the open of a UD file with three probed shapes; not measured in a decode run.

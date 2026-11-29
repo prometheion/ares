@@ -768,18 +768,24 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
 - *Measured per device* (`ExpertKernels::measure`, `src/experts/measure.rs`). Two choices
   depend on the card: gate and up of the plain form have a second shape (4 warps a block of
   32 values, each 8 of them two at a time, against 8 warps of 4 one after the other; the same
-  bits), and down of Q5_1 and Q8_0 (the UD files) a kernel in rows (`ares_expert_down_rows`: a
-  warp takes 4 output rows whole, so no lane idles in a row of 20 blocks; another order of the
-  sums than the template's kernel). When a part of a model opens, a probe times both on random
-  weights of each expert shape of its layers that has two, for steps of 1, 2, 4 and 8 rows that
-  pick experts as a model's do (a row shares a fifth of its experts with the next, so a step of
-  8 rows reads 66 experts at a top 10), in turn: gate and up take the faster shape for each
-  number of rows, down one kernel for all of them (so a row has the same bits alone and in a
-  batch), the kernel in rows only when it is slower at no number of rows; the other kernel only
-  when it is 2 % faster. Once per device and shape in a process; the log says what was
-  measured. `expert_layer_bench` times every form on a layer's own experts beside the choice. The types with a
-  second shape are IQ2_S, Q4_K and Q5_K (`GATE_UP_SHAPED`), those with down in rows Q5_1 and
-  Q8_0 (`DOWN_IN_ROWS`).
+  bits; at one row, and at two for IQ2_S, held to 64 registers so that 8 blocks share a
+  multiprocessor), and down of Q5_1 and Q8_0 (the UD files) a kernel in rows
+  (`ares_expert_down_rows`: a warp takes 4 output rows whole, so no lane idles in a row of 20
+  blocks; another order of the sums than the template's kernel). When a part of a model opens,
+  a probe times both for each expert shape of its layers that has two, on the first 8 experts
+  of the first such layer in the file (how fast IQ2_S decodes depends on the codebook rows its
+  weights name), for steps of 1, 2, 4 and 8 rows that pick experts as a model's do (a row
+  shares a fifth of its experts with the next, so a step of 8 rows reads 66 experts at a top
+  10), each timed run after twice the L2 cache's bytes are written (a model's layers find no
+  experts of another layer there; a group's experts scattered over the slots), in turn: gate
+  and up take the faster shape for each number of rows up to 4 (at 8 the second shape's
+  kernel was faster or slower with how much memory the slots span, which a probe cannot show
+  for a model's gigabytes of slots), down one kernel for all of them (so a row has the same bits alone and in a batch),
+  the kernel in rows only when it is slower at no number of rows beyond the probe's noise
+  (1 %); the other kernel only when it is 2 % faster. Once per device and shape in a process;
+  the log says what was measured. `expert_layer_bench` times every form on a layer's own
+  experts beside the choice. The types with a second shape are IQ2_S, Q4_K and Q5_K
+  (`GATE_UP_SHAPED`), those with down in rows Q5_1 and Q8_0 (`DOWN_IN_ROWS`).
 - *Many-row kernels.* IQ2_S, IQ2_XXS, IQ1_M and IQ1_S as gate and up and Q2_0 as down have a
   decoder written for these kernels. Every other type and role goes through an adapter
   (`expertrows_mm.cuh`) that makes a gate and up or a down decoder of the item decoder of the
