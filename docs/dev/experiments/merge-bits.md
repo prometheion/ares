@@ -215,3 +215,6 @@ to 5 % of prompts would come at 1.4e-4 to 6.8e-4 nats a token of KL on prose and
 
 The three forms stay in the kernels as tools of the tests (`Options::wire`, `qwen35_run
 --wire`), so that the question can be measured again on other cards or links without new code.
+The server's path is unchanged: the same f16 kernels' work, the same buffers in VRAM (a lane's
+parcels are sized by the form in use) and the same load. An 8-bit form would shrink the
+exchange buffers by 44 % (a few MiB on each card at 512 rows) and change no load time.
