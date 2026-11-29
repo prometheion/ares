@@ -2348,7 +2348,7 @@ impl Part {
         result
     }
 
-    /// Whether steps of few rows run their blocks as CUDA graphs ([`Part::enqueue_blocks`]):
+    /// Whether steps of few rows run their blocks as CUDA graphs (`Part::enqueue_blocks`):
     /// on unless a test compares them with the launches.
     pub fn set_graphs(&mut self, on: bool) {
         self.use_graphs = on;
