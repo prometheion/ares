@@ -48,7 +48,7 @@ pub mod vram;
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
-    FAR_ENTRY, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
+    FAR_ENTRY, MIN_HEAD_DIM, Plan, PlanBuffers, PlanConfig, PlanLayout, Planner,
 };
 pub use device::{
     BUILT_CLASSES, Device, DeviceInfo, MemInfo, PciAddress, Wait, device_count, devices,

@@ -1059,7 +1059,7 @@ the bytes `ares_quant::kvhead` stores). Formats without a mean (`f16`,
 first tile and the newest tiles are exact entries, and a full tile is
 converted with its mean when the policy says so. One kernel template serves
 all 36 pairs of K and V formats (a switch per chunk), in shapes for up to 8,
-16, 48 and 64 query vectors, over dense windows and over lists of ranges,
+16, 48, 64 and 96 query vectors, over dense windows and over lists of ranges,
 for several sequences in a step; the rows of a prompt have a kernel of their
 own of up to 128 vectors (below). A planner cuts a step into items of one
 block each, and their results are merged as log-sum-exp states, so a head
@@ -1081,13 +1081,14 @@ for these rows each is fixed by the row alone:
   budget of blocks (three per multiprocessor, by the KV heads of the device,
   at most 64 pieces), cut over the entries the row reads. Rows of a window
   that read the same entries have the same pieces and share their items, so
-  the cells are read once for all of them; a window that begins a new entry
+  the cells are read once for all of them while their vectors fit a decode
+  shape (48, or 96 with wide windows, below); a window that begins a new entry
   is two tiles of rows in that step. Other sequences change nothing, and
   such rows read no prefix together with other sequences.
-- The kernel is the tensor-core kernel in its decode shapes (8, 16 and 48
-  vectors), for one row as for eight: a vector has the same arithmetic in
-  each of them, whatever shares the item, and the cells past a row's own are
-  masked to exact zeros. The direct kernel, which is faster for one row over
+- The kernel is the tensor-core kernel in its decode shapes (8, 16, 48 and
+  the paired 96 vectors), for one row as for eight: a vector has the same
+  arithmetic in each of them, whatever shares the item, and the cells past a
+  row's own are masked to exact zeros. The direct kernel, which is faster for one row over
   quantized K and V, is not taken for these rows: a window of rows has no
   kernel with its arithmetic that reads the cells once (its work is per
   vector, eight rows would cost it eight times one). It still serves the rows
@@ -1096,6 +1097,35 @@ for these rows each is fixed by the row alone:
 - The entries are the caller's: with `q7` to `q4` the rows of a window past
   the position at which a tile leaves the newest cells read it converted (see
   "Where the tile formats keep their exact cells").
+
+*Wide windows* (`AttnShape::Decode96`, `PlanConfig::wide_windows`, 2026-11-30, issue #14).
+Without them a window of 9 to 16 rows of 6 query heads is two items of the 48 shape over the
+same pieces, and so reads and decodes every cell twice (at 32 768 cells a step of 9 rows of
+the 27B cost 11.4 ms more than one of 8, `experiments/kernel-profile.md`). One block of 96
+vectors does not fit: the decode shapes give a vector two cell groups (the warps of group 0
+take cells 0 to 15 of every chunk of 32, those of group 1 cells 16 to 31, each with its own
+softmax state, merged at the end), and at a head size of 256 the accumulators of both groups
+of 96 vectors are 192 KiB, three quarters of a multiprocessor's registers (the 48 shape uses
+255 registers a thread already), besides 132 KB of shared memory. The paired shape is two
+blocks per item, block `blockIdx.x & 1` one cell group: six warps that share the 96 vectors
+(16 each, as in the 48 shape) and two that load and decode, over the 16 cells of its group of
+every chunk, so the item reads its cells once. The first block to finish publishes its state
+(the accumulator into the item's own output rows, the maximum and sum into a record of the
+plan's state slots, `Plan::pair_slot`); the second waits for it (an atomic counter per item,
+zeroed by the launch; it waits only for a block that is running) and merges the two as the
+other decode shapes merge their groups in the block (`attn_merge_halves`, `attn_merge_value`,
+whose roundings are written out so that no contraction of the compiler can make them differ).
+With an `f16` side (chunks of 16 cells) group 1 has no cells, and its block leaves at once. A
+vector has the bits it has in the other decode shapes, so a row of a wide window has the bits
+it has alone (`a_row_of_a_window_has_the_bits_it_has_alone`, and
+`a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit` for every pair of
+formats at both head sizes). A block has 92 KB of shared memory at a head size of 256 (the
+queries, tiles of 16 cells, one raw stage a side, so its helpers issue the next chunk once the
+decode is done) and the registers of the 48 shape (254 a thread, no spills). Its warps whose
+vectors are all past the item's skip the products (9 rows of 6 heads leave two of six idle).
+Only rows alone take it; the rows of a prompt keep the prompt kernel. It is off until its A/B
+against two items of the 48 shape (`attention_bench --windows`). Its records are 772 bytes an
+item, about 0.1 MB of a step's state slots on a device of the 27B.
 
 *Rows of a prompt* (`AttnShape::Prompt128`, `kernels/attn_prompt.cuh`, 2026-11-23). A prompt's
 rows are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per KV head,

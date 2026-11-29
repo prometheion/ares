@@ -1185,9 +1185,10 @@ fn own_heads(geo: &CacheGeometry, rows: &[f32], n: usize) -> Vec<u32> {
 /// A row of a window planned with [`Planner::window`] has, bit for bit, the
 /// output it has as the only row of a step: for every pair of formats, for
 /// windows of one tile of vectors and of several, for a window that begins a
-/// new entry (where the pieces of a row change), and with as few pieces as
-/// make a piece span several entries. Drafts rely on this: what a window
-/// holds besides a row must not change the row.
+/// new entry (where the pieces of a row change), with as few pieces as make a
+/// piece span several entries, and with wide windows (16 of the rows in one item
+/// of the paired shape). Drafts rely on this: what a window holds besides a row
+/// must not change the row.
 #[test]
 fn a_row_of_a_window_has_the_bits_it_has_alone() {
     let Some(devices) = gpus() else { return };
@@ -1223,6 +1224,10 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
                         for cfg in [
                             PlanConfig::for_multiprocessors(sm),
                             PlanConfig { target_blocks: 8, ..PlanConfig::for_multiprocessors(sm) },
+                            PlanConfig {
+                                wide_windows: true,
+                                ..PlanConfig::for_multiprocessors(sm)
+                            },
                         ] {
                             let q: Vec<f32> =
                                 (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
@@ -1262,9 +1267,10 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
                                     own_heads(&geo, &together[range], 1),
                                     own_heads(&geo, &alone, 1),
                                     "{} {k}/{v} d {d}: row {r} of the {rows} rows at {pos0}, \
-                                     {} blocks",
+                                     {} blocks, wide windows {}",
                                     device.info().name,
-                                    cfg.target_blocks
+                                    cfg.target_blocks,
+                                    cfg.wide_windows
                                 );
                                 compared += 1;
                             }
@@ -1274,6 +1280,152 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
             }
         }
         println!("{}: {compared} rows of windows equal the rows alone", device.info().name);
+    }
+}
+
+/// The error of the rows `pos0..pos0 + rows` of one sequence (`got`, `[row][q_heads][D]`)
+/// against `KvHead::attend` with the gate, as `attend_many_q` measures it: every `stride`-th
+/// row and the last.
+#[allow(clippy::too_many_arguments)]
+fn window_error(
+    geo: &CacheGeometry,
+    seq: &DevSeq,
+    q: &[f32],
+    gate: &[f32],
+    got: &[f32],
+    pos0: usize,
+    rows: usize,
+    stride: usize,
+) -> Error {
+    let (g, d) = (geo.q_per_kv as usize, geo.head_dim as usize);
+    let q_total = geo.kv_total as usize * g;
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut worst = Error::default();
+    for row in (0..rows).filter(|r| r % stride.max(1) == 0 || *r + 1 == rows) {
+        let visible: Vec<std::ops::Range<usize>> = std::iter::once(0..pos0 + row + 1).collect();
+        for kvh in 0..geo.kv_heads as usize {
+            for gi in 0..g {
+                let at = (row * q_total + (geo.first_kv_head as usize + kvh) * g + gi) * d;
+                let reference = seq.heads[kvh].attend(&q[at..at + d], scale, &visible).unwrap();
+                let want: Vec<f64> = reference
+                    .output
+                    .iter()
+                    .zip(&gate[at..at + d])
+                    .map(|(x, gt)| f64::from(*x) / (1.0 + (-f64::from(*gt)).exp()))
+                    .collect();
+                let big = want.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
+                let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
+                let (mut max, mut sq) = (0.0f64, 0.0f64);
+                for (w, k) in want.iter().zip(&got[at..at + d]) {
+                    let diff = (w - f64::from(*k)).abs();
+                    max = max.max(diff);
+                    sq += diff * diff;
+                }
+                worst = worst
+                    .worse(Error { max_rel: max / big, rms_rel: (sq / d as f64).sqrt() / rms });
+            }
+        }
+    }
+    worst
+}
+
+/// A window of more than 48 vectors with wide windows ([`PlanConfig::wide_windows`]) runs on
+/// the paired shape, two blocks per item that each read one cell group: its rows equal the
+/// reference, and have bit for bit the outputs of the same window cut into items of up to 48
+/// vectors (whose rows have the bits they have alone, the test above). For every pair of
+/// formats at a head size of 256 with 6 query heads per KV head (9 to 16 rows) and at 128
+/// with 4 (13 to 24 rows): in the entry that is still filling, across the entry that
+/// begins at 1536 (a tile of the paired shape next to one of the narrow ones), and with as
+/// few pieces as make a piece span several entries. Pairs with an `f16` side read chunks of
+/// 16 cells, so the second cell group has none and its block leaves the merge to the first.
+#[test]
+fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x96);
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let sm = device.info().multiprocessors;
+        let (mut worst, mut bad, mut compared) = (Error::default(), Vec::new(), 0usize);
+        for k in KvFormat::ALL {
+            for v in KvFormat::ALL {
+                for d in [256usize, 128] {
+                    let mut geo = test_geometry(k, v, d);
+                    if d == 128 {
+                        geo.q_per_kv = 4;
+                    }
+                    // 1580 cells: with a tile mean the first tile and the newest are exact.
+                    let case = Case { k, v, d, hist: 1500, rows: 80 };
+                    let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+                    let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
+                    // (first position, rows): more than 48 vectors inside the entry that
+                    // begins at 1536, and a window across it.
+                    let windows: &[(usize, usize)] = if geo.q_per_kv == 6 {
+                        &[(1540, 9), (1541, 12), (1542, 16), (1530, 16)]
+                    } else {
+                        &[(1540, 13), (1536, 24), (1525, 24)]
+                    };
+                    for &(pos0, rows) in windows {
+                        for (c, cfg) in [
+                            PlanConfig::for_multiprocessors(sm),
+                            PlanConfig { target_blocks: 8, ..PlanConfig::for_multiprocessors(sm) },
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let q: Vec<f32> =
+                                (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+                            let gate: Vec<f32> =
+                                (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+                            let run = |cfg: PlanConfig| {
+                                attend_planned(
+                                    &kernels,
+                                    &stream,
+                                    &geo,
+                                    &pools,
+                                    &seq.table,
+                                    cfg,
+                                    rows,
+                                    &q,
+                                    &gate,
+                                    |p| p.window(0, &seq.table, 0, rows as u32, pos0 as u32, None),
+                                )
+                            };
+                            let wide = run(PlanConfig { wide_windows: true, ..cfg });
+                            let narrow = run(cfg);
+                            assert!(own_heads(&geo, &wide, rows).iter().any(|x| *x != 0));
+                            assert_eq!(
+                                own_heads(&geo, &wide, rows),
+                                own_heads(&geo, &narrow, rows),
+                                "{} {k}/{v} d {d}: {rows} rows at {pos0}, {} blocks",
+                                device.info().name,
+                                cfg.target_blocks
+                            );
+                            compared += rows;
+                            // The reference once per window (the pieces do not change it).
+                            if c == 0 {
+                                let err = window_error(&geo, &seq, &q, &gate, &wide, pos0, rows, 1);
+                                if err.max_rel >= 8e-3 {
+                                    bad.push(format!(
+                                        "{k}/{v} d {d} {rows} rows at {pos0}: {:.2e}",
+                                        err.max_rel
+                                    ));
+                                }
+                                worst = worst.worse(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "{}: {compared} rows of wide windows equal the narrow shapes; against the reference \
+             max {:.2e}, rms {:.2e}",
+            device.info().name,
+            worst.max_rel,
+            worst.rms_rel
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }
 

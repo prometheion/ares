@@ -5,8 +5,8 @@
 //! An item is one thread block of an attention kernel:
 //!
 //! - some rows of one sequence (the query heads of one KV head of these rows
-//!   are the vectors of the product: `rows * q_per_kv` of them, at most 8, 16, 48
-//!   or 64 by [`AttnShape`]),
+//!   are the vectors of the product: `rows * q_per_kv` of them, at most 8, 16, 48,
+//!   64, 96 or 128 by [`AttnShape`]),
 //! - a list of ranges of cells (one range for dense attention),
 //! - all of them in entries of one kind, exact or converted, so that a piece has
 //!   one domain (rotated or not) and its formats are known to the kernel.
@@ -29,7 +29,9 @@
 //! tensor-core kernel in its decode shapes for one row and for several (a
 //! vector has the same arithmetic in each of them, whatever shares the item);
 //! and the entries, which the caller names per window. Rows whose pieces are
-//! the same share their items, so the cells are still read once per window.
+//! the same share their items, so the cells are still read once per window:
+//! up to 48 vectors in one item, and with [`PlanConfig::wide_windows`] up to 96 in
+//! one item of the paired shape ([`AttnShape::Decode96`]).
 
 use std::ops::Range;
 
@@ -41,6 +43,8 @@ pub const ITEM_FINAL: u32 = 4;
 /// The item runs on the tensor-core kernels whatever its vectors and formats.
 pub const ITEM_TENSOR: u32 = 8;
 const CONVERTED_BIT: u32 = 0x8000_0000;
+/// The smallest head size the kernels are built for (`kernels/attention.cu`).
+pub const MIN_HEAD_DIM: u32 = 128;
 
 /// One block of work, as the kernels read it (48 bytes).
 #[repr(C)]
@@ -117,15 +121,26 @@ pub enum AttnShape {
     /// Up to 128 vectors over one range of cells that starts at a multiple of 32, for the rows
     /// of a prompt: 8 warps of 16 vectors, 32 cells per chunk (`kernels/attn_prompt.cuh`).
     Prompt128,
+    /// Up to 96 vectors (16 rows of 6 heads) of the rows of a window
+    /// ([`PlanConfig::wide_windows`]), the paired decode shape: two blocks per item, one per
+    /// cell group of the decode shapes, each with six warps that share the vectors and two
+    /// that load and decode, over the 16 cells of its group of every chunk. The item reads
+    /// its cells once where two items of [`AttnShape::Decode48`] read them twice, and a vector
+    /// has the same arithmetic as in the other decode shapes: the blocks merge their states
+    /// as those shapes merge their cell groups. Last in [`AttnShape::ALL`], and never the
+    /// shape of [`AttnShape::for_vecs`]: the planner gives it to windows only, with its
+    /// records in the plan's state slots ([`Plan::pair_slot`]).
+    Decode96,
 }
 
 impl AttnShape {
-    pub const ALL: [AttnShape; 5] = [
+    pub const ALL: [AttnShape; 6] = [
         AttnShape::Decode8,
         AttnShape::Decode16,
         AttnShape::Decode48,
         AttnShape::Wide64,
         AttnShape::Prompt128,
+        AttnShape::Decode96,
     ];
 
     pub const fn max_vecs(self) -> u32 {
@@ -135,10 +150,17 @@ impl AttnShape {
             AttnShape::Decode48 => 48,
             AttnShape::Wide64 => 64,
             AttnShape::Prompt128 => 128,
+            AttnShape::Decode96 => 96,
         }
     }
 
-    /// The smallest shape that holds `vecs` vectors.
+    /// Whether an item takes two blocks, one per cell group ([`AttnShape::Decode96`]).
+    pub const fn paired(self) -> bool {
+        matches!(self, AttnShape::Decode96)
+    }
+
+    /// The smallest shape that holds `vecs` vectors (of up to 128; never the paired shape,
+    /// which only the planner gives to windows).
     pub fn for_vecs(vecs: u32) -> AttnShape {
         AttnShape::ALL
             .into_iter()
@@ -155,12 +177,14 @@ impl AttnShape {
             AttnShape::Decode48 => (3, 2, 32, 2, 2),
             AttnShape::Wide64 => (4, 1, 16, 4, 0),
             AttnShape::Prompt128 => (8, 1, 32, 0, 0),
+            AttnShape::Decode96 => (6, 2, 32, 2, 2),
         }
     }
 
+    /// Threads of a block: of a paired shape's block, of one cell group.
     pub const fn threads(self) -> u32 {
         let (mt, cg, _, xw, _) = self.layout();
-        32 * (mt * cg + xw)
+        if self.paired() { 32 * (mt + xw) } else { 32 * (mt * cg + xw) }
     }
 
     pub fn kernel_name(self, head_dim: u32) -> String {
@@ -170,12 +194,14 @@ impl AttnShape {
             AttnShape::Decode48 => "s48",
             AttnShape::Wide64 => "w64",
             AttnShape::Prompt128 => "p128",
+            AttnShape::Decode96 => "s96",
         };
         format!("ares_attn_d{head_dim}_{suffix}")
     }
 
     /// Bytes of shared memory per raw stage and side: the larger of a chunk of
-    /// q8 rows and 16 rows of f16.
+    /// q8 rows and 16 rows of f16. It sets the cells of a chunk in every shape (32, or 16 of
+    /// f16 rows); the paired shape's blocks keep one stage of 16 rows of f16 a side.
     pub const fn rawcap(self, head_dim: u32) -> u32 {
         let (_, _, chunk, _, _) = self.layout();
         let q8 = chunk * (head_dim / 32 * 34);
@@ -206,16 +232,28 @@ impl AttnShape {
             16 * mt
         };
         let me = if rows <= 16 { 32 } else { 4 };
-        (rows + 2 * chunk) * (head_dim + 8) * 2
-            + 4 * self.rawcap(head_dim)
+        // the paired block: tiles of its group's 16 cells, one raw stage of 16 f16 rows a
+        // side, and its own warps' staging of the weights
+        let (tile_rows, raw, mma_warps) = if self.paired() {
+            (16, 2 * 16 * 2 * head_dim, mt)
+        } else {
+            (chunk, 4 * self.rawcap(head_dim), mt * cg)
+        };
+        (rows + 2 * tile_rows) * (head_dim + 8) * 2
+            + raw
             + 3 * chunk * 3 * 4
             + 3 * (me + 1) * 4
             + rows * 4
             + rows * me * 4
             + 16
-            + mt * cg * nvw * 8 * 24 * 2
+            + mma_warps * nvw * 8 * 24 * 2
             + 64
     }
+
+    /// Bytes of the record each item of a paired shape keeps in the plan's state slots
+    /// ([`Plan::pair_slot`]): a counter, and the running maximum and sum of each vector
+    /// (`ATTN_PAIR_*` in `kernels/attn_kernel.cuh`).
+    pub const PAIR_RECORD_BYTES: u32 = 4 + 96 * 2 * 4;
 }
 
 /// How the planner cuts the work.
@@ -235,6 +273,11 @@ pub struct PlanConfig {
     /// multiprocessor (its registers fill one). The converted cells of a prompt's tiles of
     /// rows are cut into as many pieces as make the fewest, fullest waves of such blocks.
     pub prompt_blocks: u32,
+    /// Rows alone ([`Planner::window`]) share items of up to 96 vectors, the paired shape
+    /// ([`AttnShape::Decode96`]), instead of 48: a window of 9 to 16 rows of 6 heads reads
+    /// its cells once instead of twice, with the same bits. Off until its A/B against two
+    /// items of 48 vectors decides where it is faster.
+    pub wide_windows: bool,
 }
 
 impl PlanConfig {
@@ -245,7 +288,39 @@ impl PlanConfig {
             max_pieces: 64,
             min_shared_cells: 512,
             prompt_blocks: sm,
+            wide_windows: false,
         }
+    }
+
+    /// The most vectors of an item of rows alone: the widest decode shape the windows take.
+    fn window_vecs(&self) -> u32 {
+        if self.wide_windows {
+            AttnShape::Decode96.max_vecs()
+        } else {
+            AttnShape::Decode48.max_vecs()
+        }
+    }
+
+    /// The most state slots the records of the paired shape take in a plan
+    /// ([`Plan::pair_slot`]), for `kv_heads` KV heads of `q_per_kv` query heads each and at
+    /// most `alone` rows alone: a tile of rows alone takes the paired shape with more than
+    /// 48 vectors, so there are at most `alone / (48 / q_per_kv + 1)` such tiles, each of at
+    /// most the pieces of a row alone (the budget and, with a tile mean, two more runs of a
+    /// kind of entry) times the KV heads in items, a record each. A slot holds
+    /// `kv_heads * q_per_kv * head_dim` floats, and the kernels' head sizes are at least
+    /// [`MIN_HEAD_DIM`].
+    fn pair_slots_bound(&self, kv_heads: u32, q_per_kv: u32, alone: u32, mean: bool) -> u64 {
+        if !self.wide_windows {
+            return 0;
+        }
+        let g = u64::from(q_per_kv.max(1));
+        let narrow = u64::from(AttnShape::Decode48.max_vecs()) / g + 1;
+        let tiles = u64::from(alone) / narrow;
+        let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
+        let pieces = budget.min(u64::from(self.max_pieces)) + if mean { 2 } else { 0 };
+        let heads = u64::from(kv_heads.max(1));
+        let bytes = tiles * pieces * heads * u64::from(AttnShape::PAIR_RECORD_BYTES);
+        bytes.div_ceil(heads * g * u64::from(MIN_HEAD_DIM) * 4)
     }
 
     /// The most state slots ([`Plan::state_slots`]) a plan of [`Planner::finish`] takes for
@@ -255,7 +330,8 @@ impl PlanConfig {
     /// the formats keep exact and converted entries (a tile mean): a piece is of one kind,
     /// and a row reads the exact first tile, converted tiles and the exact newest ones.
     ///
-    /// A row with more than one piece takes a slot per piece. The rows of a prompt are cut
+    /// A row with more than one piece takes a slot per piece, and an item of the paired shape
+    /// a share of a slot for its record (`pair_slots_bound`). The rows of a prompt are cut
     /// into tiles of `per` rows (64 vectors of queries), and a tile gets pieces in proportion
     /// to its cells, at least one: over all tiles at most the budget (`target_blocks` over
     /// the heads) and one per tile. A tile whose cells are of two or three runs of kinds
@@ -280,7 +356,9 @@ impl PlanConfig {
         let (row_pieces, extra) = if mean { (5, 2) } else { (2, 0) };
         let prompts = per * (budget + 2 * u64::from(sequences)) + row_pieces * u64::from(rows);
         let alone_pieces = budget.min(u64::from(self.max_pieces)) + extra;
-        prompts + u64::from(alone) * alone_pieces
+        prompts
+            + u64::from(alone) * alone_pieces
+            + self.pair_slots_bound(kv_heads, q_per_kv, alone, mean)
     }
 
     /// The most state slots one row takes in a plan of [`Planner::finish`] when no sequence
@@ -390,10 +468,15 @@ pub struct Plan {
     pub state_slots: u32,
     /// Whether any row has more than one piece, so that the merge kernel runs.
     pub needs_merge: bool,
+    /// The first of the state slots that hold the records of the items of the paired shape
+    /// ([`AttnShape::PAIR_RECORD_BYTES`] each, in the slots' partial outputs: the counters of
+    /// the items in their order, then their maxima and sums), when the plan has such items.
+    pub pair_slot: u32,
 }
 
 impl Plan {
-    /// Bytes of state scratch the plan needs: partial outputs and their log sums.
+    /// Bytes of state scratch the plan needs: partial outputs and their log sums, and the
+    /// records of its paired items in slots of their own ([`Plan::pair_slot`]).
     pub fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
         let hq = u64::from(geo.kv_heads * geo.q_per_kv);
         u64::from(self.state_slots) * hq * (u64::from(geo.head_dim) + 1) * 4
@@ -725,8 +808,8 @@ impl Planner {
         for d in self.dense.iter().filter(|d| d.alone) {
             // Rows share a tile while they have the same pieces, which are a
             // function of the entries a row reads, and while their vectors fit
-            // the decode shapes of the kernel.
-            let per = (AttnShape::Decode48.max_vecs() / g).max(1);
+            // the decode shapes of the kernel (with wide windows the paired one).
+            let per = (self.cfg.window_vecs() / g).max(1);
             let mut r = 0;
             while r < d.n_rows {
                 let pos = d.pos0 + r;
@@ -799,7 +882,7 @@ impl Planner {
             );
             b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, None);
         }
-        let Builder { mut plan, groups, next_slot, .. } = b;
+        let Builder { mut plan, groups, mut next_slot, .. } = b;
         for (shape, mut items) in AttnShape::ALL.into_iter().zip(groups) {
             if items.is_empty() {
                 continue;
@@ -831,6 +914,19 @@ impl Planner {
                 }
             }
         }
+        // The records of the paired items take slots after every row's.
+        let paired: u32 = plan
+            .groups
+            .iter()
+            .filter(|(shape, _)| shape.paired())
+            .map(|(_, r)| r.len() as u32)
+            .sum();
+        if paired > 0 {
+            let slot_bytes = u64::from(h * g * geo.head_dim) * 4;
+            let bytes = u64::from(paired) * u64::from(AttnShape::PAIR_RECORD_BYTES);
+            plan.pair_slot = next_slot;
+            next_slot += bytes.div_ceil(slot_bytes) as u32;
+        }
         plan.state_slots = next_slot;
         plan.needs_merge = plan.rows.iter().any(|r| r.n_slots > 0);
         plan
@@ -841,7 +937,7 @@ struct Builder {
     g: u32,
     h: u32,
     plan: Plan,
-    groups: [Vec<AttnItem>; 5],
+    groups: [Vec<AttnItem>; 6],
     next_slot: u32,
 }
 
@@ -902,12 +998,16 @@ impl Builder {
             .iter()
             .position(|s| vecs <= s.max_vecs())
             .expect("at most 128 vectors per item");
+        let position = |s: AttnShape| AttnShape::ALL.iter().position(|a| *a == s).unwrap();
         for (slot, piece) in pieces.iter().enumerate() {
-            // More vectors than the decode shapes hold: the prompt kernel takes an item of
-            // one range that starts at a multiple of its chunk, the wide kernel any other.
+            // More vectors than the decode shapes hold: rows alone (a wide window) take the
+            // paired decode shape; otherwise the prompt kernel takes an item of one range that
+            // starts at a multiple of its chunk, the wide kernel any other.
             let prompt = piece.ranges.len() == 1 && piece.ranges[0].start.is_multiple_of(32);
             let shape = if vecs <= AttnShape::Decode48.max_vecs() {
                 shape
+            } else if alone.is_some() && vecs <= AttnShape::Decode96.max_vecs() {
+                position(AttnShape::Decode96)
             } else if prompt {
                 4
             } else {
@@ -1168,6 +1268,77 @@ mod tests {
         assert!(windows.clone().count() > 0 && windows.clone().all(|i| !i.direct()));
     }
 
+    /// With wide windows the rows of a window share items of the paired shape up to 96
+    /// vectors (16 rows of 6 heads) where they share their pieces, and every row still has
+    /// the pieces it has alone; without, they share items of up to 48 vectors. The records
+    /// of the paired items take the slots after the rows'.
+    #[test]
+    fn a_wide_window_is_one_item_of_the_paired_shape_where_its_rows_share_their_pieces() {
+        let geo = geometry();
+        let entries: Vec<u32> = (0..80u32)
+            .map(|e| if e == 0 || e >= 77 { 500 + e } else { e | CONVERTED_BIT })
+            .collect();
+        // 19 rows: 14 before the entry that begins at 9984, 5 in it.
+        let (pos0, n) = (9970u32, 19u32);
+        for wide in [false, true] {
+            let cfg = PlanConfig { wide_windows: wide, ..PlanConfig::for_multiprocessors(28) };
+            let mut planner = Planner::new(geo, cfg, n);
+            planner.window(0, &entries, 0, n, pos0, None);
+            let plan = planner.finish();
+            let want: Vec<Want> = (0..n).map(|i| window(0, pos0 + i)).collect();
+            check(&plan, &geo, &entries, &want);
+            for r in 0..n {
+                let mut planner = Planner::new(geo, cfg, 1);
+                planner.window(0, &entries, 0, 1, pos0 + r, None);
+                let alone = planner.finish();
+                assert_eq!(seen(&plan, r, pos0 + r), seen(&alone, 0, pos0 + r), "row {r}");
+            }
+            let rows_of = |row: u32| {
+                let item = plan.items.iter().find(|i| (i.row0..i.row0 + i.n_rows).contains(&row));
+                item.map(|i| i.n_rows)
+            };
+            let paired: Vec<&AttnItem> = plan
+                .groups
+                .iter()
+                .filter(|(s, _)| s.paired())
+                .flat_map(|(_, r)| &plan.items[r.clone()])
+                .collect();
+            let row_slots: u32 = plan.rows.iter().map(|r| r.n_slots).sum();
+            if wide {
+                assert_eq!((rows_of(0), rows_of(13), rows_of(14)), (Some(14), Some(14), Some(5)));
+                assert!(!paired.is_empty() && paired.iter().all(|i| i.n_rows == 14));
+                assert!(paired.iter().all(|i| !i.direct()));
+                // The records fit the slots after the rows'.
+                let slot_bytes = u64::from(geo.kv_heads * geo.q_per_kv * geo.head_dim) * 4;
+                let records = paired.len() as u64 * u64::from(AttnShape::PAIR_RECORD_BYTES);
+                assert_eq!(plan.pair_slot, row_slots);
+                assert_eq!(
+                    u64::from(plan.state_slots - plan.pair_slot),
+                    records.div_ceil(slot_bytes)
+                );
+            } else {
+                assert_eq!((rows_of(0), rows_of(8), rows_of(14)), (Some(8), Some(6), Some(5)));
+                assert!(paired.is_empty());
+                assert_eq!(plan.state_slots, row_slots);
+            }
+        }
+    }
+
+    /// Only rows alone take the paired shape: the rows of a prompt of more than 48 vectors
+    /// stay on the prompt kernel with wide windows.
+    #[test]
+    fn rows_that_are_not_alone_do_not_take_the_paired_shape() {
+        let geo = geometry();
+        let entries: Vec<u32> = (0..40u32).map(|e| e | CONVERTED_BIT).collect();
+        let cfg = PlanConfig { wide_windows: true, ..PlanConfig::for_multiprocessors(46) };
+        let mut planner = Planner::new(geo, cfg, 12);
+        planner.dense(0, &entries, 0, 12, 4000);
+        let plan = planner.finish();
+        check(&plan, &geo, &entries, &(0..12).map(|i| window(0, 4000 + i)).collect::<Vec<_>>());
+        assert!(plan.groups.iter().all(|(s, _)| *s == AttnShape::Prompt128));
+        assert_eq!(plan.pair_slot, 0);
+    }
+
     #[test]
     fn a_window_names_the_tile_it_reads_from_another_entry() {
         let geo = CacheGeometry { k: CacheFormat::Q4, v: CacheFormat::Q4, ..geometry() };
@@ -1286,7 +1457,7 @@ mod bound_tests {
             for (kv_heads, q_per_kv, sms) in
                 [(1, 6, 28), (3, 6, 28), (4, 6, 46), (2, 8, 34), (1, 4, 46)]
             {
-                for mean in [false, true] {
+                for (mean, wide) in [(false, false), (true, false), (false, true), (true, true)] {
                     let format = if mean { CacheFormat::Q5 } else { CacheFormat::Q8 };
                     let geo = CacheGeometry {
                         k: format,
@@ -1297,7 +1468,8 @@ mod bound_tests {
                         first_kv_head: 0,
                         q_per_kv,
                     };
-                    let cfg = PlanConfig::for_multiprocessors(sms);
+                    let cfg =
+                        PlanConfig { wide_windows: wide, ..PlanConfig::for_multiprocessors(sms) };
                     let bound = cfg.state_slots_bound(
                         kv_heads, q_per_kv, max_rows, alone_rows, sequences, mean,
                     );
@@ -1308,13 +1480,14 @@ mod bound_tests {
                     for _ in 0..1500 {
                         // 0: prompts; 1: prompts and rows alone; 2: rows alone.
                         let kind = random(3);
-                        let alone = if kind == 0 { 0 } else { 1 + random(alone_rows / 2) };
+                        // the rows the windows may take, kept free of prompts
+                        let alone = if kind == 0 { 0 } else { alone_rows };
                         let mut dense = Vec::new();
                         let mut row = 0;
                         let shared = random(2) == 1;
                         let prefix = 1 + random(prefixes);
                         for s in 0..if kind == 2 { 0 } else { 1 + random(sequences) } {
-                            let left = max_rows - 2 * alone - row;
+                            let left = max_rows - alone - row;
                             if left < 2 {
                                 break;
                             }
@@ -1336,9 +1509,17 @@ mod bound_tests {
                             dense.push((1000 * s, cells, row, n, pos0));
                             row += n;
                         }
+                        // Two windows of rows alone, of up to 15 rows and at most `alone_rows`
+                        // together (with wide windows a window of more than 48 vectors is
+                        // an item of the paired shape).
                         let mut windows = Vec::new();
+                        let mut alone_left = alone_rows;
                         for w in 0..if kind == 0 { 0 } else { 2 } {
-                            let n = 1 + random(alone_rows / 2);
+                            if alone_left == 0 {
+                                break;
+                            }
+                            let n = 1 + random(alone_left.min(alone_rows - 1));
+                            alone_left -= n;
                             let pos = 8 + random(apart);
                             let newest =
                                 pos.saturating_sub(ENTRY_CELLS) / ENTRY_CELLS * ENTRY_CELLS;
@@ -1379,9 +1560,9 @@ mod bound_tests {
                         worst_bytes = worst_bytes.max(plan.layout().bytes);
                     }
                     eprintln!(
-                        "{kv_heads} KV heads of {q_per_kv}, {sms} SMs, tile mean {mean}, sequences \
-                         from {apart} cells: worst {worst} of {bound} slots, {worst_bytes} of \
-                         {bytes_bound} bytes"
+                        "{kv_heads} KV heads of {q_per_kv}, {sms} SMs, tile mean {mean}, wide \
+                         windows {wide}, sequences from {apart} cells: worst {worst} of {bound} \
+                         slots, {worst_bytes} of {bytes_bound} bytes"
                     );
                     assert!(
                         u64::from(worst) <= bound,

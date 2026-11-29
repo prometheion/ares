@@ -214,6 +214,11 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
    vectors, as the 48 has three) would read them once, but as the kernel lays out its shared
    memory (the queries, two chunks of K and V and their raw stages) it needs about 132 KB at a
    head size of 256, where a block may have 99 KB: it needs the queries out of shared memory.
+   *Built 2026-11-30 (`kernel/attention-windows`, not measured yet): the registers bound it
+   before the shared memory does (the accumulators of a decode shape's two cell groups for 96
+   vectors are 192 KiB), so the shape is two blocks per item, one per cell group, that merge
+   their states across the blocks with the bits of the other decode shapes (`kernels.md`, "Wide
+   windows"). Off until its A/B.*
 4. **27B: the codebook i-quants in a device layout** (#18, the first lever). IQ3_S, IQ3_XXS,
    IQ2_S and IQ2_XS run on the decode kernels of the file's layout: 77 % of the RTX 3060's
    bandwidth at one row, and two launches of 8 rows above 8 (1.4 to 2.5 ms at one row, 5.3 to 8.2
