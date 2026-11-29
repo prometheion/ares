@@ -2598,8 +2598,13 @@ fn drafts_change_no_token_in_any_placement() {
             }
         }
         // Next to another sequence it does up to a near tie, with drafts as
-        // without: where two replies part, the reference has the two tokens
-        // within a hundredth of the spread of its logits.
+        // without: where two replies part, both tokens are near ties of the
+        // reference's most likely one at that row ([`is_near_best`] at
+        // [`LOGIT_ERROR`]). Both replies are the device's, but its logits are
+        // not the reference's: they differ by up to 0.13 relative RMS on this
+        // model (`qwen4exp_device`'s forward pass, main as the branch of #18), so
+        // a pair the reference has a tenth of the spread apart can be a tie on
+        // the device that a step of two rows breaks the other way.
         for (what, prompt, got, want) in [
             ("two sequences without drafts", &repeats, &plain_together.0, &plain),
             ("the other of two without drafts", &other, &plain_together.1, &plain_other),
@@ -2610,13 +2615,21 @@ fn drafts_change_no_token_in_any_placement() {
                 assert_eq!(got.len(), want.len(), "{placement:?}: {what}");
                 continue;
             };
-            let [a, b, largest, spread] = reference_gap(2, prompt, &want[..at], got[at], want[at]);
+            let logits = reference_logits(2, prompt, &want[..at]);
+            let (a, b) = (logits[got[at] as usize], logits[want[at] as usize]);
+            let largest = logits.iter().copied().fold(f32::MIN, f32::max);
+            let behind = behind_the_best(&logits, got[at]).max(behind_the_best(&logits, want[at]));
             eprintln!(
                 "RES {placement:?}: {what}: token {at} is {} and not {}: the reference has \
-                 their logits at {a} and {b}, the largest at {largest}, a spread of {spread}",
-                got[at], want[at]
+                 their logits at {a} and {b}, the largest at {largest}; {behind:.3} of the RMS \
+                 behind it, a near tie is up to {:.3}",
+                got[at],
+                want[at],
+                3.0 * LOGIT_ERROR + 1e-2,
             );
-            if (a - b).abs() > 0.01 * spread {
+            if !is_near_best(got[at], &logits, LOGIT_ERROR)
+                || !is_near_best(want[at], &logits, LOGIT_ERROR)
+            {
                 failures.push(format!("{placement:?}: {what}: token {at} is no near tie"));
             }
         }
@@ -2624,22 +2637,15 @@ fn drafts_change_no_token_in_any_placement() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// What the CPU reference says of the row behind `prompt` and `written`: the
-/// logits of the tokens `a` and `b`, the largest logit and the standard
-/// deviation of all of them.
-fn reference_gap(seed: u64, prompt: &[u32], written: &[u32], a: u32, b: u32) -> [f32; 4] {
+/// The CPU reference's logits of the row behind `prompt` and `written`.
+fn reference_logits(seed: u64, prompt: &[u32], written: &[u32]) -> Vec<f32> {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
     let tokens: Vec<u32> = prompt.iter().chain(written).copied().collect();
     let window = reference.window(&SequenceState::new(&c), &tokens, LogitRows::Last).unwrap();
-    let logits = window.logits_of(tokens.len() - 1).unwrap();
-    let mean = logits.iter().sum::<f32>() / logits.len() as f32;
-    let spread =
-        (logits.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / logits.len() as f32).sqrt();
-    let largest = logits.iter().copied().fold(f32::MIN, f32::max);
-    [logits[a as usize], logits[b as usize], largest, spread]
+    window.logits_of(tokens.len() - 1).unwrap().to_vec()
 }
 
 /// `<|im_start|>user\nErkläre in drei Sätzen, warum der Himmel blau
