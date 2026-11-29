@@ -371,4 +371,10 @@ wider than the parts' own scratch runs as a **pass**:
   pushes an earlier one out as after cuts: taken all at once, a first turn of 9821 rows kept
   the checkpoint at 8192 and lost its anchor, and the next turn replayed 1635 rows instead of
   99 (`real_cache`'s Flash-Next test asserts fewer than 256; `tests/cache/prefix.rs`
-  `a_turn_after_saves_inside_a_step_replays_no_more_than_after_cut_steps`).
+  `a_turn_after_saves_inside_a_step_replays_no_more_than_after_cut_steps`). With no other
+  place, a save inside takes the place whose checkpoint went and that the step's own restore
+  reads (`Cache::reserve`): the record's copies run on the device's stream before the step's
+  rows, so the restore has read the place before the save inside writes it. Until 2026-11-29
+  a prompt that resumed from the one place of the floor (the tier of experts takes `--ram`)
+  found no place for its anchor, and the same turn asked again replayed every row from the turn
+  before's end (6135 of 6833, #90).
