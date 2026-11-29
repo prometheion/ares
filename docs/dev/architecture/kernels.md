@@ -727,6 +727,36 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
   the RTX 4070 (IQ2_S / Q2_0 71.4 -> 53.6 us) and 27 to 32 % on the RTX 3060 (141 -> 102),
   two rows 5 to 19 % and 21 to 29 %, four 8 to 10 % and 14 to 17 %, eight the same; a row
   has the same bits in every kernel (`a_row_gets_the_same_bits_alone_and_in_a_batch`).
+- *Q2_0 as down* (Flash-Next's 2-bit files) has a kernel of its own,
+  `ares_expert_down_fields_q2_0` (`kernels/expert_down_q2.cuh`, for an inner width of whole
+  blocks of 64 up to 2048 values). The template's kernel took 2 output rows a warp and a
+  block 4 lanes, so at Flash-Next's 640 hidden values (10 blocks) half its lanes idled in a
+  row's second step; it spread every 2-bit code into a byte before `dp4a` and walked the
+  record for every 2 rows. Nsight Compute on the RTX 3060: 128 registers, 62 % of its
+  instructions integer work, 16 of 32 lanes active, DRAM at 17 to 27 % of its peak. The new
+  kernel gives every block of a row its own lane (10 lanes a row, 3 rows a step of a warp,
+  2 or 3 of them a lane), takes the block's scale and codes out of the 5 aligned words
+  around it with funnel shifts (a block is 18 bytes at any even address), and multiplies
+  the codes in their fields: `(word >> 2 m) & 0x03030303` holds four values 4 apart, against
+  hidden values that the gate and up kernel stores in that order (`ares_hidden_position`,
+  order 1; `ExpertKernels::hidden_order` says which order a shape has). A lane keeps a sum
+  per row over all the record's groups, two groups' weights loaded ahead, and the lanes of
+  a row are added at the end in a fixed order, so a row still has the same bits alone and in
+  a batch. The down products of a layer of Flash-Next: RTX 3060 49 -> 18 us at one row and
+  536 -> 117 us at eight, RTX 4070 24.5 -> 10.4 and 244 -> 88 (random weights of the real
+  shapes, 10 and 77 experts); the whole layer in
+  [`experiments/kernel-profile.md`](../experiments/kernel-profile.md), "Lever 1".
+- *Gate and up, whole rows.* The template's gate and up kernel spreads a row over the
+  warp's groups of lanes (4 for the types with 8 lanes a block), which idles a quarter of
+  them in the last step of a row of 10 blocks, and issues the products of every row of the
+  step for every expert. Its whole-row form (`ares_expert_gate_up_whole_<type>`, the same
+  template with `WHOLE`) gives each group of lanes a whole gate row and up row and only the
+  rows that picked the expert. It is the form of the types where it was faster on both
+  cards (`WHOLE_ROW_GATE_UP` in `src/experts.rs`): IQ2_XXS and IQ1_M, 2 to 22 % from 1 to 8
+  rows. IQ2_S, Q4_K and Q5_K were slower in it at one row and keep the plain form; tables of
+  sign masks in shared memory instead of `__vcmpne4`, a split of the inner width over two
+  groups of lanes and deeper unrolling were all slower (the measurements are in the same
+  file).
 - *Many-row kernels.* IQ2_S, IQ2_XXS, IQ1_M and IQ1_S as gate and up and Q2_0 as down have a
   decoder written for these kernels. Every other type and role goes through an adapter
   (`expertrows_mm.cuh`) that makes a gate and up or a down decoder of the item decoder of the
