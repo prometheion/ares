@@ -334,8 +334,18 @@ The RTX 3060 alone (`--devices 1`, two rounds): decode at 1000 47.76 and 45.85 b
 47.63 after; windows of 8 rows 193.2 and 205.4 before, 187.5 and 170.6 after (80 to 140 experts
 a step on the CPU bound it).
 
+Those four pairs started at loads that do not overlap (main 1.34 to 1.47, the branch 0.93 to
+1.32), and the steps whose misses came from RAM or the CPU are the part of a step the host's
+load moves most. Three more pairs, both builds started below 1.2 (main 0.89 to 1.09, the
+branch 1.04 to 1.14; `qwen4exp_run` with the unload time below), give the same: those steps
+16.38, 16.45, 16.40 -> 15.23, 15.39, 15.30 ms at 1000 (-6.7 %) and 17.29, 17.17, 17.41 ->
+16.22, 15.96, 16.09 at 1064 (-6.9 %), medians of 4 to 21 of the 64 steps; windows of 8 rows
+65.7, 70.8, 67.2 -> 59.4, 61.3, 62.6 (the RTX 3060's experts 28.7, 32.0, 29.1 -> 21.7, 23.1,
+25.7); the median step at 1000 (19.7 to 20.9 -> 19.8 to 20.3) and the windows of 1, 2 and 4
+rows within their spread.
+
 So a layer's experts are 17 to 54 % faster on every card, and a step of Flash-Next at one
-row about 1 ms (5 to 7 %) where it does not wait for the drive; the profile's 25 % is not
+row about 1 ms (6 to 7 %) where it does not wait for the drive; the profile's 25 % is not
 reached, since the rest of a step is the tiers' misses and the RTX 4070's mixers.
 
 **The test machine** (RTX 4060 Ti 16 GB, Flash-Next UD-Q4_K_XL, one card, three rounds each in
@@ -351,6 +361,8 @@ to 4.1 s before and 3.3 to 4.2 after (the four rounds above); the RTX 3060 alone
 before and 4.6 and 4.6 after in these runs, 4.5 and 3.5 before and 3.4 and 4.3 after in the
 morning's (uploads 2.0 to 2.5 s in all); the RTX 4060 Ti 4.1 s (`--ram-gib 40`; 7.7 s for the first
 run of the day) and 2.2 s (16) before and after. No change that shows above the spread.
+Closing it (the session dropped, as an unload does; `qwen4exp_run` prints it now): two cards
+with the split pinned, `--ram-gib 8`, 0.75 to 0.76 s before and 0.75 to 0.77 after.
 
 **The output.** Every expert test of `ares-cuda` and every qwen4exp suite pass on both local
 cards and on the RTX 4060 Ti. Against the CPU reference on the made-up model of
@@ -359,9 +371,22 @@ cards and on the RTX 4060 Ti. Against the CPU reference on the made-up model of
 more strictly than that error allows: `drafts_change_no_token_in_any_placement`, whose replies
 alone and next to another sequence part at token 6 with the branch (the reference has the two
 tokens 0.098 of the RMS apart) and at token 93 on main (0.002); it now judges the fork by the
-near-tie bound the rest of its file uses (0.13 of the RMS).
+near-tie bound the rest of its file uses (0.13 of the RMS). The test now also asks the device
+for its own probabilities, alone and next to the other sequence (main with the same test, three
+rounds each): both builds write the same first six tokens; at token 6 the branch has 33 at
+-2.010 and 11 at -2.210 alone (0.20 nats apart, so no tie of a few ULP), and in a step of two
+rows the row moves by 0.15 nats (11 at -2.084, 33 at -2.161), where the six rows before it move
+by up to 0.005, on main as on the branch, and main's row 6 by 0.0005. Main's largest such move
+is 0.049 (token 19), and its fork at token 93 is 0.001 to 0.004 apart on the device. Whether
+the two rows share their steps depends on when the second request comes: for some requests
+they do not, and then the replies do not part. The expert kernels give a row the same bits alone and in steps of 2, 3, 4 and 8
+rows, at the widths of that model too (`a_row_gets_the_same_bits_alone_and_in_a_batch`), so the
+move comes from the rest of the step and is amplified there; that it is a router's pick that
+flips is likely but not shown. Alone, the branch writes the reference's most likely token at
+token 6 (33), main does not.
 
-**What is left.** Gate and up of IQ2_S (34 of the 48 layers) are three quarters of a layer's
+**What is left.** The types of the UD files (Q4_K, Q5_K, Q5_1 and Q8_0) got no kernel of their
+own in this pass: only the router changed for them. Gate and up of IQ2_S (34 of the 48 layers) are three quarters of a layer's
 experts' time; on the RTX 3060 at one row they are bound by their grid (200 blocks of 8 warps, 168
 resident) and per-warp latency, and none of the forms tried won on every card. The router's logits
 (f32, 64 blocks for 512 x 2560): 14 us on the RTX 4070 and 23 on the RTX 3060 for 5.2 MB, where a

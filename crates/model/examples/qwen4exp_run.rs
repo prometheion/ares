@@ -1197,6 +1197,15 @@ fn run() -> Result<(), AnyError> {
             at = session.position(0) as usize;
         }
     }
+    // What an unload of the model costs: the session gives back its devices' memory, its
+    // pinned and RAM tiers and its threads.
+    let closing = Instant::now();
+    drop(session);
+    println!(
+        "closed in {:.2} s (load average {})",
+        closing.elapsed().as_secs_f64(),
+        load_average()
+    );
     Ok(())
 }
 

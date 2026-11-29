@@ -742,9 +742,10 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
   order 1; `ExpertKernels::hidden_order` says which order a shape has). A lane keeps a sum
   per row over all the record's groups, two groups' weights loaded ahead, and the lanes of
   a row are added at the end in a fixed order, so a row still has the same bits alone and in
-  a batch. The down products of a layer of Flash-Next: RTX 3060 49 -> 18 us at one row and
-  536 -> 117 us at eight, RTX 4070 24.5 -> 10.4 and 244 -> 88 (random weights of the real
-  shapes, 10 and 77 experts); the whole layer in
+  a batch. The down products of a layer of Flash-Next: RTX 3060 48.5 -> 18.1 us at one row
+  and 534 -> 116 us at eight, RTX 4070 24.6 -> 10.7 and 246 -> 88.7; with the same 10 experts
+  for 8 rows 131 -> 66 and 72 -> 39 (random weights of the real shapes, 10 and 77 experts, in a
+  micro bench outside the repository; 2026-11-29 at a load of 1.08); the whole layer in
   [`experiments/kernel-profile.md`](../experiments/kernel-profile.md), "Lever 1".
 - *Gate and up, whole rows.* The template's gate and up kernel spreads a row over the
   warp's groups of lanes (4 for the types with 8 lanes a block), which idles a quarter of
