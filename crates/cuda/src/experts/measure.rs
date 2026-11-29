@@ -202,7 +202,7 @@ impl ExpertKernels {
         }
         // Expert e is in slot e m mod n_slots, m prime to n_slots: the experts of a group of
         // rows are scattered over the slots, as a model's are.
-        let m = [37u32, 41, 43, 47].into_iter().find(|m| n_slots % m != 0).unwrap_or(1);
+        let m = [37u32, 41, 43, 47].into_iter().find(|m| !n_slots.is_multiple_of(*m)).unwrap_or(1);
         let table: Vec<u8> = (0..shape.n_experts)
             .flat_map(|e| if e < n_slots { (e * m % n_slots) as i32 } else { -1 }.to_le_bytes())
             .collect();
