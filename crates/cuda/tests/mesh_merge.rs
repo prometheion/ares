@@ -177,7 +177,7 @@ fn merges_give_every_device_the_same_sum_and_its_norm() {
     let mut rng = Rng(7);
     let weight: Vec<f32> = (0..D).map(|_| 1.0 + 0.5 * rng.next()).collect();
     for route in routes {
-        for wire in [Wire::F16, Wire::F32] {
+        for wire in Wire::ALL {
             let mesh = Mesh::with_route(&gpus, 16 * D, route)
                 .unwrap()
                 .with_slots(2, partial_wire_bytes(wire, MAX_ROWS, D))
@@ -223,10 +223,39 @@ fn merges_give_every_device_the_same_sum_and_its_norm() {
                         partial[at..at + D as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()));
                     6.0e-8 * (largest / 16384.0).max(1.0)
                 };
+                // The largest magnitude of a partial's block of 32 values.
+                let block = |partial: &[f32], i: usize| {
+                    let at = i / 32 * 32;
+                    partial[at..at + 32].iter().fold(0.0f32, |m, v| m.max(v.abs()))
+                };
                 for (i, value) in got[0].iter().enumerate() {
                     let (a, b) = (partials[0][i], partials[1][i]);
                     let exact = x0[i] + (a + b);
+                    // A blocked form's error of one value: e4m3 rounds to 4
+                    // bits, or to the smallest step next to zero (2^-9 of a
+                    // scale that puts the block's largest magnitude at 448);
+                    // q8 to half a step of 1/127 of that magnitude.
+                    let blocked = |v: f32, m: f32| match wire {
+                        Wire::E4m3 => v.abs() / 16.0 + m / 448.0 / 1024.0,
+                        _ => m / 254.0,
+                    };
                     match wire {
+                        Wire::Bf16 => {
+                            let bound = (a.abs() + b.abs()) / 256.0 + exact.abs() * 1e-6;
+                            assert!(
+                                (value - exact).abs() <= bound,
+                                "{what}: value {i} is {value}, the sum is {exact}"
+                            );
+                        }
+                        Wire::E4m3 | Wire::Q8 => {
+                            let bound = blocked(a, block(&partials[0], i))
+                                + blocked(b, block(&partials[1], i))
+                                + exact.abs() * 1e-6;
+                            assert!(
+                                (value - exact).abs() <= bound * 1.001,
+                                "{what}: value {i} is {value}, the sum is {exact}"
+                            );
+                        }
                         Wire::F32 => {
                             assert_eq!(value.to_bits(), exact.to_bits(), "{what}: value {i}")
                         }

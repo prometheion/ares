@@ -13,6 +13,8 @@ use ares_runtime::{
     RuntimeError, StepMeta, StepOutput, TableUpdate,
 };
 
+use ares_sampler::{LogprobOut, Logprobs, SampleParams};
+
 use super::runtime::Qwen35;
 
 /// The rows of one sequence in a step.
@@ -36,6 +38,29 @@ pub enum Wanted {
     None,
     Last,
     All,
+}
+
+/// What a step reports besides the picks ([`Session::step_scored`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scoring<'a> {
+    /// The most probable tokens every wanted row reports with their
+    /// log-probabilities (up to [`ares_sampler::LOGPROBS_MAX`]), from the
+    /// model's own distribution; 0 for none.
+    pub top: u8,
+    /// The logits to hand back: `(wanted row, token)`, the wanted row by its
+    /// place among the step's wanted rows.
+    pub scores: &'a [(u32, u32)],
+}
+
+/// The picks of a step with what [`Scoring`] asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Scored<'a> {
+    pub picks: &'a [Pick],
+    /// One record per pick when [`Scoring::top`] asked for any.
+    pub logprobs: &'a [LogprobOut],
+    /// The logits [`Scoring::scores`] named, in order, as the model computed
+    /// them.
+    pub scores: &'a [f32],
 }
 
 /// What a step took.
@@ -121,6 +146,17 @@ impl Session {
     /// wanted rows, in order. The draft windows of the step before must have
     /// been settled with [`Session::accept`].
     pub fn step(&mut self, parts: &[Rows<'_>]) -> Result<&[Pick], RuntimeError> {
+        Ok(self.step_scored(parts, Scoring::default())?.picks)
+    }
+
+    /// [`Session::step`], with the most probable tokens of every wanted row
+    /// and the logits `scoring` names: what the measurements of quality need
+    /// (log-probabilities, perplexity, divergence from another build).
+    pub fn step_scored(
+        &mut self,
+        parts: &[Rows<'_>],
+        scoring: Scoring<'_>,
+    ) -> Result<Scored<'_>, RuntimeError> {
         let config = |m: String| RuntimeError::Config(m);
         if !self.windows.is_empty() {
             return Err(config("the draft windows of the last step were not settled".into()));
@@ -190,6 +226,17 @@ impl Session {
                 row0 += n;
             }
             writer.runs(&runs).map_err(full)?;
+            if scoring.top > 0 {
+                let picked: u32 = runs.iter().map(|r| r.1).sum();
+                let params = SampleParams {
+                    logprobs: Logprobs { top: scoring.top, chosen: true, after_chain: false },
+                    ..SampleParams::GREEDY
+                };
+                writer.samplers((0..picked).map(|_| params.row(0))).map_err(full)?;
+            }
+            if !scoring.scores.is_empty() {
+                writer.scores(scoring.scores).map_err(full)?;
+            }
             writer.commits(&self.commits).map_err(full)?;
             let (model, stride) = (&self.model, self.table_stride);
             writer
@@ -218,7 +265,11 @@ impl Session {
                 self.out.devices.iter().map(|d| d.device_ns).max().unwrap_or(0),
             ),
         };
-        Ok(&self.out.picks)
+        Ok(Scored {
+            picks: &self.out.picks,
+            logprobs: &self.out.logprobs,
+            scores: &self.out.scores,
+        })
     }
 
     /// Settles the draft windows of the last step: `accepted[i]` rows of the
