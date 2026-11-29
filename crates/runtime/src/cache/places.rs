@@ -333,8 +333,9 @@ impl Cache {
     /// floor before the next turn has made it long. A tail's state is stored
     /// one deeper than its page, under the tail's name, as the drain writes
     /// it. When the pages leave the devices too, they go with the text's
-    /// worth, and a state the drive keeps without them is reached no more and
-    /// is the first to go when the store is full.
+    /// worth; the store counts a state it keeps without them as reached while
+    /// this process runs (it cannot see the devices), and as reached by
+    /// nothing, the first to go when it is full, once it is opened again.
     pub(super) fn index_state_out(&self, place: u32, hash: ChainHash) -> Option<StateOut> {
         if let Some((_, parent, depth)) = self.index.page(hash) {
             return self.unless_stored(place, hash, parent, depth);
@@ -538,11 +539,14 @@ impl Cache {
     /// The anchor in `place`, at the end of page `hash`, would go to the
     /// drive if it left now and be found there again: there is a level on SSD,
     /// it is a page's (a tail's state is written with the tail's page only
-    /// while the index holds both, [`Cache::leave_cards`]), and its copy into
+    /// while the index holds both, [`Cache::leave_cards`]), its copy into
     /// the place has run (a save that still waits for its record has nothing
-    /// to write, [`Cache::give_up`]).
+    /// to write, [`Cache::give_up`]), and a buffer waits for it besides those
+    /// of the checkpoints that leave before it: one that finds none within a
+    /// quarter of a second is not written, and the anchor would be lost where
+    /// the place kept it.
     fn anchor_goes_to_drive(&self, place: u32, hash: ChainHash) -> bool {
-        self.ssd.is_some()
+        self.ssd.as_ref().is_some_and(|ssd| ssd.spare_state_buffers() > self.states_out.len())
             && self.index.page(hash).is_some()
             && !self.saves.iter().any(|copy| copy.place == place)
     }

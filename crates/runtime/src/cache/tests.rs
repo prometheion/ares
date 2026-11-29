@@ -819,6 +819,42 @@ fn a_run_whose_import_was_cut_is_not_asked_for_by_the_next_look() {
 }
 
 #[test]
+fn a_checkpoint_that_came_back_alone_and_went_again_is_not_asked_for_by_the_next_look() {
+    // The index gives up the checkpoint of a page the devices keep: it goes
+    // to the drive (#90).
+    let mut f = Following::new("alone-again");
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    assert_eq!(f.written().states_written, 1);
+
+    // A prompt of the text asks for it alone and waits for it.
+    let tokens: Vec<u64> = (0..13).collect();
+    let chain = f.cache.chain(&tokens);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.found.computing.map(|(hash, _)| hash), Some(hashes[2]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.busy() {
+        assert!(std::time::Instant::now() < deadline, "the checkpoint did not come back");
+        f.cache.pump(&mut f.pool, &mut devices);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(f.cache.index.checkpoint(hashes[2]).is_some(), "it hangs on its page");
+    // The index gives it up again before the prompt looks: the prompt goes on
+    // with what the cache has, and the drive does not read it again and
+    // again (the #104 kind of loop). A later look asks the drive again.
+    assert!(f.cache.give_up_index_checkpoint(false));
+    let again = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert!(again.found.computing.is_none(), "asked for again at once");
+    assert_eq!(f.cache.ssd_counters().imports, 1);
+    let later = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert!(later.found.computing.is_some());
+}
+
+#[test]
 fn a_run_that_came_back_whole_is_left_to_the_look_after_the_trim() {
     // A text with its checkpoint goes to the drive and leaves RAM, as above.
     let mut f = Following::new("landed");

@@ -710,6 +710,12 @@ impl Ssd {
         }
     }
 
+    /// The buffers for checkpoints in transit that are free or can still be
+    /// made, without waiting for the writer.
+    pub(super) fn spare_state_buffers(&self) -> usize {
+        self.free_states.len() + STATE_BUFFERS.saturating_sub(self.made_states)
+    }
+
     /// A buffer for a checkpoint in transit, without waiting.
     fn state_buffer(&mut self) -> Option<Vec<TransitPart>> {
         self.free_states.pop().or_else(|| {

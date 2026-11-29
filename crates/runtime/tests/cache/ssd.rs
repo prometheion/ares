@@ -433,6 +433,63 @@ fn with_one_place_a_turn_that_keeps_the_reply_resumes_at_its_end() {
 }
 
 #[test]
+fn a_checkpoint_the_index_gives_up_while_its_text_is_short_is_written_all_the_same() {
+    let dir = TempDir::new("short-anchor");
+    let model = model(1, |_| {});
+    // A drive whose least text is longer than any here: what leaves RAM is
+    // not written. One place: the first turn's anchor (at 128 of 150) leaves
+    // it for the end state while the devices keep its pages, and goes to the
+    // drive all the same; a turn that parts inside the reply comes back from
+    // there (#90: the first turn of an agent's conversation is shorter than
+    // the drive's least text).
+    let at = SsdConfig { min_cells: 4096, ..store(&dir.0) };
+    let e = engine(&model, config(256, 1, Some(at)));
+    let first = text_of(100, 150);
+    e.ask(&first, 8);
+    // Another text: the records of its steps carry out what went.
+    e.ask(&text_of(101, 30), 8);
+    let s = e.written();
+    assert_eq!(s.counters.ssd.pages_written, 0, "{s}");
+    assert!(s.counters.ssd.states_written >= 1, "{s}");
+    let other = format!("{first}{}", text_of(102, 40));
+    let c = e.ask(&other, 8);
+    assert_eq!(c.run.text, fresh(&other, 8));
+    assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
+    assert_eq!(e.snapshot().counters.ssd.states_read, s.counters.ssd.states_read + 1);
+    e.consistent();
+}
+
+#[test]
+fn with_one_place_a_turn_asked_again_resumes_at_its_anchor_inside_the_step_that_restored() {
+    let dir = TempDir::new("inner-anchor");
+    // A model that reads a prompt in one wide step and saves inside it, as
+    // Flash-Next does.
+    let shape = |c: &mut SyntheticConfig| {
+        c.max_rows = 256;
+        c.own_rows = 16;
+        c.inner_saves = true;
+    };
+    let model = model(1, shape);
+    // One place. The second turn's one wide step restores the first's end
+    // state from it, and its anchor inside the step's rows takes the same place
+    // after the restore has read it; it goes to the drive when the second's
+    // end state takes the place. The second turn asked again resumes there
+    // (#90: the anchor was never saved, and the turn asked again replayed
+    // every row from the first turn's end).
+    let e = engine(&model, config(256, 1, Some(store(&dir.0))));
+    // Less than a page with the reply: no checkpoint but the end state's.
+    let first = text_of(90, 6);
+    let a = e.ask(&first, 6);
+    let second = format!("{first}{}{}", a.run.text, text_of(91, 150));
+    let b = e.ask(&second, 8);
+    assert_eq!(b.run.text, fresh_run(shape, &second, 8).text);
+    let again = e.ask(&second, 8);
+    assert_eq!(again.run.text, b.run.text);
+    assert!(again.report.replayed_rows < PAGE, "{:?}", again.report);
+    e.consistent();
+}
+
+#[test]
 fn pages_that_settle_late_are_written_in_the_form_they_have() {
     let dir = TempDir::new("settle");
     // The model says its last 40 cells have not reached the form they keep.
