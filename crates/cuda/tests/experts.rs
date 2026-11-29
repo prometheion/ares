@@ -1051,20 +1051,50 @@ fn experts_of_the_blocks_of_real_tensors_match_the_reference() {
     }
 }
 
+/// A row's output is the same bits alone and in a step of 2, 3, 4 or 8 rows: the kernels for
+/// up to 2, 4 and 8 rows (3 rows run the one for 4 with a row idle) against the one for a
+/// row. Every form of gate and up (IQ2_S the plain one, IQ2_XXS and IQ1_M the whole-row one)
+/// and down of Q2_0 in its fields, on a small layer, at the widths of the made-up model of
+/// `ares-model`'s runtime tests (rows of one block of Q2_0) and at the model's widths (where
+/// the down kernel has idle lanes and a partial last segment, and the 12 experts make rows of
+/// a step share groups).
 #[test]
 fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
     let Some(gpus) = gpus() else { return };
-    // Both forms of gate and up (IQ2_XXS has the whole-row form), down of Q2_0 in its fields.
-    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS] {
-        let layer = synthetic_layer(gate_ty, 21);
-        let n = layer.shape.n_embd as usize;
-        let mut rng = Rng(99);
-        let x: Vec<f32> = (0..8 * n).map(|_| rng.activation()).collect();
-        for device in gpus {
-            let batch = run_layer(device, &layer, &x, 8, false);
-            for row in [0usize, 3, 7] {
-                let alone = run_layer(device, &layer, &x[row * n..(row + 1) * n], 1, true);
-                assert_eq!(alone.out, batch.out[row * n..(row + 1) * n], "{gate_ty} row {row}");
+    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS, GgmlType::IQ1_M] {
+        let made_up = ExpertShape {
+            n_embd: 256,
+            n_ff: 64,
+            n_experts: 48,
+            top_k: 3,
+            gate_ty,
+            down_ty: GgmlType::Q2_0,
+        };
+        let made_up = layer_of(
+            format!("{gate_ty} and Q2_0, 256 x 64"),
+            made_up,
+            23,
+            &mut random_blocks_of_one_size,
+        );
+        for layer in [synthetic_layer(gate_ty, 21), made_up, wide_layer(gate_ty, 22)] {
+            let n = layer.shape.n_embd as usize;
+            let mut rng = Rng(99);
+            let x: Vec<f32> = (0..8 * n).map(|_| rng.activation()).collect();
+            for device in gpus {
+                let alone: Vec<Vec<f32>> = (0..8)
+                    .map(|row| run_layer(device, &layer, &x[row * n..(row + 1) * n], 1, true).out)
+                    .collect();
+                for n_rows in [2u32, 3, 4, 8] {
+                    let batch = run_layer(device, &layer, &x[..n_rows as usize * n], n_rows, false);
+                    for (row, alone) in alone.iter().enumerate().take(n_rows as usize) {
+                        assert_eq!(
+                            *alone,
+                            batch.out[row * n..(row + 1) * n],
+                            "{}: row {row} of {n_rows}",
+                            layer.name
+                        );
+                    }
+                }
             }
         }
     }
