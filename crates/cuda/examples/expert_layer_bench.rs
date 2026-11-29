@@ -257,6 +257,8 @@ fn main() -> Result<()> {
                     let cold = prepare(
                         &device, &dense, &kernels, &stream, &gguf, shape, *index, &x, n_rows, None,
                     )?;
+                    // The route records of every layer of a pass.
+                    cold.time(|l| cold.route(l))?;
                     let mut times = Vec::new();
                     for (label, form) in &forms {
                         kernels.keep_choice(&shape, *form);

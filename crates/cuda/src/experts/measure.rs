@@ -37,6 +37,13 @@ use crate::stream::{Event, Stream};
 /// probe's noise is about a percent.
 const AS_FAST_WITHIN: f32 = 0.98;
 
+/// For how many of the numbers of rows of [`EXPERT_ROWS`] (1, 2 and 4) gate and up may take
+/// the second shape. At 8 rows its kernel (115 registers) ran 4 % faster than the first on the
+/// RTX 4060 Ti over 192 MB of slots and 8 % slower over 384 MB (`expert_layer_bench`, IQ2_S),
+/// while the first ran the same over both: it depends on how much memory the slots span, which
+/// the probe's 100 to 300 MB cannot show for a model's gigabytes of slots.
+const SHAPED_ROWS: usize = 3;
+
 /// How much slower than the template's down the kernel in rows may measure at one number of
 /// rows and still be taken for all of them: the probe's noise (the two kernels at 8 rows of
 /// Q5_1 and Q8_0 measure 0.1 to 0.3 % apart either way, on real layers too).
@@ -101,7 +108,7 @@ impl ExpertKernels {
             let (gate_up_us, down_us) = self.probe(shape, samples, shaped, in_rows)?;
             choice.gate_up_us = gate_up_us;
             choice.down_us = down_us;
-            for (rows, us) in gate_up_us.iter().enumerate() {
+            for (rows, us) in gate_up_us.iter().enumerate().take(SHAPED_ROWS) {
                 choice.gate_up_w4[rows] = shaped && us[1] < us[0] * AS_FAST_WITHIN;
             }
             // One down kernel for every number of rows: the kernel in rows when it is faster by
@@ -130,8 +137,8 @@ impl ExpertKernels {
         /// Every kernel is timed this many times, in turn with the other, as a run of `BURST`
         /// layers; its fastest run counts. The first round warms the clocks and the caches up
         /// and is not counted.
-        const ROUNDS: usize = 4;
-        const BURST: u32 = 4;
+        const ROUNDS: usize = 3;
+        const BURST: u32 = 12;
         /// The bytes of random data the weights are made of without samples, repeated.
         const PATTERN: usize = 1 << 20;
         let device = &self.device;
@@ -193,9 +200,11 @@ impl ExpertKernels {
             unsafe { stream.copy(pool.ptr().offset(filled), pool.ptr(), len as usize)? };
             filled += len;
         }
-        // Expert e is in slot e.
+        // Expert e is in slot e m mod n_slots, m prime to n_slots: the experts of a group of
+        // rows are scattered over the slots, as a model's are.
+        let m = [37u32, 41, 43, 47].into_iter().find(|m| n_slots % m != 0).unwrap_or(1);
         let table: Vec<u8> = (0..shape.n_experts)
-            .flat_map(|e| if e < n_slots { e as i32 } else { -1 }.to_le_bytes())
+            .flat_map(|e| if e < n_slots { (e * m % n_slots) as i32 } else { -1 }.to_le_bytes())
             .collect();
         let table_buffer = DeviceBuffer::new(device, table.len() as u64)?;
         table_buffer.write(0, &table)?;
@@ -275,7 +284,7 @@ impl ExpertKernels {
             let mut down_best = [f32::INFINITY; 2];
             for round in 0..=ROUNDS {
                 for other in [false, true] {
-                    if other && !shaped {
+                    if other && (!shaped || index >= SHAPED_ROWS) {
                         continue;
                     }
                     let choice = ExpertChoice { gate_up_w4: [other; 4], ..ExpertChoice::DEFAULT };

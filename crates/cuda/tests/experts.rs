@@ -1255,10 +1255,13 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         let kernels = ExpertKernels::load(device).unwrap();
         let choice = kernels.measure(&probed, &[]).unwrap();
         assert!(choice.measured);
+        // The second shape of gate and up is offered (and timed) up to 4 rows.
         for rows in 0..4 {
-            assert!(choice.gate_up_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+            assert_eq!(choice.gate_up_us[rows][1] > 0.0, rows < 3, "{choice:?}");
+            assert!(choice.gate_up_us[rows][0] > 0.0, "{choice:?}");
             assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
         }
+        assert!(!choice.gate_up_w4[3], "{choice:?}");
         eprintln!("{}: {choice:?}", device.info().name);
         assert_eq!(kernels.choice(&probed), choice);
         assert_eq!(ExpertKernels::load(device).unwrap().measure(&probed, &[]).unwrap(), choice);
@@ -1286,10 +1289,13 @@ fn the_probe_times_samples_of_the_shape() {
         let sample = ExpertSample { gate: &gate, up: &gate, down: &down };
         let choice = kernels.measure(&shape, &[sample; 3]).unwrap();
         assert!(choice.measured, "{choice:?}");
+        // The second shape of gate and up is offered (and timed) up to 4 rows.
         for rows in 0..4 {
-            assert!(choice.gate_up_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+            assert_eq!(choice.gate_up_us[rows][1] > 0.0, rows < 3, "{choice:?}");
+            assert!(choice.gate_up_us[rows][0] > 0.0, "{choice:?}");
             assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
         }
+        assert!(!choice.gate_up_w4[3], "{choice:?}");
         eprintln!("{} on samples: {choice:?}", device.info().name);
     }
 }
