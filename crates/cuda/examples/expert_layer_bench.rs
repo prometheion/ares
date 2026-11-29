@@ -23,8 +23,8 @@
 use std::time::Instant;
 
 use ares_cuda::{
-    Device, DeviceBuffer, Event, ExpertKernels, ExpertShape, Kernels, PinnedBuffer, Result,
-    RouteRecord, Stream, Wait, devices,
+    Device, DeviceBuffer, Event, ExpertChoice, ExpertKernels, ExpertShape, Kernels, PinnedBuffer,
+    Result, RouteRecord, Stream, Wait, devices,
 };
 use ares_gguf::Gguf;
 
@@ -223,6 +223,19 @@ fn main() -> Result<()> {
                     bytes as f64 / 1e9 / (both / 1e3 / f64::from(LAYERS)),
                     if same_rows { "  (rows pick the same experts)" } else { "" }
                 );
+                // Every form the measurement compares, on the layer's own experts, in turn:
+                // what it should have chosen.
+                let forms = forms_of(&choice);
+                if forms.len() > 1 {
+                    let mut times = Vec::new();
+                    for (label, form) in &forms {
+                        kernels.keep_choice(&shape, *form);
+                        let ms = bench.time(|l| bench.experts(l, Some(bench.groups)))?;
+                        times.push(format!("{label} {:.1}", per_layer(ms)));
+                    }
+                    kernels.keep_choice(&shape, choice);
+                    println!("    forms, expert us: {}", times.join(", "));
+                }
                 if *index == layers[0].1 && (n_rows == 1 || (n_rows == 8 && !same_rows)) {
                     protocols(&device, &bench, both)?;
                 }
@@ -230,6 +243,25 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The forms of a measured shape's kernels: the first shape of gate and up and the template's
+/// down, then each other kernel the shape has, for every number of rows.
+fn forms_of(choice: &ExpertChoice) -> Vec<(&'static str, ExpertChoice)> {
+    let first = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
+    let shaped = choice.gate_up_us[0][1] > 0.0;
+    let in_rows = choice.down_us[0][1] > 0.0;
+    let mut forms = vec![("first", first)];
+    if shaped {
+        forms.push(("w4", ExpertChoice { gate_up_w4: [true; 4], ..first }));
+    }
+    if in_rows {
+        forms.push(("rows", ExpertChoice { down_rows: true, ..first }));
+    }
+    if shaped && in_rows {
+        forms.push(("w4+rows", ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..first }));
+    }
+    forms
 }
 
 /// Loads the layer's router, routes `x` and puts the picked experts into
