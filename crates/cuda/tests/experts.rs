@@ -32,6 +32,7 @@ use ares_core::GgmlType;
 use ares_cuda::{
     Device, DeviceBuffer, ExpertKernels, ExpertShape, HostShare, Kernels, NearEntry, PinnedBuffer,
     PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream,
+    hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -352,7 +353,16 @@ fn run_layer(device: &Device, layer: &Layer<'_>, x: &[f32], n_rows: u32, groups:
     }
     rig.enqueue_experts(shape, n_rows, groups.then_some(picked.len() as u32));
     rig.stream.synchronize().unwrap();
-    let (hidden, out) = rig.read_out(shape, n_rows);
+    let (mut hidden, out) = rig.read_out(shape, n_rows);
+    // The hidden codes in the order of their values: the down kernel of Q2_0 reads them in
+    // the order of its fields.
+    let order = rig.experts.hidden_order(shape);
+    let codes = (shape.top_k * n_rows * shape.n_ff) as usize;
+    let stored = hidden[..codes].to_vec();
+    for (at, code) in hidden[..codes].iter_mut().enumerate() {
+        let (group, j) = (at / 32, at as u32 % 32);
+        *code = stored[group * 32 + hidden_position(order, j) as usize];
+    }
     Run { record, hidden, out, slots }
 }
 

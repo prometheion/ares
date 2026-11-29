@@ -57,49 +57,14 @@ use crate::stream::Stream;
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
 
-/// The streamed decode kernels of the experts (`kernels/expert_stream.cuh`) for the weight
-/// types of the Qwen3.8-Flash-Next files.
-static STREAM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_stream.fatbin"));
+/// Warps of a block of the down kernel of Q2_0 (`ARES_EXPERT_FIELDS_WARPS` in
+/// `kernels/expert_down_q2.cuh`).
+const FIELDS_WARPS: u32 = 4;
 
-/// Warps of a block of the streamed kernels (`ARES_XS_WARPS`).
-const STREAM_WARPS: u32 = 4;
-
-/// The types that have a streamed gate and up kernel, with the rows of gate (and of up) a
-/// stage of a warp holds and the stages of its ring (`kernels/expert_stream.cu` has the
-/// kernels of these geometries).
-const STREAM_GATE_UP: [(GgmlType, u32, u32); 5] = [
-    (GgmlType::IQ2_S, 1, 3),
-    (GgmlType::IQ2_XXS, 1, 3),
-    (GgmlType::IQ1_M, 1, 3),
-    (GgmlType::Q4_K, 1, 3),
-    (GgmlType::Q5_K, 1, 3),
-];
-
-/// The types that have a streamed down kernel, with the output rows a warp takes and the
-/// stages of its ring.
-const STREAM_DOWN: [(GgmlType, u32, u32); 3] =
-    [(GgmlType::Q2_0, 8, 3), (GgmlType::Q5_1, 8, 3), (GgmlType::Q8_0, 8, 2)];
-
-/// A geometry other than the table's, for measurements: `ARES_XS_GEOMETRY=iq2_s:1x2,q2_0:16x3`.
-fn stream_geometry(ty: GgmlType, rows: u32, stages: u32) -> (u32, u32) {
-    let Ok(list) = std::env::var("ARES_XS_GEOMETRY") else { return (rows, stages) };
-    for item in list.split(',') {
-        let Some((name, g)) = item.split_once(':') else { continue };
-        let Some((r, s)) = g.split_once('x') else { continue };
-        if name == ty.name() {
-            if let (Ok(r), Ok(s)) = (r.parse(), s.parse()) {
-                return (r, s);
-            }
-        }
-    }
-    (rows, stages)
-}
-
-/// The bytes a stage of a streamed kernel takes for `len` bytes at any alignment
-/// (`ares_xs_stage_bytes`).
-fn stream_stage_bytes(len: u64) -> u64 {
-    (len + 31) & !15
-}
+/// Output rows a lane of the down kernel of Q2_0 takes, for its kernels of up to 1, 2, 4 and 8
+/// rows (`kernels/experts.cu`): 3 for 8 rows, where a block's weights are multiplied with
+/// more hidden values, 2 below (measured on an RTX 3060 and an RTX 4070, 2026-11-29).
+const FIELDS_ROWS: [u32; 4] = [2, 2, 2, 3];
 
 /// The order in which the decode kernels store a pair's hidden values
 /// (`ares_hidden_position` in `kernels/expert_layout.cuh`): the value `j` of every group of
@@ -577,23 +542,10 @@ pub struct ExpertKernels {
     /// to 1, 2, 4 and 8 rows ([`EXPERT_ROWS`]): a kernel issues the loads and products of
     /// all its rows for every expert, whether a row picked it or not.
     typed: Vec<[(Function, Function); 4]>,
-    /// Per type of [`TYPES`]: the streamed gate and up kernels, and the streamed down
-    /// kernels, where the type has them ([`STREAM_GATE_UP`], [`STREAM_DOWN`]).
-    stream_gate_up: Vec<Option<Streamed>>,
-    stream_down: Vec<Option<Streamed>>,
-}
-
-/// The streamed kernels of a type in one role (`kernels/expert_stream.cuh`), for steps of up
-/// to 1, 2, 4 and 8 rows, and how they are launched.
-#[derive(Debug, Clone)]
-struct Streamed {
-    kernels: [Function; 4],
-    /// Gate and up: rows of gate and of up a stage holds. Down: output rows of a warp.
-    rows: u32,
-    /// Stages of a warp's ring.
-    stages: u32,
-    /// The dynamic shared memory a block of each of the kernels may have on the device.
-    shared: u32,
+    /// The down kernels of Q2_0 that multiply the codes in their fields
+    /// (`kernels/expert_down_q2.cuh`), for steps of up to 1, 2, 4 and 8 rows: in place of
+    /// the type's kernel in `typed` where the inner width allows ([`ExpertKernels::fields`]).
+    down_fields: [Function; 4],
 }
 
 /// The most rows of a step each of the decode kernels of the experts takes (`_r1`, `_r2`,
@@ -619,38 +571,9 @@ impl ExpertKernels {
                 Ok([pair("_r1")?, pair("_r2")?, pair("_r4")?, pair("")?])
             })
             .collect::<Result<Vec<_>>>()?;
-        let stream = Module::load(device, STREAM_IMAGE)?;
-        let optin = device.info().max_shared_per_block_optin;
-        let streamed = |list: &[(GgmlType, u32, u32)], role: &str| -> Result<Vec<Option<Streamed>>> {
-            let mut out = vec![None; TYPES.len()];
-            for &(ty, rows, stages) in list {
-                let Some(i) = types::index(ty) else { continue };
-                let (rows, stages) = stream_geometry(ty, rows, stages);
-                let direct = std::env::var("ARES_XS_FORM").is_ok_and(|f| f == "direct");
-                // Each kernel may have what the device gives a block beside its tables.
-                let mut shared = optin;
-                let mut kernel = |suffix: &str| -> Result<Function> {
-                    let name = if direct && role == "down" {
-                        format!("ares_expert_direct_{role}_{ty}_{rows}{suffix}")
-                    } else if direct {
-                        format!("ares_expert_direct_{role}_{ty}{suffix}")
-                    } else {
-                        format!("ares_expert_stream_{role}_{ty}_{rows}x{stages}{suffix}")
-                    };
-                    let f = stream.function(&name)?;
-                    let room = optin.saturating_sub(f.resources()?.1);
-                    f.allow_dynamic_shared(room)?;
-                    shared = shared.min(room);
-                    Ok(f)
-                };
-                let kernels = [kernel("_r1")?, kernel("_r2")?, kernel("_r4")?, kernel("")?];
-                let stages = if direct { 0 } else { stages };
-                out[i] = Some(Streamed { kernels, rows, stages, shared });
-            }
-            Ok(out)
-        };
-        let stream_gate_up = streamed(&STREAM_GATE_UP, "gate_up")?;
-        let stream_down = streamed(&STREAM_DOWN, "down")?;
+        let fields =
+            |suffix: &str| module.function(&format!("ares_expert_down_fields_q2_0{suffix}"));
+        let down_fields = [fields("_r1")?, fields("_r2")?, fields("_r4")?, fields("")?];
         Ok(Self {
             device: device.clone(),
             logits: module.function("ares_expert_logits")?,
@@ -662,33 +585,24 @@ impl ExpertKernels {
             predict_logits: module.function("ares_expert_predict_logits")?,
             predict_pick: module.function("ares_expert_predict_pick")?,
             typed,
-            stream_gate_up,
-            stream_down,
+            down_fields,
         })
     }
 
-    /// The streamed gate and up kernels of `shape` and their dynamic shared memory, when the
-    /// type has them and a block's ring fits.
-    fn stream_gate_up_of(&self, shape: &ExpertShape) -> Option<(&Streamed, u32)> {
-        let s = self.stream_gate_up[types::index(shape.gate_ty)?].as_ref()?;
-        let row = shape.gate_ty.bytes_for(u64::from(shape.n_embd))?;
-        let bytes = u64::from(STREAM_WARPS * s.stages) * 2 * stream_stage_bytes(u64::from(s.rows) * row);
-        (bytes <= u64::from(s.shared)).then_some((s, bytes as u32))
-    }
-
-    /// The streamed down kernels of `shape` and their dynamic shared memory, when the type
-    /// has them and a block's ring fits.
-    fn stream_down_of(&self, shape: &ExpertShape) -> Option<(&Streamed, u32)> {
-        let s = self.stream_down[types::index(shape.down_ty)?].as_ref()?;
-        let row = shape.down_ty.bytes_for(u64::from(shape.n_ff))?;
-        let bytes = u64::from(STREAM_WARPS * s.stages) * stream_stage_bytes(u64::from(s.rows) * row);
-        (bytes <= u64::from(s.shared)).then_some((s, bytes as u32))
+    /// Whether the down matrices of `shape` go through the down kernel of Q2_0 that multiplies
+    /// the codes in their fields: Q2_0 with an inner width of at most 32 blocks (2048
+    /// values), so that a row is one segment of a warp.
+    fn fields(shape: &ExpertShape) -> bool {
+        shape.down_ty == GgmlType::Q2_0
+            && shape.n_ff.is_multiple_of(64)
+            && shape.n_ff / 64 <= 32
+            && shape.down_bytes().is_some_and(|b| b <= u64::from(u32::MAX))
     }
 
     /// The order in which [`ExpertKernels::experts`] stores the hidden values of a pair of
     /// `shape` in its scratch ([`hidden_position`]): that of the down kernel it runs.
     pub fn hidden_order(&self, shape: &ExpertShape) -> u32 {
-        u32::from(shape.down_ty == GgmlType::Q2_0 && self.stream_down_of(shape).is_some())
+        u32::from(Self::fields(shape))
     }
 
     pub fn device(&self) -> &Device {
@@ -1213,18 +1127,9 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(order);
         let tiles = shape.n_ff / GATE_UP_VALUES;
-        if let Some((s, shared)) = self.stream_gate_up_of(shape) {
-            let blocks = groups * tiles;
-            // SAFETY: the argument list matches the ares_expert_stream_gate_up_* kernels; the
-            // ranges are the caller's guarantee.
-            unsafe {
-                s.kernels[rows].launch(stream, [blocks, 1, 1], [STREAM_WARPS * 32, 1, 1], shared, args)?
-            };
-        } else {
-            // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
-            // the ranges are the caller's guarantee.
-            unsafe { gate_up.launch(stream, [tiles, groups, 1], [GATE_UP_THREADS, 1, 1], 0, args)? };
-        }
+        // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
+        // the ranges are the caller's guarantee.
+        unsafe { gate_up.launch(stream, [tiles, groups, 1], [GATE_UP_THREADS, 1, 1], 0, args)? };
 
         let args = Args::new()
             .ptr(pool)
@@ -1240,11 +1145,20 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(n_rows)
             .u32(shape.top_k);
-        if let Some((s, shared)) = self.stream_down_of(shape) {
-            let blocks = shape.n_embd.div_ceil(s.rows).div_ceil(STREAM_WARPS);
-            // SAFETY: the argument list matches the ares_expert_stream_down_* kernels.
+        if order == 1 {
+            // A warp takes 32 / (n_ff / 64) rows at a time, FIELDS_ROWS of them a lane.
+            let block_rows = FIELDS_WARPS * (32 / (shape.n_ff / 64)) * FIELDS_ROWS[rows];
+            let blocks = shape.n_embd.div_ceil(block_rows);
+            // SAFETY: the argument list matches the ares_expert_down_fields_q2_0* kernels,
+            // the shape is one they take (`fields`).
             unsafe {
-                s.kernels[rows].launch(stream, [blocks, 1, 1], [STREAM_WARPS * 32, 1, 1], shared, args)
+                self.down_fields[rows].launch(
+                    stream,
+                    [blocks, 1, 1],
+                    [FIELDS_WARPS * 32, 1, 1],
+                    0,
+                    args,
+                )
             }
         } else {
             let blocks = shape.n_embd.div_ceil(MMVQ_ROWS_PER_BLOCK);

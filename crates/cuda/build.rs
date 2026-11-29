@@ -73,7 +73,6 @@ fn main() {
         ("layers.cu", "layers.fatbin"),
         ("attention.cu", "attention.fatbin"),
         ("experts.cu", "experts.fatbin"),
-        ("expert_stream.cu", "expert_stream.fatbin"),
         ("expertrows.cu", "expertrows.fatbin"),
         ("expertrows_k.cu", "expertrows_k.fatbin"),
         ("expertrows_i.cu", "expertrows_i.fatbin"),

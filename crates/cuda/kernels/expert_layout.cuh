@@ -115,11 +115,11 @@ static __device__ __forceinline__ uint32_t ares_pair_of_row(uint32_t rows, uint3
     return __popc(rows & ((1u << b) - 1u));
 }
 
-// The position of hidden value `j` (0..31) in its group of 32 as the decode kernels store the
-// hidden values of a pair (ares_expert_gate_up, ares_xs_gate_up): `order` 0 in the order of
-// the values, 1 for Q2_0 as down on the streamed kernel (expert_stream.cuh, XsQ20): in each
-// half of 16, position 4 c + m holds value 4 m + c, so that word c of a half holds the
-// values that a 32-bit word of Q2_0 codes has in its fields 2 c of every byte.
+// The position of hidden value `j` (0..31) in its group of 32 as the gate and up kernel stores
+// the hidden values of a pair (ares_expert_gate_up): `order` 0 in the order of the values, 1
+// for the down kernel of Q2_0 (expert_down_q2.cuh): in each half of 16, position 4 c + m holds
+// value 4 m + c, so that word c of a half holds the values that a 32-bit word of Q2_0 codes
+// has in its fields 2 c of every byte.
 static __device__ __forceinline__ uint32_t ares_hidden_position(uint32_t j, uint32_t order) {
     return order == 0 ? j : (j & 16) | ((j & 3) << 2) | ((j >> 2) & 3);
 }
