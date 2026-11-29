@@ -8,7 +8,8 @@
 //! (`kernels/layer_merge.cuh`), with the half's own kernels in between.
 //!
 //! Partials cross the link as f16 (as f32 in the exact mode, which is a
-//! reference: [`Options::wire`]), in one of two ways:
+//! reference, or when a test asks for it: [`Options::wire`]), in one of two
+//! ways:
 //!
 //! - **A few rows** (decode, draft windows) are pushed: the merge kernel
 //!   writes its rows straight into the other device's memory and waits for
@@ -52,7 +53,7 @@ impl Options {
     /// is not visible next to the 1e-2 to 4e-2 of 8-bit activations.
     pub fn wire(&self) -> Wire {
         match self.precision {
-            Precision::Fast => Wire::F16,
+            Precision::Fast => self.wire,
             Precision::Exact => Wire::F32,
         }
     }

@@ -13,9 +13,9 @@ use ares_api::{
     BiasKey, Engine, Event, EventSink, GenerateRequest, LogitBias, LogprobRequest, Message, Prompt,
     RequestId, Role, SamplerKind, Sampling, TokenProbs,
 };
-use ares_cuda::{Device, Precision, Wait, device_count};
+use ares_cuda::{Device, Precision, Wait, Wire, device_count};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Rows, Session, Spread, Wanted};
+use ares_model::qwen35::device::{Options, Qwen35, Rows, Scoring, Session, Spread, Wanted};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
@@ -650,5 +650,152 @@ fn a_row_of_a_draft_window_picks_what_it_picks_alone_on_every_placement() {
                  draft) pick what the rows alone pick, bit for bit"
             );
         }
+    }
+}
+
+/// What one row of a scored step reported.
+struct ScoredRow {
+    pick: (u32, u32),
+    logprobs: ares_sampler::LogprobOut,
+    /// The logits named for the row: the text's next token, then the row's
+    /// 20 most probable tokens of the step before, the last first.
+    named: Vec<f32>,
+}
+
+/// `Session::step_scored`, which `qwen35_run --quality` measures with
+/// (`docs/dev/experiments/merge-bits.md`). Asked for the 20 most probable
+/// tokens and for named logits, a step picks what `Session::step` picks, bit
+/// for bit (the three steps of a chunk read the same text in three slots,
+/// since a row's recurrent state moves on once it ran); each row's first token
+/// is its pick; and each named logit less the
+/// log of the softmax's denominator (the pick's logit less its
+/// log-probability) is that token's log-probability, in the order the logits
+/// were named. On one device, and on the tensor split with the merges as f16
+/// (the server's) and as f32 (`Options::wire`, the reference of that
+/// measurement): f32 changes logits, and a pick only at a near tie.
+#[test]
+fn a_scored_step_reports_the_probabilities_of_its_picks() {
+    let (true, Some(path), Some(capture)) =
+        (enabled(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    else {
+        return;
+    };
+    let ids = read_ids(&capture.join("english").join("base/prompt.tokens"));
+    let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
+    if device_count().unwrap() >= 2 {
+        let tensor = Spread::Tensor(vec![0.625, 0.375]);
+        placements.push(("tensor split, f16 merges", tensor.clone(), vec![0, 1], Wire::F16));
+        placements.push(("tensor split, f32 merges", tensor, vec![0, 1], Wire::F32));
+    } else {
+        eprintln!("one GPU: the split is not tested");
+    }
+    let mut split = Vec::new();
+    for (name, spread, ordinals, wire) in placements {
+        let (gguf, tokenizer) = common::opened(&path);
+        let opts = Options { wire, ..options(Precision::Fast) };
+        let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
+        let devices: Vec<Device> =
+            ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+        let mut session = Session::start(model, devices, 3, 512, 256 << 20).unwrap();
+        let mut rows: Vec<ScoredRow> = Vec::new();
+        for (i, chunk) in ids.chunks(16).enumerate() {
+            let at = i * 16;
+            let part = |slot| Rows {
+                slot,
+                position: at as u32,
+                tokens: chunk,
+                direct: true,
+                wanted: Wanted::All,
+            };
+            let plain: Vec<(u32, u32)> = session
+                .step(&[part(0)])
+                .unwrap()
+                .iter()
+                .map(|p| (p.token, p.logit.to_bits()))
+                .collect();
+            // The same rows in another slot, asked for the most probable tokens.
+            let top = session.step_scored(&[part(1)], Scoring { top: 20, scores: &[] }).unwrap();
+            let first: Vec<_> = top.logprobs.to_vec();
+            assert_eq!(
+                top.picks.iter().map(|p| (p.token, p.logit.to_bits())).collect::<Vec<_>>(),
+                plain,
+                "{name}: the picks of a step asked for tokens, rows {at}.."
+            );
+            // And in a third, naming the next token and those tokens, the last first.
+            let mut named = Vec::new();
+            for (r, logprobs) in first.iter().enumerate() {
+                named.push((r as u32, ids.get(at + r + 1).copied().unwrap_or(0)));
+                named.extend(logprobs.token[..20].iter().rev().map(|t| (r as u32, *t)));
+            }
+            let scored =
+                session.step_scored(&[part(2)], Scoring { top: 20, scores: &named }).unwrap();
+            assert_eq!(scored.scores.len(), named.len(), "{name}: rows {at}..");
+            for r in 0..chunk.len() {
+                let pick = scored.picks[r];
+                assert_eq!((pick.token, pick.logit.to_bits()), plain[r], "{name}: row {}", at + r);
+                assert_eq!(scored.logprobs[r], first[r], "{name}: row {}", at + r);
+                rows.push(ScoredRow {
+                    pick: plain[r],
+                    logprobs: scored.logprobs[r],
+                    named: scored.scores[r * 21..(r + 1) * 21].to_vec(),
+                });
+            }
+        }
+        let mut worst = 0.0f32;
+        for (r, row) in rows.iter().enumerate() {
+            let (pick, lp) = (f32::from_bits(row.pick.1), &row.logprobs);
+            assert_eq!(lp.n, 20, "{name}: row {r}");
+            assert_eq!(lp.token[0], row.pick.0, "{name}: row {r}: the first token is the pick");
+            assert!(lp.logprob[..20].is_sorted_by(|a, b| a >= b), "{name}: row {r}: {lp:?}");
+            assert!((lp.chosen - lp.logprob[0]).abs() <= 1e-6, "{name}: row {r}: {lp:?}");
+            let logz = pick - lp.chosen;
+            for c in 0..20 {
+                // The 20 tokens were named the last first, after the next token.
+                let logit = row.named[20 - c];
+                worst = worst.max((logit - logz - lp.logprob[c]).abs());
+                if c == 0 {
+                    assert_eq!(logit, pick, "{name}: row {r}: the named logit of the pick");
+                }
+                if lp.token[c] == ids.get(r + 1).copied().unwrap_or(0) {
+                    assert_eq!(row.named[0], logit, "{name}: row {r}: the next token, named twice");
+                }
+            }
+            let mass: f64 = row.named[1..].iter().map(|l| f64::from(l - logz).exp()).sum();
+            assert!(mass <= 1.0 + 1e-4, "{name}: row {r}: the 20 tokens hold {mass}");
+        }
+        assert!(worst < 1e-3, "{name}: a named logit is {worst} off its log-probability");
+        eprintln!(
+            "RES {name}: {} rows scored, the named logits within {worst:.1e} of the \
+             log-probabilities",
+            rows.len()
+        );
+        if matches!(spread, Spread::Tensor(_)) {
+            split.push(rows);
+        }
+    }
+    if let [f16, f32] = &split[..] {
+        let changed = f16.iter().zip(f32).filter(|(a, b)| a.pick.1 != b.pick.1).count();
+        let (mut widest, mut differ) = (0.0f32, 0);
+        for (r, (a, b)) in f16.iter().zip(f32).enumerate() {
+            if a.pick.0 == b.pick.0 {
+                continue;
+            }
+            differ += 1;
+            // f32 is the reference: its margin over f16's pick.
+            let lp = &b.logprobs;
+            let at = lp.token[..20].iter().position(|t| *t == a.pick.0);
+            let margin = at.map_or(f32::INFINITY, |c| lp.logprob[0] - lp.logprob[c]);
+            assert!(
+                margin < 0.25,
+                "row {r}: f16 merges pick another token at a margin of {margin}"
+            );
+            widest = widest.max(margin);
+        }
+        assert!(changed > 0, "the f32 merges change no logit: the wire is not taken");
+        eprintln!(
+            "RES tensor split: the f32 merges change {changed} of {} picks' logits and {differ} \
+             picks, at near ties (widest margin {widest:.3})",
+            f16.len()
+        );
     }
 }

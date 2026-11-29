@@ -40,4 +40,4 @@ pub use part::{
 pub use placement::{BlockSlice, DevicePlan, DraftPlan, Placement, PlacementError};
 pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_for_context};
 pub use runtime::{OpenError, PartReport, Qwen35, Spread};
-pub use session::{Rows, Session, StepTime, Wanted};
+pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};

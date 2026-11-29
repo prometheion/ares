@@ -9,6 +9,7 @@
 //!     [--pipeline-rows 256] [--no-profile] [--balance FILE] [--balance-out FILE]
 //!     [--step-rows N] [--layouts measured|file|device] [--prompt-weight 1]
 //!     [--show-layouts] [--kv q8,q8] [--fingerprint FILE] [--windows 1,8,16]
+//!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]]
 //! ```
 //!
 //! - `--attention-shares A,B`: with a tensor split, the devices' shares of
@@ -86,12 +87,29 @@
 //!   for bit (with `--layouts file` or `device`: the measured layouts change
 //!   between loads).
 //!
+//! - `--wire FORM`: how the partial results of a tensor split cross between
+//!   the devices: `f16`, the default and what the server runs, or `f32`, the
+//!   exact sum (the reference of `docs/dev/experiments/merge-bits.md`).
+//! - `--quality DIR`: the quality of this build's logits. Every `*.txt` in
+//!   `DIR` (special tokens parsed) is read in steps of `--quality-rows` rows
+//!   (128) with every row's 20 most probable tokens and the logit of the
+//!   text's next token; every `*.prompt` (a rendered chat prompt) is
+//!   continued greedily for `--generate` tokens with the 20 most probable
+//!   tokens of every step. What each row gave goes to `--quality-out DIR`
+//!   (`<name>.rows`, `<name>.gen`). With `--against DIR` (the output of
+//!   another run) the rows also name that run's 20 tokens, and the run
+//!   reports against it: the divergence of the distributions (KL over the
+//!   other run's 20 tokens and the rest, a lower bound of the full KL), top-1
+//!   agreement, the other run's margin where the picks differ, the mean
+//!   log-likelihood of the text, and where the greedy texts part.
+//!
 //! Lines that start with `RES` are results.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ares_cuda::Wire;
 use ares_cuda::{CacheFormat, Device, Precision, StateFormat, Wait};
 use ares_gguf::Gguf;
 use ares_model::qwen35::Config;
@@ -101,6 +119,9 @@ use ares_model::qwen35::device::{
 };
 use ares_runtime::Pick;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
+
+#[path = "qwen35_quality/mod.rs"]
+mod quality;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -190,6 +211,11 @@ struct Args {
     show_layouts: bool,
     fingerprint: Option<PathBuf>,
     windows: Vec<u32>,
+    wire: Wire,
+    quality: Option<PathBuf>,
+    quality_out: Option<PathBuf>,
+    against: Option<PathBuf>,
+    quality_rows: u32,
 }
 
 impl Args {
@@ -240,6 +266,11 @@ fn parse() -> Args {
         show_layouts: false,
         fingerprint: None,
         windows: Vec::new(),
+        wire: Wire::F16,
+        quality: None,
+        quality_out: None,
+        against: None,
+        quality_rows: 128,
     };
     let mut it = std::env::args().skip(1);
     let list = |v: String| v.split(',').map(str::to_owned).collect::<Vec<_>>();
@@ -315,6 +346,18 @@ fn parse() -> Args {
             "--windows" => {
                 args.windows = list(value()).iter().map(|s| s.parse().expect("rows")).collect()
             }
+            "--wire" => {
+                let name = value();
+                args.wire = match name.as_str() {
+                    "f16" => Wire::F16,
+                    "f32" => Wire::F32,
+                    _ => panic!("--wire {name}"),
+                };
+            }
+            "--quality" => args.quality = Some(value().into()),
+            "--quality-out" => args.quality_out = Some(value().into()),
+            "--against" => args.against = Some(value().into()),
+            "--quality-rows" => args.quality_rows = value().parse().expect("rows"),
             "--chat-var" => {
                 let pair = value();
                 let (name, text) = pair.split_once('=').expect("--chat-var name=value");
@@ -751,12 +794,14 @@ fn main() {
     }
     let profile = Arc::new(Profile::new());
     let widest = args.windows.iter().copied().max().unwrap_or(0);
-    let logit_rows = widest.max(16);
+    let quality_rows = if args.quality.is_some() { args.quality_rows } else { 0 };
+    let logit_rows = widest.max(16).max(quality_rows);
     let vocabulary: Option<Arc<[u32]>> = args.draft_vocab.as_ref().map(|path| {
         ares_model::files::read_draft_vocabulary(path).expect("the draft vocabulary").into()
     });
     let options = Options {
         precision: args.precision,
+        wire: args.wire,
         layouts: args.layouts,
         state: args.state,
         kv: args.kv,
@@ -847,6 +892,12 @@ fn main() {
                 median(&mut wall)
             );
         }
+    }
+
+    if let Some(dir) = &args.quality {
+        let out = args.quality_out.as_deref().expect("--quality needs --quality-out DIR");
+        quality::run(&mut session, dir, out, args.against.as_deref(), &args);
+        return;
     }
 
     for dir in &args.captures {
@@ -1136,6 +1187,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
     let profile = Arc::new(Profile::new());
     let options = Options {
         precision: args.precision,
+        wire: args.wire,
         layouts: args.layouts,
         state: args.state,
         kv: args.kv,
@@ -1513,6 +1565,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
     let profile = Arc::new(Profile::new());
     let options = Options {
         precision: args.precision,
+        wire: args.wire,
         layouts: args.layouts,
         state: args.state,
         kv: args.kv,

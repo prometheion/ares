@@ -19,7 +19,7 @@ use ares_cuda::{
     OutputGate, PUSH_MAX_VALUES, PinnedBuffer, Plan, PlanBuffers, PlanConfig, Planner, Precision,
     PrefillPath, RopeParams, Segment, StateFormat, StepDims, Stream, WeightLayout, WeightRange,
 };
-use ares_cuda::{PUSH_MAX_ROWS, PushSlot};
+use ares_cuda::{PUSH_MAX_ROWS, PushSlot, Wire};
 use ares_quant::act;
 use ares_runtime::{Links, Logits, ModelError, PinnedRam, Split};
 
@@ -73,6 +73,12 @@ pub struct Options {
     /// product. The server always runs [`Precision::Fast`]; the exact products
     /// are a tool of the tests, which hold the device to the CPU reference.
     pub precision: Precision,
+    /// How the partial results of a tensor split cross between the devices
+    /// ([`Options::wire`]): f16 by default, f32 in the exact mode whatever
+    /// this says. The server always runs the default; f32 with the fast
+    /// products is a tool of the tests and the reference of the measurement
+    /// of fewer bits on the link (`docs/dev/experiments/merge-bits.md`).
+    pub wire: Wire,
     /// How each matrix gets its layout on the device: by default measured
     /// per matrix when the model is loaded, decode steps first.
     pub layouts: Layouts,
@@ -137,6 +143,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             precision: Precision::Fast,
+            wire: Wire::F16,
             layouts: Layouts::default(),
             state: StateFormat::F32,
             kv: (CacheFormat::Q8, CacheFormat::Q8),
