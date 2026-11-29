@@ -79,7 +79,6 @@ use super::load::{
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
-use crate::blocks::graphs::{GraphCounts, StepGraphs};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -584,25 +583,6 @@ pub struct Part {
     /// The tokens of the head's rows (u32 each) when a draft vocabulary
     /// orders them, on the part with the head.
     head_tokens: Option<DeviceBuffer>,
-    /// The layers of steps of the decode kernels, each recorded as a CUDA graph (by layer),
-    /// whether steps use them, whether a layer is being recorded now, and the copies
-    /// of route records that wait for its launch ([`Part::enqueue_layer`]).
-    graphs: StepGraphs<usize>,
-    use_graphs: bool,
-    recording: bool,
-    routed_later: Vec<RoutedCopies>,
-}
-
-/// What a layer leaves for the host behind its router, enqueued on the side stream and the
-/// predictions' stream: when the layer is recorded into a graph, behind its launch.
-#[derive(Clone, Copy, Debug)]
-struct RoutedCopies {
-    layer: usize,
-    record: DevicePtr,
-    record_bytes: usize,
-    act: DevicePtr,
-    rows: u32,
-    token: u32,
 }
 
 impl std::fmt::Debug for Part {
@@ -915,10 +895,6 @@ impl Part {
             token_rows: None,
             spliced: Vec::new(),
             head_tokens: None,
-            graphs: StepGraphs::default(),
-            use_graphs: true,
-            recording: false,
-            routed_later: Vec::new(),
             w,
             f,
         })
@@ -2114,70 +2090,8 @@ impl Part {
         self.mark(env.stream, Phase::Mixers)
     }
 
-    /// The predictions behind the router of a layer of a decode step, and the copies of its
-    /// record and its rows to the board, on their streams behind the router's event.
-    fn routed_copies(&mut self, c: RoutedCopies) -> Result<(), ModelError> {
-        let i = c.layer;
-        if self.role != Role::Worker {
-            self.enqueue_prediction(i, c.act, c.rows, c.token)?;
-        }
-        self.side.wait_event(&self.routed[i])?;
-        // SAFETY: the record and the rows of this layer are not written again before the next
-        // step, which begins once the host has every route record of this one; the board
-        // holds a record and the rows of the most rows per layer.
-        unsafe {
-            self.side.copy_to_host(self.board.record_dst(i), c.record, c.record_bytes)?;
-            // The rows as the kernels read them, behind the record: what the
-            // CPU needs if it computes an expert the layer misses.
-            self.side.copy_to_host(
-                self.board.rows_dst(i),
-                c.act,
-                cpu_act_bytes(self.n as usize, c.rows as usize),
-            )?;
-        }
-        self.board.copies_enqueued(i, &self.side)?;
-        Ok(())
-    }
-
-    /// Whether the layers of steps of the decode kernels run as CUDA graphs: on unless a
-    /// test compares them with the launches, and off for the MTP block's part.
-    pub fn set_graphs(&mut self, on: bool) {
-        self.use_graphs = on;
-    }
-
-    /// How many layers ran as graphs, and how many of them needed an instance of their own.
-    pub fn graph_counts(&self) -> GraphCounts {
-        self.graphs.counts
-    }
-
-    /// Enqueues layer `i` of the part for the rows of the step. A layer of a step of the
-    /// decode kernels runs as a CUDA graph recorded at every step (`blocks/graphs.rs`): its
-    /// kernels with less time between them. The copies of its route record and the
-    /// predictions run on streams of their own, behind the router's event, which the graph
-    /// records when it runs; they are enqueued behind the launch. A layer of a wide step, of
-    /// a pass or of a part that keeps a profile (its marks are events the host reads)
-    /// launches kernel by kernel.
+    /// Enqueues layer `i` of the part for the rows of the step.
     pub fn enqueue_layer(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
-        let rows = env.record.dims().n_rows;
-        if !self.use_graphs
-            || self.marks.is_some()
-            || Self::is_wide(rows)
-            || self.pass_record().is_some()
-        {
-            return self.layer_launches(env, i);
-        }
-        let mut graphs = std::mem::take(&mut self.graphs);
-        self.recording = true;
-        let result = graphs.run(env.stream, i, self, |part| part.layer_launches(env, i));
-        self.recording = false;
-        self.graphs = graphs;
-        let later = std::mem::take(&mut self.routed_later);
-        result?;
-        later.into_iter().try_for_each(|copies| self.routed_copies(copies))
-    }
-
-    /// [`Part::enqueue_layer`], launch by launch.
-    fn layer_launches(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
         let layer: LayerW =
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
@@ -2763,22 +2677,24 @@ impl Part {
                     self.q4.route_split(stream, full, owner, record, to, zero, cap)?;
                 }
             }
-            let copies = RoutedCopies {
-                layer: i,
-                record,
-                record_bytes: w.shape.record_bytes(rows) as usize,
-                act: m,
-                rows,
-                token: env.token,
-            };
-            if self.recording {
-                // Other streams wait for the router of the graph's launch.
-                self.routed[i].record_in_graph(stream)?;
-                self.routed_later.push(copies);
-            } else {
-                self.routed[i].record(stream)?;
-                self.routed_copies(copies)?;
+            self.routed[i].record(stream)?;
+            if self.role != Role::Worker {
+                self.enqueue_prediction(i, m, rows, env.token)?;
             }
+            self.side.wait_event(&self.routed[i])?;
+            self.side.copy_to_host(
+                self.board.record_dst(i),
+                record,
+                w.shape.record_bytes(rows) as usize,
+            )?;
+            // The rows as the kernels read them, behind the record: what the
+            // CPU needs if it computes an expert the layer misses.
+            self.side.copy_to_host(
+                self.board.rows_dst(i),
+                m,
+                cpu_act_bytes(self.n as usize, rows as usize),
+            )?;
+            self.board.copies_enqueued(i, &self.side)?;
             self.mark(stream, Phase::Experts)?;
             if self.role != Role::Worker
                 && let Some(shared) = &w.shared

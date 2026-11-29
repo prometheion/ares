@@ -993,23 +993,6 @@ impl<'g> Session<'g> {
         all.get(i * n_vocab..(i + 1) * n_vocab)
     }
 
-    /// Whether the parts run the layers of steps of the decode kernels as CUDA graphs
-    /// ([`Part::set_graphs`]): on unless a test compares them with the launches.
-    pub fn set_graphs(&mut self, on: bool) {
-        self.parts.iter_mut().for_each(|part| part.set_graphs(on));
-    }
-
-    /// The layers the parts ran as graphs, and how many needed an instance of their own.
-    pub fn graph_counts(&self) -> crate::qwen35::device::GraphCounts {
-        let mut counts = crate::qwen35::device::GraphCounts::default();
-        for part in &self.parts {
-            let c = part.graph_counts();
-            counts.pieces += c.pieces;
-            counts.instantiated += c.instantiated;
-        }
-        counts
-    }
-
     /// What the last step took.
     pub fn last_time(&self) -> StepTime {
         self.last
