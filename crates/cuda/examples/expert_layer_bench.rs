@@ -178,6 +178,18 @@ fn main() -> Result<()> {
             };
             shape.check()?;
             let name = format!("blk.{index} {}/{}", gate.ty, down.ty);
+            // The kernels a model's load chooses for the shape on this device.
+            let started = Instant::now();
+            let choice = kernels.measure(&shape)?;
+            println!(
+                "    {name}: measured in {:.1} ms: gate and up in the second shape at 1/2/4/8 \
+                 rows {:?} ({:?} us), down in rows {} ({:?} us)",
+                started.elapsed().as_secs_f64() * 1e3,
+                choice.gate_up_w4,
+                choice.gate_up_us,
+                choice.down_rows,
+                choice.down_us
+            );
             for (n_rows, same_rows) in
                 [(1u32, false), (2, false), (4, false), (8, false), (8, true)]
             {

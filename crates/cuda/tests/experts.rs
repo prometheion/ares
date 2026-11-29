@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, ExpertKernels, ExpertShape, HostShare, Kernels, NearEntry, PinnedBuffer,
-    PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream,
-    hidden_position,
+    Device, DeviceBuffer, ExpertChoice, ExpertKernels, ExpertShape, HostShare, Kernels, NearEntry,
+    PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights,
+    RouteRecord, Stream, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -334,8 +334,21 @@ impl Rig {
 /// Routes `x` and computes the experts, with every picked expert in a slot
 /// (slots in a scrambled order, so that a slot is never the expert's number).
 fn run_layer(device: &Device, layer: &Layer<'_>, x: &[f32], n_rows: u32, groups: bool) -> Run {
+    run_layer_as(device, layer, x, n_rows, groups, ExpertChoice::DEFAULT)
+}
+
+/// [`run_layer`] with the kernels `choice` names.
+fn run_layer_as(
+    device: &Device,
+    layer: &Layer<'_>,
+    x: &[f32],
+    n_rows: u32,
+    groups: bool,
+    choice: ExpertChoice,
+) -> Run {
     let shape = &layer.shape;
     let rig = Rig::new(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+    rig.experts.keep_choice(shape, choice);
     let record = rig.route(shape, x, n_rows, 77);
     let parsed = RouteRecord::parse(&record, shape.top_k, n_rows).expect("a record");
     assert_eq!(parsed.token(), 77);
@@ -1167,6 +1180,93 @@ fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
                 }
             }
         }
+    }
+}
+
+/// The kernels a device may choose ([`ExpertKernels::measure`]) on the types that have two:
+/// gate and up of IQ2_S, Q4_K and Q5_K in the plain form's second shape and down of Q5_1 and
+/// Q8_0 in rows match the reference at the model's widths; the second shape gives the hidden
+/// values the bits of the first; and with down in rows a row has the same bits alone and in a
+/// step of 2, 3, 4 or 8 rows, whichever shape of gate and up each step takes.
+#[test]
+fn the_kernels_a_device_chooses_match_the_reference_and_keep_the_bits() {
+    let Some(gpus) = gpus() else { return };
+    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let shaped = ExpertChoice { gate_up_w4: [true; 4], ..ExpertChoice::DEFAULT };
+    // A step of one row in the second shape, larger ones in the first: what a measurement
+    // may choose.
+    let mixed = ExpertChoice { gate_up_w4: [true, false, false, false], down_rows: true, ..other };
+    let pairs = [
+        (GgmlType::IQ2_S, GgmlType::Q2_0),
+        (GgmlType::Q4_K, GgmlType::Q5_1),
+        (GgmlType::Q5_K, GgmlType::Q8_0),
+        (GgmlType::IQ2_S, GgmlType::Q5_1),
+    ];
+    for (i, (gate_ty, down_ty)) in pairs.into_iter().enumerate() {
+        let shape = wide_shape(gate_ty, down_ty);
+        let name = format!("{gate_ty} and {down_ty}, {} x {}", shape.n_embd, shape.n_ff);
+        let layer = layer_of(name, shape, 1100 + i as u64, &mut random_blocks_of_one_size);
+        let n = shape.n_embd as usize;
+        let mut rng = Rng(0x5851f42d4c957f2d + i as u64);
+        let x: Vec<f32> = (0..8 * n).map(|_| rng.activation()).collect();
+        for device in gpus {
+            for n_rows in [1u32, 2, 4, 8] {
+                let x = &x[..n_rows as usize * n];
+                let run = run_layer_as(device, &layer, x, n_rows, false, other);
+                let dev = check_run(&layer, x, n_rows, &run);
+                assert_close(&layer, device, n_rows, &dev);
+                let first = run_layer(device, &layer, x, n_rows, false);
+                let second = run_layer_as(device, &layer, x, n_rows, false, shaped);
+                assert_eq!(first.hidden, second.hidden, "{}: {n_rows} rows", layer.name);
+            }
+            for choice in [other, mixed] {
+                let alone: Vec<Vec<f32>> = (0..8)
+                    .map(|row| {
+                        run_layer_as(device, &layer, &x[row * n..(row + 1) * n], 1, true, choice)
+                            .out
+                    })
+                    .collect();
+                for n_rows in [2u32, 3, 4, 8] {
+                    let x = &x[..n_rows as usize * n];
+                    let batch = run_layer_as(device, &layer, x, n_rows, false, choice);
+                    for (row, alone) in alone.iter().enumerate().take(n_rows as usize) {
+                        assert_eq!(
+                            *alone,
+                            batch.out[row * n..(row + 1) * n],
+                            "{}: row {row} of {n_rows}",
+                            layer.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The measurement at load: it chooses for a shape with two kernels and keeps the choice, a
+/// second call and a second set of the device's kernels take it without measuring again, and
+/// a shape with one kernel each is not probed.
+#[test]
+fn the_kernels_of_a_shape_are_measured_once_per_device() {
+    let Some(gpus) = gpus() else { return };
+    let probed = wide_shape(GgmlType::Q4_K, GgmlType::Q5_1);
+    let single = wide_shape(GgmlType::IQ2_XXS, GgmlType::Q2_0);
+    for device in gpus {
+        let kernels = ExpertKernels::load(device).unwrap();
+        let choice = kernels.measure(&probed).unwrap();
+        assert!(choice.measured);
+        for rows in 0..4 {
+            assert!(choice.gate_up_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+            assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+        }
+        eprintln!("{}: {choice:?}", device.info().name);
+        assert_eq!(kernels.choice(&probed), choice);
+        assert_eq!(ExpertKernels::load(device).unwrap().measure(&probed).unwrap(), choice);
+        let one = kernels.measure(&single).unwrap();
+        assert!(one.measured);
+        assert_eq!(one.gate_up_w4, [false; 4]);
+        assert!(!one.down_rows);
+        assert_eq!(one.gate_up_us, [[0.0; 2]; 4]);
     }
 }
 

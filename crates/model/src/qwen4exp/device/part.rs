@@ -50,9 +50,10 @@ use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
     ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnItem, AttnRow, AttnShape,
     CacheFormat, CommitSet, Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event,
-    ExpertKernels, ExpertRowKernels, KeptRows, Kernels, KeyFormat, LayerKernels, ListHandOver,
-    MAX_BATCH, MixerMatrix, OutputGate, PinnedBuffer, Plan, Planner, Precision, Q4Kernels,
-    ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord, Stream, WeightLayout,
+    ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertShape, KeptRows, Kernels, KeyFormat,
+    LayerKernels, ListHandOver, MAX_BATCH, MixerMatrix, OutputGate, PinnedBuffer, Plan, Planner,
+    Precision, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord,
+    Stream, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -658,7 +659,36 @@ impl Part {
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
             part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts.count)?);
         }
+        part.measure_experts();
         Ok(part)
+    }
+
+    /// The shapes of the routed experts of the part's layers, each once.
+    fn expert_shapes(&self) -> Vec<ExpertShape> {
+        let mut shapes: Vec<ExpertShape> = Vec::new();
+        for layer in &self.w.layers {
+            if !shapes.contains(&layer.moe.shape) {
+                shapes.push(layer.moe.shape);
+            }
+        }
+        shapes
+    }
+
+    /// Measures which of the experts' decode kernels the device runs for each shape of the
+    /// part's layers (`ExpertKernels::measure`: once per device and shape in the process,
+    /// before the slots are filled). A probe that fails, as one that finds no memory, leaves
+    /// the kernels that run unmeasured, and the report says so.
+    pub(super) fn measure_experts(&self) {
+        for shape in self.expert_shapes() {
+            if self.experts.measure(&shape).is_err() {
+                self.experts.keep_choice(&shape, ExpertChoice::DEFAULT);
+            }
+        }
+    }
+
+    /// What [`Part::measure_experts`] chose, per shape.
+    pub fn expert_choices(&self) -> Vec<(ExpertShape, ExpertChoice)> {
+        self.expert_shapes().into_iter().map(|s| (s, self.experts.choice(&s))).collect()
     }
 
     /// The part around its weights `w` and its frame `f`: reserves (under
