@@ -735,7 +735,7 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
   record for every 2 rows. Nsight Compute on the RTX 3060: 128 registers, 62 % of its
   instructions integer work, 16 of 32 lanes active, DRAM at 17 to 27 % of its peak. The new
   kernel gives every block of a row its own lane (10 lanes a row, 3 rows a step of a warp,
-  2 or 3 of them a lane), takes the block's scale and codes out of the 5 aligned words
+  2 of them a lane, 3 in the kernel for 8 rows: `FIELDS_ROWS`), takes the block's scale and codes out of the 5 aligned words
   around it with funnel shifts (a block is 18 bytes at any even address), and multiplies
   the codes in their fields: `(word >> 2 m) & 0x03030303` holds four values 4 apart, against
   hidden values that the gate and up kernel stores in that order (`ares_hidden_position`,
@@ -751,9 +751,16 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
   them in the last step of a row of 10 blocks, and issues the products of every row of the
   step for every expert. Its whole-row form (`ares_expert_gate_up_whole_<type>`, the same
   template with `WHOLE`) gives each group of lanes a whole gate row and up row and only the
-  rows that picked the expert. It is the form of the types where it was faster on both
-  cards (`WHOLE_ROW_GATE_UP` in `src/experts.rs`): IQ2_XXS and IQ1_M, 2 to 22 % from 1 to 8
-  rows. IQ2_S, Q4_K and Q5_K were slower in it at one row and keep the plain form; tables of
+  rows that picked the expert. It is the form of IQ2_XXS and IQ1_M (`WHOLE_ROW_GATE_UP` in
+  `src/experts.rs`), chosen per type on the three cards of the two tested classes (RTX 3060,
+  RTX 4070, RTX 4060 Ti, 2026-11-29): a layer's experts 1 to 25 % faster from 2 to 8 rows on
+  all three, and 1.5 to 12 % at one row except in one place: IQ2_XXS at one row with all ten
+  experts of a layer in the RTX 4070's slots, 38.9 against 38.6 us. With the four to six
+  experts of a layer that card computes in the model, its gate and up are 17 to 20 % faster
+  there too. IQ2_S, Q4_K and Q5_K were slower in it at one row and keep the plain form. The
+  3 rows a lane of the down kernel for 8 rows are the same kind of choice: against 2, 0.7 to
+  4 % faster when the rows share their experts, and at most 0.7 % slower when they do not
+  (all three cards). Tables of
   sign masks in shared memory instead of `__vcmpne4`, a split of the inner width over two
   groups of lanes and deeper unrolling were all slower (the measurements are in the same
   file).

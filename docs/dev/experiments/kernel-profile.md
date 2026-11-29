@@ -197,7 +197,7 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
    and from 30 to about 15 ms in a window of 8 rows. The down kernels are integer-bound (the
    2-bit codes of Q2_0 unpacked for `dp4a`, 128 registers); the gate and up kernels at half the
    bandwidth. The kernels for one, two and four rows (done) take a quarter off one row; the RTX
-   3060 is still at 141 GB/s for one row and 121 for eight (now 192 and 196: "Lever 1" below). The way: a rearranged form of an expert in its slot (the device layout's idea: a
+   3060 is still at 141 GB/s for one row and 121 for eight (now 192 and 194: "Lever 1" below). The way: a rearranged form of an expert in its slot (the device layout's idea: a
    warp's lanes load a tile of rows in one load) and the decode in registers for the tensor
    cores, as the dense few-row kernels do, or fewer instructions per code in the `dp4a` kernels.
 2. **27B: the merges of the tensor split at 9 to 16 rows**: 3.3 to 9.5 ms on the RTX 3060,
@@ -243,71 +243,130 @@ gate and up of IQ2_XXS and IQ1_M take a whole row per group of lanes; the router
 groups with prefix sums over the block. The bits of a row are the same alone and in a batch, the
 route record is the same bit for bit; the down products are summed in another order than before.
 
+The numbers below were taken again after review (2026-11-29 afternoon) as alternating runs at a
+1-minute load below 1.5: the first ones had started at loads up to 2.3, and their before and
+after columns came from two different pairs of runs. The test machine's RTX 4060 Ti (Ada, 288
+GB/s, the file there UD-Q4_K_XL) is measured beside the two local cards.
+
 **The layer** (`expert_layer_bench`, Flash-Next IQ2_XS, every pick in a slot; microseconds a
-layer for the experts, two runs each, before / after; loads 1.2 to 2.3 at the start of the runs,
-the repeats within 1 %):
+layer for the experts, the median of 4 runs of main 0a8ffef5 and 4 of the branch in turn; loads
+0.78 to 0.97 at the start of the local runs, 1.37 to 1.48 on the test machine; the runs of one
+build within 1 % of each other but for some cells of IQ2_S at 2 and 4 rows and with the same
+experts, which take one of two values up to 6 % apart):
 
-| Layer | rows | experts | RTX 4070 before | after | RTX 3060 before | after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| blk.0, IQ2_S / Q2_0 | 1 | 10 | 53.5, 49.7 | 42.6, 40.7 | 102.5, 102.4 | 70.9, 71.0 |
-| | 2 | 20 | 111.1, 105.1 | 75.1, 75.0 | 182.0, 183.7 | 130.4, 123.2 |
-| | 4 | 34 | 178.8, 178.7 | 119.8, 119.9 | 346.3, 344.0 | 209.8, 211.1 |
-| | 8 | 64 | 360.2, 360.7 | 226.1, 227.1 | 790.7, 785.8 | 468.1, 470.0 |
-| | 8, the same 10 experts | 10 | 128.0, 128.0 | 96.5, 96.4 | 250.0, 248.0 | 174.1, 175.0 |
-| blk.1, IQ2_XXS / Q2_0 | 1 | 10 | 47.7, 47.6 | 38.8, 38.9 | 95.5, 94.7 | 57.8, 58.1 |
-| | 8 | 74 | 432.2, 430.8 | 238.3, 238.1 | 946.9, 940.2 | 433.1, 434.7 |
-| | 8, the same 10 | 10 | 130.4, 130.3 | 84.7, 84.9 | 258.4, 256.4 | 148.7, 149.4 |
-| blk.8, IQ1_M / Q2_0 | 1 | 10 | 53.1, 52.9 | 41.0, 41.0 | 98.5, 97.8 | 61.7, 61.9 |
-| | 8 | 68 | 418.1, 417.2 | 252.2, 252.6 | 880.2, 874.4 | 436.8, 438.1 |
-| | 8, the same 10 | 10 | 144.3, 144.3 | 98.1, 98.2 | 278.0, 275.9 | 163.1, 164.0 |
+| Layer | rows | experts | RTX 4070 before | after | RTX 3060 before | after | RTX 4060 Ti before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| blk.0, IQ2_S / Q2_0 | 1 | 10 | 53.5 | 42.7 | 102.4 | 71.0 | 74.9 | 62.2 |
+| | 2 | 20 | 111.1 | 76.4 | 182.4 | 123.9 | 137.6 | 116.4 |
+| | 4 | 34 | 178.4 | 122.0 | 345.4 | 211.4 | 250.7 | 196.0 |
+| | 8 | 64 | 359.9 | 226.2 | 789.5 | 472.9 | 538.5 | 361.4 |
+| | 8, the same 10 experts | 10 | 127.7 | 97.7 | 249.3 | 176.6 | 156.6 | 112.1 |
+| blk.1, IQ2_XXS / Q2_0 | 1 | 10 | 47.6 | 39.0 | 95.2 | 58.3 | 69.5 | 56.2 |
+| | 2 | 18 | 90.5 | 60.5 | 169.4 | 97.4 | 115.8 | 94.8 |
+| | 4 | 37 | 199.2 | 114.5 | 403.8 | 193.5 | 256.6 | 187.8 |
+| | 8 | 74 | 431.1 | 238.2 | 945.0 | 437.4 | 601.5 | 374.5 |
+| | 8, the same 10 | 10 | 130.1 | 84.7 | 257.7 | 150.7 | 159.7 | 98.5 |
+| blk.8, IQ1_M / Q2_0 | 1 | 10 | 53.0 | 41.0 | 98.2 | 62.2 | 69.8 | 54.8 |
+| | 2 | 20 | 113.5 | 77.0 | 208.3 | 128.0 | 134.8 | 107.1 |
+| | 4 | 40 | 224.1 | 143.3 | 440.9 | 245.3 | 286.1 | 209.0 |
+| | 8 | 68 | 416.8 | 252.1 | 878.8 | 440.6 | 577.0 | 360.6 |
+| | 8, the same 10 | 10 | 144.0 | 98.0 | 277.2 | 165.4 | 171.4 | 107.1 |
 
-The router of a layer: RTX 4070 24 to 27 -> 20 to 22.5 us at one row, 37.5 -> 32 at eight; RTX
-3060 42 -> 35 and 54 -> 45. 48 layers of blk.0 with the router, enqueued whole: RTX 4070 3.5 to
-3.9 -> 2.9 to 3.1 ms at one row, 19.2 -> 12.6 at eight; RTX 3060 6.9 -> 5.1 and 40.7 -> 25.0. The
-RTX 3060 now reads a layer's experts at 192 GB/s at one row (141 before) and 196 at eight (120),
-the RTX 4070 at 312 to 335 and 381 (253 and 254). Of the steps on the way: the down kernel of
-Q2_0 alone (random weights of the real shapes, in a micro bench outside the repository) went from
-49 to 18 us at one row and from 536 to 117 at eight on the RTX 3060, from 24.5 to 10.4 and from
-244 to 88 on the RTX 4070; the whole-row form took gate and up of IQ2_XXS from 50 to 42 us at
-one row and from 470 to 367 at eight on the RTX 3060, and from 217 to 175 at eight on the RTX
-4070 (26 at one row before and after).
+The router of a layer (median, one row / eight): RTX 4070 26.9 / 37.4 -> 22.5 / 31.5 us, RTX 3060
+41.8 / 54.1 -> 35.3 / 45.2, RTX 4060 Ti 25.4 / 39.2 -> 21.6 / 33.5. 48 layers of blk.0 with the
+router, enqueued whole: RTX 4070 3.86 to 3.88 -> 3.13 to 3.14 ms at one row, 19.12 to 19.23 ->
+12.28 to 12.82 at eight; RTX 3060 6.92 to 6.93 -> 5.08 to 5.09 and 40.58 to 40.98 -> 25.09 to
+25.30; RTX 4060 Ti 4.97 to 5.16 -> 4.19 and 27.94 to 28.01 -> 19.18 to 19.19. A layer's experts
+and router now read at 252 -> 312 GB/s (one row) and 255 -> 381 to 398 (eight) on the RTX 4070
+(of 479), 141 -> 192 and 120 -> 194 on the RTX 3060 (of 341), 196 -> 233 and 175 -> 255 on the
+RTX 4060 Ti (of 288).
 
-**What did not win** (the same bench, both cards): the streamed form of the first attempt (each
-warp's rows through a ring in shared memory by `cp.async`) was slower on the RTX 4070 (one row
-4.95 against 3.88 ms for 48 layers); gate and up with the signs from a table of masks in shared
-memory instead of `__vcmpne4` was slower for IQ2_S and IQ2_XXS (more shared loads per weight);
-gate and up of IQ2_S, Q4_K and Q5_K in the whole-row form were up to 18 % slower at one row
-with 8 to 10 experts (its group of lanes walks a whole row; IQ2_S's blocks of 82 bytes then
-miss L1 more); four rows of gate as 40 neighbouring blocks, a split of the inner width over
-two groups of lanes, and unrolling by 2 or 4 were each slower on one card or the other. Q5_1
-and Q8_0 as down (the UD-Q4_K_XL and UD-Q5_K_XL files) were at 83 to 91 % of the bandwidth
-already with the template's kernel; a down kernel of the same layout as Q2_0's for any type
-was 6 % faster on the RTX 3060 and 5 % slower on the RTX 4070, so they keep theirs. What bounds
-gate and up of IQ2_S on the RTX 3060 at one row is its grid: 200 blocks of 8 warps where the
-device holds 168, a second wave of 32; in the model the RTX 3060 has 4 to 8 of a layer's 10
-experts, where a layer costs 33 us for 4 and 46 for 6.
+**Each choice by itself** (the same bench, 3 runs of each in turn, loads 0.98 to 1.08 here and
+1.18 to 1.39 on the test machine; median us):
+
+- *The whole-row form of gate and up* (commit ac07aeea against its parent, and the final tree
+  against the same tree without the form; both pairs agree within 1 %): IQ2_XXS 38.6 -> 38.9 on
+  the RTX 4070 at one row, 66.2 -> 58.0 on the RTX 3060, 57.1 -> 56.2 on the RTX 4060 Ti; at 2 to
+  8 rows 4 to 16 %, 15 to 25 % and 1.4 to 14 % faster; IQ1_M 44.0 -> 41.0, 69.2 -> 61.8 and 56.9
+  -> 54.8 at one row, 8 to 13 %, 13 to 19 % and 6 to 15 % at 2 to 8 rows. IQ2_S is unchanged (it
+  keeps the plain form). The one row where the form is not faster, IQ2_XXS with all ten experts
+  on the RTX 4070, is 0.8 % slower; with the 4 or 6 experts of a layer the RTX 4070 computes in
+  the model (the micro bench, random weights) its gate and up are 17 to 20 % faster (12.7 ->
+  10.1 and 16.2 -> 13.4 us).
+- *3 rows a lane in the down kernel of Q2_0 for 8 rows* (against 2): with the rows' experts all
+  different 0.4, 0.6 and 0.6 % slower on the RTX 4070, 0.6, 0.3 and 0.1 % on the RTX 3060, the
+  same on the RTX 4060 Ti; with the same 10 experts 0.7 to 1.2 %, 3.7 to 4.3 % and 2.7 to 3.0 %
+  faster.
+- *The router* (the only change for the types of the UD files; RTX 4060 Ti, UD-Q4_K_XL, 3 runs of
+  each in turn): 25.5 / 39.2 -> 21.6 / 33.5 us; the experts of a Q4_K / Q5_1 layer 126.3 ->
+  122.6 us at one row and the same at 2 to 8 rows (243.4, 402.3, 734.0), of a Q5_K / Q8_0 layer
+  the same at every row count (152.3, 312.3, 596.8, 1051.0); 48 layers 7.80 -> 7.43 ms at one
+  row, 37.34 -> 37.13 at eight.
 
 **Decode end to end** (`qwen4exp_run --decode-at 1000 --breakdown --windows 1,2,4,8`, both
-cards, `--ram-gib 8`, the split pinned with `--core-share 0.7733 --shared worker`, two rounds
-alternating, loads 1.16 to 1.46 at the start; ms per step, median of 64):
+cards, `--ram-gib 8`, the split pinned with `--spread tensor --mixer 0 --core-share 0.749
+--shared worker`, so no role trial ran; four rounds of main and the branch in turn, loads 0.93 to
+1.47 at the start; ms per step, median of 64, the four rounds in order):
 
-| | decode at 1000 | at 1064 | window of 1 | 2 | 4 | 8 | RTX 3060's experts at 8 rows |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| before | 22.00, 21.06 | 19.56, 20.02 | 19.95, 20.04 | 29.80, 27.93 | 46.80, 42.38 | 70.14, 69.37 | 30.97, 29.57 |
-| after | 19.90, 19.99 | 19.52, 21.14 | 18.56, 19.17 | 27.65, 32.11 | 43.80, 49.72 | 65.40, 63.47 | 24.79, 24.72 |
+| | before | after |
+| --- | --- | --- |
+| decode at 1000 | 20.52, 20.94, 20.74, 20.11 | 23.49, 21.30, 17.82, 18.87 |
+| its steps that missed only into RAM or the CPU | 16.44, 16.66, 16.25, 16.55 | 15.99, 15.43, 15.32, 15.32 |
+| decode at 1064 | 21.64, 21.11, 20.72, 19.55 | 26.08, 20.78, 23.15, 20.18 |
+| its steps that missed only into RAM or the CPU | 17.16, 17.30, 17.14, 17.24 | 16.94, 16.05, 16.52, 16.14 |
+| window of 1 row | 19.73, 20.01, 20.74, 20.84 | 21.89, 19.38, 20.59, 24.49 |
+| 2 rows | 34.60, 33.99, 40.06, 32.22 | 35.02, 29.70, 29.15, 32.72 |
+| 4 rows | 41.70, 42.55, 40.50, 44.00 | 53.75, 38.40, 39.63, 40.22 |
+| 8 rows | 63.96, 63.79, 67.31, 64.14 | 76.90, 59.34, 58.56, 66.40 |
+| RTX 3060's experts at 8 rows | 26.56, 27.15, 28.71, 27.58 | 34.20, 22.14, 21.32, 27.69 |
 
-Without the pin (the load's trial chose the split; one run of before chose another): one row
-20.75 / 19.29 before, 19.36 to 19.65 / 18.95 to 20.37 after; windows of 8 rows 65.16 to 66.50
-before, 55.57 and 60.00 after. With the experts of the RTX 3060 a quarter faster, a step is
-5 to 9 % faster: the misses of the tiers (5 to 11 experts a step on the CPU here) and the RTX
-4070's mixers are the rest of the step, and their spread between runs is as large as the
-gain at 2 and 4 rows. On the RTX 3060 alone (`--devices 1`, two rounds): one row 46.56 to
-48.46 before and 45.33 to 48.08 after (about 90 experts a step on the CPU bound it), windows
-of 8 rows 197.3 and 215.3 before, 166.5 and 174.3 after.
+A step's median moves with the tiers: the experts a step finds outside its slots (5 to 14 here)
+and whether one of them comes from the file (most steps) differ from run to run, and the
+branch's down kernel sums in another order, so the model writes another text and meets other
+misses. What moved the same way in every round is the median of the steps whose misses came
+only from RAM or the CPU: 16.50 -> 15.38 ms at 1000 (-7 %) and 17.20 -> 16.33 at 1064 (-5 %),
+the two sets of four not overlapping. The other rows change by less than their spread; the
+branch's first round is slower everywhere, its RTX 4070's mixers included (46.4 ms against
+37.5 to 39.5 in the other rounds, kernels the branch does not touch), so a disturbance of the
+machine and not the change. A step of the device time per kind counts what the kernels wait for
+too (misses, the other card), which is why the experts' device time at 8 rows spreads as much.
+The RTX 3060 alone (`--devices 1`, two rounds): decode at 1000 47.76 and 45.85 before, 44.64 and
+47.63 after; windows of 8 rows 193.2 and 205.4 before, 187.5 and 170.6 after (80 to 140 experts
+a step on the CPU bound it).
 
-**Costs.** No VRAM for data; the module of the experts' kernels is 9.8 MB against 9.0 (the
-new kernels on each device). Opening the model took 3.4 to 4.3 s after against 3.5 to 4.5
-before (two cards), the same.
+So a layer's experts are 17 to 54 % faster on every card, and a step of Flash-Next at one
+row about 1 ms (5 to 7 %) where it does not wait for the drive; the profile's 25 % is not
+reached, since the rest of a step is the tiers' misses and the RTX 4070's mixers.
 
-**Not measured:** the test machine (RTX 4060 Ti, UD-Q4_K_XL): its types keep their kernels
-(above), but the router's change applies to it.
+**The test machine** (RTX 4060 Ti 16 GB, Flash-Next UD-Q4_K_XL, one card, three rounds each in
+turn, loads 0.94 to 1.49): only the router changes for its types. Decode at 1000 with
+`--ram-gib 40` 47.10, 44.85, 44.70 before, 44.78, 44.65, 43.87 after; windows of 8 rows 130.6,
+126.5, 128.2 and 131.2, 124.9, 127.0. With `--ram-gib 16` 75.69, 76.48, 73.61 and 78.92,
+78.00, 72.86; windows of 8 rows 258.7, 261.0, 242.2 and 243.8, 262.9, 238.1. The router's
+0.2 ms a step does not show above the spread of 155 to 220 experts a step outside VRAM.
+
+**Costs.** No VRAM for data. The fat binary of the experts' kernels is 9.8 MiB against 9.0
+(both classes; a device loads its own). Opening the model: two cards with the split pinned 3.4
+to 4.1 s before and 3.3 to 4.2 after (the four rounds above); the RTX 3060 alone 3.7 and 3.8 s
+before and 4.6 and 4.6 after in these runs, 4.5 and 3.5 before and 3.4 and 4.3 after in the
+morning's (uploads 2.0 to 2.5 s in all); the RTX 4060 Ti 4.1 s (`--ram-gib 40`; 7.7 s for the first
+run of the day) and 2.2 s (16) before and after. No change that shows above the spread.
+
+**The output.** Every expert test of `ares-cuda` and every qwen4exp suite pass on both local
+cards and on the RTX 4060 Ti. Against the CPU reference on the made-up model of
+`qwen4exp_device`, main and the branch have the same error: every layer's experts 1.48e-2 and
+1.26e-2 relative RMS, the logits 1.29e-1 and 1.30e-1. One test judged where two replies part
+more strictly than that error allows: `drafts_change_no_token_in_any_placement`, whose replies
+alone and next to another sequence part at token 6 with the branch (the reference has the two
+tokens 0.098 of the RMS apart) and at token 93 on main (0.002); it now judges the fork by the
+near-tie bound the rest of its file uses (0.13 of the RMS).
+
+**What is left.** Gate and up of IQ2_S (34 of the 48 layers) are three quarters of a layer's
+experts' time; on the RTX 3060 at one row they are bound by their grid (200 blocks of 8 warps, 168
+resident) and per-warp latency, and none of the forms tried won on every card. The router's logits
+(f32, 64 blocks for 512 x 2560): 14 us on the RTX 4070 and 23 on the RTX 3060 for 5.2 MB, where a
+split of the inner width would change the logits' bits. As down, Q8_0 (UD-Q4_K_XL's and
+UD-Q5_K_XL's) gains in a kernel of Q2_0's layout at 8 rows (the micro bench: 458 -> 393 us on the
+RTX 3060, 304 -> 284 on the RTX 4070; from 1 % slower to 5 % faster at 1 to 4 rows), and Q5_1 on the
+RTX 3060 (43.4 -> 40.9 at one row, 426 -> 324 at eight) but not on the RTX 4070 (28.6 -> 30.1 at one
+row): a choice per device that is not built.

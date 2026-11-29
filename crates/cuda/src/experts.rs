@@ -63,14 +63,18 @@ const FIELDS_WARPS: u32 = 4;
 
 /// Output rows a lane of the down kernel of Q2_0 takes, for its kernels of up to 1, 2, 4 and 8
 /// rows (`kernels/experts.cu`): 3 for 8 rows, where a block's weights are multiplied with
-/// more hidden values, 2 below (measured on an RTX 3060 and an RTX 4070, 2026-11-29).
+/// more hidden values, 2 below. Measured 2026-11-29 on the RTX 3060, RTX 4070 and RTX 4060 Ti
+/// (both tested classes) on Flash-Next's layers: against 2 at 8 rows, 0.7 to 4 % faster when the
+/// rows share their experts and at most 0.7 % slower when they do not.
 const FIELDS_ROWS: [u32; 4] = [2, 2, 2, 3];
 
 /// The gate and up types whose decode kernels are the whole-row form (`kernels/expert_ffn.cuh`,
 /// `ares_expert_gate_up_whole_rows`): a group of lanes takes a whole row. Measured 2026-11-29
-/// on Flash-Next's shapes (2560 x 640) on an RTX 3060 and an RTX 4070, 1 to 8 rows and 4 to
-/// 79 experts: IQ2_XXS and IQ1_M 2 to 22 % faster on both; IQ2_S, Q4_K and Q5_K slower at one
-/// row, so they keep the plain form.
+/// on Flash-Next's layers (2560 x 640) on the RTX 3060, RTX 4070 and RTX 4060 Ti (both tested
+/// classes), 1 to 8 rows: IQ2_XXS and IQ1_M 1 to 25 % faster at 2 to 8 rows on all three and 1.5
+/// to 12 % at one row, except IQ2_XXS at one row with all 10 experts on the RTX 4070 (0.8 %
+/// slower; 17 to 20 % faster with the 4 to 6 experts that card computes of a layer in the
+/// model). IQ2_S, Q4_K and Q5_K were slower at one row, so they keep the plain form.
 const WHOLE_ROW_GATE_UP: [GgmlType; 2] = [GgmlType::IQ2_XXS, GgmlType::IQ1_M];
 
 /// The order in which the decode kernels store a pair's hidden values
