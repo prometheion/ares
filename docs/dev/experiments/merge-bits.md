@@ -58,8 +58,13 @@ and four greedy prompts (German, English, code, a tool call; 128 tokens). Runs:
 - **R**: f32 merges, the fast products the server runs. The reference of every candidate.
 - **A**: the exact products (`Precision::Exact`) with f32 merges. KL(A || R) and the flips
   between them are the loss that the removal of `--precision` (#59) accepted.
-- **L**: R with every matrix in the file's layout: another layout choice that a load can make
-  (the measured layouts differ from load to load). Beside, not a bound.
+- **L**: R with every matrix in the file's layout (`--layouts file`), where R has every matrix
+  that can have it in the device layout (`--layouts device`): the gap between the two extremes
+  of the layout choice. The server's default, `measured`, takes one or the other per matrix, so
+  L is the widest layout gap, not the change from one load to the next. Beside, not a bound.
+- **RM1, RM2, RM3** (after review 2): R with the server's `--layouts measured`, three loads one
+  after the other; RM2 and RM3 against RM1 are the difference the server shows from one load to
+  the next ("From one load to the next" below).
 - **F16, BF16, Q8, E4M3**: the candidates.
 - A second R against R gives the floor: KL 5e-8, no flip (not bit for bit: about 1e-5 at the
   most in a row).
@@ -185,6 +190,48 @@ they need a tolerance taken from such an interval, which one being the owner's c
 outside any tolerance this band supports: its 2.6 to 13 times lie above the upper end of every
 interval here (code 2.6 against 1.08, tools 4.2 against 2.41).
 
+### From one load to the next
+
+The server's default layouts (`measured`) are chosen at every load by timing both layouts of
+each shape, and near-equal times fall either way. Three loads of R with `--layouts measured`
+(15:49 to 15:55, one after the other, at a 1-minute load of 6.4, 3.4 and 2.6 from other work on
+the machine) put 36, 59 and 38 matrices of the 4070 in the file's layout and 28, 36 and 31 of
+the 3060, of 497 each. RM2 and RM3 against RM1, beside the forms against R:
+
+| Text | AR | F16 | Q8 | L | RM2 | RM3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *mean KL* | | | | | | |
+| german | 1.73e-5 | 1.65e-5 | 1.33e-4 | 2.34e-4 | 6.02e-5 | 2.12e-5 |
+| english | 5.20e-5 | 4.56e-5 | 6.80e-4 | 1.64e-3 | 2.85e-4 | 5.65e-5 |
+| code | 8.11e-5 | 6.86e-5 | 2.12e-4 | 3.78e-4 | 1.24e-4 | 8.18e-5 |
+| tools | 2.05e-2 | 2.60e-2 | 8.58e-2 | 1.03e-1 | 4.13e-2 | 2.35e-2 |
+| long | 2.40e-5 | 2.63e-5 | 1.64e-4 | 2.38e-4 | 6.50e-5 | 3.35e-5 |
+| long, last quarter | 1.65e-5 | 2.00e-5 | 1.23e-4 | 1.90e-4 | 5.11e-5 | 3.07e-5 |
+| *flips (not near ties)* | | | | | | |
+| german | 11 (0) | 9 (0) | 33 (0) | 41 (1) | 16 (0) | 13 (0) |
+| english | 5 (1) | 7 (1) | 33 (3) | 56 (8) | 17 (0) | 11 (0) |
+| code | 15 (1) | 11 (0) | 22 (1) | 29 (1) | 17 (0) | 12 (0) |
+| tools | 80 (33) | 80 (36) | 149 (100) | 204 (128) | 105 (57) | 74 (33) |
+| long | 63 (0) | 56 (0) | 187 (3) | 237 (0) | 103 (0) | 76 (0) |
+| long, last quarter | 16 (0) | 17 (0) | 49 (0) | 61 (0) | 25 (0) | 18 (0) |
+| *NLL change* | | | | | | |
+| german | -0.00006 | -0.00014 | +0.00019 | -0.00043 | +0.00023 | +0.00001 |
+| english | +0.00015 | +0.00023 | +0.00141 | +0.00136 | -0.00052 | +0.00002 |
+| code | -0.00031 | -0.00041 | -0.00010 | -0.00039 | -0.00025 | +0.00023 |
+| tools | -0.00905 | -0.00244 | -0.01365 | -0.00329 | +0.00597 | +0.00715 |
+| long | +0.00000 | -0.00001 | +0.00010 | +0.00035 | +0.00009 | +0.00014 |
+
+So two loads of the server differ by 1.0 to 5.5 times A's loss in mean KL (RM3 1.0 to 1.9
+times, RM2 1.5 to 5.5 times), with every flip of prose, code and the long prompt at a near tie,
+and their greedy texts part only at near ties (German after 102 and 35 tokens, margins 0.054
+and 0.009). f16's mean KL and flips lie inside that range, below RM2's on every text; its one
+flip in English that is not a near tie (A has it too) has no counterpart in RM2 or RM3. q8 lies
+outside: against the larger of RM2 and RM3 its mean KL is 1.7 (code) to 2.5 (long) times, its
+flips 1.3 to 2.1 times, it has flips that are not near ties where neither load has any
+(English 3, code 1, long 3), and its NLL moves 0.00141 nats on English against at most 0.001
+and 0.01365 on tools against 0.00715. (RM2 and RM3 are measured against RM1, the forms
+against R; both bases are R's merges and products, with other layouts.)
+
 ## Speed
 
 `qwen35_run` at the same settings (`--layouts device`, `--context 9300`, the profile on): steps
@@ -227,8 +274,9 @@ wait for the other card), ms, the first peer round, RTX 4070 / RTX 3060:
 | f16 | 2.83 / 3.94 | 7.07 / 6.39 | 13.12 / 9.47 | 136.2 / 31.9 |
 | q8 | 2.64 / 3.86 | 5.45 / 5.04 | 10.23 / 6.71 | 121.2 / 26.7 |
 
-In a prompt step the 4070's `Wait` is mostly its wait for the 3060's larger share of the
-weights (about 118 ms of 136 at f16), not the link.
+In a prompt step the 4070's `Wait` (about 118 ms of 136 at f16) is mostly its wait for the 3060,
+not the link: the 3060 holds the smaller share of the weights (0.375) and is still slower on it,
+303 ms of weight products in a 512-row step against the 4070's 222 (`speed2/r1-main-peer.log`).
 
 So against f16 in the same kernels, q8 saves 0.2 ms of a one-row step (0.8 %), 1.6 ms of 8 rows
 (5 %), 2.7 ms of 16 rows (6 %) and makes the 8k prompt 4 % faster with peer access; through the
@@ -279,10 +327,10 @@ By the thresholds, **nothing new is built; the merges stay f16, with no option.*
 
 - **q8** is faster at 8 and 16 rows and in a prompt, but its one-row step is slower (0.05 ms
   through the host against f16 in the same kernels, 0.3 to 0.5 ms against main's f16), so 7
-  fails too, and it fails 1 to 4: its mean KL is 2.6 (code) to 13 (English) times
-  the accepted level, it has two to three times A's flips, three flips in English and three in
-  the long prompt that are not near ties (A: one and none; the widest 0.46 and 1.19 logits), and
-  English's NLL moves 0.0014 nats. 13 times is more than the four times an option would allow,
+  fails too, and it fails 1 to 4: its mean KL is 2.6 (code) to 13 (English) times the
+  accepted level, it has 1.5 (code) to 6.6 (English) times A's flips, three flips in English
+  and three in the long prompt that are not near ties (A: one and none; the widest 0.46 and
+  1.19 logits), and English's NLL moves 0.0014 nats. 13 times is more than the four times an option would allow,
   so it is not an option either. Its greedy texts are R's.
 - **e4m3** is q8's speed at three to nine times q8's loss (English: 56 flips that are not near
   ties, the widest 1.5 logits). Not built.
@@ -294,18 +342,23 @@ By the thresholds, **nothing new is built; the merges stay f16, with no option.*
   state of main, not because it passes: f32 merges cost 0.6 ms of a one-row step, 3.5 of 8 rows,
   7.5 of 16 and a fifth of a prompt, for a loss of A's size, and #59 accepted that size.
 
-**What q8 would cost, against what the server already does.** q8's loss is below L's on every
-text (mean KL 0.4 to 0.9 times; as many or fewer flips that are not near ties, but for three in
-the long prompt where L has none): a load that keeps every matrix in the file's layout rounds
-the products differently enough to move the logits more than q8 on the link does, and the
-measured layouts the server takes differ from load to load between those two ends. The
-thresholds were set against the loss of #59, which is the smaller one; whether the load-to-load
-difference should be the measure instead is the owner's call. If it were, q8 would pass 1 to 6,
-but 7 only against f16 in the same kernels and with peer access: against main's f16 its one-row
-step, as measured, is 0.3 to 0.5 ms slower. A q8 in a kernel of its own would have to show that
-it is not; it would then gain 6 to 8 % of 16-row windows, 4 to 5 % of prompts and, estimated
-from 1 and 8 rows, about 2 % of decode with drafts, at 1.4e-4 to 6.8e-4 nats a token of KL on
-prose and code.
+**What q8 would cost, against what the server already does.** The first write-up said q8's loss
+was below L's on every text and smaller than what the server shows from one load to the next,
+and that q8 would pass 1 to 6 with that as the bar. Both were wrong (review 2):
+
+- Against L, q8 still fails 3 (three flips in the long prompt that are not near ties, where L
+  has none) and 4 (English +0.00141 against L's 0.00136; tools -0.01365 against -0.00329), and
+  its KL in the tools text's last quarter (1.62e-1) is above L's (1.47e-1).
+- L is not the difference from load to load: it is the gap between the two extremes of the
+  layout choice, and the server's `measured` layouts sit between them. Measured, two loads of
+  the server differ by much less ("From one load to the next"), and against that q8 fails 1 to
+  4 and 6.
+
+So no measured bar lets q8 in. As a cost: a q8 in a kernel of its own would, if its one-row
+step were not slower than main's f16 (as measured it is, by 0.3 to 0.5 ms), gain 6 to 8 % of
+16-row windows, 4 to 5 % of prompts and, estimated from 1 and 8 rows, about 2 % of decode with
+drafts, at 1.4e-4 to 6.8e-4 nats a token of KL on prose and code: 2.6 to 13 times the loss of
+the fast products and about twice the difference between two loads of the server.
 
 The three forms are not in the kernels (see "The kernels"): to measure them again, on other
 cards or links, start from commit 2026be92 or f0e00c70 of `exp/merge-bits`, and compile each
