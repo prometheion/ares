@@ -9,10 +9,15 @@
 //! when the pools allow it). The bytes of K and V read per second are the bytes
 //! the blocks load, per item, against the memory bandwidth of the card.
 //!
+//! Draft windows (`--windows 9,12,16`): a window of that many rows of one sequence planned
+//! as the rows alone (`Planner::window`) at the end of each `--hist`, with wide windows off
+//! and on in turn (`PlanConfig::wide_windows`: two items of the 48 shape against one of the
+//! paired shape), `--rounds` times each.
+//!
 //! ```sh
 //! cargo run --release -p ares-cuda --example attention_bench -- \
 //!     [--pairs q8/q8,f16/f16] [--hist 4096,32768,262144] [--rows 1,4,8] [--seqs 1,4] \
-//!     [--prompt 1024,2048] [--device N] [--iters N]
+//!     [--prompt 1024,2048] [--windows 9,12,16 [--rounds 3]] [--device N] [--iters N]
 //! ```
 //!
 //! Run it under `flock` when other work shares the GPUs.
@@ -235,6 +240,15 @@ struct Timing {
     pieces: usize,
 }
 
+/// How the rows of a step are planned.
+#[derive(Clone, Copy)]
+enum Rows {
+    /// As the rows of a prompt or of sequences without drafts (`Planner::dense`).
+    Dense,
+    /// As the rows of a draft window (`Planner::window`), with wide windows or without.
+    Window { wide: bool },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn time_step(
     device: &Device,
@@ -244,6 +258,7 @@ fn time_step(
     rows: usize,
     views: usize,
     iters: usize,
+    how: Rows,
 ) -> Result<Timing> {
     let geo = &setup.geo;
     // `views` > 1: the first sequence seen at that many lengths, 200 cells apart, as so many
@@ -254,12 +269,18 @@ fn time_step(
     let q: Vec<f32> = (0..n_rows * q_total * D).map(|_| rng.normal()).collect();
     let q_dev = upload(device, &f32_bytes(&q))?;
     let out = DeviceBuffer::new(device, (n_rows * q_total * D * 4) as u64)?;
-    let mut planner = Planner::new(
-        *geo,
-        PlanConfig::for_multiprocessors(device.info().multiprocessors),
-        n_rows as u32,
-    );
-    if views > 1 {
+    let config = PlanConfig {
+        wide_windows: matches!(how, Rows::Window { wide: true }),
+        ..PlanConfig::for_multiprocessors(device.info().multiprocessors)
+    };
+    let mut planner = Planner::new(*geo, config, n_rows as u32);
+    if let Rows::Window { .. } = how {
+        for (s, &(off, len)) in setup.seqs.iter().enumerate() {
+            let entries = &setup.table[off as usize..off as usize + len.div_ceil(TILE)];
+            let (first, pos0) = ((s * rows) as u32, (len - rows) as u32);
+            planner.window(off, entries, first, rows as u32, pos0, None);
+        }
+    } else if views > 1 {
         let (off, len) = setup.seqs[0];
         for s in 0..views {
             let len = len - 200 * s;
@@ -342,6 +363,11 @@ fn main() -> Result<()> {
         .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_default();
     let step: usize = arg("--step").map_or(256, |x| x.parse().unwrap());
+    // `--windows R,..`: draft windows of R rows, with wide windows off and on in turn.
+    let windows: Vec<usize> = arg("--windows")
+        .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_default();
+    let rounds: usize = arg("--rounds").map_or(3, |x| x.parse().unwrap());
     // `--heads N`: the KV heads this device holds (of 4), as a placement gives them.
     let heads: usize = arg("--heads").map_or(KV, |x| x.parse().unwrap());
     // With `--long` only those steps run.
@@ -406,9 +432,46 @@ fn main() -> Result<()> {
                         name(v),
                         t0.elapsed().as_secs_f64()
                     );
+                    for &r in &windows {
+                        // The same window with wide windows off and on in turn.
+                        for _ in 0..rounds {
+                            for wide in [false, true] {
+                                let t = time_step(
+                                    &device,
+                                    &kernels,
+                                    &stream,
+                                    &setup,
+                                    r,
+                                    1,
+                                    iters,
+                                    Rows::Window { wide },
+                                )?;
+                                println!(
+                                    "| window{} | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
+                                    if wide { ", wide" } else { "" },
+                                    name(k),
+                                    name(v),
+                                    t.pieces,
+                                    t.us,
+                                    t.us * 16.0 / 1e3,
+                                    t.gbps,
+                                    100.0 * t.gbps / bandwidth
+                                );
+                            }
+                        }
+                    }
                     for &r in &rows {
                         if views > 1 && n_seqs == 1 {
-                            let t = time_step(&device, &kernels, &stream, &setup, r, views, iters)?;
+                            let t = time_step(
+                                &device,
+                                &kernels,
+                                &stream,
+                                &setup,
+                                r,
+                                views,
+                                iters,
+                                Rows::Dense,
+                            )?;
                             println!(
                                 "| shared x{views} | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
                                 name(k),
@@ -420,7 +483,16 @@ fn main() -> Result<()> {
                                 100.0 * t.gbps / bandwidth
                             );
                         }
-                        let t = time_step(&device, &kernels, &stream, &setup, r, 1, iters)?;
+                        let t = time_step(
+                            &device,
+                            &kernels,
+                            &stream,
+                            &setup,
+                            r,
+                            1,
+                            iters,
+                            Rows::Dense,
+                        )?;
                         println!(
                             "| decode | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
                             name(k),
@@ -442,7 +514,16 @@ fn main() -> Result<()> {
                 let free = device.mem_info()?.free as f64 * 0.6;
                 let n_layers = ((free / per_layer).floor() as usize).clamp(1, 2);
                 let setup = build(&device, &kernels, &stream, geo, 1, len, n_layers, true)?;
-                let t = time_step(&device, &kernels, &stream, &setup, step, 1, iters.min(8))?;
+                let t = time_step(
+                    &device,
+                    &kernels,
+                    &stream,
+                    &setup,
+                    step,
+                    1,
+                    iters.min(8),
+                    Rows::Dense,
+                )?;
                 // Causal: row i sees h + i + 1 cells; 4 * D flops per cell and query head.
                 let flops = (0..step).map(|i| (h + i + 1) as f64).sum::<f64>()
                     * 4.0
@@ -461,7 +542,8 @@ fn main() -> Result<()> {
             }
             for &p in &prompts {
                 let setup = build(&device, &kernels, &stream, geo, 1, p, 2, false)?;
-                let t = time_step(&device, &kernels, &stream, &setup, p, 1, iters.min(8))?;
+                let t =
+                    time_step(&device, &kernels, &stream, &setup, p, 1, iters.min(8), Rows::Dense)?;
                 println!(
                     "| prompt | {}/{} | {p} | 1 | 0 | {} | {:.0} | {:.2} | {:.0} | {:.0} |",
                     name(k),
