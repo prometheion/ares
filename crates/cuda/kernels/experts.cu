@@ -66,3 +66,14 @@ ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0, ARES_MAX_BATCH, 3)
 ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r1, 1, 2)
 ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r2, 2, 2)
 ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r4, 4, 2)
+
+// Gate and up in the whole-row form (expert_ffn.cuh) for the types where it is faster
+// (WHOLE_ROW_GATE_UP in src/experts.rs).
+#define ARES_EXPERT_WHOLE_TYPE(SUFFIX, T)                                              \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX, T, ARES_MAX_BATCH) \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r1, T, 1)    \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r2, T, 2)    \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r4, T, 4)
+
+ARES_EXPERT_WHOLE_TYPE(iq2_xxs, EngIQ2XXS)
+ARES_EXPERT_WHOLE_TYPE(iq1_m, EngIQ1M)

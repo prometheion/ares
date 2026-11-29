@@ -1053,15 +1053,18 @@ fn experts_of_the_blocks_of_real_tensors_match_the_reference() {
 #[test]
 fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_S, 21);
-    let n = layer.shape.n_embd as usize;
-    let mut rng = Rng(99);
-    let x: Vec<f32> = (0..8 * n).map(|_| rng.activation()).collect();
-    for device in gpus {
-        let batch = run_layer(device, &layer, &x, 8, false);
-        for row in [0usize, 3, 7] {
-            let alone = run_layer(device, &layer, &x[row * n..(row + 1) * n], 1, true);
-            assert_eq!(alone.out, batch.out[row * n..(row + 1) * n], "row {row}");
+    // Both forms of gate and up (IQ2_XXS has the whole-row form), down of Q2_0 in its fields.
+    for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS] {
+        let layer = synthetic_layer(gate_ty, 21);
+        let n = layer.shape.n_embd as usize;
+        let mut rng = Rng(99);
+        let x: Vec<f32> = (0..8 * n).map(|_| rng.activation()).collect();
+        for device in gpus {
+            let batch = run_layer(device, &layer, &x, 8, false);
+            for row in [0usize, 3, 7] {
+                let alone = run_layer(device, &layer, &x[row * n..(row + 1) * n], 1, true);
+                assert_eq!(alone.out, batch.out[row * n..(row + 1) * n], "{gate_ty} row {row}");
+            }
         }
     }
 }

@@ -66,6 +66,13 @@ const FIELDS_WARPS: u32 = 4;
 /// more hidden values, 2 below (measured on an RTX 3060 and an RTX 4070, 2026-11-29).
 const FIELDS_ROWS: [u32; 4] = [2, 2, 2, 3];
 
+/// The gate and up types whose decode kernels are the whole-row form (`kernels/expert_ffn.cuh`,
+/// `ares_expert_gate_up_whole_rows`): a group of lanes takes a whole row. Measured 2026-11-29
+/// on Flash-Next's shapes (2560 x 640) on an RTX 3060 and an RTX 4070, 1 to 8 rows and 4 to
+/// 79 experts: IQ2_XXS and IQ1_M 2 to 22 % faster on both; IQ2_S, Q4_K and Q5_K slower at one
+/// row, so they keep the plain form.
+const WHOLE_ROW_GATE_UP: [GgmlType; 2] = [GgmlType::IQ2_XXS, GgmlType::IQ1_M];
+
 /// The order in which the decode kernels store a pair's hidden values
 /// (`ares_hidden_position` in `kernels/expert_layout.cuh`): the value `j` of every group of
 /// 32 is at [`hidden_position`]`(order, j)` of the group.
@@ -562,9 +569,10 @@ impl ExpertKernels {
         let typed = TYPES
             .iter()
             .map(|t| {
+                let form = if WHOLE_ROW_GATE_UP.contains(&t.ty) { "whole_" } else { "" };
                 let pair = |suffix: &str| -> Result<(Function, Function)> {
                     Ok((
-                        module.function(&format!("ares_expert_gate_up_{}{suffix}", t.ty))?,
+                        module.function(&format!("ares_expert_gate_up_{form}{}{suffix}", t.ty))?,
                         module.function(&format!("ares_expert_down_{}{suffix}", t.ty))?,
                     ))
                 };

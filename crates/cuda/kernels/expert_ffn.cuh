@@ -174,6 +174,101 @@ static __device__ __forceinline__ void ares_expert_dots(
 static_assert(ARES_EXPERT_GU_WARPS == ARES_MAX_BATCH, "a warp quantizes one row of the step");
 static_assert(ARES_EXPERT_GU_WARPS * ARES_EXPERT_GU_VALUES == 32, "a block is one group of 32 values");
 
+// The gate and up products of the whole-row form (ares_expert_gate_up with WHOLE): each group
+// of T::LANES lanes of a warp takes its hidden values of the tile one after the other, each
+// time the whole gate row and the whole up row, every lane of the group busy (the plain form
+// spreads a row over the warp, which leaves lanes idle when a row is not a multiple of
+// 32 / T::LANES blocks: 10 blocks of IQ2_XXS over 4 groups of lanes), and computes only the
+// rows of the step that picked the expert (`sel`). silu(gate) * up of row b goes to
+// hidden[b][value]. The types that use it are those it was measured faster for
+// (WHOLE_ROW_GATE_UP in src/experts.rs).
+template <class T, int NB>
+static __device__ __forceinline__ void ares_expert_gate_up_whole_rows(
+    const uint8_t* gate, const uint8_t* up, const int8_t* __restrict__ aq, const float2* __restrict__ ad,
+    const uint8_t* smem, uint32_t mask, uint32_t n_in, uint32_t n_ff, uint32_t tile, uint32_t warp,
+    uint32_t lane, float (&hidden)[ARES_MAX_BATCH][32]) {
+    constexpr int GPW = 32 / T::LANES;
+    constexpr int VPG = 32 / (ARES_EXPERT_GU_WARPS * GPW);
+    static_assert(VPG >= 1 && ARES_EXPERT_GU_WARPS * GPW * VPG == 32, "a block is one group of 32 values");
+    const uint32_t q = lane / T::LANES;
+    const uint32_t sub = lane % T::LANES;
+    const uint32_t n_sel = __popc(mask);
+    const uint32_t blocks_per_row = n_in / T::BLOCK_VALUES;
+    const size_t row_bytes = static_cast<size_t>(blocks_per_row) * T::BLOCK_BYTES;
+    const uint32_t groups_per_row = n_in >> 5;
+    // The rows that picked the expert, in order.
+    uint32_t sel[NB];
+#pragma unroll
+    for (int i = 0; i < NB; i++) {
+        sel[i] = NB == 1 ? 0u : (i < static_cast<int>(n_sel) ? __fns(mask, 0, i + 1) : 0u);
+    }
+    constexpr int U = AresUnroll<T>::value;
+#pragma unroll
+    for (int v = 0; v < VPG; v++) {
+        const uint32_t in_tile = (warp * GPW + q) * VPG + v;
+        const uint32_t j = min(tile * 32 + in_tile, n_ff - 1);
+        const uint8_t* grow = gate + j * row_bytes;
+        const uint8_t* urow = up + j * row_bytes;
+        float accg[NB], accu[NB];
+#pragma unroll
+        for (int i = 0; i < NB; i++) {
+            accg[i] = 0.0f;
+            accu[i] = 0.0f;
+        }
+        uint32_t kb = 0;
+        for (; kb + U <= blocks_per_row; kb += U) {
+            typename T::W wg[U], wu[U];
+#pragma unroll
+            for (int u = 0; u < U; u++) {
+                wg[u] = T::load_w(grow + static_cast<size_t>(kb + u) * T::BLOCK_BYTES, sub, smem);
+                wu[u] = T::load_w(urow + static_cast<size_t>(kb + u) * T::BLOCK_BYTES, sub, smem);
+            }
+#pragma unroll
+            for (int i = 0; i < NB; i++) {
+                if (i < static_cast<int>(n_sel)) {
+#pragma unroll
+                    for (int u = 0; u < U; u++) {
+                        const uint32_t kk = kb + u;
+                        const typename T::A a = T::load_a(
+                            aq + static_cast<size_t>(sel[i]) * n_in + static_cast<size_t>(kk) * T::BLOCK_VALUES,
+                            ad + static_cast<size_t>(sel[i]) * groups_per_row + static_cast<size_t>(kk) * (T::BLOCK_VALUES / 32),
+                            sub);
+                        T::dot_acc(accg[i], wg[u], a);
+                        T::dot_acc(accu[i], wu[u], a);
+                    }
+                }
+            }
+        }
+        for (; kb < blocks_per_row; kb++) {
+            const typename T::W wg = T::load_w(grow + static_cast<size_t>(kb) * T::BLOCK_BYTES, sub, smem);
+            const typename T::W wu = T::load_w(urow + static_cast<size_t>(kb) * T::BLOCK_BYTES, sub, smem);
+#pragma unroll
+            for (int i = 0; i < NB; i++) {
+                if (i < static_cast<int>(n_sel)) {
+                    const typename T::A a = T::load_a(
+                        aq + static_cast<size_t>(sel[i]) * n_in + static_cast<size_t>(kb) * T::BLOCK_VALUES,
+                        ad + static_cast<size_t>(sel[i]) * groups_per_row + static_cast<size_t>(kb) * (T::BLOCK_VALUES / 32),
+                        sub);
+                    T::dot_acc(accg[i], wg, a);
+                    T::dot_acc(accu[i], wu, a);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NB; i++) {
+            float g = accg[i], u = accu[i];
+#pragma unroll
+            for (int offset = T::LANES / 2; offset > 0; offset >>= 1) {
+                g += __shfl_xor_sync(0xffffffffu, g, offset);
+                u += __shfl_xor_sync(0xffffffffu, u, offset);
+            }
+            if (sub == 0 && i < static_cast<int>(n_sel)) {
+                hidden[sel[i]][in_tile] = ares_silu(g) * u;
+            }
+        }
+    }
+}
+
 // Grid: (n_ff / 32, groups): block (t, g) computes the hidden values
 // [32 t, 32 t + 32) of group g of the record. Blocks of groups past the
 // record's count return at once, so the launch may be sized for the most
@@ -190,7 +285,8 @@ static_assert(ARES_EXPERT_GU_WARPS * ARES_EXPERT_GU_VALUES == 32, "a block is on
 //                             missing expert can only arrive in a slot
 //   order                     the order of the hidden values a pair stores
 //                             (ares_hidden_position): that of the down kernel
-template <class T, int NB>
+// WHOLE: the products of the whole-row form (ares_expert_gate_up_whole_rows).
+template <class T, int NB, bool WHOLE>
 static __device__ __forceinline__ void ares_expert_gate_up(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,
     const uint8_t* __restrict__ record, const int8_t* __restrict__ aq, int8_t* __restrict__ hq,
@@ -243,7 +339,15 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t tile = blockIdx.x;
 
-    if (slot >= 0) {
+    if constexpr (WHOLE) {
+        if (slot >= 0) {
+            const uint8_t* gate = pool + static_cast<size_t>(slot) * stride;
+            const float2* ad =
+                reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_rows) * n_in));
+            ares_expert_gate_up_whole_rows<T, NB>(gate, gate + up_offset, aq, ad, smem, mask, n_in, n_ff, tile,
+                                                  warp, lane, hidden);
+        }
+    } else if (slot >= 0) {
         const uint8_t* gate = pool + static_cast<size_t>(slot) * stride;
         const uint8_t* up = gate + up_offset;
         const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
@@ -422,8 +526,19 @@ static __device__ __forceinline__ void ares_expert_down(
         const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
         const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
         uint32_t order) {                                                                       \
-        ares_expert_gate_up<T, NB>(pool, stride, up_offset, slot_of, record, aq, hq, hds, host, \
-                                   n_in, n_ff, n_rows, k, order);                               \
+        ares_expert_gate_up<T, NB, false>(pool, stride, up_offset, slot_of, record, aq, hq, hds, \
+                                          host, n_in, n_ff, n_rows, k, order);                   \
+    }
+
+// The same in the whole-row form.
+#define ARES_EXPERT_GATE_UP_WHOLE_KERNEL(NAME, T, NB)                                           \
+    extern "C" __global__ void __launch_bounds__(ARES_EXPERT_GU_WARPS * 32) NAME(              \
+        const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
+        const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
+        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
+        uint32_t order) {                                                                       \
+        ares_expert_gate_up<T, NB, true>(pool, stride, up_offset, slot_of, record, aq, hq, hds,  \
+                                         host, n_in, n_ff, n_rows, k, order);                    \
     }
 
 // Defines the down kernel `NAME` for the weight type `T` and steps of up to NB rows.
