@@ -130,7 +130,10 @@
 
 mod plan;
 
-pub use plan::{AttnItem, AttnShape, MIN_HEAD_DIM, Plan, PlanConfig, Planner};
+pub use plan::{
+    AttnItem, AttnShape, MIN_HEAD_DIM, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan,
+    PlanConfig, Planner,
+};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -525,6 +528,27 @@ impl AttentionKernels {
             let f = module.function(&format!("ares_attn_d{d}_p128i"))?;
             f.allow_dynamic_shared(AttnShape::Prompt128.smem_bytes(d))?;
             prompt_int.push((d, f));
+        }
+        // The planner counts the blocks of the prompt kernel that run at once from the
+        // multiprocessors (`PlanConfig::prompt_blocks`): check that this device's registers
+        // and shared memory hold as many as it counts on each.
+        let prompts = attend.iter().filter(|(_, s, _)| *s == AttnShape::Prompt128);
+        for (d, f) in prompts.map(|(d, _, f)| (d, f)).chain(prompt_int.iter().map(|(d, f)| (d, f)))
+        {
+            let held = f.blocks_per_multiprocessor(
+                AttnShape::Prompt128.threads(),
+                AttnShape::Prompt128.smem_bytes(*d),
+            )?;
+            if held != PROMPT_BLOCKS_PER_MULTIPROCESSOR {
+                return Err(Error::Invalid {
+                    what: "attention",
+                    detail: format!(
+                        "{}: a multiprocessor holds {held} blocks of the prompt kernel of head \
+                         size {d}, the planner counts {PROMPT_BLOCKS_PER_MULTIPROCESSOR}",
+                        device.info().name
+                    ),
+                });
+            }
         }
         let mut direct = Vec::new();
         for d in [256u32, 128] {

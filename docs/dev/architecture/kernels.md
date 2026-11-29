@@ -1131,7 +1131,16 @@ item, about 0.1 MB of a step's state slots on a device of the 27B.
 rows are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per KV head,
 the tiles of a step as equal as they can be), and each tile into the same number of pieces: the
 count that fills the waves of the prompt kernel best (one block per multiprocessor, its
-registers fill one; `PlanConfig::prompt_blocks`), within the tiles' share of the budget of pieces.
+registers fill one; `PlanConfig::prompt_blocks`, checked against the device's registers and
+shared memory when the kernels load), within the tiles' share of the prompt budget: pieces for
+seven waves of those blocks over the KV heads, or the budget of pieces of the decode kernels
+(three blocks per multiprocessor over the heads) where that is more (`PlanConfig::prompt_budget`,
+2026-11-30, issue #15). The budget alone gave a device with several KV heads few waves: the RTX
+3060 with three of the 27B's heads cut a group of 256 rows into 2 pieces a tile (2.8 waves) where
+5 (7.0 waves) save about 6 % of its prompt attention (measured 2026-11-23); it now takes 5, the
+RTX 4070 with one head 7 as before, and one card with all four heads 3 a tile of a step of 512
+rows instead of 1. The partial states this allows cost VRAM (`PlanConfig::state_slots_bound`):
+for the 27B at the owner's settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070.
 The items run piece by piece and KV head, so the blocks that run at once read the same cells and
 the L2 cache serves them all. (Sharing the cells out evenly over one wave instead, blocks reading
 several pieces one after the other, was built and measured: 15 % slower on both cards, because the

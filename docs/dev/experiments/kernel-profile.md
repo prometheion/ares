@@ -228,6 +228,9 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
 5. **Prompts: the RTX 3060's tile kernels and prompt attention** (#15). The RTX 3060 bounds the
    prompt (the RTX 4070 waits a third of every step); its prompt attention is 63 ms of a 512-row
    step at 32 k cells against the RTX 4070's 48, the weights 31 to 35 of 51.2 TFLOPS.
+   *Built 2026-11-30 (`kernel/attention-windows`, not measured yet): the prompt kernel's tiles
+   may take pieces for seven waves of its blocks (`PlanConfig::prompt_budget`): 5 a tile on the
+   RTX 3060 where the budget gave 2, the owner's decision of 2026-11-25.*
 6. **Gaps between launches**: 1.3 ms (RTX 4070) and 2.7 to 4.2 ms (RTX 3060) of every step of
    the 27B; Flash-Next's host takes 18 ms to enqueue a step of 22 ms. CUDA graphs or a step that
    overlaps the host's work with the device's (#18).

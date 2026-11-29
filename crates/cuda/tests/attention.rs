@@ -1429,6 +1429,71 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
     }
 }
 
+/// A step of a prompt cut into pieces for seven waves of the prompt kernel's blocks
+/// (`PlanConfig::prompt_budget`, issue #15) equals the reference, for every pair of formats
+/// at both head sizes: 256 rows (13 tiles of the prompt kernel) at the end of 6 000 cells,
+/// planned as for 12 multiprocessors, where the rule cuts every tile into 3 pieces and the
+/// budget of pieces alone cut it into 1.
+#[test]
+fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x15);
+    let cfg = PlanConfig::for_multiprocessors(12);
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let (mut worst, mut bad) = (Error::default(), Vec::new());
+        for k in KvFormat::ALL {
+            for v in KvFormat::ALL {
+                for d in [256usize, 128] {
+                    let geo = test_geometry(k, v, d);
+                    let (hist, rows) = (6000usize, 256usize);
+                    let case = Case { k, v, d, hist, rows };
+                    let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+                    let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
+                    let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+                    let gate: Vec<f32> =
+                        (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+                    let mut cut = Vec::new();
+                    let got = attend_planned(
+                        &kernels,
+                        &stream,
+                        &geo,
+                        &pools,
+                        &seq.table,
+                        cfg,
+                        rows,
+                        &q,
+                        &gate,
+                        |p| {
+                            p.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                            // the same plan, to count the pieces of a tile
+                            let mut twin = Planner::new(geo, cfg, rows as u32);
+                            twin.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                            let plan = twin.finish();
+                            let first = plan.items.iter().filter(|i| i.kv_head == 0 && i.row0 == 0);
+                            cut.push(first.filter(|i| i.flags & 1 != 0).count());
+                        },
+                    );
+                    let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
+                    if err.max_rel >= 8e-3 {
+                        bad.push(format!("{k}/{v} d {d}: {:.2e}", err.max_rel));
+                    }
+                    assert_eq!(cut, [3], "{k}/{v} d {d}: the converted pieces of the first tile");
+                    worst = worst.worse(err);
+                }
+            }
+        }
+        println!(
+            "{}: prompt steps in pieces for seven waves, every pair: max {:.2e}, rms {:.2e}",
+            device.info().name,
+            worst.max_rel,
+            worst.rms_rel
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
 /// A window can read one tile from an entry it names instead of the table's:
 /// the rows that read a tile converted while the table still has its exact
 /// entry for the rows before them. Such rows have the bits they have once the

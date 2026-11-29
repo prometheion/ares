@@ -269,9 +269,11 @@ pub struct PlanConfig {
     /// The fewest cells of a prefix that several sequences share for which their rows
     /// read it together as one item.
     pub min_shared_cells: u32,
-    /// Blocks of the prompt kernel ([`AttnShape::Prompt128`]) that run at once: one per
-    /// multiprocessor (its registers fill one). The converted cells of a prompt's tiles of
-    /// rows are cut into as many pieces as make the fewest, fullest waves of such blocks.
+    /// Blocks of the prompt kernel ([`AttnShape::Prompt128`]) that run at once:
+    /// [`PROMPT_BLOCKS_PER_MULTIPROCESSOR`] on each multiprocessor. The tiles of a prompt's
+    /// rows may take pieces for [`PROMPT_WAVES`] waves of such blocks
+    /// ([`PlanConfig::prompt_budget`]), and their converted cells are cut into as many pieces
+    /// as make the fewest, fullest waves.
     pub prompt_blocks: u32,
     /// Rows alone ([`Planner::window`]) share items of up to 96 vectors, the paired shape
     /// ([`AttnShape::Decode96`]), instead of 48: a window of 9 to 16 rows of 6 heads reads
@@ -287,9 +289,23 @@ impl PlanConfig {
             min_piece_cells: 256,
             max_pieces: 64,
             min_shared_cells: 512,
-            prompt_blocks: sm,
+            prompt_blocks: sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR,
             wide_windows: false,
         }
+    }
+
+    /// The pieces the tiles of a prompt's rows ([`AttnShape::Prompt128`]) of a step may take
+    /// per KV head, in all: [`PROMPT_WAVES`] waves of the prompt kernel's blocks over the
+    /// heads, or the budget of pieces (`target_blocks` over the heads) where that is more.
+    /// The budget is three blocks per multiprocessor, for the decode kernels; the prompt
+    /// kernel holds one, so on a device with several KV heads the budget alone gave the
+    /// tiles of a step of 256 rows few waves (an RTX 3060 with three of the 27B's heads: two
+    /// pieces a tile, 2.8 waves, where five, 7.0 waves, take about 6 % less of its prompt
+    /// attention, issue #15).
+    pub fn prompt_budget(&self, kv_heads: u32) -> u64 {
+        let heads = u64::from(kv_heads.max(1));
+        let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
+        budget.max(u64::from(PROMPT_WAVES) * u64::from(self.prompt_blocks) / heads)
     }
 
     /// The most vectors of an item of rows alone: the widest decode shape the windows take.
@@ -334,7 +350,8 @@ impl PlanConfig {
     /// a share of a slot for its record (`pair_slots_bound`). The rows of a prompt are cut
     /// into tiles of `per` rows (64 vectors of queries), and a tile gets pieces in proportion
     /// to its cells, at least one: over all tiles at most the budget (`target_blocks` over
-    /// the heads) and one per tile. A tile whose cells are of two or three runs of kinds
+    /// the heads; for the tiles of the prompt kernel [`PlanConfig::prompt_budget`], which is
+    /// at least as much) and one per tile. A tile whose cells are of two or three runs of kinds
     /// has a piece more for every run after the first (one more for the cells of a prefix
     /// that sequences read together, whose tiles are full and whose newest are converted),
     /// and a row whose sequence reads a prefix with others has the pieces of both its
@@ -354,7 +371,8 @@ impl PlanConfig {
         let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
         let per = u64::from((128 / q_per_kv.max(1)).max(1)).min(u64::from(rows.max(1)));
         let (row_pieces, extra) = if mean { (5, 2) } else { (2, 0) };
-        let prompts = per * (budget + 2 * u64::from(sequences)) + row_pieces * u64::from(rows);
+        let prompts = per * (self.prompt_budget(kv_heads) + 2 * u64::from(sequences))
+            + row_pieces * u64::from(rows);
         let alone_pieces = budget.min(u64::from(self.max_pieces)) + extra;
         prompts
             + u64::from(alone) * alone_pieces
@@ -384,7 +402,8 @@ impl PlanConfig {
     /// rows that read together and its rows alone). The rows that are not alone are cut
     /// into tiles of up to 128 query vectors, those of a shared prefix into chunks as
     /// wide: per window at most one more than the rows over a tile's rows. The tiles and
-    /// chunks share the budget in proportion to their cells, and each has at least one
+    /// chunks share the budget (the prompt kernel's tiles [`PlanConfig::prompt_budget`],
+    /// which is at least as much) in proportion to their cells, and each has at least one
     /// piece and one more for every run of a kind of entry (one run, or three with a tile
     /// mean); a tile of rows alone has the budget (at most `max_pieces`) and the runs. A
     /// row takes 16 bytes and at most 8 in the lists of rows, and each of the four arrays
@@ -405,7 +424,8 @@ impl PlanConfig {
         let (rows, windows) = (u64::from(rows), 2 * u64::from(sequences));
         let tiles = 2 * (rows.div_ceil(per) + windows);
         let alone_pieces = budget.min(u64::from(self.max_pieces)) + runs;
-        let pieces = budget + tiles * (1 + runs) + u64::from(alone) * alone_pieces;
+        let pieces =
+            self.prompt_budget(kv_heads) + tiles * (1 + runs) + u64::from(alone) * alone_pieces;
         pieces * (48 * u64::from(kv_heads.max(1)) + 12) + rows * (16 + 8) + 4 * 16
     }
 }
@@ -837,13 +857,15 @@ impl Planner {
                 r += n;
             }
         }
+        let prompt_budget = self.cfg.prompt_budget(h);
         let prompt_pieces = prompt_pieces(
             prompt_tiles,
             prompt_cells,
             h,
             self.cfg.prompt_blocks,
-            // their share of the budget, as `pieces_for` would give it to them in all
-            ((budget * prompt_cells / work.max(1)) as u32 / prompt_tiles.max(1))
+            // their share of the prompt budget, in proportion to their cells as `pieces_for`
+            // gives the budget to the other tiles
+            ((prompt_budget * prompt_cells / work.max(1)) as u32 / prompt_tiles.max(1))
                 .clamp(1, max_pieces),
         );
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
@@ -1049,6 +1071,17 @@ impl Builder {
 /// Cells a piece of the prompt kernel costs besides its cells: loading the queries, writing
 /// a partial state and merging it (a guess of the order: about two chunks).
 const PIECE_OVERHEAD_CELLS: u64 = 64;
+
+/// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
+/// thread take the 64 Ki registers of a multiprocessor of every class built
+/// (`AttentionKernels::load` checks it on the device, from its registers and shared memory).
+pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
+
+/// The waves of the prompt kernel's blocks the tiles of a step's prompt may take
+/// ([`PlanConfig::prompt_budget`]): with seven, the blocks a last wave leaves idle cost at
+/// most a seventh of the launch, and the cut that fills the waves best is chosen within that
+/// (`prompt_pieces`).
+pub const PROMPT_WAVES: u32 = 7;
 
 /// Pieces per tile for `tiles` tiles of the prompt kernel over `cells` cells in all, each
 /// read for `heads` KV heads by blocks of which `blocks` run at once: the count of at most
@@ -1337,6 +1370,58 @@ mod tests {
         check(&plan, &geo, &entries, &(0..12).map(|i| window(0, 4000 + i)).collect::<Vec<_>>());
         assert!(plan.groups.iter().all(|(s, _)| *s == AttnShape::Prompt128));
         assert_eq!(plan.pair_slot, 0);
+    }
+
+    /// The tiles of a prompt step may take pieces for seven waves of the prompt kernel's
+    /// blocks where the budget of pieces gave fewer (issue #15): on 28 multiprocessors with
+    /// three KV heads (the RTX 3060's share of the 27B at the owner's settings), a group of
+    /// 256 rows at the end of 98 304 cells in `q5` cuts the converted cells of every tile into
+    /// 5 pieces (the budget alone gave 2: 2.8 waves); on 46 with one head (the RTX 4070's),
+    /// into 7, as the budget gave; and on 46 with all four heads (one card), a step of 512
+    /// rows into 3 (the budget gave 1: 2.2 waves).
+    #[test]
+    fn a_prompt_step_takes_pieces_for_seven_waves_of_the_prompt_kernel() {
+        for (sms, kv_heads, rows, want) in [(28, 3, 256, 5), (46, 1, 256, 7), (46, 4, 512, 3)] {
+            let geo = CacheGeometry {
+                k: CacheFormat::Q5,
+                v: CacheFormat::Q5,
+                kv_heads,
+                first_kv_head: 0,
+                ..geometry()
+            };
+            let hist = 98_304u32;
+            let n_entries = (hist + rows).div_ceil(ENTRY_CELLS);
+            // the first tile and the newest 256 cells exact, the others converted
+            let entries: Vec<u32> = (0..n_entries)
+                .map(
+                    |e| if e == 0 || e * ENTRY_CELLS >= hist - 256 { e } else { e | CONVERTED_BIT },
+                )
+                .collect();
+            let cfg = PlanConfig::for_multiprocessors(sms);
+            let mut planner = Planner::new(geo, cfg, rows);
+            planner.dense(0, &entries, 0, rows, hist);
+            let plan = planner.finish();
+            let want_rows: Vec<Want> = (0..rows).map(|i| window(0, hist + i)).collect();
+            check(&plan, &geo, &entries, &want_rows);
+            // The converted pieces of each tile of the prompt kernel (a last tile of 8 rows,
+            // 48 vectors, of the step of 512 rows is a decode shape's).
+            let mut tiles = std::collections::BTreeMap::<u32, u32>::new();
+            for (shape, range) in &plan.groups {
+                let items = plan.items[range.clone()].iter();
+                for item in items.filter(|i| i.kv_head == 0 && i.direct()) {
+                    if *shape == AttnShape::Prompt128 {
+                        *tiles.entry(item.row0).or_default() += 1;
+                    }
+                }
+            }
+            let per = rows_per_tile(rows, geo.q_per_kv);
+            let prompt_tiles = (0..rows)
+                .step_by(per as usize)
+                .filter(|r| per.min(rows - r) * geo.q_per_kv > AttnShape::Decode48.max_vecs())
+                .count();
+            assert_eq!(tiles.len(), prompt_tiles);
+            assert!(tiles.values().all(|&n| n == want), "{sms} SMs, {kv_heads} heads: {tiles:?}");
+        }
     }
 
     #[test]
