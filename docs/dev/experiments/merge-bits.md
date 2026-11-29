@@ -152,7 +152,7 @@ steps of draft windows of 1, 8 and 16 rows at 1 000 cells (median of 64 steps; t
 each accepted, as the conductor's warm-up measures them) and a prompt of 8 192 tokens in steps
 of 512 rows (the second pass). Alternating runs, two rounds (f16, q8, f32 with peer access,
 then the same through the host; the second round q8 first), each started at a 1-minute load
-below 1.5 (1.20 to 1.47; another agent built on the machine between runs). The wire forms of
+below 1.5 (1.17 to 1.47; another agent built on the machine between runs). The wire forms of
 one size take the same time, so e4m3 is q8's and bf16 is f16's; they were not run.
 
 Milliseconds per step, both rounds:
@@ -163,12 +163,12 @@ Milliseconds per step, both rounds:
 | | f16 (main) | 26.36, 26.36 | 32.48, 32.30 | 42.50, 42.23 | 1275, 1278 |
 | | q8 | 26.15, 26.15 | 30.80, 30.82 | 39.57, 39.82 | 1332, 1328 |
 | host | f32 | 28.81, 28.79 | 39.49, 39.48 | 53.23, 53.05 | 983, 984 |
-| | f16 (main) | 28.49 (29.90) | 35.24 (36.28) | 45.10 (144.2) | 1257 (1245) |
+| | f16 (main) | 28.49, 28.49 | 35.24, 35.29 | 45.10, 45.23 | 1257, 1257 |
 | | q8 | 28.54, 28.54 | 33.38, 33.40 | 41.47, 41.48 | 1327, 1324 |
 
-The first round's f16 run through the host (in brackets) met another agent's build halfway
-(a load of 12.5 at its end); its 16-row windows are not a measurement. The repeat was refused by
-the load and then by the owner's production, so the host's f16 stands on the second round.
+The first round's f16 run through the host met another agent's build halfway (a load of 12.5
+at its end; 144 ms for 16 rows) and is replaced by a third round of f16 and q8 through the host
+(14:03, load 1.17 and 1.32; q8 28.55, 33.31, 41.34 ms and 1325 tokens/s).
 
 The merges' share of a step on the RTX 3060 (the profile's `Exchange` and `Wait`: the link and
 the wait for the other card), ms, the first peer round:
