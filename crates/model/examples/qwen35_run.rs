@@ -1422,11 +1422,17 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
             );
             let devices: Vec<String> = (0..snapshot.devices.len())
                 .map(|d| {
+                    let phase = |p| snapshot.device_phase(d, p);
                     format!(
-                        "device {d}: {:.2} ms on the device, sampler {:.3} ms, enqueue {:.2} ms",
-                        snapshot.device_phase(d, DevicePhase::Device).p50_us / 1e3,
-                        snapshot.device_phase(d, DevicePhase::Pick).p50_us / 1e3,
-                        snapshot.device_phase(d, DevicePhase::Enqueue).p50_us / 1e3,
+                        "device {d}: {:.2} ms on the device, sampler {:.3} ms, enqueue {:.2} ms, \
+                         idle between steps {:.3} ms (90 % below {:.3}), the thread's wake-up \
+                         {:.3} ms",
+                        phase(DevicePhase::Device).p50_us / 1e3,
+                        phase(DevicePhase::Pick).p50_us / 1e3,
+                        phase(DevicePhase::Enqueue).p50_us / 1e3,
+                        phase(DevicePhase::Gap).p50_us / 1e3,
+                        phase(DevicePhase::Gap).p90_us / 1e3,
+                        phase(DevicePhase::Wake).p50_us / 1e3,
                     )
                 })
                 .collect();
@@ -1435,12 +1441,14 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
                 .fold(0.0, f64::max);
             println!(
                 "RES {name} {how}: per step (medians): {}; host besides the devices {:.3} ms \
-                 (plan {:.3}, record {:.3}, commit {:.3})",
+                 (plan {:.3}, record {:.3}, commit {:.3}, from the last device's end to the next \
+                 dispatch {:.3})",
                 devices.join("; "),
                 (step.p50_us - slowest) / 1e3,
                 snapshot.phase(Phase::Plan).p50_us / 1e3,
                 snapshot.phase(Phase::Write).p50_us / 1e3,
                 snapshot.phase(Phase::Commit).p50_us / 1e3,
+                snapshot.phase(Phase::Turnaround).p50_us / 1e3,
             );
             if args.profile {
                 print_profile(&profile, &format!("{name} {how}"));
