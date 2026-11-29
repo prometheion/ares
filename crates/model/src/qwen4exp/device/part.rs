@@ -710,7 +710,7 @@ impl Part {
         }
     }
 
-    /// What [`Part::measure_experts`] chose, per shape.
+    /// What `Part::measure_experts` chose, per shape.
     pub fn expert_choices(&self) -> Vec<(ExpertShape, ExpertChoice)> {
         self.expert_shapes().into_iter().map(|s| (s, self.experts.choice(&s))).collect()
     }
