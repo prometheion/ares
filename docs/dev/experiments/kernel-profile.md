@@ -205,7 +205,7 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
    wire (an 8-bit partial with a scale per row would halve it, at a loss the owner decides on)
    or overlapping a half block's merge with the next one's work. 6 ms of the 16-row step.
    *Measured 2026-11-29 ([`merge-bits.md`](merge-bits.md)): an int8 partial with a scale per
-   block of 32 saves 2.7 ms of the 16-row step, at 3 to 13 times the loss of the fast products;
+   block of 32 saves 2.4 ms of the 16-row step, at 2.6 to 13 times the loss of the fast products;
    not taken.*
 3. **27B: attention for wide windows** (#14). Windows of 9 to 16 rows run as two items of the
    decode shape of 48 vectors and read every cell twice: at 32 768 cells a step of 9 rows costs

@@ -133,13 +133,16 @@ RTX 3060's PCIe 3.0 x4 link, with nothing overlapped. Now:
   same order, so all hold the same residual stream bit for bit. With exact
   products the partials travel as `f32`. f16 stays (#108, measured 2026-11-29 in
   [`../experiments/merge-bits.md`](../experiments/merge-bits.md)): against
-  `f32` merges its loss is that of the fast products against the exact ones,
-  and it saves 3.5 ms of an 8-row step and a fifth of a prompt's time. A
-  byte a value with a scale per block of 32 (int8, as Q8_0) would save another
-  1.6 ms of 8 rows, 2.7 ms of 16 and 4 % of a prompt, at 3 to 13 times that
-  loss in KL and flips that are not near ties; fp8 e4m3 costs more still, and
-  bf16 has the bytes of f16 with fewer bits. The test option `Options::wire`
-  (`qwen35_run --wire`) runs any of these forms.
+  `f32` merges its loss is about that of the fast products against the exact
+  ones (within the corpus's noise on the short texts, 1.1 to 1.2 times on a
+  prompt of 33k tokens), and it saves 3.5 ms of an 8-row step and a fifth
+  of a prompt's time. A byte a value with a scale per block of 32 (int8, as Q8_0) would
+  save another 1.1 ms of 8 rows, 2.4 ms of 16 and 4 % of a prompt (and was,
+  as measured, 0.3 ms slower at one row), at 2.6 to 13 times that loss in KL
+  and flips that are not near ties; fp8 e4m3 costs
+  more still, and bf16 has the bytes of f16 with fewer bits. Those three were
+  measured on `exp/merge-bits` (commit 2026be92) and are not in the kernels;
+  the test option `Options::wire` (`qwen35_run --wire`) runs f16 or f32.
 - A step of more than 256 rows is cut into groups; one group's partials
   travel while the next group computes. That overlap alone took the rate at
   0.7 / 0.3 from 964 to 1464 tokens per second.
