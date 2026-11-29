@@ -6,9 +6,10 @@
 // grid: blockIdx.y names the router, and its logits follow those of the router before. The
 // picks are a block per router with a thread per expert: a thread counts, row by row, the
 // experts with a larger logit (equal: a lower index), which is the rank the router's own
-// selection gives (the softmax keeps the order), and keeps its best rank over the rows. An
-// expert is predicted when some row ranks it among the first `k`; the list holds the
-// predicted experts by their best rank, then by number.
+// selection gives (the softmax keeps the order), and keeps its best rank over the rows; only
+// the experts that can be among the first `k` of a row count (ares_rank_top). An expert is
+// predicted when some row ranks it among the first `k`; the list holds the predicted experts
+// by their best rank, then by number.
 //
 // A list is `token`, the number of experts, then the experts:
 //
@@ -19,6 +20,7 @@
 
 #include "common.cuh"
 #include "expert_layout.cuh"
+#include "expert_router.cuh"
 #include "mmvq_float.cuh"
 
 // The logits of two routers (`w1` may equal `w0` when one is wanted: the grid then has one
@@ -37,8 +39,7 @@ extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) ares_expert_p
 ARES_KERNEL ares_expert_predict_pick(
     const float* logits, uint32_t* lists, uint32_t stride, uint32_t n_experts, uint32_t k,
     uint32_t n_rows, uint32_t token) {
-    __shared__ float row[ARES_EXPERT_MAX_EXPERTS];
-    __shared__ uint32_t best_of[ARES_EXPERT_MAX_EXPERTS];
+    __shared__ AresRankShared sh;
     __shared__ uint32_t count;
     const uint32_t e = threadIdx.x;
     const bool live = e < n_experts;
@@ -46,39 +47,31 @@ ARES_KERNEL ares_expert_predict_pick(
     if (e == 0) {
         count = 0;
     }
+    // The rank of every row (exact for the first k: ares_rank_top), and the best of them.
     uint32_t best = 0xffffffffu;
     for (uint32_t b = 0; b < n_rows; b++) {
-        if (live) {
-            row[e] = mine[static_cast<size_t>(b) * n_experts + e];
-        }
-        __syncthreads();
-        if (live) {
-            const float v = row[e];
-            uint32_t rank = 0;
-            for (uint32_t o = 0; o < n_experts; o++) {
-                const float other = row[o];
-                rank += (other > v || (other == v && o < e)) ? 1u : 0u;
-            }
-            best = min(best, rank);
-        }
+        const float v = live ? mine[static_cast<size_t>(b) * n_experts + e] : -INFINITY;
+        best = min(best, ares_rank_top(v, live, k, sh));
         __syncthreads();
     }
+    // The predicted experts, ranked among themselves by their best rank, then by number.
     const bool picked = live && best < k;
-    if (live) {
-        best_of[e] = picked ? best : 0xffffffffu;
+    if (picked) {
+        const uint32_t i = atomicAdd(&count, 1u);
+        sh.value[i] = __uint_as_float(best);
+        sh.expert[i] = e;
     }
     __syncthreads();
     uint32_t* list = lists + static_cast<size_t>(blockIdx.x) * stride;
     if (picked) {
+        const uint32_t n = count;
         uint32_t at = 0;
-        for (uint32_t o = 0; o < n_experts; o++) {
-            const uint32_t other = best_of[o];
-            at += (other < best || (other == best && o < e)) ? 1u : 0u;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t other = __float_as_uint(sh.value[i]);
+            at += (other < best || (other == best && sh.expert[i] < e)) ? 1u : 0u;
         }
         list[2 + at] = e;
-        atomicAdd(&count, 1u);
     }
-    __syncthreads();
     if (e == 0) {
         list[0] = token;
         list[1] = count;

@@ -607,13 +607,24 @@ fn the_routers_of_later_layers_predict_what_they_would_pick() {
     let Some(gpus) = gpus() else { return };
     let next = synthetic_layer(GgmlType::IQ2_S, 31);
     let after = synthetic_layer(GgmlType::IQ2_S, 32);
+    predict_on(gpus, &next, &after);
+    // As many experts and picks as Flash-Next: the ranks among candidates (`ares_rank_top`).
+    let shape = ExpertShape { n_embd: 512, n_ff: 128, n_experts: 512, top_k: 10, ..next.shape };
+    let next = layer_of("many experts".into(), shape, 33, &mut random_blocks_of_one_size);
+    let after = layer_of("many experts".into(), shape, 34, &mut random_blocks_of_one_size);
+    predict_on(gpus, &next, &after);
+}
+
+/// What `the_routers_of_later_layers_predict_what_they_would_pick` checks, for two layers of
+/// one shape.
+fn predict_on(gpus: &[Device], next: &Layer<'_>, after: &Layer<'_>) {
     let shape = next.shape;
     let n = shape.n_embd as usize;
     let mut rng = Rng(17);
     for n_rows in [1u32, 3, 8] {
         let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
         for device in gpus {
-            let rig = Rig::new(device, &next, n_rows, 1);
+            let rig = Rig::new(device, next, n_rows, 1);
             let second = DeviceBuffer::new(device, shape.router_bytes()).unwrap();
             second.write(0, &f32_bytes(&after.router)).unwrap();
             let list_bytes = shape.predict_list_bytes(n_rows);
@@ -642,7 +653,7 @@ fn the_routers_of_later_layers_predict_what_they_would_pick() {
             rig.stream.synchronize().unwrap();
             let mut host = vec![0u8; 2 * list_bytes as usize];
             lists.read(0, &mut host).unwrap();
-            for (d, layer) in [&next, &after].into_iter().enumerate() {
+            for (d, layer) in [next, after].into_iter().enumerate() {
                 let bytes = &host[d * list_bytes as usize..(d + 1) * list_bytes as usize];
                 assert!(PredictedList::parse(bytes, 98).is_none(), "a list of another step");
                 let list = PredictedList::parse(bytes, 99).expect("a list of this step");

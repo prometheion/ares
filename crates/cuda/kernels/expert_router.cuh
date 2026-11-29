@@ -11,7 +11,7 @@
 // does the rest in one thread block with a thread per expert: every thread
 // holds its expert's probability, counts how many experts come before it, and
 // the K first write themselves into the row's list. Only the experts that can
-// be among the K first count (ares_expert_rank): those at or above the K-th
+// be among the K first count (ares_rank_top): those at or above the K-th
 // largest of the warps' maxima, a few dozen of a layer's 512.
 //
 // The same thread then knows which rows picked its expert, so the groups
@@ -50,33 +50,38 @@ static __device__ __forceinline__ float ares_block_max(float v, float* partial) 
     return m;
 }
 
+// Shared memory of ares_rank_top: the warps' maxima and the candidates, their values and
+// experts, `count` of them.
+struct AresRankShared {
+    float warp_max[32];
+    float value[ARES_EXPERT_MAX_EXPERTS];
+    uint32_t expert[ARES_EXPERT_MAX_EXPERTS];
+    uint32_t count;
+};
+
 // Shared memory of a block that picks.
 struct AresPickShared {
     __align__(16) float prob_of[ARES_EXPERT_MAX_EXPERTS];
-    // The candidates of ares_expert_rank: their probabilities and experts, `n_cand` of them.
-    float cand_prob[ARES_EXPERT_MAX_EXPERTS];
-    uint32_t cand_expert[ARES_EXPERT_MAX_EXPERTS];
+    AresRankShared rank;
     float partial[32];
-    float warp_max[32];
     float top[ARES_EXPERT_MAX_K];
-    uint32_t n_cand;
 };
 
-// The rank of this thread's probability `prob` among the block's: how many are larger, or
-// equal at a lower index. Exact for the k first; any other thread gets k or more.
+// The rank of this thread's value `v` among the block's (a thread per expert): how many are
+// larger, or equal at a lower index. Exact for the k first; any other thread gets k or more.
+// A thread past the experts (`live` false) takes no rank.
 //
-// The k-th largest of the warps' maxima bounds the k-th largest probability from below (k
-// warps have a value at least that large), so a probability below it is not among the k
-// first, and one at or above it is ranked only by the others at or above it: those are
-// ranked among themselves, a few dozen where every thread used to compare itself with every
-// expert. The same ranks, so the same picks bit for bit.
-static __device__ __forceinline__ uint32_t ares_expert_rank(float prob, bool live, uint32_t k,
-                                                            AresPickShared& sh) {
+// The k-th largest of the warps' maxima bounds the k-th largest value from below (k warps have
+// a value at least that large), so a value below it is not among the k first, and one at or
+// above it is ranked only by the others at or above it: those are ranked among themselves, a
+// few dozen where every thread used to compare itself with every expert. The same ranks, so the
+// same picks bit for bit. A caller that ranks again must __syncthreads() first.
+static __device__ __forceinline__ uint32_t ares_rank_top(float v, bool live, uint32_t k,
+                                                         AresRankShared& sh) {
     const uint32_t e = threadIdx.x;
     const uint32_t lane = e & 31;
     const uint32_t n_warps = blockDim.x >> 5;
-    // Probabilities are 0 or more; a thread past the experts holds -1.
-    float m = live ? prob : -1.0f;
+    float m = live ? v : -INFINITY;
     for (int offset = 16; offset > 0; offset >>= 1) {
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
     }
@@ -84,14 +89,14 @@ static __device__ __forceinline__ uint32_t ares_expert_rank(float prob, bool liv
         sh.warp_max[e >> 5] = m;
     }
     if (e == 0) {
-        sh.n_cand = 0;
+        sh.count = 0;
     }
     __syncthreads();
     // Every warp finds the bound: lane i ranks the maximum of warp i among the maxima. With
     // fewer warps than k every live expert is a candidate.
-    float bound = -1.0f;
+    float bound = -INFINITY;
     if (k <= n_warps) {
-        const float mine = lane < n_warps ? sh.warp_max[lane] : -2.0f;
+        const float mine = lane < n_warps ? sh.warp_max[lane] : -INFINITY;
         uint32_t r = 0;
         for (uint32_t o = 0; o < n_warps; o++) {
             const float other = sh.warp_max[o];
@@ -100,21 +105,21 @@ static __device__ __forceinline__ uint32_t ares_expert_rank(float prob, bool liv
         const uint32_t at = __ballot_sync(0xffffffffu, lane < n_warps && r == k - 1);
         bound = __shfl_sync(0xffffffffu, mine, __ffs(at) - 1);
     }
-    const bool candidate = live && prob >= bound;
+    const bool candidate = live && v >= bound;
     if (candidate) {
-        const uint32_t i = atomicAdd(&sh.n_cand, 1u);
-        sh.cand_prob[i] = prob;
-        sh.cand_expert[i] = e;
+        const uint32_t i = atomicAdd(&sh.count, 1u);
+        sh.value[i] = v;
+        sh.expert[i] = e;
     }
     __syncthreads();
     uint32_t rank = k;
     if (candidate) {
         // The candidates lie in any order; the count does not depend on it.
         rank = 0;
-        const uint32_t n = sh.n_cand;
+        const uint32_t n = sh.count;
         for (uint32_t i = 0; i < n; i++) {
-            const float other = sh.cand_prob[i];
-            rank += (other > prob || (other == prob && sh.cand_expert[i] < e)) ? 1u : 0u;
+            const float other = sh.value[i];
+            rank += (other > v || (other == v && sh.expert[i] < e)) ? 1u : 0u;
         }
     }
     return rank;
@@ -136,7 +141,7 @@ static __device__ __forceinline__ float ares_expert_pick_row(
     const float prob = scaled / total;
     // How many experts come before this one: a larger probability, or the
     // same and a lower index.
-    const uint32_t rank = ares_expert_rank(prob, live, k, sh);
+    const uint32_t rank = ares_rank_top(prob, live, k, sh.rank);
     const bool picked = live && rank < k;
     if (picked) {
         sh.top[rank] = prob;
@@ -400,7 +405,7 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
     const float total = ares_block_sum(scaled, sh.partial);
     const float prob = scaled / total;
     sh.prob_of[e] = live ? prob : -1.0f;
-    const uint32_t rank = ares_expert_rank(prob, live, k, sh);
+    const uint32_t rank = ares_rank_top(prob, live, k, sh.rank);
     const bool picked = live && rank < k;
     if (picked) {
         sh.top[rank] = prob;
