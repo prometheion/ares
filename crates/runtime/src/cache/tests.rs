@@ -153,11 +153,12 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     let mut cache = cache(1);
     let hashes = three_pages(&mut cache, &mut pool);
     // A request's end state is saved with the next record, and the next turn restores it
-    // in that record; a place for a save inside that turn's step then drops it. The save
-    // stays, before the restore.
+    // in that record; a place for a save inside that turn's step then drops it and takes
+    // the place: the record's copies run before the step's rows, so the save stays before
+    // the restore, and the save inside the rows writes the place after both (#90).
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     cache.restore(0, CheckpointId(0));
-    assert_eq!(cache.reserve(), (None, 1), "the only place is still read");
+    assert_eq!(cache.reserve(), (Some(0), 1), "the place the restore reads");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
     assert_eq!(
@@ -167,13 +168,19 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
             StateCopy { kind: StateCopyKind::Restore, slot: 0, place: 0 },
         ]
     );
-    // When the restore is cancelled instead, its save has nothing to save.
-    assert!(cache.save(1, hashes[1], Owner(2), false).taken);
+    // The save inside names its page at the commit.
+    assert!(cache.attach(0, hashes[1], Owner(1), false).taken);
+    assert_eq!(cache.index.checkpoint(hashes[1]), Some(CheckpointId(0)));
+
+    // When the restore is cancelled instead, the place stays the step's: the save before
+    // it is written over by the save inside.
     cache.restore(3, CheckpointId(0));
-    assert_eq!(cache.reserve(), (None, 1));
+    assert_eq!(cache.reserve(), (Some(0), 1));
     assert!(cache.cancel_restore(3));
     let (copies, _) = written(&mut cache);
     assert!(copies.is_empty(), "{copies:?}");
+    cache.unreserve(0);
+    assert!(cache.save(1, hashes[2], Owner(2), false).taken);
 }
 
 #[test]
