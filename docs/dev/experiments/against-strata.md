@@ -179,3 +179,74 @@ Found:
   device thread's, and its reads wait for a core (the profile's "The drive, and the cores the
   reads wait for").
 - *Ready after* 48 to 57 s (Ares) against 96 to 108 s (Strata).
+
+## Cached agent turns, #90 (2026-11-29)
+
+The test machine, UD-Q4_K_XL at 40 GiB (Ares `--ram 40G --cache`, Strata
+`--resident-budget-gib 40`), MTP drafts, the bench above (decode, then the agent's three turns
+and the same three again), each session from the model's pages dropped. `fix/agent-turns`:
+fix3 is 795aa82d (with 06806221 and a67aee8c), fix4 is 61389f62 (d07be42d changes nothing
+with a drive). The sessions alternate
+(fix3, main, Strata, then fix4, main, fix4, main, fix4), each under the test machine's quiet lock
+with the 1-minute load below 1.5 at its start (1.06 to 1.48; the engines' own workers raise it to
+5 to 11 while they run). Times to the first token; in brackets the rows replayed from a
+checkpoint (`ares_replayed_rows_total`) and the experts read (`ares_expert_read_bytes_total`):
+
+| | fix4 (3 sessions) | main ae4c72b7 (3) | fix3 (1) | Strata 0.2.22 (1) |
+| --- | --- | --- | --- | --- |
+| Turn 1, first round | 13.8-15.6 s | 14.1-14.2 s (38.3 once) | 13.6 s | 24.0 s |
+| Turn 2, first round | 17.7-18.6 s | 17.7-17.9 s | 17.3 s | 32.5 s |
+| Turn 3, first round | 3.8-4.1 s (0 rows) | 3.9-4.6 s (0-13 rows) | 10.3 s (245 rows) | 13.1 s |
+| Turn 1, second round | 3.4-4.4 s (0 rows, 7 GB) | 19.9-20.0 s (512 rows, 37 GB) | 3.6 s (0 rows) | 3.8 s |
+| Turn 2, second round | 5.0-5.3 s (0-49 rows, 11-13 GB) | 21.5-21.9 s (6134-6183 rows, 43-45 GB) | 4.7 s (0 rows) | 0.8 s |
+| Turn 3, second round | 1.2-1.4 s (21-31 rows, 6-7 GB) | 7.8-9.4 s (141-158 rows, 19-21 GB) | 1.9 s (39 rows) | 2.6 s |
+| Decode German, 1st / 2nd ask (tokens/s) | 13.0-14.2 / 20.1-26.0 | 13.7-14.1 / 20.8-21.4 | 14.3 / 23.8 | 4.9 / 6.8 |
+| Decode English | 15.8-17.2 / 19.8-32.3 | 16.5-18.5 / 25.6-27.9 | 16.9 / 23.4 | 6.6 / 10.1 |
+| Decode code | 12.3-13.2 / 17.8-25.1 | 13.0-14.4 / 21.0-26.7 | 14.2 / 25.8 | 6.2 / 11.0 |
+| Ready after / stop | 52.8-58.8 s / 1-2 s | 51.9-57.9 s / 1 s | 58.0 s / 1 s | 121.1 s / 4 s |
+| VRAM, MemAvailable while loaded | 14610 MiB, 20.0 GiB | 14610 MiB, 20.0 GiB | the same | 15368 MiB, 11.9 GiB |
+| Written to the drive in a session | 1.5 GB | 0.24 GB | 1.3 GB | |
+
+Found:
+
+- *Every turn asked again now starts within a few seconds:* 3.4 to 5.3 s on UD-Q4_K_XL
+  against main's 7.8 to 21.9 s, and Strata's 0.8 to 3.8 s in the same hour. The second round
+  replays 0 to 49 rows instead of 141 to 6183, and reads 6 to 13 GB of experts instead of 19 to
+  45. The checkpoints come from the drive: the index gives them up (the one place of the floor
+  goes to the newest), each goes to the drive as it leaves (a67aee8c, however short its text),
+  and a prompt whose pages the devices still hold brings its checkpoint back alone (06806221,
+  118 MB read per turn). Turn 2's own anchor (at 6784) was never taken before 795aa82d: the one
+  place was still to be read by the step's restore.
+- *Turn 3 of the first round.* With 795aa82d alone (fix3) the second turn's anchor took the
+  place and kept its end state out (`Cache::save_end`), so the third turn, which sends the reply
+  back whole after the tool call, replayed the 245 rows of the reply: 10.3 s against main's 3.9.
+  fix4 lets the end state take the place when the anchor goes to the drive: 3.8 to 4.1 s.
+- *What is left against Strata* is turn 2 asked again (5.0 s against 0.8): Ares resumes at the
+  last page boundary of the prompt (6784 of 6834) and computes the 50 rows after it, a step that
+  reads 11 to 13 GB of experts from the drive; Strata resumes 7 tokens before the end. A
+  checkpoint at the end of a prompt (not only of its reply) would close it.
+- *No floor in RAM.* The issue proposed a floor of checkpoints in RAM against the tier of
+  experts; the drive keeps them instead, and the tier keeps all of `--ram` (MemAvailable and the
+  tier's size are main's). What it costs is the drive's writes: every checkpoint the index gives
+  up is written, 112.6 MiB each, about 13 in a session of 19 requests (1.5 GB against main's 0.24
+  GB), and a read of 118 MB when a turn comes back.
+- *Without `--cache`* the second round stays main's: the one place keeps the newest
+  checkpoint and nothing else is kept. fix4 without a drive also kept turn 2's anchor in the
+  place and its end state out, and turn 3 replayed the reply (10.2 s, 234 rows, against main's
+  5.4 s, 180 rows, in a session that was slow from its first turn); d07be42d takes the place a
+  restore reads only with a drive, so without one the build does what main does: turns 1 to 3
+  of the first round 12.6 / 17.6 / 3.8 s and asked again 19.1 / 20.6 / 8.6 s, against main's
+  12.5-13.0 / 17.8-18.3 / 1.7-5.4 s and 19.8-19.9 / 21.0-21.3 / 6.4-8.6 s (two sessions; turn
+  3 replays what is left of the reply, 6 to 180 rows, as its length falls).
+- *Decode* beside the turns is main's within the spread of the sessions (asked again, 17.8 to
+  32.3 tokens/s against 20.8 to 27.9; first asks 12.3 to 17.2 against 13.0 to 18.5).
+
+The local RTX 3060 alone (`--devices 1`), swift IQ2_XS at `--ram 8G --cache`, two pairs (fix4,
+main, then main, fix4; under the quiet lock, load 1.43 and 1.48 at the pairs' starts, 7 to 9
+at the second sessions'): turns asked again 6.0-14.6 / 6.2-16.7 / 2.4-3.2 s with fix4 (0 rows
+replayed) against 26.4-26.6 / 24.3-25.9 / 11.5-12.4 s (512, 6131 and 135 to 178 rows); the
+first round 16.3-17.6 / 20.3-21.1 / 3.9-6.6 s against 16.4-17.6 / 20.3-21.3 / 4.2-4.5 s. With
+8 GiB of RAM the tier holds few experts, and the rows after the checkpoint (115 and 53) read
+8 to 13 GB of experts from the drive: a short step costs there what a long one does (see
+"Measurements owed" in `OPEN.md`). Decode 8.5 to 17.3 tokens/s against 8.8 to 15.6.
+

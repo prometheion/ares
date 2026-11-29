@@ -1075,6 +1075,24 @@ Every tensor of both models takes every weight type the shape allows (`moe/q4-lo
 - [ ] Checkpoints of the recurrent state in int8 (SGLang's `mamba_checkpoint_pool.py`): a quarter
       of Flash-Next's 112 MiB, which matters because a full tier leaves one place; after a KL
       measurement (gap study `/var/tmp/ares-survey/gap-study-2026-11-17.md`).
+- [ ] A checkpoint at the end of a prompt, not only at its last page boundary and at the end of
+      its reply (left of #90, 2026-11-29): the agent's second turn asked again on the test
+      machine (UD-Q4_K_XL, `--ram 40G --cache`) resumes at 6784 of 6834 and computes 50 rows,
+      a step that reads 11 to 13 GB of experts from the drive: 5.0 s against Strata's 0.8 s,
+      which resumes 7 tokens before the end. Files: `crates/runtime/src/conductor/lifecycle.rs`
+      (`keep`), `conductor/step_record.rs` (`reserve_inner`), `cache/places.rs`
+      (`save_end`). Log: `dev/experiments/against-strata.md`, "Cached agent turns, #90".
+- [ ] Without `--cache`, one place keeps either a request's anchor or its end state (left of
+      #90): an agent's turn after a tool call sends the reply back whole and wants the end
+      state, a new question (Qwen's templates drop the thinking then) the anchor. A rule by how
+      the reply ended (tool calls) would choose; with a drive both are kept since 61389f62.
+      File: `crates/runtime/src/cache/places.rs` (`save_end`, `reserve`).
+- [ ] With `--cache` every checkpoint the index gives up is written (a67aee8c), 112.6 MiB each
+      on Flash-Next: about 13 in a session of 19 requests (1.5 GB against main's 0.24 GB),
+      most of them never read again (a question of 70 tokens and its reply). Not measured: the
+      drive's wear over a day of use, and whether a write beside a step's expert reads slows
+      it (the decode beside them was main's within the spread). File:
+      `crates/runtime/src/cache/places.rs` (`index_state_out`).
 
 ### Images
 - [ ] The row kernels between the tower's products take about a third of the time outside
