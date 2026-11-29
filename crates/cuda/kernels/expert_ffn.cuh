@@ -188,12 +188,14 @@ static_assert(ARES_EXPERT_GU_WARPS * ARES_EXPERT_GU_VALUES == 32, "a block is on
 //                             (d, s) at hds + p * (n_ff / 32)
 //   host                      the layer's host share, or null: without one a
 //                             missing expert can only arrive in a slot
+//   order                     the order of the hidden values a pair stores
+//                             (ares_hidden_position): that of the down kernel
 template <class T, int NB>
 static __device__ __forceinline__ void ares_expert_gate_up(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,
     const uint8_t* __restrict__ record, const int8_t* __restrict__ aq, int8_t* __restrict__ hq,
     float2* __restrict__ hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,
-    uint32_t k) {
+    uint32_t k, uint32_t order) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
     __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
     __shared__ float hidden[ARES_MAX_BATCH][32];
@@ -290,7 +292,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
         const float code = amax > 0.0f ? roundf(v / d) : 0.0f;
         const float sum_codes = ares_warp_sum(code);
         const size_t pair = first_pair + ares_pair_of_row(mask, warp);
-        hq[pair * n_ff + tile * 32 + lane] = static_cast<int8_t>(code);
+        hq[pair * n_ff + tile * 32 + ares_hidden_position(lane, order)] = static_cast<int8_t>(code);
         if (lane == 0) {
             hds[pair * (n_ff >> 5) + tile] = make_float2(d, d * sum_codes);
         }
@@ -418,9 +420,10 @@ static __device__ __forceinline__ void ares_expert_down(
     extern "C" __global__ void __launch_bounds__(ARES_EXPERT_GU_WARPS * 32) NAME(              \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
-        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k) { \
+        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
+        uint32_t order) {                                                                       \
         ares_expert_gate_up<T, NB>(pool, stride, up_offset, slot_of, record, aq, hq, hds, host, \
-                                   n_in, n_ff, n_rows, k);                                      \
+                                   n_in, n_ff, n_rows, k, order);                               \
     }
 
 // Defines the down kernel `NAME` for the weight type `T` and steps of up to NB rows.
