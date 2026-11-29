@@ -9,7 +9,7 @@
 //!     [--pipeline-rows 256] [--no-profile] [--balance FILE] [--balance-out FILE]
 //!     [--step-rows N] [--layouts measured|file|device] [--prompt-weight 1]
 //!     [--show-layouts] [--kv q8,q8] [--fingerprint FILE] [--windows 1,8,16]
-//!     [--wire f16|f32|bf16|e4m3|q8] [--quality DIR --quality-out DIR [--against DIR]]
+//!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]]
 //! ```
 //!
 //! - `--attention-shares A,B`: with a tensor split, the devices' shares of
@@ -88,10 +88,8 @@
 //!   between loads).
 //!
 //! - `--wire FORM`: how the partial results of a tensor split cross between
-//!   the devices (`f16`, the default and what the server runs; `f32`, the
-//!   exact sum; `bf16`; `e4m3` and `q8`, a byte a value with a scale per block
-//!   of 32). A tool of the measurement of fewer bits on the link
-//!   (`docs/dev/experiments/merge-bits.md`).
+//!   the devices: `f16`, the default and what the server runs, or `f32`, the
+//!   exact sum (the reference of `docs/dev/experiments/merge-bits.md`).
 //! - `--quality DIR`: the quality of this build's logits. Every `*.txt` in
 //!   `DIR` (special tokens parsed) is read in steps of `--quality-rows` rows
 //!   (128) with every row's 20 most probable tokens and the logit of the
@@ -350,7 +348,11 @@ fn parse() -> Args {
             }
             "--wire" => {
                 let name = value();
-                args.wire = Wire::parse(&name).unwrap_or_else(|| panic!("--wire {name}"));
+                args.wire = match name.as_str() {
+                    "f16" => Wire::F16,
+                    "f32" => Wire::F32,
+                    _ => panic!("--wire {name}"),
+                };
             }
             "--quality" => args.quality = Some(value().into()),
             "--quality-out" => args.quality_out = Some(value().into()),

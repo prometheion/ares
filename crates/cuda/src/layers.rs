@@ -1273,9 +1273,12 @@ pub enum MergeNorm {
 
 impl MergeNorm {
     /// The kernels' arguments: weight, rows (or f16 activations), quantized
-    /// activations, and the mode with the bits of the wire form.
+    /// activations, and the mode with the bit for the wide wire form.
     fn args(self, wire: Wire) -> (DevicePtr, DevicePtr, DevicePtr, u32) {
-        let wide = wire.code() << 8;
+        let wide = match wire {
+            Wire::F16 => 0,
+            Wire::F32 => 256,
+        };
         match self {
             Self::None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, wide),
             Self::Rows { weight, out } => (weight, out, DevicePtr::NULL, 1 | wide),
@@ -1289,11 +1292,6 @@ impl MergeNorm {
 }
 
 /// How a partial result crosses between the devices of a tensor split.
-///
-/// The model runs [`Wire::F16`]. The others are tools of the tests and of the
-/// measurement of fewer bits on the link (GitHub issue #108,
-/// `docs/dev/experiments/merge-bits.md`); [`Wire::F32`] is also the form of
-/// the exact mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wire {
     /// As f16, each row with a power of two that keeps it in range: half the
@@ -1301,54 +1299,15 @@ pub enum Wire {
     F16,
     /// As f32: the exact sum.
     F32,
-    /// As bf16: the bytes of f16, every value rounded to 8 bits.
-    Bf16,
-    /// A byte a value, fp8 e4m3 (4 bits of the value), and an f32 scale per
-    /// block of 32 values: 1.125 bytes a value.
-    E4m3,
-    /// A byte a value, an integer of -127 to 127 (Q8_0's form), and an f32
-    /// scale per block of 32 values: 1.125 bytes a value.
-    Q8,
-}
-
-impl Wire {
-    /// Every form.
-    pub const ALL: [Wire; 5] = [Wire::F16, Wire::F32, Wire::Bf16, Wire::E4m3, Wire::Q8];
-
-    /// The kernels' number of the form (`ARES_WIRE_*` in
-    /// `kernels/layer_merge.cuh`).
-    fn code(self) -> u32 {
-        match self {
-            Self::F16 => 0,
-            Self::F32 => 1,
-            Self::Bf16 => 2,
-            Self::E4m3 => 3,
-            Self::Q8 => 4,
-        }
-    }
-
-    /// The form by its name: `f16`, `f32`, `bf16`, `e4m3` or `q8`.
-    pub fn parse(name: &str) -> Option<Wire> {
-        Some(match name {
-            "f16" => Self::F16,
-            "f32" => Self::F32,
-            "bf16" => Self::Bf16,
-            "e4m3" => Self::E4m3,
-            "q8" => Self::Q8,
-            _ => return None,
-        })
-    }
 }
 
 /// The bytes `n_rows` rows of `d` values take on the wire between the devices
-/// of a tensor split: the rows, the scales of the blocks of the forms that
-/// have them, and one f32 factor per row.
+/// of a tensor split: the rows and one f32 factor per row.
 pub fn partial_wire_bytes(wire: Wire, n_rows: u32, d: u32) -> u64 {
     let values = u64::from(n_rows) * u64::from(d);
     let rows = match wire {
-        Wire::F16 | Wire::Bf16 => (values * 2).next_multiple_of(4),
+        Wire::F16 => (values * 2).next_multiple_of(4),
         Wire::F32 => values * 4,
-        Wire::E4m3 | Wire::Q8 => values + values.div_ceil(32) * 4,
     };
     rows + u64::from(n_rows) * 4
 }
@@ -1395,7 +1354,8 @@ impl LayerKernels {
         if n_rows == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(p).ptr(wire).u32(n_rows).u32(d).u32(form.code());
+        let args =
+            Args::new().ptr(p).ptr(wire).u32(n_rows).u32(d).u32(u32::from(form == Wire::F32));
         // SAFETY: the argument list matches ares_partial_to_wire.
         unsafe { self.partial_to_wire.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }
     }

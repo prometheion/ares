@@ -8,8 +8,8 @@
 //! (`kernels/layer_merge.cuh`), with the half's own kernels in between.
 //!
 //! Partials cross the link as f16 (as f32 in the exact mode, which is a
-//! reference, or in a form the tests choose: [`Options::wire`]), in one of
-//! two ways:
+//! reference, or when a test asks for it: [`Options::wire`]), in one of two
+//! ways:
 //!
 //! - **A few rows** (decode, draft windows) are pushed: the merge kernel
 //!   writes its rows straight into the other device's memory and waits for

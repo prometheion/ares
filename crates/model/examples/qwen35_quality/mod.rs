@@ -9,7 +9,10 @@
 //! and the divergence of the two distributions over the partition {those 20
 //! tokens, the rest} is exact. (That is a lower bound of the divergence over
 //! the whole vocabulary, and a tight one when the 20 tokens hold nearly all of
-//! the mass.)
+//! the mass.) Such a run also writes each row's divergence and margin
+//! (`<name>.against`, two f32 a row: the KL, and the reference's margin where
+//! the picks differ: NaN where they agree, infinity where our pick is not
+//! among the reference's 20), for the spread of a mean over the rows.
 
 use std::path::Path;
 
@@ -109,8 +112,9 @@ struct Against {
 }
 
 impl Against {
-    /// Adds one row: `ours` with the logits of the reference's tokens.
-    fn add(&mut self, ours: &Row, logits: &[f32], reference: &Row) {
+    /// Adds one row: `ours` with the logits of the reference's tokens. Returns
+    /// the row's KL and margin as `<name>.against` keeps them.
+    fn add(&mut self, ours: &Row, logits: &[f32], reference: &Row) -> [f32; 2] {
         let (mut kl, mut p_rest, mut q_rest) = (0.0f64, 1.0f64, 1.0f64);
         for ((_, lp), logit) in reference.top.iter().zip(logits) {
             if !lp.is_finite() {
@@ -126,17 +130,21 @@ impl Against {
             kl += p_rest * (p_rest / q_rest.max(1e-12)).ln();
         }
         self.kl.push(kl.max(0.0));
+        let mut margin = f32::NAN;
         if ours.pick == reference.pick {
             self.agree += 1;
         } else {
             let theirs = reference.top.iter().find(|(t, _)| *t == ours.pick).map(|(_, lp)| *lp);
-            self.flips.push(theirs.map(|lp| reference.top[0].1 - lp));
+            let flip = theirs.map(|lp| reference.top[0].1 - lp);
+            margin = flip.unwrap_or(f32::INFINITY);
+            self.flips.push(flip);
         }
         if ours.nll.is_finite() && reference.nll.is_finite() {
             self.nll.0 += f64::from(ours.nll);
             self.nll.1 += f64::from(reference.nll);
             self.nll.2 += 1;
         }
+        [kl.max(0.0) as f32, margin]
     }
 
     fn report(&self, what: &str) {
@@ -277,8 +285,11 @@ pub fn run(session: &mut Session, dir: &Path, out: &Path, against: Option<&Path>
             let mut turns = Against::default();
             let quarter = rows.len() * 3 / 4;
             let assistant = assistant_rows(&ids, &encode_special);
+            let mut kept = Vec::with_capacity(rows.len() * 8);
             for (i, (ours, theirs)) in rows.iter().zip(reference).enumerate() {
-                text.add(ours, &logits[i], theirs);
+                for value in text.add(ours, &logits[i], theirs) {
+                    kept.extend_from_slice(&value.to_le_bytes());
+                }
                 all.add(ours, &logits[i], theirs);
                 if i >= quarter {
                     last.add(ours, &logits[i], theirs);
@@ -287,6 +298,8 @@ pub fn run(session: &mut Session, dir: &Path, out: &Path, against: Option<&Path>
                     turns.add(ours, &logits[i], theirs);
                 }
             }
+            let path = out.join(format!("{name}.against"));
+            std::fs::write(&path, kept).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             text.report(&name);
             last.report(&format!("{name}, last quarter"));
             turns.report(&format!("{name}, the assistant's turns"));

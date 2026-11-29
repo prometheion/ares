@@ -75,9 +75,9 @@ pub struct Options {
     pub precision: Precision,
     /// How the partial results of a tensor split cross between the devices
     /// ([`Options::wire`]): f16 by default, f32 in the exact mode whatever
-    /// this says. The server always runs the default; the other forms are a
-    /// tool of the tests and of the measurement of fewer bits on the link
-    /// (`docs/dev/experiments/merge-bits.md`).
+    /// this says. The server always runs the default; f32 with the fast
+    /// products is a tool of the tests and the reference of the measurement
+    /// of fewer bits on the link (`docs/dev/experiments/merge-bits.md`).
     pub wire: Wire,
     /// How each matrix gets its layout on the device: by default measured
     /// per matrix when the model is loaded, decode steps first.
