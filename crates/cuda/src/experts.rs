@@ -84,6 +84,10 @@ pub fn hidden_position(order: u32, j: u32) -> u32 {
     if order == 0 { j } else { (j & 16) | ((j & 3) << 2) | ((j >> 2) & 3) }
 }
 
+/// Warps of a block of the router's logits, a warp per expert (`ARES_ROUTER_WARPS` in
+/// `kernels/expert_layout.cuh`).
+const ROUTER_WARPS: u32 = 2;
+
 /// The most experts a layer may have (`ARES_EXPERT_MAX_EXPERTS`).
 pub const EXPERT_MAX_EXPERTS: u32 = 1024;
 
@@ -784,10 +788,10 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(n_rows);
-        let blocks = shape.n_experts.div_ceil(MMVQ_ROWS_PER_BLOCK);
+        let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
         // SAFETY: the argument list matches ares_expert_logits (the float
         // weight kernel); the ranges are the caller's guarantee.
-        unsafe { self.logits.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
+        unsafe { self.logits.launch(stream, [blocks, 1, 1], [ROUTER_WARPS * 32, 1, 1], 0, args) }
     }
 
     /// Picks the experts of `n_rows` rows from their logits: each row's
@@ -914,11 +918,17 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(n_rows);
-        let blocks = shape.n_experts.div_ceil(MMVQ_ROWS_PER_BLOCK);
+        let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
         // SAFETY: the argument list matches ares_expert_predict_logits; the ranges are the
         // caller's guarantee.
         unsafe {
-            self.predict_logits.launch(stream, [blocks, n, 1], [MMVQ_THREADS, 1, 1], 0, args)?;
+            self.predict_logits.launch(
+                stream,
+                [blocks, n, 1],
+                [ROUTER_WARPS * 32, 1, 1],
+                0,
+                args,
+            )?;
         }
         let threads = shape.n_experts.next_multiple_of(32);
         let args = Args::new()

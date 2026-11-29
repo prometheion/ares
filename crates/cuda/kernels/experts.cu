@@ -15,8 +15,13 @@
 #include "expert_down_q2.cuh"
 #include "expert_predict.cuh"
 
-// The router's logits: its matrix is F32 and multiplies the rows exactly.
-ARES_MMVF_KERNEL(ares_expert_logits, AresF32)
+// The router's logits: its matrix is F32 and multiplies the rows exactly. A warp takes one
+// expert, ARES_ROUTER_WARPS of them a block (ares_mmvf sums a row the same way whatever its
+// warp takes and its block holds, so the logits have the same bits in any such shape).
+extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert_logits(
+    const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    ares_mmvf<AresF32, ARES_ROUTER_WARPS, 1>(w, aq, y, n_in, n_out, n_batch);
+}
 
 // Gate and up, and down, for every weight type: an expert's matrices may be stored in any
 // of them (a row must be whole blocks of the type). The Rust side (src/experts.rs) makes

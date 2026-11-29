@@ -25,12 +25,12 @@
 
 // The logits of two routers (`w1` may equal `w0` when one is wanted: the grid then has one
 // row), for the rows of `aq` as ares_expert_logits reads them: y[r][b][e].
-extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) ares_expert_predict_logits(
+extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert_predict_logits(
     const uint8_t* w0, const uint8_t* w1, const int8_t* aq, float* y, uint32_t n_in,
     uint32_t n_out, uint32_t n_batch) {
     const uint8_t* w = blockIdx.y == 0 ? w0 : w1;
     float* out = y + static_cast<size_t>(blockIdx.y) * n_batch * n_out;
-    ares_mmvf<AresF32, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, out, n_in, n_out, n_batch);
+    ares_mmvf<AresF32, ARES_ROUTER_WARPS, 1>(w, aq, out, n_in, n_out, n_batch);
 }
 
 // The predicted experts of each router: one block per router of n_experts threads (rounded up
