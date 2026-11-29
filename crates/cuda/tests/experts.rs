@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, ExpertChoice, ExpertKernels, ExpertShape, HostShare, Kernels, NearEntry,
-    PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights,
-    RouteRecord, Stream, hidden_position,
+    Device, DeviceBuffer, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape, HostShare,
+    Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer, PruneRule,
+    PruneWeights, RouteRecord, Stream, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -1267,6 +1267,30 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         assert_eq!(one.gate_up_w4, [false; 4]);
         assert!(!one.down_rows);
         assert_eq!(one.gate_up_us, [[0.0; 2]; 4]);
+    }
+}
+
+/// The probe on samples of a model's experts: samples that are not of the shape are refused,
+/// samples of the shape are measured.
+#[test]
+fn the_probe_times_samples_of_the_shape() {
+    let Some(gpus) = gpus() else { return };
+    let shape = wide_shape(GgmlType::Q5_K, GgmlType::Q8_0);
+    let gate = vec![0u8; shape.gate_bytes().unwrap() as usize];
+    let down = vec![0u8; shape.down_bytes().unwrap() as usize];
+    for device in gpus {
+        let kernels = ExpertKernels::load(device).unwrap();
+        let short = ExpertSample { gate: &gate[1..], up: &gate, down: &down };
+        assert!(kernels.measure(&shape, &[short]).is_err());
+        assert!(!kernels.choice(&shape).measured);
+        let sample = ExpertSample { gate: &gate, up: &gate, down: &down };
+        let choice = kernels.measure(&shape, &[sample; 3]).unwrap();
+        assert!(choice.measured, "{choice:?}");
+        for rows in 0..4 {
+            assert!(choice.gate_up_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+            assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
+        }
+        eprintln!("{} on samples: {choice:?}", device.info().name);
     }
 }
 
