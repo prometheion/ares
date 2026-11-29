@@ -50,7 +50,7 @@ static __device__ __forceinline__ float ares_block_max(float v, float* partial) 
 
 // Shared memory of a block that picks.
 struct AresPickShared {
-    float prob_of[ARES_EXPERT_MAX_EXPERTS];
+    __align__(16) float prob_of[ARES_EXPERT_MAX_EXPERTS];
     float partial[32];
     float top[ARES_EXPERT_MAX_K];
 };
@@ -73,11 +73,16 @@ static __device__ __forceinline__ float ares_expert_pick_row(
     __syncthreads();
 
     // How many experts come before this one: a larger probability, or the
-    // same and a lower index.
+    // same and a lower index. Four at a time: the entries past n_experts up to
+    // the block's size are -1, below every probability.
     uint32_t rank = 0;
-    for (uint32_t o = 0; o < n_experts; o++) {
-        const float other = sh.prob_of[o];
-        rank += (other > prob || (other == prob && o < e)) ? 1u : 0u;
+    const float4* probs = reinterpret_cast<const float4*>(sh.prob_of);
+    for (uint32_t o = 0; o < blockDim.x; o += 4) {
+        const float4 other = probs[o / 4];
+        rank += (other.x > prob || (other.x == prob && o < e)) ? 1u : 0u;
+        rank += (other.y > prob || (other.y == prob && o + 1 < e)) ? 1u : 0u;
+        rank += (other.z > prob || (other.z == prob && o + 2 < e)) ? 1u : 0u;
+        rank += (other.w > prob || (other.w == prob && o + 3 < e)) ? 1u : 0u;
     }
     const bool picked = live && rank < k;
     if (picked) {
@@ -102,48 +107,91 @@ static __device__ __forceinline__ float ares_expert_pick_row(
 // Writes the groups and the header of the record, in a block with a thread
 // per expert: `rows` are the rows that picked this thread's expert and
 // `weight` their weights. `rows_of` is shared memory, an entry per thread.
+//
+// A group's place and its first pair are the count of the picked experts below
+// it and the sum of their rows: prefix sums over the block (a scan in each warp,
+// then over the warps), where each thread used to walk all the experts below it
+// and the first thread all of them for the header, one after the other.
 static __device__ __forceinline__ void ares_expert_write_groups(
     uint32_t rows, const float* weight, const int32_t* slot_of, uint8_t* record,
     uint32_t n_experts, uint32_t cap, uint32_t token, uint32_t* rows_of) {
     const uint32_t e = threadIdx.x;
+    const uint32_t lane = e & 31;
+    const uint32_t warp = e >> 5;
+    const uint32_t n_warps = blockDim.x >> 5;
     AresExpertGroup* groups =
         reinterpret_cast<AresExpertGroup*>(record + sizeof(AresRouteHeader) + 8 * static_cast<size_t>(cap));
-    rows_of[e] = e < n_experts ? rows : 0u;
+    rows = e < n_experts ? rows : 0u;
+    const int32_t slot = rows != 0 ? slot_of[e] : 0;
+    const uint32_t picked = rows != 0 ? 1u : 0u;
+    const uint32_t pairs = __popc(rows);
+    uint32_t missing = rows != 0 && slot < 0 ? 1u : 0u;
+    // Inclusive sums within the warp.
+    uint32_t below = picked;
+    uint32_t pairs_below = pairs;
+    for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t c = __shfl_up_sync(0xffffffffu, below, offset);
+        const uint32_t p = __shfl_up_sync(0xffffffffu, pairs_below, offset);
+        if (lane >= offset) {
+            below += c;
+            pairs_below += p;
+        }
+    }
+    for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+        missing += __shfl_xor_sync(0xffffffffu, missing, offset);
+    }
+    // rows_of[0..32): the warps' counts, [32..64): their pairs, [64..96): their missing.
+    if (lane == 31) {
+        rows_of[warp] = below;
+        rows_of[32 + warp] = pairs_below;
+    }
+    if (lane == 0) {
+        rows_of[64 + warp] = missing;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        // Exclusive sums over the warps, and the totals.
+        uint32_t c = lane < n_warps ? rows_of[lane] : 0u;
+        uint32_t p = lane < n_warps ? rows_of[32 + lane] : 0u;
+        uint32_t m = lane < n_warps ? rows_of[64 + lane] : 0u;
+        const uint32_t c0 = c;
+        const uint32_t p0 = p;
+        for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+            const uint32_t tc = __shfl_up_sync(0xffffffffu, c, offset);
+            const uint32_t tp = __shfl_up_sync(0xffffffffu, p, offset);
+            if (lane >= offset) {
+                c += tc;
+                p += tp;
+            }
+        }
+        for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+            m += __shfl_xor_sync(0xffffffffu, m, offset);
+        }
+        const uint32_t n_groups = __shfl_sync(0xffffffffu, c, 31);
+        __syncwarp();
+        rows_of[lane] = c - c0;
+        rows_of[32 + lane] = p - p0;
+        if (lane == 0) {
+            AresRouteHeader header;
+            header.token = token;
+            header.n_groups = n_groups;
+            header.n_missing = m;
+            header.n_pairs = cap;
+            *reinterpret_cast<AresRouteHeader*>(record) = header;
+        }
+    }
     __syncthreads();
     if (rows != 0) {
-        uint32_t index = 0;
-        uint32_t first_pair = 0;
-        for (uint32_t o = 0; o < e; o++) {
-            const uint32_t r = rows_of[o];
-            index += r != 0 ? 1u : 0u;
-            first_pair += __popc(r);
-        }
         AresExpertGroup group;
         group.expert = e;
-        group.slot = slot_of[e];
+        group.slot = slot;
         group.rows = rows;
-        group.first_pair = first_pair;
+        group.first_pair = rows_of[32 + warp] + pairs_below - pairs;
 #pragma unroll
         for (int i = 0; i < ARES_MAX_BATCH; i++) {
             group.weight[i] = weight[i];
         }
-        groups[index] = group;
-    }
-    if (e == 0) {
-        uint32_t n_groups = 0;
-        uint32_t n_missing = 0;
-        for (uint32_t o = 0; o < n_experts; o++) {
-            if (rows_of[o] != 0) {
-                n_groups++;
-                n_missing += slot_of[o] < 0 ? 1u : 0u;
-            }
-        }
-        AresRouteHeader header;
-        header.token = token;
-        header.n_groups = n_groups;
-        header.n_missing = n_missing;
-        header.n_pairs = cap;
-        *reinterpret_cast<AresRouteHeader*>(record) = header;
+        groups[rows_of[warp] + below - picked] = group;
     }
 }
 
