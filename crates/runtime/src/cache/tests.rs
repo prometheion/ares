@@ -172,12 +172,11 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     let mut cache = cache(1);
     let hashes = three_pages(&mut cache, &mut pool);
     // A request's end state is saved with the next record, and the next turn restores it
-    // in that record; a place for a save inside that turn's step then drops it and takes
-    // the place: the record's copies run before the step's rows, so the save stays before
-    // the restore, and the save inside the rows writes the place after both (#90).
+    // in that record; a place for a save inside that turn's step then drops it. The save
+    // stays, before the restore.
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     cache.restore(0, CheckpointId(0));
-    assert_eq!(cache.reserve(), (Some(0), 1), "the place the restore reads");
+    assert_eq!(cache.reserve(), (None, 1), "the only place is still read");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
     assert_eq!(
@@ -187,19 +186,43 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
             StateCopy { kind: StateCopyKind::Restore, slot: 0, place: 0 },
         ]
     );
-    // The save inside names its page at the commit.
-    assert!(cache.attach(0, hashes[1], Owner(1), false).taken);
-    assert_eq!(cache.index.checkpoint(hashes[1]), Some(CheckpointId(0)));
-
-    // When the restore is cancelled instead, the place stays the step's: the save before
-    // it is written over by the save inside.
+    // When the restore is cancelled instead, its save has nothing to save.
+    assert!(cache.save(1, hashes[1], Owner(2), false).taken);
     cache.restore(3, CheckpointId(0));
-    assert_eq!(cache.reserve(), (Some(0), 1));
+    assert_eq!(cache.reserve(), (None, 1));
     assert!(cache.cancel_restore(3));
     let (copies, _) = written(&mut cache);
     assert!(copies.is_empty(), "{copies:?}");
-    cache.unreserve(0);
-    assert!(cache.save(1, hashes[2], Owner(2), false).taken);
+}
+
+#[test]
+fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
+    // One place, and the next turn restores the request's end state from it in
+    // the record of its first step; a place for the anchor inside that step's
+    // rows is the restored one: the record's copies run before the step's rows,
+    // so the save stays before the restore, and the save inside the rows writes
+    // the place after both (#90). The end state's save had not run: it is not
+    // written to the drive.
+    let mut f = Following::with("inner-restored", true, STATE);
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[0], Owner(1), false).taken);
+    let id = f.cache.index.checkpoint(hashes[0]).unwrap();
+    let place = id.0 as u32;
+    f.cache.restore(0, id);
+    assert_eq!(f.cache.reserve(), (Some(place), 1), "the place the restore reads");
+    assert_eq!(f.cache.index.checkpoint(hashes[0]), None);
+    assert!(f.cache.states_out.is_empty());
+    let (copies, _) = written(&mut f.cache);
+    assert_eq!(
+        copies,
+        [
+            StateCopy { kind: StateCopyKind::Save, slot: 0, place },
+            StateCopy { kind: StateCopyKind::Restore, slot: 0, place },
+        ]
+    );
+    // The save inside names its page at the commit.
+    assert!(f.cache.attach(place, hashes[1], Owner(1), false).taken);
+    assert_eq!(f.cache.index.checkpoint(hashes[1]), Some(id));
 }
 
 #[test]

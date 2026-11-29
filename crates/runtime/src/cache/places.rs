@@ -404,20 +404,25 @@ impl Cache {
     /// commit ([`Cache::attach`]), or the place goes back ([`Cache::unreserve`]).
     /// `None` without a model that keeps recurrent state or without room.
     ///
-    /// Without a free place it takes one whose checkpoint went and that a
-    /// restore of the next record reads: the record's copies run before the
-    /// step's rows, so the save inside them writes the place after it was
-    /// read. With the one place of the floor (Flash-Next when the tier of
-    /// experts takes the limit) a prompt that resumed from the place found
-    /// none for the anchor inside its rows until 2026-11-29: the next turn of
-    /// an agent asked again replayed every row from the turn before's end
-    /// (#90, 6135 rows of 6833).
+    /// With a level on SSD and no free place it takes one whose checkpoint
+    /// went and that a restore of the next record reads: the record's copies
+    /// run before the step's rows, so the save inside them writes the place
+    /// after it was read. With the one place of the floor (Flash-Next when the
+    /// tier of experts takes the limit) a prompt that resumed from the place
+    /// found none for the anchor inside its rows until 2026-11-29: the same
+    /// turn of an agent asked again replayed every row from the turn before's
+    /// end (#90, 6135 rows of 6833). Without a drive the place stays the end
+    /// state's, as before: an anchor in the one place keeps the request's end
+    /// state out ([`Cache::save_end`]) with nowhere to keep it, and the
+    /// agent's next turn, which sends the reply back whole after a tool call,
+    /// replays the reply from the anchor (measured once on the test machine:
+    /// 234 rows, 10.2 s to the first token, against 180 rows and 5.4 s).
     pub(crate) fn reserve(&mut self) -> (Option<u32>, u32) {
         if !self.recurrent || self.capacity == 0 {
             return (None, 0);
         }
         let (mut place, dropped) = self.new_place();
-        if place.is_none() && self.policy_now().capacity() > 0 {
+        if place.is_none() && self.ssd.is_some() && self.policy_now().capacity() > 0 {
             place = self.deferred.pop();
             if let Some(place) = place {
                 self.mark(place, true);
