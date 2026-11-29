@@ -371,6 +371,42 @@ fn one_place_for_checkpoints_is_enough() {
 }
 
 #[test]
+fn an_earlier_turn_asked_again_takes_its_checkpoint_back_from_the_drive() {
+    let dir = TempDir::new("asked-again");
+    let model = model(1, |_| {});
+    // Three turns of a conversation through one place: each later checkpoint
+    // takes the place over, and the ones it leaves behind go to the drive,
+    // the first turn's too, whose text alone is shorter than the drive's
+    // least but which the later turns go on from.
+    let e = engine(&model, config(256, 1, Some(store(&dir.0))));
+    let first = text_of(70, 30);
+    let a = e.ask(&first, 8);
+    let second = format!("{first}{}{}", a.run.text, text_of(71, 200));
+    let b = e.ask(&second, 8);
+    let third = format!("{second}{}{}", b.run.text, text_of(72, 40));
+    e.ask(&third, 8);
+    let before = e.written();
+    assert_eq!(before.counters.ssd.pages_written, 0, "the devices hold the pages: {before}");
+    assert!(before.counters.ssd.states_written >= 2, "{before}");
+
+    // The client asks the first two turns again (#90). The devices hold their
+    // pages, the index lost their checkpoints, and the drive gives them back
+    // alone: nothing is replayed but the rows after the checkpoint.
+    for (prompt, answer) in [(&first, &a), (&second, &b)] {
+        let again = e.ask(prompt, 8);
+        assert_eq!(again.run.text, answer.run.text);
+        let report = again.report;
+        assert!(report.cached_tokens + PAGE > report.prompt_tokens, "{report:?}");
+        assert!(report.replayed_rows < PAGE, "{report:?}");
+    }
+    let s = e.snapshot();
+    let read = s.counters.ssd.states_read - before.counters.ssd.states_read;
+    assert_eq!(read, 2, "{s}");
+    assert_eq!(s.counters.ssd.pages_read, 0, "{s}");
+    e.consistent();
+}
+
+#[test]
 fn pages_that_settle_late_are_written_in_the_form_they_have() {
     let dir = TempDir::new("settle");
     // The model says its last 40 cells have not reached the form they keep.

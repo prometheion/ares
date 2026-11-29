@@ -957,8 +957,8 @@ impl PrefixIndex {
 
     /// Marks the checkpoint of the cached page `hash` as one at a root: the
     /// end of a system prompt or a tool list, which every conversation of an
-    /// agent starts from. It is dropped after every other checkpoint and is
-    /// never left behind. `false` when the page is not cached or has no
+    /// agent starts from. It is dropped after every other checkpoint. `false`
+    /// when the page is not cached or has no
     /// checkpoint; a tail's checkpoint is never a root.
     pub fn mark_root(&mut self, hash: ChainHash) -> bool {
         match self.entries.get_mut(&hash) {
@@ -980,6 +980,16 @@ impl PrefixIndex {
     /// page the index does not hold.
     pub fn page(&self, hash: ChainHash) -> Option<(PageId, ChainHash, u32)> {
         self.entries.get(&hash).map(|entry| (entry.page, entry.parent, entry.depth))
+    }
+
+    /// The tail named `hash`: the page it goes on from (or the root), that
+    /// page's number in its chain (0 for the root) and the tail's cells.
+    /// `None` for a full page and for a tail the index does not hold.
+    pub fn tail(&self, hash: ChainHash) -> Option<(ChainHash, u32, usize)> {
+        let prior = *self.tail_prior.get(&hash)?;
+        let tail = self.tails.get(&prior)?.iter().find(|tail| tail.hash == hash)?;
+        let depth = self.entries.get(&prior).map_or(0, |entry| entry.depth);
+        Some((prior, depth, tail.tokens.len()))
     }
 
     /// The checkpoint attached to the entry or tail `hash`.

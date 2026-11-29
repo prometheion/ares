@@ -167,9 +167,9 @@ impl Cache {
     /// Gives one thing up that is worth little: a buffer that holds nothing,
     /// a page or checkpoint in RAM that the devices or the drive hold too or
     /// that is not worth writing, or a checkpoint of the index that later
-    /// requests have left behind (written all the same when the drive keeps
-    /// nothing deeper of its text). `false` when there is nothing of the
-    /// kind. `dropped` counts the checkpoints.
+    /// requests have left behind (written first when it is due on the drive).
+    /// `false` when there is nothing of the kind. `dropped` counts the
+    /// checkpoints.
     pub(super) fn give_up_free(&mut self, dropped: &mut u32) -> bool {
         if let Some(ram) = &mut self.in_ram {
             if ram.free_bytes() > 0 {
@@ -231,8 +231,8 @@ impl Cache {
 
     /// Gives up the checkpoint of the index that its ranking drops first, or,
     /// with `left_behind`, only one that later requests have left behind. It
-    /// goes to the drive unless later requests left it behind at deeper page
-    /// boundaries ([`Cache::left_behind`]). `false` when there is none.
+    /// goes to the drive when it is due there ([`Cache::index_state_out`]).
+    /// `false` when there is none.
     pub(super) fn give_up_index_checkpoint(&mut self, left_behind: bool) -> bool {
         self.give_up_ranked(left_behind, false)
     }
@@ -263,27 +263,10 @@ impl Cache {
         if left_behind && !first.aged {
             return false;
         }
-        let behind = self.left_behind().contains(&first.hash);
+        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash);
         let Ok(Some(id)) = self.index.set_checkpoint(first.hash, None) else { return false };
-        let out = match self.index.page(first.hash) {
-            Some((_, parent, depth)) if !behind => {
-                self.state_out(id.0 as u32, first.hash, parent, depth)
-            }
-            _ => None,
-        };
         self.give_up(id.0 as u32, out);
         true
-    }
-
-    /// The checkpoints of the index at page boundaries that later requests
-    /// have left behind at deeper page boundaries. Only a level on SSD asks:
-    /// such a checkpoint is not written, since the drive keeps no tails and a
-    /// prompt resumes there from the deepest checkpoint at a page boundary.
-    pub(super) fn left_behind(&self) -> HashSet<ChainHash> {
-        if self.ssd.is_none() || self.index.checkpoints() == 0 {
-            return HashSet::new();
-        }
-        self.index.left_behind_on_pages(&self.policy).into_iter().collect()
     }
 
     /// A page at `depth` lies deep enough for its text to be written.
@@ -293,9 +276,29 @@ impl Cache {
             .is_some_and(|ssd| u64::from(depth) * u64::from(self.cells_per_page) >= ssd.min_cells())
     }
 
-    /// The checkpoint in `place`, at the end of page `hash`, goes to the
-    /// drive when it leaves its place: there is a level on SSD, it lies deep
-    /// enough, and the drive does not have it.
+    /// The text of the page or tail `hash` at `depth` (a tail's number is one
+    /// more than its page's), which goes on from `parent`, is worth writing:
+    /// it lies deep enough, or a sequence that held enough cells went
+    /// through it ([`Cache::note`]), so that the drive keeps its pages from
+    /// the first on.
+    pub(super) fn text_worth(&self, hash: ChainHash, parent: ChainHash, depth: u32) -> bool {
+        let in_ram = |hash: ChainHash| {
+            self.in_ram.as_ref().and_then(|ram| ram.get(hash)).is_some_and(|entry| entry.worth)
+        };
+        self.deep(depth)
+            || [hash, parent].into_iter().any(|hash| self.worth.contains(&hash) || in_ram(hash))
+    }
+
+    /// The checkpoint in `place`, at the end of page or tail `hash`, goes to
+    /// the drive when it leaves its place: there is a level on SSD, its text
+    /// is worth writing ([`Cache::text_worth`]), and the drive does not have
+    /// it. Every checkpoint so goes, the ones later turns of a conversation
+    /// have left behind too: a client that asks a turn again, a turn edited
+    /// or forked from an earlier one, resumes there and not at the newest
+    /// (#90). Until 2026-11-29 a checkpoint that later requests had left
+    /// behind at deeper page boundaries was not written, and neither was one
+    /// shallower than the drive's least text, so the agent turns of the
+    /// Strata comparison asked again replayed 512 to 6784 rows.
     pub(super) fn state_out(
         &self,
         place: u32,
@@ -303,9 +306,32 @@ impl Cache {
         parent: ChainHash,
         depth: u32,
     ) -> Option<StateOut> {
+        self.text_worth(hash, parent, depth)
+            .then(|| self.unless_stored(place, hash, parent, depth))?
+    }
+
+    /// The checkpoint in `place` goes to the drive unless the drive has it.
+    fn unless_stored(
+        &self,
+        place: u32,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+    ) -> Option<StateOut> {
         let ssd = self.ssd.as_ref()?;
-        let due = self.deep(depth) && !ssd.has_or_queued(Kind::State, hash);
+        let due = !ssd.has_or_queued(Kind::State, hash);
         due.then_some(StateOut { place, hash, parent, depth, keep: false })
+    }
+
+    /// [`Cache::state_out`] for the checkpoint in `place` that hangs on the
+    /// page or the tail `hash` of the index: a tail's state is stored one
+    /// deeper than its page, under the tail's name, as the drain writes it.
+    pub(super) fn index_state_out(&self, place: u32, hash: ChainHash) -> Option<StateOut> {
+        if let Some((_, parent, depth)) = self.index.page(hash) {
+            return self.state_out(place, hash, parent, depth);
+        }
+        let (prior, depth, _) = self.index.tail(hash)?;
+        self.state_out(place, hash, prior, depth + 1)
     }
 
     pub(super) fn state_out_of(
@@ -315,7 +341,7 @@ impl Cache {
         parent: ChainHash,
         depth: u32,
     ) -> Option<StateOut> {
-        (held.worth && !held.stored).then(|| self.state_out(held.place, hash, parent, depth))?
+        (held.worth && !held.stored).then(|| self.unless_stored(held.place, hash, parent, depth))?
     }
 
     /// The checkpoint in `place` is given up: `out` says it goes to the
@@ -352,11 +378,7 @@ impl Cache {
     /// checkpoint to the drive first when it is due there.
     pub(crate) fn release(&mut self, id: CheckpointId) {
         let place = id.0 as u32;
-        let out = self
-            .placed
-            .get(&place)
-            .and_then(|hash| Some((*hash, self.index.page(*hash)?)))
-            .and_then(|(hash, (_, parent, depth))| self.state_out(place, hash, parent, depth));
+        let out = self.placed.get(&place).and_then(|hash| self.index_state_out(place, *hash));
         self.give_up(place, out);
     }
 

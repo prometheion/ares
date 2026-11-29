@@ -578,24 +578,6 @@ impl PrefixIndex {
         ranks
     }
 
-    /// The checkpoints at the ends of pages that later requests have left
-    /// behind, counting only checkpoints at the ends of pages: on their one
-    /// branch, more than [`CheckpointPolicy::fresh_requests`] later requests
-    /// have checkpoints at deeper page boundaries. For a level that keeps no
-    /// tails (and no state at their ends), where a prompt resumes from the
-    /// deepest checkpoint at a page boundary: a checkpoint that later turns
-    /// left behind only with the state at the end of their tails is not left
-    /// behind there. A root never is: a new conversation starts from it.
-    pub fn left_behind_on_pages(&self, policy: &CheckpointPolicy) -> Vec<ChainHash> {
-        self.checkpoint_nodes(policy.cells_per_page, false)
-            .into_iter()
-            .filter(|node| {
-                node.children == 1 && !node.rank.root && node.requests_below > policy.fresh_requests
-            })
-            .map(|node| node.rank.hash)
-            .collect()
-    }
-
     /// Detaches checkpoints until `incoming` more fit in the policy's budget,
     /// in the order of [`PrefixIndex::checkpoint_ranks`], and returns them.
     /// The caller frees their storage. K/V pages are not touched.
@@ -1109,57 +1091,18 @@ mod tests {
         let left: Vec<u64> = index.checkpoint_ranks(&p).iter().map(|r| r.position).collect();
         assert_eq!(left, [32, 24, 8]);
         // A later turn leaves the root behind on its branch: it is still not
-        // aged, and not left behind for a level without tails.
+        // aged.
         let text: Vec<u64> = (0..48).collect();
         let (seq, chain) = run(&mut pool, &mut index, root, &text);
         index.attach_checkpoint(chain.hashes()[10], CheckpointId(90), Owner(2)).unwrap();
         seq.release(&mut pool);
         let ranks = index.checkpoint_ranks(&p);
         assert!(ranks.iter().any(|r| r.position == 8 && r.root && !r.aged), "{ranks:?}");
-        assert!(!index.left_behind_on_pages(&p).contains(&hashes[1]));
-        assert!(index.left_behind_on_pages(&p).contains(&chain.hashes()[7]), "32 is");
         // Dropping the checkpoint takes the mark with it.
         index.set_checkpoint(hashes[1], None).unwrap();
         assert!(!index.is_root(hashes[1]));
         index.clear(&mut pool);
         assert_eq!(pool.free_pages(), 64);
-    }
-
-    #[test]
-    fn a_page_checkpoint_is_left_behind_on_pages_only_by_a_deeper_page_checkpoint() {
-        let p = small();
-        let mut pool = PagePool::new(64, PER_PAGE);
-        let mut index = PrefixIndex::new();
-        let root = ChainHash::root(b"m");
-        let mut id = 0;
-        // Request 1 leaves an anchor at 20; requests 2 and 3 go on in the
-        // same page and leave only the state at the ends of their tails.
-        let text = conversation(&mut pool, &mut index, root, &[(1, 0..22, &[20])], &mut id);
-        let found = index.lookup(root, &text, PER_PAGE);
-        let prior = *found.hashes.last().unwrap();
-        for (request, len) in [(2u64, 22u32), (3, 23)] {
-            let mut seq = Sequence::from_shared(&mut pool, &found.pages, 20);
-            seq.append(&mut pool, u64::from(len - 20)).unwrap();
-            let tokens: Vec<u64> = (20..u64::from(len)).collect();
-            index.insert_tail(&mut pool, prior, &tokens, seq.pages()[5], Priority::NORMAL);
-            let tail = PrefixIndex::tail_hash(prior, &tokens);
-            index.attach_checkpoint(tail, CheckpointId(60 + request), Owner(request)).unwrap();
-            seq.release(&mut pool);
-        }
-        // Among all checkpoints the anchor is aged; among those at page
-        // boundaries, which a level without tails keeps, it is the deepest.
-        let anchor = index.checkpoint_ranks(&p).into_iter().find(|r| r.position == 20).unwrap();
-        assert!(anchor.aged);
-        assert!(index.left_behind_on_pages(&p).is_empty());
-        // A later request's checkpoint at a deeper page boundary leaves it
-        // behind there too.
-        let mut longer = text.clone();
-        longer.extend(300..310);
-        let (seq, chain) = run(&mut pool, &mut index, root, &longer);
-        index.attach_checkpoint(chain.hashes()[6], CheckpointId(70), Owner(4)).unwrap();
-        seq.release(&mut pool);
-        assert_eq!(index.left_behind_on_pages(&p), [chain.hashes()[4]]);
-        index.clear(&mut pool);
     }
 
     #[test]

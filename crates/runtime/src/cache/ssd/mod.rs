@@ -21,10 +21,11 @@
 //!   of what only it holds a little ahead when it is full, so that what comes
 //!   from the devices finds room. A page that the store has is not written
 //!   again: its name says what it holds.
-//! - **A checkpoint** at a page boundary, at least that deep, when it leaves
-//!   RAM: copied out of its place into a buffer of its own first. One that
-//!   later requests have left behind at deeper page boundaries is not
-//!   written: a deeper one on its branch is where a prompt resumes.
+//! - **A checkpoint** when it leaves RAM (or the index gives it up), if its
+//!   text is worth writing, the shallow ones of a text that went on long
+//!   enough too: copied out of its place into a buffer of its own first. One
+//!   that later requests have left behind is written as well: a turn that is
+//!   asked again, edited or forked resumes there (#90).
 //! - **A tail** (a partly used page) with the state at its end, a prompt's
 //!   anchor at the end of its last message or a request's end, as a page and
 //!   its checkpoint are: a page record under the tail's name, one deeper than
@@ -47,7 +48,9 @@
 //! each page a page of the pool, the devices take the bytes, and the page
 //! enters the index (and stays in RAM as a copy). The checkpoint goes into a
 //! checkpoint place and is attached to its page before that page is
-//! published. The prompt then starts as from any cached prefix: it restores
+//! published. A checkpoint the index lost on a page or tail it still holds
+//! comes back alone, into a place, and hangs on that page
+//! ([`Cache::want_state`]). The prompt then starts as from any cached prefix: it restores
 //! the checkpoint, replays the rows after it and computes the rest.
 //!
 //! # Failure
@@ -65,7 +68,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, Priority, Sequence};
+use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
 use ares_store::{Aligned, Fingerprint, Kind, Located, PageStore, Part};
 
 use super::ram::{Entry, Item};
@@ -424,6 +427,9 @@ struct Import {
     /// later pages does not take its earlier ones.
     held: Sequence,
     failed: bool,
+    /// Only the checkpoint comes back: its page or tail is in the index
+    /// already, which lost the checkpoint it had there ([`Cache::want_state`]).
+    alone: bool,
 }
 
 impl Import {
@@ -478,6 +484,58 @@ fn spawn<T: Send + 'static>(
         .name(name.into())
         .spawn(body)
         .map_err(|e| format!("cannot start the thread {name}: {e}"))
+}
+
+impl Cache {
+    /// The deepest checkpoint the drive keeps at the end of a page or of the
+    /// tail of `found` that the index holds without one, when it lies at
+    /// least a page deeper than where a prompt of `prompt_len` cells resumes
+    /// now: it comes back alone, into a place, and hangs on its page there.
+    /// The prompt waits for it as for a run (`Some`: the page or tail and who
+    /// brings it), and a look while it comes waits for the same one.
+    ///
+    /// The index gives checkpoints up before their pages, and a conversation
+    /// whose pages stayed on the devices found nothing on the drive: until
+    /// 2026-11-29 a prompt asked the drive only for the pages after the
+    /// index's, so the agent turns of the Strata comparison asked again
+    /// replayed every cached row while the drive had their checkpoints (#90).
+    pub(super) fn want_state(
+        &mut self,
+        found: &PrefixMatch,
+        prompt_len: u64,
+    ) -> Option<(ChainHash, Owner)> {
+        let per_page = u64::from(self.cells_per_page);
+        let resume = self.policy.resume(found, prompt_len);
+        let from = if resume.restore.is_some() { resume.replay.start } else { 0 };
+        // A tail the prompt shares whole, then the pages from the deepest up.
+        let tail = found.tail.filter(|tail| tail.checkpoint.is_none()).and_then(|tail| {
+            let (prior, depth, cells) = self.index.tail(tail.hash)?;
+            (cells == tail.cells as usize).then_some((
+                tail.hash,
+                prior,
+                depth + 1,
+                resume.cached_cells,
+            ))
+        });
+        let pages = (found.hashes.iter().zip(&found.checkpoints).enumerate().rev())
+            .filter(|(_, (_, checkpoint))| checkpoint.is_none())
+            .filter_map(|(i, (hash, _))| {
+                let (_, parent, depth) = self.index.page(*hash)?;
+                Some((*hash, parent, depth, (i as u64 + 1) * per_page))
+            });
+        let wanted: Vec<(ChainHash, ChainHash, u32, u64)> =
+            tail.into_iter().chain(pages).take_while(|(.., at)| *at >= from + per_page).collect();
+        let owner = self.import_owner();
+        let index = &self.index;
+        let ssd = self.ssd.as_mut()?;
+        // What came back alone and is in the index now may come again later.
+        ssd.cut.retain(|hash| index.checkpoint(*hash).is_none());
+        let (hash, parent, depth, _) = {
+            let store = ssd.shared.store();
+            wanted.into_iter().find(|(hash, ..)| store.contains(Kind::State, *hash))?
+        };
+        ssd.want_alone(hash, parent, depth, owner)
+    }
 }
 
 impl Ssd {
@@ -757,11 +815,51 @@ impl Ssd {
             ready: BTreeMap::new(),
             held: Sequence::new(),
             failed: false,
+            alone: false,
         });
         self.next_job += 1;
         self.counters.imports += 1;
         index.announce(owner, &announced);
         Some((first, owner))
+    }
+
+    /// The import of the checkpoint alone at the end of the index's page or
+    /// tail `hash` (`parent` and `depth` as the store has them), for `owner`:
+    /// `None` when one came back alone and the index lost it again before a
+    /// prompt found it there, or when it was cut: the prompt goes on with
+    /// what the cache has, and the drive does not read it again and again.
+    fn want_alone(
+        &mut self,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+        owner: Owner,
+    ) -> Option<(ChainHash, Owner)> {
+        if let Some(job) = self.jobs.iter().find(|job| job.alone && job.pages[0].0 == hash) {
+            return Some((hash, job.owner));
+        }
+        if self.cut.remove(&hash) {
+            return None;
+        }
+        self.jobs.push_back(Import {
+            id: self.next_job,
+            owner,
+            pages: vec![(hash, parent, depth)],
+            state: Some(0),
+            tail: None,
+            state_parts: None,
+            state_asked: false,
+            asked: 1,
+            outstanding: 0,
+            done: 0,
+            ready: BTreeMap::new(),
+            held: Sequence::new(),
+            failed: false,
+            alone: true,
+        });
+        self.next_job += 1;
+        self.counters.imports += 1;
+        Some((hash, owner))
     }
 
     /// The import of the run that ends at `last` was cut ([`Ssd::want`]).

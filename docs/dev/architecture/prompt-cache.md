@@ -46,8 +46,7 @@ pump's rounds.
 - **What goes first.** By class, then the least recently used: copies of
   pages that the devices hold; what the drive holds and what is not worth
   writing (a text shorter than the level on SSD's least, a tail without the
-  state at its end, a checkpoint that later requests have left behind at
-  deeper page boundaries), and everything when there is no level on SSD; then
+  state at its end), and everything when there is no level on SSD; then
   the rest, which is written first. A page is
   the most recently used of what left the devices when it arrives, and the
   devices give a text up from its end, so a text goes from its end here too.
@@ -173,11 +172,18 @@ and after a restart of the server. Nothing is written as it is computed.
   mostly its checkpoint, which is as large as the pages of several thousand
   cells). Then all its pages are worth writing, from the first on, and a page
   that is written makes the one before it worth writing, so that a text on
-  the drive is found from its start. A checkpoint at a page boundary at least
-  that deep when it leaves RAM, unless later requests have left it behind at
-  deeper page boundaries (`PrefixIndex::left_behind_on_pages`: a deeper
-  checkpoint at a page boundary on its one branch is where a prompt resumes
-  from the drive). When an engine
+  the drive is found from its start. A checkpoint when it leaves RAM or the
+  index gives it up, if its text is worth writing (deep enough, or a page of
+  a text that is: `Cache::text_worth`), a tail's state under the tail's name
+  one deeper than its page. Later requests that left it behind do not keep it
+  from the drive: a turn that a client asks again, edits or forks resumes
+  there and not at the conversation's newest checkpoint. Until 2026-11-29 a
+  checkpoint left behind at deeper page boundaries
+  (`PrefixIndex::left_behind_on_pages`) and one shallower than 2048 cells were
+  not written, nor the state of a tail the index gave up: on the agent turns
+  of the Strata comparison asked again (Flash-Next at `--ram 40G`, where the
+  cache keeps one place) the drive held none of the turns' checkpoints, and
+  the turns replayed 512, 6135 and 193 rows (#90). When an engine
   ends (a clean stop, an unload in router mode) everything worth writing that
   the drive does not have is written, the checkpoints first, then what only
   RAM holds, the coldest first, then the pages of the devices; the engine
@@ -191,7 +197,14 @@ and after a restart of the server. Nothing is written as it is computed.
   request's end is not written, and its next turn after a restart resumes at
   its prompt's anchor and computes the reply's rows once.
 - **A hit.** `Cache::probe` asks the store for the pages after the ones the
-  index (and RAM) have. A page of the prompt that RAM has handed the writer
+  index (and RAM) have, and for a checkpoint the index lost on a page or a
+  tail it still holds (`Cache::want_state`, since 2026-11-29): the deepest
+  that lies at least a page deeper than where the prompt resumes from the
+  index comes back alone, into a place, and hangs on its page; the prompt
+  waits for it as for a run, and one that came back and that the index lost
+  again before a prompt found it is not read again by the next look. The
+  index gives checkpoints up before their pages, so a conversation whose
+  pages stayed on the devices found nothing on the drive before (#90). A page of the prompt that RAM has handed the writer
   is in neither (its bytes are with the writer, and the store has no record
   yet): the probe waits for the writer to give such pages back first, at
   most 250 ms, and RAM brings them back (`Cache::await_transit`). For a model with recurrent state the run ends at its

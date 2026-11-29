@@ -180,6 +180,11 @@ enum Note {
     StateIn {
         job: u64,
     },
+    /// The checkpoint of a run that brings it back alone, for a page or tail
+    /// of the index, into the transfer's place.
+    StateAlone {
+        job: u64,
+    },
 }
 
 /// How many of `names`, the pages of a prompt after those the index has, a
@@ -501,11 +506,10 @@ impl Cache {
     /// drive ([`Cache::push_leaving`]). Whether one went.
     fn evict_far(&mut self, pool: &mut PagePool) -> bool {
         let Some(far) = self.far else { return false };
-        let left_behind = self.left_behind();
         let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first) else {
             return false;
         };
-        self.leave_cards(evicted, &left_behind);
+        self.leave_cards(evicted);
         self.evictions += 1;
         self.far_held = self.far_held.saturating_sub(far.page_bytes);
         if let Some(books) = &self.books {
@@ -611,6 +615,10 @@ impl Cache {
             let ssd = self.ssd.as_mut().expect("checked above");
             found.computing =
                 ssd.want(&mut self.index, chain, looked, cells, have, total, beyond, owner);
+        }
+        // A checkpoint the index lost on a page it holds may be on the drive.
+        if self.recurrent && self.ssd.is_some() && found.computing.is_none() {
+            found.computing = self.want_state(&found, tokens.len() as u64);
         }
         let cached = found.cells(self.cells_per_page).min(tokens.len() as u64);
         let resume = if self.recurrent {

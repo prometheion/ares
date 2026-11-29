@@ -286,6 +286,10 @@ impl Cache {
         let settle = u64::from(self.durable.as_ref().map_or(0, |durable| durable.settle_cells));
         let jobs = self.ssd.as_ref().map_or(0, |ssd| ssd.jobs.len());
         for at in 0..jobs {
+            if self.ssd.as_ref().is_some_and(|ssd| ssd.jobs[at].alone) {
+                self.land_alone(at, pool, exec, &mut batch, &mut notes);
+                continue;
+            }
             loop {
                 let ssd = self.ssd.as_mut().expect("only with a level on SSD");
                 let job = &mut ssd.jobs[at];
@@ -384,6 +388,80 @@ impl Cache {
         }
     }
 
+    /// The checkpoint of the import `at`, which brings it back alone, goes
+    /// into a place once the readers have it: a transfer of `batch`. Without
+    /// a place the import ends.
+    fn land_alone(
+        &mut self,
+        at: usize,
+        pool: &mut PagePool,
+        exec: &mut dyn Executor,
+        batch: &mut Vec<Transfer>,
+        notes: &mut Vec<Note>,
+    ) {
+        let Some(ssd) = &mut self.ssd else { return };
+        let job = &mut ssd.jobs[at];
+        if job.failed || job.done > 0 {
+            return;
+        }
+        let Some(parts) = job.state_parts.take() else { return };
+        let id = job.id;
+        match self.import_place().0 {
+            Some(place) => {
+                // The checkpoint that had the place leaves it for the drive
+                // before this one comes in.
+                self.push_leaving(pool, exec, batch, notes);
+                batch.push(Transfer {
+                    kind: TransferKind::StateIn,
+                    object: place,
+                    keep_form: false,
+                    tail: false,
+                    parts,
+                    ok: false,
+                });
+                notes.push(Note::StateAlone { job: id });
+            }
+            None => {
+                let ssd = self.ssd.as_mut().expect("checked above");
+                ssd.free_states.push(parts);
+                if let Some(job) = ssd.jobs.iter_mut().find(|job| job.id == id) {
+                    job.failed = true;
+                }
+            }
+        }
+    }
+
+    /// The checkpoint that the import `id` brought back alone came into
+    /// `place` (`ok`): it hangs on its page or tail of the index, unless the
+    /// index gave that up meanwhile.
+    pub(in crate::cache) fn state_alone(
+        &mut self,
+        id: u64,
+        place: u32,
+        parts: Vec<TransitPart>,
+        ok: bool,
+    ) {
+        let Some(ssd) = &mut self.ssd else { return };
+        ssd.free_states.push(parts);
+        let Some(job) = ssd.jobs.iter_mut().find(|job| job.id == id) else {
+            self.free(place);
+            return;
+        };
+        let (hash, owner) = (job.pages[0].0, job.owner);
+        let came = ok && !job.failed;
+        // One that did not come is cut, when the round is over.
+        job.done = usize::from(came);
+        job.failed = !came;
+        if !(came && self.hang(hash, place, owner, false)) {
+            self.free(place);
+            return;
+        }
+        // Until a prompt finds it in the index, it is not asked for again:
+        // a trim that took it before would make the prompt read it again and
+        // again ([`Cache::want_state`]).
+        self.ssd.as_mut().expect("checked above").cut(Some(hash));
+    }
+
     /// Lets go of the pages of the runs that ended in the last pump: the
     /// index alone holds them now. The trim after that pump calls it when it
     /// is done, so that it never takes a run from the prompt that waited for
@@ -478,7 +556,6 @@ impl Cache {
         let begun = Instant::now();
         let order = self.in_ram.as_ref().map_or_else(Vec::new, |ram| ram.in_order());
         let cards = self.index.cached_pages();
-        let left_behind = self.left_behind();
         // Checkpoints: of RAM, and of the devices' pages. One whose save
         // waits for a record that will not run (a request's end state, saved
         // with the next record) is not in its place yet: it is not written.
@@ -497,7 +574,6 @@ impl Cache {
         }
         for page in &cards {
             if let Some(id) = page.checkpoint
-                && !left_behind.contains(&page.hash)
                 && saved(self, id.0 as u32)
                 && let Some(mut out) =
                     self.state_out(id.0 as u32, page.hash, page.parent, page.depth)

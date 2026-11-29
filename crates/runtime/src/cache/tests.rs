@@ -466,8 +466,8 @@ fn a_checkpoint_goes_to_the_drive_when_it_leaves_ram_and_not_while_ram_holds_it(
     let kept = 1 - out[0];
     assert!(f.ram.place_is_live(kept));
 
-    // A checkpoint that a later request has left behind is not written
-    // when it goes: a deeper one on its branch is where a prompt resumes.
+    // A checkpoint that a later request has left behind is written when it
+    // goes too: a client that asks the earlier turn again resumes there (#90).
     let mut f = Following::new("behind");
     let mut devices = Devices::default();
     assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
@@ -475,9 +475,9 @@ fn a_checkpoint_goes_to_the_drive_when_it_leaves_ram_and_not_while_ram_holds_it(
     written(&mut f.cache);
     f.machine.has(0);
     assert_eq!(f.trimmed(&mut devices), 1);
-    assert!(of(&devices.asked, TransferKind::StateOut).is_empty(), "{:?}", devices.asked);
+    assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1, "{:?}", devices.asked);
     assert_eq!(f.cache.index.checkpoint(f.hashes[1]), None, "the one left behind went");
-    assert_eq!(f.written().states_written, 0);
+    assert_eq!(f.written().states_written, 1);
 }
 
 #[test]

@@ -129,9 +129,8 @@ one array per part, indexed by page number.
     took 31.2 s against 30.3 s for the first ask: it replayed from the root.
     The host executor's test of the suite replayed 672 of 736 cached rows.)
     A root keeps its mark when its page goes to RAM and comes back, is
-    never "left behind" for the drive (it is written when it leaves RAM, if
-    its text is long enough for the drive), and comes back from the drive as
-    a plain checkpoint.
+    written to the drive when it leaves RAM or the index (if its text is
+    worth writing), and comes back from the drive as a plain checkpoint.
 - **Where the parts of a conversation end** (`ares-model`, `chat.rs`). The
   engine renders the template, so it renders a conversation a second time,
   with a mark (a character of the private use area and the message's number)
