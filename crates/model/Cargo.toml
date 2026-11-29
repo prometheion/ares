@@ -38,6 +38,11 @@ path = "tools/q4compare.rs"
 name = "q4trace"
 path = "tools/q4trace.rs"
 
+[[example]]
+name = "qwen35_run"
+# Its tests (the analysis of `--quality`) run with the crate's.
+test = true
+
 [dev-dependencies]
 ares-vulkan = { path = "../vulkan" }
 

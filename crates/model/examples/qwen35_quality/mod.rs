@@ -370,3 +370,184 @@ pub fn run(session: &mut Session, dir: &Path, out: &Path, against: Option<&Path>
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The log of the softmax's denominator of `logits`.
+    fn log_sum_exp(logits: &[f32]) -> f64 {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        max + logits.iter().map(|l| (f64::from(*l) - max).exp()).sum::<f64>().ln()
+    }
+
+    /// A row over a whole vocabulary of `logits`, as a run reports it: the
+    /// most probable tokens (up to 20; the rest `(u32::MAX, -inf)`, as a short
+    /// record leaves them), the pick and the log of the denominator.
+    fn row(logits: &[f32], target: u32) -> Row {
+        let logz = log_sum_exp(logits) as f32;
+        let mut order: Vec<u32> = (0..logits.len() as u32).collect();
+        order.sort_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b)));
+        let mut top = [(u32::MAX, f32::NEG_INFINITY); TOP];
+        for (entry, token) in top.iter_mut().zip(&order) {
+            *entry = (*token, logits[*token as usize] - logz);
+        }
+        Row { target, pick: order[0], logz, nll: logz - logits[target as usize], top }
+    }
+
+    /// Our logits of the reference's tokens, as a run `--against` names them.
+    fn named(ours: &[f32], reference: &Row) -> Vec<f32> {
+        let token = |t: u32| if t == u32::MAX { 0 } else { t };
+        reference.top.iter().map(|(t, _)| ours[token(*t) as usize]).collect()
+    }
+
+    /// KL(p || q) over the whole vocabulary.
+    fn kl(p: &[f32], q: &[f32]) -> f64 {
+        let (zp, zq) = (log_sum_exp(p), log_sum_exp(q));
+        p.iter()
+            .zip(q)
+            .map(|(a, b)| {
+                let (lp, lq) = (f64::from(*a) - zp, f64::from(*b) - zq);
+                lp.exp() * (lp - lq)
+            })
+            .sum()
+    }
+
+    /// With a vocabulary smaller than the 20 tokens a row reports, the
+    /// partition is the vocabulary, so the KL is the whole KL; the unused
+    /// entries (log-probability -inf) are left out.
+    #[test]
+    fn a_small_vocabulary_gives_the_whole_divergence() {
+        let p = [2.0, 1.5, 0.3, -1.0, -4.0, 0.9];
+        let q = [1.8, 1.7, 0.1, -0.5, -3.0, 1.0];
+        let (reference, ours) = (row(&p, 1), row(&q, 1));
+        let mut against = Against::default();
+        let [row_kl, margin] = against.add(&ours, &named(&q, &reference), &reference);
+        let want = kl(&p, &q);
+        assert!((f64::from(row_kl) - want).abs() < 1e-6, "{row_kl} against {want}");
+        assert!((against.kl[0] - want).abs() < 1e-6);
+        // Both pick token 0.
+        assert!(margin.is_nan());
+        assert_eq!((against.agree, against.flips.len()), (1, 0));
+        // The NLL of the target, ours and the reference's.
+        assert_eq!(against.nll.2, 1);
+        assert!((against.nll.0 - (log_sum_exp(&q) - 1.7)).abs() < 1e-5);
+        assert!((against.nll.1 - (log_sum_exp(&p) - 1.5)).abs() < 1e-5);
+    }
+
+    /// Over a vocabulary larger than 20 tokens, the KL of the partition {the
+    /// reference's 20, the rest} is what the formula gives, a lower bound of
+    /// the whole KL, and zero for the same distribution.
+    #[test]
+    fn a_large_vocabulary_gives_the_divergence_of_the_partition() {
+        let p: Vec<f32> =
+            (0..64).map(|i| ((i * 37) % 17) as f32 * 0.3 - (i as f32) * 0.05).collect();
+        let q: Vec<f32> =
+            p.iter().enumerate().map(|(i, l)| l + ((i * 13) % 7) as f32 * 0.1).collect();
+        let (reference, ours) = (row(&p, 3), row(&q, 3));
+        let mut against = Against::default();
+        let [row_kl, _] = against.add(&ours, &named(&q, &reference), &reference);
+
+        let (zp, zq) = (log_sum_exp(&p), log_sum_exp(&q));
+        let named_tokens: Vec<usize> = reference.top.iter().map(|(t, _)| *t as usize).collect();
+        let (mut want, mut p_in, mut q_in) = (0.0, 0.0, 0.0);
+        for &t in &named_tokens {
+            let (lp, lq) = (f64::from(p[t]) - zp, f64::from(q[t]) - zq);
+            want += lp.exp() * (lp - lq);
+            p_in += lp.exp();
+            q_in += lq.exp();
+        }
+        want += (1.0 - p_in) * ((1.0 - p_in) / (1.0 - q_in)).ln();
+        assert!((f64::from(row_kl) - want).abs() < 1e-5, "{row_kl} against {want}");
+        assert!(f64::from(row_kl) <= kl(&p, &q) + 1e-6);
+        assert!(f64::from(row_kl) > 0.0);
+
+        let [same, _] = against.add(&reference, &named(&p, &reference), &reference);
+        assert!(same.abs() < 1e-6, "{same}");
+    }
+
+    /// Where the picks differ, the margin is the reference's logit of its pick
+    /// less its logit of ours (positive); a pick the reference did not report
+    /// has no margin and counts as no near tie.
+    #[test]
+    fn a_flip_has_the_references_margin() {
+        let p = [1.0, 0.9, 0.2, -2.0];
+        let reference = row(&p, 0);
+
+        let q = [0.8, 1.0, 0.2, -2.0];
+        let ours = row(&q, 0);
+        let mut against = Against::default();
+        let [_, margin] = against.add(&ours, &named(&q, &reference), &reference);
+        assert_eq!(ours.pick, 1);
+        assert!((margin - 0.1).abs() < 1e-5, "{margin}");
+        assert_eq!(against.flips.len(), 1);
+        assert!((against.flips[0].unwrap() - 0.1).abs() < 1e-5);
+
+        // A reference that reports only two tokens, and our pick is a third.
+        let mut short = reference.clone();
+        for entry in &mut short.top[2..] {
+            *entry = (u32::MAX, f32::NEG_INFINITY);
+        }
+        let r = [1.0, 0.9, 3.0, -2.0];
+        let ours = row(&r, 0);
+        let [_, margin] = against.add(&ours, &named(&r, &short), &short);
+        assert_eq!(ours.pick, 2);
+        assert_eq!(margin, f32::INFINITY);
+        assert_eq!(against.flips[1], None);
+        assert_eq!(against.agree, 0);
+    }
+
+    /// A row as a step brings it back: the denominator from the pick's logit
+    /// and log-probability, the NLL from the named logit of the target.
+    #[test]
+    fn a_step_row_has_its_denominator_and_likelihood() {
+        let mut logprobs = ares_sampler::LogprobOut::NONE;
+        logprobs.n = 2;
+        logprobs.chosen = -0.25;
+        logprobs.token[..2].copy_from_slice(&[7, 3]);
+        logprobs.logprob[..2].copy_from_slice(&[-0.25, -1.5]);
+        let pick = ares_runtime::Pick { token: 7, logit: 4.0, aux: 0.0 };
+        let row = row_of(pick, &logprobs, &[2.0], true, 3);
+        assert_eq!((row.pick, row.target), (7, 3));
+        assert_eq!(row.logz, 4.25);
+        assert_eq!(row.nll, 2.25);
+        assert_eq!(&row.top[..3], &[(7, -0.25), (3, -1.5), (u32::MAX, f32::NEG_INFINITY)]);
+        assert!(row_of(pick, &logprobs, &[], false, 7).nll.is_nan());
+    }
+
+    /// The rows of a chat that predict a token of an assistant's turn, its end
+    /// included, and none of the user's.
+    #[test]
+    fn the_assistants_turns_are_the_rows_after_its_start() {
+        let encode = |text: &str| match text {
+            "<|im_start|>assistant" => vec![1, 2],
+            "<|im_end|>" => vec![3],
+            other => panic!("{other}"),
+        };
+        //          0  1  2  3  4  5  6  7  8  9  10 11
+        let ids = [9, 1, 2, 5, 6, 3, 9, 1, 2, 7, 3, 8];
+        let rows = assistant_rows(&ids, &encode);
+        let marked: Vec<usize> = (0..ids.len()).filter(|i| rows[*i]).collect();
+        assert_eq!(marked, [2, 3, 4, 8, 9]);
+    }
+
+    /// The rows survive the file.
+    #[test]
+    fn rows_are_read_as_written() {
+        let rows = [row(&[0.5, 1.0, -1.0], 2), row(&[3.0, 1.0], 1)];
+        let dir = std::env::temp_dir().join(format!("ares-quality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.rows");
+        write_rows(&path, &rows);
+        let back = read_rows(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back.len(), 2);
+        for (a, b) in rows.iter().zip(&back) {
+            assert_eq!(
+                (a.target, a.pick, a.logz.to_bits(), a.nll.to_bits()),
+                (b.target, b.pick, b.logz.to_bits(), b.nll.to_bits())
+            );
+            assert_eq!(a.top.map(|(t, l)| (t, l.to_bits())), b.top.map(|(t, l)| (t, l.to_bits())));
+        }
+    }
+}
