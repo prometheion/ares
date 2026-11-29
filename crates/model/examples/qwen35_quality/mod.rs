@@ -60,7 +60,9 @@ fn read_rows(path: &Path) -> Vec<Row> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
     words
-        .chunks_exact(WORDS)
+        .as_chunks::<WORDS>()
+        .0
+        .iter()
         .map(|w| {
             let mut top = [(0u32, f32::NEG_INFINITY); TOP];
             for (c, entry) in top.iter_mut().enumerate() {

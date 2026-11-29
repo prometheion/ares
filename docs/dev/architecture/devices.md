@@ -113,8 +113,9 @@ which is why a small sum costs 8 us instead of 31. (With the patched driver a
 kernel can write to the peer's memory but reads from it return garbage, so
 the data is pushed, never pulled.) Larger sums go to the copy engine, which is
 bound by the link (the 3060's PCIe 3.0 x4) and leaves the processors free.
-Every route gives every device the bitwise same f32 sum; sending fewer bits
-over the link is a later, measured option.
+Every route gives every device the bitwise same f32 sum. The 27B's merges
+send f16 (below); fewer bits were measured and not taken (#108,
+[`../experiments/merge-bits.md`](../experiments/merge-bits.md)).
 
 ### Qwen3.8-27B on the two cards
 
@@ -130,7 +131,15 @@ RTX 3060's PCIe 3.0 x4 link, with nothing overlapped. Now:
 - Partials travel as `f16`, each row with a power-of-two factor so that no
   finite value overflows. Every card adds the same rounded values in the
   same order, so all hold the same residual stream bit for bit. With exact
-  products the partials travel as `f32`.
+  products the partials travel as `f32`. f16 stays (#108, measured 2026-11-29 in
+  [`../experiments/merge-bits.md`](../experiments/merge-bits.md)): against
+  `f32` merges its loss is that of the fast products against the exact ones,
+  and it saves 3.5 ms of an 8-row step and a fifth of a prompt's time. A
+  byte a value with a scale per block of 32 (int8, as Q8_0) would save another
+  1.6 ms of 8 rows, 2.7 ms of 16 and 4 % of a prompt, at 3 to 13 times that
+  loss in KL and flips that are not near ties; fp8 e4m3 costs more still, and
+  bf16 has the bytes of f16 with fewer bits. The test option `Options::wire`
+  (`qwen35_run --wire`) runs any of these forms.
 - A step of more than 256 rows is cut into groups; one group's partials
   travel while the next group computes. That overlap alone took the rate at
   0.7 / 0.3 from 964 to 1464 tokens per second.
