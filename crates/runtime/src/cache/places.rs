@@ -501,6 +501,17 @@ impl Cache {
     /// The roots count: they go after every other checkpoint, so once they
     /// hold all places but one, the conversations have that one place, as
     /// with a budget of one.
+    ///
+    /// With a level on SSD the end state takes the place all the same from an
+    /// anchor at a page boundary (Flash-Next's, and a prompt's whose last
+    /// message ends where a step does not) once the anchor's copy has run:
+    /// the anchor goes to the drive as it leaves
+    /// ([`Cache::index_state_out`]) and comes back for a turn that parts
+    /// inside the reply ([`Cache::want_state`]), and a turn that keeps the
+    /// reply, as an agent's next turn after a tool call does, resumes at the
+    /// end. Until 2026-11-29 the end state stayed out there too: once the
+    /// anchor of the agent's second turn was taken (#90), the third turn
+    /// replayed the 245 rows of the second's reply and its last page.
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
         let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
         if in_ram == 0 && self.index.checkpoints() > 0 {
@@ -511,11 +522,24 @@ impl Cache {
             if let (true, Some(only), None) = (one, others.next(), others.next())
                 && only.by == Some(owner)
                 && !only.aged
+                && !self.anchor_goes_to_drive(only.checkpoint.0 as u32, only.hash)
             {
                 return Saved::default();
             }
         }
         self.save(slot, hash, owner, false)
+    }
+
+    /// The anchor in `place`, at the end of page `hash`, would go to the
+    /// drive if it left now and be found there again: there is a level on SSD,
+    /// it is a page's (a tail's state is written with the tail's page only
+    /// while the index holds both, [`Cache::leave_cards`]), and its copy into
+    /// the place has run (a save that still waits for its record has nothing
+    /// to write, [`Cache::give_up`]).
+    fn anchor_goes_to_drive(&self, place: u32, hash: ChainHash) -> bool {
+        self.ssd.is_some()
+            && self.index.page(hash).is_some()
+            && !self.saves.iter().any(|copy| copy.place == place)
     }
 
     /// Queues the restore of `id` into `slot` for the next record.

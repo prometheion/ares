@@ -407,6 +407,32 @@ fn an_earlier_turn_asked_again_takes_its_checkpoint_back_from_the_drive() {
 }
 
 #[test]
+fn with_one_place_a_turn_that_keeps_the_reply_resumes_at_its_end() {
+    let dir = TempDir::new("keeps-reply");
+    let model = model(1, |_| {});
+    // One place: the anchor inside the first turn's prompt goes to the drive
+    // when the end state takes the place, and the next turn, which sends the
+    // reply back whole (an agent after a tool call), resumes at the end (#90).
+    let e = engine(&model, config(256, 1, Some(store(&dir.0))));
+    let first = text_of(80, 150);
+    let a = e.ask(&first, 8);
+    let second = format!("{first}{}{}", a.run.text, text_of(81, 40));
+    let b = e.ask(&second, 8);
+    assert_eq!(b.run.text, fresh(&second, 8));
+    assert!(b.report.replayed_rows < 8, "{:?}", b.report);
+
+    // A turn that parts inside the reply resumes at the first turn's last
+    // checkpoint inside its prompt (at 128 of 150), from the drive.
+    let read = e.snapshot().counters.ssd.states_read;
+    let other = format!("{first}{}", text_of(82, 40));
+    let c = e.ask(&other, 8);
+    assert_eq!(c.run.text, fresh(&other, 8));
+    assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
+    assert_eq!(e.snapshot().counters.ssd.states_read, read + 1);
+    e.consistent();
+}
+
+#[test]
 fn pages_that_settle_late_are_written_in_the_form_they_have() {
     let dir = TempDir::new("settle");
     // The model says its last 40 cells have not reached the form they keep.

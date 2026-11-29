@@ -85,6 +85,25 @@ fn with_one_place_an_end_state_does_not_push_out_its_own_anchor() {
 }
 
 #[test]
+fn with_one_place_and_a_drive_an_end_state_sends_its_anchor_there() {
+    // An agent's next turn sends the reply back whole after a tool call, and
+    // resumes at the end state; the anchor waits on the drive for a turn that
+    // parts inside the reply (#90).
+    let mut f = Following::with("end-anchor", true, STATE);
+    let hashes = f.hashes.clone();
+    assert_eq!(f.cache.policy_now().capacity(), 1);
+    assert!(f.cache.save(0, hashes[1], Owner(1), false).taken);
+    // Before the anchor's copy has run there is nothing to write: it stays.
+    assert!(!f.cache.save_end(0, hashes[2], Owner(1)).taken);
+    let (copies, _) = written(&mut f.cache);
+    assert_eq!(copies.len(), 1);
+    let end = f.cache.save_end(0, hashes[2], Owner(1));
+    assert_eq!((end.taken, end.dropped), (true, 1));
+    assert_eq!(f.cache.index.checkpoint(hashes[1]), None);
+    assert_eq!(f.cache.states_out.iter().map(|out| out.hash).collect::<Vec<_>>(), [hashes[1]]);
+}
+
+#[test]
 fn with_one_place_besides_the_roots_an_end_state_does_not_push_out_its_own_anchor() {
     // The agent suite: the roots of the system prompt keep their places,
     // and the one left over held the end state of a prompt instead of its
