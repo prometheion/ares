@@ -309,6 +309,9 @@ prose and code.
 
 The three forms are not in the kernels (see "The kernels"): to measure them again, on other
 cards or links, start from commit 2026be92 or f0e00c70 of `exp/merge-bits`, and compile each
-form as a kernel of its own so that f16 keeps main's code. The server's path is main's: the
-same kernels, the same buffers in VRAM and the same load. An 8-bit form would shrink the
+form as a kernel of its own so that f16 keeps main's code. Two gaps review 1 found there: the
+blocked forms turned NaN into finite values (the block's maximum drops NaN), so a device that
+fails mid-step would no longer show, and `mesh_merge` tested them only at d = 1024, one chunk a
+thread, where the 27B's 5120 has five. The server's path is main's: the same kernels, the same
+buffers in VRAM and the same load. An 8-bit form would shrink the
 exchange buffers by 44 % (a few MiB on each card at 512 rows) and change no load time.
