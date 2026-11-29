@@ -102,6 +102,31 @@ impl Cache {
         }
     }
 
+    /// Waits for the writer to store the checkpoints of `hashes` that it
+    /// holds, for [`PATIENCE`] at most: a checkpoint that left its place for
+    /// the drive as a request ended is on its way there while the next turn
+    /// of the conversation comes in, which parts inside the reply and wants
+    /// it back ([`Cache::want_state`]). Until 2026-11-29 that turn found it
+    /// neither in the index nor on the drive and replayed every row from the
+    /// root (the chat suite of review 1 of #90: 6272 to 6406 rows, 26 to 30
+    /// s to the first token on the RTX 3060).
+    pub(in crate::cache) fn await_states(&mut self, hashes: &[ChainHash]) {
+        let begun = Instant::now();
+        loop {
+            self.collect();
+            let Some(ssd) = &mut self.ssd else { return };
+            let away = hashes.iter().any(|hash| ssd.queued.contains(&(Kind::State, *hash)));
+            let left = PATIENCE.saturating_sub(begun.elapsed());
+            if !away || left.is_zero() || ssd.writing == 0 {
+                return;
+            }
+            match ssd.from_writer.recv_timeout(left) {
+                Ok(done) => self.written(done),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// The writer has finished a record: a page's buffers go back to its
     /// entry in RAM, which the drive has now too, and a checkpoint's buffer
     /// to the others.

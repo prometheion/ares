@@ -525,6 +525,9 @@ impl Cache {
             });
         let wanted: Vec<(ChainHash, ChainHash, u32, u64)> =
             tail.into_iter().chain(pages).take_while(|(.., at)| *at >= from + per_page).collect();
+        // One that is on its way to the drive is waited for.
+        let names: Vec<ChainHash> = wanted.iter().map(|(hash, ..)| *hash).collect();
+        self.await_states(&names);
         let owner = self.import_owner();
         let index = &self.index;
         let ssd = self.ssd.as_mut()?;

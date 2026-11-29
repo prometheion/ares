@@ -819,6 +819,26 @@ fn a_run_whose_import_was_cut_is_not_asked_for_by_the_next_look() {
 }
 
 #[test]
+fn a_prompt_waits_for_a_checkpoint_on_its_way_to_the_drive() {
+    // The index gives up a checkpoint as a request ends, and the next turn
+    // of the conversation comes in before anything carried it out: the probe
+    // sends it to the writer, waits for it and brings it back (the chat suite
+    // of review 1 of #90 replayed every row from the root).
+    let mut f = Following::new("on-its-way");
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    assert_eq!(f.cache.states_out.len(), 1);
+    let tokens: Vec<u64> = (0..13).collect();
+    let chain = f.cache.chain(&tokens);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.found.computing.map(|(hash, _)| hash), Some(hashes[2]));
+    assert_eq!(f.cache.ssd_counters().states_written, 1);
+}
+
+#[test]
 fn a_checkpoint_that_came_back_alone_and_went_again_is_not_asked_for_by_the_next_look() {
     // The index gives up the checkpoint of a page the devices keep: it goes
     // to the drive (#90).

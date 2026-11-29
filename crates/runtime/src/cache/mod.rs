@@ -582,9 +582,22 @@ impl Cache {
         chain: &Chain,
         tokens: &[u64],
     ) -> Probe {
+        let mut exec = exec;
         let looked = &tokens[..tokens.len() - 1];
         let mut found = self.index.lookup_chain(chain, looked);
         let mut brought = 0;
+        // A checkpoint that left its place for the drive goes to the writer
+        // now, where the look below waits for it ([`Cache::want_state`]);
+        // the pages that leave the devices go at the next pump, as before.
+        if let Some(exec) = exec.as_deref_mut()
+            && self.ssd.is_some()
+            && !self.states_out.is_empty()
+        {
+            let mut pages = std::mem::take(&mut self.leaving);
+            self.settle_leaving(pool, exec);
+            pages.append(&mut self.leaving);
+            self.leaving = pages;
+        }
         if exec.is_some() && found.computing.is_none() && self.ssd.is_some() {
             // Pages of the prompt on their way from RAM to the drive come back
             // to RAM first, so that the run below finds them.
