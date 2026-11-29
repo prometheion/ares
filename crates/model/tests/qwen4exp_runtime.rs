@@ -397,7 +397,23 @@ fn ask_sampled(
     max_tokens: u32,
     sampling: Sampling,
     draft: bool,
-) -> (Vec<u32>, Vec<TokenProbs>) {
+) -> Said {
+    let rx = submit_sampled(runtime, id, prompt, max_tokens, sampling, draft);
+    rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+}
+
+/// The tokens a request wrote and the probabilities it reported.
+type Said = (Vec<u32>, Vec<TokenProbs>);
+
+/// [`ask_sampled`] without waiting for the answer.
+fn submit_sampled(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+    sampling: Sampling,
+    draft: bool,
+) -> mpsc::Receiver<Result<Said, String>> {
     let (tx, rx) = mpsc::channel();
     let said = Arc::new(Mutex::new((String::new(), Vec::new())));
     let sink = {
@@ -408,7 +424,8 @@ fn ask_sampled(
                 Event::Logprobs(probs) => said.lock().unwrap().1.extend(probs),
                 Event::Progress(_) | Event::Generated(_) => {}
                 Event::Done { .. } => {
-                    let _ = tx.send(Ok(()));
+                    let (text, probs) = std::mem::take(&mut *said.lock().unwrap());
+                    let _ = tx.send(Ok((tokens_of(&text), probs)));
                 }
                 Event::Error(error) => {
                     let _ = tx.send(Err(error.to_string()));
@@ -435,9 +452,7 @@ fn ask_sampled(
             sink,
         )
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap();
-    let (text, probs) = std::mem::take(&mut *said.lock().unwrap());
-    (tokens_of(&text), probs)
+    rx
 }
 
 /// Puts every expert into a VRAM slot.
@@ -2547,6 +2562,79 @@ fn drafts_change_no_token_in_any_placement() {
             rx_a.recv_timeout(Duration::from_secs(300)).unwrap().unwrap(),
             rx_b.recv_timeout(Duration::from_secs(300)).unwrap().unwrap(),
         );
+        // The same two, alone and together, with the device's own probabilities: where the
+        // replies part, they show how far apart the device has the two tokens (printed for the
+        // owner, who decides how near a tie must be; see the judgment below).
+        let probed = Sampling {
+            logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+            ..Sampling::default()
+        };
+        let alone_probs = [
+            ask_sampled(&runtime, 7, &repeats, 120, probed.clone(), false),
+            ask_sampled(&runtime, 8, &other, 60, probed.clone(), false),
+        ];
+        let (rx_a, rx_b) = (
+            submit_sampled(&runtime, 9, &repeats, 120, probed.clone(), false),
+            submit_sampled(&runtime, 10, &other, 60, probed, false),
+        );
+        let together_probs = [
+            rx_a.recv_timeout(Duration::from_secs(300)).unwrap().unwrap(),
+            rx_b.recv_timeout(Duration::from_secs(300)).unwrap().unwrap(),
+        ];
+        for (i, (what, want, got)) in [
+            ("two sequences without drafts", &plain, &plain_together.0),
+            ("the other of two without drafts", &plain_other, &plain_together.1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // How far a row's log-probability moves between the two shapes of step, over the
+            // rows whose context the two probed replies share.
+            let ((alone, alone_p), (together, together_p)) = (&alone_probs[i], &together_probs[i]);
+            let shared = alone.iter().zip(together).take_while(|(a, b)| a == b).count();
+            let moved: Vec<(usize, f32)> = (0..=shared)
+                .filter_map(|p| {
+                    let token = *alone.get(p)?;
+                    let a = logprob_of(alone_p.get(p)?, token)?;
+                    let b = logprob_of(together_p.get(p)?, token)?;
+                    Some((p, (a - b).abs()))
+                })
+                .collect();
+            let largest =
+                moved.iter().copied().fold((0, 0.0f32), |m, d| if d.1 > m.1 { d } else { m });
+            eprintln!(
+                "RES {placement:?}: {what}: alone and together the device has the same \
+                 log-probability at {} of {} rows; the largest difference {:.4} at token {}; \
+                 the first rows' {:.4?} (tokens {:?})",
+                moved.iter().filter(|(_, d)| *d == 0.0).count(),
+                moved.len(),
+                largest.1,
+                largest.0,
+                moved.iter().take(10).map(|(_, d)| *d).collect::<Vec<_>>(),
+                &alone[..alone.len().min(10)],
+            );
+            let Some(at) = got.iter().zip(want.iter()).position(|(a, b)| a != b) else {
+                continue;
+            };
+            let device_gap = |(tokens, probs): &Said| {
+                let there = probs.get(at)?;
+                let of = |token: u32| {
+                    there.alternatives.iter().find(|a| a.token == token).map(|a| a.logprob)
+                };
+                Some((tokens.get(at).copied(), of(want[at]), of(got[at])))
+            };
+            eprintln!(
+                "RES {placement:?}: {what}: the device's own log-probabilities at token {at} \
+                 (written, of {} alone, of {} together): alone {:?}, together {:?}; the probed \
+                 replies are the same as the first ones: alone {}, together {}",
+                want[at],
+                got[at],
+                device_gap(&alone_probs[i]),
+                device_gap(&together_probs[i]),
+                alone_probs[i].0 == *want,
+                together_probs[i].0 == *got,
+            );
+        }
         assert_nothing_missed(&model, "the answers without drafts");
         runtime.shutdown();
         drop(model);
@@ -2598,8 +2686,18 @@ fn drafts_change_no_token_in_any_placement() {
             }
         }
         // Next to another sequence it does up to a near tie, with drafts as
-        // without: where two replies part, the reference has the two tokens
-        // within a hundredth of the spread of its logits.
+        // without: where two replies part, both tokens are near ties of the
+        // reference's most likely one at that row ([`is_near_best`] at
+        // [`LOGIT_ERROR`]). Both replies are the device's, but its logits are
+        // not the reference's: they differ by up to 0.13 relative RMS on this
+        // model (`qwen4exp_device`'s forward pass, main as the branch of #18), so
+        // a pair the reference has a tenth of the spread apart can swap on the
+        // device between a step of one row and a step of two. The probe above
+        // prints how far apart the device has them and how far a row moves
+        // between the two shapes of step (#18: at token 6, 0.20 nats apart
+        // alone, the row 0.15 nats away in a step of two, where the rows before
+        // it move by up to 0.005; the expert kernels give a row the same bits in
+        // both, `ares-cuda`'s `a_row_gets_the_same_bits_alone_and_in_a_batch`).
         for (what, prompt, got, want) in [
             ("two sequences without drafts", &repeats, &plain_together.0, &plain),
             ("the other of two without drafts", &other, &plain_together.1, &plain_other),
@@ -2610,13 +2708,21 @@ fn drafts_change_no_token_in_any_placement() {
                 assert_eq!(got.len(), want.len(), "{placement:?}: {what}");
                 continue;
             };
-            let [a, b, largest, spread] = reference_gap(2, prompt, &want[..at], got[at], want[at]);
+            let logits = reference_logits(2, prompt, &want[..at]);
+            let (a, b) = (logits[got[at] as usize], logits[want[at] as usize]);
+            let largest = logits.iter().copied().fold(f32::MIN, f32::max);
+            let behind = behind_the_best(&logits, got[at]).max(behind_the_best(&logits, want[at]));
             eprintln!(
                 "RES {placement:?}: {what}: token {at} is {} and not {}: the reference has \
-                 their logits at {a} and {b}, the largest at {largest}, a spread of {spread}",
-                got[at], want[at]
+                 their logits at {a} and {b}, the largest at {largest}; {behind:.3} of the RMS \
+                 behind it, a near tie is up to {:.3}",
+                got[at],
+                want[at],
+                3.0 * LOGIT_ERROR + 1e-2,
             );
-            if (a - b).abs() > 0.01 * spread {
+            if !is_near_best(got[at], &logits, LOGIT_ERROR)
+                || !is_near_best(want[at], &logits, LOGIT_ERROR)
+            {
                 failures.push(format!("{placement:?}: {what}: token {at} is no near tie"));
             }
         }
@@ -2624,22 +2730,23 @@ fn drafts_change_no_token_in_any_placement() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// What the CPU reference says of the row behind `prompt` and `written`: the
-/// logits of the tokens `a` and `b`, the largest logit and the standard
-/// deviation of all of them.
-fn reference_gap(seed: u64, prompt: &[u32], written: &[u32], a: u32, b: u32) -> [f32; 4] {
+/// The log-probability `probs` reports for `token`: its own or an alternative's.
+fn logprob_of(probs: &TokenProbs, token: u32) -> Option<f32> {
+    if probs.token == token {
+        return Some(probs.logprob);
+    }
+    probs.alternatives.iter().find(|a| a.token == token).map(|a| a.logprob)
+}
+
+/// The CPU reference's logits of the row behind `prompt` and `written`.
+fn reference_logits(seed: u64, prompt: &[u32], written: &[u32]) -> Vec<f32> {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
     let tokens: Vec<u32> = prompt.iter().chain(written).copied().collect();
     let window = reference.window(&SequenceState::new(&c), &tokens, LogitRows::Last).unwrap();
-    let logits = window.logits_of(tokens.len() - 1).unwrap();
-    let mean = logits.iter().sum::<f32>() / logits.len() as f32;
-    let spread =
-        (logits.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / logits.len() as f32).sqrt();
-    let largest = logits.iter().copied().fold(f32::MIN, f32::max);
-    [logits[a as usize], logits[b as usize], largest, spread]
+    window.logits_of(tokens.len() - 1).unwrap().to_vec()
 }
 
 /// `<|im_start|>user\nErkläre in drei Sätzen, warum der Himmel blau

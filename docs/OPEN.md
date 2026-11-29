@@ -274,7 +274,7 @@ Tests that fail:
       whole head or with the draft vocabulary; main failed it in one of two runs, `fix/turn-cell`
       in three of three; it passed on the test machine's one card. The test still asserts equal
       text; by the owner's rule (2026-11-23) it must judge the first differing token by the
-      logits, as `drafts_change_no_token_in_any_placement` does (`reference_gap`). This model has
+      logits, as `drafts_change_no_token_in_any_placement` does (`reference_logits`). This model has
       no CPU reference: the plain run's log-probabilities would serve. File:
       `crates/model/tests/qwen4exp_runtime.rs`.
 - [ ] GPU. Device tests that fail under machine load at near ties, unchanged since:

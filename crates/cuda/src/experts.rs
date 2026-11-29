@@ -57,6 +57,33 @@ use crate::stream::Stream;
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
 
+/// Warps of a block of the down kernel of Q2_0 (`ARES_EXPERT_FIELDS_WARPS` in
+/// `kernels/expert_down_q2.cuh`).
+const FIELDS_WARPS: u32 = 4;
+
+/// Output rows a lane of the down kernel of Q2_0 takes, for its kernels of up to 1, 2, 4 and 8
+/// rows (`kernels/experts.cu`): 3 for 8 rows, where a block's weights are multiplied with
+/// more hidden values, 2 below. Measured 2026-11-29 on the RTX 3060, RTX 4070 and RTX 4060 Ti
+/// (both tested classes) on Flash-Next's layers: against 2 at 8 rows, 0.7 to 4 % faster when the
+/// rows share their experts and at most 0.7 % slower when they do not.
+const FIELDS_ROWS: [u32; 4] = [2, 2, 2, 3];
+
+/// The gate and up types whose decode kernels are the whole-row form (`kernels/expert_ffn.cuh`,
+/// `ares_expert_gate_up_whole_rows`): a group of lanes takes a whole row. Measured 2026-11-29
+/// on Flash-Next's layers (2560 x 640) on the RTX 3060, RTX 4070 and RTX 4060 Ti (both tested
+/// classes), 1 to 8 rows: IQ2_XXS and IQ1_M 1 to 25 % faster at 2 to 8 rows on all three and 1.5
+/// to 12 % at one row, except IQ2_XXS at one row with all 10 experts on the RTX 4070 (0.8 %
+/// slower; 17 to 20 % faster with the 4 to 6 experts that card computes of a layer in the
+/// model). IQ2_S, Q4_K and Q5_K were slower at one row, so they keep the plain form.
+const WHOLE_ROW_GATE_UP: [GgmlType; 2] = [GgmlType::IQ2_XXS, GgmlType::IQ1_M];
+
+/// The order in which the decode kernels store a pair's hidden values
+/// (`ares_hidden_position` in `kernels/expert_layout.cuh`): the value `j` of every group of
+/// 32 is at [`hidden_position`]`(order, j)` of the group.
+pub fn hidden_position(order: u32, j: u32) -> u32 {
+    if order == 0 { j } else { (j & 16) | ((j & 3) << 2) | ((j >> 2) & 3) }
+}
+
 /// The most experts a layer may have (`ARES_EXPERT_MAX_EXPERTS`).
 pub const EXPERT_MAX_EXPERTS: u32 = 1024;
 
@@ -526,6 +553,10 @@ pub struct ExpertKernels {
     /// to 1, 2, 4 and 8 rows ([`EXPERT_ROWS`]): a kernel issues the loads and products of
     /// all its rows for every expert, whether a row picked it or not.
     typed: Vec<[(Function, Function); 4]>,
+    /// The down kernels of Q2_0 that multiply the codes in their fields
+    /// (`kernels/expert_down_q2.cuh`), for steps of up to 1, 2, 4 and 8 rows: in place of
+    /// the type's kernel in `typed` where the inner width allows ([`ExpertKernels::fields`]).
+    down_fields: [Function; 4],
 }
 
 /// The most rows of a step each of the decode kernels of the experts takes (`_r1`, `_r2`,
@@ -542,15 +573,19 @@ impl ExpertKernels {
         let typed = TYPES
             .iter()
             .map(|t| {
+                let form = if WHOLE_ROW_GATE_UP.contains(&t.ty) { "whole_" } else { "" };
                 let pair = |suffix: &str| -> Result<(Function, Function)> {
                     Ok((
-                        module.function(&format!("ares_expert_gate_up_{}{suffix}", t.ty))?,
+                        module.function(&format!("ares_expert_gate_up_{form}{}{suffix}", t.ty))?,
                         module.function(&format!("ares_expert_down_{}{suffix}", t.ty))?,
                     ))
                 };
                 Ok([pair("_r1")?, pair("_r2")?, pair("_r4")?, pair("")?])
             })
             .collect::<Result<Vec<_>>>()?;
+        let fields =
+            |suffix: &str| module.function(&format!("ares_expert_down_fields_q2_0{suffix}"));
+        let down_fields = [fields("_r1")?, fields("_r2")?, fields("_r4")?, fields("")?];
         Ok(Self {
             device: device.clone(),
             logits: module.function("ares_expert_logits")?,
@@ -562,7 +597,24 @@ impl ExpertKernels {
             predict_logits: module.function("ares_expert_predict_logits")?,
             predict_pick: module.function("ares_expert_predict_pick")?,
             typed,
+            down_fields,
         })
+    }
+
+    /// Whether the down matrices of `shape` go through the down kernel of Q2_0 that multiplies
+    /// the codes in their fields: Q2_0 with an inner width of at most 32 blocks (2048
+    /// values), so that a row is one segment of a warp.
+    fn fields(shape: &ExpertShape) -> bool {
+        shape.down_ty == GgmlType::Q2_0
+            && shape.n_ff.is_multiple_of(64)
+            && shape.n_ff / 64 <= 32
+            && shape.down_bytes().is_some_and(|b| b <= u64::from(u32::MAX))
+    }
+
+    /// The order in which [`ExpertKernels::experts`] stores the hidden values of a pair of
+    /// `shape` in its scratch ([`hidden_position`]): that of the down kernel it runs.
+    pub fn hidden_order(&self, shape: &ExpertShape) -> u32 {
+        u32::from(Self::fields(shape))
     }
 
     pub fn device(&self) -> &Device {
@@ -1069,6 +1121,7 @@ impl ExpertKernels {
             return Ok(());
         }
         let hidden_scales = hidden.offset(shape.hidden_scales_offset(n_rows));
+        let order = self.hidden_order(shape);
 
         let args = Args::new()
             .ptr(pool)
@@ -1083,7 +1136,8 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(shape.n_ff)
             .u32(n_rows)
-            .u32(shape.top_k);
+            .u32(shape.top_k)
+            .u32(order);
         let tiles = shape.n_ff / GATE_UP_VALUES;
         // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
         // the ranges are the caller's guarantee.
@@ -1103,9 +1157,26 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(n_rows)
             .u32(shape.top_k);
-        let blocks = shape.n_embd.div_ceil(MMVQ_ROWS_PER_BLOCK);
-        // SAFETY: the argument list matches the ares_expert_down_* kernels.
-        unsafe { down.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
+        if order == 1 {
+            // A warp takes 32 / (n_ff / 64) rows at a time, FIELDS_ROWS of them a lane.
+            let block_rows = FIELDS_WARPS * (32 / (shape.n_ff / 64)) * FIELDS_ROWS[rows];
+            let blocks = shape.n_embd.div_ceil(block_rows);
+            // SAFETY: the argument list matches the ares_expert_down_fields_q2_0* kernels,
+            // the shape is one they take (`fields`).
+            unsafe {
+                self.down_fields[rows].launch(
+                    stream,
+                    [blocks, 1, 1],
+                    [FIELDS_WARPS * 32, 1, 1],
+                    0,
+                    args,
+                )
+            }
+        } else {
+            let blocks = shape.n_embd.div_ceil(MMVQ_ROWS_PER_BLOCK);
+            // SAFETY: the argument list matches the ares_expert_down_* kernels.
+            unsafe { down.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
+        }
     }
 }
 

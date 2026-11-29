@@ -12,6 +12,7 @@
 #include "expert_layout.cuh"
 #include "expert_router.cuh"
 #include "expert_ffn.cuh"
+#include "expert_down_q2.cuh"
 #include "expert_predict.cuh"
 
 // The router's logits: its matrix is F32 and multiplies the rows exactly.
@@ -58,3 +59,21 @@ ARES_EXPERT_TYPE(q2_0, EngQ20)
 ARES_EXPERT_TYPE(f32, EngExpertFloat<AresF32>)
 ARES_EXPERT_TYPE(f16, EngExpertFloat<AresF16>)
 ARES_EXPERT_TYPE(bf16, EngExpertFloat<AresBF16>)
+
+// Q2_0 as down, its codes multiplied in their fields (expert_down_q2.cuh): for steps of up to
+// 1, 2, 4 and 8 rows, with 2, 2, 2 and 3 rows a lane (FIELDS_ROWS in src/experts.rs).
+ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0, ARES_MAX_BATCH, 3)
+ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r1, 1, 2)
+ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r2, 2, 2)
+ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r4, 4, 2)
+
+// Gate and up in the whole-row form (expert_ffn.cuh) for the types where it is faster
+// (WHOLE_ROW_GATE_UP in src/experts.rs).
+#define ARES_EXPERT_WHOLE_TYPE(SUFFIX, T)                                              \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX, T, ARES_MAX_BATCH) \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r1, T, 1)    \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r2, T, 2)    \
+    ARES_EXPERT_GATE_UP_WHOLE_KERNEL(ares_expert_gate_up_whole_##SUFFIX##_r4, T, 4)
+
+ARES_EXPERT_WHOLE_TYPE(iq2_xxs, EngIQ2XXS)
+ARES_EXPERT_WHOLE_TYPE(iq1_m, EngIQ1M)
