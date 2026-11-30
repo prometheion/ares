@@ -334,8 +334,10 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
 - *What the branch wrote.* Per full session (19 requests): main 0.71 to 0.83 GB (6 or 7
   checkpoints), fix8 1.77 to 2.13 GB (15 to 18). Half of fix8's were requests' end states,
   given up for the next turn's anchor or for an anchor brought back from the drive, and never
-  read again. fix9 (75246ee3) does not write an end state the index gives up: 0.83 to 0.94 GB
-  (7 or 8), main's volume.
+  read again. fix9 (75246ee3) does not write an end state the index gives up: 0.94 to 1.06 GB
+  (8 or 9). That is not main's volume (corrected in review 2): +1 to +3 checkpoints, +25 to +50
+  %. Every fix9 session wrote one checkpoint of 112.6 MiB in its warm-up already (the load's
+  warm-up text of 564 tokens, which main does not write), and two in the agent's second turn.
 - *RTX 3060 alone, Flash-Next swift IQ2_XS, `--ram 8G --cache`, main and fix9 alternating*
   (main, fix9, fix9, main, main, fix9): the slow phases now hit both builds.
 
@@ -346,7 +348,7 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
   | Chat, cold prompts 1 / 2 / 3 | 17.7-17.9 / 17.4-17.7 / 22.1-51.3 s | 17.6-26.8 / 17.2-24.2 / 22.3-22.5 s |
   | Chat, next question 1 / 2 / 3 | 9.4-34.6 / 8.0-11.3 / 9.0-11.0 s | 11.3-46.1 / 8.1-9.0 / 8.1-12.3 s |
   | Decode, first / second ask (tokens/s) | 4.8-13.1 / 8.3-16.8 | 8.5-12.5 / 14.6-16.9 |
-  | Written to the drive | 0.71-0.83 GB, 6 or 7 checkpoints | 0.83-0.94 GB, 7 or 8 |
+  | Written to the drive | 0.71-0.83 GB, 6 or 7 checkpoints | 0.94-1.06 GB, 8 or 9 |
   | Ready after / stop | 39.2-44.4 s / 4.0-9.6 s | 39.7-65.0 s / 1.0 s |
   | VRAM | 11703 MiB | the same |
 
@@ -355,9 +357,10 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
   fix8: 30 to 42 s in 4 of 8 sessions). The slowest requests of either build (main 48.3 s for
   turn 1 and 51.3 s for a cold prompt; fix9 46.1 s for a next question, and 13 to 14 s for two
   turns asked again in its third session) lay in the drive's slow phases. Main's own writes
-  took 1.3 to 13 s for 118 MB in them. fix9 writes what main writes and, per agent
-  conversation, the two anchors a turn asked again resumes from (both in the second turn's
-  window: in fix9's third session the slow phase began after them).
+  took 1.3 to 13 s for 118 MB in them. fix9 writes what main writes, the warm-up's anchor and,
+  per agent conversation, the two anchors a turn asked again resumes from (both inside the
+  second turn's prompt, whose first token came 0.7 to 1.0 s after main's slowest in 3 of 5
+  sessions, review 2; in fix9's third session the slow phase began after them).
 - *The chat suite alone* on the RTX 3060, review 1's prompts, fix9, main, fix9, main (load 0.15
   to 1.44 at the starts): cold prompts 19.4-19.6 / 18.0-18.1 / 21.8-22.0 s against main's
   19.7-20.7 / 18.4-19.5 / 22.2-38.0 (fix8: the third 30.2 to 38.3); next questions 7.5-8.2 /
@@ -367,11 +370,10 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
 - *The 27B's stop* at the production settings (fix9 = 62403c4f with 75246ee3: the drain writes
   what main's wrote), alternating, warm-up, decode, agent and chat suites:
 
-  | | main (5) | fix9 (5) |
+  | | main (5 sessions) | fix9 (5 sessions) |
   | --- | --- | --- |
   | Stop | 5.0, 16.6, 37.6, 19.6, 45.1 s (median 19.6) | 15.0, 33.6, 13.0, 25.1, 52.1 s (median 25.1) |
-  | Store after the stop | 2.50 to 2.84 GB, 11 to 13 state segments | 2.52 to 2.86 GB, 11 to 13 |
-
+  | Store after the stop (3 sessions each) | 2.50 to 2.84 GB, 11 to 13 state segments | 2.52 to 2.86 GB, 11 to 13 |
   | Ready after | 13.4 to 21.3 s | 9.7 to 19.5 s |
   | First tokens, decode | agent turns 0.1 to 5.3 s, chat 0.1 to 5.4 s, decode 72 to 251 tokens/s | the same (german first ask 61.0 to 74.3) |
   | VRAM | 11455 + 10093 MiB | the same |
@@ -389,14 +391,75 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
   | Chat, cold prompts 1 / 2 / 3 | 17.2-17.6 / 17.2-17.6 / 20.4 s | 17.3-17.9 / 17.3-17.9 / 20.4-21.2 s |
   | Chat, next question 1 / 2 / 3 | 7.3-7.6 / 4.8 / 5.9-7.2 s | 7.8-8.1 / 4.8-5.0 / 7.9-8.4 s |
   | Decode, first / second ask (tokens/s) | 12.9-18.0 / 21.2-35.5 | 12.6-16.2 / 20.8-25.3 |
-  | Written to the drive per session | 0.71-0.94 GB (6-8 checkpoints) | 1.06 GB (9), 6 read back |
+  | Written to the drive per session | 0.71-0.94 GB (6-8 checkpoints) | 1.18 GB (10, the warm-up's one included), 6 read back |
   | Ready after / stop | 51.8-56.0 s / 1.0-8.0 s | 54.3-54.5 s / 1.0 s |
   | VRAM / MemAvailable loaded | 14610 MiB / 20.4-20.5 GiB | the same |
 
   The chat's next question computes 92 to 192 rows, as many as the first reply (which differs
-  from run to run at near ties) left after the anchor. At the same rows fix9 takes 0.2 to 0.4 s
-  longer (main 187 rows 7.63 s, fix9 187 and 188 rows 7.81 and 8.03 s), 50 ms of which the
+  from run to run at near ties) left after the anchor. At the same rows fix9 takes 0.2 to 0.75 s
+  longer (main 187 rows 7.63 s, fix9 187 and 188 rows 7.81 and 8.03 s, and 187 rows 8.38 s in
+  its second session's third conversation, which this line left out until review 2), 50 ms of which the
   request waits in line for the anchor from the drive (main: 0.5 ms). This drive shows no slow
   phases: every cold prompt is within 0.8 s of main's. Decode differs within the spread of the
   sessions (each run's texts differ, with MTP drafts), and its requests neither wrote nor read
   the drive in either build.
+
+### Review 2 (2026-11-30): writes after the prompt, short checkpoints unwritten, the anchor from its buffer
+fix12 = 9d285a12 (built from the tree before its commit; the commit adds formatting and doc
+comments only). fix11 is the same without two guards (the writer holds at most as many
+checkpoints as it has buffers; a request that comes in holds them at once).
+`ares_cache_ssd_checkpoints_held_total` was 0 or 1 per session, never in an agent turn: the
+one was a chat's next question that came in while the anchor written ahead was on its way.
+- *What changed.* The writer holds checkpoint records back while a prompt waits or is computed. A
+  checkpoint of a text shorter than the drive's least waits unwritten in a spare buffer until a
+  prompt long enough shares it: the agent's first-turn anchor is now written by the pump after
+  the second turn's prompt (one wide step on Flash-Next), not by the probe right before it, and
+  the warm-up's checkpoint at load is not written at all. The buffer of the checkpoint written last
+  keeps it: a chat's next question takes its anchor from there
+  (`ares_cache_ssd_checkpoints_kept_total` 3 or 4 per session) instead of reading it.
+- *Test machine* (RTX 4060 Ti, sm_89; UD-Q4_K_XL, `--ram 40G --cache`, MTP drafts), main
+  ae4c72b7 and the branch alternating: main, fix11, fix11, main, fix12, main, fix12, main, fix12;
+  load 0.81 to 1.44 at the starts. Another agent's sessions ran between them.
+
+  | | main (4) | fix11 and fix12 (5) |
+  | --- | --- | --- |
+  | Turn 1 / 2 / 3, first round | 14.4-15.0 / 18.2-18.9 / 3.8-6.3 s | 14.3-14.8 (and 23.4 once) / 18.1-18.6 / 1.9-4.8 s |
+  | Turn 1 / 2 / 3 asked again | 21.2-21.6 / 22.2-24.1 / 8.3-9.9 s | 3.5-3.8 / 5.3-5.6 / 1.5-2.9 s |
+  | Chat, cold prompts 1 / 2 / 3 | 17.9-18.7 / 17.9-18.7 / 21.2-22.1 s | 18.0-18.6 / 17.9-18.7 / 21.0-21.7 s |
+  | Chat, next question 1 / 2 / 3 | 6.4-8.3 / 4.8-5.2 / 6.0-8.4 s | 6.4-8.0 / 4.3-5.0 / 6.7-7.8 s |
+  | Written per session | 6-7 checkpoints, 0.71-0.83 GB | 7-9, 0.83-1.06 GB (fix9: 10, 1.18 GB) |
+  | Decode, first / second ask (tokens/s) | 12.5-18.7 / 20.7-28.2 | 12.6-18.3 / 19.0-35.9 (and 10.0 once) |
+  | Ready after / stop | 55.6-58.1 s / 1.0-3.0 s | 53.2-58.5 s / 1.0-4.0 s |
+  | VRAM loaded | 14610 MiB | the same |
+
+  The second turn's first round is no longer behind main's (18.1 to 18.6 s against 18.2 to 18.9;
+  fix9 17.5 to 18.2 against 17.4 to 17.5 in its own pairs). The 23.4 s of fix11's first session
+  for turn 1 wrote and read nothing (a cold turn). The chat's next question waits 8 to 9 ms in
+  line (fix9: 49 to 54, main: 0) and reads no checkpoint from the drive; its prompt takes 0.46 to
+  0.51 s per GB of experts read in the first conversation (main 0.46 to 0.48), 0.46 to 0.50 in
+  the second (0.50 to 0.53) and 0.50 to 0.56 in the third (0.49 to 0.58). The replies, and so
+  the rows the next question computes, differ from run to run (92 to 192), so there is no pair
+  at equal rows this time. The checkpoints the branch writes beyond main's are the agent's
+  anchors that turns asked again resume from.
+- *RTX 3060 alone* (Flash-Next swift IQ2_XS, `--ram 8G --cache`), fix12, main, main, fix12, load
+  1.08 to 1.41 at the starts:
+
+  | | main (2) | fix12 (2) |
+  | --- | --- | --- |
+  | Turn 1 / 2 / 3, first round | 16.4-16.7 / 20.2-20.3 / 4.0-4.1 s | 16.5-17.7 / 20.4-21.3 / 3.9-4.2 s |
+  | Turn 1 / 2 / 3 asked again | 24.9-25.1 / 23.4-48.0 / 11.2 s | 5.9-6.3 / 6.3-6.7 / 3.0-3.2 s |
+  | Chat, cold prompts 1 / 2 / 3 | 17.6 / 17.7-17.8 / 22.1 s | 17.7-18.6 / 17.6-18.3 / 22.1-22.7 s |
+  | Chat, next question 1 / 2 / 3 | 7.8-11.8 / 8.7-15.4 / 8.1-11.1 s | 7.5-10.2 / 8.7-9.4 / 11.0-13.2 s |
+  | Written per session | 6 checkpoints, 0.71 GB | 7-8, 0.83-0.94 GB |
+  | Decode, first / second ask (tokens/s) | 5.5-10.6 / 10.5-17.0 | 8.4-12.1 / 14.9-16.3 |
+  | Ready after / stop | 37.1-46.9 s / 1.0 s | 44.8-103.3 s / 1.0-3.0 s |
+  | VRAM | 11703 MiB | the same |
+
+  The second turn's prompt took 18.62 and 19.47 s (main 18.43 to 18.65 in five sessions today
+  and in continuation 2) for the same 32 GB of experts and the same 83 steps; the branch wrote
+  nothing before or inside it (the writes of that turn's window came from the pump after the
+  prompt, `held` 0). fix12's first session was 0.45 to 1.0 s above main's on that turn and on
+  the first two cold prompts as well, its second at main's; slow phases of the drive hit both
+  builds (main 48.0 s for turn 2 asked again, 15.4 s for a next question). The load of 103.3 s
+  read the model in a slow phase. Next questions here vary with the drive more than with the
+  build; they wait 8 ms in line (main 1, fix9 55 to 61).

@@ -174,10 +174,29 @@ and after a restart of the server. Nothing is written as it is computed.
   that is written makes the one before it worth writing, so that a text on
   the drive is found from its start. A checkpoint when it leaves RAM, if its
   text is worth writing (deep enough, or a page of a text that is:
-  `Cache::text_worth`), and every checkpoint the index gives up while the
-  devices keep its pages, however short its text (`Cache::index_state_out`):
-  an agent's next turn makes the text long only after the first turn's
-  checkpoints have left the one place of the floor. A request's end state is
+  `Cache::text_worth`), and every checkpoint of such a text that the index
+  gives up while the devices keep its pages (`Cache::index_state_out`). One
+  of a shorter text waits unwritten in a buffer that is spare (`Ssd::parked`,
+  one at a time, the first to go when a buffer is wanted), and goes to the
+  drive once a prompt long enough shares it: such a prompt makes the pages
+  it shares worth writing as it comes in (`Cache::probe`,
+  `Cache::write_parked`). The first turn of an agent's conversation is
+  shorter than 2048 cells, and the index gives its anchor up between the
+  turns; the second turn makes the text long. Until review 2 of #90 every
+  such checkpoint was written however short its text, the warm-up's at load
+  too: one write of 112.6 MiB per short conversation that main did not make.
+  The writer holds checkpoints back while a prompt waits or is computed
+  (`Cache::hold_writes`, said by the conductor before every pump) and writes
+  pages only; a probe that waits for one of them lets them go. A checkpoint
+  that must leave its place then and finds every buffer with the writer is
+  not written, and nothing waits; so too while the cache gives way to
+  running requests (`Cache::give_way`). The two checkpoints an agent's
+  second turn writes, 236 MB, fell inside its prompt before, which took 0.7
+  to 1.0 s longer than main's on the RTX 3060 in 3 of 5 sessions. The buffer
+  of the checkpoint written last keeps it until a buffer is wanted, and a
+  prompt that wants it back takes it from there without a read
+  (`Ssd::kept`), as it takes one that waits unwritten: a chat's next question resumes from the anchor written
+  ahead while the reply was computed. A request's end state is
   not written when the index gives it up (since 2026-11-30): the next turn
   that keeps the reply resumes there while it is in its place, and the
   index gives it up for that turn's anchor or for one of a turn that parts
