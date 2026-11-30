@@ -213,6 +213,16 @@ GPU that CUDA 13 does not run on.
     histograms of the descent) or workgroups of fewer than 256 invocations,
     with the numbers it reports. Nothing asks for a device's name.
 - The expert and `qwen4exp` kernels and a model on Vulkan do not exist yet.
+  The model and the runtime are bound to `ares-cuda`; `ares-gpu` (2026-11-30)
+  is the first part of their move onto both backends: a trait `Gpu` that
+  names a backend by its types, with traits of `ares-cuda`'s methods for the
+  device layer, the weight, layer, attention and sampler kernels and the
+  attention planner, implemented by `Cuda` (forwarding, so a generic caller
+  on CUDA runs what it ran) and `Vulkan` (converting the plain data, which is
+  `ares-cuda`'s, into its twins). Nothing above uses it yet; the shared blocks,
+  `qwen35`'s device part and the runtime's executor become generic over it
+  next, with the mesh, the gate of page-locked memory and the DFlash and
+  tower kernels still to add.
 - No direct route between the two cards works on this driver: an exported
   allocation is imported by the other card without an error and carries no
   data. Sums go through host pages that both cards import, at the speed of

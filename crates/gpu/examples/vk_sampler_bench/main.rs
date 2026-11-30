@@ -6,7 +6,7 @@
 //! the stream. The median of 40 picks is printed.
 //!
 //! ```sh
-//! flock <lock> cargo run --release -p ares-vulkan --example vk_sampler_bench -- [--device N] [--no-cuda]
+//! flock <lock> cargo run --release -p ares-gpu --example vk_sampler_bench -- [--device N] [--no-cuda]
 //! ```
 //!
 //! CUDA runs when the driver is there (`ARES_LIBCUDA` names it). Run it under `flock` when other

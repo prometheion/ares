@@ -172,7 +172,7 @@ has (one that a stop string cuts does not report the tokens of the string).
 
 **Cost.** The time of the sampler's kernels for one step with 248 320 logits a
 row, from the launch to the end of the stream, in microseconds: the median of
-40 picks, for 1 / 4 / 16 rows. `vk_sampler_bench` (an example of `ares-vulkan`)
+40 picks, for 1 / 4 / 16 rows. `vk_sampler_bench` (an example of `ares-gpu`)
 runs both backends on the same card with the same rows and the same method;
 `the_time_of_a_pick` in `crates/cuda/tests/sampler.rs` prints CUDA's alone.
 Corrections are 64 entries a row, a mask allows a third of the tokens,

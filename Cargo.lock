@@ -75,6 +75,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ares-gpu"
+version = "0.0.1"
+dependencies = [
+ "ares-core",
+ "ares-cuda",
+ "ares-sampler",
+ "ares-vulkan",
+ "thiserror",
+]
+
+[[package]]
 name = "ares-grammar"
 version = "0.0.1"
 dependencies = [
@@ -224,11 +235,11 @@ name = "ares-vulkan"
 version = "0.0.1"
 dependencies = [
  "ares-core",
- "ares-cuda",
  "ares-gguf",
  "ares-quant",
  "ares-sampler",
  "ash",
+ "libc",
  "thiserror",
 ]
 

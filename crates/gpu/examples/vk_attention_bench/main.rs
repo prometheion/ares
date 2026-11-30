@@ -11,7 +11,7 @@
 //! number.
 //!
 //! ```sh
-//! cargo run --release -p ares-vulkan --example vk_attention_bench -- \
+//! cargo run --release -p ares-gpu --example vk_attention_bench -- \
 //!     [--pairs q8/q8,f16/f16,q4/q4] [--hist 1024,32768,262144] [--rows 1,8,64] \
 //!     [--list 2051] [--device N] [--iters N] [--blocks N] [--no-cuda]
 //! ```

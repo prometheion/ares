@@ -32,6 +32,12 @@ pub struct DevicePtr(pub(crate) u64);
 impl DevicePtr {
     pub const NULL: DevicePtr = DevicePtr(0);
 
+    /// The address `raw` (what [`DevicePtr::as_raw`] gave): for a layer above that keeps
+    /// addresses of either backend in one type.
+    pub const fn from_raw(raw: u64) -> DevicePtr {
+        DevicePtr(raw)
+    }
+
     /// The address `bytes` further on.
     pub fn offset(self, bytes: u64) -> DevicePtr {
         DevicePtr(self.0 + bytes)
