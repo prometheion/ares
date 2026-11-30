@@ -496,6 +496,13 @@ pass, a long step's share; every test's `Handle::finish` checks the order and
 the rise), `crates/server/tests/progress.rs` (the chunks of the three APIs as
 llama.cpp's test `test_return_progress` checks them, and the log).
 
+**Documents** (`documents.rs`): a text file is a `file` part of a chat message, as OpenAI
+writes it, and the Messages `document` block and the Responses `input_file` part are written
+over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
+puts the file's text at its place in the message with a header of the file's name and a line
+that ends it, and a blank line between it and the text around it. A PDF, a document at a URL
+and one by a file id are refused by name; the parser for a PDF is the owner's choice.
+
 **Several models (router mode).** `ares --models-preset <file.ini>` serves the
 models of a preset file. A model is loaded when a request names it, stays
 loaded while the devices and the RAM hold it next to the others, and is

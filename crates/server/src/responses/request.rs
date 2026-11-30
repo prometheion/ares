@@ -509,17 +509,22 @@ fn message(at: &str, value: &Json, all: &mut Conversation) -> Result<(), ApiErro
             ),
         ));
     }
-    // A message of the user with images: its parts as the chat route reads
-    // them (`text` and `image_url`), joined there as llama-server joins them.
+    // A message of the user with images or files: its parts as the chat route
+    // reads them (`text`, `image_url` and `file`), joined there as llama-server
+    // joins them.
     if role == "user"
         && let Some(Json::Array(parts)) = fields.get("content")
-        && parts.iter().any(|p| p.get("type").and_then(Json::as_str) == Some("input_image"))
+        && parts.iter().any(|p| {
+            matches!(p.get("type").and_then(Json::as_str), Some("input_image" | "input_file"))
+        })
     {
         let mut chat_parts = Vec::with_capacity(parts.len());
         for (j, part) in parts.iter().enumerate() {
             let at = format!("{at}.content[{j}]");
             if part.get("type").and_then(Json::as_str) == Some("input_image") {
                 chat_parts.push(image_part(&at, part)?);
+            } else if part.get("type").and_then(Json::as_str) == Some("input_file") {
+                chat_parts.push(file_part(&at, part)?);
             } else {
                 let text = text_part(&at, part, role)?;
                 chat_parts.push(object(vec![("type", string("text")), ("text", string(text))]));
@@ -608,10 +613,44 @@ fn image_part(at: &str, part: &Json) -> Result<Json, ApiError> {
     ]))
 }
 
+/// An `input_file` part as the part of a chat message the chat route reads
+/// (`file`): a document given by its data, a data URL or base64, with its
+/// `filename`. One given by `file_id` or at a URL is not read, and a PDF is not
+/// read yet ([`crate::documents`]).
+fn file_part(at: &str, part: &Json) -> Result<Json, ApiError> {
+    let fields =
+        known(at, part, &["type", "file_data", "file_id", "file_url", "filename", "detail"])?;
+    if fields.get("file_id").is_some_and(|v| !v.is_null()) {
+        return Err(refuse(
+            at,
+            format!("{at}.file_id: files are not kept by this server; send the file as file_data"),
+        ));
+    }
+    if fields.get("file_url").is_some_and(|v| !v.is_null()) {
+        return Err(refuse(
+            at,
+            format!("{at}.file_url: files are not fetched from URLs; send the file as file_data"),
+        ));
+    }
+    let mut file = Vec::new();
+    match fields.get("filename") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(name)) => file.push(("filename", string(name))),
+        Some(other) => {
+            return Err(refuse(
+                at,
+                format!("{at}.filename must be a string, got {}", other.kind()),
+            ));
+        }
+    }
+    file.push(("file_data", string(text_member(at, &fields, "file_data")?)));
+    Ok(object(vec![("type", string("file")), ("file", object(file))]))
+}
+
 fn refuse_part(at: &str, kind: &str) -> ApiError {
     let why = match kind {
         "input_image" => "an image stands in a message of the user",
-        "input_file" => "files cannot be read: input other than text and images is not built",
+        "input_file" => "a file stands in a message of the user",
         "input_audio" => "audio cannot be read: input other than text is not built",
         _ => "it is not a kind of part this server reads here",
     };

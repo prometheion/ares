@@ -54,6 +54,7 @@ mod base64;
 mod bridge;
 mod chat_body;
 pub mod defaults;
+mod documents;
 mod error;
 mod generate;
 mod images;

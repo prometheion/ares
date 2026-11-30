@@ -479,8 +479,12 @@ fn what_is_not_served_is_refused_by_its_name() {
         with(json!({"tools": [tool]}))
     };
     let cases: Vec<(Value, &str, &str)> = vec![
-        // Input that is neither text nor an image, and an image at a URL.
-        (user(json!({"type": "document", "source": {}})), "messages[0].content[0]", "'document'"),
+        // A document at a URL, and an image at a URL.
+        (
+            user(json!({"type": "document", "source": {"type": "url", "url": "https://a/b.pdf"}})),
+            "messages[0].content[0].source",
+            "not fetched from URLs",
+        ),
         (
             user(json!({"type": "image", "source": {"type": "url", "url": "https://a/b.png"}})),
             "messages[0].content[0].source",

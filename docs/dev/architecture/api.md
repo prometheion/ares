@@ -647,8 +647,10 @@ the others. A template that takes a system message anywhere gets it where the
 client put it.
 
 Everything else is refused with a 400 that names it, in OpenAI's shape of an
-error, as on the chat route: `input_file` and `input_audio` parts (input
-other than text and images is not built), an `input_image` outside a message of
+error, as on the chat route: `input_audio` parts (input other than text,
+images and text files is not built), an `input_file` given by `file_id` or
+`file_url` or that is a PDF (a text file becomes a `file` part of the chat body:
+`documents.rs`), an `input_image` outside a message of
 the user or one given by `file_id` (the server keeps no files), tools that are not functions
 (`web_search`, `file_search`, `code_interpreter`, `computer_use`, `mcp`,
 `local_shell`, `custom` and the like), the items such tools leave in a

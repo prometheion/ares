@@ -128,7 +128,8 @@ limit, and its response the header `x-ares-max-tokens-limit` with it.
 | `cache_control` | accepted on the body, blocks and tools, without effect: every prefix is cached anyway |
 | `metadata`, `service_tier` | accepted, without effect |
 
-Refused: `document` blocks, citations, tools that Anthropic's service runs
+Refused: `document` blocks that are a PDF, at a URL or with citations (a text document is read, see
+[Documents](#documents)), citations, tools that Anthropic's service runs
 (`web_search_...`, `bash_...`) and their blocks, `mcp_servers`, `container`,
 `defer_loading: true`, images from a URL, and other edits of `context_management`.
 The usage has `input_tokens` (the prompt less what the prompt cache gave),
@@ -162,7 +163,7 @@ and `total_tokens`; the response carries `timings` as on the chat route.
 
 Refused: `previous_response_id`, `conversation`, `item_reference`, `prompt`
 templates, `top_logprobs`, `max_tool_calls`, tools that are not functions,
-`input_file`, `input_audio`, images by `file_id`, `text.verbosity`,
+`input_audio`, files and images by `file_id`, files by `file_url`, a PDF, `text.verbosity`,
 `reasoning.summary` `concise` and `detailed`, and the chat route's own fields
 (`messages`, `max_tokens`, `response_format`, `reasoning_effort`, `top_k`, ...).
 
@@ -286,6 +287,34 @@ dropped, and no EXIF orientation or color profile is applied, as in llama.cpp.
 An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
 a body. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
+
+## Documents
+
+A text document goes into the prompt where the part that carries it stands, as a block with the file's
+name before it and a line that ends it:
+
+```
+--- File: notes.txt ---
+the text of the file
+--- End of file ---
+```
+
+A blank line stands between the block and the text before and after it. It works with or without
+`--mmproj`.
+
+| Route | Form |
+| --- | --- |
+| chat | a part `{"type": "file", "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,..."}}` (OpenAI's part; the data may also be base64 alone) |
+| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
+| Responses | a part `{"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64,..."}` in a message of the user |
+
+What is read is text: a media type of `text/...`, or of a format that is text (JSON, XML, YAML, TOML,
+JavaScript, SQL and their `+json`, `+xml` and `+yaml` forms), or `application/octet-stream` or none when
+the bytes are UTF-8 without a zero byte. A byte order mark is dropped. Refused with a 400 that names the
+part: a **PDF** (by its media type, its name or its first bytes: it waits for a parser, so send the text of
+the document), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
+document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id (`file_id`),
+and a data URL that is not base64. The size is the body's (64 MiB) and the context's.
 
 ## Decisions
 

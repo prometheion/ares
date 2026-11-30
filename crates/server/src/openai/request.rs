@@ -1258,41 +1258,60 @@ fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
 }
 
 /// Flattens `content` to text and its images. It is a string, a list of
-/// typed parts (`text`, `image_url`), or `null` (an assistant message that
-/// only carries tool calls).
+/// typed parts (`text`, `image_url`, `file`), or `null` (an assistant message
+/// that only carries tool calls).
 ///
-/// The text parts of a message without images are joined as they are. A
-/// message with images is joined as llama-server joins it: a line break between
-/// two text parts, none before or after an image, which stands at its place
-/// in the text.
+/// The text parts of a message without images or files are joined as they are.
+/// A message with images or files is joined as llama-server joins it: a line
+/// break between two text parts, none before or after an image, which stands
+/// at its place in the text. A file is a block of text at its place, with a
+/// blank line between it and the text before and after it
+/// ([`crate::documents`]).
 fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Image>), ApiError> {
     let at = format!("messages[{index}].content");
     match Fields(members).get("content") {
         None => Ok((String::new(), Vec::new())),
         Some(Json::String(text)) => Ok((text.clone(), Vec::new())),
         Some(Json::Array(parts)) => {
-            let has_images = parts
-                .iter()
-                .any(|part| part.get("type").and_then(Json::as_str) == Some("image_url"));
+            let has_images = parts.iter().any(|part| {
+                matches!(part.get("type").and_then(Json::as_str), Some("image_url" | "file"))
+            });
             let mut text = String::new();
             let mut images: Vec<Image> = Vec::new();
             let mut after_image = false;
+            let mut after_file = false;
             for (j, part) in parts.iter().enumerate() {
                 let kind = part.get("type").and_then(Json::as_str);
                 part_members(&format!("{at}[{j}]"), part, kind)?;
                 match (kind, part.get("text").and_then(Json::as_str)) {
                     (Some("text"), Some(piece)) => {
-                        if has_images && !after_image && (!text.is_empty() || !images.is_empty()) {
+                        if after_file {
+                            text.push_str("\n\n");
+                        } else if has_images
+                            && !after_image
+                            && (!text.is_empty() || !images.is_empty())
+                        {
                             text.push('\n');
                         }
                         text.push_str(piece);
                         after_image = false;
+                        after_file = false;
                     }
                     (Some("text"), None) => {
                         return Err(ApiError::invalid_param(
                             format!("{at}[{j}]"),
                             format!("{at}[{j}] is a text part without a 'text' string"),
                         ));
+                    }
+                    (Some("file"), _) => {
+                        let place = format!("{at}[{j}].file");
+                        let document = file_part(&place, part.get("file"))?;
+                        crate::documents::push_block(
+                            &mut text,
+                            &crate::documents::block(&document),
+                        );
+                        after_image = false;
+                        after_file = true;
                     }
                     (Some("image_url"), _) => {
                         let place = format!("{at}[{j}].image_url");
@@ -1316,13 +1335,14 @@ fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Imag
                         };
                         images.push(crate::images::from_url(&place, url)?.at(text.len()));
                         after_image = true;
+                        after_file = false;
                     }
                     (other, _) => {
                         return Err(ApiError::invalid_param(
                             format!("{at}[{j}]"),
                             format!(
                                 "{at}[{j}]: content parts of type '{}' are not supported, \
-                                 only 'text' and 'image_url' parts are",
+                                 only 'text', 'image_url' and 'file' parts are",
                                 other.unwrap_or("(none)")
                             ),
                         ));
@@ -1338,6 +1358,32 @@ fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Imag
     }
 }
 
+/// The document of a `file` part: OpenAI's `{"filename", "file_data"}`, the
+/// data a data URL or base64. A file kept by the server (`file_id`) is not
+/// there to read.
+fn file_part(at: &str, file: Option<&Json>) -> Result<crate::documents::Document, ApiError> {
+    let Some(Json::Object(members)) = file else {
+        return Err(ApiError::invalid_param(
+            at,
+            format!("{at} must be an object with a 'file_data'"),
+        ));
+    };
+    only(at, at, members, &["filename", "file_data", "file_id"], unread)?;
+    let fields = Fields(members);
+    if fields.get("file_id").is_some() {
+        return Err(ApiError::invalid_param(
+            format!("{at}.file_id"),
+            format!(
+                "{at}.file_id: files are not kept by this server; send the file as 'file_data'"
+            ),
+        ));
+    }
+    let data = fields.string("file_data")?.ok_or_else(|| {
+        ApiError::invalid_param(format!("{at}.file_data"), format!("{at}.file_data is required"))
+    })?;
+    crate::documents::read(at, fields.string("filename")?, data)
+}
+
 /// Refuses a member of a part (of the type `kind`) that the server does not
 /// read; the cache markers are checked and change nothing.
 fn part_members(at: &str, part: &Json, kind: Option<&str>) -> Result<(), ApiError> {
@@ -1345,6 +1391,7 @@ fn part_members(at: &str, part: &Json, kind: Option<&str>) -> Result<(), ApiErro
     let names: &[&str] = match kind {
         Some("text") => &["type", "text", "cache_control", "prompt_cache_breakpoint"],
         Some("image_url") => &["type", "image_url", "cache_control", "prompt_cache_breakpoint"],
+        Some("file") => &["type", "file", "cache_control", "prompt_cache_breakpoint"],
         // Refused by its type.
         _ => return Ok(()),
     };

@@ -733,7 +733,9 @@ Pieces of real work, days each, in the order of work where the owner placed them
 Image input (F11) is built, pieces 0 to 8 (2026-11-15 to 2026-11-22; [`dev/history.md`](dev/history.md)); what
 is left of it to speed up is in "Store of levers".
 - [ ] Fetching remote image URLs (backlog; refused with a 400 today).
-- [ ] Documents as input (PDF, text), as Basalt takes them next to images; video stays backlog.
+- [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
+      `docs/user/api.md`, "Documents"). Open: PDF, which waits for the owner's choice of a parser (a PDF is refused by
+      name until then); video stays backlog.
 - [ ] Audio, video and Gemma 4 are backlog: none of them blocks the first release (the owner,
       2026-11-16).
 
