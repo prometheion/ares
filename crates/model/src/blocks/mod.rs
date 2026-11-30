@@ -37,6 +37,7 @@
 pub(crate) mod arena;
 pub mod far;
 pub(crate) mod forms;
+pub(crate) mod graphs;
 pub(crate) mod head;
 pub(crate) mod kv;
 pub(crate) mod mtp;

@@ -84,8 +84,7 @@ mod unicode;
 mod unicode_table;
 mod vocab;
 
-pub use chat::{ChatError, ChatOptions, ChatTemplate, Message, Tool, ToolCall};
+pub use chat::{ChatError, ChatOptions, ChatTemplate, Message};
 pub use error::{Error, Result};
-pub use json::{Json, JsonError};
 pub use tokenizer::{EncodeOptions, TokenKind, Tokenizer};
 pub use vocab::SpecialTokens;

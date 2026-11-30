@@ -9,11 +9,11 @@
 
 use std::path::PathBuf;
 
-use ares_api::{ChatFormat, Json as Request, Message, Prompt, Role};
+use ares_api::{ChatFormat, Json, Message, Prompt, Role};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
 use ares_runtime::Model;
-use ares_tokenizer::{ChatOptions, EncodeOptions, Json, Tokenizer};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Tokenizer};
 
 fn path() -> Option<PathBuf> {
     match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
@@ -40,8 +40,8 @@ fn conversation(reasoning: Option<&str>) -> Vec<Message> {
     vec![Message::new(Role::User, "What is 2 + 2?"), reply]
 }
 
-fn prompt(messages: Vec<Message>, variables: Vec<(String, Request)>) -> Prompt {
-    Prompt::Chat { messages, tools: None, variables, continue_final: false }
+fn prompt(messages: Vec<Message>, variables: Vec<(String, Json)>) -> Prompt {
+    Prompt::Chat { messages, tools: Vec::new(), variables, continue_final: false }
 }
 
 /// The tokens of the same text with `text`'s own tokenizer.
@@ -90,7 +90,7 @@ fn the_variables_of_a_request_win_over_the_ones_the_server_started_with() {
     let open = "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>\n";
     // The server's variable, then the request's.
     assert_eq!(qwen.encode(&prompt(messages(), Vec::new())).unwrap(), tokens(&path, closed));
-    let thinking = vec![("enable_thinking".to_owned(), Request::Bool(true))];
+    let thinking = vec![("enable_thinking".to_owned(), Json::Bool(true))];
     assert_eq!(qwen.encode(&prompt(messages(), thinking)).unwrap(), tokens(&path, open));
     // A request that does not mention it leaves the server's value alone, and
     // the options of the model are the same for the next one.

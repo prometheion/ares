@@ -1,0 +1,60 @@
+//! What the test binaries share: which devices they open, and the switches that run the kernels
+//! in the shapes of other devices on the cards there are.
+//!
+//! - `ARES_TEST_VULKAN_DEVICE=<text>`: only the devices whose name holds `text` (any case),
+//!   for example `llvmpipe` for Mesa's CPU device (lavapipe).
+//! - `ARES_TEST_VULKAN_SUBGROUP=<n>`: every pipeline requires subgroups of `n` invocations
+//!   ([`crate::require_subgroup_size`]); a device that cannot run them is skipped by name.
+//! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
+
+use crate::error::{Error, Result};
+
+/// The ordinals of the devices a test binary opens, after it applied the switches above. Call
+/// it before anything else of the crate. Prints why a device is left out; the list is empty
+/// when the switches leave none (the tests then skip), and an error when the loader reports
+/// no device at all.
+pub fn test_devices() -> Result<Vec<u32>> {
+    let subgroup = match std::env::var("ARES_TEST_VULKAN_SUBGROUP") {
+        Ok(text) => Some(text.parse::<u32>().map_err(|_| {
+            Error::invalid("ARES_TEST_VULKAN_SUBGROUP", format!("{text} is not a number"))
+        })?),
+        Err(_) => None,
+    };
+    // The switches act on the description of the devices, which is made once: the first call
+    // applies them, a later one finds them applied.
+    static APPLIED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    {
+        let mut applied = crate::device::lock(&APPLIED);
+        if !*applied {
+            if let Some(n) = subgroup {
+                crate::require_subgroup_size(n)?;
+            }
+            if std::env::var_os("ARES_TEST_VULKAN_PLAIN").is_some() {
+                crate::without_cooperative_matrices()?;
+            }
+            *applied = true;
+        }
+    }
+    let wanted = std::env::var("ARES_TEST_VULKAN_DEVICE").ok().map(|t| t.to_lowercase());
+    let all = crate::devices()?;
+    if all.is_empty() {
+        return Err(Error::invalid("test devices", "the Vulkan loader reports no device"));
+    }
+    let mut ordinals = Vec::new();
+    for info in all {
+        if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
+            continue;
+        }
+        if let Some(n) = subgroup
+            && info.subgroup_size != n
+        {
+            eprintln!(
+                "skipped on {}: it cannot run subgroups of {n} invocations (its own: {})",
+                info.name, info.subgroup_size
+            );
+            continue;
+        }
+        ordinals.push(info.ordinal);
+    }
+    Ok(ordinals)
+}

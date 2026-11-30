@@ -182,6 +182,15 @@ pub struct EngineStats {
     /// What the prompt cache did on SSD.
     #[serde(default)]
     pub ssd: SsdStats,
+    /// Pieces of steps the devices ran as CUDA graphs, the ones of them that needed an
+    /// instance of their own (the rest updated one they kept), and the instantiations that
+    /// failed at the first try; summed over the devices.
+    #[serde(default)]
+    pub graph_pieces: u64,
+    #[serde(default)]
+    pub graph_instances: u64,
+    #[serde(default)]
+    pub graph_failures: u64,
 }
 
 impl EngineStats {

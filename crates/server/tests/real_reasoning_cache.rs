@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ares_api::{ChatFormat, EngineError, ModelCard, Prompt, Role};
+use ares_api::{ChatFormat, EngineError, Json, ModelCard, Prompt, Role};
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
 use ares_model::chat;
@@ -38,7 +38,7 @@ use ares_runtime::{
 };
 use ares_sampler::SampleParams;
 use ares_state::PageLayout;
-use ares_tokenizer::{ChatOptions, ChatTemplate, EncodeOptions, Json, Message, Tokenizer};
+use ares_tokenizer::{ChatOptions, ChatTemplate, EncodeOptions, Message, Tokenizer};
 use axum::Router;
 use serde_json::{Value, json};
 

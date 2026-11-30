@@ -42,6 +42,10 @@ const VALUES: &[(&str, [&str; 3])] = &[
     ("--seed", ["42", "7", "0"]),
     ("--reasoning-budget-tokens", ["1024", "256", "0"]),
     ("--reasoning-budget-message", ["Time is up.", "Enough, then.", ""]),
+    ("--reasoning-loop-tokens", ["512", "2048", "0"]),
+    ("--reasoning-loop-period", ["64", "100", "256"]),
+    ("--reasoning-loop-passages", ["0.25", "0.5", "0.0"]),
+    ("--repeat-run-tokens", ["256", "8", "0"]),
 ];
 
 fn setting(flag: &str) -> &'static Setting {
@@ -78,7 +82,12 @@ fn request(members: Value) -> request::Parsed {
 }
 
 fn shown(setting: &Setting, sampling: &Sampling) -> Option<Value> {
-    (setting.show)(sampling)
+    (setting.show)(sampling).map(|value| serde_json::to_value(value).unwrap())
+}
+
+/// The fields of `defaults`, read back as the wire has them.
+fn fields(defaults: &Defaults) -> Value {
+    serde_json::to_value(defaults.fields()).unwrap()
 }
 
 #[test]
@@ -111,11 +120,11 @@ fn an_option_sets_the_default_of_its_field_and_of_no_other() {
             let expected = in_a_request(flag, value);
             assert_eq!(shown(setting, &defaults.sampling), Some(expected.clone()), "{flag}");
             // What the listing says is what a request would write.
-            assert_eq!(defaults.fields(), json!({ setting.field: expected }), "{flag} {value}");
+            assert_eq!(fields(&defaults), json!({ setting.field: expected }), "{flag} {value}");
             assert_eq!(defaults.sampling.validate(), Ok(()), "{flag} {value}");
         }
     }
-    assert_eq!(Defaults::default().fields(), json!({}));
+    assert_eq!(fields(&Defaults::default()), json!({}));
 }
 
 #[test]
@@ -374,14 +383,14 @@ fn the_listing_and_the_log_name_the_defaults_as_a_request_writes_them() {
         ("--max-tokens", "96000"),
     ]);
     assert_eq!(
-        defaults.fields(),
+        fields(&defaults),
         json!({
             "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
             "presence_penalty": 0.0, "repeat_penalty": 1.0, "max_tokens": 96000
         })
     );
     // Written as the number that was set, not as its nearest f32 in 17 digits.
-    assert_eq!(defaults.fields()["top_p"].to_string(), "0.95");
+    assert_eq!(fields(&defaults)["top_p"].to_string(), "0.95");
     assert_eq!(
         defaults.to_string(),
         "a field a request leaves out: temperature=1.0 top_k=20 top_p=0.95 min_p=0.0 \
@@ -391,12 +400,62 @@ fn the_listing_and_the_log_name_the_defaults_as_a_request_writes_them() {
     assert_eq!(Defaults::default().to_string(), "a field a request leaves out is the engine's own");
     // A limit alone is also what a request gets that names none.
     let limited = with(&[("--max-tokens-limit", "4096"), ("--samplers", "top_k,temp")]);
-    assert_eq!(limited.fields(), json!({"samplers": ["top_k", "temperature"], "max_tokens": 4096}));
+    assert_eq!(fields(&limited), json!({"samplers": ["top_k", "temperature"], "max_tokens": 4096}));
     assert_eq!(
         limited.to_string(),
         "a field a request leaves out: samplers=[\"top_k\",\"temperature\"] max_tokens=4096; \
          no reply is longer than 4096 tokens"
     );
     let only_limit = with(&[("--max-tokens", "100"), ("--max-tokens-limit", "200")]);
-    assert_eq!(only_limit.fields(), json!({"max_tokens": 100}));
+    assert_eq!(fields(&only_limit), json!({"max_tokens": 100}));
+}
+
+#[test]
+fn the_thresholds_of_the_loop_guard_are_options_that_must_hold_together() {
+    // Each alone is judged against the other's built-in value when the pair is
+    // checked, not when one is read: a short stretch and its short cycle may be
+    // given in either order.
+    assert_eq!(
+        with(&[("--reasoning-loop-tokens", "100")]).check().unwrap_err().flags,
+        ["--reasoning-loop-tokens", "--reasoning-loop-period"]
+    );
+    assert_eq!(
+        with(&[("--reasoning-loop-tokens", "100"), ("--reasoning-loop-period", "50")]).check(),
+        Ok(())
+    );
+    assert_eq!(
+        with(&[("--reasoning-loop-period", "50"), ("--reasoning-loop-tokens", "100")]).check(),
+        Ok(())
+    );
+    // Off, any period is the range's.
+    assert_eq!(
+        with(&[("--reasoning-loop-tokens", "0"), ("--reasoning-loop-period", "9")]).check(),
+        Ok(())
+    );
+    assert_eq!(
+        with(&[("--reasoning-loop-period", "1024")]).check().unwrap_err().flags[0],
+        "--reasoning-loop-tokens"
+    );
+    // A period or a share out of its range is refused where it is read.
+    let mut model = ModelOptions::default();
+    for (flag, value) in [
+        ("--reasoning-loop-period", "0"),
+        ("--reasoning-loop-period", "1025"),
+        ("--reasoning-loop-passages", "1.5"),
+        ("--reasoning-loop-passages", "-0.1"),
+        ("--reasoning-loop-tokens", "many"),
+        ("--repeat-run-tokens", "-1"),
+    ] {
+        assert!(options::set(&mut model, flag, value).is_err(), "{flag} {value}");
+    }
+    // What a request names holds, and the model's default fills what it leaves out.
+    let defaults = with(&[("--reasoning-loop-tokens", "2048"), ("--reasoning-loop-period", "128")]);
+    let mut parsed = request(json!({"reasoning_loop_period": 256}));
+    defaults.apply(&mut parsed);
+    let sampling = &parsed.request.sampling;
+    assert_eq!(
+        (sampling.reasoning_loop_tokens, sampling.reasoning_loop_period),
+        (Some(2048), Some(256))
+    );
+    assert_eq!(sampling.loop_limits().unwrap().thinking_period, 256);
 }

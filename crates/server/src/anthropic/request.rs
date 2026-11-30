@@ -11,7 +11,7 @@ use ares_api::Json;
 
 use super::edits::{Edit, Keep, ToolUses, Trigger, Turns};
 use crate::chat_body::{
-    self, Chat, Purpose, cache_control, known, object, refuse, string, text_member,
+    self, Chat, Purpose, cache_control, known, object, optional_text, refuse, string, text_member,
 };
 use crate::error::ApiError;
 use crate::openai::request::{Fields, members, wrong_type};
@@ -180,7 +180,7 @@ fn text_block<'a>(at: &str, value: &'a Json) -> Result<&'a str, ApiError> {
 /// Why a block of a kind that is not served is refused.
 fn refuse_block(at: &str, kind: &str) -> ApiError {
     let why = match kind {
-        "document" => "documents cannot be read: input other than text and images is not built",
+        "document" => "a document stands in a turn of the user",
         "image" => "an image stands in a turn of the user or in the result of a tool",
         "server_tool_use"
         | "web_search_tool_result"
@@ -235,6 +235,117 @@ fn image_part(at: &str, value: &Json) -> Result<Json, ApiError> {
         ("type", string("image_url")),
         ("image_url", object(vec![("url", string(url))])),
     ]))
+}
+
+/// A `document` block as the part of a chat message the chat route reads
+/// (`file`): the text of a source of the type `text`, `base64` (with a media
+/// type of text) or `content` (text blocks). A document at a URL is not
+/// fetched, a PDF is not read yet, and citations are not served. The `title`
+/// is the file's name, and the `context` stands before the text.
+fn document_part(at: &str, value: &Json) -> Result<Json, ApiError> {
+    let known = ["type", "source", "title", "context", "citations", "cache_control"];
+    let fields = block(at, value, &known)?;
+    match fields.get("citations") {
+        None => {}
+        Some(Json::Object(members))
+            if members.iter().all(|(name, on)| name == "enabled" && *on == Json::Bool(false)) => {}
+        Some(_) => {
+            return Err(refuse(
+                format!("{at}.citations"),
+                format!("{at}.citations is not supported"),
+            ));
+        }
+    }
+    let at_source = format!("{at}.source");
+    let source = fields
+        .get("source")
+        .ok_or_else(|| refuse(at_source.clone(), format!("{at_source} is required")))?;
+    let (media, text) = match kind(&at_source, source)? {
+        "text" => {
+            let source = block(&at_source, source, &["type", "media_type", "data"])?;
+            let media = optional_text(&at_source, &source, "media_type")?.unwrap_or("text/plain");
+            (media.to_owned(), text_member(&at_source, &source, "data")?.to_owned())
+        }
+        "base64" => {
+            let source = block(&at_source, source, &["type", "media_type", "data"])?;
+            let media = text_member(&at_source, &source, "media_type")?.to_owned();
+            // The base64 goes on as it is; the document is read from it.
+            let data = text_member(&at_source, &source, "data")?;
+            let url = format!("data:{media};base64,{data}");
+            return document_in(at, &fields, &url);
+        }
+        "content" => {
+            let source = block(&at_source, source, &["type", "content"])?;
+            let text = match source.get("content") {
+                Some(Json::String(text)) => text.clone(),
+                Some(Json::Array(blocks)) => {
+                    let mut whole = None;
+                    for (k, value) in blocks.iter().enumerate() {
+                        let at = format!("{at_source}.content[{k}]");
+                        match kind(&at, value)? {
+                            "text" => join(&mut whole, text_block(&at, value)?),
+                            other => {
+                                return Err(refuse(
+                                    at.clone(),
+                                    format!(
+                                        "{at}: a block of the type '{other}' in a document is \
+                                         not read: only text is"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    whole.unwrap_or_default()
+                }
+                _ => {
+                    return Err(refuse(
+                        format!("{at_source}.content"),
+                        format!("{at_source}.content must be a string or text blocks"),
+                    ));
+                }
+            };
+            ("text/plain".to_owned(), text)
+        }
+        "url" => {
+            return Err(refuse(
+                at_source.clone(),
+                format!(
+                    "{at_source}: documents are not fetched from URLs; send the document itself \
+                     (a source of the type 'text' or 'base64')"
+                ),
+            ));
+        }
+        other => {
+            return Err(refuse(
+                at_source.clone(),
+                format!("{at_source}: a source of the type '{other}' is not read"),
+            ));
+        }
+    };
+    let mut url = format!("data:{media};base64,");
+    crate::base64::encode(text.as_bytes(), &mut url);
+    document_in(at, &fields, &url)
+}
+
+/// The chat part of the document whose data is `url`, with the title and
+/// context of the block.
+fn document_in(at: &str, fields: &Fields<'_>, url: &str) -> Result<Json, ApiError> {
+    let url = match optional_text(at, fields, "context")?.filter(|context| !context.is_empty()) {
+        None => url.to_owned(),
+        Some(context) => {
+            // The context stands before the text: read the document, put the
+            // context in front of its text and write it as data again.
+            let document = crate::documents::read(&format!("{at}.source"), None, url)?;
+            let mut with = "data:text/plain;base64,".to_owned();
+            crate::base64::encode(format!("{context}\n\n{}", document.text).as_bytes(), &mut with);
+            with
+        }
+    };
+    let mut file = vec![("file_data", string(url))];
+    if let Some(title) = optional_text(at, fields, "title")?.filter(|title| !title.is_empty()) {
+        file.insert(0, ("filename", string(title)));
+    }
+    Ok(object(vec![("type", string("file")), ("file", object(file))]))
 }
 
 /// The parts of a message with images, as the chat route reads them: every
@@ -592,13 +703,17 @@ fn user(at: &str, content: &Json, chat: &mut Vec<Json>) -> Result<(), ApiError> 
                     parts.push(text_part(piece));
                 }
             }
-            "image" => {
+            "image" | "document" => {
                 if parts.is_empty()
                     && let Some(before) = text.take()
                 {
                     parts.push(text_part(&before));
                 }
-                parts.push(image_part(&at, value)?);
+                parts.push(if kind(&at, value)? == "image" {
+                    image_part(&at, value)?
+                } else {
+                    document_part(&at, value)?
+                });
             }
             "tool_result" => {
                 flush(&mut text, &mut parts, chat);

@@ -1,11 +1,13 @@
 # Options
 
-`ares --help` prints the same list. There are three ways to start the server:
+`ares --help` prints the same list. There are three ways to start the server, and
+one to check the machine instead:
 
 ```sh
 ares --model <PATH> [OPTIONS]          # one model
 ares --models-preset <FILE> [OPTIONS]  # several models from a preset file
 ares --config <FILE> [OPTIONS]         # options from a file (which names the model)
+ares --self-check <quick|full> [...]   # check the machine instead (see self-check.md)
 ```
 
 How an option is written:
@@ -172,6 +174,10 @@ engine's own: without options a reply is greedy.
 | `--seed <N>` | The seed of a request that names none, which then draws the same for the same prompt; a request asks for a draw of its own with `seed: -1` | a whole number from 0 | a new seed for every request |
 | `--reasoning-budget-tokens <N>` | The most tokens the thinking of a reply may take; then the budget's message and the end of the thinking are written, and the answer follows | a number of tokens | none: no budget |
 | `--reasoning-budget-message <TEXT>` | What is written before the end of the thinking when its budget is spent | text | none |
+| `--reasoning-loop-tokens <N>` | The guard against a loop in the thinking: the thinking is ended (as a spent budget ends it) when its last N tokens go round one cycle | a number of tokens, at least twice `--reasoning-loop-period`; `0` looks for no loop | `512` |
+| `--reasoning-loop-period <N>` | The longest cycle, in tokens, that counts as such a loop | 1 to 1024 | `64` |
+| `--reasoning-loop-passages <SHARE>` | Also look for whole passages that come again in the thinking, whatever the length of their cycle: it is ended when this share of its last 1024 tokens lies inside passages of 16 tokens that it has three times or more, checked every 256 tokens once the thinking is 1024 tokens long. It can take repeated code or a table for a loop, so it is not on unless asked for | 0 to 1; `0` does not look | `0` (off) |
+| `--repeat-run-tokens <N>` | One token this many times in a row ends a reply as a limit of tokens does (in the answer of a model that thinks) | a number of tokens; `0` looks for none | `256` |
 
 ## The length of a reply
 
@@ -192,9 +198,22 @@ All three are server options.
 
 The log level is the `RUST_LOG` environment variable (default `info`).
 
+## The self-check
+
+`ares --self-check <quick|full>` checks the machine instead of serving and
+writes a report ([self-check.md](self-check.md)). These three options are for
+the command line only.
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
+| `--self-check-models <LIST>` | Directories and model files to find the models in, separated by commas. Only with `--self-check`. | the current directory |
+| `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
+
 ## The environment
 
-Every option except `--config`, `--help` and `--version` is also an environment variable:
+Every option except `--config`, `--help`, `--version` and the three of the
+self-check is also an environment variable:
 `ARES_`, then the option's name without its leading dashes, with every dash
 turned into an underscore, in capitals.
 
@@ -225,7 +244,8 @@ reader as the preset file, without sections.
 | an empty line | nothing |
 
 - A key stands once, except `chat-var`.
-- Server options and `models-preset` may stand here; `config`, `help` and `version` may not.
+- Server options and `models-preset` may stand here; `config`, `help`, `version` and the
+  options of the self-check may not.
 - `[section]` lines are an error: several models go in a preset file.
 - An unknown key or a wrong value is an error that names the file and the line.
 - Paths are taken as written: `~` is not expanded, and a relative path starts at

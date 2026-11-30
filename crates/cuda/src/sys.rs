@@ -20,6 +20,18 @@ pub(crate) type CUmodule = *mut c_void;
 pub(crate) type CUfunction = *mut c_void;
 pub(crate) type CUstream = *mut c_void;
 pub(crate) type CUevent = *mut c_void;
+pub(crate) type CUgraph = *mut c_void;
+pub(crate) type CUgraphExec = *mut c_void;
+pub(crate) type CUgraphNode = *mut c_void;
+
+/// `CUgraphExecUpdateResultInfo`: why an update of a graph's instance failed.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct CUgraphExecUpdateResultInfo {
+    pub result: c_int,
+    pub error_node: CUgraphNode,
+    pub error_from_node: CUgraphNode,
+}
 
 pub(crate) type CUmemGenericAllocationHandle = u64;
 
@@ -59,6 +71,7 @@ pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub(crate) const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
 pub(crate) const CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE: CUresult = 708;
+pub(crate) const CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE: CUresult = 910;
 
 pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_PCI_BUS_ID: c_int = 33;
@@ -85,6 +98,11 @@ pub(crate) const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 2;
 pub(crate) const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 8;
 pub(crate) const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub(crate) const CU_EVENT_DISABLE_TIMING: c_uint = 2;
+/// `CU_STREAM_CAPTURE_MODE_RELAXED`: a capture that forbids no call of other code.
+pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
+/// `CU_EVENT_RECORD_EXTERNAL`: a record inside a capture that records the event itself when
+/// the graph runs, for the host and for streams outside the graph.
+pub(crate) const CU_EVENT_RECORD_EXTERNAL: c_uint = 1;
 
 macro_rules! driver_api {
     ($( fn $name:ident = $symbol:literal ( $($arg:ty),* ); )*) => {
@@ -200,7 +218,20 @@ driver_api! {
     fn event_create = "cuEventCreate"(*mut CUevent, c_uint);
     fn event_destroy = "cuEventDestroy_v2"(CUevent);
     fn event_record = "cuEventRecord"(CUevent, CUstream);
+    fn event_record_with_flags = "cuEventRecordWithFlags"(CUevent, CUstream, c_uint);
     fn event_query = "cuEventQuery"(CUevent);
     fn event_synchronize = "cuEventSynchronize"(CUevent);
     fn event_elapsed_time = "cuEventElapsedTime_v2"(*mut f32, CUevent, CUevent);
+
+    fn stream_begin_capture = "cuStreamBeginCapture_v2"(CUstream, c_int);
+    fn stream_end_capture = "cuStreamEndCapture"(CUstream, *mut CUgraph);
+    fn graph_get_nodes = "cuGraphGetNodes"(CUgraph, *mut CUgraphNode, *mut usize);
+    fn graph_destroy = "cuGraphDestroy"(CUgraph);
+    fn graph_instantiate = "cuGraphInstantiateWithFlags"(*mut CUgraphExec, CUgraph, u64);
+    fn graph_exec_update = "cuGraphExecUpdate_v2"(
+        CUgraphExec, CUgraph, *mut CUgraphExecUpdateResultInfo
+    );
+    fn graph_upload = "cuGraphUpload"(CUgraphExec, CUstream);
+    fn graph_launch = "cuGraphLaunch"(CUgraphExec, CUstream);
+    fn graph_exec_destroy = "cuGraphExecDestroy"(CUgraphExec);
 }

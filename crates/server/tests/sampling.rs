@@ -79,6 +79,10 @@ async fn the_names_other_servers_use_are_understood() {
         received(COMPLETIONS, &completion_body(json!({"repetition_penalty": 1.2, "typical": 0.9})))
             .await;
     assert_eq!((r.sampling.repeat_penalty, r.sampling.typical_p), (Some(1.2), Some(0.9)));
+    // llama.cpp's web UI writes typical sampling `typ_p` (llama.cpp's own server
+    // reads `typical_p` and ignores that, so it never did anything there).
+    let ui = received(CHAT, &chat_body(json!({"typ_p": 0.7}))).await;
+    assert_eq!(ui.sampling.typical_p, Some(0.7));
     // Two names for one value must agree.
     let same = received(
         COMPLETIONS,
@@ -375,6 +379,7 @@ async fn two_names_of_one_parameter_must_agree() {
         ),
         (CHAT, json!({"n": 2, "n_cmpl": 2}), json!({"n_cmpl": 3}), "n_cmpl"),
         (CHAT, json!({"typical_p": 0.5, "typical": 0.5}), json!({"typical": 0.6}), "typical"),
+        (CHAT, json!({"typical_p": 0.5, "typ_p": 0.5}), json!({"typ_p": 0.6}), "typ_p"),
         (
             CHAT,
             json!({"repeat_penalty": 1.1, "repetition_penalty": 1.1}),

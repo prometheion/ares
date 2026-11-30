@@ -14,7 +14,7 @@
 
 use ares_api::ChatFormat;
 use ares_gguf::Gguf;
-use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer, ToolCall};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
 use super::*;
 use crate::reasoning::Splitter;
@@ -43,15 +43,15 @@ struct Rig {
 impl Rig {
     fn options(&self) -> ChatOptions {
         // The server's default: the thinking of earlier turns stays in the prompt.
-        let preserve = ("preserve_reasoning".to_owned(), ares_tokenizer::Json::Bool(true));
+        let preserve = ("preserve_reasoning".to_owned(), ares_api::Json::Bool(true));
         ChatOptions { variables: vec![preserve], ..ChatOptions::default() }
     }
 
     fn render(&self, messages: &[Message]) -> String {
-        let weather = ares_tokenizer::Tool {
+        let weather = ares_api::Tool {
             name: "get_weather".into(),
             description: "The weather of a city.".into(),
-            parameters: ares_tokenizer::Json::parse(SCHEMA).unwrap(),
+            parameters: serde_json::from_str(SCHEMA).unwrap(),
         };
         self.tokenizer
             .render_chat(messages, &[weather], &self.options())
@@ -68,10 +68,10 @@ impl Rig {
     fn sorted(&self, format: &ChatFormat, generated: &[u32]) -> Sorted {
         let thinking = format.thinking.as_ref().expect("the template thinks");
         let tools = [Tool {
-            name: "get_weather".into(),
-            parameters: Some(serde_json::from_str(SCHEMA).unwrap()),
+            parameters: serde_json::from_str(SCHEMA).unwrap(),
+            ..Tool::new("get_weather")
         }];
-        let calls = splitter(format.tools.clone().unwrap(), &tools, ares_api::RequestId(1));
+        let calls = splitter(format.tools.clone().unwrap(), &tools, true, ares_api::RequestId(1));
         let mut sorter =
             Sorter::new(Splitter::extracting(thinking, &thinking.prompt_on), Some(calls));
         let mut pieces = Vec::new();
@@ -156,10 +156,10 @@ fn a_call_opened_inside_the_thinking_goes_back_as_the_template_writes_a_call_aft
             // The client sends the reply back with the result of the call.
             let mut reply = Message::new("assistant", content);
             reply.reasoning_content = reasoning;
-            reply.tool_calls = vec![ToolCall {
+            reply.tool_calls = vec![ares_api::ToolCall {
                 id: Some("call_1".into()),
                 name: calls[0].0.clone(),
-                arguments: calls[0].1.clone(),
+                arguments: serde_json::from_str(&calls[0].1).unwrap(),
             }];
             let mut result = Message::new("tool", "12 degrees");
             result.tool_call_id = "call_1".into();

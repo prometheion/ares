@@ -1,4 +1,4 @@
-# The APIs: request defaults, thinking, tools, Messages, Responses
+# The APIs: request defaults, thinking, JSON values, tools, Messages, Responses
 
 **The defaults of a model's requests.** A model has its own value for every
 sampling field a request can leave out, and its own limits for the length of
@@ -152,7 +152,27 @@ the thinking going round one cycle of at most 64 tokens end the thinking the
 same way (the answer follows), and in the answer one token 256 times in a row
 ends the reply as a limit would (`length`; Strata's guard against a model that
 writes one token for ever, issue 606 there). A cycle of several tokens is not
-cut in an answer: a matrix of zeros is one. The real-model test is
+cut in an answer: a matrix of zeros is one. The three numbers are the request's
+(`Sampling::loop_limits`: `reasoning_loop_tokens`, `reasoning_loop_period`,
+`repeat_run_tokens`, with the model's options as the defaults of a request that
+names none and 512, 64 and 256 where neither does; 0 switches a check off; the
+pair of the first two is judged where the request and the defaults have come
+together, the model's options at start). A look for passages that come again is
+opt-in (`reasoning_loop_passages`, a share): every 256 tokens of thinking, from
+1024 on, the guard hashes every run of 16 tokens of the thinking's last 16384
+(`repeated_share`), and when the share of the last 1024 tokens that lies in
+runs that stand three times or more reaches the request's, the thinking ends.
+It is Strata's opt-in check of #728 in the idea (whole passages that come
+again, which a cycle's period does not see) and not in the code: Strata counts
+12-word passages in the text, here a passage is tokens, so that the check is
+the same however the text is cut, and it is evaluated at fixed token counts, so
+that drafts and the number of tokens a step took change nothing (the guard
+keeps the reply's tokens as its log, and a state that runs over drafts rewrites
+the log's end). It can end a thinking that quotes itself on purpose, which is
+why it is not on by default and why the share is a number to set. The tests are
+in `guard.rs` (synthetic cycles: a cycle of 100 and of 200 tokens, a cycle with
+a word changed each round, text that does not repeat, the same answers for
+drafts and for a reply) and in `ares-api`'s `sampling.rs`. The real-model test is
 `real_messages`, `a_budget_ends_the_thinking_and_the_answer_follows` (the chat
 and the Messages route, the budget and `display: "omitted"`): with the 0.8B on
 the test machine (2026-11-22) a budget of 24 tokens gave 26 tokens of thinking
@@ -244,6 +264,38 @@ tokens per second for German, English and code through HTTP, which is what
 the same model gives without HTTP; the first token after 76 to 121 ms; two
 requests at once at 63 tokens per second each.
 
+**JSON values.** A JSON value on its way through Ares is one type,
+`ares_api::Json`: the body of a request as the server reads it, the schemas of
+tools and the arguments of calls, the variables of a template and the
+template's view of them, the grammar of calls and the reader of the calls in a
+reply (`ares_grammar::calls`, `tools/split.rs`), and the bodies the server
+writes that have no type of their own (`/props`, `/v1/models`, `/tokenize`,
+the probabilities of tokens). `ares-api` has no JSON library: text becomes a
+value and a value text through `serde`, with `serde_json` in the server and
+the grammar; `serde_json::Value` is left where the grammar engine takes a
+schema, and in the tests, which write and read the wire with it as a reader
+of their own.
+
+- *Integers above `i64::MAX`*, decided once (`crates/api/src/json.rs`): an
+  integer is exact from `i64::MIN` to `u64::MAX`, `Json::Int` up to
+  `i64::MAX` and `Json::Uint` above it, so it has one representation; every
+  other number is the nearest float (a fraction or an exponent, an integer
+  outside that range, and `-0`). That is how `serde_json` reads numbers, and
+  it holds on every path: such an integer in a tool's schema, in the arguments
+  of an earlier call or in `chat_template_kwargs` is the same integer in the
+  prompt, in the grammar of calls and in an answer. llama.cpp's templates see an integer above
+  `i64::MAX` wrapped to a negative number; Ares does not copy that.
+- *Objects* keep the order of the text, which is the order a template shows a
+  tool's properties in, and hold a key once: a repeated key keeps the place of
+  its first appearance and the value of its last, as Python's `json`,
+  JavaScript and `serde_json` read it. A body of many keys is read in time
+  proportional to its length.
+- *Tools and calls are typed*: `ares_api::Tool` (the name, the description and
+  the schema, all a template sees of a tool) and `ares_api::ToolCall` (the id,
+  the name and the arguments as an object). The front end reads them once, the
+  arguments of an earlier call from their JSON text included, and the template
+  gets them as they are.
+
 **Tool calls.** A chat request can bring `tools`. The chat template writes
 them into the prompt, and the model calls one by writing the call into its
 reply in the form the template writes the calls of earlier turns. That form is
@@ -285,8 +337,21 @@ for its references); a value that can only be a string is text up to the closing
 tag, or one of the strings of its `enum` or `const`; a value that may be either
 is text up to the closing tag. A call may be followed by white space and, when
 several calls are allowed, by another call; then the reply ends. That holds
-whether a tool says `strict` or not. A string is written raw, so the
-`pattern`, `minLength`, `maxLength` and `format` of a string are not enforced.
+whether a tool says `strict` or not. A string is written raw, and a value that
+can only be a string follows the rules of its schema all the same
+(`crates/grammar/src/strings.rs`): its `pattern` as JSON Schema reads one (found
+anywhere in the value unless `^` or `$` anchor it, also from inside a group or
+an alternation at the pattern's edge, as the engine's JSON compiler reads a
+pattern; `\d` and `\w` of ASCII), its `format` by the expressions the engine's
+JSON compiler holds a quoted string to (taken over from llguidance), and its
+`minLength` and `maxLength` in characters; a lexeme of those rules that holds no
+closing tag, so the value still ends at the first one. A rule that makes no
+sense (a `minLength` above the `maxLength`, a pattern that is no regular
+expression, or one with an anchor away from its edges or a word boundary, which
+the JSON compiler refuses as well) refuses the request with a 400; a format the
+engine does not know is left out, as llama-server's reading of schemas leaves
+it. A value that may be a string or something else is text up to
+the closing tag, without its string's rules.
 
 | `tool_choice` | The reply |
 | --- | --- |
@@ -359,6 +424,28 @@ string) and has a call. Assistant messages with `tool_calls` and messages of
 the role `tool` are checked (a name, arguments that are a JSON object) and
 handed to the template, which writes them into the prompt.
 
+*A call that drifted from the format* (row T05 of
+[`../studies/feature-checklist.md`](../studies/feature-checklist.md)). Where no
+rule binds the reply (with `auto`, before the marker), a model may leave the
+marker out and write `<function=NAME>` and its arguments at once, as Qwen's
+models now and then do; llama-server takes such text as a call for
+Qwen3-Coder (`common/parsers/qwen3-coder.cpp`). `CallSplitter` reads it back as
+a call (`tools/recover.rs`) when the name is a tool of the request and the rest
+is that tool's call apart from slips: the white space of the format and the tag
+that closes the marker may be missing, and the end of the reply may cut the tags
+that close the last value and the call; each argument is a property of the
+tool's schema, once, the required ones all there, and is typed by the schema as
+in a call in the format; a value that cannot be a string is JSON after its slips
+are repaired (a comma before a closing bracket, strings in single quotes,
+Python's `True`, `False` and `None`, brackets the end left open). Anything else
+stays text, byte for byte. The text of such a call is held back from its opener
+until it is decided and goes out whole, as a call (its arguments in one
+fragment) or as content; it is decided as soon as the text can be no call (an
+opener in prose followed by words goes out at once), not only at its closing
+tag. With `parallel_tool_calls: false` the first call is the one: a drifted or
+marked call after it is content. The pieces of the drifted form are the format's own
+without their white space (`Drift::of`), not known by the name of a model.
+
 A reply that the limit of tokens cuts inside a call ends with `length` and
 returns the call as far as it came: the name if it was whole, and arguments that
 are not whole JSON (`{"city":"Köl`); a call whose name was cut is not returned.
@@ -376,8 +463,11 @@ request without tools, and the conductor stops taking what a window gives at
 the token that makes the rule bind (the trigger, also when it stands inside the
 thinking; see "Drafts" under [Sampling](sampling.md)). Inside a call it takes the
 n-gram drafter's drafts alone. A request that has to call (`required`, a named
-function) may not end while it thinks, so its thinking rows carry a mask and
-are not free: it takes the n-gram drafter's drafts alone for its whole reply.
+function) may not end while it thinks: its thinking rows ban the end tokens,
+without a mask. They stay bound as before, so it takes the n-gram drafter's
+drafts alone while it thinks, until an A/B decides whether the model's drafts
+pay there (see "The end of a reply that thinks" in
+[Structured output](structured-output.md)).
 
 On the vocabulary of the 0.8B (248,320 tokens) the grammar of a tool compiles in
 about a millisecond, and the mask of a step along random walks through it takes a
@@ -627,8 +717,10 @@ the others. A template that takes a system message anywhere gets it where the
 client put it.
 
 Everything else is refused with a 400 that names it, in OpenAI's shape of an
-error, as on the chat route: `input_file` and `input_audio` parts (input
-other than text and images is not built), an `input_image` outside a message of
+error, as on the chat route: `input_audio` parts (input other than text,
+images and text files is not built), an `input_file` given by `file_id` or
+`file_url` or that is a PDF (a text file becomes a `file` part of the chat body:
+`documents.rs`), an `input_image` outside a message of
 the user or one given by `file_id` (the server keeps no files), tools that are not functions
 (`web_search`, `file_search`, `code_interpreter`, `computer_use`, `mcp`,
 `local_shell`, `custom` and the like), the items such tools leave in a

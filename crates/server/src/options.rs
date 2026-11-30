@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use ares_tokenizer::Json;
+use ares_api::Json;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -741,6 +741,43 @@ pub const OPTIONS: &[Opt] = &[
         "What is written before the end of the thinking when its budget is spent \
          [default: none]"
     ),
+    field!(
+        "--reasoning-loop-tokens",
+        reasoning_loop_tokens,
+        count,
+        "<N>",
+        "a number of tokens, 0 for no such check, and at least twice --reasoning-loop-period",
+        "The tokens of thinking that, all going round one cycle, end it (as a spent budget \
+         ends it): the guard against a loop; 0 looks for none [default: 512]"
+    ),
+    field!(
+        "--reasoning-loop-period",
+        reasoning_loop_period,
+        count,
+        "<N>",
+        "a number of tokens from 1 to 1024, at most half of --reasoning-loop-tokens",
+        "The longest cycle, in tokens, that counts as a loop in the thinking [default: 64]"
+    ),
+    field!(
+        "--reasoning-loop-passages",
+        reasoning_loop_passages,
+        number,
+        "<SHARE>",
+        "a number from 0 (not looked for) to 1",
+        "Also look for whole passages that come again in the thinking, whatever the length of \
+         their cycle: the thinking is ended when this share of its last 1024 tokens lies in \
+         passages of 16 tokens that it has three times or more. It can take repeated code or a \
+         table for a loop [default: 0, not looked for]"
+    ),
+    field!(
+        "--repeat-run-tokens",
+        repeat_run_tokens,
+        count,
+        "<N>",
+        "a number of tokens, 0 for no such check",
+        "The times one token in a row that end a reply, as a limit of tokens would (in the \
+         answer of a model that thinks); 0 looks for none [default: 256]"
+    ),
     Opt::model(
         defaults::MAX_TOKENS,
         "<N>",
@@ -772,6 +809,29 @@ pub const OPTIONS: &[Opt] = &[
          log holds neither",
     )
     .switch(None),
+    Opt::command(
+        "--self-check",
+        "<quick|full>",
+        "Check this machine instead of serving: its GPUs, CPU, RAM and drive, the kernels \
+         and the small model against the CPU on every device, and fixed benchmarks of the \
+         models found. Writes a JSON report and a summary for a hardware report; nothing is sent \
+         anywhere. quick takes a few minutes, full adds contexts of 32k tokens and repeats. \
+         Besides the two options below it takes only --ram, --vram, --devices, --log-format \
+         and --log-file (the log goes beside the report without one)",
+    )
+    .heading("The self-check, on the command line only."),
+    Opt::command(
+        "--self-check-models",
+        "<LIST>",
+        "Directories and model files the self-check looks in, separated by commas \
+         [default: the current directory]",
+    ),
+    Opt::command(
+        "--self-check-out",
+        "<FILE>",
+        "The JSON report of the self-check; the summary goes beside it with .md \
+         [default: ares-self-check-<date>-<time>.json]",
+    ),
 ];
 
 /// The option that is written `name` on the command line (`--context`,
@@ -976,7 +1036,7 @@ fn chat_variable(value: &str) -> Result<(String, Json), Invalid> {
     if name.is_empty() {
         return Err(invalid("--chat-var", value, expected));
     }
-    let value = Json::parse(value).unwrap_or_else(|_| Json::String(value.to_owned()));
+    let value = serde_json::from_str(value).unwrap_or_else(|_| Json::String(value.to_owned()));
     Ok((name.to_owned(), value))
 }
 

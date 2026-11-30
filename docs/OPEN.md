@@ -690,9 +690,12 @@ Pieces of real work, days each, in the order of work where the owner placed them
       after each step only (the share inside a step comes from the pass alone); the acceptance
       of drafts by position is in `/metrics`, not in a request's lines (llama.cpp prints it at
       trace).
-- [ ] Left of the thinking budget and the loop guard (K03, K05, done 2026-11-22): the
-      thresholds are fixed (no option); a passage loop of longer cycles (Strata's opt-in #728)
-      is not looked for.
+- [ ] Left of the thinking budget and the loop guard (K03, K05, done 2026-11-22; #32): the
+      thresholds are options and request fields now (`--reasoning-loop-tokens`,
+      `--reasoning-loop-period`, `--repeat-run-tokens`), a look for passages of longer cycles
+      is built, opt-in (`--reasoning-loop-passages`), and `reasoning_control` is built (PR #62).
+      Open: the real-model check of the opt-in look on a model that loops, and whether a share
+      that suits models in agent work is worth naming a default for.
 - [ ] Left of priorities (S06, done 2026-11-22): a prompt of a worse priority still takes its
       share of the time next to generation of a better one (the floor of generation, not the
       priority, bounds it); a threshold of the gap before a running request gives way (SGLang's,
@@ -720,7 +723,14 @@ Pieces of real work, days each, in the order of work where the owner placed them
 Image input (F11) is built, pieces 0 to 8 (2026-11-15 to 2026-11-22; [`dev/history.md`](dev/history.md)); what
 is left of it to speed up is in "Store of levers".
 - [ ] Fetching remote image URLs (backlog; refused with a 400 today).
-- [ ] Documents as input (PDF, text), as Basalt takes them next to images; video stays backlog.
+- [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
+      `docs/user/api.md`, "Documents"). Open: PDF, which is the next piece (the owner chose a crate on 2026-11-29: `lopdf`, MIT, or another
+      MIT/Apache-2.0 one, no hand-written extractor; scanned PDFs without a text layer stay out of scope; a PDF is
+      refused by its media type or first bytes until then); video stays backlog.
+- [ ] llama.cpp's web UI (#61, 2026-11-29): every route it calls was read at `f6d944f6d`
+      (`docs/dev/studies/llama-webui-routes.md`) and the missing ones are built (`/slots`, `/tools`, the stream replay
+      behind `X-Conversation-Id`, `n_predict: 0`, `typ_p` read as `typical_p`, the members of `/props`). Open: the page
+      itself, in a browser, through a chat with thinking, tools and a reload, against a running Ares.
 - [ ] Audio, video and Gemma 4 are backlog: none of them blocks the first release (the owner,
       2026-11-16).
 

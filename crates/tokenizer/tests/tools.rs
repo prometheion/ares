@@ -5,8 +5,9 @@
 //! `ARES_TEST_FLASH_NEXT` (Qwen3.8-Flash-Next, first part); a test says so and
 //! passes when a file is not named. Reading the metadata of a file needs no GPU.
 
+use ares_api::{Tool, ToolCall};
 use ares_gguf::Gguf;
-use ares_tokenizer::{ChatOptions, EncodeOptions, Json, Message, Tokenizer, Tool, ToolCall};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
 const FILES: [(&str, &str); 3] = [
     ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
@@ -41,7 +42,7 @@ fn weather() -> Tool {
     Tool {
         name: "get_weather".into(),
         description: "The weather of a city.".into(),
-        parameters: Json::parse(schema).unwrap(),
+        parameters: serde_json::from_str(schema).unwrap(),
     }
 }
 
@@ -77,12 +78,12 @@ fn tools_a_call_and_its_result_are_rendered_by_the_three_templates() {
             ToolCall {
                 id: Some("call_1".into()),
                 name: "get_weather".into(),
-                arguments: r#"{"city":"Köln","days":3}"#.into(),
+                arguments: serde_json::from_str(r#"{"city":"Köln","days":3}"#).unwrap(),
             },
             ToolCall {
                 id: Some("call_2".into()),
                 name: "get_weather".into(),
-                arguments: r#"{"city":"Bonn\nBeuel"}"#.into(),
+                arguments: serde_json::from_str(r#"{"city":"Bonn\nBeuel"}"#).unwrap(),
             },
         ];
         let mut first = Message::new("tool", "12 degrees");

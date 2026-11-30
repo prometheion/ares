@@ -33,7 +33,7 @@
 //! is what the link has time for beside the uploads steps wait for: the
 //! measured time of a step and of an upload say it.
 
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -897,50 +897,42 @@ impl<D: SlotDevice> ExpertStore<D> {
         // Uploads: (gain, layer, expert, the member that leaves).
         let mut wanted: Vec<(f32, usize, u32, Option<u32>)> = Vec::new();
         let mut keeps: Vec<(usize, u32, u32)> = Vec::new();
+        let mut pairs = Pairs::default();
         for layer in 0..self.layers.len() {
             let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
             let heat = self.heat.layer(layer);
-            let mut members: Vec<(f32, u32)> = Vec::new();
-            let mut candidates: Vec<(f32, u32, bool)> = Vec::new();
-            for (expert, h) in heat.iter().enumerate() {
-                let expert = expert as u32;
-                if vram.is_loaned(expert) {
-                    candidates.push((*h, expert, true));
-                } else if vram.contains(expert) {
-                    members.push((*h, expert));
-                } else if *h > 0.0 && !vram.is_loading(expert) && ram.contains(expert) {
-                    candidates.push((*h, expert, false));
+            // The slots of both tiers, not every expert of the layer: members
+            // and members on loan from VRAM, outsiders from RAM.
+            pairs.clear();
+            for (expert, loaned) in vram.holdings() {
+                match loaned {
+                    true => pairs.candidate(heat[expert as usize], expert, true),
+                    false => pairs.seen(heat[expert as usize], expert),
                 }
             }
-            if candidates.is_empty() {
+            for (expert, _) in ram.holdings() {
+                let h = heat[expert as usize];
+                if h > 0.0 && !vram.contains(expert) && !vram.is_loading(expert) {
+                    pairs.candidate(h, expert, false);
+                }
+            }
+            let free = vram.n_free();
+            if pairs.idle(&rule, free) {
                 continue;
             }
-            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            members.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-            let mut free = vram.n_free();
-            let mut colder = members.iter();
-            for (h, expert, loaned) in candidates {
-                if !loaned && free > 0 {
-                    // Free slots go to the hottest outsiders as they are.
-                    free -= 1;
-                    wanted.push((h, layer, expert, None));
-                    continue;
-                }
-                match colder.as_slice().first() {
-                    Some(&(cold, member)) if rule.beats(h, cold) => {
-                        colder.next();
-                        if loaned {
-                            keeps.push((layer, expert, member));
-                        } else {
-                            wanted.push((h - cold, layer, expert, Some(member)));
-                        }
-                    }
-                    // Colder candidates beat nobody either; outsiders may still
-                    // have free slots.
-                    _ if free > 0 => continue,
-                    _ => break,
+            for (expert, loaned) in vram.holdings() {
+                if !loaned {
+                    pairs.member(heat[expert as usize], expert);
                 }
             }
+            pairs.pair(&rule, free, |h, expert, loaned, leaves| match (loaned, leaves) {
+                (true, Some((member, _))) => keeps.push((layer, expert, member)),
+                (false, Some((member, cold))) => {
+                    wanted.push((h - cold, layer, expert, Some(member)))
+                }
+                (false, None) => wanted.push((h, layer, expert, None)),
+                (true, None) => {}
+            });
         }
         for (layer, expert, member) in keeps {
             self.vram.sets[layer].keep_loan(expert, member);
@@ -1086,6 +1078,108 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.stats.uploads += 1;
         Ok(true)
     }
+}
+
+/// One layer's candidates for VRAM and its members, paired as
+/// [`ExpertStore::promote_hot`] pairs them: the hottest candidate first (the lower expert
+/// at equal heat) against the coldest member left (the higher expert at equal heat).
+///
+/// Sorting both lists of every layer took half a millisecond a step over Flash-Next's 96
+/// layers of two devices (14 000 members), between two steps, while both devices waited,
+/// and most layers of most steps change nothing. The members are first only looked at for
+/// the coldest of them ([`Pairs::seen`]); a layer where no outsider can take a free slot
+/// and no candidate beats that member is passed over ([`Pairs::idle`]); the others collect
+/// their members and take the pairs from heaps, only as far as the pairing goes.
+#[derive(Debug, Default)]
+struct Pairs {
+    /// (heat order, the expert's complement, on loan): the greatest is the hottest.
+    candidates: Vec<(u32, u32, bool)>,
+    /// (the heat order's complement, expert): the greatest is the coldest.
+    members: Vec<(u32, u32)>,
+    /// The coldest member seen, as in `members`.
+    coldest: Option<(u32, u32)>,
+}
+
+impl Pairs {
+    fn clear(&mut self) {
+        self.candidates.clear();
+        self.members.clear();
+        self.coldest = None;
+    }
+
+    /// A member on loan (`loaned`) or an expert outside VRAM that may take a slot.
+    fn candidate(&mut self, heat: f32, expert: u32, loaned: bool) {
+        self.candidates.push((heat_order(heat), !expert, loaned));
+    }
+
+    /// A member that may give its slot up, looked at for the coldest only.
+    fn seen(&mut self, heat: f32, expert: u32) {
+        self.coldest = self.coldest.max(Some((!heat_order(heat), expert)));
+    }
+
+    /// A member that may give its slot up, for [`Pairs::pair`].
+    fn member(&mut self, heat: f32, expert: u32) {
+        self.members.push((!heat_order(heat), expert));
+    }
+
+    /// Whether the pairing would take nothing with `free` empty slots: no outsider can
+    /// take one, and no candidate beats the coldest member [`Pairs::seen`] by `rule`.
+    /// Every candidate in turn is then passed over or ends it.
+    fn idle(&self, rule: &SwapRule, free: usize) -> bool {
+        let outsider = free > 0 && self.candidates.iter().any(|c| !c.2);
+        let swaps = self.coldest.is_some_and(|(not_order, _)| {
+            let cold = heat_of(!not_order);
+            self.candidates.iter().any(|c| rule.beats(heat_of(c.0), cold))
+        });
+        !outsider && !swaps
+    }
+
+    /// Takes the pairs: `take(heat, expert, on loan, the member that leaves and its heat)`
+    /// for an outsider that takes one of the `free` slots (no member leaves) and for a
+    /// candidate that beats the coldest member left by `rule`. The first candidate that
+    /// does neither ends it, unless free slots are left for an outsider after it.
+    fn pair(
+        &mut self,
+        rule: &SwapRule,
+        mut free: usize,
+        mut take: impl FnMut(f32, u32, bool, Option<(u32, f32)>),
+    ) {
+        let mut candidates = BinaryHeap::from(std::mem::take(&mut self.candidates));
+        let mut members = BinaryHeap::from(std::mem::take(&mut self.members));
+        while let Some((order, not_expert, loaned)) = candidates.pop() {
+            let (h, expert) = (heat_of(order), !not_expert);
+            if !loaned && free > 0 {
+                // Free slots go to the hottest outsiders as they are.
+                free -= 1;
+                take(h, expert, false, None);
+                continue;
+            }
+            match members.peek() {
+                Some(&(not_order, member)) if rule.beats(h, heat_of(!not_order)) => {
+                    members.pop();
+                    take(h, expert, loaned, Some((member, heat_of(!not_order))));
+                }
+                // Colder candidates beat nobody either; outsiders may still
+                // have free slots.
+                _ if free > 0 => continue,
+                _ => break,
+            }
+        }
+        // The buffers serve the next layer.
+        (self.candidates, self.members) = (candidates.into_vec(), members.into_vec());
+    }
+}
+
+/// A heat as an integer in the order of [`f32::total_cmp`].
+fn heat_order(heat: f32) -> u32 {
+    let bits = heat.to_bits() as i32;
+    ((bits ^ (((bits >> 31) as u32) >> 1) as i32) as u32) ^ 0x8000_0000
+}
+
+/// The heat of [`heat_order`]'s integer.
+fn heat_of(order: u32) -> f32 {
+    let bits = (order ^ 0x8000_0000) as i32;
+    f32::from_bits((bits ^ (((bits >> 31) as u32) >> 1) as i32) as u32)
 }
 
 impl Hybrid {
@@ -1324,5 +1418,91 @@ mod tests {
         assert!(near(m.job_time(FAST, 6), 600e-6));
         assert!(near(m.job_time(FAST, 40), 4000e-6));
         assert_eq!(m.job_time(FAST, 0), Some(0.0));
+    }
+
+    /// What the pairing took: heat, expert, on loan, the member that leaves and its heat.
+    type Taken = (f32, u32, bool, Option<(u32, f32)>);
+
+    /// The pairing of `promote_hot` before the heaps: both lists sorted whole.
+    fn pair_sorted(
+        rule: &SwapRule,
+        mut free: usize,
+        mut candidates: Vec<(f32, u32, bool)>,
+        mut members: Vec<(f32, u32)>,
+    ) -> Vec<Taken> {
+        let mut taken = Vec::new();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        members.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut colder = members.iter();
+        for (h, expert, loaned) in candidates {
+            if !loaned && free > 0 {
+                free -= 1;
+                taken.push((h, expert, false, None));
+                continue;
+            }
+            match colder.as_slice().first() {
+                Some(&(cold, member)) if rule.beats(h, cold) => {
+                    colder.next();
+                    taken.push((h, expert, loaned, Some((member, cold))));
+                }
+                _ if free > 0 => continue,
+                _ => break,
+            }
+        }
+        taken
+    }
+
+    #[test]
+    fn the_heaps_pair_as_sorting_both_lists_did() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for &h in &[0.0f32, -0.0, 1.0, 1.5, 2.25, 1e-30, 3.0e7, -2.0, f32::INFINITY] {
+            assert_eq!(heat_of(heat_order(h)).to_bits(), h.to_bits());
+        }
+        let rule = SwapRule::default();
+        let mut pairs = Pairs::default();
+        let mut passed_over = 0;
+        for round in 0..2000 {
+            // Few distinct heats, so that ties decide by the expert.
+            let heats = [0.0f32, 0.5, 1.0, 2.0, 2.5, 4.0, 9.0, 30.0];
+            let mut experts: Vec<u32> = (0..64).collect();
+            let mut candidates = Vec::new();
+            let mut members = Vec::new();
+            for _ in 0..next(40) {
+                let expert = experts.swap_remove(next(experts.len() as u64) as usize);
+                candidates.push((heats[next(8) as usize], expert, next(3) == 0));
+            }
+            for _ in 0..next(20) {
+                let expert = experts.swap_remove(next(experts.len() as u64) as usize);
+                members.push((heats[next(8) as usize], expert));
+            }
+            let free = next(4) as usize;
+            pairs.clear();
+            for &(h, expert, loaned) in &candidates {
+                pairs.candidate(h, expert, loaned);
+            }
+            for &(h, expert) in &members {
+                pairs.seen(h, expert);
+            }
+            // A layer the pairing passes over takes nothing either way.
+            let mut taken = Vec::new();
+            passed_over += usize::from(pairs.idle(&rule, free));
+            if !pairs.idle(&rule, free) {
+                for &(h, expert) in &members {
+                    pairs.member(h, expert);
+                }
+                pairs.pair(&rule, free, |h, expert, loaned, leaves| {
+                    taken.push((h, expert, loaned, leaves));
+                });
+            }
+            assert_eq!(taken, pair_sorted(&rule, free, candidates, members), "round {round}");
+        }
+        // Both ways were taken often.
+        assert!((50..1950).contains(&passed_over), "{passed_over} of 2000 passed over");
     }
 }

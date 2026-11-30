@@ -245,14 +245,9 @@ struct Call {
 fn calls(messages: &[Message]) -> Vec<Call> {
     let mut found = Vec::new();
     for (i, message) in messages.iter().enumerate() {
-        let Some(calls) = &message.tool_calls else { continue };
-        for (place, call) in calls.iter().enumerate() {
-            let text = |value: Option<&Json>| match value {
-                Some(Json::String(text)) => text.clone(),
-                _ => String::new(),
-            };
-            let name = text(call.get("function").and_then(|f| f.get("name")));
-            found.push(Call { message: i, place, name, id: text(call.get("id")) });
+        for (place, call) in message.tool_calls.iter().enumerate() {
+            let id = call.id.clone().unwrap_or_default();
+            found.push(Call { message: i, place, name: call.name.clone(), id });
         }
     }
     found
@@ -269,56 +264,30 @@ fn clear_calls(messages: &mut [Message], calls: &[Call], cleared: &[usize], inpu
                 break;
             }
         }
-        if inputs
-            && let Some(Json::Object(members)) = messages[call.message]
-                .tool_calls
-                .as_mut()
-                .and_then(|calls| calls.get_mut(call.place))
-                .and_then(|call| match call {
-                    Json::Object(members) => {
-                        members.iter_mut().find(|(name, _)| name == "function").map(|(_, f)| f)
-                    }
-                    _ => None,
-                })
-        {
-            for (name, value) in members.iter_mut() {
-                if name == "arguments" {
-                    *value = Json::Object(Vec::new());
-                }
-            }
+        if inputs && let Some(made) = messages[call.message].tool_calls.get_mut(call.place) {
+            made.arguments = Json::Object(Vec::new());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ares_api::ToolCall;
+
     use super::*;
 
     fn assistant(reasoning: Option<&str>, calls: &[(&str, &str)]) -> Message {
         let mut message = Message::new(Role::Assistant, "answer");
         message.reasoning_content = reasoning.map(str::to_owned);
         if !calls.is_empty() {
-            message.tool_calls = Some(
-                calls
-                    .iter()
-                    .map(|(id, name)| {
-                        Json::Object(vec![
-                            ("id".into(), Json::String((*id).into())),
-                            ("type".into(), Json::String("function".into())),
-                            (
-                                "function".into(),
-                                Json::Object(vec![
-                                    ("name".into(), Json::String((*name).into())),
-                                    (
-                                        "arguments".into(),
-                                        Json::Object(vec![("x".into(), Json::Int(1))]),
-                                    ),
-                                ]),
-                            ),
-                        ])
-                    })
-                    .collect(),
-            );
+            message.tool_calls = calls
+                .iter()
+                .map(|(id, name)| ToolCall {
+                    id: Some((*id).into()),
+                    name: (*name).into(),
+                    arguments: Json::object([("x", Json::Int(1))]),
+                })
+                .collect();
         }
         message
     }
@@ -378,16 +347,8 @@ mod tests {
         assert_eq!(messages[2].content, CLEARED_RESULT);
         assert_eq!(messages[3].content, "a long result");
         assert_eq!(messages[5].content, "a long result");
-        let first = &messages[1].tool_calls.as_ref().unwrap()[0];
-        assert_eq!(
-            first.get("function").and_then(|f| f.get("arguments")),
-            Some(&Json::Object(vec![]))
-        );
-        let second = &messages[1].tool_calls.as_ref().unwrap()[1];
-        assert_ne!(
-            second.get("function").and_then(|f| f.get("arguments")),
-            Some(&Json::Object(vec![]))
-        );
+        assert_eq!(messages[1].tool_calls[0].arguments, Json::Object(vec![]));
+        assert_ne!(messages[1].tool_calls[1].arguments, Json::Object(vec![]));
     }
 
     #[test]

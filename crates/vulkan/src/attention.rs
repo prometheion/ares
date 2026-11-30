@@ -340,9 +340,9 @@ impl Plan {
                 item.total,
                 item.flags,
                 item.slot,
-                item.pad[0],
-                item.pad[1],
-                item.pad[2],
+                item.swap_tile,
+                item.swap_entry,
+                item.pad,
             ];
             for w in words {
                 dst[at..at + 4].copy_from_slice(&w.to_le_bytes());

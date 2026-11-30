@@ -15,6 +15,8 @@ minijinja.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The tests write their JSON values as text and read them back.
+serde_json = "1"
 # The fingerprint of a tokenizer in the files of the draft_vocab example.
 sha2 = "0.10"
 

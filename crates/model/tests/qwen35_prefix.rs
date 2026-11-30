@@ -266,7 +266,7 @@ impl Rig {
                     model: "q".into(),
                     prompt: Prompt::Chat {
                         messages: messages.to_vec(),
-                        tools: None,
+                        tools: Vec::new(),
                         variables: Vec::new(),
                         continue_final: false,
                     },

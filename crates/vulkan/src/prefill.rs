@@ -137,7 +137,7 @@ pub(crate) fn has_shape(
 
 impl Prefill {
     pub(crate) fn load(device: &Device, tables: DevicePtr) -> Result<Self> {
-        let main = |image: &[u8]| Module::load(device, image)?.function("main");
+        let main = |image: &[u8]| Module::load_32(device, image)?.function("main");
         // The int8 kernel multiplies int8 matrices of 16 x 32 by 32 x 16 into int32.
         let int8_product = has_shape(
             device,
@@ -169,8 +169,8 @@ impl Prefill {
                     Ok((
                         *ty,
                         *align,
-                        Lazy::new(device, image(&format!("mm_f_{name}"))?),
-                        Lazy::new(device, image(&format!("mm_h_{name}"))?),
+                        Lazy::new_32(device, image(&format!("mm_f_{name}"))?),
+                        Lazy::new_32(device, image(&format!("mm_h_{name}"))?),
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -419,7 +419,7 @@ impl Prefill {
 fn check_register_operand(device: &Device) -> Result<bool> {
     let stream = Stream::new(device)?;
     let out = DeviceBuffer::new(device, 256 * 4)?;
-    let function = Module::load(device, image("coop_layout_check")?)?.function("main")?;
+    let function = Module::load_32(device, image("coop_layout_check")?)?.function("main")?;
     // SAFETY: `out` holds the 256 floats the kernel writes.
     unsafe { function.launch(&stream, [1, 1, 1], Args::new().ptr(out.ptr()))? };
     stream.synchronize()?;
@@ -440,8 +440,8 @@ fn measure_full_rate(device: &Device) -> Result<bool> {
     let stream = Stream::new(device)?;
     let sink = DeviceBuffer::new(device, 1 << 20)?;
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-    let half = Module::load(device, image("coop_rate_f16f16_16x16x16")?)?.function("main")?;
-    let single = Module::load(device, image("coop_rate_f16f32_16x16x16")?)?.function("main")?;
+    let half = Module::load_32(device, image("coop_rate_f16f16_16x16x16")?)?.function("main")?;
+    let single = Module::load_32(device, image("coop_rate_f16f32_16x16x16")?)?.function("main")?;
     let (groups, iterations) = (2048u32, 512u32);
     let run = |function: &Function| -> Result<f64> {
         let args = Args::new().ptr(sink.ptr()).u32(iterations);

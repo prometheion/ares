@@ -1,0 +1,1168 @@
+//! The CUDA backend: every method forwards to `ares-cuda`'s own of the same name.
+
+use ares_core::GgmlType;
+use ares_cuda::Stream;
+
+use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
+    NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
+    WeightLayout, Wire,
+};
+
+/// The CUDA backend (`ares-cuda`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cuda;
+
+impl Gpu for Cuda {
+    const NAME: &'static str = "CUDA";
+    type Device = ares_cuda::Device;
+    type Stream = ares_cuda::Stream;
+    type Event = ares_cuda::Event;
+    type DeviceBuffer = ares_cuda::DeviceBuffer;
+    type PinnedBuffer = ares_cuda::PinnedBuffer;
+    type Kernels = ares_cuda::Kernels;
+    type LayerKernels = ares_cuda::LayerKernels;
+    type AttentionKernels = ares_cuda::AttentionKernels;
+    type PlanConfig = ares_cuda::PlanConfig;
+    type Planner = ares_cuda::Planner;
+    type Plan = ares_cuda::Plan;
+    type PlanBuffers = ares_cuda::PlanBuffers;
+    type SamplerKernels = ares_cuda::SamplerKernels;
+    type SamplePlan = ares_cuda::SamplePlan;
+    type LayoutTable = ares_cuda::LayoutTable;
+}
+
+impl crate::Device<Cuda> for ares_cuda::Device {
+    fn ordinal(&self) -> u32 {
+        ares_cuda::Device::ordinal(self)
+    }
+
+    fn name(&self) -> &str {
+        &self.info().name
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_cuda::Device::synchronize(self)?)
+    }
+
+    fn mem_info(&self) -> Result<(u64, u64)> {
+        let info = ares_cuda::Device::mem_info(self)?;
+        Ok((info.free, info.total))
+    }
+}
+
+impl crate::Stream<Cuda> for ares_cuda::Stream {
+    fn new(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Stream::new(device, 0)?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::Stream::device(self)
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_cuda::Stream::synchronize(self)?)
+    }
+
+    fn is_idle(&self) -> Result<bool> {
+        Ok(ares_cuda::Stream::is_idle(self)?)
+    }
+
+    fn wait_event(&self, event: &ares_cuda::Event) -> Result<()> {
+        Ok(ares_cuda::Stream::wait_event(self, event)?)
+    }
+
+    unsafe fn copy_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::Stream::copy_from_host(self, dst, src, len) }?)
+    }
+
+    unsafe fn copy_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::copy_to_host(self, dst, src, len) }?)
+    }
+
+    unsafe fn copy(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::copy(self, dst, src, len) }?)
+    }
+
+    unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::fill(self, dst, value, len) }?)
+    }
+}
+
+impl crate::Event<Cuda> for ares_cuda::Event {
+    fn new(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Event::new(device)?)
+    }
+
+    fn timed(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Event::timed(device)?)
+    }
+
+    fn record(&self, stream: &ares_cuda::Stream) -> Result<()> {
+        Ok(ares_cuda::Event::record(self, stream)?)
+    }
+
+    fn is_done(&self) -> Result<bool> {
+        Ok(ares_cuda::Event::is_done(self)?)
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_cuda::Event::synchronize(self)?)
+    }
+
+    fn elapsed_ms_since(&self, start: &Self) -> Result<f32> {
+        Ok(ares_cuda::Event::elapsed_ms_since(self, start)?)
+    }
+}
+
+impl crate::DeviceBuffer<Cuda> for ares_cuda::DeviceBuffer {
+    fn new(device: &ares_cuda::Device, len: u64) -> Result<Self> {
+        Ok(ares_cuda::DeviceBuffer::new(device, len)?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::DeviceBuffer::device(self)
+    }
+
+    fn ptr(&self) -> DevicePtr {
+        ares_cuda::DeviceBuffer::ptr(self)
+    }
+
+    fn len(&self) -> u64 {
+        ares_cuda::DeviceBuffer::len(self)
+    }
+
+    fn slice(&self, offset: u64, len: u64) -> Result<DevicePtr> {
+        Ok(ares_cuda::DeviceBuffer::slice(self, offset, len)?)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        Ok(ares_cuda::DeviceBuffer::write(self, offset, data)?)
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        Ok(ares_cuda::DeviceBuffer::read(self, offset, out)?)
+    }
+}
+
+impl crate::PinnedBuffer<Cuda> for ares_cuda::PinnedBuffer {
+    fn new(device: &ares_cuda::Device, len: usize) -> Result<Self> {
+        Ok(ares_cuda::PinnedBuffer::new(device, len)?)
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        ares_cuda::PinnedBuffer::as_ptr(self)
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        ares_cuda::PinnedBuffer::as_mut_ptr(self)
+    }
+}
+
+impl crate::Kernels<Cuda> for ares_cuda::Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Kernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::Kernels::device(self)
+    }
+
+    unsafe fn add_f32(&self, stream: &Stream, y: DevicePtr, x: DevicePtr, n: u32) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_cuda::Kernels::add_f32(self, stream, y, x, n) }?)
+    }
+
+    unsafe fn add_to_f32(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::add_to_f32(self, stream, out, a, b, n) }?)
+    }
+
+    unsafe fn rms_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::rms_norm_f32(self, stream, x, weight, y, n, rows, eps) }?)
+    }
+
+    fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64 {
+        ares_cuda::Kernels::quantized_activation_bytes(n_in, n_batch)
+    }
+
+    fn has_fast_matvec(ty: GgmlType) -> bool {
+        ares_cuda::Kernels::has_fast_matvec(ty)
+    }
+
+    unsafe fn quantize_activations(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::quantize_activations(self, stream, x, q, n_in, n_batch) }?)
+    }
+
+    unsafe fn matvec(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
+    }
+
+    fn tensor_cores_full_rate(&self) -> bool {
+        ares_cuda::Kernels::tensor_cores_full_rate(self)
+    }
+
+    fn decode_kernel_rows(ty: GgmlType) -> Option<u32> {
+        ares_cuda::Kernels::decode_kernel_rows(ty)
+    }
+
+    fn has_prefill_path(&self, ty: GgmlType, path: PrefillPath) -> bool {
+        ares_cuda::Kernels::has_prefill_path(self, ty, path)
+    }
+
+    fn prefill_path_for(&self, ty: GgmlType, precision: Precision) -> Result<PrefillPath> {
+        Ok(ares_cuda::Kernels::prefill_path_for(self, ty, precision)?)
+    }
+
+    fn prefill_activation_bytes(path: PrefillPath, n_in: u32, n_rows: u32) -> u64 {
+        ares_cuda::Kernels::prefill_activation_bytes(path, n_in, n_rows)
+    }
+
+    unsafe fn prepare_prefill_activations(
+        &self,
+        stream: &Stream,
+        path: PrefillPath,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::prepare_prefill_activations(
+                self, stream, path, x, out, n_in, n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn matmul(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matmul(self, stream, ty, path, w, act, y, n_in, n_out, n_rows)
+        }?)
+    }
+
+    fn has_device_layout(ty: GgmlType, n_in: u32) -> bool {
+        ares_cuda::Kernels::has_device_layout(ty, n_in)
+    }
+
+    fn layout_for(&self, ty: GgmlType, n_in: u32) -> WeightLayout {
+        ares_cuda::Kernels::layout_for(self, ty, n_in)
+    }
+
+    fn layout_bytes(ty: GgmlType, layout: WeightLayout, n_out: u32, n_in: u32) -> Option<u64> {
+        ares_cuda::Kernels::layout_bytes(ty, layout, n_out, n_in)
+    }
+
+    fn layout_alignment(ty: GgmlType, layout: WeightLayout) -> u64 {
+        ares_cuda::Kernels::layout_alignment(ty, layout)
+    }
+
+    unsafe fn rearrange(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_out: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::rearrange(self, stream, ty, src, dst, n_out, n_in) }?)
+    }
+
+    fn layout_table(&self, ty: GgmlType) -> Result<ares_cuda::LayoutTable> {
+        Ok(ares_cuda::Kernels::layout_table(self, ty)?)
+    }
+
+    fn measure_layout(&self, ty: GgmlType) -> Result<ares_cuda::LayoutTable> {
+        Ok(ares_cuda::Kernels::measure_layout(self, ty)?)
+    }
+
+    fn activation_form(
+        &self,
+        ty: GgmlType,
+        layout: WeightLayout,
+        precision: Precision,
+        n_rows: u32,
+    ) -> Result<ActivationForm> {
+        Ok(ares_cuda::Kernels::activation_form(self, ty, layout, precision, n_rows)?)
+    }
+
+    fn activation_bytes(form: ActivationForm, n_in: u32, n_rows: u32) -> u64 {
+        ares_cuda::Kernels::activation_bytes(form, n_in, n_rows)
+    }
+
+    unsafe fn prepare_activations(
+        &self,
+        stream: &Stream,
+        form: ActivationForm,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::prepare_activations(self, stream, form, x, out, n_in, n_rows)
+        }?)
+    }
+
+    unsafe fn product(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        layout: WeightLayout,
+        precision: Precision,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::product(
+                self, stream, ty, layout, precision, w, act, y, n_in, n_out, n_rows,
+            )
+        }?)
+    }
+
+    fn tune_layout(&self, ty: GgmlType, n_out: u32, n_in: u32) -> Result<()> {
+        ares_cuda::Kernels::tune_layout(self, ty, n_out, n_in)?;
+        Ok(())
+    }
+
+    fn tune_layout_over(
+        &self,
+        ty: GgmlType,
+        n_out: u32,
+        n_in: u32,
+        region: &ares_cuda::DeviceBuffer,
+    ) -> Result<()> {
+        ares_cuda::Kernels::tune_layout_over(self, ty, n_out, n_in, region)?;
+        Ok(())
+    }
+
+    fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::measure_prefill_path(self, ty)?)
+    }
+}
+
+impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
+    fn load(kernels: &ares_cuda::Kernels) -> Result<Self> {
+        Ok(ares_cuda::LayerKernels::load(kernels.device())?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::LayerKernels::device(self)
+    }
+
+    unsafe fn embed_gather(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        source: &EmbedRows,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::LayerKernels::embed_gather(self, stream, step, dims, source, out) }?)
+    }
+
+    unsafe fn head_norm(
+        &self,
+        stream: &Stream,
+        kind: NormKind,
+        x: DevicePtr,
+        weight: Option<DevicePtr>,
+        y: DevicePtr,
+        rows: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::head_norm(self, stream, kind, x, weight, y, rows, width, eps)
+        }?)
+    }
+
+    unsafe fn gather_rows(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        x: DevicePtr,
+        weight: Option<DevicePtr>,
+        y: DevicePtr,
+        d: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::gather_rows(self, stream, step, dims, x, weight, y, d, eps)
+        }?)
+    }
+
+    unsafe fn rope_table(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        table: DevicePtr,
+        rope: RopeParams,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::LayerKernels::rope_table(self, stream, step, dims, table, rope) }?)
+    }
+
+    unsafe fn attn_prep(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: AttentionShape,
+        rope_dim: u32,
+        eps: f32,
+        qg: DevicePtr,
+        k: DevicePtr,
+        q_norm: DevicePtr,
+        k_norm: DevicePtr,
+        table: DevicePtr,
+        q_out: DevicePtr,
+        gate_out: Option<DevicePtr>,
+        k_out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::attn_prep(
+                self, stream, step, dims, shape, rope_dim, eps, qg, k, q_norm, k_norm, table,
+                q_out, gate_out, k_out,
+            )
+        }?)
+    }
+
+    unsafe fn conv_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        l2_eps: Option<f32>,
+        qkv: DevicePtr,
+        taps: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+        q_out: DevicePtr,
+        kv_out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::conv_window(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                l2_eps,
+                qkv,
+                taps,
+                conv_state,
+                conv_slot_stride,
+                q_out,
+                kv_out,
+            )
+        }?)
+    }
+
+    unsafe fn delta_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        q: DevicePtr,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        state: DevicePtr,
+        state_slot_stride: u64,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::delta_window(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                q,
+                kv,
+                alpha,
+                beta_in,
+                dt_bias,
+                ssm_a,
+                state,
+                state_slot_stride,
+                out,
+            )
+        }?)
+    }
+
+    unsafe fn delta_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        state: DevicePtr,
+        state_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::delta_commit(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                kv,
+                alpha,
+                beta_in,
+                dt_bias,
+                ssm_a,
+                state,
+                state_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn conv_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        which: CommitSet,
+        qkv: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::conv_commit(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                which,
+                qkv,
+                conv_state,
+                conv_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        qkv: DevicePtr,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+        state: DevicePtr,
+        state_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::commit(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                qkv,
+                kv,
+                alpha,
+                beta_in,
+                dt_bias,
+                ssm_a,
+                conv_state,
+                conv_slot_stride,
+                state,
+                state_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn gated_norm_quant(
+        &self,
+        stream: &Stream,
+        gate: OutputGate,
+        o: DevicePtr,
+        z: DevicePtr,
+        weight: DevicePtr,
+        act: DevicePtr,
+        items: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::gated_norm_quant(
+                self, stream, gate, o, z, weight, act, items, width, eps,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_quant(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        act: DevicePtr,
+        n_values: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_cuda::LayerKernels::swiglu_quant(self, stream, gate, up, act, n_values) }?)
+    }
+
+    unsafe fn gated_norm_f16(
+        &self,
+        stream: &Stream,
+        gate: OutputGate,
+        o: DevicePtr,
+        z: DevicePtr,
+        weight: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_heads: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::gated_norm_f16(
+                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::swiglu_f16(self, stream, gate, up, act, n_rows, n_in)
+        }?)
+    }
+
+    unsafe fn place_rows(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_rows: u32,
+        width: u32,
+        dst_width: u32,
+        at: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::place_rows(
+                self, stream, src, dst, n_rows, width, dst_width, at,
+            )
+        }?)
+    }
+
+    unsafe fn partial_to_wire(
+        &self,
+        stream: &Stream,
+        form: Wire,
+        p: DevicePtr,
+        wire: DevicePtr,
+        n_rows: u32,
+        d: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::partial_to_wire(self, stream, form, p, wire, n_rows, d)
+        }?)
+    }
+
+    unsafe fn merge_wire(
+        &self,
+        stream: &Stream,
+        form: Wire,
+        x: DevicePtr,
+        own: DevicePtr,
+        peers: DevicePtr,
+        peer_stride: u64,
+        n_peers: u32,
+        own_rank: u32,
+        n_rows: u32,
+        d: u32,
+        norm: MergeNorm,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::merge_wire(
+                self,
+                stream,
+                form,
+                x,
+                own,
+                peers,
+                peer_stride,
+                n_peers,
+                own_rank,
+                n_rows,
+                d,
+                norm,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn merge_push(
+        &self,
+        stream: &Stream,
+        form: Wire,
+        p: DevicePtr,
+        x: DevicePtr,
+        slot: PushSlot,
+        own_first: bool,
+        n_rows: u32,
+        d: u32,
+        norm: MergeNorm,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::merge_push(
+                self, stream, form, p, x, slot, own_first, n_rows, d, norm, eps,
+            )
+        }?)
+    }
+}
+
+impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::AttentionKernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::AttentionKernels::device(self)
+    }
+
+    fn plan_config(&self) -> ares_cuda::PlanConfig {
+        ares_cuda::PlanConfig::for_multiprocessors(self.device().info().multiprocessors)
+    }
+
+    unsafe fn attend(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        plan: &ares_cuda::PlanBuffers,
+        buffers: &AttendBuffers,
+        scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_cuda::AttentionKernels::attend(self, stream, geo, plan, buffers, scale) }?)
+    }
+
+    unsafe fn append(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        rows: DevicePtr,
+        n_rows: u32,
+        k: DevicePtr,
+        v: DevicePtr,
+        tables: DevicePtr,
+        exact_pool: DevicePtr,
+        converted_pool: DevicePtr,
+        far_pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::append(
+                self,
+                stream,
+                geo,
+                rows,
+                n_rows,
+                k,
+                v,
+                tables,
+                exact_pool,
+                converted_pool,
+                far_pool,
+                status,
+            )
+        }?)
+    }
+
+    unsafe fn convert(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        jobs: DevicePtr,
+        n_jobs: u32,
+        exact_pool: DevicePtr,
+        converted_pool: DevicePtr,
+        far_pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::convert(
+                self,
+                stream,
+                geo,
+                jobs,
+                n_jobs,
+                exact_pool,
+                converted_pool,
+                far_pool,
+                status,
+            )
+        }?)
+    }
+
+    unsafe fn encode_tile_f32(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        rows: u32,
+        head_dim: u32,
+        format: CacheFormat,
+        use_mean: bool,
+        mean_out: DevicePtr,
+        rows_out: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::AttentionKernels::encode_tile_f32(
+                self, stream, src, rows, head_dim, format, use_mean, mean_out, rows_out, status,
+            )
+        }?)
+    }
+}
+
+impl crate::PlanConfig for ares_cuda::PlanConfig {
+    fn state_slots_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        ares_cuda::PlanConfig::state_slots_bound(
+            self, kv_heads, q_per_kv, rows, alone, sequences, mean,
+        )
+    }
+
+    fn row_slots_bound(cells: u32) -> u64 {
+        ares_cuda::PlanConfig::row_slots_bound(cells)
+    }
+
+    fn plan_bytes_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        ares_cuda::PlanConfig::plan_bytes_bound(
+            self, kv_heads, q_per_kv, rows, alone, sequences, mean,
+        )
+    }
+}
+
+impl crate::Planner<Cuda> for ares_cuda::Planner {
+    fn new(geo: CacheGeometry, cfg: ares_cuda::PlanConfig, n_rows: u32) -> Self {
+        ares_cuda::Planner::new(geo, cfg, n_rows)
+    }
+
+    fn dense(&mut self, table: u32, entries: &[u32], first_row: u32, n_rows: u32, pos0: u32) {
+        ares_cuda::Planner::dense(self, table, entries, first_row, n_rows, pos0)
+    }
+
+    fn window(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_cuda::Planner::window(self, table, entries, first_row, n_rows, pos0, swap)
+    }
+
+    fn sparse(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+    ) {
+        ares_cuda::Planner::sparse(self, table, entries, row, pos, ranges)
+    }
+
+    fn finish(self) -> ares_cuda::Plan {
+        ares_cuda::Planner::finish(self)
+    }
+}
+
+impl crate::Plan<Cuda> for ares_cuda::Plan {
+    fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
+        ares_cuda::Plan::state_bytes(self, geo)
+    }
+
+    fn state_slots(&self) -> u32 {
+        self.state_slots
+    }
+
+    fn bytes(&self) -> u64 {
+        self.layout().bytes
+    }
+
+    fn write(&self, dst: &mut [u8]) {
+        ares_cuda::Plan::write(self, dst)
+    }
+
+    fn upload(&self, device: &ares_cuda::Device) -> Result<ares_cuda::PlanBuffers> {
+        Ok(ares_cuda::Plan::upload(self, device)?)
+    }
+
+    unsafe fn on_device(&self, base: DevicePtr) -> ares_cuda::PlanBuffers {
+        // SAFETY: the caller's guarantee.
+        unsafe { ares_cuda::Plan::on_device(self, base) }
+    }
+}
+
+impl crate::PlanBuffers for ares_cuda::PlanBuffers {
+    fn rows(&self) -> DevicePtr {
+        ares_cuda::PlanBuffers::rows(self)
+    }
+}
+
+impl crate::SamplePlan for ares_cuda::SamplePlan {
+    fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
+        ares_cuda::SamplePlan::of(rows)
+    }
+}
+
+impl crate::SamplerKernels<Cuda> for ares_cuda::SamplerKernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::SamplerKernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_cuda::Device {
+        ares_cuda::SamplerKernels::device(self)
+    }
+
+    fn scratch_bytes(rows: u32) -> u64 {
+        ares_cuda::SamplerKernels::scratch_bytes(rows)
+    }
+
+    fn exchange_values(rows: u32, devices: u32) -> u32 {
+        ares_cuda::SamplerKernels::exchange_values(rows, devices)
+    }
+
+    unsafe fn clear(&self, stream: &Stream, scratch: DevicePtr, rows: u32) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_cuda::SamplerKernels::clear(self, stream, scratch, rows) }?)
+    }
+
+    unsafe fn invert(
+        &self,
+        stream: &Stream,
+        tokens: DevicePtr,
+        n_local: u32,
+        inverse: DevicePtr,
+        vocab: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::SamplerKernels::invert(self, stream, tokens, n_local, inverse, vocab)
+        }?)
+    }
+
+    unsafe fn scores(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        pairs: DevicePtr,
+        n: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::SamplerKernels::scores(self, stream, batch, pairs, n, out) }?)
+    }
+
+    unsafe fn sample<E: From<crate::Error>>(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        plan: ares_cuda::SamplePlan,
+        mut exchange: impl FnMut(DevicePtr, u32) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        /// The error of either the kernels or the exchange, for `ares_cuda`'s `sample`.
+        enum Either<E> {
+            Kernels(ares_cuda::Error),
+            Exchange(E),
+        }
+        impl<E> From<ares_cuda::Error> for Either<E> {
+            fn from(e: ares_cuda::Error) -> Self {
+                Either::Kernels(e)
+            }
+        }
+        // SAFETY: as above.
+        let result = unsafe {
+            ares_cuda::SamplerKernels::sample(self, stream, batch, plan, |ptr, n| {
+                exchange(ptr, n).map_err(Either::Exchange)
+            })
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(Either::Kernels(e)) => Err(E::from(e.into())),
+            Err(Either::Exchange(e)) => Err(e),
+        }
+    }
+
+    unsafe fn draft_put(
+        &self,
+        stream: &Stream,
+        picks: DevicePtr,
+        n: u32,
+        next_tokens: DevicePtr,
+        n_next: u32,
+        record_tokens: DevicePtr,
+        record_rows: DevicePtr,
+        drafts: DevicePtr,
+        draft_at: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::SamplerKernels::draft_put(
+                self,
+                stream,
+                picks,
+                n,
+                next_tokens,
+                n_next,
+                record_tokens,
+                record_rows,
+                drafts,
+                draft_at,
+            )
+        }?)
+    }
+
+    unsafe fn gather_hidden(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        index: DevicePtr,
+        n: u32,
+        d: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::SamplerKernels::gather_hidden(self, stream, dst, src, index, n, d)
+        }?)
+    }
+}

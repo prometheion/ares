@@ -4,9 +4,11 @@ pub mod calls;
 mod compile;
 mod cursor;
 mod error;
+mod formats;
 mod gbnf;
 mod guide;
 mod schema;
+mod strings;
 mod vocab;
 
 pub use compile::{Compiler, Grammar, Source};

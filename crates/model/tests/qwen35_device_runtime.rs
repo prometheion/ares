@@ -15,7 +15,9 @@ use ares_api::{
 };
 use ares_cuda::{Device, Precision, Wait, Wire, device_count};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Rows, Scoring, Session, Spread, Wanted};
+use ares_model::qwen35::device::{
+    Layouts, Options, Qwen35, Rows, Scoring, Session, Spread, Wanted,
+};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
@@ -196,6 +198,152 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference() {
     }
 }
 
+/// Two sequences through prompts read beside a decode, decode steps together and draft
+/// windows of 2 to 17 rows (one segment and two, steps that run as CUDA graphs and one that
+/// launches): every pick with its logit's bits, in the order they came.
+fn two_sequences(session: &mut Session, a: &[u32], b: &[u32]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut note = |picks: &[ares_runtime::Pick]| {
+        out.extend(picks.iter().map(|p| (p.token, p.logit.to_bits())));
+    };
+    fn rows(slot: u32, position: usize, tokens: &[u32], direct: bool, wanted: Wanted) -> Rows<'_> {
+        Rows { slot, position: position as u32, tokens, direct, wanted }
+    }
+    // Sequence 0's prompt in steps of 40 rows (launched) and 20 (graphed).
+    let picks = session.step(&[rows(0, 0, &a[..40], true, Wanted::Last)]).unwrap().to_vec();
+    note(&picks);
+    let picks = session.step(&[rows(0, 40, &a[40..60], true, Wanted::Last)]).unwrap().to_vec();
+    note(&picks);
+    let mut last = [picks[0].token, 0];
+    let mut at = [60usize, 0];
+    // Sequence 1's prompt in steps of 15 rows, each beside a decode step of sequence 0.
+    for chunk in b[..45].chunks(15) {
+        let picks = session
+            .step(&[
+                rows(0, at[0], &last[..1], true, Wanted::Last),
+                rows(1, at[1], chunk, true, Wanted::Last),
+            ])
+            .unwrap()
+            .to_vec();
+        note(&picks);
+        last = [picks[0].token, picks[1].token];
+        at = [at[0] + 1, at[1] + chunk.len()];
+    }
+    // Both decode.
+    for _ in 0..6 {
+        let (t0, t1) = ([last[0]], [last[1]]);
+        let picks = session
+            .step(&[
+                rows(0, at[0], &t0, true, Wanted::Last),
+                rows(1, at[1], &t1, true, Wanted::Last),
+            ])
+            .unwrap()
+            .to_vec();
+        note(&picks);
+        last = [picks[0].token, picks[1].token];
+        at = [at[0] + 1, at[1] + 1];
+    }
+    // Windows of drafts (the sequence's own text, so some are accepted), one per sequence
+    // or one alone: 4 + 4, 8 + 8 (16 rows), 3 + 5, 16 alone, 9 + 8 (17 rows: launched).
+    for (n0, n1) in [(4usize, 4usize), (8, 8), (3, 5), (16, 0), (9, 8)] {
+        let w0: Vec<u32> =
+            std::iter::once(last[0]).chain(a[60..].iter().copied()).take(n0).collect();
+        let w1: Vec<u32> =
+            std::iter::once(last[1]).chain(b[45..].iter().copied()).take(n1).collect();
+        let mut parts = vec![rows(0, at[0], &w0, false, Wanted::All)];
+        if n1 > 0 {
+            parts.push(rows(1, at[1], &w1, false, Wanted::All));
+        }
+        let picks = session.step(&parts).unwrap().to_vec();
+        note(&picks);
+        let accepted = |w: &[u32], picks: &[ares_runtime::Pick]| {
+            let mut n = 1;
+            while n < w.len() && picks[n - 1].token == w[n] {
+                n += 1;
+            }
+            n
+        };
+        let k0 = accepted(&w0, &picks[..n0]);
+        last[0] = picks[k0 - 1].token;
+        at[0] += k0;
+        let mut outcome = vec![k0 as u32];
+        if n1 > 0 {
+            let k1 = accepted(&w1, &picks[n0..]);
+            last[1] = picks[n0 + k1 - 1].token;
+            at[1] += k1;
+            outcome.push(k1 as u32);
+        }
+        session.accept(&outcome).unwrap();
+    }
+    out
+}
+
+/// The steps of up to 16 rows run their blocks as CUDA graphs (`Options::graphs`), recorded
+/// at every step into instances that take the arguments of other steps of the same shape:
+/// on every placement, with the merges of the tensor split pushed as f16 and as f32, two
+/// sequences at once give the picks and the logits' bits of the same steps launched kernel
+/// by kernel. The layouts are fixed: measured at each load, two loads may choose others.
+#[test]
+fn graphs_give_the_bits_of_their_launches_on_every_placement() {
+    let (true, Some(path), Some(capture)) =
+        (enabled(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    else {
+        return;
+    };
+    let a = read_ids(&capture.join("german/base/prompt.tokens"));
+    let b = read_ids(&capture.join("english/base/prompt.tokens"));
+    assert!(a.len() >= 80 && b.len() >= 70, "prompts of {} and {} tokens", a.len(), b.len());
+    let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
+    if device_count().unwrap() >= 2 {
+        let tensor = Spread::Tensor(vec![0.625, 0.375]);
+        placements.push(("tensor split", tensor.clone(), vec![0, 1], Wire::F16));
+        placements.push(("tensor split, f32 merges", tensor, vec![0, 1], Wire::F32));
+        placements.push((
+            "tensor split, attention 1:3",
+            Spread::TensorWithAttention(vec![0.625, 0.375], vec![1.0, 3.0]),
+            vec![0, 1],
+            Wire::F16,
+        ));
+        placements.push(("layer split", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], Wire::F16));
+    } else {
+        eprintln!("one device: the splits are skipped");
+    }
+    for (name, spread, ordinals, wire) in placements {
+        for layouts in [Layouts::File, Layouts::Device] {
+            let run = |graphs: bool| {
+                let opts = Options {
+                    layouts,
+                    wire,
+                    graphs,
+                    logit_rows: 32,
+                    window_rows: 32,
+                    ..options(Precision::Fast)
+                };
+                let (gguf, tokenizer) = common::opened(&path);
+                let model =
+                    Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
+                let devices: Vec<Device> =
+                    ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+                let mut session = Session::start(model, devices, 2, 512, 256 << 20).unwrap();
+                let picks = two_sequences(&mut session, &a, &b);
+                (picks, session.graph_counts())
+            };
+            let (launched, none) = run(false);
+            let (graphed, counts) = run(true);
+            eprintln!("RES {name}, {layouts:?}: {} picks, graphs {counts:?}", graphed.len());
+            assert!(none.iter().all(|c| c.pieces == 0), "{name}: {none:?}");
+            assert!(counts.iter().all(|c| c.pieces > 0 && c.failed == 0), "{name}: {counts:?}");
+            assert_eq!(launched.len(), graphed.len(), "{name}, {layouts:?}");
+            for (i, (l, g)) in launched.iter().zip(&graphed).enumerate() {
+                assert_eq!(
+                    l, g,
+                    "{name}, {layouts:?}: pick {i} differs between launches and graphs"
+                );
+            }
+        }
+    }
+}
+
 fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));
@@ -221,7 +369,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],
-                    tools: None,
+                    tools: Vec::new(),
                     variables: Vec::new(),
                     continue_final: false,
                 },
@@ -332,7 +480,7 @@ fn ask_with(
         model: "q".into(),
         prompt: Prompt::Chat {
             messages: vec![Message::new(Role::User, question)],
-            tools: None,
+            tools: Vec::new(),
             variables: Vec::new(),
             continue_final: false,
         },

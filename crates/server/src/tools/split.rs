@@ -23,13 +23,22 @@
 //! A reply that is held to the grammar of calls has no other shape than the
 //! one read here. Text that does not continue a call the way the format says
 //! (from an engine that did not hold it) ends the call and is content.
+//!
+//! Where no rule binds the reply, a model may drift from the format: a call
+//! without its marker is read back when it is a call of a tool of the request
+//! (see `recover`). Its text is held back from where it may begin until it is
+//! decided, and it comes out whole, a call or content. It is decided as soon
+//! as the text can no longer be a call, not only at its closing tag.
+//!
+//! A request that allows one call (`parallel_tool_calls: false`) gets one:
+//! what follows the first call, a call or not, is content.
 
 use std::collections::HashMap;
 
-use ares_api::ToolFormat;
+use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
-use serde_json::Value;
 
+use super::recover::Drift;
 use crate::sorter::{is_space, partial_suffix};
 
 /// What a splitter found in a piece of the answer.
@@ -55,7 +64,9 @@ pub(crate) enum Part {
 pub(crate) struct CallSplitter {
     format: ToolFormat,
     /// The schema of the arguments of each tool, by its name.
-    tools: HashMap<String, Option<Value>>,
+    tools: HashMap<String, Json>,
+    /// Whether a reply may have more than one call.
+    parallel: bool,
     /// What the ids of the calls start with.
     id: String,
     state: State,
@@ -66,10 +77,16 @@ pub(crate) struct CallSplitter {
     /// The white space that stood before the trigger of the call being read.
     layout: String,
     /// The schema of the tool being called.
-    schema: Option<Value>,
+    schema: Option<Json>,
     /// How many arguments the call has so far.
     arguments: usize,
     finished: bool,
+    /// The form of a call that has drifted from the format, if the format
+    /// has one.
+    drift: Option<Drift>,
+    /// The text of the opening and the name of a drifted call being read,
+    /// and the name.
+    drifted: (String, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,22 +104,38 @@ enum State {
     Json,
     /// In a value that is a string or JSON: it is read whole, then told.
     Either(ValueTypes),
+    /// In a call that drifted from the format, of the tool of this name: it
+    /// is read whole, then told.
+    Drifted,
 }
 
 /// `text` as the inside of a JSON string.
 fn escaped(text: &str) -> String {
-    let quoted = Value::String(text.to_owned()).to_string();
+    let quoted = quoted(text);
     quoted[1..quoted.len() - 1].to_owned()
+}
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("a string is JSON")
 }
 
 impl CallSplitter {
     /// A splitter for replies that may call `tools` (the name and the schema
     /// of the arguments of each). `id` is what the ids of the calls start
-    /// with.
-    pub fn new(format: ToolFormat, tools: HashMap<String, Option<Value>>, id: String) -> Self {
+    /// with; `parallel` says whether a reply may have more than one call.
+    pub fn new(
+        format: ToolFormat,
+        tools: HashMap<String, Json>,
+        parallel: bool,
+        id: String,
+    ) -> Self {
         Self {
+            drift: Drift::of(&format),
+            drifted: (String::new(), String::new()),
             format,
             tools,
+            parallel,
             id,
             state: State::Text,
             buffer: String::new(),
@@ -177,12 +210,24 @@ impl CallSplitter {
             State::String { open } => self.string(parts, open),
             State::Json => self.json(parts),
             State::Either(kinds) => self.either(parts, kinds),
+            State::Drifted => self.drifted(parts),
         }
     }
 
     fn text(&mut self, parts: &mut Vec<Part>) -> bool {
+        if !self.parallel && self.calls > 0 {
+            return self.after_the_call(parts);
+        }
         let trigger = self.format.trigger();
-        if let Some(at) = self.buffer.find(trigger) {
+        let opener = self.drift.as_ref().map(|drift| drift.opener.clone());
+        let drift_at = opener.as_deref().and_then(|opener| self.buffer.find(opener));
+        let trigger_at = self.buffer.find(trigger);
+        if let (Some(at), Some(opener)) = (drift_at, &opener)
+            && trigger_at.is_none_or(|trigger_at| at < trigger_at)
+        {
+            return self.drift_opened(parts, at, opener);
+        }
+        if let Some(at) = trigger_at {
             // The white space before a call is the template's.
             let text = self.buffer[..at].trim_end_matches(is_space);
             self.layout = self.buffer[text.len()..at].to_owned();
@@ -199,14 +244,102 @@ impl CallSplitter {
             }
             return false;
         }
-        // The end may be the start of the trigger, after white space that
-        // would then be the layout before a call.
-        let held = partial_suffix(&self.buffer, trigger);
+        // The end may be the start of the trigger, or of a drifted call,
+        // after white space that would then be the layout before a call.
+        let held = partial_suffix(&self.buffer, trigger)
+            .max(opener.as_deref().map_or(0, |opener| partial_suffix(&self.buffer, opener)));
         let text = &self.buffer[..self.buffer.len() - held];
         let ready = text.trim_end_matches(is_space).len();
         Self::content(parts, &self.buffer[..ready]);
         self.buffer.drain(..ready);
         false
+    }
+
+    /// The text after the one call a reply may have: content, but for the
+    /// white space at its end, which is the layout after the call.
+    fn after_the_call(&mut self, parts: &mut Vec<Part>) -> bool {
+        let ready = if self.finished && self.buffer.chars().all(is_space) {
+            self.buffer.clear();
+            0
+        } else if self.finished {
+            self.buffer.len()
+        } else {
+            self.buffer.trim_end_matches(is_space).len()
+        };
+        Self::content(parts, &self.buffer[..ready]);
+        self.buffer.drain(..ready);
+        false
+    }
+
+    /// The opener of a drifted call stands at `at` of the buffer: the call is
+    /// read when the name is a tool's, and the opener is content otherwise.
+    fn drift_opened(&mut self, parts: &mut Vec<Part>, at: usize, opener: &str) -> bool {
+        let drift = self.drift.as_ref().expect("a drifted call has a form");
+        let name = drift.name(&self.buffer[at + opener.len()..], self.finished);
+        let text = self.buffer[..at].trim_end_matches(is_space);
+        match name {
+            None => {
+                // Not decided yet: the text before it goes out, the white
+                // space that may be its layout and the call wait.
+                let ready = text.len();
+                Self::content(parts, &self.buffer[..ready]);
+                self.buffer.drain(..ready);
+                false
+            }
+            Some(Some((name, len)))
+                if self.tools.contains_key(&name) && (self.parallel || self.calls == 0) =>
+            {
+                self.layout = self.buffer[text.len()..at].to_owned();
+                Self::content(parts, text);
+                let end = at + opener.len() + len;
+                self.schema = self.tools.get(&name).cloned();
+                self.drifted = (self.buffer[at..end].to_owned(), name);
+                self.buffer.drain(..end);
+                self.state = State::Drifted;
+                true
+            }
+            Some(_) => {
+                // Not a call: the opener is text, and so is what follows.
+                let end = at + opener.len();
+                Self::content(parts, &self.buffer[..end]);
+                self.buffer.drain(..end);
+                true
+            }
+        }
+    }
+
+    /// A drifted call, read whole when its end is known: a call of the tool
+    /// when its arguments are the tool's, and content otherwise; content as
+    /// soon as the text so far can be no call of the tool.
+    fn drifted(&mut self, parts: &mut Vec<Part>) -> bool {
+        let drift = self.drift.as_ref().expect("a drifted call has a form");
+        let schema = self.schema.clone().unwrap_or(Json::Object(Vec::new()));
+        let call = match drift.end(&self.buffer, self.finished) {
+            Some((body, end, cut)) => {
+                drift.arguments(&schema, &self.buffer[..body], cut).map(|a| (a, end))
+            }
+            None if drift.may_be_arguments(&schema, &self.buffer) => return false,
+            None => None,
+        };
+        let (head, name) = std::mem::take(&mut self.drifted);
+        match call {
+            Some((arguments, end)) => {
+                let index = self.calls;
+                self.calls += 1;
+                parts.push(Part::Call { index, id: format!("{}{index}", self.id), name });
+                self.fragment(parts, &serde_json::to_string(&arguments).expect("JSON"));
+                self.layout.clear();
+                self.buffer.drain(..end);
+            }
+            None => {
+                // Not a call after all: its text is content, and what follows
+                // its opening is read again.
+                Self::content(parts, &std::mem::take(&mut self.layout));
+                Self::content(parts, &head);
+            }
+        }
+        self.state = State::Text;
+        true
     }
 
     /// The buffer is not a call after all: `seen`, the markup read so far, is
@@ -253,7 +386,7 @@ impl CallSplitter {
         };
         let name = self.buffer[open.len()..open.len() + len].to_owned();
         self.buffer.drain(..open.len() + len + self.format.name_close.len());
-        self.schema = self.tools.get(&name).cloned().flatten();
+        self.schema = self.tools.get(&name).cloned();
         let index = self.calls;
         self.calls += 1;
         self.arguments = 0;
@@ -280,7 +413,7 @@ impl CallSplitter {
                 self.buffer.drain(..open.len() + len + self.format.key_close.len());
                 let separator = if self.arguments > 0 { "," } else { "" };
                 self.arguments += 1;
-                self.fragment(parts, &format!("{separator}{}:", Value::String(key.clone())));
+                self.fragment(parts, &format!("{separator}{}:", quoted(&key)));
                 let kinds = ValueTypes::of(self.schema.as_ref(), &key);
                 self.state = if kinds.only_string() {
                     State::String { open: false }
@@ -368,9 +501,9 @@ impl CallSplitter {
         self.buffer.drain(..at + close.len());
         // JSON of a kind the schema allows is that value; anything else is
         // the string it is written as.
-        let json = match serde_json::from_str::<Value>(&text) {
-            Ok(value) if !value.is_string() && kinds.allows(&value) => text,
-            _ => Value::String(text).to_string(),
+        let json = match serde_json::from_str::<Json>(&text) {
+            Ok(value) if !matches!(value, Json::String(_)) && kinds.allows(&value) => text,
+            _ => quoted(&text),
         };
         self.fragment(parts, &json);
         self.state = State::Arguments;

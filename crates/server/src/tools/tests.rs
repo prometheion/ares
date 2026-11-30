@@ -20,7 +20,12 @@ fn format() -> ToolFormat {
 }
 
 fn splitter() -> CallSplitter {
-    let weather = json!({
+    splitter_of(true)
+}
+
+/// The splitter of a request that allows more than one call or not.
+fn splitter_of(parallel: bool) -> CallSplitter {
+    let weather: Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "city": {"type": "string"},
@@ -28,10 +33,11 @@ fn splitter() -> CallSplitter {
             "where": {"type": "object"},
             "note": {"type": ["string", "null", "number"]},
         },
-    });
-    let tools: HashMap<String, Option<Value>> =
-        [("get_weather".to_owned(), Some(weather)), ("now".to_owned(), None)].into();
-    CallSplitter::new(format(), tools, "call_".into())
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> =
+        [("get_weather".to_owned(), weather), ("now".to_owned(), Json::Object(Vec::new()))].into();
+    CallSplitter::new(format(), tools, parallel, "call_".into())
 }
 
 /// What a reply comes to: its content, and each call as its id, its name and
@@ -249,5 +255,257 @@ fn a_raw_reply_has_its_calls_at_the_first_marker_after_the_reasoning_or_inside_i
         assert_eq!(calls(&got), [call("now", "{}")]);
         let cuts: Vec<usize> = (1..text.len()).collect();
         assert_eq!(sorted_in(&text, &cuts), got);
+    }
+}
+
+// Calls that drifted from the format (`recover`).
+
+const DRIFTED: &str = "I check.\n\n<function=get_weather>\n<parameter=city>\nKöln\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>";
+
+fn arguments(sorted: &Sorted) -> Vec<(String, Value)> {
+    sorted
+        .calls
+        .iter()
+        .map(|(_, name, json)| (name.clone(), serde_json::from_str(json).unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_call_without_its_marker_is_read_back_as_a_call() {
+    let want = vec![("get_weather".to_owned(), json!({"city": "Köln", "days": 3}))];
+    for text in [
+        DRIFTED.to_owned(),
+        format!("{DRIFTED}\n</tool_call>"),
+        format!("{DRIFTED}\n</tool_call>\n"),
+        // The end cut the tags that close the last value and the call.
+        DRIFTED.replace("\n</parameter>\n</function>", ""),
+        DRIFTED.replace("</function>", ""),
+        DRIFTED.replace("\n</parameter>\n</function>", "\n</para"),
+        DRIFTED.replace("</function>", "</func"),
+    ] {
+        let got = sorted(&text);
+        assert_eq!(got.content, "I check.", "{text:?}");
+        assert_eq!(arguments(&got), want, "{text:?}");
+        assert_eq!(got.calls[0].0, "call_0");
+        let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
+        assert_eq!(sorted_in(&text, &cuts), got, "{text:?} in pieces");
+    }
+    // A tool without arguments, and text after a call.
+    let got = sorted("<function=now>\n</function>\nDone.");
+    assert_eq!(arguments(&got), [("now".to_owned(), json!({}))]);
+    assert_eq!(got.content, "\nDone.");
+}
+
+#[test]
+fn the_json_slips_of_a_drifted_call_are_repaired() {
+    let one = |key: &str, value: &str| {
+        let text = format!(
+            "<function=get_weather>\n<parameter={key}>\n{value}\n</parameter>\n</function>"
+        );
+        let got = sorted(&text);
+        (got.content.clone(), arguments(&got).first().map(|(_, a)| a[key].clone()))
+    };
+    let empty = String::new();
+    assert_eq!(
+        one("where", "{'lat': 50.9, 'lon': 6.9,}"),
+        (empty.clone(), Some(json!({"lat": 50.9, "lon": 6.9})))
+    );
+    assert_eq!(
+        one("where", "{\"open\": True, \"none\": None, \"list\": [1, 2,]"),
+        (empty.clone(), Some(json!({"open": true, "none": null, "list": [1, 2]})))
+    );
+    assert_eq!(one("where", "{'it''s': 1}").1, None, "not JSON after the repairs");
+    // A value that may be a string is not repaired: it is the text.
+    assert_eq!(one("note", "None"), (empty.clone(), Some(json!("None"))));
+    assert_eq!(one("days", "3,").1, None);
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn a_drifted_call_that_is_not_a_call_of_the_tools_stays_text() {
+    for text in [
+        // A tool nobody offered, an argument it does not have, an argument twice.
+        "Use <function=other>\n</function> here.",
+        "<function=get_weather>\n<parameter=zip>\n1\n</parameter>\n</function>",
+        "<function=get_weather>\n<parameter=days>\n1\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>",
+        // A value that is no JSON where JSON must stand.
+        "<function=get_weather>\n<parameter=days>\nthree\n</parameter>\n</function>",
+        // Text inside the call that is no argument, and an opener with no name.
+        "<function=now>\nwell\n</function>",
+        "write <function= then a name>",
+        "C++ has <functional> and <function=",
+    ] {
+        let got = sorted(text);
+        assert_eq!((got.content.as_str(), got.calls.len()), (text, 0), "{text:?}");
+        let cuts: Vec<usize> = (1..text.len()).collect();
+        assert_eq!(sorted_in(text, &cuts), got, "{text:?} in pieces");
+    }
+}
+
+#[test]
+fn a_drifted_opener_that_is_followed_by_no_call_goes_out_at_once() {
+    // Prose that names the tag of a call: the stream does not wait for the
+    // end of the reply to tell it is no call.
+    for (text, held) in [
+        (
+            "I will not call <function=get_weather> because",
+            "I will not call <function=get_weather> because",
+        ),
+        ("<function=get_weather>\nwell, ", "<function=get_weather>\nwell,"),
+        ("<function=get_weather>\n<parameter=zip>\n", "<function=get_weather>\n<parameter=zip>"),
+        (
+            "<function=get_weather>\n<parameter=days>\n3\n</parameter>\nso",
+            "<function=get_weather>\n<parameter=days>\n3\n</parameter>\nso",
+        ),
+    ] {
+        let mut splitter = splitter();
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(text));
+        assert_eq!(sorted.content, held, "{text:?}: decided before the end");
+        sorted.take(splitter.push(" more text"));
+        sorted.take(splitter.finish());
+        assert_eq!((sorted.content, sorted.calls.len()), (format!("{text} more text"), 0));
+    }
+    // What may still be a call waits: the start of a tag, or a value not yet closed.
+    for text in [
+        "<function=get_weather>\n",
+        "<function=get_weather>\n<para",
+        "<function=get_weather>\n<parameter=days>\n3",
+        "<function=get_weather>\n<parameter=days>\n3\n</parameter>\n</func",
+    ] {
+        let mut splitter = splitter();
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(text));
+        assert_eq!(sorted.content, "", "{text:?} waits");
+    }
+}
+
+#[test]
+fn a_reply_that_may_call_once_calls_once_and_the_rest_is_content() {
+    let sorted_once = |text: &str| {
+        let mut sorted = Sorted::default();
+        let mut splitter = splitter_of(false);
+        sorted.take(splitter.push(text));
+        sorted.take(splitter.finish());
+        // The same in pieces.
+        let mut pieces = Sorted::default();
+        let mut splitter = splitter_of(false);
+        for (at, c) in text.char_indices() {
+            pieces.take(splitter.push(&text[at..at + c.len_utf8()]));
+        }
+        pieces.take(splitter.finish());
+        assert_eq!(pieces, sorted, "{text:?} in pieces");
+        sorted
+    };
+    let drifted = "<function=now>\n</function>";
+    let marked = "<tool_call>\n<function=now>\n</function>\n</tool_call>";
+    for (first, second) in [(drifted, drifted), (drifted, marked), (marked, drifted)] {
+        let text = format!("{first}\n{second}\n");
+        let got = sorted_once(&text);
+        assert_eq!(calls(&got), [call("now", "{}")], "{text:?}");
+        assert_eq!(got.content, format!("\n{second}"), "{text:?}");
+    }
+    // Allowed more, the same text has two calls.
+    let got = sorted(&format!("{drifted}\n{drifted}"));
+    assert_eq!(got.calls.len(), 2);
+}
+
+/// A small generator of pseudo-random numbers for the property tests.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % n
+    }
+}
+
+#[test]
+fn random_drifted_calls_are_read_back_whole_and_streamed_alike() {
+    let mut rng = Lcg(0xd1f7);
+    let pieces = ["a", "ö", " ", "\n", "<", ">", "</", "x=y", "\"", "'", "{", "}"];
+    for round in 0..300 {
+        let mut city = String::new();
+        for _ in 0..rng.below(8) {
+            city.push_str(pieces[rng.below(pieces.len())]);
+        }
+        // A value that holds the closing tag would end earlier: not here.
+        if city.contains("</parameter>") || city.starts_with('\n') || city.ends_with('\n') {
+            continue;
+        }
+        let days = rng.below(1000) as i64 - 500;
+        // Never a whole number, which the text would write as an integer.
+        let lat = (rng.below(100) as f64 + 0.5) / 4.0;
+        let (where_text, where_value) = match rng.below(3) {
+            0 => (format!("{{\"lat\": {lat}}}"), json!({"lat": lat})),
+            1 => (format!("{{'lat': {lat},}}"), json!({"lat": lat})),
+            _ => (format!("{{\"lat\": {lat}, \"ok\": True"), json!({"lat": lat, "ok": true})),
+        };
+        let mut arguments = vec![
+            ("city", city.clone(), json!(city)),
+            ("days", days.to_string(), json!(days)),
+            ("where", where_text, where_value),
+        ];
+        arguments.truncate(1 + rng.below(3));
+        let mut text = ["", "Sure.", "Let me look.\n"][rng.below(3)].to_owned();
+        text.push_str(["", "\n\n", " "][rng.below(3)]);
+        text.push_str("<function=get_weather>\n");
+        for (key, raw, _) in &arguments {
+            text.push_str(&format!("<parameter={key}>\n{raw}\n</parameter>\n"));
+        }
+        let ending = ["</function>", "</function>\n</tool_call>", "", "</function>\n</tool_c"];
+        text.push_str(ending[rng.below(ending.len())]);
+        let want: serde_json::Map<String, Value> =
+            arguments.iter().map(|(key, _, value)| ((*key).to_owned(), value.clone())).collect();
+        let whole = sorted(&text);
+        assert_eq!(
+            arguments_of(&whole),
+            [("get_weather".to_owned(), Value::Object(want))],
+            "round {round}: {text:?}"
+        );
+        let cuts: Vec<usize> = (0..rng.below(6))
+            .map(|_| rng.below(text.len()))
+            .filter(|at| *at > 0 && text.is_char_boundary(*at))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(sorted_in(&text, &cuts), whole, "round {round}: {text:?} cut at {cuts:?}");
+    }
+}
+
+fn arguments_of(sorted: &Sorted) -> Vec<(String, Value)> {
+    arguments(sorted)
+}
+
+#[test]
+fn random_text_that_is_no_call_is_content_byte_for_byte() {
+    let mut rng = Lcg(0x7e47);
+    let pieces = [
+        "<function=",
+        "<function=nope>\n",
+        "<function=get_weather>\n",
+        "<parameter=zip>\n",
+        "</parameter>\n",
+        "</function>",
+        "x",
+        " ",
+        "\n",
+        "<",
+        ">",
+        "=",
+        "ä",
+    ];
+    for round in 0..500 {
+        let mut text = String::new();
+        for _ in 0..rng.below(12) {
+            text.push_str(pieces[rng.below(pieces.len())]);
+        }
+        let whole = sorted(&text);
+        if !whole.calls.is_empty() {
+            continue;
+        }
+        assert_eq!(whole.content, text, "round {round}");
+        let cuts: Vec<usize> = (1..text.len()).filter(|at| text.is_char_boundary(*at)).collect();
+        assert_eq!(sorted_in(&text, &cuts), whole, "round {round}: {text:?}");
     }
 }

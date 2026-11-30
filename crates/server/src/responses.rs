@@ -44,11 +44,14 @@
 //!
 //! A message of the user may have `input_image` parts, an image given by a
 //! data URL in `image_url` (`detail` is accepted), which become `image_url`
-//! parts of the chat body.
+//! parts of the chat body, and `input_file` parts, a text document given by
+//! `file_data` (a data URL or base64) with its `filename`, which become
+//! `file` parts ([`crate::documents`]; a PDF is not read yet).
 //!
-//! Anything else is refused with a 400 that names it: `input_file` and
-//! `input_audio` parts (input other than text and images is not built), an
-//! `input_image` elsewhere or given by `file_id`, tools that are not
+//! Anything else is refused with a 400 that names it: `input_audio` parts
+//! (input other than text, images and text files is not built), an
+//! `input_image` elsewhere or given by `file_id`, an `input_file` given by
+//! `file_id` or `file_url`, tools that are not
 //! functions (`web_search`, `file_search`, `code_interpreter`,
 //! `computer_use`, `mcp`, `local_shell`, `custom` and the like) and the items
 //! they leave in a history, `prompt` templates, `top_logprobs`,

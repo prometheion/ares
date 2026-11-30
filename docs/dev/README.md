@@ -34,7 +34,7 @@ repository and are not needed to build, run or test Ares.
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
-| [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, tool calls, the Messages and Responses APIs |
+| [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, JSON values, tool calls, the Messages and Responses APIs |
 
 ## Experiments
 
@@ -119,6 +119,7 @@ ports, limits).
 | `crates/quant` | CPU reference for every quantization type; the K/V formats |
 | `crates/cuda` | CUDA device layer and kernels |
 | `crates/vulkan` | Vulkan device layer and shaders |
+| `crates/gpu` | One surface over both device layers (`Gpu`: the backends' types and traits), for the code above them; the benchmarks that run both |
 | `crates/state` | Sequence state: pages, prefix sharing, checkpoints |
 | `crates/store` | Sequence state on disk (the prompt cache that survives restarts) |
 | `crates/io` | Reads of weights straight from the model file (io_uring, direct I/O) |

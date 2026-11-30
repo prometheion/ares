@@ -349,12 +349,14 @@ impl Runtime {
             // (a default of the model, say) has nothing to bound.
             None => Vec::new(),
         };
+        let limits = request.sampling.loop_limits()?;
         let model = self.model.clone();
         let filter: Option<Box<dyn TokenFilter>> = Some(Box::new(Guard::new(
             Arc::new(move |token, text: &mut Vec<u8>| model.piece(token, text)),
             filter,
             thinking.clone(),
             request.sampling.reasoning_budget_tokens,
+            limits,
             forced,
         )));
         let submission = Box::new(Submission {
@@ -710,6 +712,9 @@ impl Engine for Runtime {
                 checkpoints_held: c.ssd.states_held,
                 checkpoints_kept: c.ssd.states_kept,
             },
+            graph_pieces: c.graphs.pieces,
+            graph_instances: c.graphs.instantiated,
+            graph_failures: c.graphs.failed,
         })
     }
 }
