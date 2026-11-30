@@ -510,45 +510,67 @@ impl Cache {
     ///
     /// With a level on SSD the end state takes the place all the same from an
     /// anchor at a page boundary (Flash-Next's, and a prompt's whose last
-    /// message ends where a step does not) once the anchor's copy has run:
-    /// the anchor goes to the drive as it leaves
-    /// ([`Cache::index_state_out`]) and comes back for a turn that parts
-    /// inside the reply ([`Cache::want_state`]), and a turn that keeps the
-    /// reply, as an agent's next turn after a tool call does, resumes at the
-    /// end. Until 2026-11-29 the end state stayed out there too: once the
-    /// anchor of the agent's second turn was taken (#90), the third turn
-    /// replayed the 245 rows of the second's reply and its last page.
+    /// message ends where a step does not) that the drive has: it was written
+    /// ahead while the reply was computed ([`Cache::write_anchor_ahead`]) and
+    /// comes back alone for a turn that parts inside the reply
+    /// ([`Cache::want_state`]), and a turn that keeps the reply, as an agent's
+    /// next turn after a tool call does, resumes at the end. Until 2026-11-29
+    /// the end state stayed out there too: once the anchor of the agent's
+    /// second turn was taken (#90), the third turn replayed the 245 rows of the
+    /// second's reply and its last page. For a few hours it took the place
+    /// from an anchor that went to the drive only as it left: a chat's next
+    /// question, which comes at once, looked before the write was done and
+    /// replayed every row from the root (review 1 of #90: 6272 rows, 26 to
+    /// 35 s to the first token against main's 7 to 12).
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
-        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
-        if in_ram == 0 && self.index.checkpoints() > 0 {
-            let ranks = self.index.checkpoint_ranks(&self.policy);
-            let roots = ranks.iter().filter(|rank| rank.root).count();
-            let mut others = ranks.iter().filter(|rank| !rank.root);
-            let one = self.policy_now().capacity() <= roots + 1;
-            if let (true, Some(only), None) = (one, others.next(), others.next())
-                && only.by == Some(owner)
-                && !only.aged
-                && !self.anchor_goes_to_drive(only.checkpoint.0 as u32, only.hash)
-            {
-                return Saved::default();
-            }
+        if let Some(only) = self.anchor()
+            && only.by == Some(owner)
+            && !only.aged
+            && !self.ssd.as_ref().is_some_and(|ssd| ssd.stored(Kind::State, only.hash))
+        {
+            return Saved::default();
         }
         self.save(slot, hash, owner, false)
     }
 
-    /// The anchor in `place`, at the end of page `hash`, would go to the
-    /// drive if it left now and be found there again: there is a level on SSD,
-    /// it is a page's (a tail's state is written with the tail's page only
-    /// while the index holds both, [`Cache::leave_cards`]), its copy into
-    /// the place has run (a save that still waits for its record has nothing
-    /// to write, [`Cache::give_up`]), and a buffer waits for it besides those
-    /// of the checkpoints that leave before it: one that finds none within a
-    /// quarter of a second is not written, and the anchor would be lost where
-    /// the place kept it.
-    fn anchor_goes_to_drive(&self, place: u32, hash: ChainHash) -> bool {
-        self.ssd.as_ref().is_some_and(|ssd| ssd.spare_state_buffers() > self.states_out.len())
-            && self.index.page(hash).is_some()
-            && !self.saves.iter().any(|copy| copy.place == place)
+    /// The one checkpoint of the conversations when the budget holds one
+    /// besides the roots and nothing is in RAM: the anchor that
+    /// [`Cache::save_end`] keeps.
+    pub(super) fn anchor(&self) -> Option<CheckpointRank> {
+        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
+        if in_ram > 0 || self.index.checkpoints() == 0 {
+            return None;
+        }
+        let ranks = self.index.checkpoint_ranks(&self.policy);
+        let roots = ranks.iter().filter(|rank| rank.root).count();
+        let mut others = ranks.iter().filter(|rank| !rank.root);
+        let one = self.policy_now().capacity() <= roots + 1;
+        match (one, others.next(), others.next()) {
+            (true, Some(only), None) => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// With a level on SSD, the anchor of [`Cache::anchor`] at a page
+    /// boundary goes to the drive ahead, staying in its place, once its copy
+    /// has run and a buffer is spare beside the checkpoints that leave: the
+    /// request's end state takes the place from it when the drive has it
+    /// ([`Cache::save_end`]). A tail's state is written with its page only
+    /// while the index holds both ([`Cache::leave_cards`]).
+    pub(super) fn write_anchor_ahead(&mut self) {
+        let Some(only) = self.anchor() else { return };
+        let place = only.checkpoint.0 as u32;
+        let Some(ssd) = &self.ssd else { return };
+        if ssd.has_or_queued(Kind::State, only.hash)
+            || ssd.spare_state_buffers() <= self.states_out.len()
+            || self.saves.iter().any(|copy| copy.place == place)
+        {
+            return;
+        }
+        let Some((_, parent, depth)) = self.index.page(only.hash) else { return };
+        let out = StateOut { place, hash: only.hash, parent, depth, keep: true };
+        self.ssd.as_mut().expect("checked above").queue(Kind::State, only.hash);
+        self.states_out.push(out);
     }
 
     /// Queues the restore of `id` into `slot` for the next record.

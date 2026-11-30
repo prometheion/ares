@@ -85,22 +85,32 @@ fn with_one_place_an_end_state_does_not_push_out_its_own_anchor() {
 }
 
 #[test]
-fn with_one_place_and_a_drive_an_end_state_sends_its_anchor_there() {
+fn with_one_place_and_a_drive_an_end_state_takes_the_place_from_an_anchor_written_ahead() {
     // An agent's next turn sends the reply back whole after a tool call, and
     // resumes at the end state; the anchor waits on the drive for a turn that
-    // parts inside the reply (#90).
+    // parts inside the reply (#90). It is written ahead while the reply is
+    // computed: a chat's next question comes at once and must find it there
+    // (review 1 of #90).
     let mut f = Following::with("end-anchor", true, STATE);
+    let mut devices = Devices::default();
     let hashes = f.hashes.clone();
     assert_eq!(f.cache.policy_now().capacity(), 1);
     assert!(f.cache.save(0, hashes[1], Owner(1), false).taken);
     // Before the anchor's copy has run there is nothing to write: it stays.
+    f.pumped(&mut devices);
     assert!(!f.cache.save_end(0, hashes[2], Owner(1)).taken);
     let (copies, _) = written(&mut f.cache);
     assert_eq!(copies.len(), 1);
+    // Copied: it goes to the drive ahead and stays in its place.
+    let asked = f.pumped(&mut devices);
+    assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "{asked:?}");
+    assert_eq!(f.written().states_written, 1);
+    assert!(f.cache.index.checkpoint(hashes[1]).is_some());
+    // Then the end state takes the place, and nothing more is written.
     let end = f.cache.save_end(0, hashes[2], Owner(1));
     assert_eq!((end.taken, end.dropped), (true, 1));
     assert_eq!(f.cache.index.checkpoint(hashes[1]), None);
-    assert_eq!(f.cache.states_out.iter().map(|out| out.hash).collect::<Vec<_>>(), [hashes[1]]);
+    assert!(f.cache.states_out.is_empty());
 }
 
 #[test]

@@ -303,6 +303,7 @@ impl Cache {
     /// need next, one batch of transfers, and what it came to.
     pub(in crate::cache) fn round(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         self.ask();
+        self.write_anchor_ahead();
         let per_page = u64::from(self.cells_per_page);
         let (mut batch, mut notes) = (Vec::new(), Vec::new());
         // What left the devices and what leaves RAM, first: the pages of the

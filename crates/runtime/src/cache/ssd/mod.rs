@@ -652,6 +652,11 @@ impl Ssd {
     }
 
     /// The store has the record, or it is on its way there.
+    /// Whether the store has a record of `kind` under `hash`, written.
+    pub(super) fn stored(&self, kind: Kind, hash: ChainHash) -> bool {
+        self.shared.store().contains(kind, hash)
+    }
+
     pub(super) fn has_or_queued(&self, kind: Kind, hash: ChainHash) -> bool {
         self.queued.contains(&(kind, hash)) || self.shared.store().contains(kind, hash)
     }
