@@ -15,10 +15,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::Gguf;
-use ares_tokenizer::{
-    ChatOptions, EncodeOptions, Json, Message, TokenKind, Tokenizer, Tool, ToolCall,
-};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
 
 fn model() -> Option<(Gguf, Tokenizer)> {
     let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
@@ -138,9 +137,13 @@ fn string(json: Option<&Json>) -> Option<String> {
     }
 }
 
+/// What a request asks a template to render.
+type Asked = (Vec<Message>, Vec<Tool>, ChatOptions);
+
 /// The messages, tools and options of a request in the shape of the OpenAI API. `None` for a
-/// request that has no counterpart here (images).
-fn request(body: &Json) -> Option<(Vec<Message>, Vec<Tool>, ChatOptions)> {
+/// request that has no counterpart here (images), `Some(Err)` for one the server refuses before
+/// the template (arguments of a call that are not JSON).
+fn request(body: &Json) -> Option<Result<Asked, String>> {
     let Some(Json::Array(list)) = get(body, "messages") else { return None };
     let mut messages = Vec::new();
     for item in list {
@@ -166,8 +169,11 @@ fn request(body: &Json) -> Option<(Vec<Message>, Vec<Tool>, ChatOptions)> {
             for call in calls {
                 let function = get(call, "function")?;
                 let arguments = match get(function, "arguments")? {
-                    Json::String(text) => text.clone(),
-                    other => other.dump(),
+                    Json::String(text) => match serde_json::from_str(text) {
+                        Ok(arguments) => arguments,
+                        Err(e) => return Some(Err(format!("arguments that are not JSON: {e}"))),
+                    },
+                    other => other.clone(),
                 };
                 message.tool_calls.push(ToolCall {
                     id: string(get(call, "id")),
@@ -204,7 +210,11 @@ fn request(body: &Json) -> Option<(Vec<Message>, Vec<Tool>, ChatOptions)> {
             options.variables.push((key.clone(), value.clone()));
         }
     }
-    Some((messages, tools, options))
+    Some(Ok((messages, tools, options)))
+}
+
+fn dump(json: &Json) -> String {
+    serde_json::to_string(json).unwrap()
 }
 
 /// FNV-1a over the bytes, which names the fixture of a template.
@@ -228,18 +238,20 @@ fn renders_the_prompts_of_llama_cpp() {
     };
     let (mut rendered, mut refused) = (0, 0);
     for (n, line) in golden.lines().enumerate() {
-        let case = Json::parse(line).unwrap();
+        let case: Json = serde_json::from_str(line).unwrap();
         let body = get(&case, "request").unwrap();
-        let ours = request(body).map(|(m, t, o)| tokenizer.render_chat(&m, &t, &o));
+        let ours = request(body).map(|asked| {
+            asked.and_then(|(m, t, o)| tokenizer.render_chat(&m, &t, &o).map_err(|e| e.to_string()))
+        });
         match (get(&case, "prompt"), &ours) {
             (Some(Json::String(want)), Some(Ok(got))) => {
-                assert_eq!(got, want, "request {n}: {}", body.dump());
+                assert_eq!(got, want, "request {n}: {}", dump(body));
                 rendered += 1;
             }
             (None, Some(Err(_))) => refused += 1,
             // A request with an image: llama.cpp refuses it as well, without a multimodal projector.
             (None, None) => refused += 1,
-            (want, got) => panic!("request {n}: llama.cpp {want:?}, here {got:?}: {}", body.dump()),
+            (want, got) => panic!("request {n}: llama.cpp {want:?}, here {got:?}: {}", dump(body)),
         }
     }
     assert!(rendered > 100 && refused > 0, "{rendered} prompts, {refused} refusals");

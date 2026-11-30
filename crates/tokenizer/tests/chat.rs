@@ -2,7 +2,8 @@
 
 mod common;
 
-use ares_tokenizer::{ChatError, ChatOptions, ChatTemplate, Json, Message, Tool, ToolCall};
+use ares_api::{Json, Tool, ToolCall};
+use ares_tokenizer::{ChatError, ChatOptions, ChatTemplate, Message};
 use common::*;
 
 /// A template in the shape of ChatML: turns introduced by `<|im_start|>role` and ended by
@@ -53,7 +54,7 @@ fn no_prompt() -> ChatOptions {
 }
 
 fn json(text: &str) -> Json {
-    Json::parse(text).unwrap()
+    serde_json::from_str(text).unwrap()
 }
 
 #[test]
@@ -107,7 +108,7 @@ fn gives_the_optional_fields_only_when_they_are_there() {
         reasoning_content: "why".into(),
         name: "get".into(),
         tool_call_id: "c1".into(),
-        tool_calls: vec![ToolCall { id: None, name: "f".into(), arguments: "{}".into() }],
+        tool_calls: vec![ToolCall { id: None, name: "f".into(), arguments: json("{}") }],
     };
     assert_eq!(
         render(template, &[user("x"), full], &no_prompt()).unwrap(),
@@ -120,14 +121,16 @@ fn turns_the_arguments_of_a_call_into_an_object_and_keeps_the_order_of_keys() {
     let call = ToolCall {
         id: Some("c1".into()),
         name: "search".into(),
-        arguments: r#"{"zeta": 1, "alpha": {"y": [1, 2.5, "x", null, true], "b": "ä\n"}, "n": 12345678901234567890}"#.into(),
+        arguments: json(
+            r#"{"zeta": 1, "alpha": {"y": [1, 2.5, "x", null, true], "b": "ä\n"}, "n": 12345678901234567890}"#,
+        ),
     };
     let message =
         Message { role: "assistant".into(), tool_calls: vec![call], ..Message::default() };
     assert_eq!(
         chatml().render(&[message], &[], &no_prompt()).unwrap(),
         "<|im_start|>assistant\n<call name=\"search\">{\"zeta\": 1, \"alpha\": {\"y\": [1, 2.5, \"x\", null, true], \
-         \"b\": \"ä\\n\"}, \"n\": -6101065172474983726}</call><|im_end|>\n"
+         \"b\": \"ä\\n\"}, \"n\": 12345678901234567890}</call><|im_end|>\n"
     );
     let ids =
         "{% for m in messages %}{{ m.tool_calls[0].id }}|{{ m.tool_calls[0].type }};{% endfor %}";
@@ -136,28 +139,19 @@ fn turns_the_arguments_of_a_call_into_an_object_and_keeps_the_order_of_keys() {
         tool_calls: vec![ToolCall {
             id: Some("c9".into()),
             name: "f".into(),
-            arguments: "{}".into(),
+            arguments: json("{}"),
         }],
         ..Message::default()
     };
     let without_id = Message {
         role: "assistant".into(),
-        tool_calls: vec![ToolCall { id: None, name: "f".into(), arguments: "{}".into() }],
+        tool_calls: vec![ToolCall { id: None, name: "f".into(), arguments: json("{}") }],
         ..Message::default()
     };
     assert_eq!(
         render(ids, &[with_id, without_id], &no_prompt()).unwrap(),
         "c9|function;|function;"
     );
-}
-
-#[test]
-fn refuses_tool_arguments_that_are_not_json() {
-    let call = ToolCall { id: None, name: "search".into(), arguments: "{not json".into() };
-    let message =
-        Message { role: "assistant".into(), tool_calls: vec![call], ..Message::default() };
-    let error = chatml().render(&[message], &[], &no_prompt()).unwrap_err();
-    assert!(matches!(&error, ChatError::Invalid(what) if what.contains("search")), "{error}");
 }
 
 #[test]
@@ -236,8 +230,8 @@ fn writes_json_the_way_python_does() {
         "[0.5, 1.0, 100.0, 1e-05, 1e+16, 1e+22, -0.0, 3.14159, 123456789.125]"
     );
     assert_eq!(
-        with("[0, -7, 9223372036854775807, 9223372036854775808]"),
-        "[0, -7, 9223372036854775807, -9223372036854775808]"
+        with("[0, -7, 9223372036854775807, 9223372036854775808, 18446744073709551615]"),
+        "[0, -7, 9223372036854775807, 9223372036854775808, 18446744073709551615]"
     );
     assert_eq!(with("[true, false, null]"), "[true, false, null]");
 }

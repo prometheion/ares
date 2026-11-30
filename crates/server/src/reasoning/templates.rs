@@ -96,10 +96,9 @@ impl Trip {
 impl Rig {
     fn options(&self, thinking: bool) -> ChatOptions {
         // The server's defaults: the thinking of earlier turns stays in the prompt.
-        let mut variables =
-            vec![("preserve_reasoning".to_owned(), ares_tokenizer::Json::Bool(true))];
+        let mut variables = vec![("preserve_reasoning".to_owned(), ares_api::Json::Bool(true))];
         if !thinking {
-            variables.push(("enable_thinking".to_owned(), ares_tokenizer::Json::Bool(false)));
+            variables.push(("enable_thinking".to_owned(), ares_api::Json::Bool(false)));
         }
         ChatOptions { variables, ..ChatOptions::default() }
     }

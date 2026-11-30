@@ -7,9 +7,9 @@
 
 use std::path::PathBuf;
 
+use ares_api::Json;
 use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, PruneRule};
-use ares_tokenizer::Json;
 
 /// The cells of a page of sequence state: what the attention kernels store
 /// per page-table entry.

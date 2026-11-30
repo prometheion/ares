@@ -215,6 +215,7 @@ dependencies = [
  "ares-api",
  "ares-gguf",
  "minijinja",
+ "serde_json",
  "sha2",
  "thiserror",
 ]

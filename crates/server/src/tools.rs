@@ -51,7 +51,7 @@ mod split;
 
 use std::collections::HashMap;
 
-use ares_api::{Engine, Interrupt, Json, Shape, Start, Structure, ToolFormat};
+use ares_api::{Engine, Interrupt, Json, Shape, Start, Structure, Tool, ToolFormat};
 use ares_grammar::calls::{CallRule, Callable};
 use serde_json::Value;
 
@@ -64,14 +64,6 @@ pub(crate) use split::{CallSplitter, Part};
 
 /// The members of a request body that are about tools.
 pub(crate) const FIELDS: &[&str] = &["tools", "tool_choice", "parallel_tool_calls"];
-
-/// A tool of a request.
-#[derive(Debug, Clone, PartialEq)]
-struct Tool {
-    name: String,
-    /// The JSON schema of its arguments.
-    parameters: Option<Value>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Choice {
@@ -89,6 +81,14 @@ pub(crate) struct Asked {
     choice: Choice,
     /// Whether a reply may hold several calls.
     parallel: bool,
+}
+
+impl Asked {
+    /// The tools of the request, which the prompt shows whatever the rule of
+    /// the reply makes of them.
+    pub(crate) fn offered(&self) -> &Vec<Tool> {
+        &self.tools
+    }
 }
 
 /// Reads the fields of a chat request that are about tools.
@@ -192,19 +192,18 @@ fn tool(index: usize, value: &Json) -> Result<Tool, ApiError> {
         Some(Json::String(name)) if !name.is_empty() => name.clone(),
         _ => return Err(refuse(format!("{at}.function.name must be a string that is not empty"))),
     };
-    if !matches!(function.get("description"), None | Some(Json::Null | Json::String(_))) {
-        return Err(refuse(format!("{at}.function.description must be a string")));
-    }
+    let description = match function.get("description") {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::String(description)) => description.clone(),
+        Some(_) => return Err(refuse(format!("{at}.function.description must be a string"))),
+    };
     // The arguments are held to the schema either way.
     if !matches!(function.get("strict"), None | Some(Json::Null | Json::Bool(_))) {
         return Err(refuse(format!("{at}.function.strict must be a boolean")));
     }
     let parameters = match function.get("parameters") {
-        None | Some(Json::Null) => None,
-        Some(schema @ Json::Object(_)) => Some(
-            serde_json::to_value(schema)
-                .map_err(|e| refuse(format!("{at}.function.parameters cannot be read: {e}")))?,
-        ),
+        None | Some(Json::Null) => Json::Object(Vec::new()),
+        Some(schema @ Json::Object(_)) => schema.clone(),
         Some(other) => {
             return Err(refuse(format!(
                 "{at}.function.parameters must be an object, got {}",
@@ -212,7 +211,7 @@ fn tool(index: usize, value: &Json) -> Result<Tool, ApiError> {
             )));
         }
     };
-    Ok(Tool { name, parameters })
+    Ok(Tool { name, description, parameters })
 }
 
 /// Refuses a member of the object at `at` of a tool that is not one of
@@ -267,9 +266,11 @@ pub(crate) fn apply(
         Choice::Named(name) => asked.tools.iter().filter(|tool| tool.name == *name).collect(),
         _ => asked.tools.iter().collect(),
     };
+    let schemas: Vec<Value> = offered.iter().map(|tool| schema(&tool.parameters)).collect();
     let callable: Vec<Callable<'_>> = offered
         .iter()
-        .map(|tool| Callable { name: &tool.name, parameters: tool.parameters.as_ref() })
+        .zip(&schemas)
+        .map(|(tool, schema)| Callable { name: &tool.name, parameters: Some(schema) })
         .collect();
     let triggered = asked.choice == Choice::Auto;
     let rule = |triggered: bool| {
@@ -300,8 +301,13 @@ pub(crate) fn apply(
 
 fn splitter(format: ToolFormat, tools: &[Tool], id: ares_api::RequestId) -> CallSplitter {
     let schemas: HashMap<String, Option<Value>> =
-        tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())).collect();
+        tools.iter().map(|tool| (tool.name.clone(), Some(schema(&tool.parameters)))).collect();
     CallSplitter::new(format, schemas, call_ids(id))
+}
+
+/// A schema as the grammar reads it.
+fn schema(parameters: &Json) -> Value {
+    serde_json::to_value(parameters).expect("a JSON value is JSON")
 }
 
 /// What the ids of the calls of the request `id` start with.

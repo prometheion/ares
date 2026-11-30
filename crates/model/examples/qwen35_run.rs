@@ -1119,7 +1119,7 @@ fn ask(
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages: vec![ares_api::Message::new(Role::User, question)],
-                    tools: None,
+                    tools: Vec::new(),
                     variables: Vec::new(),
                     continue_final: false,
                 },
@@ -1218,7 +1218,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         variables: args
             .chat_vars
             .iter()
-            .map(|(name, text)| (name.clone(), ares_tokenizer::Json::String(text.clone())))
+            .map(|(name, text)| (name.clone(), ares_api::Json::String(text.clone())))
             .collect(),
         ..ChatOptions::default()
     };
@@ -1534,7 +1534,7 @@ fn converse(
                 model: String::new(),
                 prompt: Prompt::Chat {
                     messages,
-                    tools: None,
+                    tools: Vec::new(),
                     variables: Vec::new(),
                     continue_final: false,
                 },

@@ -1441,7 +1441,7 @@ mod tests {
         let model = SyntheticModel::new(SyntheticConfig::small(Split::Single, 1)).unwrap();
         let prompt = Prompt::Chat {
             messages: vec![Message::new(Role::User, "hi")],
-            tools: None,
+            tools: Vec::new(),
             variables: Vec::new(),
             continue_final: false,
         };

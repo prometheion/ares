@@ -1,4 +1,4 @@
-# The APIs: request defaults, thinking, tools, Messages, Responses
+# The APIs: request defaults, thinking, JSON values, tools, Messages, Responses
 
 **The defaults of a model's requests.** A model has its own value for every
 sampling field a request can leave out, and its own limits for the length of
@@ -243,6 +243,32 @@ Measured 2026-11-11 with Qwen3.8-27B on both cards: 79.2, 75.3 and 78.8
 tokens per second for German, English and code through HTTP, which is what
 the same model gives without HTTP; the first token after 76 to 121 ms; two
 requests at once at 63 tokens per second each.
+
+**JSON values.** A JSON value on its way from a request to the chat template
+is one type, `ares_api::Json`: the body of a request as the server reads it,
+the schemas of tools and the arguments of calls, the variables of a template
+and the template's view of them. `ares-api` has no JSON library: text becomes
+a value through `serde`, with `serde_json` in the server.
+
+- *Integers above `i64::MAX`*, decided once (`crates/api/src/json.rs`): an
+  integer is exact from `i64::MIN` to `u64::MAX`, `Json::Int` up to
+  `i64::MAX` and `Json::Uint` above it, so it has one representation; every
+  other number is the nearest float (a fraction or an exponent, an integer
+  outside that range, and `-0`). That is how `serde_json` reads numbers, and
+  it holds on every path: such an integer in a tool's schema, in the arguments
+  of an earlier call or in `chat_template_kwargs` is the same integer in the
+  prompt and in an answer. llama.cpp's templates see an integer above
+  `i64::MAX` wrapped to a negative number; Ares does not copy that.
+- *Objects* keep the order of the text, which is the order a template shows a
+  tool's properties in, and hold a key once: a repeated key keeps the place of
+  its first appearance and the value of its last, as Python's `json`,
+  JavaScript and `serde_json` read it. A body of many keys is read in time
+  proportional to its length.
+- *Tools and calls are typed*: `ares_api::Tool` (the name, the description and
+  the schema, all a template sees of a tool) and `ares_api::ToolCall` (the id,
+  the name and the arguments as an object). The front end reads them once, the
+  arguments of an earlier call from their JSON text included, and the template
+  gets them as they are.
 
 **Tool calls.** A chat request can bring `tools`. The chat template writes
 them into the prompt, and the model calls one by writing the call into its
