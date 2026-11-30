@@ -372,3 +372,25 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
 
   The drain writes the same records as main's; how long that takes is the drive's, and it
   varied from 5 to 52 s for the same 2.5 to 2.9 GB in both builds.
+- *Test machine* (RTX 4060 Ti, the card unchanged, sm_89; UD-Q4_K_XL, `--ram 40G --cache`, MTP
+  drafts; its own NVMe, 71 % full), fix9 (676b4332) and main alternating (fix9, main, main,
+  fix9), load 1.10 to 1.44 at the starts:
+
+  | | main (2) | fix9 (2) |
+  | --- | --- | --- |
+  | Turn 1 / 2 / 3, first round | 13.7-13.8 / 17.4 / 4.0-5.6 s | 13.5-14.3 / 17.5-18.2 / 3.4-4.0 s |
+  | Turn 1 / 2 / 3 asked again | 19.4-20.6 / 21.3 / 7.8-8.6 s (512 / 6134-6183 / 159-256 rows; 39 / 45 / 22 GB of experts) | 3.6-3.7 / 5.2-5.4 / 1.0-2.0 s (0 / 0-50 / 12-36 rows; 7 / 16 / 6 GB) |
+  | Chat, cold prompts 1 / 2 / 3 | 17.2-17.6 / 17.2-17.6 / 20.4 s | 17.3-17.9 / 17.3-17.9 / 20.4-21.2 s |
+  | Chat, next question 1 / 2 / 3 | 7.3-7.6 / 4.8 / 5.9-7.2 s | 7.8-8.1 / 4.8-5.0 / 7.9-8.4 s |
+  | Decode, first / second ask (tokens/s) | 12.9-18.0 / 21.2-35.5 | 12.6-16.2 / 20.8-25.3 |
+  | Written to the drive per session | 0.71-0.94 GB (6-8 checkpoints) | 1.06 GB (9), 6 read back |
+  | Ready after / stop | 51.8-56.0 s / 1.0-8.0 s | 54.3-54.5 s / 1.0 s |
+  | VRAM / MemAvailable loaded | 14610 MiB / 20.4-20.5 GiB | the same |
+
+  The chat's next question computes 92 to 192 rows, as many as the first reply (which differs
+  from run to run at near ties) left after the anchor. At the same rows fix9 takes 0.2 to 0.4 s
+  longer (main 187 rows 7.63 s, fix9 187 and 188 rows 7.81 and 8.03 s), 50 ms of which the
+  request waits in line for the anchor from the drive (main: 0.5 ms). This drive shows no slow
+  phases: every cold prompt is within 0.8 s of main's. Decode differs within the spread of the
+  sessions (each run's texts differ, with MTP drafts), and its requests neither wrote nor read
+  the drive in either build.
