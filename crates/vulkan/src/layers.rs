@@ -45,9 +45,9 @@
 //! - The fused kernels ([`LayerKernels::gated_norm_quant`], [`LayerKernels::swiglu_quant`])
 //!   write the quantized activations in this crate's format
 //!   ([`crate::Kernels::quantize_activations`]: codes and pairs) and, behind them, the f32
-//!   values they computed ([`quantized_activation_copy_offset`]). CUDA's own format carries
-//!   that copy inside; here the weight kernels of the float types and the conversion to f16
-//!   for the tensor cores are pointed at it.
+//!   values they computed: the whole of [`ares_quant::act::Layout`], the copy at its
+//!   `values_at`. CUDA's own format carries that copy inside; here the weight kernels of the
+//!   float types and the conversion to f16 for the tensor cores are pointed at it.
 //! - The rotary table is computed in 64-bit integers, not in f64 (GLSL has no sine of a
 //!   double and a device need not have doubles): see `shaders/layer_rope_table.comp`. It
 //!   needs `freq_base > 1`.
@@ -429,21 +429,6 @@ fn check_align(what: &'static str, ptr: DevicePtr, align: u64) -> Result<()> {
 
 fn invalid(what: &'static str, detail: String) -> Error {
     Error::Invalid { what, detail }
-}
-
-/// The byte offset, in the output of a fused kernel over `n_values` values, of the f32
-/// values it computed: behind the int8 codes and the `(scale, sum)` pairs, which are the
-/// [`crate::Kernels::quantized_activation_bytes`] the weight kernels read.
-pub fn quantized_activation_copy_offset(n_values: u64) -> u64 {
-    let pairs_end = n_values.next_multiple_of(16) + n_values.div_ceil(32) * 8;
-    pairs_end.next_multiple_of(16)
-}
-
-/// The bytes of the quantized activations the fused kernels write for `n_values` values:
-/// the layout of [`crate::Kernels::quantize_activations`], then (at the next multiple of 16
-/// bytes, [`quantized_activation_copy_offset`]) the values in f32.
-pub fn quantized_activation_bytes(n_values: u64) -> u64 {
-    quantized_activation_copy_offset(n_values) + n_values * 4
 }
 
 impl LayerKernels {
@@ -1106,8 +1091,8 @@ impl LayerKernels {
     /// its result for the output projection: for every of `items` (row, head)
     /// pairs of `width` values, `rms_norm(o) * weight * gate(z)`, written as
     /// quantized activations (the layout of `Kernels::quantize_activations` over
-    /// `items * width` values, then the f32 values; [`quantized_activation_bytes`]
-    /// bytes, 16-byte aligned). `width` is 64, 128 or 256.
+    /// `items * width` values, then the f32 values; the bytes of
+    /// [`ares_quant::act::Layout`], 16-byte aligned). `width` is 64, 128 or 256.
     ///
     /// # Safety
     ///
@@ -1152,12 +1137,12 @@ impl LayerKernels {
     /// `silu(gate) * up` quantized for the down projection, over `n_values`
     /// values (a multiple of 32): `act` gets the layout of
     /// `Kernels::quantize_activations`, then the f32 values
-    /// ([`quantized_activation_bytes`] bytes).
+    /// (the bytes of [`ares_quant::act::Layout`]).
     ///
     /// # Safety
     ///
     /// `gate` and `up` must address `n_values` f32 values (16-byte aligned),
-    /// `act` [`quantized_activation_bytes`] bytes.
+    /// `act` the bytes of [`ares_quant::act::Layout`] for them.
     pub unsafe fn swiglu_quant(
         &self,
         stream: &Stream,
@@ -1189,7 +1174,7 @@ pub enum MergeNorm {
     Rows { weight: DevicePtr, out: DevicePtr },
     /// The RMS norm with `weight`, quantized into `act` for the weight
     /// kernels: the layout of `Kernels::quantize_activations` over all rows, then the
-    /// f32 values ([`quantized_activation_bytes`] bytes).
+    /// f32 values (the bytes of [`ares_quant::act::Layout`]).
     Quantized { weight: DevicePtr, act: DevicePtr },
 }
 

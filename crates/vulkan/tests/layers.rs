@@ -26,8 +26,8 @@ use ares_core::GgmlType;
 use ares_vulkan::{
     AttentionShape, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, NormKind, OutputGate,
     RopeParams, Segment, StepRecord, Stream, Wire, device_count, partial_wire_bytes,
-    quantized_activation_bytes, quantized_activation_copy_offset,
 };
+use ares_quant::act;
 
 /// The devices every test shares, opened once and never closed: the process leaves through
 /// [`leave`].
@@ -489,18 +489,19 @@ fn the_gather_of_output_rows_copies_and_norms() {
 /// Checks the output of a fused kernel over `n_values` values against
 /// `Kernels::quantize_activations` run on the f32 values the fused kernel kept behind its
 /// codes and pairs, and returns those values. Equal bytes mean the fused kernel's codes,
-/// scales and sums are those of the separate kernel for the values it computed, so the
+/// scales, sums and copy are those of the separate kernel for the values it computed, so the
 /// weight kernels cannot tell the two apart.
 fn check_fused_layout(gpu: &Gpu, fused: &DeviceBuffer, n_values: usize, what: &str) -> Vec<f32> {
-    let total = quantized_activation_bytes(n_values as u64) as usize;
+    let layout = act::Layout::of(n_values as u64);
+    let total = layout.bytes as usize;
     let fused_bytes = gpu.read_bytes(fused, total);
-    let x_at = quantized_activation_copy_offset(n_values as u64) as usize;
+    let x_at = layout.values_at as usize;
     assert_eq!(total, x_at + n_values * 4, "{what}: size");
     let copy: Vec<f32> =
         fused_bytes[x_at..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    // What the weight kernels read: the codes and the pairs.
+    // What the separate kernel writes: the same layout.
     let read = Kernels::quantized_activation_bytes(n_values as u32, 1) as usize;
-    assert_eq!(read.next_multiple_of(16), x_at, "{what}: the copy lies behind the pairs");
+    assert_eq!(read, total, "{what}: the layouts of the two");
     let (xb, qb) = (gpu.floats(&copy), gpu.empty(read as u64));
     unsafe {
         gpu.kernels
@@ -510,10 +511,9 @@ fn check_fused_layout(gpu: &Gpu, fused: &DeviceBuffer, n_values: usize, what: &s
     let separate = gpu.read_bytes(&qb, read);
     let codes = n_values;
     assert_eq!(&fused_bytes[..codes], &separate[..codes], "{what}: int8 codes");
-    let ds_at = codes.next_multiple_of(16);
-    let ds_end = ds_at + n_values / 32 * 8;
-    assert_eq!(ds_end, read, "{what}: pairs end");
+    let (ds_at, ds_end) = (layout.pairs_at as usize, layout.pairs_end as usize);
     assert_eq!(&fused_bytes[ds_at..ds_end], &separate[ds_at..ds_end], "{what}: scales and sums");
+    assert_eq!(&fused_bytes[x_at..], &separate[x_at..], "{what}: the f32 values");
     copy
 }
 
@@ -528,7 +528,7 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
             let gate = random_floats(&mut rng, n_values, 6.0);
             let up = random_floats(&mut rng, n_values, 2.0);
             let (gb, ub) = (gpu.floats(&gate), gpu.floats(&up));
-            let act = gpu.empty(quantized_activation_bytes(n_values as u64));
+            let act = gpu.empty(act::Layout::of(n_values as u64).bytes);
             unsafe {
                 gpu.layers
                     .swiglu_quant(&gpu.stream, gb.ptr(), ub.ptr(), act.ptr(), n_values as u32)
@@ -571,7 +571,7 @@ fn the_gated_norm_with_quantization_matches_its_formula_and_the_layout() {
                 let z = random_floats(&mut rng, n, 5.0);
                 let weight: Vec<f32> = (0..width).map(|_| 0.3 + rng.unit().abs()).collect();
                 let (ob, zb, wb) = (gpu.floats(&o), gpu.floats(&z), gpu.floats(&weight));
-                let act = gpu.empty(quantized_activation_bytes(n as u64));
+                let act = gpu.empty(act::Layout::of(n as u64).bytes);
                 unsafe {
                     gpu.layers
                         .gated_norm_quant(
@@ -890,7 +890,7 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
                     for mode in 0..3 {
                         let xb = gpu.floats(&x0);
                         let xn = gpu.empty((n_rows * d * 4) as u64);
-                        let act = gpu.empty(quantized_activation_bytes((n_rows * d) as u64));
+                        let act = gpu.empty(act::Layout::of((n_rows * d) as u64).bytes);
                         let norm = match mode {
                             0 => MergeNorm::None,
                             1 => MergeNorm::Rows { weight: wb.ptr(), out: xn.ptr() },

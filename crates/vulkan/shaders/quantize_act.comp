@@ -9,7 +9,9 @@
 //   ds  n_in / 32 pairs of f32: ds[g] = (d, s) for the group g of 32 values,
 //       d = max|x| / 127, q = round-half-away-from-zero(x / d), s = d * sum(q)
 // The rows of a batch follow each other in both arrays, and the pairs start at the
-// next multiple of 16 bytes after the values. See quantize_act.cuh for why s is the
+// next multiple of 16 bytes after the values. Behind the pairs, at the next multiple of 16
+// bytes, the values themselves as f32, which the kernels of the float types read
+// (`ares_quant::act::Layout`, as CUDA's form). See quantize_act.cuh for why s is the
 // sum of the codes and not of the values.
 //
 // CUDA gives each value a thread and a group a warp. Here an invocation takes 4
@@ -26,6 +28,7 @@ layout(push_constant, std430) uniform Push {
 
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WordOut { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer CopyOut { vec4 v[]; };
 
 // round-half-away-from-zero, as roundf: x - trunc(x) is exact, so a half is seen
 // as one (adding 0.5 and flooring would round 0.49999997 up).
@@ -79,5 +82,7 @@ void main() {
             const uint64_t ds = pc.q + act_ds_offset(pc.n_values);
             PairOut(ds).v[uint(index >> 3)] = vec2(d, d * sum_codes);
         }
+        const uint64_t values = (act_ds_offset(pc.n_values) + uint64_t(pc.n_values / 32) * 8 + 15) & ~uint64_t(15);
+        CopyOut(pc.q + values).v[uint(index)] = v;
     }
 }

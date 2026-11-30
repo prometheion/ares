@@ -218,9 +218,11 @@ impl Kernels {
     }
 
     /// The bytes that [`Kernels::quantize_activations`] writes for `n_batch` rows
-    /// of `n_in` activations: the int8 values, then (from the next multiple of 16
-    /// bytes) one `(scale, sum)` pair of f32 per group of 32 values. The format is
-    /// the CUDA layer's (`kernels/quantize_act.cuh`), byte for byte.
+    /// of `n_in` activations ([`ares_quant::act::Layout`]): the int8 values, then (from
+    /// the next multiple of 16 bytes) one `(scale, sum)` pair of f32 per group of 32
+    /// values, then (from the next multiple of 16 bytes) the values as f32, which the
+    /// kernels of the float types read. The format is the CUDA layer's
+    /// (`kernels/quantize_act.cuh`), byte for byte.
     pub fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64 {
         weights::quantized_activation_bytes(n_in, n_batch)
     }
@@ -229,13 +231,6 @@ impl Kernels {
     /// GGUF file can carry as a weight (F32, F16, BF16 and the 25 quantized ones).
     pub fn has_fast_matvec(ty: GgmlType) -> bool {
         weights::has_fast_matvec(ty)
-    }
-
-    /// Whether the kernel of `ty` reads activations quantized by
-    /// [`Kernels::quantize_activations`] (every type but F32, F16 and BF16, whose
-    /// kernels read the f32 activations as they are).
-    pub fn needs_quantized_activations(ty: GgmlType) -> bool {
-        weights::needs_quantized_activations(ty)
     }
 
     /// Quantizes `n_batch` rows of `n_in` f32 activations to the int8 format the
@@ -399,7 +394,7 @@ impl Kernels {
     /// [`MAX_BATCH`] rows, 16-byte aligned). What a device without cooperative matrices runs
     /// for a prompt, and the reference for the tensor-core paths: the weights are read once
     /// per batch of 8, so it is memory-bound up to 8 rows and not beyond. The float types
-    /// read `x` as it is.
+    /// read the f32 copy the quantization keeps of `x`.
     ///
     /// # Safety
     ///
@@ -418,7 +413,6 @@ impl Kernels {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
-        let float = !Self::needs_quantized_activations(ty);
         let mut done = 0;
         while done < n_rows {
             let n = (n_rows - done).min(MAX_BATCH);
@@ -426,13 +420,8 @@ impl Kernels {
             let y_chunk = y.offset(u64::from(done) * u64::from(n_out) * 4);
             // SAFETY: the caller's guarantee covers the rows of this chunk.
             unsafe {
-                let act = if float {
-                    x_chunk
-                } else {
-                    self.quantize_activations(stream, x_chunk, scratch, n_in, n)?;
-                    scratch
-                };
-                self.matvec(stream, ty, w, act, y_chunk, n_in, n_out, n)?;
+                self.quantize_activations(stream, x_chunk, scratch, n_in, n)?;
+                self.matvec(stream, ty, w, scratch, y_chunk, n_in, n_out, n)?;
             }
             done += n;
         }

@@ -207,8 +207,7 @@ fn main() -> Result<()> {
                     DeviceBuffer::new(&device, Kernels::quantized_activation_bytes(N_IN, n_batch))?;
                 // SAFETY: the buffers were sized for 8 rows of N_IN activations.
                 unsafe { kernels.quantize_activations(&stream, x.ptr(), q.ptr(), N_IN, n_batch)? };
-                // The float types read the f32 activations themselves.
-                let act = if Kernels::needs_quantized_activations(ty) { q.ptr() } else { x.ptr() };
+                let act = q.ptr();
                 let launch = |i: usize| -> Result<()> {
                     // SAFETY: whole N_OUT x N_IN matrices of `ty`; `y` holds 8 rows.
                     unsafe {

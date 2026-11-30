@@ -34,8 +34,9 @@ use std::sync::OnceLock;
 use ares_vulkan as backend;
 use backend::{
     Device, DeviceBuffer, DevicePtr, Kernels, LayerKernels, MAX_BATCH, Precision, PrefillPath,
-    StateFormat, StepDims, Stream, device_count, quantized_activation_copy_offset,
+    StateFormat, StepDims, Stream, device_count,
 };
+use ares_quant::act;
 use layers::DeviceMatrix;
 
 mod common;
@@ -247,7 +248,7 @@ impl<'a> Chain<'a> {
     /// decode kernels, or the f32 values it keeps behind converted to f16.
     fn adopt_fused(&self, fused: DeviceBuffer, n_in: u32, n: u32) -> Prepared {
         let n_values = u64::from(n_in) * u64::from(n);
-        let copy = fused.ptr().offset(quantized_activation_copy_offset(n_values));
+        let copy = fused.ptr().offset(act::Layout::of(n_values).values_at);
         match self.path(n) {
             None => Prepared { act: fused.ptr(), x: copy, _buf: fused, _x_owner: None, n_in, n },
             Some(_) => self.prepare_from(copy, Some(fused), n_in, n),
@@ -262,9 +263,7 @@ impl<'a> Chain<'a> {
         unsafe {
             match self.path(act.n) {
                 None => {
-                    // The decode kernels of the float types read the f32 rows.
-                    let rows =
-                        if Kernels::needs_quantized_activations(m.ty) { act.act } else { act.x };
+                    let rows = act.act;
                     kernels
                         .matvec(stream, m.ty, m.w.ptr(), rows, y.ptr(), m.n_in, m.n_out, act.n)
                         .unwrap()

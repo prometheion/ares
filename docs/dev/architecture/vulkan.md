@@ -39,7 +39,10 @@ GPU that CUDA 13 does not run on.
   and Q6_K at 75.5 / 34.3 *(measured by the agent that built the kernels;
   CUDA: 88.8 / 39.3 and 74.5)*.
 - The layer kernels exist with CUDA's semantics and are held to the same
-  references.
+  references. The int8 form of activations is CUDA's byte for byte, the f32
+  copy of the values behind the codes and pairs included
+  (`ares_quant::act::Layout`), which the decode kernels of the float types
+  read: one form for every product of a few rows.
 - Attention exists for every stored K/V format (`f16`, `q8` and the formats
   with a tile mean down to `q4`, separately for K and V), over dense ranges,
   lists of ranges and prefixes that several sequences share, with the kernels

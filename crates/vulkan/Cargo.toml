@@ -11,6 +11,8 @@ build = "build.rs"
 [dependencies]
 ash = "0.38"
 ares-core = { path = "../core" }
+# The layout of quantized activations (`act`), which the fused kernels write.
+ares-quant = { path = "../quant" }
 ares-sampler.workspace = true
 thiserror.workspace = true
 
@@ -18,7 +20,6 @@ thiserror.workspace = true
 # The CUDA kernels that the attention benchmark runs next to these.
 ares-cuda.workspace = true
 ares-gguf = { path = "../gguf" }
-ares-quant = { path = "../quant" }
 
 [lints]
 workspace = true

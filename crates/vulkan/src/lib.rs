@@ -56,9 +56,7 @@
 //!   part of the shader).
 //! - `PciAddress` has a `function`; `DeviceInfo` has the vendor, the device
 //!   type, the Vulkan version, the driver version and the subgroup width.
-//! - [`ActivationForm::F32`] exists: the decode kernels of the float types read the
-//!   f32 rows as they are (CUDA's int8 form carries that copy inside). One launch of
-//!   a decode kernel takes at most [`MAX_BATCH`] rows, so on a device without
+//! - One launch of a decode kernel takes at most [`MAX_BATCH`] rows, so on a device without
 //!   cooperative matrices [`Kernels::product`] refuses more rows for a matrix in the
 //!   file's layout and [`Kernels::matmul_decode`] runs them in batches.
 //! - Pipelines of the weight and layer kernels are made on first use;
@@ -117,7 +115,6 @@ pub use kernels::{
 pub use layers::{
     AttentionShape, CommitSet, LayerKernels, MergeNorm, NormKind, OutputGate, RecurrentShape,
     RopeParams, Segment, StateFormat, StepDims, StepRecord, Wire, partial_wire_bytes,
-    quantized_activation_bytes, quantized_activation_copy_offset,
 };
 pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, StagingBuffer};
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};

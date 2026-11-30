@@ -1,10 +1,10 @@
 //! Tests of the quantized weight kernels (`Kernels::matvec`, `quantize_activations`).
 //!
 //! This file repeats the CPU emulation and the checks of `crates/cuda/tests/mmvq.rs`
-//! (the helpers `Rng`, `random_blocks`, `quantize_like_the_gpu`, `Deviation` and
-//! `check_matvec`, and the shapes of the tests), so that the two backends are held to
-//! one standard. It is a copy for now: once the CUDA side is quiet it moves to a
-//! shared place and both test files use it.
+//! (the helpers `Rng`, `random_blocks`, `Deviation` and `check_matvec`, and the shapes
+//! of the tests), so that the two backends are held to one standard; the quantization
+//! of the activations is `ares_quant::act`, as there. The helpers are a copy for now:
+//! once the CUDA side is quiet they move to a shared place and both test files use it.
 //!
 //! They open the GPUs, so they run only with `ARES_TEST_VULKAN=1`, like
 //! `tests/gpu.rs`:
@@ -32,6 +32,7 @@
 use std::sync::OnceLock;
 
 use ares_core::GgmlType;
+use ares_quant::act;
 use ares_vulkan::{
     Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, PrefillPath, Stream, device_count,
 };
@@ -73,7 +74,8 @@ const TYPES: [(GgmlType, &[usize]); 28] = [
     (GgmlType::BF16, &[]),
 ];
 
-/// Whether the kernel of `ty` reads f32 activations as they are.
+/// Whether the kernel of `ty` multiplies the activations as they are (the f32 copy behind
+/// the quantized ones).
 fn is_float(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
 }
@@ -84,9 +86,11 @@ fn blocks_of(ty: GgmlType, n_in: usize, n_out: usize) -> usize {
     if is_float(ty) { n_in * n_out } else { n_in / ty.block_values() as usize * n_out }
 }
 
-/// Values per unit of a row of `ty` in the tests: a block, or 8 for the float types.
+/// Values per unit of a row of `ty` in the tests: a block, or for the float types a group of
+/// the activations' quantization, which every row is made of (the kernels of the float types
+/// read the f32 copy it keeps).
 fn unit(ty: GgmlType) -> usize {
-    if is_float(ty) { 8 } else { ty.block_values() as usize }
+    if is_float(ty) { ares_quant::act::GROUP } else { ty.block_values() as usize }
 }
 
 struct Gpu {
@@ -233,26 +237,6 @@ fn random_blocks(rng: &mut Rng, ty: GgmlType, n_blocks: usize) -> Vec<u8> {
     bytes
 }
 
-/// The quantization of activations as `ares_quantize_act` does it, on the CPU:
-/// per group of 32 values `d = max|x| / 127`, `q = round(x / d)` (halves away
-/// from zero) and `s = d * sum(q)`. Returns the codes and the `(d, s)` pairs.
-fn quantize_like_the_gpu(x: &[f32]) -> (Vec<i8>, Vec<(f32, f32)>) {
-    let mut codes = Vec::with_capacity(x.len());
-    let mut pairs = Vec::with_capacity(x.len() / 32);
-    for group in x.chunks(32) {
-        let amax = group.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let mut sum = 0f32;
-        for v in group {
-            let code = if amax == 0.0 { 0.0 } else { (v / d).round() };
-            codes.push(code as i8);
-            sum += code;
-        }
-        pairs.push((d, d * sum));
-    }
-    (codes, pairs)
-}
-
 /// How far a kernel result is from the two references.
 #[derive(Debug)]
 struct Deviation {
@@ -309,15 +293,10 @@ fn check_matvec(
     let dy = DeviceBuffer::new(device, (n_batch * n_out * 4) as u64).unwrap();
     // SAFETY: the buffers were sized for these shapes just above.
     unsafe {
-        // The float types read the f32 activations as they are.
-        let act = if is_float(ty) {
-            dx.ptr()
-        } else {
-            kernels
-                .quantize_activations(&stream, dx.ptr(), dq.ptr(), n_in as u32, n_batch as u32)
-                .unwrap();
-            dq.ptr()
-        };
+        kernels
+            .quantize_activations(&stream, dx.ptr(), dq.ptr(), n_in as u32, n_batch as u32)
+            .unwrap();
+        let act = dq.ptr();
         kernels
             .matvec(&stream, ty, dw.ptr(), act, dy.ptr(), n_in as u32, n_out as u32, n_batch as u32)
             .unwrap();
@@ -344,7 +323,9 @@ fn deviation(
     let (mut err2, mut ref2, mut err_max, mut ref_max, mut scale2) = (0f64, 0f64, 0f64, 0f64, 0f64);
     for b in 0..n_batch {
         let xb = &x[b * n_in..][..n_in];
-        let (codes, pairs) = quantize_like_the_gpu(xb);
+        // The float types take any row length; their activations are not quantized.
+        let groups: Vec<act::Group> =
+            if is_float(ty) { Vec::new() } else { act::groups(xb).collect() };
         for r in 0..n_out {
             let row = &weights[r * n_in..][..n_in];
             let (mut emulated, mut magnitude, mut exact, mut squares) = (0f64, 0f64, 0f64, 0f64);
@@ -354,7 +335,8 @@ fn deviation(
                 let xq = if is_float(ty) {
                     f64::from(xb[k])
                 } else {
-                    f64::from(pairs[k / 32].0) * f64::from(codes[k])
+                    let group = &groups[k / act::GROUP];
+                    f64::from(group.d) * f64::from(group.codes[k % act::GROUP])
                 };
                 emulated += w * xq;
                 magnitude += (w * xq).abs();
@@ -412,15 +394,17 @@ fn activation_quantization_matches_the_cpu_bit_for_bit() {
             dq.read(0, &mut got).unwrap();
 
             let n_values = n_in * n_batch;
-            let (codes, pairs) = quantize_like_the_gpu(&x);
+            let groups: Vec<act::Group> = act::groups(&x).collect();
             let got_codes: Vec<i8> = got[..n_values].iter().map(|b| *b as i8).collect();
+            let codes: Vec<i8> = groups.iter().flat_map(|g| g.codes).collect();
             assert_eq!(got_codes, codes, "codes, {n_batch} x {n_in}");
-            let ds_at = n_values.next_multiple_of(16);
-            for (g, (d, s)) in pairs.iter().enumerate() {
+            let ds_at = act::Layout::of(n_values as u64).pairs_at as usize;
+            for (g, group) in groups.iter().enumerate() {
                 let at = ds_at + 8 * g;
                 let gd = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
                 let gs = f32::from_le_bytes(got[at + 4..at + 8].try_into().unwrap());
-                assert_eq!((gd.to_bits(), gs.to_bits()), (d.to_bits(), s.to_bits()), "group {g}");
+                let want = (group.d.to_bits(), group.s.to_bits());
+                assert_eq!((gd.to_bits(), gs.to_bits()), want, "group {g}");
             }
         }
     }
@@ -564,20 +548,16 @@ fn a_row_gives_the_same_result_alone_and_in_a_batch() {
                     let dy = DeviceBuffer::new(device, (n_batch * n_out * 4) as u64).unwrap();
                     // SAFETY: the buffers were sized for these shapes just above.
                     unsafe {
-                        let act = if is_float(ty) {
-                            dx.ptr()
-                        } else {
-                            kernels
-                                .quantize_activations(
-                                    &stream,
-                                    dx.ptr(),
-                                    dq.ptr(),
-                                    n_in as u32,
-                                    n_batch as u32,
-                                )
-                                .unwrap();
-                            dq.ptr()
-                        };
+                        kernels
+                            .quantize_activations(
+                                &stream,
+                                dx.ptr(),
+                                dq.ptr(),
+                                n_in as u32,
+                                n_batch as u32,
+                            )
+                            .unwrap();
+                        let act = dq.ptr();
                         kernels
                             .matvec(
                                 &stream,
@@ -687,17 +667,18 @@ fn activation_quantization_matches_the_cpu_on_random_values() {
             stream.synchronize().unwrap();
             let mut got = vec![0u8; bytes as usize];
             dq.read(0, &mut got).unwrap();
-            let (codes, pairs) = quantize_like_the_gpu(&x);
+            let groups: Vec<act::Group> = act::groups(&x).collect();
+            let codes: Vec<i8> = groups.iter().flat_map(|g| g.codes).collect();
             let wrong_codes: Vec<usize> =
                 (0..x.len()).filter(|&i| got[i] as i8 != codes[i]).collect();
-            let ds_at = x.len().next_multiple_of(16);
+            let ds_at = act::Layout::of(x.len() as u64).pairs_at as usize;
             let mut wrong_ds = Vec::new();
-            for (g, (d, s)) in pairs.iter().enumerate() {
+            for (g, group) in groups.iter().enumerate() {
                 let at = ds_at + 8 * g;
                 let gd = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
                 let gs = f32::from_le_bytes(got[at + 4..at + 8].try_into().unwrap());
-                if (gd.to_bits(), gs.to_bits()) != (d.to_bits(), s.to_bits()) {
-                    wrong_ds.push((g, gd, *d, gs, *s));
+                if (gd.to_bits(), gs.to_bits()) != (group.d.to_bits(), group.s.to_bits()) {
+                    wrong_ds.push((g, gd, group.d, gs, group.s));
                 }
             }
             assert!(
