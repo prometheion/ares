@@ -115,6 +115,14 @@ impl Json {
         self.as_object()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// The member `key` of an object, to change.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
     /// The value a JSON Pointer (RFC 6901) names inside this one: `""` is
     /// the value itself, `/a/0` the first item of its member `a`.
     pub fn pointer(&self, pointer: &str) -> Option<&Json> {

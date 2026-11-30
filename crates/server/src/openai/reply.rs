@@ -4,7 +4,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ares_api::{Progress, RequestId, TokenProbs, Usage};
+use ares_api::{Json, Progress, RequestId, TokenProbs, Usage};
 use serde::Serialize;
 
 use super::request::{Endpoint, LogprobFormat};
@@ -122,7 +122,7 @@ impl Head {
         self.render(true, vec![choice], None, None)
     }
 
-    fn logprobs_value(&self, probs: &[TokenProbs], offset: usize) -> Option<serde_json::Value> {
+    fn logprobs_value(&self, probs: &[TokenProbs], offset: usize) -> Option<Json> {
         self.logprobs.map(|format| render_logprobs(format, probs, offset))
     }
 
@@ -279,12 +279,7 @@ fn token_text(bytes: &[u8]) -> String {
 
 /// The probabilities of `probs` as the format says. `offset` is the number of
 /// characters of the completion before them (for the completions format).
-fn render_logprobs(
-    format: LogprobFormat,
-    probs: &[TokenProbs],
-    offset: usize,
-) -> serde_json::Value {
-    use serde_json::{Value, json};
+fn render_logprobs(format: LogprobFormat, probs: &[TokenProbs], offset: usize) -> Json {
     let post = format == LogprobFormat::ContentProbs;
     // llama.cpp writes a probability under `prob` after the chain and a
     // logarithm under `logprob` before it.
@@ -293,29 +288,34 @@ fn render_logprobs(
     };
     match format {
         LogprobFormat::Content | LogprobFormat::ContentProbs => {
-            let content: Vec<Value> = probs
+            let content: Vec<Json> = probs
                 .iter()
                 .map(|p| {
-                    let alternatives: Vec<Value> = p
+                    let alternatives: Vec<Json> = p
                         .alternatives
                         .iter()
                         .map(|a| {
                             let (key, value) = measure(a.logprob);
-                            json!({ "id": a.token, "token": token_text(&a.bytes), "bytes": a.bytes, key: value })
+                            Json::object([
+                                ("id", a.token.into()),
+                                ("token", token_text(&a.bytes).into()),
+                                ("bytes", a.bytes.clone().into()),
+                                (key, value.into()),
+                            ])
                         })
                         .collect();
                     let (key, value) = measure(p.logprob);
                     let list = if post { "top_probs" } else { "top_logprobs" };
-                    json!({
-                        "id": p.token,
-                        "token": token_text(&p.bytes),
-                        "bytes": p.bytes,
-                        key: value,
-                        list: alternatives,
-                    })
+                    Json::object([
+                        ("id", p.token.into()),
+                        ("token", token_text(&p.bytes).into()),
+                        ("bytes", p.bytes.clone().into()),
+                        (key, value.into()),
+                        (list, Json::Array(alternatives)),
+                    ])
                 })
                 .collect();
-            json!({ "content": content })
+            Json::object([("content", Json::Array(content))])
         }
         LogprobFormat::Legacy => {
             let mut at = offset;
@@ -324,22 +324,23 @@ fn render_logprobs(
                 offsets.push(at);
                 at += token_text(&p.bytes).chars().count();
             }
-            let top: Vec<Value> = probs
+            let top: Vec<Json> = probs
                 .iter()
                 .map(|p| {
-                    let mut map = serde_json::Map::new();
-                    for a in &p.alternatives {
-                        map.insert(token_text(&a.bytes), json!(a.logprob));
-                    }
-                    Value::Object(map)
+                    Json::object(
+                        p.alternatives
+                            .iter()
+                            .map(|a| (token_text(&a.bytes), Json::from(f64::from(a.logprob)))),
+                    )
                 })
                 .collect();
-            json!({
-                "tokens": probs.iter().map(|p| token_text(&p.bytes)).collect::<Vec<_>>(),
-                "token_logprobs": probs.iter().map(|p| p.logprob).collect::<Vec<_>>(),
-                "top_logprobs": top,
-                "text_offset": offsets,
-            })
+            let logprobs = probs.iter().map(|p| Json::from(f64::from(p.logprob))).collect();
+            Json::object([
+                ("tokens", probs.iter().map(|p| token_text(&p.bytes)).collect::<Vec<_>>().into()),
+                ("token_logprobs", Json::Array(logprobs)),
+                ("top_logprobs", Json::Array(top)),
+                ("text_offset", offsets.into()),
+            ])
         }
     }
 }
@@ -452,7 +453,7 @@ pub(crate) struct Choice<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    logprobs: Option<serde_json::Value>,
+    logprobs: Option<Json>,
     finish_reason: Option<&'static str>,
     /// The stop string that ended the reply, under vLLM's name; only when
     /// one did.
@@ -555,29 +556,30 @@ impl From<Usage> for UsageBody {
 }
 
 /// The model list for `GET /v1/models`.
-pub(crate) fn model_list(models: &[crate::models::Listed]) -> serde_json::Value {
-    let data: Vec<_> = models
+pub(crate) fn model_list(models: &[crate::models::Listed]) -> Json {
+    let data: Vec<Json> = models
         .iter()
         .map(|m| {
-            let mut model = serde_json::json!({
-                "id": m.id,
-                "object": "model",
-                "owned_by": "ares",
-            });
+            let mut model = Json::object([
+                ("id", m.id.as_str().into()),
+                ("object", "model".into()),
+                ("owned_by", "ares".into()),
+            ]);
             // What only a loaded model knows; kept from its last load.
             if let Some(card) = &m.card {
-                model["created"] = card.created.into();
-                model["context_length"] = card.context_length.into();
+                model.insert("created", card.created.into());
+                model.insert("context_length", card.context_length.into());
             }
             // Where each model stands, in the shape llama-server's router
             // has; a failure is a state here, with its reason.
-            model["aliases"] = m.aliases.clone().into();
-            model["status"] = serde_json::json!({ "value": m.status.status });
+            model.insert("aliases", m.aliases.clone().into());
+            let mut status = Json::object([("value", m.status.status.into())]);
             if let Some(reason) = &m.status.reason {
-                model["status"]["reason"] = reason.as_str().into();
+                status.insert("reason", reason.as_str().into());
             }
+            model.insert("status", status);
             model
         })
         .collect();
-    serde_json::json!({ "object": "list", "data": data })
+    Json::object([("object", "list".into()), ("data", Json::Array(data))])
 }

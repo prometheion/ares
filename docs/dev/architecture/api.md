@@ -244,11 +244,17 @@ tokens per second for German, English and code through HTTP, which is what
 the same model gives without HTTP; the first token after 76 to 121 ms; two
 requests at once at 63 tokens per second each.
 
-**JSON values.** A JSON value on its way from a request to the chat template
-is one type, `ares_api::Json`: the body of a request as the server reads it,
-the schemas of tools and the arguments of calls, the variables of a template
-and the template's view of them. `ares-api` has no JSON library: text becomes
-a value through `serde`, with `serde_json` in the server.
+**JSON values.** A JSON value on its way through Ares is one type,
+`ares_api::Json`: the body of a request as the server reads it, the schemas of
+tools and the arguments of calls, the variables of a template and the
+template's view of them, the grammar of calls and the reader of the calls in a
+reply (`ares_grammar::calls`, `tools/split.rs`), and the bodies the server
+writes that have no type of their own (`/props`, `/v1/models`, `/tokenize`,
+the probabilities of tokens). `ares-api` has no JSON library: text becomes a
+value and a value text through `serde`, with `serde_json` in the server and
+the grammar; `serde_json::Value` is left where the grammar engine takes a
+schema, and in the tests, which write and read the wire with it as a reader
+of their own.
 
 - *Integers above `i64::MAX`*, decided once (`crates/api/src/json.rs`): an
   integer is exact from `i64::MIN` to `u64::MAX`, `Json::Int` up to
@@ -257,7 +263,7 @@ a value through `serde`, with `serde_json` in the server.
   outside that range, and `-0`). That is how `serde_json` reads numbers, and
   it holds on every path: such an integer in a tool's schema, in the arguments
   of an earlier call or in `chat_template_kwargs` is the same integer in the
-  prompt and in an answer. llama.cpp's templates see an integer above
+  prompt, in the grammar of calls and in an answer. llama.cpp's templates see an integer above
   `i64::MAX` wrapped to a negative number; Ares does not copy that.
 - *Objects* keep the order of the text, which is the order a template shows a
   tool's properties in, and hold a key once: a repeated key keeps the place of

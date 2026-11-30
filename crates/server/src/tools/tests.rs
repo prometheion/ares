@@ -20,7 +20,7 @@ fn format() -> ToolFormat {
 }
 
 fn splitter() -> CallSplitter {
-    let weather = json!({
+    let weather: Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "city": {"type": "string"},
@@ -28,9 +28,10 @@ fn splitter() -> CallSplitter {
             "where": {"type": "object"},
             "note": {"type": ["string", "null", "number"]},
         },
-    });
-    let tools: HashMap<String, Option<Value>> =
-        [("get_weather".to_owned(), Some(weather)), ("now".to_owned(), None)].into();
+    }))
+    .unwrap();
+    let tools: HashMap<String, Json> =
+        [("get_weather".to_owned(), weather), ("now".to_owned(), Json::Object(Vec::new()))].into();
     CallSplitter::new(format(), tools, "call_".into())
 }
 

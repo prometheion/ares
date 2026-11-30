@@ -3,7 +3,7 @@
 
 mod common;
 
-use ares_api::{Interrupt, Shape, Start, Structure, ToolFormat};
+use ares_api::{Interrupt, Json, Shape, Start, Structure, ToolFormat};
 use ares_grammar::Source;
 use ares_grammar::calls::{CallRule, Callable};
 use common::*;
@@ -22,8 +22,13 @@ fn format() -> ToolFormat {
     }
 }
 
-fn weather() -> Value {
-    json!({
+/// A schema written with `json!`, as the engine's one JSON value.
+fn schema(value: Value) -> Json {
+    serde_json::from_value(value).unwrap()
+}
+
+fn weather() -> Json {
+    schema(json!({
         "type": "object",
         "properties": {
             "city": {"type": "string"},
@@ -34,7 +39,7 @@ fn weather() -> Value {
         },
         "required": ["city", "days"],
         "$defs": {"place": {"type": "object", "properties": {"lat": {"type": "number"}}, "required": ["lat"], "additionalProperties": false}},
-    })
+    }))
 }
 
 struct Rule {
@@ -190,7 +195,7 @@ fn many_required_arguments_come_in_any_order_up_to_the_limit() {
         let keys: Vec<String> = (0..count).map(|i| format!("k{i}")).collect();
         let properties: serde_json::Map<String, Value> =
             keys.iter().map(|k| (k.clone(), json!({"type": "integer"}))).collect();
-        json!({"type": "object", "properties": properties, "required": keys})
+        schema(json!({"type": "object", "properties": properties, "required": keys}))
     };
     let sentence = |count: usize, order: &[usize]| {
         let schema = tool(count);
@@ -217,9 +222,10 @@ fn a_tool_that_the_format_cannot_write_is_refused() {
     };
     assert!(rule(&[]).is_err());
     assert!(rule(&[Callable { name: "a>\nb", parameters: None }]).is_err());
-    let key = json!({"type": "object", "properties": {"k>\n": {}}});
+    let key = schema(json!({"type": "object", "properties": {"k>\n": {}}}));
     assert!(rule(&[Callable { name: "f", parameters: Some(&key) }]).is_err());
-    let value = json!({"type": "object", "properties": {"k": {"enum": ["a\n</parameter>\nb"]}}});
+    let value =
+        schema(json!({"type": "object", "properties": {"k": {"enum": ["a\n</parameter>\nb"]}}}));
     assert!(rule(&[Callable { name: "f", parameters: Some(&value) }]).is_err());
 }
 

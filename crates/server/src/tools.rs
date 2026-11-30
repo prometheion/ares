@@ -53,7 +53,6 @@ use std::collections::HashMap;
 
 use ares_api::{Engine, Interrupt, Json, Shape, Start, Structure, Tool, ToolFormat};
 use ares_grammar::calls::{CallRule, Callable};
-use serde_json::Value;
 
 use crate::chat_body::cache_control;
 use crate::error::ApiError;
@@ -266,11 +265,9 @@ pub(crate) fn apply(
         Choice::Named(name) => asked.tools.iter().filter(|tool| tool.name == *name).collect(),
         _ => asked.tools.iter().collect(),
     };
-    let schemas: Vec<Value> = offered.iter().map(|tool| schema(&tool.parameters)).collect();
     let callable: Vec<Callable<'_>> = offered
         .iter()
-        .zip(&schemas)
-        .map(|(tool, schema)| Callable { name: &tool.name, parameters: Some(schema) })
+        .map(|tool| Callable { name: &tool.name, parameters: Some(&tool.parameters) })
         .collect();
     let triggered = asked.choice == Choice::Auto;
     let rule = |triggered: bool| {
@@ -300,14 +297,9 @@ pub(crate) fn apply(
 }
 
 fn splitter(format: ToolFormat, tools: &[Tool], id: ares_api::RequestId) -> CallSplitter {
-    let schemas: HashMap<String, Option<Value>> =
-        tools.iter().map(|tool| (tool.name.clone(), Some(schema(&tool.parameters)))).collect();
+    let schemas: HashMap<String, Json> =
+        tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())).collect();
     CallSplitter::new(format, schemas, call_ids(id))
-}
-
-/// A schema as the grammar reads it.
-fn schema(parameters: &Json) -> Value {
-    serde_json::to_value(parameters).expect("a JSON value is JSON")
 }
 
 /// What the ids of the calls of the request `id` start with.

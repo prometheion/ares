@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use ares_api::{ThinkingFormat, ToolFormat};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
 
@@ -32,12 +32,16 @@ fn calls() -> CallSplitter {
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
     };
-    let weather = json!({
+    let weather: ares_api::Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-    });
-    let tools: HashMap<String, Option<Value>> =
-        [("get_weather".to_owned(), Some(weather)), ("now".to_owned(), None)].into();
+    }))
+    .unwrap();
+    let tools: HashMap<String, ares_api::Json> = [
+        ("get_weather".to_owned(), weather),
+        ("now".to_owned(), ares_api::Json::Object(Vec::new())),
+    ]
+    .into();
     CallSplitter::new(format, tools, "call_".into())
 }
 

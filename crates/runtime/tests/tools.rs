@@ -22,7 +22,7 @@ const END: u8 = b'~';
 /// The grammar of calls of two tools whose arguments the model cannot write
 /// without end: numbers and one string of a few.
 fn calls(format: &ToolFormat, parallel: bool, triggered: bool) -> Shape {
-    let set = json!({
+    let set: ares_api::Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "level": {"type": "integer", "minimum": 0, "maximum": 99},
@@ -30,7 +30,8 @@ fn calls(format: &ToolFormat, parallel: bool, triggered: bool) -> Shape {
             "on": {"type": "boolean"},
         },
         "required": ["level", "mode"],
-    });
+    }))
+    .unwrap();
     let tools = [
         Callable { name: "set_volume", parameters: Some(&set) },
         Callable { name: "mute", parameters: None },

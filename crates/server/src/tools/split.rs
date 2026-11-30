@@ -26,9 +26,8 @@
 
 use std::collections::HashMap;
 
-use ares_api::ToolFormat;
+use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
-use serde_json::Value;
 
 use crate::sorter::{is_space, partial_suffix};
 
@@ -55,7 +54,7 @@ pub(crate) enum Part {
 pub(crate) struct CallSplitter {
     format: ToolFormat,
     /// The schema of the arguments of each tool, by its name.
-    tools: HashMap<String, Option<Value>>,
+    tools: HashMap<String, Json>,
     /// What the ids of the calls start with.
     id: String,
     state: State,
@@ -66,7 +65,7 @@ pub(crate) struct CallSplitter {
     /// The white space that stood before the trigger of the call being read.
     layout: String,
     /// The schema of the tool being called.
-    schema: Option<Value>,
+    schema: Option<Json>,
     /// How many arguments the call has so far.
     arguments: usize,
     finished: bool,
@@ -91,15 +90,20 @@ enum State {
 
 /// `text` as the inside of a JSON string.
 fn escaped(text: &str) -> String {
-    let quoted = Value::String(text.to_owned()).to_string();
+    let quoted = quoted(text);
     quoted[1..quoted.len() - 1].to_owned()
+}
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("a string is JSON")
 }
 
 impl CallSplitter {
     /// A splitter for replies that may call `tools` (the name and the schema
     /// of the arguments of each). `id` is what the ids of the calls start
     /// with.
-    pub fn new(format: ToolFormat, tools: HashMap<String, Option<Value>>, id: String) -> Self {
+    pub fn new(format: ToolFormat, tools: HashMap<String, Json>, id: String) -> Self {
         Self {
             format,
             tools,
@@ -253,7 +257,7 @@ impl CallSplitter {
         };
         let name = self.buffer[open.len()..open.len() + len].to_owned();
         self.buffer.drain(..open.len() + len + self.format.name_close.len());
-        self.schema = self.tools.get(&name).cloned().flatten();
+        self.schema = self.tools.get(&name).cloned();
         let index = self.calls;
         self.calls += 1;
         self.arguments = 0;
@@ -280,7 +284,7 @@ impl CallSplitter {
                 self.buffer.drain(..open.len() + len + self.format.key_close.len());
                 let separator = if self.arguments > 0 { "," } else { "" };
                 self.arguments += 1;
-                self.fragment(parts, &format!("{separator}{}:", Value::String(key.clone())));
+                self.fragment(parts, &format!("{separator}{}:", quoted(&key)));
                 let kinds = ValueTypes::of(self.schema.as_ref(), &key);
                 self.state = if kinds.only_string() {
                     State::String { open: false }
@@ -368,9 +372,9 @@ impl CallSplitter {
         self.buffer.drain(..at + close.len());
         // JSON of a kind the schema allows is that value; anything else is
         // the string it is written as.
-        let json = match serde_json::from_str::<Value>(&text) {
-            Ok(value) if !value.is_string() && kinds.allows(&value) => text,
-            _ => Value::String(text).to_string(),
+        let json = match serde_json::from_str::<Json>(&text) {
+            Ok(value) if !matches!(value, Json::String(_)) && kinds.allows(&value) => text,
+            _ => quoted(&text),
         };
         self.fragment(parts, &json);
         self.state = State::Arguments;

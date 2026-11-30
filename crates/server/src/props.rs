@@ -34,13 +34,13 @@ use crate::error::ApiError;
 use crate::generate::prepare;
 use crate::models::{AcquireError, Lease};
 use crate::openai::request::{self, Endpoint, Fields};
-use crate::routes::{App, json_response, next_request_id, read_body, wanted};
+use crate::routes::{App, json_body, next_request_id, read_body, wanted};
 
 /// `GET /props`.
 pub(crate) async fn props(State(app): State<App>, request: Request) -> Response {
     let asked = crate::routes::model_in_query(request.uri().query());
     match describe(&app, asked).await {
-        Ok(body) => json_response(body.to_string()),
+        Ok(body) => json_body(&body),
         Err(error) => error.into_response(),
     }
 }
@@ -53,7 +53,7 @@ async fn loaded(app: &App, asked: Option<String>) -> Result<(Lease, String), Api
     Ok((lease, id))
 }
 
-async fn describe(app: &App, asked: Option<String>) -> Result<serde_json::Value, ApiError> {
+async fn describe(app: &App, asked: Option<String>) -> Result<Json, ApiError> {
     let name = wanted(app, asked)?;
     let lease = match app.models.loaded(&name).await {
         Ok(lease) => lease,
@@ -65,15 +65,22 @@ async fn describe(app: &App, asked: Option<String>) -> Result<serde_json::Value,
     let card = engine.models().into_iter().find(|card| card.id == id);
     let format = engine.chat_format(&id);
     let mut body = body_of(&id, lease.defaults(), format.as_ref(), engine.reads_images(&id));
-    body["loaded"] = true.into();
+    body.insert("loaded", true.into());
     if let Some(card) = &card {
-        body["context_length"] = card.context_length.into();
-        body["default_generation_settings"]["n_ctx"] = card.context_length.into();
+        context(&mut body, card.context_length);
     }
     if let Some(template) = engine.chat_template(&id) {
-        body["chat_template"] = template.into();
+        body.insert("chat_template", template.into());
     }
     Ok(body)
+}
+
+/// The context of the model, in the two members of `/props` that say it.
+fn context(body: &mut Json, context: u32) {
+    body.insert("context_length", context.into());
+    if let Some(settings) = body.get_mut("default_generation_settings") {
+        settings.insert("n_ctx", context.into());
+    }
 }
 
 /// The members of `/props` that the model's defaults, what its template
@@ -83,33 +90,35 @@ fn body_of(
     defaults: &crate::defaults::Defaults,
     format: Option<&ares_api::ChatFormat>,
     vision: bool,
-) -> serde_json::Value {
+) -> Json {
     let thinking = format.and_then(|format| format.thinking.as_ref());
     let tools = format.is_some_and(|format| format.tools.is_some());
     let mut params = defaults.fields();
     if let Some(limit) = defaults.max_tokens_limit {
-        params["max_tokens_limit"] = limit.into();
+        params.insert("max_tokens_limit", limit.into());
     }
-    let mut body = serde_json::json!({
-        "model": id,
-        "build_info": crate::BUILD_INFO,
-        "modalities": {"vision": vision, "audio": false},
-        "default_generation_settings": {"params": params},
-        "chat_template_caps": {
-            "supports_tools": tools,
-            "supports_tool_calls": tools,
-            "supports_parallel_tool_calls": tools,
-            "supports_reasoning": thinking.is_some(),
-            "supports_reasoning_effort": thinking.is_some_and(|t| t.effort),
-            "supports_enable_thinking": thinking.is_some_and(|t| t.switchable()),
-            "thinks_by_default": thinking.is_some_and(|t| t.on_by_default),
-        },
-    });
+    let caps = Json::object([
+        ("supports_tools", tools.into()),
+        ("supports_tool_calls", tools.into()),
+        ("supports_parallel_tool_calls", tools.into()),
+        ("supports_reasoning", thinking.is_some().into()),
+        ("supports_reasoning_effort", thinking.is_some_and(|t| t.effort).into()),
+        ("supports_enable_thinking", thinking.is_some_and(|t| t.switchable()).into()),
+        ("thinks_by_default", thinking.is_some_and(|t| t.on_by_default).into()),
+    ]);
+    let mut body = Json::object([
+        ("model", id.into()),
+        ("build_info", crate::BUILD_INFO.into()),
+        ("modalities", Json::object([("vision", vision.into()), ("audio", false.into())])),
+        ("default_generation_settings", Json::object([("params", params)])),
+        ("chat_template_caps", caps),
+    ]);
     if let Some(thinking) = thinking {
-        body["reasoning"] = serde_json::json!({
-            "start": thinking.start_tag(),
-            "end": thinking.end_tag(),
-        });
+        let reasoning = Json::object([
+            ("start", thinking.start_tag().into()),
+            ("end", thinking.end_tag().into()),
+        ]);
+        body.insert("reasoning", reasoning);
     }
     body
 }
@@ -119,7 +128,7 @@ fn body_of(
 /// `"loaded": false`, as `context_length` the context its preset names or else
 /// the longest its file declares (a load decides what fits), and images read
 /// when the preset names a projector.
-async fn unloaded(app: &App, name: &str) -> Result<serde_json::Value, ApiError> {
+async fn unloaded(app: &App, name: &str) -> Result<Json, ApiError> {
     let preset = app.models.preset(name).ok_or_else(|| ApiError::not_found(name))?;
     let options = preset.options.load.clone();
     let described = tokio::task::spawn_blocking(move || crate::load::read_described(&options))
@@ -129,13 +138,12 @@ async fn unloaded(app: &App, name: &str) -> Result<serde_json::Value, ApiError> 
     let defaults = &preset.options.defaults;
     let vision = preset.options.load.mmproj.is_some();
     let mut body = body_of(&preset.id, defaults, Some(&described.format), vision);
-    body["loaded"] = false.into();
-    if let Some(context) = described.context_length {
-        body["context_length"] = context.into();
-        body["default_generation_settings"]["n_ctx"] = context.into();
+    body.insert("loaded", false.into());
+    if let Some(length) = described.context_length {
+        context(&mut body, length);
     }
     if let Some(template) = described.chat_template {
-        body["chat_template"] = template.into();
+        body.insert("chat_template", template.into());
     }
     Ok(body)
 }
@@ -178,21 +186,21 @@ async fn try_tokenize(app: App, request: Request) -> Result<Response, ApiError> 
         Ok((tokens, pieces))
     });
     let (tokens, pieces) = tokens.await.map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
-    let tokens: Vec<serde_json::Value> = match pieces {
-        None => tokens.into_iter().map(serde_json::Value::from).collect(),
+    let tokens: Vec<Json> = match pieces {
+        None => tokens.into_iter().map(Json::from).collect(),
         Some(pieces) => tokens
             .into_iter()
             .zip(pieces)
             .map(|(id, bytes)| {
                 let piece = match String::from_utf8(bytes) {
-                    Ok(text) => serde_json::Value::from(text),
-                    Err(bytes) => serde_json::Value::from(bytes.into_bytes()),
+                    Ok(text) => Json::from(text),
+                    Err(bytes) => Json::from(bytes.into_bytes()),
                 };
-                serde_json::json!({"id": id, "piece": piece})
+                Json::object([("id", id.into()), ("piece", piece)])
             })
             .collect(),
     };
-    Ok(json_response(serde_json::json!({ "tokens": tokens }).to_string()))
+    Ok(json_body(&Json::object([("tokens", Json::Array(tokens))])))
 }
 
 /// A chat request's prompt, as the chat route prepares it.
@@ -268,7 +276,7 @@ async fn try_detokenize(app: App, request: Request) -> Result<Response, ApiError
         .await
         .map_err(|e| ApiError::from_engine(&**lease.engine(), e))?;
     let content = String::from_utf8_lossy(&pieces.concat()).into_owned();
-    Ok(json_response(serde_json::json!({ "content": content }).to_string()))
+    Ok(json_body(&Json::object([("content", content.into())])))
 }
 
 /// The model of a body's `model`, or the only one of the server: loaded if it
