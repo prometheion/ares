@@ -180,11 +180,12 @@ fn rule(kind: Kind, tag: &str) -> Structure {
         },
         Kind::Trigger => {
             let format = tool_format(tag);
-            let level = json!({
+            let level: ares_api::Json = serde_json::from_value(json!({
                 "type": "object",
                 "properties": {"level": {"type": "integer", "minimum": 0, "maximum": 99}},
                 "required": ["level"],
-            });
+            }))
+            .unwrap();
             let tools = [
                 Callable { name: "set_volume", parameters: Some(&level) },
                 Callable { name: "mute", parameters: None },

@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use ares_api::{ChatFormat, EngineError, ModelCard, Prompt, Role, ThinkingFormat};
+use ares_api::{Json, Tool};
 use ares_runtime::{Boundary, EncodedPrompt, ImageInput, ImageSpan, Vision};
-use ares_tokenizer::{ChatOptions, EncodeOptions, Json, Message, Tokenizer, Tool, ToolCall};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 
 use crate::qwen3vl::Projector;
 
@@ -159,31 +160,13 @@ pub fn thinking_format(format: ThinkingFormat, chat: &ChatOptions) -> ThinkingFo
 
 /// `chat` with the variables of a request on top: a request's variable wins
 /// over one of the same name that the server set.
-pub fn with_variables(chat: &ChatOptions, variables: &[(String, ares_api::Json)]) -> ChatOptions {
+pub fn with_variables(chat: &ChatOptions, variables: &[(String, Json)]) -> ChatOptions {
     let mut options = chat.clone();
     for (name, value) in variables {
         options.variables.retain(|(known, _)| known != name);
-        options.variables.push((name.clone(), template_value(value)));
+        options.variables.push((name.clone(), value.clone()));
     }
     options
-}
-
-/// A JSON value of the API as a value for the template.
-fn template_value(value: &ares_api::Json) -> Json {
-    use ares_api::Json as Api;
-    match value {
-        Api::Null => Json::Null,
-        Api::Bool(b) => Json::Bool(*b),
-        Api::Int(i) => Json::Int(*i),
-        // Above `i64::MAX`, where the template's numbers become floats too.
-        Api::Uint(u) => Json::Float(*u as f64),
-        Api::Float(f) => Json::Float(*f),
-        Api::String(s) => Json::String(s.clone()),
-        Api::Array(items) => Json::Array(items.iter().map(template_value).collect()),
-        Api::Object(members) => {
-            Json::Object(members.iter().map(|(k, v)| (k.clone(), template_value(v))).collect())
-        }
-    }
 }
 
 /// The tokens of `prompt`: plain text as it is, a conversation through the
@@ -317,8 +300,6 @@ fn encode_prompt(
         }),
         Prompt::Chat { messages, tools, variables, continue_final } => {
             let invalid = |what: String| EngineError::InvalidRequest(what);
-            let tools: Vec<Tool> =
-                tools.iter().flatten().map(tool).collect::<Result<_, _>>().map_err(invalid)?;
             // The images, in the order of the conversation, with their rows: by
             // the size rule only when they are counted, resized and named when
             // they are to run.
@@ -373,8 +354,7 @@ fn encode_prompt(
                     message.name = m.name.clone().unwrap_or_default();
                     message.tool_call_id = m.tool_call_id.clone().unwrap_or_default();
                     message.reasoning_content = m.reasoning_content.clone().unwrap_or_default();
-                    message.tool_calls =
-                        m.tool_calls.iter().flatten().map(tool_call).collect::<Result<_, _>>()?;
+                    message.tool_calls = m.tool_calls.clone();
                     Ok(message)
                 })
                 .collect::<Result<_, String>>()
@@ -382,10 +362,10 @@ fn encode_prompt(
             let options = with_variables(chat, variables);
             let render = |messages: Vec<Message>| {
                 if *continue_final {
-                    continued(tokenizer, messages, &tools, options.clone())
+                    continued(tokenizer, messages, tools, options.clone())
                 } else {
                     tokenizer
-                        .render_chat(&messages, &tools, &options)
+                        .render_chat(&messages, tools, &options)
                         .map_err(|e| EngineError::InvalidRequest(format!("chat template: {e}")))
                 }
             };
@@ -598,41 +578,6 @@ fn continued(
     }
 }
 
-/// A tool of a request, in the OpenAI form (`{"type": "function", "function":
-/// {"name", "description", "parameters"}}`), as the template is given it.
-fn tool(value: &ares_api::Json) -> Result<Tool, String> {
-    let function = value.get("function").unwrap_or(value);
-    let name = function.get("name").and_then(ares_api::Json::as_str);
-    Ok(Tool {
-        name: name.ok_or("a tool has no name")?.to_owned(),
-        description: function
-            .get("description")
-            .and_then(ares_api::Json::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        parameters: function.get("parameters").map_or(Json::Object(Vec::new()), template_value),
-    })
-}
-
-/// A call of an assistant message, in the OpenAI form (`{"id", "type":
-/// "function", "function": {"name", "arguments"}}`). The arguments are JSON
-/// text there; an object is taken as well.
-fn tool_call(value: &ares_api::Json) -> Result<ToolCall, String> {
-    let function = value.get("function").unwrap_or(value);
-    let name = function.get("name").and_then(ares_api::Json::as_str);
-    let arguments = match function.get("arguments") {
-        None | Some(ares_api::Json::Null) => "{}".to_owned(),
-        Some(ares_api::Json::String(text)) if text.trim().is_empty() => "{}".to_owned(),
-        Some(ares_api::Json::String(text)) => text.clone(),
-        Some(other) => template_value(other).dump(),
-    };
-    Ok(ToolCall {
-        id: value.get("id").and_then(ares_api::Json::as_str).map(str::to_owned),
-        name: name.ok_or("a tool call has no name")?.to_owned(),
-        arguments,
-    })
-}
-
 /// Appends the bytes of the text of `token` to `text`.
 pub(crate) fn piece(tokenizer: &Tokenizer, token: u32, text: &mut Vec<u8>) {
     if let Ok(bytes) = tokenizer.piece(token, false) {
@@ -700,19 +645,9 @@ mod tests {
     );
 
     fn conversation(messages: &[(Role, &str)], tools: bool) -> Prompt {
-        let tool = ares_api::Json::Object(vec![
-            ("type".into(), ares_api::Json::String("function".into())),
-            (
-                "function".into(),
-                ares_api::Json::Object(vec![(
-                    "name".into(),
-                    ares_api::Json::String("hello_tool".into()),
-                )]),
-            ),
-        ]);
         Prompt::Chat {
             messages: messages.iter().map(|(r, t)| ares_api::Message::new(*r, *t)).collect(),
-            tools: tools.then(|| vec![tool]),
+            tools: if tools { vec![Tool::new("hello_tool")] } else { Vec::new() },
             variables: Vec::new(),
             continue_final: false,
         }
@@ -851,17 +786,11 @@ mod tests {
         for (variable, tokenizer) in model_tokenizers() {
             let chat = ChatOptions::default();
             let mut call = ares_api::Message::new(Assistant, "Let me look.");
-            call.tool_calls = Some(vec![ares_api::Json::Object(vec![
-                ("id".into(), ares_api::Json::String("call_1".into())),
-                ("type".into(), ares_api::Json::String("function".into())),
-                (
-                    "function".into(),
-                    ares_api::Json::Object(vec![
-                        ("name".into(), ares_api::Json::String("get_weather".into())),
-                        ("arguments".into(), ares_api::Json::String("{\"city\": \"Bonn\"}".into())),
-                    ]),
-                ),
-            ])]);
+            call.tool_calls = vec![ares_api::ToolCall {
+                id: Some("call_1".into()),
+                name: "get_weather".into(),
+                arguments: Json::object([("city", Json::from("Bonn"))]),
+            }];
             call.reasoning_content = Some("The user wants the weather.".into());
             let mut result = ares_api::Message::new(Tool, "12 degrees");
             result.tool_call_id = Some("call_1".into());
@@ -875,19 +804,13 @@ mod tests {
                 answer,
                 ares_api::Message::new(User, "Und morgen?"),
             ];
-            let tool = ares_api::Json::Object(vec![
-                ("type".into(), ares_api::Json::String("function".into())),
-                (
-                    "function".into(),
-                    ares_api::Json::Object(vec![
-                        ("name".into(), ares_api::Json::String("get_weather".into())),
-                        ("description".into(), ares_api::Json::String("The weather.".into())),
-                    ]),
-                ),
-            ]);
+            let tool = ares_api::Tool {
+                description: "The weather.".into(),
+                ..ares_api::Tool::new("get_weather")
+            };
             let prompt = Prompt::Chat {
                 messages: messages.clone(),
-                tools: Some(vec![tool]),
+                tools: vec![tool],
                 variables: Vec::new(),
                 continue_final: false,
             };
@@ -926,39 +849,33 @@ mod tests {
     /// `ARES_TEST_FLASH_NEXT`. Reading the metadata of a file needs no GPU.
     #[test]
     fn tools_calls_and_results_reach_the_template_of_a_model_file() {
-        use ares_api::Json as Api;
-        let object = |members: &[(&str, Api)]| {
-            Api::Object(members.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect())
-        };
-        let text = |value: &str| Api::String(value.to_owned());
-        let schema = object(&[
-            ("type", text("object")),
+        let schema = Json::object([
+            ("type", Json::from("object")),
             (
                 "properties",
-                object(&[
-                    ("city", object(&[("type", text("string"))])),
-                    ("days", object(&[("type", text("integer"))])),
+                Json::object([
+                    ("city", Json::object([("type", Json::from("string"))])),
+                    ("days", Json::object([("type", Json::from("integer"))])),
                 ]),
             ),
         ]);
-        let function = object(&[("name", text("get_weather")), ("parameters", schema)]);
-        let tools = vec![object(&[("type", text("function")), ("function", function)])];
-        // The arguments as JSON text, which is OpenAI's form, and as an object.
-        let call = |arguments: Api| {
-            let function = object(&[("name", text("get_weather")), ("arguments", arguments)]);
-            object(&[("id", text("call_1")), ("type", text("function")), ("function", function)])
+        let tools = vec![Tool { parameters: schema, ..Tool::new("get_weather") }];
+        let call = |arguments: Json| ares_api::ToolCall {
+            id: Some("call_1".into()),
+            name: "get_weather".into(),
+            arguments,
         };
         let calls = vec![
-            call(text(r#"{"city": "Köln", "days": 3}"#)),
-            call(object(&[("city", text("Bonn"))])),
+            call(Json::object([("city", Json::from("Köln")), ("days", Json::from(3u32))])),
+            call(Json::object([("city", Json::from("Bonn"))])),
         ];
         let mut assistant = ares_api::Message::new(Role::Assistant, "");
-        assistant.tool_calls = Some(calls);
+        assistant.tool_calls = calls;
         let mut result = ares_api::Message::new(Role::Tool, "12 degrees");
         result.tool_call_id = Some("call_1".to_owned());
         let prompt = Prompt::Chat {
             messages: vec![ares_api::Message::new(Role::User, "The weather?"), assistant, result],
-            tools: Some(tools),
+            tools,
             variables: Vec::new(),
             continue_final: false,
         };
@@ -1013,7 +930,7 @@ mod tests {
             assistant.reasoning_content = reasoning.map(str::to_owned);
             Prompt::Chat {
                 messages: vec![user.clone(), assistant],
-                tools: None,
+                tools: Vec::new(),
                 variables: Vec::new(),
                 continue_final,
             }
@@ -1045,7 +962,7 @@ mod tests {
             // A last message that is not the assistant's has nothing to continue.
             let prompt = Prompt::Chat {
                 messages: vec![user.clone()],
-                tools: None,
+                tools: Vec::new(),
                 variables: Vec::new(),
                 continue_final: true,
             };
@@ -1068,7 +985,7 @@ mod tests {
             };
             let prompt = Prompt::Chat {
                 messages: vec![ares_api::Message::new(Role::User, "hi")],
-                tools: None,
+                tools: Vec::new(),
                 variables: Vec::new(),
                 continue_final: false,
             };
@@ -1095,8 +1012,8 @@ mod tests {
             ..ChatOptions::default()
         };
         let request = [
-            ("enable_thinking".to_owned(), ares_api::Json::Bool(true)),
-            ("extra".to_owned(), ares_api::Json::Uint(u64::MAX)),
+            ("enable_thinking".to_owned(), Json::Bool(true)),
+            ("extra".to_owned(), Json::Uint(u64::MAX)),
         ];
         let merged = with_variables(&chat, &request);
         assert_eq!(
@@ -1104,7 +1021,7 @@ mod tests {
             vec![
                 ("reasoning_effort".into(), Json::String("low".into())),
                 ("enable_thinking".into(), Json::Bool(true)),
-                ("extra".into(), Json::Float(u64::MAX as f64)),
+                ("extra".into(), Json::Uint(u64::MAX)),
             ]
         );
         // The server's options are not touched.
@@ -1152,7 +1069,7 @@ mod tests {
                 ares_api::Message::new(Role::Assistant, "A gray square."),
                 second,
             ],
-            tools: None,
+            tools: Vec::new(),
             variables: Vec::new(),
             continue_final: false,
         };
@@ -1196,7 +1113,7 @@ mod tests {
                     .collect(),
                 Prompt::Text(_) => unreachable!(),
             },
-            tools: None,
+            tools: Vec::new(),
             variables: Vec::new(),
             continue_final: false,
         };

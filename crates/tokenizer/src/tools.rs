@@ -27,10 +27,9 @@
 //! here. Templates that write a call as one JSON object (`{"name": ...,
 //! "arguments": ...}` between tags) are among those.
 
-use ares_api::ToolFormat;
+use ares_api::{Json, Tool, ToolCall, ToolFormat};
 
-use crate::chat::{ChatOptions, ChatTemplate, Message, Tool, ToolCall};
-use crate::json::Json;
+use crate::chat::{ChatOptions, ChatTemplate, Message};
 
 const ANSWER: &str = "ANSWER_PROBE_c91d";
 const FIRST: &str = "tool_probe_a41c";
@@ -134,7 +133,7 @@ fn rendered(template: &ChatTemplate) -> Option<String> {
     let call = |name: &str, arguments: Json| ToolCall {
         id: Some(format!("call_{name}")),
         name: name.to_owned(),
-        arguments: arguments.dump(),
+        arguments,
     };
     let text = |value: &str| Json::String(value.to_owned());
     let mut assistant = Message::new("assistant", ANSWER);

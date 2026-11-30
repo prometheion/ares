@@ -75,11 +75,11 @@ async fn try_control(app: App, request: Request) -> Result<Response, ApiError> {
     }
     let name = crate::routes::wanted(&app, fields.string("model")?.map(str::to_owned))?;
     let answer = |success: bool, message: &str| {
-        let mut answer = serde_json::json!({ "success": success });
+        let mut answer = ares_api::Json::object([("success", success.into())]);
         if !message.is_empty() {
-            answer["message"] = message.into();
+            answer.insert("message", message.into());
         }
-        json_response(answer.to_string())
+        crate::routes::json_body(&answer)
     };
     // An id of another form, or of a model that is not loaded, names no
     // running completion.

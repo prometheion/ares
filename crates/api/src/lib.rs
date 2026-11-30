@@ -19,9 +19,10 @@
 //! runtime side is a set of OS threads that step a GPU, and nothing in this
 //! API makes them wait for, or even know about, an executor.
 //!
-//! Chat templates are the runtime's business, so everything the template
-//! might read (tool definitions, tool calls, message names) crosses this
-//! boundary untouched as [`Json`].
+//! Chat templates are the runtime's business: the front end reads tools and
+//! the calls of earlier turns into [`Tool`] and [`ToolCall`], which hold all
+//! a template sees of them, and every other JSON value crosses this boundary
+//! as the one value type of the engine, [`Json`].
 
 mod answer;
 mod chat;
@@ -37,6 +38,7 @@ mod sampling;
 mod sink;
 mod stats;
 mod structure;
+mod tool;
 
 pub use answer::{Answer, DecisionOutcome, DecisionResult, Verdict};
 pub use chat::{ChatFormat, ThinkingFormat, ToolFormat};
@@ -59,3 +61,4 @@ pub use sampling::{
 pub use sink::{DecisionSink, EventSink};
 pub use stats::{EngineStats, ExpertStats, RamCacheStats, SsdStats};
 pub use structure::{Interrupt, Shape, Start, Structure};
+pub use tool::{Tool, ToolCall};

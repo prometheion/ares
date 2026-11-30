@@ -13,7 +13,7 @@
 
 use ares_api::{
     BiasKey, GenerateRequest, Image, Json, LogitBias, LogprobRequest, Message, Prompt, RequestId,
-    Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX,
+    Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX, ToolCall,
 };
 
 use crate::chat_body::cache_control;
@@ -327,7 +327,7 @@ pub(crate) fn from_json(
         .ok_or_else(|| ApiError::invalid_param("model", "model is required"))?
         .to_owned();
 
-    let prompt = match endpoint {
+    let mut prompt = match endpoint {
         Endpoint::Chat => chat_prompt(&fields)?,
         Endpoint::Completions => text_prompt(&fields)?,
     };
@@ -344,6 +344,11 @@ pub(crate) fn from_json(
         Endpoint::Chat => (reasoning::asked(&fields)?, tools::asked(&fields)?),
         Endpoint::Completions => (Asked::default(), tools::Asked::default()),
     };
+    // Every tool of the request is in the prompt, whatever the rule of the
+    // reply makes of it.
+    if let Prompt::Chat { tools: offered, .. } = &mut prompt {
+        offered.clone_from(tools.offered());
+    }
     let sampling = Sampling {
         reasoning_budget_tokens: reasoning.budget,
         reasoning_budget_message: reasoning.budget_message.clone(),
@@ -566,7 +571,7 @@ pub(crate) struct Fields<'a>(pub(crate) &'a [(String, Json)]);
 
 impl<'a> Fields<'a> {
     pub(crate) fn get(&self, name: &str) -> Option<&'a Json> {
-        self.0.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v).filter(|v| !v.is_null())
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v).filter(|v| !v.is_null())
     }
 
     pub(crate) fn string(&self, name: &str) -> Result<Option<&'a str>, ApiError> {
@@ -957,14 +962,9 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
     }
     let messages =
         raw.iter().enumerate().map(|(i, m)| message(i, m)).collect::<Result<Vec<_>, _>>()?;
-
-    let tools = match fields.get("tools") {
-        None => None,
-        Some(Json::Array(tools)) => Some(tools.clone()),
-        Some(other) => return Err(wrong_type("tools", "an array", other)),
-    };
     let continue_final = continues(fields, &messages)?;
-    Ok(Prompt::Chat { messages, tools, variables: Vec::new(), continue_final })
+    // The tools are read with `tool_choice` (`tools::asked`).
+    Ok(Prompt::Chat { messages, tools: Vec::new(), variables: Vec::new(), continue_final })
 }
 
 /// Whether the reply continues the last message of the conversation: when it
@@ -975,7 +975,7 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
 /// what follows calls are their results.
 fn continues(fields: &Fields<'_>, messages: &[Message]) -> Result<bool, ApiError> {
     let last = messages.last().filter(|message| message.role == Role::Assistant);
-    let calls = last.is_some_and(|message| message.tool_calls.is_some());
+    let calls = last.is_some_and(|message| !message.tool_calls.is_empty());
     let continues = match (
         fields.bool("continue_final_message")?,
         fields.bool("add_generation_prompt")?,
@@ -1165,13 +1165,12 @@ fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
         }
     };
     let tool_calls = match fields.get("tool_calls") {
-        None => None,
-        Some(Json::Array(calls)) => {
-            for (j, call) in calls.iter().enumerate() {
-                tool_call(&format!("{}[{j}]", at("tool_calls")), call)?;
-            }
-            Some(calls.clone())
-        }
+        None => Vec::new(),
+        Some(Json::Array(calls)) => calls
+            .iter()
+            .enumerate()
+            .map(|(j, call)| tool_call(&format!("{}[{j}]", at("tool_calls")), call))
+            .collect::<Result<_, _>>()?,
         Some(other) => {
             return Err(ApiError::invalid_param(
                 at("tool_calls"),
@@ -1211,11 +1210,12 @@ fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
     })
 }
 
-/// Checks a call of an assistant message: `{"id", "type": "function",
+/// Reads a call of an assistant message: `{"id", "type": "function",
 /// "function": {"name", "arguments"}}`, the arguments an object as JSON text
-/// (OpenAI's form) or as it is. `index` (its place in a stream's deltas) and
-/// a cache marker may come with it and change nothing.
-fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
+/// (OpenAI's form) or as it is, and none or empty text for `{}`. `index` (its
+/// place in a stream's deltas) and a cache marker may come with it and change
+/// nothing.
+fn tool_call(at: &str, call: &Json) -> Result<ToolCall, ApiError> {
     let refuse = |message: String| Err(ApiError::invalid_param(at, message));
     let Json::Object(members) = call else {
         return refuse(format!("{at} must be an object, got {}", call.kind()));
@@ -1234,9 +1234,11 @@ fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
         }
         Some(other) => return refuse(format!("{at}.type must be a string, got {}", other.kind())),
     }
-    if !matches!(fields.get("id"), None | Some(Json::String(_))) {
-        return refuse(format!("{at}.id must be a string"));
-    }
+    let id = match fields.get("id") {
+        None => None,
+        Some(Json::String(id)) => Some(id.clone()),
+        Some(_) => return refuse(format!("{at}.id must be a string")),
+    };
     if !matches!(fields.get("index"), None | Some(Json::Int(_) | Json::Uint(_))) {
         return refuse(format!("{at}.index must be a whole number"));
     }
@@ -1244,23 +1246,22 @@ fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
         return refuse(format!("{at}.function must be an object"));
     };
     only(&format!("{at}.function"), at, inner, &["name", "arguments"], unread)?;
-    if !matches!(function.get("name"), Some(Json::String(name)) if !name.is_empty()) {
-        return refuse(format!("{at}.function.name must be a string that is not empty"));
-    }
-    let object = match function.get("arguments") {
-        None | Some(Json::Null | Json::Object(_)) => true,
-        Some(Json::String(text)) if text.trim().is_empty() => true,
-        Some(Json::String(text)) => {
-            matches!(serde_json::from_str::<Json>(text), Ok(Json::Object(_)))
-        }
-        Some(_) => false,
+    let name = match function.get("name") {
+        Some(Json::String(name)) if !name.is_empty() => name.clone(),
+        _ => return refuse(format!("{at}.function.name must be a string that is not empty")),
     };
-    if !object {
+    let arguments = match function.get("arguments") {
+        None | Some(Json::Null) => Json::Object(Vec::new()),
+        Some(Json::String(text)) if text.trim().is_empty() => Json::Object(Vec::new()),
+        Some(Json::String(text)) => serde_json::from_str::<Json>(text).unwrap_or(Json::Null),
+        Some(other) => other.clone(),
+    };
+    if !matches!(arguments, Json::Object(_)) {
         return refuse(format!(
             "{at}.function.arguments must be a JSON object, as text or as it is"
         ));
     }
-    Ok(())
+    Ok(ToolCall { id, name, arguments })
 }
 
 /// Flattens `content` to text and its images. It is a string, a list of

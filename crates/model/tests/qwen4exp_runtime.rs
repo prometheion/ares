@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use ares_api::{
-    BiasKey, ChatFormat, Engine, EngineError, Event, EventSink, GenerateRequest, LogitBias,
+    BiasKey, ChatFormat, Engine, EngineError, Event, EventSink, GenerateRequest, Json, LogitBias,
     LogprobRequest, Prompt, RequestId, Sampling, TokenProbs,
 };
 use ares_core::GgmlType;
@@ -33,7 +33,7 @@ use ares_runtime::{
     Model, ModelDrafts, ModelError, Pick, Rule, Runtime, RuntimeConfig, Spans, StepContext,
     TowerJob, TransferContext, Vision,
 };
-use ares_tokenizer::{ChatOptions, Json};
+use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
 use common::helpers::{behind_the_best, is_near_best};
 use common::model::{Wrapped, byte_tokenizer, words};

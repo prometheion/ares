@@ -8,7 +8,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use ares_api::{Engine, EngineError, Shape, Start, Structure};
+use ares_api::{Engine, EngineError, Interrupt, Shape, Start, Structure};
 use ares_runtime::{RecordView, Split, SyntheticConfig, SyntheticModel};
 use common::*;
 
@@ -145,6 +145,50 @@ fn the_reasoning_is_free_and_the_answer_after_its_closing_tag_is_bound() {
 }
 
 #[test]
+fn a_reply_that_has_to_reach_its_rule_does_not_end_while_it_thinks() {
+    // Without a rule the model ends its reply after a few hundred tokens:
+    // its pick there is the end token. Under a rule without a trigger whose
+    // reasoning it never closes, that position is inside the thinking, and
+    // the reply goes on to its limit instead, with the same text up to there.
+    let model = looping_model(1024, Some(u32::from(END)));
+    let free = run_one(&observed_runtime(&model, false, |_| {}), request("a prompt", Some(600)));
+    assert_eq!(free.finish, ares_api::FinishReason::Stop, "the model ends: {}", free.text);
+    let grammar = Shape::Gbnf("root ::= [x-z]{5}".into());
+    let think = Start::AfterReasoning { open: None, close: "</think>".into() };
+    // A schema or a grammar (no interrupt), and required calls (an interrupt
+    // the model never writes, and no trigger).
+    let schema =
+        Structure { shape: grammar.clone(), start: think.clone(), trigger: None, interrupt: None };
+    let required = Structure {
+        interrupt: Some(Interrupt { text: "<call>".into(), shape: grammar.clone() }),
+        ..schema.clone()
+    };
+    for (structure, model_drafts) in [(schema, true), (required, false)] {
+        let mut texts = Vec::new();
+        for speculation in [false, true] {
+            let own = Arc::new(Mutex::new(0usize));
+            let seen = own.clone();
+            let rt = observed_runtime(&model, speculation, move |record| {
+                let segments = (0..record.segments()).filter(|&i| record.model_drafts(i));
+                *seen.lock().unwrap() += segments.count();
+            });
+            let limit = free.usage.completion_tokens + 50;
+            let run = run_one(&rt, structured(structure.clone(), limit));
+            assert_eq!(run.finish, ares_api::FinishReason::Length, "{:?}: {}", structure, run.text);
+            assert!(run.text.starts_with(&free.text) && run.text.len() > free.text.len());
+            assert!(!run.text.contains(char::from(END)), "{}", run.text);
+            // The thinking of a schema asks for the model's drafts, as without
+            // a rule; the thinking of required calls takes the n-gram
+            // drafter's alone until an A/B decides (`Guide`).
+            let own = *own.lock().unwrap();
+            assert_eq!(own > 0, speculation && model_drafts, "{own} windows of the model's drafts");
+            texts.push(run.text);
+        }
+        assert_eq!(texts[0], texts[1], "the text with drafts is the text without");
+    }
+}
+
+#[test]
 fn a_grammar_or_a_schema_that_is_wrong_is_refused_when_the_request_comes() {
     let rt = observed_runtime(&looping_model(1024, Some(u32::from(END))), true, |_| {});
     let refused = |structure: Structure| match rt
@@ -176,4 +220,24 @@ fn a_reply_the_grammar_cannot_end_ends_in_an_error_and_not_in_free_text() {
     let rt = observed_runtime(&model, false, |_| {});
     let error = start(&rt, structured(gbnf("root ::= \"ab\""), 50)).unwrap().failure();
     assert!(error.to_string().contains("no token"), "{error}");
+}
+
+#[test]
+fn ignore_eos_ends_a_reply_whose_grammar_is_whole() {
+    // `ignore_eos` bans the end token; where the grammar allows nothing but
+    // the end, the ban is lifted for the row, and the reply ends there with
+    // its whole text instead of an error. With drafts and without.
+    let model = looping_model(1024, Some(u32::from(END)));
+    for speculation in [false, true] {
+        let rt = observed_runtime(&model, speculation, |_| {});
+        let mut whole = structured(gbnf("root ::= [x-z]{5}"), 100);
+        whole.sampling.ignore_eos = true;
+        let run = run_one(&rt, whole);
+        assert_eq!(run.finish, ares_api::FinishReason::Stop, "{}", run.text);
+        assert!(run.text.len() == 5 && run.text.chars().all(|c| ('x'..='z').contains(&c)));
+        // Without a rule the ban holds: the reply runs to its limit.
+        let mut free = request("a prompt", Some(40));
+        free.sampling.ignore_eos = true;
+        assert_eq!(run_one(&rt, free).finish, ares_api::FinishReason::Length);
+    }
 }

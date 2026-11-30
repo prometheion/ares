@@ -20,10 +20,9 @@
 //! A template that does not write a pair of tags around the reasoning of an
 //! assistant message is taken to have no thinking: there is nothing to find.
 
-use ares_api::ThinkingFormat;
+use ares_api::{Json, ThinkingFormat};
 
 use crate::chat::{ChatOptions, ChatTemplate, Message};
-use crate::json::Json;
 
 /// A reasoning text that no template contains by accident.
 const REASONING: &str = "REASONING_PROBE_7f3a";

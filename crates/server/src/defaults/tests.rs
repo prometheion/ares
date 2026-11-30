@@ -82,7 +82,12 @@ fn request(members: Value) -> request::Parsed {
 }
 
 fn shown(setting: &Setting, sampling: &Sampling) -> Option<Value> {
-    (setting.show)(sampling)
+    (setting.show)(sampling).map(|value| serde_json::to_value(value).unwrap())
+}
+
+/// The fields of `defaults`, read back as the wire has them.
+fn fields(defaults: &Defaults) -> Value {
+    serde_json::to_value(defaults.fields()).unwrap()
 }
 
 #[test]
@@ -115,11 +120,11 @@ fn an_option_sets_the_default_of_its_field_and_of_no_other() {
             let expected = in_a_request(flag, value);
             assert_eq!(shown(setting, &defaults.sampling), Some(expected.clone()), "{flag}");
             // What the listing says is what a request would write.
-            assert_eq!(defaults.fields(), json!({ setting.field: expected }), "{flag} {value}");
+            assert_eq!(fields(&defaults), json!({ setting.field: expected }), "{flag} {value}");
             assert_eq!(defaults.sampling.validate(), Ok(()), "{flag} {value}");
         }
     }
-    assert_eq!(Defaults::default().fields(), json!({}));
+    assert_eq!(fields(&Defaults::default()), json!({}));
 }
 
 #[test]
@@ -378,14 +383,14 @@ fn the_listing_and_the_log_name_the_defaults_as_a_request_writes_them() {
         ("--max-tokens", "96000"),
     ]);
     assert_eq!(
-        defaults.fields(),
+        fields(&defaults),
         json!({
             "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
             "presence_penalty": 0.0, "repeat_penalty": 1.0, "max_tokens": 96000
         })
     );
     // Written as the number that was set, not as its nearest f32 in 17 digits.
-    assert_eq!(defaults.fields()["top_p"].to_string(), "0.95");
+    assert_eq!(fields(&defaults)["top_p"].to_string(), "0.95");
     assert_eq!(
         defaults.to_string(),
         "a field a request leaves out: temperature=1.0 top_k=20 top_p=0.95 min_p=0.0 \
@@ -395,14 +400,14 @@ fn the_listing_and_the_log_name_the_defaults_as_a_request_writes_them() {
     assert_eq!(Defaults::default().to_string(), "a field a request leaves out is the engine's own");
     // A limit alone is also what a request gets that names none.
     let limited = with(&[("--max-tokens-limit", "4096"), ("--samplers", "top_k,temp")]);
-    assert_eq!(limited.fields(), json!({"samplers": ["top_k", "temperature"], "max_tokens": 4096}));
+    assert_eq!(fields(&limited), json!({"samplers": ["top_k", "temperature"], "max_tokens": 4096}));
     assert_eq!(
         limited.to_string(),
         "a field a request leaves out: samplers=[\"top_k\",\"temperature\"] max_tokens=4096; \
          no reply is longer than 4096 tokens"
     );
     let only_limit = with(&[("--max-tokens", "100"), ("--max-tokens-limit", "200")]);
-    assert_eq!(only_limit.fields(), json!({"max_tokens": 100}));
+    assert_eq!(fields(&only_limit), json!({"max_tokens": 100}));
 }
 
 #[test]

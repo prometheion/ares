@@ -97,7 +97,7 @@ pub(crate) struct Setting {
     /// is not a value of its kind.
     pub read: fn(&mut Sampling, &str) -> bool,
     /// The field as a request writes it, if it is set.
-    pub show: fn(&Sampling) -> Option<serde_json::Value>,
+    pub show: fn(&Sampling) -> Option<ares_api::Json>,
     /// Gives the first the field of the second where it has none.
     pub fill: fn(&mut Sampling, &Sampling),
 }
@@ -114,7 +114,7 @@ pub(crate) mod number {
         text.trim().parse().ok()
     }
 
-    pub fn show(value: f32) -> serde_json::Value {
+    pub fn show(value: f32) -> ares_api::Json {
         super::decimal(value).into()
     }
 }
@@ -125,7 +125,7 @@ pub(crate) mod count {
         text.trim().parse().ok()
     }
 
-    pub fn show(value: u32) -> serde_json::Value {
+    pub fn show(value: u32) -> ares_api::Json {
         value.into()
     }
 }
@@ -136,7 +136,7 @@ pub(crate) mod version {
         text.trim().parse().ok()
     }
 
-    pub fn show(value: u8) -> serde_json::Value {
+    pub fn show(value: u8) -> ares_api::Json {
         value.into()
     }
 }
@@ -147,7 +147,7 @@ pub(crate) mod seed {
         text.trim().parse().ok()
     }
 
-    pub fn show(value: u64) -> serde_json::Value {
+    pub fn show(value: u64) -> ares_api::Json {
         value.into()
     }
 }
@@ -159,7 +159,7 @@ pub(crate) mod strings {
         serde_json::from_str(text).ok()
     }
 
-    pub fn show(value: Vec<String>) -> serde_json::Value {
+    pub fn show(value: Vec<String>) -> ares_api::Json {
         value.into()
     }
 }
@@ -170,7 +170,7 @@ pub(crate) mod text {
         Some(text.to_owned())
     }
 
-    pub fn show(value: String) -> serde_json::Value {
+    pub fn show(value: String) -> ares_api::Json {
         value.into()
     }
 }
@@ -189,7 +189,7 @@ pub(crate) mod order {
         valid.then_some(kinds)
     }
 
-    pub fn show(value: Vec<SamplerKind>) -> serde_json::Value {
+    pub fn show(value: Vec<SamplerKind>) -> ares_api::Json {
         value.iter().map(|kind| kind.name()).collect::<Vec<_>>().into()
     }
 }
@@ -322,17 +322,17 @@ impl Defaults {
     /// fields and written as a request writes them: the sampler's fields that
     /// have a default, and `max_tokens`, the limit of a reply whose request
     /// names none. A field that is not there is the engine's own.
-    pub fn fields(&self) -> serde_json::Value {
-        let mut fields = serde_json::Map::new();
+    pub fn fields(&self) -> ares_api::Json {
+        let mut fields = ares_api::Json::Object(Vec::new());
         for (_, setting) in settings() {
             if let Some(value) = (setting.show)(&self.sampling) {
-                fields.insert(setting.field.to_owned(), value);
+                fields.insert(setting.field, value);
             }
         }
         if let (Some(limit), _) = self.length(None) {
-            fields.insert("max_tokens".to_owned(), limit.into());
+            fields.insert("max_tokens", limit.into());
         }
-        serde_json::Value::Object(fields)
+        fields
     }
 }
 
@@ -340,7 +340,8 @@ impl std::fmt::Display for Defaults {
     /// One line for the log of a start.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = settings().filter_map(|(_, setting)| {
-            (setting.show)(&self.sampling).map(|value| format!(" {}={value}", setting.field))
+            (setting.show)(&self.sampling)
+                .map(|value| format!(" {}={}", setting.field, crate::routes::json_text(&value)))
         });
         let length = self.length(None).0.map(|limit| format!(" max_tokens={limit}"));
         let fields: String = shown.chain(length).collect();

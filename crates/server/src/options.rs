@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use ares_tokenizer::Json;
+use ares_api::Json;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -1013,7 +1013,7 @@ fn chat_variable(value: &str) -> Result<(String, Json), Invalid> {
     if name.is_empty() {
         return Err(invalid("--chat-var", value, expected));
     }
-    let value = Json::parse(value).unwrap_or_else(|_| Json::String(value.to_owned()));
+    let value = serde_json::from_str(value).unwrap_or_else(|_| Json::String(value.to_owned()));
     Ok((name.to_owned(), value))
 }
 

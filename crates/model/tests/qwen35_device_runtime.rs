@@ -221,7 +221,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, max_tokens: u32) -> String {
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],
-                    tools: None,
+                    tools: Vec::new(),
                     variables: Vec::new(),
                     continue_final: false,
                 },
@@ -332,7 +332,7 @@ fn ask_with(
         model: "q".into(),
         prompt: Prompt::Chat {
             messages: vec![Message::new(Role::User, question)],
-            tools: None,
+            tools: Vec::new(),
             variables: Vec::new(),
             continue_final: false,
         },

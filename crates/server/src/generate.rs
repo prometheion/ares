@@ -107,9 +107,7 @@ fn log_request(app: &App, parsed: &Parsed, api: &'static str) {
     let request = &parsed.request;
     let sampling = &request.sampling;
     let (tools, continues) = match &request.prompt {
-        ares_api::Prompt::Chat { tools, continue_final, .. } => {
-            (tools.as_ref().map_or(0, Vec::len), *continue_final)
-        }
+        ares_api::Prompt::Chat { tools, continue_final, .. } => (tools.len(), *continue_final),
         ares_api::Prompt::Text(_) => (0, false),
     };
     tracing::info!("request {} taken: {}", request.id, said(parsed, api, tools, continues));

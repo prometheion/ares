@@ -13,8 +13,9 @@
 
 use minijinja::{Environment, Value};
 
+use ares_api::{Json, Tool, ToolCall};
+
 use crate::jinja;
-use crate::json::Json;
 
 /// Why a conversation could not be turned into a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -38,27 +39,13 @@ pub enum ChatError {
     /// used a value in a way that is not supported.
     #[error("the chat template failed: {0}")]
     Render(String),
-    /// A message or tool is not what the template can be given.
-    #[error("invalid conversation: {0}")]
-    Invalid(String),
-}
-
-/// A call of a tool that the assistant made.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolCall {
-    /// The id the call has in the conversation, which the answer refers back to.
-    pub id: Option<String>,
-    /// The name of the tool.
-    pub name: String,
-    /// The arguments as JSON text, normally an object: `{"city": "Berlin"}`.
-    pub arguments: String,
 }
 
 /// One message of a conversation.
 ///
 /// As in llama.cpp, an empty string in an optional field is the same as the
 /// field being absent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Message {
     /// `system`, `user`, `assistant` or `tool` (`developer` counts as `system`).
     pub role: String,
@@ -79,17 +66,6 @@ impl Message {
     pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self { role: role.into(), content: content.into(), ..Self::default() }
     }
-}
-
-/// A tool the assistant may call.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tool {
-    /// The name the assistant calls it by.
-    pub name: String,
-    /// What it does; the template shows it to the model.
-    pub description: String,
-    /// The JSON schema of its arguments, normally an object.
-    pub parameters: Json,
 }
 
 /// Settings of one rendering.
@@ -241,8 +217,6 @@ impl ChatTemplate {
     ///
     /// # Errors
     ///
-    /// [`ChatError::Invalid`] for a message the template cannot be given (a
-    /// message with both text and parts, tool arguments that are not JSON), and
     /// [`ChatError::Render`] when the template raises an exception or fails.
     pub fn render(
         &self,
@@ -260,10 +234,8 @@ impl ChatTemplate {
         // llama.cpp maps `developer` to `system` unless the template deals with
         // the channels of gpt-oss, which this dialect does not.
         let developer_is_system = !self.source.contains("<|channel|>");
-        let messages = messages
-            .iter()
-            .map(|m| message_value(m, developer_is_system))
-            .collect::<Result<Vec<_>, _>>()?;
+        let messages: Vec<Value> =
+            messages.iter().map(|m| message_value(m, developer_is_system)).collect();
         set("messages", Value::from(messages));
         set("enable_thinking", Value::from(options.enable_thinking));
         if !tools.is_empty() {
@@ -325,6 +297,7 @@ pub(crate) fn json_value(json: &Json) -> Value {
         Json::Null => Value::from(()),
         Json::Bool(b) => Value::from(*b),
         Json::Int(i) => Value::from(*i),
+        Json::Uint(u) => Value::from(*u),
         Json::Float(f) => Value::from(*f),
         Json::String(s) => Value::from(s.as_str()),
         Json::Array(items) => Value::from(items.iter().map(json_value).collect::<Vec<_>>()),
@@ -355,7 +328,7 @@ fn tool_value(tool: &Tool) -> Value {
     ])
 }
 
-fn message_value(message: &Message, developer_is_system: bool) -> Result<Value, ChatError> {
+fn message_value(message: &Message, developer_is_system: bool) -> Value {
     let role =
         if developer_is_system && message.role == "developer" { "system" } else { &message.role };
     let mut fields: Vec<(&str, Value)> = vec![("role", Value::from(role))];
@@ -370,33 +343,27 @@ fn message_value(message: &Message, developer_is_system: bool) -> Result<Value, 
         fields.push(("tool_call_id", Value::from(message.tool_call_id.as_str())));
     }
     if !message.tool_calls.is_empty() {
-        let calls = message
+        let calls: Vec<Value> = message
             .tool_calls
             .iter()
             .map(|call| {
-                let arguments = Json::parse(&call.arguments).map_err(|e| {
-                    ChatError::Invalid(format!(
-                        "the arguments of the call of '{}' are not JSON: {e}",
-                        call.name
-                    ))
-                })?;
                 let mut fields = vec![
                     ("type", Value::from("function")),
                     (
                         "function",
                         object([
                             ("name", Value::from(call.name.as_str())),
-                            ("arguments", json_value(&arguments)),
+                            ("arguments", json_value(&call.arguments)),
                         ]),
                     ),
                 ];
                 if let Some(id) = call.id.as_ref().filter(|id| !id.is_empty()) {
                     fields.push(("id", Value::from(id.as_str())));
                 }
-                Ok(object(fields))
+                object(fields)
             })
-            .collect::<Result<Vec<_>, ChatError>>()?;
+            .collect();
         fields.push(("tool_calls", Value::from(calls)));
     }
-    Ok(object(fields))
+    object(fields)
 }

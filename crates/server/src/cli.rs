@@ -541,11 +541,11 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
 
 #[cfg(test)]
 mod tests {
+    use ares_api::Json;
     use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
     use ares_server::plan::{Drafter, ExpertPrune, LoadOptions, SplitKind};
-    use ares_tokenizer::Json;
 
     use super::*;
 

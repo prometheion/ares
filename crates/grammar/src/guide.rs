@@ -40,9 +40,21 @@ enum Rule {
 /// itself is then free from its first token.
 ///
 /// A structure with an interrupt ends the reasoning at the interrupt's text
-/// too, and binds what follows the text by the interrupt's rule. When such a
-/// structure has no trigger, every reply has to reach one of the two rules:
-/// while it thinks, every token is allowed but the ones that end a reply.
+/// too, and binds what follows the text by the interrupt's rule.
+///
+/// A structure without a trigger binds every reply: a reply that thinks has
+/// to reach its rule (or the interrupt's), so while it thinks every token is
+/// allowed but the ones that end a reply. A reply under a schema or a grammar
+/// does not end in its reasoning with no answer after it.
+///
+/// The rows of the reasoning are free (the reply asks the model for drafts
+/// there) for a structure without an interrupt or with a trigger, as they
+/// were before such a reply was kept from ending; their mask of every token
+/// but the end becomes bans of the end tokens in the sampler. A structure
+/// with an interrupt and no trigger (`tool_choice` `required` or a named
+/// tool) keeps its thinking rows bound, and takes the n-gram drafter's drafts
+/// there alone, until an A/B decides whether the model's drafts pay in its
+/// thinking.
 ///
 /// [`mask`](Guide::mask) and [`admitted`](Guide::admitted) each take the tokens of the reply so far and the
 /// drafts that follow them, and answer for the position after the last draft.
@@ -62,8 +74,12 @@ pub struct Guide {
     /// The grammar that binds after the interrupt, when it is another one
     /// than the structure's own.
     interrupted: Option<Cursor>,
-    /// Whether a reply may end while it thinks.
+    /// Whether a reply may end while it thinks: only when the structure waits
+    /// for a trigger, which a reply need not write.
     may_end_thinking: bool,
+    /// Whether the rows of the reasoning are free: not for a structure with
+    /// an interrupt and no trigger (see the type).
+    free_thinking: bool,
     /// Every token but the ones that end a reply: the mask of the reasoning
     /// of a reply that may not end there.
     unending: Option<Vec<u32>>,
@@ -131,7 +147,8 @@ impl Compiler {
             vocab: self.vocabulary().clone(),
             open,
             close,
-            may_end_thinking: interrupt.is_none() || !trigger.is_empty(),
+            may_end_thinking: !trigger.is_empty(),
+            free_thinking: interrupt.is_none() || !trigger.is_empty(),
             trigger,
             interrupt: interrupt.map_or_else(Vec::new, |i| i.text.as_bytes().to_vec()),
             interrupted,
@@ -422,10 +439,13 @@ impl Guide {
 
     /// How many rows of a window the structure leaves free, counted from the
     /// first: row `k` of the window follows `reply` and the first `k` of
-    /// `tokens`, and it is free when [`mask`](Guide::mask) has no mask for it
-    /// because the grammar does not bind there (the reply is thinking, or
-    /// waits for its trigger). The count stops at the first row that is not
-    /// free, so it is at most one more than `tokens` has.
+    /// `tokens`, and it is free when the grammar does not bind there (the
+    /// reply is thinking, or waits for its trigger): [`mask`](Guide::mask)
+    /// has no mask for it, or, in the reasoning of a reply that may not end
+    /// there, the mask of every token but the ones that end a reply, unless
+    /// the structure keeps those rows bound (see the type). The count stops
+    /// at the first row that is not free, so it is at most one more than
+    /// `tokens` has.
     ///
     /// # Errors
     ///
@@ -446,8 +466,10 @@ impl Guide {
     fn free(&self, phase: &Phase) -> bool {
         match phase {
             // A reply that has to reach a rule may not end while it thinks:
-            // its thinking rows carry a mask and are not free.
-            Phase::Reasoning(_) => self.may_end_thinking,
+            // its thinking rows carry the mask of every token but the end,
+            // which leaves the model's drafts as open as no mask does. The
+            // thinking of required calls stays bound until its A/B.
+            Phase::Reasoning(_) => self.free_thinking,
             Phase::Waiting(_) => true,
             // A reply that may still open its reasoning is held to the tag or
             // to the grammar's first tokens, unless the grammar waits for a
