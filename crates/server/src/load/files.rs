@@ -32,19 +32,20 @@ pub(crate) fn mtp_takes_part(
     Ok(asked)
 }
 
+/// Which files of their own hold a model's MTP block.
+pub(crate) struct MtpFiles {
+    /// Whether a file is one.
+    pub is_block: fn(&Gguf) -> bool,
+    /// What they are, for the refusal of another file ("a file of
+    /// architecture 'qwen35-mtp'").
+    pub described: &'static str,
+}
+
 /// The drafters from files of their own that `--drafters` names, each
 /// recognised by its file: an MTP block of the model (the block of a model
 /// whose file carries none or another one; [`MtpFiles`] says which files
 /// hold one) and a DFlash drafter (architecture `dflash`), one of each at
 /// most. A file that is no drafter of this model is refused by what it is.
-/// Which files of their own hold a model's MTP block.
-pub(crate) struct MtpFiles {
-    /// Whether a file is one.
-    pub is_block: fn(&Gguf) -> bool,
-    /// What they are, for the refusal of another file ("'qwen35-mtp'").
-    pub described: &'static str,
-}
-
 pub(crate) struct DrafterFiles {
     pub mtp: Option<(PathBuf, Gguf)>,
     pub dflash: Option<Arc<ares_model::dflash::File>>,
