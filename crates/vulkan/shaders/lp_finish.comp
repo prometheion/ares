@@ -80,7 +80,9 @@ void main() {
             const float d = fsub(s.raw_lmax, lp.logprob[c]);
             lp.logprob[c] = log_probability(d > 0.0 ? d : 0.0, s.raw_lnz);
         }
-        if (found) {
+        // A token without a finite logit has no probability: minus infinity stays (the
+        // distance from a row's best would be NaN when no token has one).
+        if (found && present(raw)) {
             const float d = fsub(s.raw_lmax, raw);
             lp.chosen = log_probability(d > 0.0 ? d : 0.0, s.raw_lnz);
         }

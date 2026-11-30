@@ -233,6 +233,8 @@ pub(crate) fn settings() -> impl Iterator<Item = (&'static str, &'static Setting
     OPTIONS.iter().filter_map(|opt| opt.setting.as_ref().map(|setting| (opt.flag, setting)))
 }
 
+pub(crate) const LOOP_TOKENS: &str = "--reasoning-loop-tokens";
+pub(crate) const LOOP_PERIOD: &str = "--reasoning-loop-period";
 pub(crate) const MAX_TOKENS: &str = "--max-tokens";
 pub(crate) const MAX_TOKENS_LIMIT: &str = "--max-tokens-limit";
 
@@ -266,16 +268,27 @@ pub(crate) fn set(defaults: &mut Defaults, flag: &'static str, value: &str) -> R
 impl Defaults {
     /// Whether the options hold together.
     pub fn check(&self) -> Result<(), Conflict> {
-        match (self.max_tokens, self.max_tokens_limit) {
-            (Some(default), Some(limit)) if default > limit => Err(Conflict {
+        if let (Some(default), Some(limit)) = (self.max_tokens, self.max_tokens_limit)
+            && default > limit
+        {
+            return Err(Conflict {
                 flags: [MAX_TOKENS, MAX_TOKENS_LIMIT],
                 reason: format!(
                     "max-tokens = {default} is more than max-tokens-limit = {limit}: the length \
                      of a reply whose request names none cannot be above the most a request gets"
                 ),
-            }),
-            _ => Ok(()),
+            });
         }
+        // The two thresholds of the guard against a loop are each judged on
+        // their own when they are read; here, together, with the built-in
+        // value for the one that is not given.
+        self.sampling.loop_limits().map(|_| ()).map_err(|error| Conflict {
+            flags: [LOOP_TOKENS, LOOP_PERIOD],
+            reason: format!(
+                "reasoning-loop-tokens and reasoning-loop-period do not hold together: {}",
+                error.to_string().replace('_', "-")
+            ),
+        })
     }
 
     /// The limit of a reply whose request asked for `asked` tokens at most

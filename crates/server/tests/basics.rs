@@ -151,13 +151,20 @@ async fn props_say_what_the_model_is() {
     assert_eq!(body["default_generation_settings"]["n_ctx"], 2048);
     assert_eq!(body["default_generation_settings"]["params"], json!({}));
     assert_eq!(body["chat_template"], "{{ messages }}");
-    assert_eq!(body["modalities"], json!({"vision": false, "audio": false}));
+    assert_eq!(body["modalities"], json!({"vision": false, "audio": false, "video": false}));
     let caps = &body["chat_template_caps"];
     assert_eq!(caps["supports_reasoning"], true);
     assert_eq!(caps["supports_tools"], false);
     assert_eq!(caps["supports_enable_thinking"], true);
     assert_eq!(caps["thinks_by_default"], true);
     assert_eq!(body["reasoning"], json!({"start": "<think>", "end": "</think>"}));
+    // What llama.cpp's web UI reads.
+    assert_eq!(body["role"], "model");
+    assert_eq!(body["model_alias"], "synthetic");
+    assert_eq!(body["total_slots"], 4);
+    assert_eq!(body["ui_agent"], false, "the template declares no calls of tools");
+    assert_eq!(body["cors_proxy_enabled"], false);
+    assert_eq!(caps["reasoning_effort_levels"], json!([]), "the template reads no effort");
     let (_, same) = json(get(&app, "/props?model=synthetic").await).await;
     assert_eq!(same, body);
 }
@@ -167,11 +174,15 @@ async fn props_say_vision_for_a_model_loaded_with_a_projector() {
     let engine = instant();
     let app = app(&engine).await;
     let (_, body) = json(get(&app, "/props").await).await;
-    assert_eq!(body["modalities"], json!({"vision": false, "audio": false}), "{body}");
+    assert_eq!(body["modalities"]["vision"], false, "{body}");
     engine.set_reads_images();
     let (status, body) = json(get(&app, "/props").await).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["modalities"], json!({"vision": true, "audio": false}), "{body}");
+    assert_eq!(
+        body["modalities"],
+        json!({"vision": true, "audio": false, "video": false}),
+        "{body}"
+    );
 }
 
 #[tokio::test]

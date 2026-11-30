@@ -1,0 +1,970 @@
+//! `ares --self-check`: what the machine is, whether the engine computes
+//! right on it, and how fast it runs fixed scenarios, in one JSON file and a
+//! short summary for a hardware report (`docs/user/self-check.md`).
+//!
+//! The check is a mode of the server, not a tool beside it: it loads the
+//! models with the server's own loader and asks them over the server's own
+//! routes on a port of this machine (the `serve` module), so that its numbers are what
+//! a client of `ares --model` gets. Nothing leaves the machine.
+//!
+//! In order:
+//! 1. the machine ([`machine`]) and the drive of the models ([`drive`]);
+//! 2. the models in the places the user names ([`found`]);
+//! 3. the decode kernels on every device of both backends, against the CPU
+//!    ([`kernels`]);
+//! 4. the small model on every device and placement, against the CPU
+//!    reference ([`correct`]);
+//! 5. the scenarios of the mode on each model that is there ([`bench`](mod@bench)).
+
+pub mod bench;
+mod client;
+pub mod correct;
+pub mod drive;
+pub mod found;
+pub mod kernels;
+pub mod machine;
+mod report;
+mod serve;
+mod text;
+
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use serde::Serialize;
+
+use self::bench::{Plan, Scenario};
+use self::correct::Judged;
+use self::drive::Drive;
+use self::found::{Candidate, Found, Role};
+use self::kernels::KernelCheck;
+use self::machine::Machine;
+use crate::options::ModelOptions;
+use crate::plan::{Drafter, SplitKind};
+
+/// The version of the report's layout. It changes when a field changes its
+/// meaning or goes; a new field does not change it.
+pub const SCHEMA: u32 = 1;
+
+/// How long the check runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// A few minutes: decode at 1k cells, prefill of 2k and 8k tokens, an
+    /// agent turn after 4k tokens, each once.
+    Quick,
+    /// Adds 32k cells and prompts and an agent turn after 16k tokens, and runs
+    /// each scenario up to 16k tokens three times.
+    Full,
+}
+
+impl Mode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "quick" => Some(Mode::Quick),
+            "full" => Some(Mode::Full),
+            _ => None,
+        }
+    }
+
+    fn plan(self) -> Plan {
+        match self {
+            Mode::Quick => Plan::quick(),
+            Mode::Full => Plan::full(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Quick => "quick",
+            Mode::Full => "full",
+        }
+    }
+}
+
+/// What the user asked of the check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Options {
+    pub mode: Mode,
+    /// Directories and files to find the models in.
+    pub places: Vec<PathBuf>,
+    /// The JSON file to write; the summary goes beside it (`.md`).
+    pub out: PathBuf,
+    /// `--ram`.
+    pub ram: Option<u64>,
+    /// `--vram`, as given.
+    pub vram: Option<String>,
+    /// `--devices`.
+    pub devices: Option<Vec<u32>>,
+}
+
+/// The JSON file: see `docs/user/self-check.md` for every field.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub schema: u32,
+    /// `ares-self-check`.
+    pub kind: &'static str,
+    pub mode: Mode,
+    /// When the check began, UTC, `2026-11-30T09:15:00Z`.
+    pub started: String,
+    pub seconds: f64,
+    /// `passed`, `failed`, `incomplete` (nothing failed, but no placement of the
+    /// correctness run passed: no model ran against the reference) or `running`
+    /// (the check has not finished, or stopped before it did).
+    pub result: &'static str,
+    /// What the check was doing when the file was written: the step it stopped in,
+    /// when it did not finish. `null` once it has.
+    pub step: Option<String>,
+    /// What failed, in a line each.
+    pub problems: Vec<String>,
+    pub ares: Build,
+    pub settings: Settings,
+    pub machine: Machine,
+    pub drive: Option<Drive>,
+    pub models: Vec<ModelFound>,
+    pub passed_over: Vec<String>,
+    /// The decode kernels of every device of both backends against the CPU.
+    pub kernels: Vec<KernelCheck>,
+    pub correctness: Vec<Check>,
+    pub benchmarks: Vec<ModelRun>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Build {
+    /// `ares <version> (<commit>, <date>)`, as `ares --version` prints it.
+    pub info: &'static str,
+    pub version: &'static str,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Settings {
+    pub ram_bytes: Option<u64>,
+    pub vram: Option<String>,
+    pub devices: Option<Vec<u32>>,
+    pub places: Vec<String>,
+    /// The context each model is loaded with, tokens a decode writes, and
+    /// runs of a scenario.
+    pub context: u32,
+    pub generate: u32,
+    pub runs: u32,
+}
+
+/// A model of the check: the file found, or where to get it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelFound {
+    pub role: Role,
+    pub name: &'static str,
+    /// The files found, in the order they are tried.
+    pub files: Vec<Candidate>,
+    /// Where to download it, and the file to take.
+    pub source: &'static str,
+    pub download: &'static str,
+}
+
+/// One placement of the correctness run.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    /// `cuda` or `vulkan`.
+    pub backend: &'static str,
+    pub devices: Vec<u32>,
+    /// `single`, `tensor` or `layer`.
+    pub placement: &'static str,
+    /// `passed`, `failed` (a wrong answer), `error` (it did not run to an
+    /// answer) or `skipped`; `running` while its answer waits for the reference.
+    pub status: &'static str,
+    pub reason: Option<String>,
+    pub load_seconds: Option<f64>,
+    pub judged: Option<Judged>,
+}
+
+/// One model's scenarios.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelRun {
+    pub role: Role,
+    pub name: &'static str,
+    /// The file that was loaded.
+    pub file: Option<String>,
+    /// Flash-Next's MTP block from a file of its own.
+    pub drafter_file: Option<String>,
+    /// Files that were tried before it and did not load, with why.
+    pub attempts: Vec<String>,
+    /// Why the model did not run: missing, or no file loaded.
+    pub skipped: Option<String>,
+    pub load_seconds: Option<f64>,
+    pub unload_seconds: Option<f64>,
+    /// VRAM the process held on each device once the model was loaded.
+    pub vram: Vec<DeviceBytes>,
+    pub scenarios: Vec<Scenario>,
+    /// For each decode size that ran both ways: whether the reply with
+    /// drafts was the same tokens as the one without.
+    pub drafts_exact: Vec<DraftsExact>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DraftsExact {
+    /// The decode size.
+    pub size: u32,
+    pub same_tokens: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceBytes {
+    pub ordinal: u32,
+    pub bytes: u64,
+}
+
+fn say(line: &str) {
+    eprintln!("self-check: {line}");
+}
+
+/// The report as the check goes: written after the machine's first facts and again
+/// before each step, so that a check that ends early (a panic, a driver that crashes, the
+/// OOM killer) leaves the facts and the steps it finished, and the step it was in.
+struct Progress<'a> {
+    out: &'a Path,
+    begun: Instant,
+    report: Report,
+}
+
+impl Progress<'_> {
+    /// Writes the report and its summary as they are now.
+    fn save(&mut self) -> Result<(), String> {
+        self.report.seconds = self.begun.elapsed().as_secs_f64();
+        self.report.problems = verdict(&self.report).1;
+        write(self.out, &self.report)
+    }
+
+    /// Says `step`, and writes the report with it as the step the check is in. A file
+    /// that cannot be written now is said and left: the end writes it once more.
+    fn at(&mut self, step: String) {
+        say(&step);
+        self.report.step = Some(step);
+        if let Err(error) = self.save() {
+            say(&error);
+            tracing::warn!("self-check: {error}");
+        }
+    }
+}
+
+/// Runs the check and writes its files. Returns the report.
+pub async fn run(options: &Options) -> Result<Report, String> {
+    let begun = Instant::now();
+    let started = utc(SystemTime::now());
+    let plan = options.mode.plan();
+    say(&format!("{} mode; the log goes to the log file", options.mode.name()));
+
+    say("the machine");
+    let ram = options.ram;
+    let host = tokio::task::spawn_blocking(move || machine::host(ram))
+        .await
+        .map_err(|e| format!("the survey of the machine failed: {e}"))?;
+    let report = Report {
+        schema: SCHEMA,
+        kind: "ares-self-check",
+        mode: options.mode,
+        started,
+        seconds: 0.0,
+        result: "running",
+        step: Some("the machine: the CUDA driver".into()),
+        problems: Vec::new(),
+        ares: Build {
+            info: crate::BUILD_INFO,
+            version: env!("CARGO_PKG_VERSION"),
+            commit: commit_of(crate::BUILD_INFO),
+        },
+        settings: Settings {
+            ram_bytes: options.ram,
+            vram: options.vram.clone(),
+            devices: options.devices.clone(),
+            places: options.places.iter().map(|p| p.display().to_string()).collect(),
+            context: plan.context,
+            generate: plan.generate,
+            runs: plan.runs,
+        },
+        machine: host,
+        drive: None,
+        models: Vec::new(),
+        passed_over: Vec::new(),
+        kernels: Vec::new(),
+        correctness: Vec::new(),
+        benchmarks: Vec::new(),
+    };
+    let mut progress = Progress { out: &options.out, begun, report };
+    // The first write, before any driver: a place that cannot be written fails now,
+    // not after an hour.
+    progress.save()?;
+    progress.report.machine.cuda = tokio::task::spawn_blocking(machine::cuda)
+        .await
+        .map_err(|e| format!("the survey of the CUDA devices failed: {e}"))?;
+    progress.at("the machine: the Vulkan drivers".into());
+    progress.report.machine.vulkan = tokio::task::spawn_blocking(machine::vulkan)
+        .await
+        .map_err(|e| format!("the survey of the Vulkan devices failed: {e}"))?;
+
+    progress.at("the models".into());
+    let places = options.places.clone();
+    let found = tokio::task::spawn_blocking(move || found::search(&places))
+        .await
+        .map_err(|e| format!("the search for models failed: {e}"))?;
+    progress.report.models = Role::ALL
+        .iter()
+        .map(|&role| ModelFound {
+            role,
+            name: role.name(),
+            files: found.of(role).into_iter().cloned().collect(),
+            source: role.source(),
+            download: role.known()[0],
+        })
+        .collect();
+    progress.report.passed_over = found.passed_over.clone();
+    for model in &progress.report.models {
+        match model.files.first() {
+            Some(file) => say(&format!("{}: {}", model.name, file.path.display())),
+            None => say(&format!(
+                "{}: not found; it is skipped (download {} from {})",
+                model.name, model.download, model.source
+            )),
+        }
+    }
+
+    progress.report.drive = drive_test(options, &found, &mut progress).await;
+
+    kernel_checks(options, &mut progress).await;
+
+    correctness(options, &found, &mut progress).await;
+
+    for role in [Role::Small, Role::Dense, Role::FlashNext] {
+        let run = benchmark(options, &plan, &found, role, &mut progress).await;
+        progress.report.benchmarks.push(run);
+    }
+
+    progress.report.step = None;
+    progress.report.result = verdict(&progress.report).0;
+    progress.save()?;
+    print!("{}", report::summary(&progress.report));
+    say(&format!("wrote {} and {}", options.out.display(), summary_path(&options.out).display()));
+    Ok(progress.report)
+}
+
+/// Writes the JSON file and the summary beside it.
+fn write(out: &Path, report: &Report) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(report).map_err(|e| format!("the report: {e}"))?;
+    std::fs::write(out, json + "\n").map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let md = summary_path(out);
+    std::fs::write(&md, report::summary(report))
+        .map_err(|e| format!("cannot write {}: {e}", md.display()))
+}
+
+/// The summary's file beside the JSON file.
+pub fn summary_path(out: &Path) -> PathBuf {
+    out.with_extension("md")
+}
+
+/// The default name of the JSON file: `ares-self-check-<date>-<time>.json`
+/// in the directory the server runs in.
+pub fn default_out(now: SystemTime) -> PathBuf {
+    let stamp: String = utc(now).chars().filter(char::is_ascii_digit).collect();
+    PathBuf::from(format!("ares-self-check-{}-{}.json", &stamp[..8], &stamp[8..14]))
+}
+
+/// The commit in `ares <version> (<commit>, <date>)`.
+fn commit_of(info: &str) -> Option<String> {
+    let inside = info.split_once('(')?.1;
+    let commit = inside.split_once(',')?.0.trim();
+    (!commit.is_empty() && commit != "unknown").then(|| commit.to_owned())
+}
+
+/// The result and the problems of a report.
+fn verdict(report: &Report) -> (&'static str, Vec<String>) {
+    let mut problems = Vec::new();
+    for check in &report.kernels {
+        if matches!(check.status, "failed" | "error") {
+            problems.push(format!(
+                "kernels on {} device {} ({}): {}: {}",
+                check.backend,
+                check.device,
+                check.name,
+                check.status,
+                check.reason.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    for check in &report.correctness {
+        if matches!(check.status, "failed" | "error") {
+            problems.push(format!(
+                "correctness on {} devices {:?} ({}): {}: {}",
+                check.backend,
+                check.devices,
+                check.placement,
+                check.status,
+                check.reason.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    // A model that does not load is no problem of the machine by itself: it
+    // may not fit. Its reasons are in the report (`attempts`).
+    for run in &report.benchmarks {
+        for scenario in &run.scenarios {
+            if let Some(error) = &scenario.error {
+                problems.push(format!("{} {} {}: {error}", run.name, scenario.kind, scenario.size));
+            }
+        }
+    }
+    // The kernels alone do not make a pass: no model ran on the machine then.
+    let ran = report.correctness.iter().any(|c| c.status == "passed");
+    let result = if !problems.is_empty() {
+        "failed"
+    } else if ran {
+        "passed"
+    } else {
+        "incomplete"
+    };
+    (result, problems)
+}
+
+/// The drive of the first place, read through the largest model file on it.
+async fn drive_test(
+    options: &Options,
+    found: &Found,
+    progress: &mut Progress<'_>,
+) -> Option<Drive> {
+    let (dir, file) = drive_place(options.places.first()?, &found.candidates);
+    let amount = match options.mode {
+        Mode::Quick => drive::Amount { sequential: 1 << 30, random: 256 << 20 },
+        Mode::Full => drive::Amount { sequential: 4 << 30, random: 1 << 30 },
+    };
+    progress.at(format!("the drive of {}", dir.display()));
+    tokio::task::spawn_blocking(move || drive::test(&dir, file.as_deref(), amount)).await.ok()
+}
+
+/// The directory of `place` as an absolute path, and the largest model file in it.
+fn drive_place(place: &Path, candidates: &[Candidate]) -> (PathBuf, Option<PathBuf>) {
+    // A file's directory; a bare file name's parent is "", which is the current one.
+    let parent = if place.is_dir() { place } else { place.parent().unwrap_or(Path::new("")) };
+    let file = candidates
+        .iter()
+        .filter(|c| c.path.parent() == Some(parent))
+        .max_by_key(|c| c.bytes)
+        .map(|c| c.path.clone());
+    let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    (std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()), file)
+}
+
+/// The kernel check on every CUDA device this build runs and every Vulkan device, of
+/// those `--devices` leaves (it names CUDA devices; a Vulkan device that is one of them by
+/// UUID follows it), one device at a time, each named as the step before it runs.
+async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
+    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
+    let machine = &progress.report.machine;
+    let mut devices: Vec<(&'static str, u32, String, Option<String>)> = machine
+        .cuda
+        .devices
+        .iter()
+        .filter(|d| wanted(d.ordinal))
+        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone()))
+        .collect();
+    devices.extend(
+        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).map(|d| {
+            let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
+            let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
+            ("vulkan", d.ordinal, d.name.clone(), why)
+        }),
+    );
+    for (backend, ordinal, name, skipped) in devices {
+        let mut check = KernelCheck {
+            backend,
+            device: ordinal,
+            name: name.clone(),
+            status: "skipped",
+            reason: skipped,
+            activations_exact: None,
+            types: Vec::new(),
+        };
+        if check.reason.is_none() {
+            progress.at(format!("kernels: {backend} device {ordinal} ({name})"));
+            let run = move || {
+                kernel_check(&mut check);
+                check
+            };
+            check = match tokio::task::spawn_blocking(run).await {
+                Ok(check) => check,
+                Err(error) => KernelCheck {
+                    backend,
+                    device: ordinal,
+                    name,
+                    status: "error",
+                    reason: Some(format!("the check stopped: {error}")),
+                    activations_exact: None,
+                    types: Vec::new(),
+                },
+            };
+        }
+        progress.report.kernels.push(check);
+    }
+}
+
+/// Opens the device of `check` on its backend and runs the kernel check there.
+fn kernel_check(check: &mut KernelCheck) {
+    let ordinal = check.device;
+    let opened = match check.backend {
+        "cuda" => ares_cuda::Device::open(ordinal, ares_cuda::Wait::Block)
+            .map(|device| kernels::check::<ares_gpu::Cuda>(&device, check))
+            .map_err(|e| e.to_string()),
+        _ => ares_vulkan::Device::open(ordinal)
+            .map(|device| {
+                kernels::check::<ares_gpu::Vulkan>(&device, check);
+                // A Vulkan device is never destroyed: the NVIDIA driver crashes when one
+                // is while its compiler threads still work, and the process ends with
+                // `_exit` (see `main.rs`).
+                std::mem::forget(device);
+            })
+            .map_err(|e| e.to_string()),
+    };
+    if let Err(error) = opened {
+        check.status = "error";
+        check.reason = Some(format!("the device does not open: {error}"));
+    }
+}
+
+/// The options of a model as the check loads it.
+fn model_options(file: &Path, options: &Options, context: u32) -> ModelOptions {
+    let mut model = ModelOptions::default();
+    model.load.model = file.to_owned();
+    model.load.devices = options.devices.clone();
+    model.load.ram = options.ram;
+    model.load.context = Some(context);
+    model.load.parallel = Some(1);
+    model
+}
+
+/// A placement of the correctness run: the backend, its devices, the split.
+type Placement = (&'static str, Vec<u32>, SplitKind);
+
+/// The placements of the correctness run on the CUDA devices this build runs
+/// (each alone, then all of them in a tensor split and in a layer split) and
+/// on the Vulkan devices (each alone).
+fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
+    let mut placements: Vec<Placement> =
+        cuda.iter().map(|&d| ("cuda", vec![d], SplitKind::Single)).collect();
+    if cuda.len() >= 2 {
+        placements.push(("cuda", cuda.to_vec(), SplitKind::Tensor));
+        placements.push(("cuda", cuda.to_vec(), SplitKind::Layer));
+    }
+    placements.extend(vulkan.iter().map(|&d| ("vulkan", vec![d], SplitKind::Single)));
+    placements
+}
+
+/// Sets `model` to load on `backend`, or says why the loader of this build
+/// cannot: it serves models on CUDA alone until the Vulkan wiring (#42) gives
+/// it a choice of backend, which then decides here, at the load, what it
+/// serves on Vulkan.
+fn on_backend(model: &mut ModelOptions, backend: &str) -> Result<(), String> {
+    let _ = model;
+    match backend {
+        "cuda" => Ok(()),
+        _ => Err(format!(
+            "the loader of this build serves models on CUDA only, not on {backend}; the kernel \
+             check covers the device"
+        )),
+    }
+}
+
+fn split_name(split: SplitKind) -> &'static str {
+    match split {
+        SplitKind::Single => "single",
+        SplitKind::Tensor => "tensor",
+        SplitKind::Layer => "layer",
+    }
+}
+
+/// The correctness run, each placement written into the report as it ends.
+async fn correctness(options: &Options, found: &Found, progress: &mut Progress<'_>) {
+    let machine = &progress.report.machine;
+    let mut checks = Vec::new();
+    let skipped = |backend, devices, reason: String| Check {
+        backend,
+        devices,
+        placement: "single",
+        status: "skipped",
+        reason: Some(reason),
+        load_seconds: None,
+        judged: None,
+    };
+    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
+    let mut runnable = Vec::new();
+    for device in machine.cuda.devices.iter().filter(|d| wanted(d.ordinal)) {
+        match &device.refused {
+            Some(why) => checks.push(skipped("cuda", vec![device.ordinal], why.clone())),
+            None => runnable.push(device.ordinal),
+        }
+    }
+    let vulkan: Vec<u32> = machine
+        .vulkan
+        .devices
+        .iter()
+        .filter(|d| d.cuda_ordinal.is_none_or(wanted))
+        .map(|d| d.ordinal)
+        .collect();
+    let Some(small) = found.of(Role::Small).first().map(|c| c.path.clone()) else {
+        checks.push(skipped(
+            "cuda",
+            runnable,
+            format!(
+                "the 0.8B is missing: download {} from {}",
+                Role::Small.known()[0],
+                Role::Small.source()
+            ),
+        ));
+        progress.report.correctness = checks;
+        return;
+    };
+    progress.report.correctness = checks;
+
+    // Every placement answers first; the reference reads the answers after,
+    // when no model holds the devices.
+    let mut answered = Vec::new();
+    for (backend, devices, split) in placements(&runnable, &vulkan) {
+        let mut model = model_options(&small, options, 4096);
+        model.load.devices = Some(devices.clone());
+        model.load.split = Some(split);
+        model.load.drafters = Some(Vec::new());
+        let mut check = Check {
+            backend,
+            devices: devices.clone(),
+            placement: split_name(split),
+            status: "error",
+            reason: None,
+            load_seconds: None,
+            judged: None,
+        };
+        if let Err(why) = on_backend(&mut model, backend) {
+            check.status = "skipped";
+            check.reason = Some(why);
+            progress.report.correctness.push(check);
+            continue;
+        }
+        progress.at(format!(
+            "correctness: the 0.8B on {backend} devices {devices:?}, {} placement",
+            split_name(split)
+        ));
+        match serve::serve(model).await {
+            Ok(served) => {
+                check.load_seconds = Some(served.load_seconds);
+                let reply = correct::ask(&served.client, &served.id).await;
+                served.close().await;
+                match reply {
+                    // Answered: judged below, against the reference.
+                    Ok(reply) => {
+                        check.status = "running";
+                        answered.push((progress.report.correctness.len(), reply));
+                    }
+                    Err(error) => check.reason = Some(error),
+                }
+            }
+            Err(error) => check.reason = Some(format!("the load failed: {error}")),
+        }
+        progress.report.correctness.push(check);
+    }
+
+    // The reference's rows for each distinct answer: the placements mostly answer alike.
+    type Rows = Result<Vec<Vec<f32>>, String>;
+    let mut references: Vec<(Vec<u32>, Rows)> = Vec::new();
+    for (index, reply) in answered {
+        let rows = match references.iter().find(|(tokens, _)| *tokens == reply.tokens) {
+            Some((_, rows)) => rows.clone(),
+            None => {
+                progress.at("correctness: the CPU reference reads the answer".into());
+                let (path, given) = (small.clone(), reply.clone());
+                let rows = tokio::task::spawn_blocking(move || correct::reference(&path, &given))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the reference failed: {e}")));
+                references.push((reply.tokens.clone(), rows.clone()));
+                rows
+            }
+        };
+        let check = &mut progress.report.correctness[index];
+        match rows {
+            Ok(rows) => {
+                let judged = correct::judge(&rows, &reply);
+                check.status = if judged.failure.is_none() { "passed" } else { "failed" };
+                check.reason = judged.failure.clone();
+                check.judged = Some(judged);
+            }
+            Err(error) => {
+                check.status = "error";
+                check.reason = Some(format!("the CPU reference failed: {error}"));
+            }
+        }
+    }
+}
+
+/// Whether a model file carries an MTP block.
+fn has_mtp(file: &Path) -> bool {
+    ares_gguf::Gguf::open(file).ok().is_some_and(|gguf| {
+        gguf.architecture()
+            .and_then(|arch| gguf.u64(&format!("{arch}.nextn_predict_layers")))
+            .is_some_and(|layers| layers > 0)
+    })
+}
+
+async fn benchmark(
+    options: &Options,
+    plan: &Plan,
+    found: &Found,
+    role: Role,
+    progress: &mut Progress<'_>,
+) -> ModelRun {
+    let mut run = ModelRun {
+        role,
+        name: role.name(),
+        file: None,
+        drafter_file: None,
+        attempts: Vec::new(),
+        skipped: None,
+        load_seconds: None,
+        unload_seconds: None,
+        vram: Vec::new(),
+        scenarios: Vec::new(),
+        drafts_exact: Vec::new(),
+    };
+    let candidates = found.of(role);
+    if candidates.is_empty() {
+        run.skipped =
+            Some(format!("not found: download {} from {}", role.known()[0], role.source()));
+        return run;
+    }
+    let drafter = match role {
+        Role::FlashNext => found.of(Role::FlashNextDrafter).first().map(|c| c.path.clone()),
+        _ => None,
+    };
+    run.drafter_file = drafter.as_ref().map(|p| p.display().to_string());
+    let mut served = None;
+    for candidate in candidates {
+        progress.at(format!("{}: loading {}", role.name(), candidate.path.display()));
+        let mut model = model_options(&candidate.path, options, plan.context);
+        if let Some(file) = &drafter {
+            model.load.drafters = Some(vec![Drafter::File(file.clone())]);
+        }
+        match serve::serve(model).await {
+            Ok(model) => {
+                run.file = Some(candidate.path.display().to_string());
+                served = Some((model, candidate.path.clone()));
+                break;
+            }
+            Err(error) => {
+                say(&format!(
+                    "{}: {} did not load: {error}",
+                    role.name(),
+                    candidate.path.display()
+                ));
+                run.attempts.push(format!("{}: {error}", candidate.path.display()));
+            }
+        }
+    }
+    let Some((served, file)) = served else {
+        run.skipped = Some("no file of the model loaded".into());
+        return run;
+    };
+    run.load_seconds = Some(served.load_seconds);
+    run.vram = served.vram.iter().map(|&(ordinal, bytes)| DeviceBytes { ordinal, bytes }).collect();
+    let has_drafter = drafter.is_some() || (role == Role::Dense && has_mtp(&file));
+    let name = role.name();
+    progress.report.step = Some(format!("{name}: the scenarios"));
+    if let Err(error) = progress.save() {
+        say(&error);
+    }
+    run.scenarios = bench::run(&served.client, &served.id, plan, has_drafter, &|what: &str| {
+        say(&format!("{name}: {what}"))
+    })
+    .await;
+    run.unload_seconds = Some(served.close().await);
+    for scenario in run.scenarios.iter().filter(|s| s.kind == "decode" && s.drafts == Some(true)) {
+        let other = run
+            .scenarios
+            .iter()
+            .find(|s| s.kind == "decode" && s.size == scenario.size && s.drafts == Some(false));
+        let hash = |s: &Scenario| s.runs.first().and_then(|m| m.token_hash.clone());
+        if let (Some(with), Some(without)) = (hash(scenario), other.and_then(hash)) {
+            run.drafts_exact
+                .push(DraftsExact { size: scenario.size, same_tokens: with == without });
+        }
+    }
+    run
+}
+
+/// A time as UTC, `2026-11-30T09:15:00Z`.
+fn utc(time: SystemTime) -> String {
+    let seconds = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The date of the day `days` after 1970-01-01 (Howard Hinnant's
+/// `civil_from_days`, as `build.rs` dates the build).
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn times_and_names_of_files() {
+        // 2026-11-30 09:15:07 UTC.
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_030_107);
+        assert_eq!(utc(time), "2026-11-30T09:15:07Z");
+        assert_eq!(default_out(time), PathBuf::from("ares-self-check-20261130-091507.json"));
+        assert_eq!(summary_path(Path::new("a/b.json")), PathBuf::from("a/b.md"));
+        assert_eq!(commit_of("ares 0.1.0 (607c3a8f, 2026-11-30)").as_deref(), Some("607c3a8f"));
+        assert_eq!(commit_of("ares 0.1.0 (unknown, 2026-11-30)"), None);
+    }
+
+    #[test]
+    fn placements_cover_each_device_and_both_splits() {
+        assert!(placements(&[], &[]).is_empty());
+        assert_eq!(placements(&[1], &[]), vec![("cuda", vec![1], SplitKind::Single)]);
+        let two = placements(&[0, 1], &[0]);
+        assert_eq!(two.len(), 5);
+        assert_eq!(two[2], ("cuda", vec![0, 1], SplitKind::Tensor));
+        assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));
+        assert_eq!(two[4], ("vulkan", vec![0], SplitKind::Single));
+        let mut model = ModelOptions::default();
+        assert!(on_backend(&mut model, "cuda").is_ok());
+        assert!(on_backend(&mut model, "vulkan").unwrap_err().contains("CUDA only"));
+    }
+
+    fn blank_report() -> Report {
+        Report {
+            schema: SCHEMA,
+            kind: "ares-self-check",
+            mode: Mode::Quick,
+            started: utc(SystemTime::UNIX_EPOCH),
+            seconds: 0.0,
+            result: "running",
+            step: None,
+            problems: Vec::new(),
+            ares: Build {
+                info: "ares 0.1.0 (unknown, 2026-11-30)",
+                version: "0.1.0",
+                commit: None,
+            },
+            settings: Settings {
+                ram_bytes: None,
+                vram: None,
+                devices: None,
+                places: Vec::new(),
+                context: 16384,
+                generate: 128,
+                runs: 1,
+            },
+            machine: machine::host(None),
+            drive: None,
+            models: Vec::new(),
+            passed_over: Vec::new(),
+            kernels: Vec::new(),
+            correctness: Vec::new(),
+            benchmarks: Vec::new(),
+        }
+    }
+
+    fn kernel(status: &'static str) -> KernelCheck {
+        KernelCheck {
+            backend: "vulkan",
+            device: 0,
+            name: "a card".into(),
+            status,
+            reason: None,
+            activations_exact: Some(true),
+            types: Vec::new(),
+        }
+    }
+
+    fn placement(status: &'static str) -> Check {
+        Check {
+            backend: "cuda",
+            devices: vec![0],
+            placement: "single",
+            status,
+            reason: None,
+            load_seconds: None,
+            judged: None,
+        }
+    }
+
+    #[test]
+    fn a_report_passes_only_when_a_model_ran_against_the_reference() {
+        // Nothing ran: incomplete.
+        let mut report = blank_report();
+        assert_eq!(verdict(&report).0, "incomplete");
+        // The kernels alone, as on a machine with Vulkan devices only: still incomplete,
+        // and the summary says what was checked.
+        report.kernels.push(kernel("passed"));
+        report.correctness.push(placement("skipped"));
+        assert_eq!(verdict(&report).0, "incomplete");
+        report.result = "incomplete";
+        let summary = report::summary(&report);
+        assert!(summary.contains("**Incomplete:** no model ran against the CPU reference"));
+        // A placement that passed: passed.
+        report.correctness.push(placement("passed"));
+        assert_eq!(verdict(&report), ("passed", Vec::new()));
+        // Anything failed: failed, whatever passed.
+        report.kernels.push(kernel("failed"));
+        let (result, problems) = verdict(&report);
+        assert_eq!(result, "failed");
+        assert!(problems[0].starts_with("kernels on vulkan device 0 (a card): failed"));
+    }
+
+    #[test]
+    fn a_report_written_on_the_way_names_its_step() {
+        let mut report = blank_report();
+        report.step = Some("kernels: vulkan device 0 (a card)".into());
+        let summary = report::summary(&report);
+        assert!(summary.starts_with("### Ares self-check (quick): running"), "{summary}");
+        assert!(summary.contains("It was at: kernels: vulkan device 0 (a card)."), "{summary}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["result"], "running");
+        assert_eq!(json["machine"]["cuda"]["error"], machine::NOT_ASKED);
+    }
+
+    #[test]
+    fn the_drive_of_a_place_is_its_directory_made_absolute() {
+        let candidate = |path: &str, bytes| Candidate {
+            role: Role::Small,
+            path: PathBuf::from(path),
+            bytes,
+            file_type: None,
+            known: false,
+        };
+        let here = std::fs::canonicalize(".").unwrap();
+        // A file named alone lies in the current directory.
+        let found = [candidate("m.gguf", 5), candidate("/elsewhere/n.gguf", 9)];
+        let (dir, file) = drive_place(Path::new("m.gguf"), &found);
+        assert_eq!((dir, file), (here.clone(), Some(PathBuf::from("m.gguf"))));
+        // A directory: the largest model file in it.
+        let found = [candidate("./a.gguf", 1), candidate("./b.gguf", 3)];
+        let (dir, file) = drive_place(Path::new("."), &found);
+        assert_eq!((dir, file), (here, Some(PathBuf::from("./b.gguf"))));
+        // A place that is not there keeps its name, and has no file to read.
+        let (dir, file) = drive_place(Path::new("/no/such/dir/m.gguf"), &[]);
+        assert_eq!((dir, file), (PathBuf::from("/no/such/dir"), None));
+    }
+}

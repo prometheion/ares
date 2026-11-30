@@ -54,6 +54,7 @@ mod base64;
 mod bridge;
 mod chat_body;
 pub mod defaults;
+mod documents;
 mod error;
 mod generate;
 mod images;
@@ -68,12 +69,15 @@ pub mod plan;
 pub mod preset;
 mod props;
 mod reasoning;
+mod replay;
 mod responses;
 mod routes;
+pub mod selfcheck;
 mod sorter;
 mod structured;
 mod systemone;
 mod tools;
+mod webui;
 
 use std::future::Future;
 use std::io;
@@ -174,13 +178,18 @@ fn routes_over(models: Arc<Models>, config: Config, stop: Stop) -> Router {
         )
         .route("/v1/chat/completions/input_tokens", post(openai::chat_input_tokens))
         .route("/v1/chat/completions/control", post(openai::control))
+        .route("/slots", get(webui::slots))
+        .route("/tools", get(webui::tools).post(webui::run_tool))
+        .route("/models", post(webui::download).delete(webui::download))
+        .route("/v1/stream", get(replay::replay).delete(replay::stop))
+        .route("/v1/streams/lookup", post(replay::lookup))
         .route("/v1/responses", post(responses::create))
         .route("/v1/responses/input_tokens", post(responses::input_tokens))
         .route("/v1/responses/{id}", any(responses::stored))
         .route("/v1/responses/{id}/{what}", any(responses::stored))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
-        .with_state(routes::App { models, config, stop })
+        .with_state(routes::App { models, config, stop, streams: Arc::default() })
         .layer(axum::middleware::from_fn_with_state(access, access::guard))
         .layer(axum::middleware::from_fn(routes::tell_refusals))
 }

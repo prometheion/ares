@@ -14,18 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use ares_api::{TokenProbs, Usage};
+use ares_api::{RequestId, TokenProbs, Usage};
 use axum::extract::{Request, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 
 use self::reply::{Call, Choice, Head};
-use self::request::Endpoint;
+use self::request::{Endpoint, Parsed};
 use crate::bridge::Timings;
 use crate::error::ApiError;
 use crate::generate::{End, Generation, Step, count_prompt, prepare};
 use crate::reasoning::Split;
+use crate::replay;
 use crate::routes::{App, json_response, next_request_id, read_body, sse_response, with_limit};
 use crate::sorter::Piece;
 use crate::tools;
@@ -138,11 +139,59 @@ async fn try_completion(
     endpoint: Endpoint,
 ) -> Result<Response, ApiError> {
     let priority = request.headers().get(request::PRIORITY_HEADER).cloned();
+    // A streamed chat completion that names its conversation goes on when its
+    // connection ends, and can be read again (`replay`).
+    let conversation =
+        if endpoint == Endpoint::Chat { replay::conversation_of(&request)? } else { None };
     let body = read_body(request, &app.config).await?;
     let id = next_request_id();
     let mut parsed = request::parse(endpoint, &body, id)?;
     parsed.take_priority(priority.as_ref())?;
-    let (sorter, lease) = prepare(&app, &mut parsed, None, endpoint.api()).await?;
+    let keeping = conversation
+        .filter(|_| parsed.stream)
+        .and_then(|conversation| replay::Keeping::start(&app, &conversation));
+    let Some(keeping) = keeping else {
+        return respond(&app, parsed, endpoint, id).await;
+    };
+    // The request is run by a task of its own, so that it goes on when the
+    // connection of the client ends, in its model's load or its prompt, as
+    // well as in its reply: the page that is reloaded finds its stream.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = match respond(&app, parsed, endpoint, id).await {
+            Ok(response) => Ok(keeping.keep(response)),
+            Err(error) => {
+                keeping.abandon();
+                Err(error)
+            }
+        };
+        // The client may be gone.
+        let _ = sender.send(outcome);
+    });
+    receiver.await.unwrap_or_else(|_| Err(ApiError::internal("the request was lost")))
+}
+
+async fn respond(
+    app: &App,
+    mut parsed: Parsed,
+    endpoint: Endpoint,
+    id: RequestId,
+) -> Result<Response, ApiError> {
+    let (sorter, lease) = prepare(app, &mut parsed, None, endpoint.api()).await?;
+    // A request for no tokens (`n_predict: 0`) reads its prompt, which the
+    // cache keeps, and answers with the usage and the timings of that. The
+    // engine runs it as a request for one token, which is not written.
+    let prompt_only = parsed.request.max_tokens == Some(0);
+    if prompt_only {
+        if parsed.stream || parsed.n > 1 {
+            return Err(ApiError::invalid_param(
+                "n_predict",
+                "a request for no tokens only reads its prompt: it is not streamed and has no \
+                 more than one completion",
+            ));
+        }
+        parsed.request.max_tokens = Some(1);
+    }
     let mut head = Head::new(endpoint, id, &parsed.request.model);
     head.logprobs = parsed.logprobs;
 
@@ -161,14 +210,14 @@ async fn try_completion(
         let progress = parsed.stream && parsed.progress;
         let live = parsed.stream && parsed.timings_per_token;
         runs.push(
-            Generation::start(&app, &lease, request, sorter)?.reporting(progress).timing(live),
+            Generation::start(app, &lease, request, sorter)?.reporting(progress).timing(live),
         );
     }
     let response = if parsed.stream {
         let pings = crate::routes::pings(KeepAlive::default(), parsed.ping);
         stream(runs, head, parsed.include_usage, app.config.stream_wait, pings).await
     } else {
-        collect(runs, head).await
+        collect(runs, head, prompt_only).await
     };
     Ok(with_limit(response?, parsed.lowered))
 }
@@ -191,7 +240,7 @@ fn finish_reason(finish: &'static str, calls: usize) -> &'static str {
     if finish == "stop" && calls > 0 { "tool_calls" } else { finish }
 }
 
-async fn collect_one(mut reply: Generation) -> Result<Collected, ApiError> {
+async fn collect_one(mut reply: Generation, prompt_only: bool) -> Result<Collected, ApiError> {
     let mut text = Split::default();
     let mut calls: Vec<Call> = Vec::new();
     let mut probs = Vec::new();
@@ -216,6 +265,28 @@ async fn collect_one(mut reply: Generation) -> Result<Collected, ApiError> {
             Step::Probs(more) => probs.extend(more),
             Step::End(End { rest, finish, stop, usage, timings }) => {
                 take(rest);
+                if prompt_only {
+                    // The token the engine ran for is not part of the answer.
+                    return Ok(Collected {
+                        text: Split::default(),
+                        calls: Vec::new(),
+                        probs: Vec::new(),
+                        finish: "length",
+                        stop: None,
+                        usage: Usage {
+                            completion_tokens: 0,
+                            reasoning_tokens: usage.reasoning_tokens.map(|_| 0),
+                            output_hash: 0,
+                            ..usage
+                        },
+                        timings: Timings {
+                            generated_tokens: 0,
+                            generated_ms: 0.0,
+                            output_hash: None,
+                            ..timings
+                        },
+                    });
+                }
                 let finish = finish_reason(finish, calls.len());
                 return Ok(Collected { text, calls, probs, finish, stop, usage, timings });
             }
@@ -230,8 +301,15 @@ async fn collect_one(mut reply: Generation) -> Result<Collected, ApiError> {
 /// would have spent on it anyway. The completions of an `n` above 1 are
 /// collected side by side, so that none of them waits in its queue while
 /// another is being read.
-async fn collect(runs: Vec<Generation>, head: Head) -> Result<Response, ApiError> {
-    let done = futures_util::future::try_join_all(runs.into_iter().map(collect_one)).await?;
+async fn collect(
+    runs: Vec<Generation>,
+    head: Head,
+    prompt_only: bool,
+) -> Result<Response, ApiError> {
+    let done = futures_util::future::try_join_all(
+        runs.into_iter().map(|run| collect_one(run, prompt_only)),
+    )
+    .await?;
     let choices: Vec<Choice<'_>> = done
         .iter()
         .enumerate()

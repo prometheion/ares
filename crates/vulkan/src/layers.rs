@@ -45,9 +45,9 @@
 //! - The fused kernels ([`LayerKernels::gated_norm_quant`], [`LayerKernels::swiglu_quant`])
 //!   write the quantized activations in this crate's format
 //!   ([`crate::Kernels::quantize_activations`]: codes and pairs) and, behind them, the f32
-//!   values they computed ([`quantized_activation_copy_offset`]). CUDA's own format carries
-//!   that copy inside; here the weight kernels of the float types and the conversion to f16
-//!   for the tensor cores are pointed at it.
+//!   values they computed: the whole of [`ares_quant::act::Layout`], the copy at its
+//!   `values_at`. CUDA's own format carries that copy inside; here the weight kernels of the
+//!   float types and the conversion to f16 for the tensor cores are pointed at it.
 //! - The rotary table is computed in 64-bit integers, not in f64 (GLSL has no sine of a
 //!   double and a device need not have doubles): see `shaders/layer_rope_table.comp`. It
 //!   needs `freq_base > 1`.
@@ -104,6 +104,44 @@ pub struct StepDims {
     pub max_seg_rows: u32,
     /// Rows whose logits are wanted.
     pub n_out: u32,
+}
+
+/// Where the embedding gather finds the rows of a token embedding table: a table of
+/// `n_vocab` rows of `n_embd` values of type `ty`, of which the device keeps some rows and
+/// the host stages others for the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedRows {
+    pub ty: GgmlType,
+    pub n_vocab: u32,
+    pub n_embd: u32,
+    /// The rows the device keeps.
+    pub kept: KeptRows,
+    /// The rows staged for the step, in the table's form: row `r` of the step is the `r`-th
+    /// row here. Null: the host staged none.
+    pub staged: DevicePtr,
+}
+
+impl EmbedRows {
+    /// The bytes of one row of the table.
+    pub fn row_bytes(&self) -> u64 {
+        self.ty.bytes_for(u64::from(self.n_embd)).expect("whole blocks")
+    }
+}
+
+/// The rows of a table that lie on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptRows {
+    /// The rows, `count` of them, in the table's form.
+    pub rows: DevicePtr,
+    /// The tokens of the rows (u32 each, ascending), or null when the rows are those of the
+    /// first `count` tokens.
+    pub tokens: DevicePtr,
+    pub count: u32,
+}
+
+impl KeptRows {
+    /// No row at all.
+    pub const NONE: Self = Self { rows: DevicePtr::NULL, tokens: DevicePtr::NULL, count: 0 };
 }
 
 /// The step record: header, segments, tokens, positions and output rows in the
@@ -415,6 +453,9 @@ pub struct LayerKernels {
     attn_prep: Arc<Lazy>,
     gated_norm_quant: Arc<Lazy>,
     swiglu_quant: Arc<Lazy>,
+    gated_norm_f16: Arc<Lazy>,
+    swiglu_f16: Arc<Lazy>,
+    place_rows: Arc<Lazy>,
     partial_to_wire: Arc<Lazy>,
     merge_wire: Arc<Lazy>,
     conv_window: Arc<Lazy>,
@@ -423,27 +464,28 @@ pub struct LayerKernels {
     delta_selected: usize,
 }
 
+/// Refuses a kernel that computes in f16 (`layer_f16.glsl`) on a device opened without f16
+/// arithmetic in shaders: its pipeline would be made with a capability the device lacks.
+fn needs_float16(stream: &Stream, what: &str) -> Result<()> {
+    let device = stream.device();
+    if device.has_float16() {
+        return Ok(());
+    }
+    Err(Error::Unsupported {
+        device: device.info().name.clone(),
+        reason: format!(
+            "{what} computes in f16 (shaderFloat16), which a device is opened with only where \
+             it has cooperative matrices"
+        ),
+    })
+}
+
 fn check_align(what: &'static str, ptr: DevicePtr, align: u64) -> Result<()> {
     crate::weights::check_alignment(what, ptr, align)
 }
 
 fn invalid(what: &'static str, detail: String) -> Error {
     Error::Invalid { what, detail }
-}
-
-/// The byte offset, in the output of a fused kernel over `n_values` values, of the f32
-/// values it computed: behind the int8 codes and the `(scale, sum)` pairs, which are the
-/// [`crate::Kernels::quantized_activation_bytes`] the weight kernels read.
-pub fn quantized_activation_copy_offset(n_values: u64) -> u64 {
-    let pairs_end = n_values.next_multiple_of(16) + n_values.div_ceil(32) * 8;
-    pairs_end.next_multiple_of(16)
-}
-
-/// The bytes of the quantized activations the fused kernels write for `n_values` values:
-/// the layout of [`crate::Kernels::quantize_activations`], then (at the next multiple of 16
-/// bytes, [`quantized_activation_copy_offset`]) the values in f32.
-pub fn quantized_activation_bytes(n_values: u64) -> u64 {
-    quantized_activation_copy_offset(n_values) + n_values * 4
 }
 
 impl LayerKernels {
@@ -489,6 +531,9 @@ impl LayerKernels {
             attn_prep: lazy("layer_attn_prep")?,
             gated_norm_quant: lazy("layer_gated_norm_quant")?,
             swiglu_quant: lazy("layer_swiglu_quant")?,
+            gated_norm_f16: lazy("layer_gated_norm_f16")?,
+            swiglu_f16: lazy("layer_swiglu_f16")?,
+            place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
             merge_wire: lazy("layer_merge_wire")?,
             conv_window: lazy("layer_conv_window")?,
@@ -516,6 +561,9 @@ impl LayerKernels {
             &self.attn_prep,
             &self.gated_norm_quant,
             &self.swiglu_quant,
+            &self.gated_norm_f16,
+            &self.swiglu_f16,
+            &self.place_rows,
             &self.partial_to_wire,
             &self.merge_wire,
             &self.conv_window,
@@ -571,28 +619,27 @@ impl LayerKernels {
         Ok(())
     }
 
-    /// Embedding gather: `out[r] = table[token_r]` decoded to f32 for the
-    /// `dims.n_rows` rows of the step. `table` is the tensor as GGUF stores it
-    /// (`n_vocab` rows of `n_embd` values of type `ty`, any of the 28 weight types),
-    /// aligned to 4 bytes. A token past `n_vocab` gives a row of zeros.
+    /// Embedding gather: `out[r]` is the row of the table for the token of row `r` of the
+    /// step, decoded to f32, for the `dims.n_rows` rows of the step. The rows are stored as
+    /// GGUF stores the table (any of the 28 weight types, `source.row_bytes()` each, aligned
+    /// to 4 bytes) and come from where [`EmbedRows`] says. A token past `n_vocab`, and one
+    /// that neither the rows kept on the device nor the staged rows hold, gives a row of
+    /// zeros.
     ///
     /// # Safety
     ///
-    /// `step` must address the uploaded record, `table` the whole table and
-    /// `out` `n_rows * n_embd` f32 values, on the stream's device, alive until
-    /// the launch has run.
-    #[allow(clippy::too_many_arguments)]
+    /// `step` must address the uploaded record, `source` rows that are alive until the
+    /// launch has run (the kept rows and their tokens, a staged row for every row of the
+    /// step) and `out` `n_rows * n_embd` f32 values, all on the stream's device.
     pub unsafe fn embed_gather(
         &self,
         stream: &Stream,
         step: DevicePtr,
         dims: StepDims,
-        table: DevicePtr,
-        ty: GgmlType,
-        n_vocab: u32,
-        n_embd: u32,
+        source: &EmbedRows,
         out: DevicePtr,
     ) -> Result<()> {
+        let EmbedRows { ty, n_vocab, n_embd, kept, staged } = *source;
         if !ty.is_weight() {
             return Err(invalid("embedding gather", format!("{ty} is not a weight type")));
         }
@@ -602,17 +649,33 @@ impl LayerKernels {
                 format!("{n_embd} values are not whole {ty} blocks of {}", ty.block_values()),
             ));
         }
-        check_align("embedding table", table, 4)?;
+        if kept.count > n_vocab {
+            return Err(invalid(
+                "embedding gather",
+                format!("{} kept rows for a table of {n_vocab}", kept.count),
+            ));
+        }
+        if kept.count > 0 {
+            check_align("kept embedding rows", kept.rows, 4)?;
+            if kept.tokens != DevicePtr::NULL {
+                check_align("tokens of the kept embedding rows", kept.tokens, 4)?;
+            }
+        }
+        if staged != DevicePtr::NULL {
+            check_align("staged embedding rows", staged, 4)?;
+        }
         if dims.n_rows == 0 {
             return Ok(());
         }
-        let row_bytes = ty.bytes_for(u64::from(n_embd)).expect("whole blocks");
         let args = Args::new()
             .ptr(step)
-            .ptr(table)
-            .u64(row_bytes)
+            .ptr(kept.rows)
+            .ptr(kept.tokens)
+            .ptr(staged)
+            .u64(source.row_bytes())
             .ptr(out)
             .ptr(self.kernels.quantized()?.tables())
+            .u32(kept.count)
             .u32(ty.id())
             .u32(n_vocab)
             .u32(n_embd);
@@ -1106,8 +1169,8 @@ impl LayerKernels {
     /// its result for the output projection: for every of `items` (row, head)
     /// pairs of `width` values, `rms_norm(o) * weight * gate(z)`, written as
     /// quantized activations (the layout of `Kernels::quantize_activations` over
-    /// `items * width` values, then the f32 values; [`quantized_activation_bytes`]
-    /// bytes, 16-byte aligned). `width` is 64, 128 or 256.
+    /// `items * width` values, then the f32 values; the bytes of
+    /// [`ares_quant::act::Layout`], 16-byte aligned). `width` is 64, 128 or 256.
     ///
     /// # Safety
     ///
@@ -1152,12 +1215,12 @@ impl LayerKernels {
     /// `silu(gate) * up` quantized for the down projection, over `n_values`
     /// values (a multiple of 32): `act` gets the layout of
     /// `Kernels::quantize_activations`, then the f32 values
-    /// ([`quantized_activation_bytes`] bytes).
+    /// (the bytes of [`ares_quant::act::Layout`]).
     ///
     /// # Safety
     ///
     /// `gate` and `up` must address `n_values` f32 values (16-byte aligned),
-    /// `act` [`quantized_activation_bytes`] bytes.
+    /// `act` the bytes of [`ares_quant::act::Layout`] for them.
     pub unsafe fn swiglu_quant(
         &self,
         stream: &Stream,
@@ -1177,6 +1240,134 @@ impl LayerKernels {
         // SAFETY: the argument list matches layer_swiglu_quant.comp.
         unsafe { self.swiglu_quant.get()?.launch(stream, self.grid(threads.div_ceil(256)), args) }
     }
+
+    /// The gated norm of the recurrent block as f16 activations for the output projection:
+    /// for each of `n_rows` rows its `n_heads` heads of `width` values,
+    /// `rms_norm(o) * weight * gate(z)`, written as `n_rows` rows of `n_heads * width` f16
+    /// values in the form of `Kernels::prepare_activations` with `ActivationForm::F16`, the
+    /// bytes its conversion of the values [`LayerKernels::gated_norm_quant`] keeps would give.
+    /// `width` is 64, 128 or 256. (CUDA's keeps a row in registers and takes at most 64 heads;
+    /// this one computes a row twice and takes any number.) A device without f16 arithmetic in
+    /// shaders (one without cooperative matrices) is refused by name.
+    ///
+    /// # Safety
+    ///
+    /// `o` and `z` must address `n_rows * n_heads * width` f32 values, `weight` `width`
+    /// values and `act` the f16 activations of `n_rows` rows of `n_heads * width` values, all
+    /// 16-byte aligned, on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gated_norm_f16(
+        &self,
+        stream: &Stream,
+        gate: OutputGate,
+        o: DevicePtr,
+        z: DevicePtr,
+        weight: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_heads: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        needs_float16(stream, "the gated norm into f16 activations")?;
+        if !matches!(width, 64 | 128 | 256) {
+            return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
+        }
+        for p in [o, z, weight, act] {
+            check_align("gated norm", p, 16)?;
+        }
+        if n_heads.checked_mul(width).is_none() {
+            return Err(invalid("gated norm", format!("{n_heads} heads of {width} values")));
+        }
+        if n_rows == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(o)
+            .ptr(z)
+            .ptr(weight)
+            .ptr(act)
+            .u32(n_rows)
+            .u32(n_heads)
+            .u32(width)
+            .f32(eps)
+            .u32(match gate {
+                OutputGate::Silu => 0,
+                OutputGate::Sigmoid => 1,
+            });
+        // SAFETY: the argument list matches layer_gated_norm_f16.comp.
+        unsafe { self.gated_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+
+    /// `silu(gate) * up` as f16 activations for the down projection: `n_rows` rows of `n_in`
+    /// values (a multiple of 32), in the form of `Kernels::prepare_activations` with
+    /// `ActivationForm::F16`, the bytes its conversion of the values
+    /// [`LayerKernels::swiglu_quant`] keeps would give. (CUDA's keeps a row in registers and
+    /// takes at most 24576 values; this one computes a row twice and takes any width.) A
+    /// device without f16 arithmetic in shaders is refused by name, as for the gated norm.
+    ///
+    /// # Safety
+    ///
+    /// `gate` and `up` must address `n_rows * n_in` f32 values and `act` the f16 activations
+    /// of `n_rows` rows of `n_in` values, all 16-byte aligned, on the stream's device.
+    pub unsafe fn swiglu_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        needs_float16(stream, "SwiGLU into f16 activations")?;
+        if n_in == 0 || !n_in.is_multiple_of(32) {
+            return Err(invalid("swiglu", format!("rows of {n_in} values (a multiple of 32)")));
+        }
+        for p in [gate, up, act] {
+            check_align("swiglu", p, 16)?;
+        }
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in);
+        // SAFETY: the argument list matches layer_swiglu_f16.comp.
+        unsafe { self.swiglu_f16.get()?.launch(stream, self.grid(n_rows), args) }
+    }
+
+    /// Puts `n_rows` rows of `width` f32 values at `src` into rows of `dst_width` values at
+    /// `dst`, from column `at` on: the place of a result that was computed as some columns of
+    /// a wider one (the logits of a head that lies on the device in parts).
+    ///
+    /// # Safety
+    ///
+    /// `src` must address `n_rows * width` f32 values and `dst` `n_rows * dst_width`, on the
+    /// stream's device, not overlapping.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn place_rows(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_rows: u32,
+        width: u32,
+        dst_width: u32,
+        at: u32,
+    ) -> Result<()> {
+        let fits = at.checked_add(width).is_some_and(|end| end <= dst_width);
+        let groups = (u64::from(n_rows) * u64::from(width)).div_ceil(256);
+        if !fits || groups > u64::from(u32::MAX) {
+            return Err(invalid(
+                "place rows",
+                format!("{n_rows} rows of {width} values at column {at} of {dst_width}"),
+            ));
+        }
+        if groups == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(src).ptr(dst).u32(n_rows).u32(width).u32(dst_width).u32(at);
+        // SAFETY: the argument list matches layer_place_rows.comp.
+        unsafe { self.place_rows.get()?.launch(stream, self.grid(groups as u32), args) }
+    }
 }
 
 /// What a merge of a tensor split does with the residual stream after it
@@ -1189,7 +1380,7 @@ pub enum MergeNorm {
     Rows { weight: DevicePtr, out: DevicePtr },
     /// The RMS norm with `weight`, quantized into `act` for the weight
     /// kernels: the layout of `Kernels::quantize_activations` over all rows, then the
-    /// f32 values ([`quantized_activation_bytes`] bytes).
+    /// f32 values (the bytes of [`ares_quant::act::Layout`]).
     Quantized { weight: DevicePtr, act: DevicePtr },
 }
 

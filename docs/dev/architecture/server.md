@@ -485,16 +485,52 @@ budget does, so the member is a boolean and says nothing more) and
 same either way: Ares samples on the device, a boolean without effect);
 `server/tests/progress.rs` sends that body. What it sends only when a setting or
 an attachment asks: the sampling fields (served), `typ_p` (the web UI's name for
-typical sampling, which llama.cpp's server does not read and ignores; refused here
-by name, as every member it does not know), `samplers` as an array (served),
+typical sampling, which llama.cpp's server does not read and ignores; read here as
+`typical_p`, one more name of it), `samplers` as an array (served),
 `chat_template_kwargs`, `reasoning_effort`, `thinking_budget_tokens`,
 `continue_final_message` and `add_generation_prompt` (served), its `custom` JSON
 (whatever the user writes), and parts `input_audio` and `input_video` (refused:
-there is no audio or video input); the header `X-Conversation-Id` is passed over. Tests:
+there is no audio or video input); the header `X-Conversation-Id` keeps the stream
+(next paragraph). Tests:
 `crates/runtime/tests/cache/prefix.rs` (steps and the cache, the pauses of a
 pass, a long step's share; every test's `Handle::finish` checks the order and
 the rise), `crates/server/tests/progress.rs` (the chunks of the three APIs as
 llama.cpp's test `test_return_progress` checks them, and the log).
+
+**The web UI's other routes** (`webui.rs`, `replay.rs`, `props.rs`;
+`docs/dev/studies/llama-webui-routes.md` lists every route the page calls at llama.cpp's
+`f6d944f6d` and what each answers). *The stream that goes on* is llama.cpp's
+`server-stream.cpp` in Rust: a streamed chat completion whose request has `X-Conversation-Id`
+is run by a task of its own from the start (`openai::try_completion`), and `replay::Keeping::keep`
+writes the response's bytes into a session (a buffer of at most 4 MiB, the oldest bytes first
+out, a condition to wake readers; all sessions share a budget of 64 MiB, `replay::TOTAL_BYTES`, that a
+growing session keeps by dropping its own oldest bytes, and a session gives its bytes back when its last
+hold goes; a new session of an id replaces the old one in the map at once, but the old stream is ended
+only when the new request has a stream (`Keeping::keep`), and comes back if the request fails); the client that sent the request reads the session from its
+first byte like every client
+that comes back (`GET /v1/stream?conv_id=&from=`), so a connection that ends changes nothing
+for the generation; `DELETE /v1/stream` cancels the task, which drops the response body and
+with it the request in the engine (llama.cpp lets it run on); a session is dropped 300 s after
+its stream ended, when the sessions are next looked at, and the server keeps at most 256 (a
+request that finds them all running streams without the header's effect). The lookup answers
+for the ids it is given and their `<id>::<model>` forms only, so live streams cannot be listed.
+`/slots` lists `--parallel` slots with the running ones (`EngineStats::sequences`) as
+`is_processing`; `/tools` is `[]` (the page's agent mode then works with the browser's tools,
+which `/props` `ui_agent` says for a model whose template declares calls of tools);
+downloads of models answer 501. `n_predict: 0` is a request for one token that the answer
+leaves out (`openai::respond`): its prompt and that token are in the prompt cache, its usage
+and timings are those of the prompt. Tests: `crates/server/tests/webui.rs` (the page's calls
+over the runtime with the synthetic model, a reload in the middle of a stream, a stop),
+`replay/tests.rs` (the buffer, the sessions, the task), and `real_webui.rs` on the 0.8B.
+
+**Documents** (`documents.rs`): a text file is a `file` part of a chat message, as OpenAI
+writes it, and the Messages `document` block and the Responses `input_file` part are written
+over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
+puts the file's text at its place in the message with a header of the file's name and a line
+that ends it, and a blank line between it and the text around it. A PDF (by its media
+type or its first bytes, never by the file's name), a document at a URL and one by a file id are
+refused. The PDF is the next piece of #40: the owner decided on a crate (`lopdf`, MIT, or another
+MIT/Apache-2.0 one) and no hand-written extractor, scanned PDFs without a text layer stay out.
 
 **Several models (router mode).** `ares --models-preset <file.ini>` serves the
 models of a preset file. A model is loaded when a request names it, stays
@@ -698,3 +734,44 @@ only for something that is worth setting: a real choice (KV formats, context
 budget, the prompt share next to generation, expert pruning) or a fact about
 the machine. There are no flags without effect and none that switch on what
 is always on; an unknown flag or preset key is an error that names it.
+
+**The self-check** (#111, `crates/server/src/selfcheck/`; for users
+[`../../user/self-check.md`](../../user/self-check.md)). `ares --self-check
+quick|full` is the one mode of the binary that serves nothing, by the owner's
+decision (2026-11-30): a check anyone can run gives reports from machines that
+were never tested here. `cli.rs` parses it as `Command::SelfCheck`; its three
+options are of the command line only (`Scope::Command`), and of the others it
+takes only the facts of the machine (`--ram`, `--vram`, `--devices`) and the
+log, from any place: any other would change what is measured. `main.rs` sets
+the VRAM cap as for a server, sends the log beside the report and runs
+`selfcheck::run`, which goes in five steps:
+
+- `machine.rs` and `drive.rs` report the machine without opening a device: the
+  CUDA devices and their links as `load/devices.rs` describes them at a load,
+  NVML's display and other processes, `/sys` for the PCIe link and the NVIDIA
+  module, `ares_vulkan::devices` for Vulkan (matched to CUDA by UUID), and two
+  reads of the largest model file with `O_DIRECT`.
+- `kernels.rs` runs the twin tests of the decode kernels (`crates/vulkan/tests/mmvq.rs`)
+  through `ares-gpu` on every CUDA and Vulkan device: the quantized activations bit for
+  bit, and every weight type's product against the CPU's emulation. It needs no model,
+  so a device that serves none yet is checked too; a Vulkan device is never destroyed
+  (the process ends with `_exit`). `ares_vulkan::device_reports` gives the facts of a
+  Vulkan device beyond `DeviceInfo` (its driver by name, subgroup range, f16 and f64,
+  and why the engine cannot use it).
+- `found.rs` tells the models apart by their metadata (`qwen35` with 24 or 64
+  blocks, `qwen4exp`, `qwen4exp-mtp`); the files the user documentation names
+  are tried first.
+- `correct.rs` serves the 0.8B on each device and in both splits, asks
+  `/v1/completions` for a greedy continuation with `n_probs`, and reads the
+  prompt and that continuation through `ares_model::qwen35::Reference` in one
+  window, once the devices are free; a token passes within a near tie and a
+  bound on its log-probability.
+- `bench.rs` serves each model as `ares --model` would, with one sequence and
+  a fixed context, and runs the scenarios over HTTP (`client.rs`, a socket on
+  `127.0.0.1`), reading the `timings` of the replies. The texts are made up
+  (`text.rs`) and cut to their size with `/tokenize` and `/detokenize`.
+
+`serve.rs` is the server of one model: `Models::start` with the
+`DeviceLoader` and `serve_models` on a port the system picks, stopped and
+unloaded with the times taken. Nothing of the check is in the request path of
+a server.

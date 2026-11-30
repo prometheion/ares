@@ -1,0 +1,74 @@
+#version 450
+#include "layer_common.glsl"
+#include "layer_f16.glsl"
+
+// The gated norm of the recurrent block as f16 activations for the output projection (CUDA's
+// `ares_gated_norm_f16`): for each of `n_rows` rows its `n_heads` heads of `w` values (64, 128
+// or 256),
+//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
+// written as `n_rows` rows of `n_heads * w` f16 values in the form of convert_act_f16.comp
+// (layer_f16.glsl). One workgroup per row; a cluster of 32 invocations takes the heads
+// `cluster`, `cluster + 8`, ... The row's power of two needs its largest magnitude before any
+// value is written, so the heads are computed twice, the second time to be written: the same
+// `precise` arithmetic (`gated_item`) gives the same values, those the int8 form keeps.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t o;
+    uint64_t z;
+    uint64_t weight;
+    uint64_t out_;
+    uint n_rows;
+    uint n_heads;
+    uint w;
+    float eps;
+    uint gate_kind;
+} pc;
+
+shared float peak[8];
+
+void main() {
+    const uint row = uint(ares_group());
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint cluster = gl_LocalInvocationID.x >> 5;
+    const uint chunks = pc.w >> 2;
+    const uint n_in = pc.n_heads * pc.w;
+    const uint64_t orow = pc.o + 4 * uint64_t(row) * n_in;
+    const uint64_t zrow = pc.z + 4 * uint64_t(row) * n_in;
+
+    float m = 0.0;
+    for (uint h = cluster; h < pc.n_heads; h += 8) {
+        vec4 y[2];
+        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, pc.weight, lane,
+                   pc.w, pc.eps, pc.gate_kind, y);
+        const vec4 a = max(abs(y[0]), abs(y[1]));
+        m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    m = subgroupClusteredMax(m, 32);
+    if (lane == 0u) {
+        peak[cluster] = m;
+    }
+    barrier();
+    m = 0.0;
+    for (uint i = 0; i < 8; i++) {
+        m = max(m, peak[i]);
+    }
+    float down, up;
+    f16_act_scale(m, down, up);
+
+    const uint64_t first = uint64_t(row) * n_in;
+    for (uint h = cluster; h < pc.n_heads; h += 8) {
+        vec4 y[2];
+        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, pc.weight, lane,
+                   pc.w, pc.eps, pc.gate_kind, y);
+        [[unroll]] for (uint k = 0; k < 2; k++) {
+            const uint c = lane + 32 * k;
+            if (c < chunks) {
+                f16_act_store(pc.out_, first + uint64_t(h) * pc.w + 4 * c, y[k], down);
+            }
+        }
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        FloatRef(f16_act_factor(pc.out_, n_in, pc.n_rows, row)).v[0] = up;
+    }
+}

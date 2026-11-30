@@ -74,6 +74,48 @@ float l_softplus(float x) {
     return r;
 }
 
+// --- the values the fused kernels compute ------------------------------------------------
+//
+// One function per value, which the kernels that write int8 activations and those that write
+// f16 activations both call, `precise` so that no compiler contracts the two differently: the
+// tests hold the f16 form to the conversion of the f32 values the int8 form keeps, byte for
+// byte.
+
+// SwiGLU of four values: silu(gate) * up.
+vec4 swiglu4(vec4 gate, vec4 up) {
+    precise vec4 y = l_silu(gate) * up;
+    return y;
+}
+
+// The gated norm of a (row, head) item of `w` values (64, 128 or 256) at `orow` and `zrow`:
+//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
+// for the chunks of 4 values `lane` and `lane + 32` of a cluster of 32 invocations (zeros
+// past `w / 4`). Every invocation of the cluster calls it in the same control flow.
+void gated_item(uint64_t orow, uint64_t zrow, uint64_t weight, uint lane, uint w, float eps,
+                uint gate_kind, out vec4 y[2]) {
+    const uint chunks = w >> 2;
+    vec4 v[2];
+    precise float ssq = 0.0;
+    [[unroll]] for (uint k = 0; k < 2; k++) {
+        const uint c = lane + 32 * k;
+        v[k] = c < chunks ? ldv4(orow + 16 * c) : vec4(0.0);
+        ssq += dot(v[k], v[k]);
+    }
+    ssq = subgroupClusteredAdd(ssq, 32);
+    precise float scale = inversesqrt(ssq / float(w) + eps);
+    [[unroll]] for (uint k = 0; k < 2; k++) {
+        const uint c = lane + 32 * k;
+        y[k] = vec4(0.0);
+        if (c < chunks) {
+            const vec4 zz = ldv4(zrow + 16 * c);
+            const vec4 wt = ldv4(weight + 16 * c);
+            precise vec4 g = gate_kind == 0u ? l_silu(zz) : l_sigmoid(zz);
+            precise vec4 r = v[k] * scale * wt * g;
+            y[k] = r;
+        }
+    }
+}
+
 // --- quantization of activations, the arithmetic and the bytes of quantize_act.comp ------
 //
 // Behind the int8 codes and the (scale, sum) pairs, which are what the weight kernels read

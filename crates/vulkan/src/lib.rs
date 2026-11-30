@@ -48,17 +48,16 @@
 //! - A stream is a recorder: work is recorded and submitted in batches, and
 //!   `flush` exists to submit early. There are no stream priorities (the
 //!   device has one queue).
-//! - `StagingBuffer` instead of `PinnedBuffer`, and
-//!   `copy_from_staging` / `copy_to_staging` instead of `copy_from_host` /
-//!   `copy_to_host`: a DMA copy names the buffer on the host side, not a raw
-//!   pointer. `fill` works on aligned 32-bit words.
+//! - [`PinnedBuffer`], [`HostRegistration`] and `copy_from_host` / `copy_to_host`
+//!   take CUDA's calls, over imports of the host memory into every open device (the
+//!   `host` module); a pointer outside such memory is refused rather than copied through a
+//!   buffer of the driver. `StagingBuffer` with `copy_from_staging` / `copy_to_staging`
+//!   names the buffer on the host side. `fill` works on aligned 32-bit words.
 //! - `Function::launch` takes no block size or shared memory size (they are
 //!   part of the shader).
 //! - `PciAddress` has a `function`; `DeviceInfo` has the vendor, the device
 //!   type, the Vulkan version, the driver version and the subgroup width.
-//! - [`ActivationForm::F32`] exists: the decode kernels of the float types read the
-//!   f32 rows as they are (CUDA's int8 form carries that copy inside). One launch of
-//!   a decode kernel takes at most [`MAX_BATCH`] rows, so on a device without
+//! - One launch of a decode kernel takes at most [`MAX_BATCH`] rows, so on a device without
 //!   cooperative matrices [`Kernels::product`] refuses more rows for a matrix in the
 //!   file's layout and [`Kernels::matmul_decode`] runs them in batches.
 //! - Pipelines of the weight and layer kernels are made on first use;
@@ -88,6 +87,7 @@
 mod attention;
 mod device;
 mod error;
+mod host;
 mod instance;
 mod kernels;
 mod layers;
@@ -95,8 +95,10 @@ mod memory;
 mod mesh;
 mod module;
 mod prefill;
+mod report;
 mod sampler;
 mod stream;
+mod testing;
 mod timeline;
 mod transfer;
 mod weights;
@@ -111,20 +113,24 @@ pub use device::{
     device_count, devices,
 };
 pub use error::{Error, Result};
+pub use host::{HostRegistration, PinnedBuffer};
+pub use instance::{require_subgroup_size, without_cooperative_matrices};
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };
 pub use layers::{
-    AttentionShape, CommitSet, LayerKernels, MergeNorm, NormKind, OutputGate, RecurrentShape,
-    RopeParams, Segment, StateFormat, StepDims, StepRecord, Wire, partial_wire_bytes,
-    quantized_activation_bytes, quantized_activation_copy_offset,
+    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MergeNorm, NormKind, OutputGate,
+    RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord, Wire,
+    partial_wire_bytes,
 };
 pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, StagingBuffer};
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use prefill::{Precision, PrefillPath};
+pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
 pub use stream::{DEFAULT_BATCH, Event, MAX_IN_FLIGHT, Stream};
+pub use testing::test_devices;
 pub use timeline::SharedTimeline;

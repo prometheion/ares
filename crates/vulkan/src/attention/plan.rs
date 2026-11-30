@@ -52,7 +52,11 @@ pub struct AttnItem {
     pub flags: u32,
     /// Which piece of its rows the item is.
     pub slot: u32,
-    pub pad: [u32; 3],
+    /// One more than the tile whose entry the item takes from `swap_entry`
+    /// instead of the table; 0 for none.
+    pub swap_tile: u32,
+    pub swap_entry: u32,
+    pub pad: u32,
 }
 
 impl AttnItem {
@@ -70,8 +74,8 @@ impl AttnItem {
                     i.total,
                     i.flags,
                     i.slot,
-                    0,
-                    0,
+                    i.swap_tile,
+                    i.swap_entry,
                     0,
                 ]
             })
@@ -152,6 +156,91 @@ impl PlanConfig {
             max_vectors,
         }
     }
+
+    /// The rows of a tile of a window with more vectors than an item holds.
+    fn tile_rows(&self, q_per_kv: u32) -> u64 {
+        u64::from((self.max_vectors / q_per_kv.max(1)).max(1))
+    }
+
+    /// The most state slots ([`Plan::state_slots`]) a plan of [`Planner::finish`] takes for
+    /// `kv_heads` KV heads of `q_per_kv` query heads each, in steps of at most `rows` rows
+    /// of at most `sequences` sequences, of which at most `alone` rows are planned as alone
+    /// ([`Planner::window`]: a generated row, the rows of draft windows). `mean` says that
+    /// the formats keep exact and converted entries (a tile mean): a piece is of one kind,
+    /// and a row reads the exact first tile, converted tiles and the exact newest ones (three
+    /// runs of kinds instead of one).
+    ///
+    /// A row with more than one piece takes a slot per piece. A tile of `n` rows (at most
+    /// `per`: the rows whose vectors fit an item) with `p` pieces takes `n * p` slots. The
+    /// tiles share the budget (`target_blocks` over the heads) in proportion to their cells,
+    /// and each has at least one piece and one more for every run of a kind of entry: so
+    /// `per` times the budget and two pieces (with a tile mean four) a row. The prefix that
+    /// several sequences read together adds as much again for the rows that read it. A row
+    /// alone has the budget (at most `max_pieces`) and one piece more for every run. (This is
+    /// CUDA's bound for the narrower items of this backend: CUDA's tiles of a prompt hold 128
+    /// vectors.) Checked against random steps
+    /// (`bound_tests::the_state_slots_stay_in_their_bound`).
+    pub fn state_slots_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        _sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
+        let per = self.tile_rows(q_per_kv).min(u64::from(rows.max(1)));
+        let runs = if mean { 3 } else { 1 };
+        let together = 2 * (per * budget + u64::from(rows) * (1 + runs));
+        let alone_pieces = budget.min(u64::from(self.max_pieces)) + runs;
+        together + u64::from(alone) * alone_pieces
+    }
+
+    /// The most state slots one row takes in a plan of [`Planner::finish`] when no sequence
+    /// is longer than `cells` cells: a piece is of whole entries ([`ENTRY_CELLS`]), and a
+    /// row whose sequence reads a prefix with others has the pieces of the prefix and those
+    /// of its own cells, which may cut an entry between them. Checked against random steps
+    /// (`bound_tests::the_state_slots_stay_in_their_bound`).
+    pub fn row_slots_bound(cells: u32) -> u64 {
+        u64::from(cells.div_ceil(ENTRY_CELLS)) + 1
+    }
+
+    /// The most bytes ([`Plan::layout`]) a plan of [`Planner::finish`] of dense rows and
+    /// windows (no lists of ranges) takes, for `kv_heads` KV heads of `q_per_kv` query
+    /// heads each, in steps of at most `rows` rows of at most `sequences` sequences, of
+    /// which at most `alone` rows are planned as alone; `mean` as for
+    /// [`PlanConfig::state_slots_bound`]. A buffer of this size holds every such plan, so
+    /// a step never needs memory of its own for one.
+    ///
+    /// An item is a piece for one KV head (48 bytes), and a piece is one range of whole
+    /// entries (12 bytes). A sequence gives the planner at most two windows a step (its
+    /// rows that read together and its rows alone). The rows that are not alone are cut
+    /// into tiles of `per` rows, those of a shared prefix into chunks as wide: per window at
+    /// most one more than the rows over a tile's rows. The tiles and chunks share the budget
+    /// in proportion to their cells, and each has at least one piece and one more for every
+    /// run of a kind of entry; a tile of rows alone has the budget (at most `max_pieces`) and
+    /// the runs. A row takes 16 bytes and at most 8 in the lists of rows, and each of the
+    /// four arrays is padded to 16 bytes. Checked against random steps
+    /// (`bound_tests::the_state_slots_stay_in_their_bound`).
+    pub fn plan_bytes_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
+        let per = self.tile_rows(q_per_kv);
+        let runs = if mean { 3 } else { 1 };
+        let (rows, windows) = (u64::from(rows), 2 * u64::from(sequences));
+        let tiles = 2 * (rows.div_ceil(per) + windows);
+        let alone_pieces = budget.min(u64::from(self.max_pieces)) + runs;
+        let pieces = budget + tiles * (1 + runs) + u64::from(alone) * alone_pieces;
+        pieces * (48 * u64::from(kv_heads.max(1)) + 12) + rows * (16 + 8) + 4 * 16
+    }
 }
 
 /// A window of consecutive rows of one sequence that attend causally: row `i`
@@ -164,6 +253,10 @@ struct Dense {
     first_row: u32,
     n_rows: u32,
     pos0: u32,
+    /// Planned row by row as each row alone would be ([`Planner::window`]).
+    alone: bool,
+    /// The tile and the entry the rows read it from instead of the table's.
+    swap: Option<(u32, u32)>,
 }
 
 /// One row that sees a list of ranges of cells.
@@ -266,6 +359,53 @@ impl Planner {
             first_row,
             n_rows,
             pos0,
+            alone: false,
+            swap: None,
+        });
+    }
+
+    /// As [`Planner::dense`], for rows whose results must not depend on what
+    /// else the step holds (the rows of a draft window, a row that is
+    /// generated without drafts): every row gets the pieces it has as the only
+    /// row of a step, and so the same bits (a vector's arithmetic in the kernel
+    /// does not depend on the other vectors of its item). The window reads
+    /// nothing together with other sequences. Rows whose pieces are the same
+    /// share their items, so the cells are still read once per window where
+    /// the vectors fit.
+    ///
+    /// `swap` names one tile and the entry these rows read it from instead of
+    /// the table's: a tile that the rows before this window still read in
+    /// another form (a tile that is converted for the rows from some position
+    /// on, while the table has it as the rows before that position read it).
+    pub fn window(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        swap: Option<(u32, u32)>,
+    ) {
+        let need = (pos0 + n_rows).div_ceil(ENTRY_CELLS) as usize;
+        assert!(
+            entries.len() >= need,
+            "the table has {} entries, {need} are needed",
+            entries.len()
+        );
+        let mut entries = entries[..need].to_vec();
+        if let Some((tile, entry)) = swap {
+            assert!((tile as usize) < need, "tile {tile} is past the window's cells");
+            entries[tile as usize] = entry;
+        }
+        self.dense.push(Dense {
+            table,
+            kinds: Self::kinds(&entries),
+            entries,
+            first_row,
+            n_rows,
+            pos0,
+            alone: true,
+            swap,
         });
     }
 
@@ -368,6 +508,10 @@ impl Planner {
         let min_entries = self.cfg.min_shared_cells.div_ceil(ENTRY_CELLS).max(1);
         let mut groups: Vec<(Vec<usize>, u32)> = Vec::new();
         for (i, d) in self.dense.iter().enumerate() {
+            // A window whose rows are planned as alone shares nothing.
+            if d.alone {
+                continue;
+            }
             // Only entries that end before the window's first row can be shared: every row
             // of the item sees all of its cells.
             let own = d.pos0 / ENTRY_CELLS;
@@ -432,6 +576,7 @@ impl Planner {
             },
             groups: Default::default(),
             next_slot: 0,
+            swap: None,
         };
         // Windows whose sequences share a prefix of entries read it together: one item with
         // the rows of all of them, so the prefix is read once and not once per sequence.
@@ -448,7 +593,7 @@ impl Planner {
                     .div_ceil(rows_per_tile(share.rows.len() as u32, g, max_vecs) as usize);
             work += u64::from(share.cells) * chunks as u64;
         }
-        for (i, d) in self.dense.iter().enumerate() {
+        for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
             let per = rows_per_tile(d.n_rows, g, max_vecs);
             let mut r = 0;
@@ -495,7 +640,25 @@ impl Planner {
                 b.items(first.table, row0, chunk.len() as u32, &pieces, 0, true, false);
             }
         }
-        for (i, d) in self.dense.iter().enumerate() {
+        // The pieces of a row that is alone in its step: all of the budget.
+        let alone_pieces = (budget as u32).clamp(1, max_pieces);
+        for d in self.dense.iter().filter(|d| d.alone) {
+            // Rows share a tile while they have the same pieces, which are a function of
+            // the entries a row reads, and while their vectors fit an item.
+            let per = (max_vecs / g).max(1);
+            let mut r = 0;
+            while r < d.n_rows {
+                let pos = d.pos0 + r;
+                let entry_end = (pos / ENTRY_CELLS + 1) * ENTRY_CELLS;
+                let n = per.min(d.n_rows - r).min(entry_end - pos);
+                let pieces = Self::pieces_of_entries(&d.kinds, 0..pos + n, alone_pieces);
+                b.swap = d.swap;
+                b.tile(d.table, d.first_row + r, n, pos, pieces, true, 0);
+                b.swap = None;
+                r += n;
+            }
+        }
+        for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
             let per = rows_per_tile(d.n_rows, g, max_vecs);
             let mut r = 0;
@@ -552,6 +715,8 @@ struct Builder {
     plan: Plan,
     groups: [Vec<AttnItem>; 2],
     next_slot: u32,
+    /// The swapped tile of the window whose items are emitted now ([`Planner::window`]).
+    swap: Option<(u32, u32)>,
 }
 
 impl Builder {
@@ -605,6 +770,7 @@ impl Builder {
             .iter()
             .position(|s| vecs <= s.max_vecs())
             .expect("at most 16 vectors per item");
+        let (swap_tile, swap_entry) = self.swap.map_or((0, 0), |(tile, entry)| (tile + 1, entry));
         for (slot, piece) in pieces.iter().enumerate() {
             let ranges_off = self.plan.ranges.len() as u32;
             let mut before = 0;
@@ -625,7 +791,9 @@ impl Builder {
                         | (if causal { ITEM_CAUSAL } else { 0 })
                         | (if single { ITEM_FINAL } else { 0 }),
                     slot: slot0 + slot as u32,
-                    pad: [0; 3],
+                    swap_tile,
+                    swap_entry,
+                    pad: 0,
                 });
             }
         }
@@ -832,5 +1000,257 @@ mod tests {
             plan.items.iter().filter(|i| i.table == 80 && i.kv_head == 0).map(|i| i.total).sum();
         assert_eq!(cells, 240);
         assert_eq!(plan.rows[8].pos, 2500);
+    }
+
+    /// What the items of `row` (at `pos`) read: per KV head and slot, the flags and the cut
+    /// of its cells.
+    fn seen(plan: &Plan, row: u32, pos: u32) -> Vec<(u32, u32, u32, Vec<Range<u32>>)> {
+        let mut items: Vec<_> = plan
+            .items
+            .iter()
+            .filter(|i| plan.row_ids[i.row0 as usize..(i.row0 + i.n_rows) as usize].contains(&row))
+            .map(|i| {
+                let ranges = &plan.ranges[i.ranges_off as usize..][..3 * i.n_ranges as usize];
+                let cut = ranges.chunks(3).map(|r| r[0]..r[1].min(pos + 1)).collect();
+                (i.kv_head, i.slot, i.flags, cut)
+            })
+            .collect();
+        items.sort_by_key(|i| (i.0, i.1));
+        items
+    }
+
+    #[test]
+    fn a_window_cuts_every_row_as_the_row_alone_whatever_else_the_step_holds() {
+        let geo = geometry();
+        // 21 pieces for a row; the sequence has 80 entries, exact at both ends.
+        let cfg = PlanConfig::new(84, 16);
+        let entries: Vec<u32> = (0..80u32)
+            .map(|e| if e == 0 || e >= 77 { 500 + e } else { e | CONVERTED_BIT })
+            .collect();
+        // 11 rows across the entry that begins at 9984, where the pieces of a row change, and
+        // more vectors than one item holds; next to them the rows of a prompt and a row of a
+        // third sequence.
+        let (pos0, n) = (9980u32, 11u32);
+        let other: Vec<u32> = (0..40u32).map(|e| (2000 + e) | CONVERTED_BIT).collect();
+        let mut planner = Planner::new(geo, cfg, n + 31);
+        planner.dense(80, &other, 0, 30, 4000);
+        planner.window(0, &entries, 30, n, pos0, None);
+        planner.window(120, &other[..20], 30 + n, 1, 2500, None);
+        let together = planner.finish();
+        let mut tables = entries.clone();
+        tables.extend(&other);
+        tables.extend(&other[..20]);
+        let mut want: Vec<Want> = (0..30).map(|i| window(80, 4000 + i)).collect();
+        want.extend((0..n).map(|i| window(0, pos0 + i)));
+        want.push(window(120, 2500));
+        check(&together, &geo, &tables, &want);
+        for r in 0..n {
+            let mut planner = Planner::new(geo, cfg, 1);
+            planner.window(0, &entries, 0, 1, pos0 + r, None);
+            let alone = planner.finish();
+            check(&alone, &geo, &entries, &[window(0, pos0 + r)]);
+            assert_eq!(seen(&together, 30 + r, pos0 + r), seen(&alone, 0, pos0 + r), "row {r}");
+            assert_eq!(together.rows[(30 + r) as usize].n_slots, alone.rows[0].n_slots);
+        }
+        // Rows share items where their pieces are the same and their vectors fit: the four
+        // rows before the new entry two at a time (12 vectors of the 16 an item holds), and
+        // the seven after it two at a time and the last alone.
+        let rows_of = |row: u32| {
+            let item = together.items.iter().find(|i| {
+                i.table == 0 && (i.row0..i.row0 + i.n_rows).contains(&row) && i.kv_head == 0
+            });
+            item.map(|i| i.n_rows)
+        };
+        assert_eq!((rows_of(30), rows_of(34), rows_of(40)), (Some(2), Some(2), Some(1)));
+    }
+
+    #[test]
+    fn a_window_names_the_tile_it_reads_from_another_entry() {
+        let geo = CacheGeometry { k: CacheFormat::Q4, v: CacheFormat::Q4, ..geometry() };
+        let cfg = PlanConfig::new(138, 16);
+        // Five entries, all exact; the rows read tile 1 from the converted entry 9.
+        let entries: Vec<u32> = (0..5u32).map(|e| 100 + e).collect();
+        let mut planner = Planner::new(geo, cfg, 4);
+        planner.window(0, &entries, 0, 2, 510, None);
+        planner.window(0, &entries, 2, 2, 512, Some((1, 9 | CONVERTED_BIT)));
+        let plan = planner.finish();
+        let swapped: Vec<&AttnItem> = plan.items.iter().filter(|i| i.swap_tile != 0).collect();
+        assert!(!swapped.is_empty());
+        assert!(swapped.iter().all(|i| (i.swap_tile, i.swap_entry) == (2, 9 | CONVERTED_BIT)));
+        // A piece per entry (few entries): the rows from the position on read tile 1
+        // converted, the rows before it read exact entries only.
+        let kinds = |row: u32| -> Vec<bool> {
+            let mut items: Vec<&AttnItem> = plan
+                .items
+                .iter()
+                .filter(|i| i.kv_head == 0 && (i.row0..i.row0 + i.n_rows).contains(&row))
+                .collect();
+            items.sort_by_key(|i| i.slot);
+            items.iter().map(|i| i.flags & ITEM_CONVERTED != 0).collect()
+        };
+        assert_eq!(kinds(0), [false; 4]);
+        assert_eq!(kinds(2), [false, true, false, false, false]);
+        assert!(plan.items.iter().filter(|i| i.row0 == 0).all(|i| i.swap_tile == 0));
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+    use crate::attention::CacheFormat;
+
+    /// The entries of a sequence of `cells` cells: page ids from `base`, the first `shared`
+    /// of them from a prefix other sequences have too; with a tile mean the first tile and
+    /// the tiles from `exact_from` on are exact.
+    fn entries(cells: u32, base: u32, shared: u32, mean: bool, exact_from: u32) -> Vec<u32> {
+        (0..cells.div_ceil(ENTRY_CELLS))
+            .map(|e| {
+                let id = if e < shared { 5_000_000 + e } else { base + e };
+                let exact = mean && (e == 0 || e * ENTRY_CELLS >= exact_from);
+                if exact { id } else { id | CONVERTED_BIT }
+            })
+            .collect()
+    }
+
+    /// Random steps of prompts of one or two sequences (apart or reading a common
+    /// prefix), with and without rows alone next to them, and of rows alone only, for
+    /// devices of several sizes and head counts, with and without a tile mean: no plan
+    /// takes more state slots than [`PlanConfig::state_slots_bound`], and no row more than
+    /// [`PlanConfig::row_slots_bound`] of the step's longest sequence, for sequences of up
+    /// to 60 000 cells and of up to a thousand. (The bound of before, twenty tiles of the
+    /// budget, was passed by a prompt that read its prefix with another sequence, and by
+    /// any prompt past its first tile with a tile mean: three pieces a row, the step of 256
+    /// rows that the 27B failed on in `q5`.)
+    #[test]
+    fn the_state_slots_stay_in_their_bound() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: u32| -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % u64::from(n.max(1))) as u32
+        };
+        let (max_rows, sequences, alone_rows) = (512u32, 2u32, 16u32);
+        // The entries of a shared prefix, the cells a sequence starts at, and those a
+        // sequence that reads a shared prefix starts at after it.
+        for (prefixes, apart, after) in [(40, 60_000, 4000), (3, 900, 400)] {
+            for (kv_heads, q_per_kv, sms, max_vectors) in [
+                (1, 6, 28, 16),
+                (3, 6, 28, 16),
+                (4, 6, 46, 16),
+                (2, 8, 34, 16),
+                (1, 4, 46, 16),
+                (4, 6, 27, 8),
+                (2, 8, 46, 8),
+            ] {
+                for mean in [false, true] {
+                    let format = if mean { CacheFormat::Q5 } else { CacheFormat::Q8 };
+                    let geo = CacheGeometry {
+                        k: format,
+                        v: format,
+                        head_dim: 256,
+                        kv_heads,
+                        kv_total: kv_heads,
+                        first_kv_head: 0,
+                        q_per_kv,
+                    };
+                    let cfg = PlanConfig::new(3 * sms, max_vectors);
+                    let bound = cfg.state_slots_bound(
+                        kv_heads, q_per_kv, max_rows, alone_rows, sequences, mean,
+                    );
+                    let bytes_bound = cfg.plan_bytes_bound(
+                        kv_heads, q_per_kv, max_rows, alone_rows, sequences, mean,
+                    );
+                    let (mut worst, mut worst_bytes) = (0, 0);
+                    for _ in 0..1500 {
+                        // 0: prompts; 1: prompts and rows alone; 2: rows alone.
+                        let kind = random(3);
+                        let alone = if kind == 0 { 0 } else { 1 + random(alone_rows / 2) };
+                        let mut dense = Vec::new();
+                        let mut row = 0;
+                        let shared = random(2) == 1;
+                        let prefix = 1 + random(prefixes);
+                        for s in 0..if kind == 2 { 0 } else { 1 + random(sequences) } {
+                            let left = max_rows - 2 * alone - row;
+                            if left < 2 {
+                                break;
+                            }
+                            let n = 2 + random(left - 1);
+                            let pos0 = if shared {
+                                prefix * ENTRY_CELLS + random(after)
+                            } else {
+                                random(apart)
+                            };
+                            let newest =
+                                pos0.saturating_sub(ENTRY_CELLS) / ENTRY_CELLS * ENTRY_CELLS;
+                            let cells = entries(
+                                pos0 + n,
+                                100_000 * (s + 1),
+                                if shared { prefix } else { 0 },
+                                mean,
+                                newest,
+                            );
+                            dense.push((1000 * s, cells, row, n, pos0));
+                            row += n;
+                        }
+                        let mut windows = Vec::new();
+                        for w in 0..if kind == 0 { 0 } else { 2 } {
+                            let n = 1 + random(alone_rows / 2);
+                            let pos = 8 + random(apart);
+                            let newest =
+                                pos.saturating_sub(ENTRY_CELLS) / ENTRY_CELLS * ENTRY_CELLS;
+                            windows.push((
+                                10_000 + 1000 * w,
+                                entries(pos + n, 300_000 * (w + 1), 0, mean, newest),
+                                row,
+                                n,
+                                pos,
+                            ));
+                            row += n;
+                        }
+                        let mut planner = Planner::new(geo, cfg, row.max(1));
+                        for (table, cells, first, n, pos0) in &dense {
+                            planner.dense(*table, cells, *first, *n, *pos0);
+                        }
+                        for (table, cells, first, n, pos) in &windows {
+                            planner.window(*table, cells, *first, *n, *pos, None);
+                        }
+                        let longest = dense
+                            .iter()
+                            .map(|(_, _, _, n, pos0)| pos0 + n)
+                            .chain(windows.iter().map(|(_, _, _, n, pos)| pos + n))
+                            .max()
+                            .unwrap_or(0);
+                        let plan = planner.finish();
+                        let row_bound = PlanConfig::row_slots_bound(longest);
+                        for (i, r) in plan.rows.iter().enumerate() {
+                            assert!(
+                                u64::from(r.n_slots) <= row_bound,
+                                "{kv_heads} heads, mean {mean}: row {i} at {} of {longest} cells \
+                                 takes {} slots, more than {row_bound}",
+                                r.pos,
+                                r.n_slots
+                            );
+                        }
+                        worst = worst.max(plan.state_slots);
+                        worst_bytes = worst_bytes.max(plan.layout().bytes);
+                    }
+                    eprintln!(
+                        "{kv_heads} KV heads of {q_per_kv}, {sms} SMs, tile mean {mean}, sequences \
+                         from {apart} cells: worst {worst} of {bound} slots, {worst_bytes} of \
+                         {bytes_bound} bytes"
+                    );
+                    assert!(
+                        u64::from(worst) <= bound,
+                        "{kv_heads} heads, mean {mean}: {worst} > {bound}"
+                    );
+                    assert!(
+                        worst_bytes <= bytes_bound,
+                        "{kv_heads} heads, mean {mean}: a plan of {worst_bytes} bytes > \
+                         {bytes_bound}"
+                    );
+                }
+            }
+        }
     }
 }

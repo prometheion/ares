@@ -805,6 +805,13 @@ fn a_recurrent_block_of_the_real_0_8b_matches_the_reference() {
             reference.commit(&mut committed, &window, n).unwrap();
             for mode in [Mode::Fast, Mode::Exact] {
                 let chain = Chain::new(&gpu, mode);
+                if !chain.available() {
+                    eprintln!(
+                        "{}: {mode:?} skipped, the device has no tile kernels",
+                        device.info().name
+                    );
+                    continue;
+                }
                 let (mut worst_out, mut worst_conv, mut worst_delta) = (0.0f64, 0.0f64, 0.0f64);
                 for &layer in &layers {
                     // The block is fed with the hidden state the reference gave it.

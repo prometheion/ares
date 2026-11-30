@@ -1,0 +1,41 @@
+#version 450
+#include "sample_common.glsl"
+
+// The logits of chosen tokens at wanted rows, before the sampler's kernels change a row (CUDA's
+// `ares_sample_scores`): `pairs[2k]` is a wanted row (`logits + row * stride`), `pairs[2k + 1]`
+// a token; `out[k]` is its logit, or NaN when the token is not among this device's columns
+// (another device of a split holds it). The columns are `first + c`, or the column of a token
+// is `inverse[token]` for a device that holds a token list (`inverse` not null).
+//
+// Grid (ceil(n / THREADS)), THREADS invocations.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t logits;
+    uint64_t inverse;
+    uint64_t pairs;
+    uint64_t out_;
+    uint stride;
+    uint first;
+    uint n_local;
+    uint vocab;
+    uint n;
+} pc;
+
+void main() {
+    const uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.n) {
+        return;
+    }
+    const uint row = ldu(pc.pairs + 8ul * k);
+    const uint token = ldu(pc.pairs + 8ul * k + 4ul);
+    uint column = 0xffffffffu;
+    if (pc.inverse != 0ul) {
+        column = token < pc.vocab ? ldu(pc.inverse + 4ul * token) : 0xffffffffu;
+    } else if (token >= pc.first && token - pc.first < pc.n_local) {
+        column = token - pc.first;
+    }
+    FloatRef(pc.out_ + 4ul * k).v[0] = column < pc.n_local
+        ? ldf(pc.logits + 4ul * (uint64_t(row) * pc.stride + column))
+        : uintBitsToFloat(0x7fc00000u);
+}

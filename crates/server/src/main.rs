@@ -26,10 +26,11 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> ExitCode {
     // Only the variables of Ares' own options are read (`ARES_CONTEXT`), never
-    // a name without the prefix.
+    // a name without the prefix, but `HOME` for a `~` in `--self-check-models`.
     let environment = |name: &str| std::env::var_os(name);
     let options = match cli::parse_with(std::env::args_os().skip(1), &environment) {
         Ok(cli::Command::Run(options)) => *options,
+        Ok(cli::Command::SelfCheck(check)) => return self_check(*check).await,
         Ok(cli::Command::Help) => {
             print!("{}", cli::usage());
             return ExitCode::SUCCESS;
@@ -94,6 +95,41 @@ async fn main() -> ExitCode {
     // device thread that did not stop in time. The handlers for the end of
     // the process would tear the CUDA driver down under them (`exit_now`),
     // and the async runtime would wait for its blocking threads.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    exit_now(code)
+}
+
+/// `ares --self-check`: checks the machine, writes the report and its
+/// summary, and exits with 0 when nothing failed, 1 when something did.
+async fn self_check(check: cli::SelfCheck) -> ExitCode {
+    let cli::SelfCheck { check, vram, mut log } = check;
+    let used = check.devices.as_deref();
+    if let Err(error) = ares_server::load::set_vram_cap(vram, used) {
+        eprintln!("error: {error}\nrun 'ares --help' for the options");
+        return ExitCode::from(2);
+    }
+    // The engine's log goes beside the report, for a report of a problem; the
+    // terminal gets the check's own lines.
+    if log.file.is_none() {
+        log.file = Some(check.out.with_extension("log"));
+    }
+    if let Err(error) = start_log(&log) {
+        eprintln!("error: {error}");
+        return ExitCode::from(2);
+    }
+    tracing::info!("{}", ares_server::BUILD_INFO);
+    tracing::info!("self-check: {check:?}");
+    log_panics();
+    let code = match ares_server::selfcheck::run(&check).await {
+        Ok(report) if report.result == "failed" => 1,
+        Ok(_) => 0,
+        Err(message) => {
+            tracing::error!("self-check: {message}");
+            eprintln!("error: {message}");
+            1
+        }
+    };
     use std::io::Write;
     let _ = std::io::stdout().flush();
     exit_now(code)

@@ -14,6 +14,32 @@ GPU that CUDA 13 does not run on.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.
+- The kernels are written for subgroups of 32 invocations or a multiple of
+  it (the tile kernels for exactly 32). A device whose own width is such a
+  one keeps it (NVIDIA's 32, AMD's 64 on some drivers: which of 32 and 64 is
+  faster there is not measured yet); where it is not (Intel's 8 or 16, a CPU
+  device's) and the device can run 32 by request
+  (`VK_EXT_subgroup_size_control`, enabled as an extension since the instance
+  is made for Vulkan 1.2), every pipeline requires 32. The tile kernels
+  require 32 on their own where the others run at another width. A width is
+  requested only where every workgroup of the kernels fits in
+  `maxComputeWorkgroupSubgroups` subgroups of it; a device that cannot run
+  what a kernel needs is refused for that kernel, by name. The test binaries
+  take switches (`ares_vulkan::test_devices`):
+  `ARES_TEST_VULKAN_SUBGROUP=<n>` requires another width where the device can
+  run it (16 and 64 are skipped on NVIDIA, whose only width is 32),
+  `ARES_TEST_VULKAN_PLAIN=1` hides the cooperative matrices so that the paths
+  of a device without them run, and `ARES_TEST_VULKAN_DEVICE=<name>` picks a
+  device by name (lavapipe: `llvmpipe`).
+- Page-locked host memory takes CUDA's calls (`PinnedBuffer`,
+  `HostRegistration`, `copy_from_host` and `copy_to_host` with any pointer
+  into such memory): a range is imported into every device that is open when
+  it is locked (`VK_EXT_external_memory_host`), and a table of the process
+  turns a host address into its address on a device, as CUDA's portable
+  memory. A mapping without write access (CUDA's `read_only`, a model file
+  mapped read-only) is refused by name where the driver does not import it,
+  as NVIDIA's does not (it pins the pages for writing); nothing registers
+  such memory today.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row
@@ -39,7 +65,23 @@ GPU that CUDA 13 does not run on.
   and Q6_K at 75.5 / 34.3 *(measured by the agent that built the kernels;
   CUDA: 88.8 / 39.3 and 74.5)*.
 - The layer kernels exist with CUDA's semantics and are held to the same
-  references.
+  references. Since 2026-11-29 they have every one the 27B's step on one
+  device calls on CUDA (the tensor split's merge through push slots and its
+  merges that write f16 activations are not built): the embedding gather from the rows a device keeps and the rows the
+  host staged (`EmbedRows`), the gated norm and SwiGLU in both forms of
+  activations (int8 and f16; the f16 kernels compute a row twice, with the
+  same `precise` arithmetic as the int8 ones, where CUDA's keep it in
+  registers, so they take any width, and their bytes equal the conversion of
+  the values the int8 form keeps; like the conversion they need f16
+  arithmetic in shaders, which a device has here where it has cooperative
+  matrices, and are refused by name elsewhere), `place_rows`, and
+  `add_to_f32`. The int8
+  form of activations is CUDA's byte for byte, the f32 copy of the values
+  behind the codes and pairs included (`ares_quant::act::Layout`), which the
+  decode kernels of the float types read: one form for every product of a
+  few rows. The delta rule rounds a state held in f16 after every row, as
+  CUDA's does, so that the rows of a window, a prompt or a commit go on from
+  the values a step of one row stores.
 - Attention exists for every stored K/V format (`f16`, `q8` and the formats
   with a tile mean down to `q4`, separately for K and V), over dense ranges,
   lists of ranges and prefixes that several sequences share, with the kernels
@@ -55,7 +97,14 @@ GPU that CUDA 13 does not run on.
   takes a cell per invocation for the scores and a slice of the columns per
   invocation for V, in `f32`, with the rows decoded in registers; it holds up
   to 16 vectors (the query heads of its rows; 8 on a device with less than
-  28 KiB of shared memory) where CUDA's hold 64. The planner aims for three
+  28 KiB of shared memory) where CUDA's hold 64. A window planned as alone
+  (`Planner::window`: the rows of a draft window, a row generated without
+  drafts) gets for each row the pieces it has as the only row of a step, so
+  its bits do not depend on what else the step holds, and may read one tile
+  from an entry it names instead of the table's (the swapped tile of a
+  window, as on CUDA). The bounds of a plan's state slots and bytes
+  (`PlanConfig::state_slots_bound`, `plan_bytes_bound`) are CUDA's, worked
+  out for this backend's items of 16 vectors. The planner aims for three
   workgroups for each multiprocessor, as CUDA's does; Vulkan does not report
   their count, so it is measured at load, by how many workgroups of 1024
   invocations the device runs at once (46 and 27 on these cards, the same in
@@ -125,14 +174,18 @@ GPU that CUDA 13 does not run on.
   several devices hold them, the radix descents of top-k, top-p and typical
   sampling, top-n-sigma, min-p, XTC, temperature and its dynamic form,
   mirostat 1 and 2, the draw, the probabilities before and after the chain,
-  and the draft kernels (picks into the next records, hidden-state gather,
-  shift, keep and commit of the carry). `tests/sampler.rs` is the twin of
+  and the draft kernels (picks into the next records, hidden-state gather;
+  the carry of a draft chain's hidden state from step to step was dropped on
+  both backends, it had no caller). `tests/sampler.rs` is the twin of
   CUDA's: 1312 rows of 41 settings, four shapes of rows and vocabularies
   from one token to Qwen's equal the records of `sample_reference` bit for
   bit on both cards, and so do rows with corrections and masks, with a token
   map, with the vocabulary cut into two or three slices whose exchange is
   added on the host, and in batches of different sizes that share one
-  scratch area. A second test holds each function of the arithmetic (the
+  scratch area; so do CUDA's rows whose best tokens crowd together and a row
+  with no finite logit at all, whose probabilities stay minus infinity (until
+  2026-11-29 the probability of its pick came out `-0.0`). A second test
+  holds each function of the arithmetic (the
   weight, both logarithms, the exponential, the power, the Gumbel noise, the
   terms of a token, the division and the square root in double precision, the
   conversions of 64-bit integers) to `ares_sampler::arith` over 20 000
@@ -171,6 +224,16 @@ GPU that CUDA 13 does not run on.
     histograms of the descent) or workgroups of fewer than 256 invocations,
     with the numbers it reports. Nothing asks for a device's name.
 - The expert and `qwen4exp` kernels and a model on Vulkan do not exist yet.
+  The model and the runtime are bound to `ares-cuda`; `ares-gpu` (2026-11-30)
+  is the first part of their move onto both backends: a trait `Gpu` that
+  names a backend by its types, with traits of `ares-cuda`'s methods for the
+  device layer, the weight, layer, attention and sampler kernels and the
+  attention planner, implemented by `Cuda` (forwarding, so a generic caller
+  on CUDA runs what it ran) and `Vulkan` (converting the plain data, which is
+  `ares-cuda`'s, into its twins). Nothing above uses it yet; the shared blocks,
+  `qwen35`'s device part and the runtime's executor become generic over it
+  next, with the mesh, the gate of page-locked memory and the DFlash and
+  tower kernels still to add.
 - No direct route between the two cards works on this driver: an exported
   allocation is imported by the other card without an error and carries no
   data. Sums go through host pages that both cards import, at the speed of

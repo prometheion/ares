@@ -120,6 +120,13 @@ format (`?model=<id>` when the server has several models). Useful ones:
 | `ares_drafts_proposed_total`, `ares_drafts_accepted_total` | draft tokens tried and accepted |
 | `ares_expert_hits_total`, `ares_expert_misses_ram_total`, `ares_expert_misses_disk_total` | Flash-Next: picked experts found in VRAM, in RAM, only on the SSD |
 
+## Check the machine
+
+`ares --self-check quick --self-check-models ~/models` says what the machine
+is, checks the engine on every GPU against its CPU reference, and times a few
+fixed scenarios on the models it finds; it writes a report to post as a
+[hardware report](self-check.md).
+
 Next: [options.md](options.md) (every option, the environment, the config and
 preset files), [models.md](models.md), [hardware.md](hardware.md),
 [api.md](api.md) (routes and fields) and [features.md](features.md).

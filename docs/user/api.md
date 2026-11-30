@@ -19,7 +19,11 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `POST` | `/v1/chat/completions/input_tokens`, `/v1/messages/count_tokens`, `/v1/responses/input_tokens` | count the prompt of a request of that API; nothing is generated |
 | `POST` | `/v1/chat/completions/control` | llama.cpp's control of a running completion: `{"id", "action": "reasoning_end", "model"}` ends its thinking ([Thinking](#thinking)) |
 | any | `/v1/responses/{id}`, `/v1/responses/{id}/{what}` | 404: no response is kept |
-| `GET` | `/props` | what a model is (llama.cpp's shape); `?model=<id>` with several models |
+| `GET` | `/props` | what a model is (llama.cpp's shape); `?model=<id>` with several models, without it the server's own |
+| `GET` | `/slots` | the sequences of a model that run at once: `id`, `n_ctx`, `is_processing`; `?model=<id>` with several models |
+| `GET`, `POST` | `/tools` | the tools the server runs itself, none: `[]`, and a 403 for a call |
+| `GET`, `DELETE` | `/v1/stream?conv_id=<id>&from=<byte>` | a streamed chat that went on after its connection: read again from a byte, or stopped ([llama.cpp's web UI](#llamacpps-web-ui)) |
+| `POST` | `/v1/streams/lookup` | `{"conversation_ids": [...]}`: the streams of those conversations |
 | `POST` | `/tokenize`, `/detokenize` | text to tokens and back (llama.cpp's shapes) |
 | `GET` | `/metrics` | counters and histograms in the Prometheus text format; `?model=<id>` with several models |
 | `POST` | `/models/load`, `/models/unload` | `{"model": "<id>"}`: load or unload a model; answers `{"success": true}` at once |
@@ -53,9 +57,9 @@ prompt and those marked "chat".
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
-| `messages` | chat: the conversation | roles `system` (or `developer`), `user`, `assistant`, `tool`; `content` a string or parts `text` and `image_url`; also `name`, `tool_call_id`, `tool_calls`, `reasoning_content` (or `reasoning`, `reasoning_text`, `thinking`: the names other servers give it; two with different texts are refused) |
+| `messages` | chat: the conversation | roles `system` (or `developer`), `user`, `assistant`, `tool`; `content` a string or parts `text`, `image_url` and `file`; also `name`, `tool_call_id`, `tool_calls`, `reasoning_content` (or `reasoning`, `reasoning_text`, `thinking`: the names other servers give it; two with different texts are refused) |
 | `prompt` | completions: the text | one string (or an array of one string); token ids and several prompts are refused |
-| `max_tokens`, `n_predict`; chat: `max_completion_tokens` | the most tokens of the reply | `-1` is no limit of its own; `0` is refused; held to `--max-tokens-limit`; names that give different values are refused |
+| `max_tokens`, `n_predict`; chat: `max_completion_tokens` | the most tokens of the reply | `-1` is no limit of its own; `0` is refused, except `n_predict: 0`, which reads the prompt and writes nothing ([llama.cpp's web UI](#llamacpps-web-ui)); held to `--max-tokens-limit`; names that give different values are refused |
 | `stop` | stop strings | a string or an array; not empty |
 | `stream`, `stream_options.include_usage` | Server-Sent Events; a usage chunk at the end | `include_obfuscation` and `continuous_usage_stats` only `false` |
 | `return_progress` | a stream says how far the prompt has got (llama.cpp's member) | see [Prompt progress](#prompt-progress); changes nothing without `stream` |
@@ -75,7 +79,7 @@ defaults (`temperature`, `top_k`, ..., `samplers`, `seed`), and:
 
 | Field | Notes |
 | --- | --- |
-| `typical`, `repetition_penalty` | other names of `typical_p` and `repeat_penalty`; two names of one field with different values are refused |
+| `typical`, `typ_p`, `repetition_penalty` | other names of `typical_p` and `repeat_penalty` (`typ_p` is llama.cpp's web UI's name for typical sampling, which llama.cpp's own server ignores and Ares reads as `typical_p`); two names of one field with different values are refused |
 | `top_k`, `seed`, `repeat_last_n` | `top_k` `0` or `-1` is no cut; `seed: -1` draws a seed of its own; a window of `-1` (the whole context) is refused |
 | `samplers` | also llama.cpp's string of letters |
 | `logit_bias` | an object (OpenAI) or a list of `[token, bias]` pairs (llama.cpp); a token is an id or a text; `false` bans it; at most 1024 |
@@ -128,7 +132,8 @@ limit, and its response the header `x-ares-max-tokens-limit` with it.
 | `cache_control` | accepted on the body, blocks and tools, without effect: every prefix is cached anyway |
 | `metadata`, `service_tier` | accepted, without effect |
 
-Refused: `document` blocks, citations, tools that Anthropic's service runs
+Refused: `document` blocks that are a PDF, at a URL or with citations (a text document is read, see
+[Documents](#documents)), citations, tools that Anthropic's service runs
 (`web_search_...`, `bash_...`) and their blocks, `mcp_servers`, `container`,
 `defer_loading: true`, images from a URL, and other edits of `context_management`.
 The usage has `input_tokens` (the prompt less what the prompt cache gave),
@@ -162,7 +167,7 @@ and `total_tokens`; the response carries `timings` as on the chat route.
 
 Refused: `previous_response_id`, `conversation`, `item_reference`, `prompt`
 templates, `top_logprobs`, `max_tool_calls`, tools that are not functions,
-`input_file`, `input_audio`, images by `file_id`, `text.verbosity`,
+`input_audio`, files and images by `file_id`, files by `file_url`, a PDF, `text.verbosity`,
 `reasoning.summary` `concise` and `detailed`, and the chat route's own fields
 (`messages`, `max_tokens`, `response_format`, `reasoning_effort`, `top_k`, ...).
 
@@ -189,6 +194,7 @@ that generates (for clients that cannot add a field, such as Claude Code with
 | effort | `reasoning_effort` | `output_config.effort` | `reasoning.effort` |
 | budget of tokens | `reasoning_budget_tokens`, `thinking_budget_tokens` or `thinking_token_budget` (`-1`: the model's default), `reasoning_budget_message` | `thinking.budget_tokens` | `thinking_token_budget` |
 | format | `reasoning_format`: `auto` or `none` | thinking blocks | a `reasoning` item |
+| loop guard | `reasoning_loop_tokens`, `reasoning_loop_period`, `reasoning_loop_passages`; `repeat_run_tokens` also on completions | | |
 | end it now | `/v1/chat/completions/control` with the stream's `id` and `"action": "reasoning_end"`; `reasoning_control` is accepted | | |
 
 The defaults come from `--reasoning`, `--reasoning-effort`, `--reasoning-format`
@@ -198,8 +204,30 @@ means the template's default (Flash-Next's template knows `low`, `medium` and
 `xhigh`, its default); Messages takes `high` always, as the template's default.
 `"none"` is a 400 when the template cannot switch thinking off. A budget is a bound: when it is
 spent, the budget's message and the end of the thinking are written and the
-answer follows. A budget on a model without thinking is refused. Thinking that
-loops is ended the same way, and one token repeated 256 times ends a reply.
+answer follows. A budget on a model without thinking is refused.
+
+The loop guard is on for every reply. Thinking whose last 512 tokens go round one
+cycle of at most 64 tokens is ended the same way (the end of the thinking is
+written and the answer follows), and one token repeated 256 times ends a reply as
+`length` does. A request or the model's options (`--reasoning-loop-tokens`,
+`--reasoning-loop-period`, `--repeat-run-tokens`; a request's own value holds)
+change those numbers: `reasoning_loop_tokens` is the stretch (`0`: no check) and
+`reasoning_loop_period` the longest cycle, from 1 to 1024 and at most half of the
+stretch (a request that sets the stretch below 128 sets the period too);
+`repeat_run_tokens` is the run (`0`: none). A request for a model that does not
+think is refused when it names `reasoning_loop_tokens`, `reasoning_loop_period`
+or `reasoning_loop_passages`. A cycle of several tokens is never cut in an answer,
+as a matrix of zeros is one.
+
+A longer cycle, or one that changes a little each time round, needs the check for
+passages that come again (`reasoning_loop_passages`, `--reasoning-loop-passages`):
+a number from above 0 to 1, the share of the thinking's last 1024 tokens that lies
+inside passages of 16 tokens that the thinking has three times or more, at which
+it is ended. It is looked at every 256 tokens once the thinking is 1024 tokens
+long, over the thinking's last 16384 tokens at most. It is off, because repeated
+useful text (code, a table, a list with one shape) counts as repeated: raise the
+share (`0.5` leaves a thinking that quotes itself) if it ends a thinking too soon.
+`0` is off.
 The control route ends the thinking of a running chat completion the same way at
 once, as llama.cpp's does: `{"success": true}`, or `false` with a `message` when no
 running completion of that id is inside its thinking. llama.cpp's
@@ -263,6 +291,34 @@ dropped, and no EXIF orientation or color profile is applied, as in llama.cpp.
 An image has at most 16384 pixels a side and 64 megapixels, within the 64 MiB of
 a body. Remote URLs are not fetched. One image becomes at most
 `--image-max-tokens` tokens; a larger one is shrunk.
+
+## Documents
+
+A text document goes into the prompt where the part that carries it stands, as a block with the file's
+name before it and a line that ends it:
+
+```
+--- File: notes.txt ---
+the text of the file
+--- End of file ---
+```
+
+A blank line stands between the block and the text before and after it. It works with or without
+`--mmproj`.
+
+| Route | Form |
+| --- | --- |
+| chat | a part `{"type": "file", "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,..."}}` (OpenAI's part; the data may also be base64 alone) |
+| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
+| Responses | a part `{"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64,..."}` in a message of the user |
+
+What is read is text: a media type of `text/...`, or of a format that is text (JSON, XML, YAML, TOML,
+JavaScript, SQL and their `+json`, `+xml` and `+yaml` forms), or `application/octet-stream` or none when
+the bytes are UTF-8 without a zero byte. A byte order mark is dropped. Refused with a 400 that names the
+part: a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the
+text of the document; text that carries a `.pdf` name is read as text), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
+document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id (`file_id`),
+and a data URL that is not base64. The size is the body's (64 MiB) and the context's.
 
 ## Decisions
 
@@ -352,6 +408,49 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing |
 | `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, Flash-Next's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`) |
 | `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
+
+## llama.cpp's web UI
+
+llama.cpp's chat page (Llama Chat, `ui/apps/chat` in its tree) works against Ares: a chat with
+thinking and tools, a reload of the page in the middle of a stream, the stop button and the router's
+model list. Ares does not serve the page. Run it apart from the server, for instance with
+`npx @ggml-org/llama-chat --server http://<ares>:<port>`, and start Ares with
+`--cors-origins <the page's address>` (and `--api-key` when the network is not yours). Every route the
+page calls, and what Ares answers, is in
+[`docs/dev/studies/llama-webui-routes.md`](../dev/studies/llama-webui-routes.md).
+
+- **The stream that goes on.** A streamed `/v1/chat/completions` whose request has the header
+  `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or closed), also
+  while its model loads or its prompt is read.
+  The page asks for it again with `GET /v1/stream?conv_id=<id>&from=<byte>`: the bytes of the stream from
+  that byte on, then what follows live, as `text/event-stream`. An id may end in `::<model>`; the lookup of an
+  id finds its streams with a model too. `POST /v1/streams/lookup` takes `{"conversation_ids": [...]}` and
+  answers `[{"conversation_id", "is_done", "total_bytes", "started_at", "completed_at"}]` for those
+  conversations only, so that the streams of others cannot be listed. `DELETE /v1/stream?conv_id=<id>` is
+  the stop: the generation ends and the stream is dropped (204, also for an id that has none). A stream
+  holds its newest 4 MiB, and all streams together at most 64 MiB of ordinary host memory (outside `--ram`;
+  a stream that would go over drops its own oldest bytes), and a request for a byte that is gone is a 400; a
+  stream is kept for 300 seconds after it ended; a new request of the same id ends the old stream once it has
+  a stream of its own; the server keeps at most 256 streams, and one more, when all are running, streams as
+  it would without the header. A request that fails leaves no stream, and the old one goes on.
+  Without the header a stream ends with its connection, as it always did.
+- **A prompt-only request.** `n_predict: 0` (chat and completions, not streamed, one completion) reads the
+  prompt into the prompt cache and writes nothing: no content, `completion_tokens` 0,
+  `finish_reason: "length"`, and the usage and `timings` of the prompt. The page sends it after a message
+  ("Pre-fill KV cache") and after it compacts a conversation. `max_tokens: 0` is still refused.
+- **`/props`** has what the page reads: `role` (`model`, or `router` with several models; without a model
+  named the `/props` of a router is the server's own: `role`, `build_info`, `ui_agent`), `model_alias`,
+  `total_slots` (`--parallel`), `modalities` with `vision`, `audio` and `video`,
+  `chat_template_caps.reasoning_effort_levels` (the efforts the template honors, lowest first; empty for a
+  template that reads none), the defaults of the sampler under llama.cpp's names (`typ_p` beside
+  `typical_p`), and `ui_agent`, true for a model whose template declares calls of tools: the page then
+  runs its agent mode with the tools of the browser and the MCP servers it reaches itself.
+  `cors_proxy_enabled` is false: the browser reaches MCP servers itself.
+- **`typ_p`** is read as `typical_p`. llama.cpp's server reads only `typical_p`, so the page's setting
+  never did anything there; here it works, and `1` (the page's default, when it sends it) is off.
+- **Not served, and the page does not offer them:** downloads of models from Hugging Face (`POST` and
+  `DELETE /models` answer 501), tools the server runs itself (`/tools` is empty), the proxy for MCP
+  servers (`/cors-proxy`), and audio input (the microphone).
 
 ## Keys and access
 

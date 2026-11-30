@@ -152,7 +152,27 @@ the thinking going round one cycle of at most 64 tokens end the thinking the
 same way (the answer follows), and in the answer one token 256 times in a row
 ends the reply as a limit would (`length`; Strata's guard against a model that
 writes one token for ever, issue 606 there). A cycle of several tokens is not
-cut in an answer: a matrix of zeros is one. The real-model test is
+cut in an answer: a matrix of zeros is one. The three numbers are the request's
+(`Sampling::loop_limits`: `reasoning_loop_tokens`, `reasoning_loop_period`,
+`repeat_run_tokens`, with the model's options as the defaults of a request that
+names none and 512, 64 and 256 where neither does; 0 switches a check off; the
+pair of the first two is judged where the request and the defaults have come
+together, the model's options at start). A look for passages that come again is
+opt-in (`reasoning_loop_passages`, a share): every 256 tokens of thinking, from
+1024 on, the guard hashes every run of 16 tokens of the thinking's last 16384
+(`repeated_share`), and when the share of the last 1024 tokens that lies in
+runs that stand three times or more reaches the request's, the thinking ends.
+It is Strata's opt-in check of #728 in the idea (whole passages that come
+again, which a cycle's period does not see) and not in the code: Strata counts
+12-word passages in the text, here a passage is tokens, so that the check is
+the same however the text is cut, and it is evaluated at fixed token counts, so
+that drafts and the number of tokens a step took change nothing (the guard
+keeps the reply's tokens as its log, and a state that runs over drafts rewrites
+the log's end). It can end a thinking that quotes itself on purpose, which is
+why it is not on by default and why the share is a number to set. The tests are
+in `guard.rs` (synthetic cycles: a cycle of 100 and of 200 tokens, a cycle with
+a word changed each round, text that does not repeat, the same answers for
+drafts and for a reply) and in `ares-api`'s `sampling.rs`. The real-model test is
 `real_messages`, `a_budget_ends_the_thinking_and_the_answer_follows` (the chat
 and the Messages route, the budget and `display: "omitted"`): with the 0.8B on
 the test machine (2026-11-22) a budget of 24 tokens gave 26 tokens of thinking
@@ -697,8 +717,10 @@ the others. A template that takes a system message anywhere gets it where the
 client put it.
 
 Everything else is refused with a 400 that names it, in OpenAI's shape of an
-error, as on the chat route: `input_file` and `input_audio` parts (input
-other than text and images is not built), an `input_image` outside a message of
+error, as on the chat route: `input_audio` parts (input other than text,
+images and text files is not built), an `input_file` given by `file_id` or
+`file_url` or that is a PDF (a text file becomes a `file` part of the chat body:
+`documents.rs`), an `input_image` outside a message of
 the user or one given by `file_id` (the server keeps no files), tools that are not functions
 (`web_search`, `file_search`, `code_interpreter`, `computer_use`, `mcp`,
 `local_shell`, `custom` and the like), the items such tools leave in a

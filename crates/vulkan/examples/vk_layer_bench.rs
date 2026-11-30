@@ -16,17 +16,23 @@
 //! cargo run --release -p ares-vulkan --example vk_layer_bench [device] [decode|prompt|variants|all]
 //! ```
 //!
-//! `variants` times the delta rule in every compiled shape (`LAYERS_VARIANTS=a,b` for some).
+//! `variants` times the delta rule in every compiled shape (`LAYERS_VARIANTS=a,b` for some), the
+//! lines whose names start with `LAYERS_ONLY` (default `delta_window f32`; `delta_` for the
+//! windows and commits in both state formats).
+//!
+//! The int8 form of activations counts its bytes as `ares_quant::act::Layout` lays them out (the
+//! codes, the scales and sums, and the f32 copy of the values), the f16 form 2 bytes a value.
 
 // Every launch below works on buffers that `run` allocates for the largest configuration and
 // that outlive it; the sizes of a launch never exceed them.
 #![allow(clippy::undocumented_unsafe_blocks, clippy::redundant_closure)]
 
 use ares_core::GgmlType;
+use ares_quant::act;
 use ares_vulkan::{
-    AttentionShape, CommitSet, Device, DeviceBuffer, Event, Kernels, LayerKernels, NormKind,
-    OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord,
-    Stream, devices, quantized_activation_bytes,
+    AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
+    Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment,
+    StateFormat, StepDims, StepRecord, Stream, devices,
 };
 
 const D: u32 = 5120;
@@ -39,6 +45,7 @@ const LAYERS: usize = 48;
 struct Rig {
     device: Device,
     stream: Stream,
+    kernels: Kernels,
     layers: LayerKernels,
     start: Event,
     stop: Event,
@@ -170,7 +177,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
     let out = rig.buf(rows * u64::from(vd) * 4, 0);
     let z = rig.half_floats(rows * u64::from(vd));
     let norm_w = rig.half_floats(256);
-    let act_o = rig.buf(quantized_activation_bytes(rows * u64::from(vd)), 0);
+    let act_o = rig.buf(act::Layout::of(rows * u64::from(vd)).bytes, 0);
     let layers_n = if with_state_rotation { LAYERS } else { 1 };
     let conv_state = rig.buf(layers_n as u64 * u64::from(max_seqs) * (conv_len + 16) * 4, 0);
     let delta32 = rig.buf(layers_n as u64 * u64::from(max_seqs) * (delta_len + 16) * 4, 0);
@@ -196,7 +203,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
     // Feed-forward.
     let gate = rig.half_floats(rows * u64::from(FF));
     let up = rig.half_floats(rows * u64::from(FF));
-    let act_ff = rig.buf(quantized_activation_bytes(rows * u64::from(FF)), 0);
+    let act_ff = rig.buf(act::Layout::of(rows * u64::from(FF)).bytes, 0);
     // Output rows.
     let hidden = rig.half_floats(rows * u64::from(D));
     let head_in = rig.buf(rows * u64::from(D) * 4, 0);
@@ -213,25 +220,24 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
     };
     let iters = |c: &Config| if c.rows() >= 1024 { 20 } else { 200 };
     let gbs = |bytes: f64, us: f64| bytes / (us * 1e-6) / 1e9;
+    let int8_bytes = |values: f64| act::Layout::of(values as u64).bytes as f64;
+    // The kernels that compute in f16 run where the device has cooperative matrices.
+    let f16 = !rig.device.info().cooperative_matrix.is_empty();
 
     add("embed_gather (q3_K)", &mut |c| {
         let rec = record(c, false);
         let step = rig.buf(rec.as_bytes().len() as u64, 0);
         step.write(0, rec.as_bytes()).unwrap();
         let dims: StepDims = rec.dims();
+        let rows = EmbedRows {
+            ty: GgmlType::Q3_K,
+            n_vocab: table_rows as u32,
+            n_embd: D,
+            kept: KeptRows { rows: table.ptr(), tokens: DevicePtr::NULL, count: table_rows as u32 },
+            staged: DevicePtr::NULL,
+        };
         let us = rig.time(iters(c), |_| unsafe {
-            rig.layers
-                .embed_gather(
-                    &rig.stream,
-                    step.ptr(),
-                    dims,
-                    table.ptr(),
-                    GgmlType::Q3_K,
-                    table_rows as u32,
-                    D,
-                    emb_out.ptr(),
-                )
-                .unwrap()
+            rig.layers.embed_gather(&rig.stream, step.ptr(), dims, &rows, emb_out.ptr()).unwrap()
         });
         let bytes = f64::from(c.rows()) * f64::from(D) * (4.0 + 0.43);
         (us, gbs(bytes, us))
@@ -415,8 +421,30 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                 .unwrap()
         });
         let n = f64::from(items) * 128.0;
-        (us, gbs(n * 8.0 + n * 5.25, us))
+        (us, gbs(n * 8.0 + int8_bytes(n), us))
     });
+    if f16 {
+        add("gated_norm_f16 (silu)", &mut |c| {
+            let us = rig.time(iters(c), |_| unsafe {
+                rig.layers
+                    .gated_norm_f16(
+                        &rig.stream,
+                        OutputGate::Silu,
+                        out.ptr(),
+                        z.ptr(),
+                        norm_w.ptr(),
+                        act_o.ptr(),
+                        c.rows(),
+                        SHAPE.n_v_heads,
+                        128,
+                        1e-6,
+                    )
+                    .unwrap()
+            });
+            let n = f64::from(c.rows() * SHAPE.n_v_heads) * 128.0;
+            (us, gbs(n * 8.0 + n * 2.0, us))
+        });
+    }
     add("rope_table (once per step)", &mut |c| {
         let rec = record(c, false);
         let step = rig.buf(rec.as_bytes().len() as u64, 0);
@@ -463,8 +491,31 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
         let us = rig.time(iters(c), |_| unsafe {
             rig.layers.swiglu_quant(&rig.stream, gate.ptr(), up.ptr(), act_ff.ptr(), n).unwrap()
         });
-        (us, gbs(f64::from(n) * (8.0 + 5.25), us))
+        (us, gbs(f64::from(n) * 8.0 + int8_bytes(f64::from(n)), us))
     });
+    if f16 {
+        add("swiglu_f16 (rows x 17408)", &mut |c| {
+            let us = rig.time(iters(c), |_| unsafe {
+                rig.layers
+                    .swiglu_f16(&rig.stream, gate.ptr(), up.ptr(), act_ff.ptr(), c.rows(), FF)
+                    .unwrap()
+            });
+            (us, gbs(f64::from(c.rows() * FF) * (8.0 + 2.0), us))
+        });
+    }
+    for (name, n_in, x) in
+        [("quantize_activations (5120)", D, &hidden), ("quantize_activations (17408)", FF, &gate)]
+    {
+        add(name, &mut |c| {
+            let us = rig.time(iters(c), |_| unsafe {
+                rig.kernels
+                    .quantize_activations(&rig.stream, x.ptr(), act_ff.ptr(), n_in, c.rows())
+                    .unwrap()
+            });
+            let n = f64::from(c.rows() * n_in);
+            (us, gbs(n * 4.0 + int8_bytes(n), us))
+        });
+    }
     add("gather_rows + norm (5120)", &mut |c| {
         let rec = record(c, false);
         let step = rig.buf(rec.as_bytes().len() as u64, 0);
@@ -510,7 +561,12 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let only_device: Option<u32> = args.first().and_then(|a| a.parse().ok());
     let which = args.get(1).map_or("all", String::as_str);
-    for info in devices()? {
+    // The test binaries' switches (`ares_vulkan::test_devices`: `ARES_TEST_VULKAN_SUBGROUP=<n>`,
+    // `ARES_TEST_VULKAN_PLAIN=1`, `ARES_TEST_VULKAN_DEVICE=<name>`), so that another subgroup
+    // width or the plain paths are timed against the device's own; a device they leave out is
+    // not timed.
+    let wanted = ares_vulkan::test_devices()?;
+    for info in devices()?.into_iter().filter(|i| wanted.contains(&i.ordinal)) {
         if only_device.is_some_and(|d| d != info.ordinal) {
             continue;
         }
@@ -519,6 +575,7 @@ fn main() -> Result<()> {
         let mut rig = Rig {
             stream: Stream::new(&device)?,
             layers: LayerKernels::load(&kernels)?,
+            kernels: kernels.clone(),
             start: Event::timed(&device)?,
             stop: Event::timed(&device)?,
             device: device.clone(),
@@ -534,6 +591,8 @@ fn main() -> Result<()> {
         if which == "variants" {
             // Only the delta rule, for every compiled shape of it.
             let chosen = std::env::var("LAYERS_VARIANTS").ok();
+            let only =
+                std::env::var("LAYERS_ONLY").unwrap_or_else(|_| "delta_window f32".to_owned());
             for variant in LayerKernels::delta_variants() {
                 if chosen.as_ref().is_some_and(|list| !list.split(',').any(|v| v == variant)) {
                     continue;
@@ -544,14 +603,14 @@ fn main() -> Result<()> {
                     &decode_configs(),
                     &format!("delta rule, shape {variant}: decode"),
                     true,
-                    Some("delta_window f32"),
+                    Some(&only),
                 );
                 run(
                     &rig,
                     &prompt_configs(),
                     &format!("delta rule, shape {variant}: prompt"),
                     false,
-                    Some("delta_window f32"),
+                    Some(&only),
                 );
             }
         }
