@@ -189,6 +189,7 @@ that generates (for clients that cannot add a field, such as Claude Code with
 | effort | `reasoning_effort` | `output_config.effort` | `reasoning.effort` |
 | budget of tokens | `reasoning_budget_tokens`, `thinking_budget_tokens` or `thinking_token_budget` (`-1`: the model's default), `reasoning_budget_message` | `thinking.budget_tokens` | `thinking_token_budget` |
 | format | `reasoning_format`: `auto` or `none` | thinking blocks | a `reasoning` item |
+| loop guard | `reasoning_loop_tokens`, `reasoning_loop_period`, `reasoning_loop_passages`; `repeat_run_tokens` also on completions | | |
 | end it now | `/v1/chat/completions/control` with the stream's `id` and `"action": "reasoning_end"`; `reasoning_control` is accepted | | |
 
 The defaults come from `--reasoning`, `--reasoning-effort`, `--reasoning-format`
@@ -198,8 +199,30 @@ means the template's default (Flash-Next's template knows `low`, `medium` and
 `xhigh`, its default); Messages takes `high` always, as the template's default.
 `"none"` is a 400 when the template cannot switch thinking off. A budget is a bound: when it is
 spent, the budget's message and the end of the thinking are written and the
-answer follows. A budget on a model without thinking is refused. Thinking that
-loops is ended the same way, and one token repeated 256 times ends a reply.
+answer follows. A budget on a model without thinking is refused.
+
+The loop guard is on for every reply. Thinking whose last 512 tokens go round one
+cycle of at most 64 tokens is ended the same way (the end of the thinking is
+written and the answer follows), and one token repeated 256 times ends a reply as
+`length` does. A request or the model's options (`--reasoning-loop-tokens`,
+`--reasoning-loop-period`, `--repeat-run-tokens`; a request's own value holds)
+change those numbers: `reasoning_loop_tokens` is the stretch (`0`: no check) and
+`reasoning_loop_period` the longest cycle, from 1 to 1024 and at most half of the
+stretch (a request that sets the stretch below 128 sets the period too);
+`repeat_run_tokens` is the run (`0`: none). A request for a model that does not
+think is refused when it names `reasoning_loop_tokens`, `reasoning_loop_period`
+or `reasoning_loop_passages`. A cycle of several tokens is never cut in an answer,
+as a matrix of zeros is one.
+
+A longer cycle, or one that changes a little each time round, needs the check for
+passages that come again (`reasoning_loop_passages`, `--reasoning-loop-passages`):
+a number from above 0 to 1, the share of the thinking's last 1024 tokens that lies
+inside passages of 16 tokens that the thinking has three times or more, at which
+it is ended. It is looked at every 256 tokens once the thinking is 1024 tokens
+long, over the thinking's last 16384 tokens at most. It is off, because repeated
+useful text (code, a table, a list with one shape) counts as repeated: raise the
+share (`0.5` leaves a thinking that quotes itself) if it ends a thinking too soon.
+`0` is off.
 The control route ends the thinking of a running chat completion the same way at
 once, as llama.cpp's does: `{"success": true}`, or `false` with a `message` when no
 running completion of that id is inside its thinking. llama.cpp's

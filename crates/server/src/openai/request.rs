@@ -210,6 +210,7 @@ const SERVED: &[&str] = &[
     "dry_sequence_breakers",
     "logit_bias",
     "ignore_eos",
+    "repeat_run_tokens",
     "samplers",
     "logprobs",
     "top_logprobs",
@@ -345,6 +346,9 @@ pub(crate) fn from_json(
     let sampling = Sampling {
         reasoning_budget_tokens: reasoning.budget,
         reasoning_budget_message: reasoning.budget_message.clone(),
+        reasoning_loop_tokens: reasoning.loop_tokens,
+        reasoning_loop_period: reasoning.loop_period,
+        reasoning_loop_passages: reasoning.loop_passages,
         ..sampling
     };
     let request = GenerateRequest {
@@ -605,7 +609,7 @@ impl<'a> Fields<'a> {
 
     /// An `f32` parameter. Values that do not fit become infinite and are then
     /// refused by `Sampling::validate`, which names the field.
-    fn f32(&self, name: &str) -> Result<Option<f32>, ApiError> {
+    pub(crate) fn f32(&self, name: &str) -> Result<Option<f32>, ApiError> {
         Ok(self.float(name)?.map(|v| v as f32))
     }
 
@@ -641,7 +645,7 @@ impl<'a> Fields<'a> {
     }
 
     /// A whole number of at least 0.
-    fn uint(&self, name: &str) -> Result<Option<u32>, ApiError> {
+    pub(crate) fn uint(&self, name: &str) -> Result<Option<u32>, ApiError> {
         match self.int(name)? {
             None => Ok(None),
             Some(n) => u32::try_from(n).map(Some).map_err(|_| {
@@ -731,6 +735,10 @@ fn sampling(fields: &Fields<'_>) -> Result<Sampling, ApiError> {
         // Read with the rest of thinking (`reasoning::asked`).
         reasoning_budget_tokens: None,
         reasoning_budget_message: None,
+        reasoning_loop_tokens: None,
+        reasoning_loop_period: None,
+        reasoning_loop_passages: None,
+        repeat_run_tokens: fields.uint("repeat_run_tokens")?,
         samplers: samplers(fields)?,
         logprobs: None,
         seed: seed(fields)?,

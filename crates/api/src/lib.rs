@@ -52,8 +52,9 @@ pub use json::Json;
 pub use message::{Image, Message, Role};
 pub use request::{GenerateRequest, Prompt, RequestId};
 pub use sampling::{
-    BiasKey, LOGIT_BIAS_MAX, LogitBias, LogprobRequest, PENALTY_WINDOW_MAX, SAMPLER_STAGES_MAX,
-    SamplerKind, Sampling, SamplingError, TOP_LOGPROBS_MAX,
+    BiasKey, LOGIT_BIAS_MAX, LOOP_PERIOD, LOOP_PERIOD_MAX, LOOP_TOKENS, LogitBias, LogprobRequest,
+    LoopLimits, PENALTY_WINDOW_MAX, RUN_TOKENS, SAMPLER_STAGES_MAX, SamplerKind, Sampling,
+    SamplingError, TOP_LOGPROBS_MAX,
 };
 pub use sink::{DecisionSink, EventSink};
 pub use stats::{EngineStats, ExpertStats, RamCacheStats, SsdStats};
