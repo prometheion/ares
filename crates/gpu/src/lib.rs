@@ -16,18 +16,24 @@
 
 mod attention;
 mod cuda;
+mod dflash;
+mod host;
 mod kernels;
 mod layers;
+mod mesh;
 mod sampler;
 mod vulkan;
 
 pub use attention::{AttentionKernels, Plan, PlanBuffers, PlanConfig, Planner};
+pub use dflash::DflashKernels;
+pub use host::{HostDevice, HostLock, HostPinned};
 pub use kernels::Kernels;
 pub use layers::LayerKernels;
+pub use mesh::{Lane, Mesh};
 pub use sampler::{SamplePlan, SamplerKernels};
 
 pub use cuda::Cuda;
-pub use vulkan::Vulkan;
+pub use vulkan::{NoDflash, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
@@ -35,6 +41,78 @@ pub use ares_cuda::{
     PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
     StepDims, WeightLayout, Wire,
 };
+pub use ares_cuda::{
+    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
+    Ring, Selector,
+};
+
+/// When page-locked host memory may change: never while a device runs a job. The rule is the
+/// process's and holds for both backends (`ares_cuda::gate`, host logic only; Vulkan's
+/// page-locked memory is given back through it too, so that an import is never freed under a
+/// step that reads it).
+pub use ares_cuda::gate;
+
+/// A table of the kernels of a device layout as a report and the log show it, for either
+/// backend: per bucket of rows the kernel of each precision and its probe's time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutSummary {
+    pub ty: ares_core::GgmlType,
+    /// Whether the table was measured on the device (otherwise it is the backend's rule).
+    pub measured: bool,
+    pub rows: Vec<LayoutBucket>,
+}
+
+/// One bucket of a [`LayoutSummary`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutBucket {
+    /// The most rows of the bucket (`u32::MAX` for the last).
+    pub up_to_rows: u32,
+    /// The kernel of [`Precision::Fast`] and of [`Precision::Exact`].
+    pub fast: LayoutKernelSummary,
+    pub exact: LayoutKernelSummary,
+}
+
+/// A kernel of a [`LayoutBucket`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutKernelSummary {
+    pub name: &'static str,
+    pub f32_accumulation: bool,
+    /// The probe product's milliseconds; 0 in a table that was not measured.
+    pub probe_ms: f32,
+}
+
+macro_rules! layout_summary {
+    ($table:ty) => {
+        impl From<$table> for LayoutSummary {
+            fn from(table: $table) -> Self {
+                Self {
+                    ty: table.ty,
+                    measured: table.measured,
+                    rows: table
+                        .rows
+                        .iter()
+                        .map(|bucket| LayoutBucket {
+                            up_to_rows: bucket.up_to_rows,
+                            fast: LayoutKernelSummary {
+                                name: bucket.fast.name,
+                                f32_accumulation: bucket.fast.f32_accumulation,
+                                probe_ms: bucket.fast.probe_ms,
+                            },
+                            exact: LayoutKernelSummary {
+                                name: bucket.exact.name,
+                                f32_accumulation: bucket.exact.f32_accumulation,
+                                probe_ms: bucket.exact.probe_ms,
+                            },
+                        })
+                        .collect(),
+                }
+            }
+        }
+    };
+}
+
+layout_summary!(ares_cuda::LayoutTable);
+layout_summary!(ares_vulkan::LayoutTable);
 
 /// An error of either device layer.
 #[derive(Debug, thiserror::Error)]
@@ -58,13 +136,13 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A backend: the types of its device layer.
-pub trait Gpu: Sized + Send + Sync + std::fmt::Debug + 'static {
+pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     /// The name the logs give the backend.
     const NAME: &'static str;
-    type Device: Device<Self>;
-    type Stream: Stream<Self>;
+    type Device: Device<Self> + GpuDevice<Gpu = Self>;
+    type Stream: Stream<Self> + GpuStream<Gpu = Self>;
     type Event: Event<Self>;
-    type DeviceBuffer: DeviceBuffer<Self>;
+    type DeviceBuffer: DeviceBuffer<Self> + GpuBuffer<Gpu = Self>;
     type PinnedBuffer: PinnedBuffer<Self>;
     type Kernels: Kernels<Self>;
     type LayerKernels: LayerKernels<Self>;
@@ -77,7 +155,80 @@ pub trait Gpu: Sized + Send + Sync + std::fmt::Debug + 'static {
     type SamplePlan: SamplePlan;
     /// Which kernel of a device layout serves which number of rows, as measured at load
     /// (`ares_cuda::LayoutTable`, `ares_vulkan::LayoutTable`).
-    type LayoutTable: Clone + Send + Sync + std::fmt::Debug;
+    type LayoutTable: Clone + Send + Sync + std::fmt::Debug + Into<LayoutSummary>;
+    type Mesh: Mesh<Self>;
+    type Lane: Lane<Self>;
+    /// A hand-over in flight on a [`Lane`].
+    type Parcel: Send + std::fmt::Debug;
+    type DflashKernels: DflashKernels<Self>;
+
+    /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs, the image
+    /// tower): the CUDA stream a stream of this backend is, or `None` on another backend. The
+    /// code that runs such a part asks here and refuses, or does without, by name.
+    fn cuda_stream(stream: &Self::Stream) -> Option<&ares_cuda::Stream>;
+    /// As [`Gpu::cuda_stream`], for a device.
+    fn cuda_device(device: &Self::Device) -> Option<&ares_cuda::Device>;
+    /// As [`Gpu::cuda_stream`], for the weight kernels.
+    fn cuda_kernels(kernels: &Self::Kernels) -> Option<&ares_cuda::Kernels>;
+}
+
+/// The backend a device is a device of. A function that takes a device, a stream or a buffer
+/// of either backend is generic over its type (`D: GpuDevice`) rather than over the backend:
+/// the backend follows from the argument (`&B::Device` names a backend's type and does not
+/// name the backend, so a caller would have to), and [`device_of`] turns the argument into
+/// the backend's type for the code that is generic over the backend.
+pub trait GpuDevice: Clone + Send + Sync + std::fmt::Debug + 'static {
+    type Gpu: Gpu<Device = Self>;
+}
+
+/// As [`GpuDevice`], for a stream.
+pub trait GpuStream: Send + Sync + std::fmt::Debug + 'static {
+    type Gpu: Gpu<Stream = Self>;
+}
+
+/// As [`GpuDevice`], for device memory.
+pub trait GpuBuffer: Send + Sync + std::fmt::Debug + 'static {
+    type Gpu: Gpu<DeviceBuffer = Self>;
+}
+
+impl GpuDevice for ares_cuda::Device {
+    type Gpu = Cuda;
+}
+
+impl GpuDevice for ares_vulkan::Device {
+    type Gpu = Vulkan;
+}
+
+impl GpuStream for ares_cuda::Stream {
+    type Gpu = Cuda;
+}
+
+impl GpuStream for ares_vulkan::Stream {
+    type Gpu = Vulkan;
+}
+
+impl GpuBuffer for ares_cuda::DeviceBuffer {
+    type Gpu = Cuda;
+}
+
+impl GpuBuffer for ares_vulkan::DeviceBuffer {
+    type Gpu = Vulkan;
+}
+
+/// A device as its backend's type: the same reference, for code generic over the backend
+/// that was given a device generic over its type ([`GpuDevice`]).
+pub fn device_of<D: GpuDevice>(device: &D) -> &<D::Gpu as Gpu>::Device {
+    device
+}
+
+/// As [`device_of`], for a stream.
+pub fn stream_of<S: GpuStream>(stream: &S) -> &<S::Gpu as Gpu>::Stream {
+    stream
+}
+
+/// As [`device_of`], for device memory.
+pub fn buffer_of<T: GpuBuffer>(buffer: &T) -> &<T::Gpu as Gpu>::DeviceBuffer {
+    buffer
 }
 
 /// An opened device.
@@ -90,6 +241,15 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     fn synchronize(&self) -> Result<()>;
     /// Bytes of device memory free and in total.
     fn mem_info(&self) -> Result<(u64, u64)>;
+    /// What the engine may take of the device now: its free memory, less a reserve or under a
+    /// cap where the server set one (`ares_cuda::Device::room`; on Vulkan the free memory, as
+    /// `VK_EXT_memory_budget` reports it).
+    fn room(&self) -> Result<u64>;
+    /// The device for the books of page-locked host memory.
+    fn host(&self) -> HostDevice;
+    /// The bytes of the device's last-level cache as the driver reports it; 0 where it does
+    /// not (Vulkan).
+    fn l2_cache_bytes(&self) -> u32;
 }
 
 /// Ordered work on a device.
@@ -121,6 +281,13 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     ///
     /// As `ares_cuda::Stream::copy`.
     unsafe fn copy(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+    /// A copy between any two addresses the device reaches: its memory, or page-locked host
+    /// memory mapped for it (`HostRegistration::mapped`).
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Stream::copy_any`.
+    unsafe fn copy_any(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     /// Fills `len` bytes at `dst` with `value` (Vulkan: 4-byte aligned, whole words).
     ///
     /// # Safety

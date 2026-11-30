@@ -32,6 +32,22 @@ impl Gpu for Vulkan {
     type SamplerKernels = ares_vulkan::SamplerKernels;
     type SamplePlan = ares_vulkan::SamplePlan;
     type LayoutTable = ares_vulkan::LayoutTable;
+    type Mesh = ares_vulkan::Mesh;
+    type Lane = ares_vulkan::Lane;
+    type Parcel = ares_vulkan::Parcel;
+    type DflashKernels = NoDflash;
+
+    fn cuda_stream(_stream: &ares_vulkan::Stream) -> Option<&ares_cuda::Stream> {
+        None
+    }
+
+    fn cuda_device(_device: &ares_vulkan::Device) -> Option<&ares_cuda::Device> {
+        None
+    }
+
+    fn cuda_kernels(_kernels: &ares_vulkan::Kernels) -> Option<&ares_cuda::Kernels> {
+        None
+    }
 }
 
 /// An address of the Vulkan layer for one of the facade.
@@ -60,6 +76,20 @@ impl crate::Device<Vulkan> for ares_vulkan::Device {
     fn mem_info(&self) -> Result<(u64, u64)> {
         let info = ares_vulkan::Device::mem_info(self)?;
         Ok((info.free, info.total))
+    }
+
+    /// The free memory as the driver's budget reports it: the server's reserve and cap of
+    /// VRAM (`ares_cuda::vram`) count CUDA devices only so far.
+    fn room(&self) -> Result<u64> {
+        Ok(ares_vulkan::Device::mem_info(self)?.free)
+    }
+
+    fn host(&self) -> crate::HostDevice {
+        crate::HostDevice::Vulkan(self.clone())
+    }
+
+    fn l2_cache_bytes(&self) -> u32 {
+        0
     }
 }
 
@@ -102,6 +132,13 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
     unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe { ares_vulkan::Stream::fill(self, vk(dst), value, len) }?)
+    }
+
+    /// Host memory mapped for a Vulkan device is a buffer of the device (an import), at an
+    /// address of its own: the copy between any two such addresses is the plain copy.
+    unsafe fn copy_any(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy(self, vk(dst), vk(src), len) }?)
     }
 }
 
@@ -633,6 +670,12 @@ fn vk_merge_norm(n: MergeNorm) -> Result<ares_vulkan::MergeNorm> {
 }
 
 impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
+    /// Vulkan's fused f16 kernels compute a row twice instead of keeping it in registers, so
+    /// they take any number of heads and any width (their widths and multiples are checked at
+    /// the launch).
+    const GATED_NORM_F16_MAX_HEADS: u32 = u32::MAX;
+    const SWIGLU_F16_MAX_WIDTH: u32 = u32::MAX;
+
     fn load(kernels: &ares_vulkan::Kernels) -> Result<Self> {
         Ok(ares_vulkan::LayerKernels::load(kernels)?)
     }
@@ -1330,6 +1373,10 @@ impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
 }
 
 impl crate::PlanConfig for ares_vulkan::PlanConfig {
+    fn target_blocks(&self) -> u32 {
+        self.target_blocks
+    }
+
     fn state_slots_bound(
         &self,
         kv_heads: u32,
@@ -1460,6 +1507,10 @@ fn sample_batch(b: &SampleBatch) -> ares_vulkan::SampleBatch {
 impl crate::SamplePlan for ares_vulkan::SamplePlan {
     fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
         ares_vulkan::SamplePlan::of(rows)
+    }
+
+    fn logprobs(&self) -> bool {
+        ares_vulkan::SamplePlan::logprobs(self)
     }
 }
 
@@ -1843,5 +1894,262 @@ mod tests {
         }
         assert!(no_far_pool(DevicePtr::NULL).is_ok());
         assert!(no_far_pool(at(0x1000)).unwrap_err().to_string().contains("far pool"));
+    }
+}
+
+/// What a device of a Vulkan mesh refuses: the parts of CUDA's mesh that are not built here.
+fn not_built(mesh: &ares_vulkan::Mesh, what: &str) -> crate::Error {
+    let device = mesh.devices().next().map_or_else(String::new, |d| d.info().name.clone());
+    ares_vulkan::Error::Unsupported { device, reason: format!("{what} is not built on Vulkan") }
+        .into()
+}
+
+impl crate::Mesh<Vulkan> for ares_vulkan::Mesh {
+    fn new(devices: &[ares_vulkan::Device], max_values: u32) -> Result<Self> {
+        Ok(ares_vulkan::Mesh::new(devices, max_values)?)
+    }
+
+    fn with_slots(self, _slots: u32, _slot_bytes: u64) -> Result<Self> {
+        Err(not_built(
+            &self,
+            "the slots of a mesh, which a model's own merge reads its peers from,",
+        ))
+    }
+
+    /// No kernel of a Vulkan mesh waits on the device for a peer's flag.
+    fn release_waiters(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn release_waiters_until_idle(
+        &self,
+        stream: &Stream,
+        patience: std::time::Duration,
+    ) -> Result<bool> {
+        let until = std::time::Instant::now() + patience;
+        loop {
+            if ares_vulkan::Stream::is_idle(stream)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    unsafe fn sum_f32(&self, streams: &[&Stream], partials: &[DevicePtr], n: u32) -> Result<()> {
+        if partials.len() > ares_vulkan::MAX_DEVICES {
+            return Err(not_built(self, "a sum over more devices than a mesh holds"));
+        }
+        let mut at = [ares_vulkan::DevicePtr::from_raw(0); ares_vulkan::MAX_DEVICES];
+        for (to, from) in at.iter_mut().zip(partials) {
+            *to = vk(*from);
+        }
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_vulkan::Mesh::sum_f32(self, streams, &at[..partials.len()], n) }?)
+    }
+
+    fn push_bytes(&self) -> u64 {
+        0
+    }
+
+    fn push(&self, _rank: usize) -> Option<PushSlot> {
+        None
+    }
+
+    fn slots(&self) -> u32 {
+        0
+    }
+
+    fn slot_bytes(&self) -> u64 {
+        0
+    }
+
+    fn outbox(&self, _rank: usize, _stream: &Stream, _slot: u32) -> Result<DevicePtr> {
+        Err(not_built(self, "the slots of a mesh"))
+    }
+
+    unsafe fn post(&self, _rank: usize, _stream: &Stream, _slot: u32, _bytes: u64) -> Result<()> {
+        Err(not_built(self, "the slots of a mesh"))
+    }
+
+    unsafe fn arrive(&self, _rank: usize, _stream: &Stream, _slot: u32) -> Result<DevicePtr> {
+        Err(not_built(self, "the slots of a mesh"))
+    }
+
+    fn consumed(&self, _rank: usize, _stream: &Stream, _slot: u32) -> Result<()> {
+        Err(not_built(self, "the slots of a mesh"))
+    }
+}
+
+impl crate::Lane<Vulkan> for ares_vulkan::Lane {
+    fn new(
+        mesh: &ares_vulkan::Mesh,
+        from: usize,
+        to: usize,
+        slots: u32,
+        max_values: u32,
+    ) -> Result<Self> {
+        Ok(ares_vulkan::Lane::new(mesh, from, to, slots, max_values)?)
+    }
+
+    unsafe fn send_f32(
+        &self,
+        sender: &Stream,
+        src: DevicePtr,
+        n: u32,
+    ) -> Result<ares_vulkan::Parcel> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_vulkan::Lane::send_f32(self, sender, vk(src), n) }?)
+    }
+
+    unsafe fn receive(&self, receiver: &Stream, parcel: &ares_vulkan::Parcel) -> Result<DevicePtr> {
+        // SAFETY: as above.
+        Ok(ptr(unsafe { ares_vulkan::Lane::receive(self, receiver, parcel) }?))
+    }
+
+    fn release(&self, receiver: &Stream, parcel: ares_vulkan::Parcel) -> Result<()> {
+        Ok(ares_vulkan::Lane::release(self, receiver, parcel)?)
+    }
+}
+
+/// The DFlash drafter's kernels on Vulkan: not built. [`crate::DflashKernels::load`] refuses
+/// every device by name, so no value of this type exists.
+#[derive(Clone, Debug)]
+pub enum NoDflash {}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::DflashKernels<Vulkan> for NoDflash {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Err(ares_vulkan::Error::Unsupported {
+            device: device.info().name.clone(),
+            reason: "the DFlash drafter's kernels are not built on Vulkan".into(),
+        }
+        .into())
+    }
+
+    unsafe fn tap(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u64,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn conv(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn head_norm_rope(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: Option<DevicePtr>,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: f32,
+        _: f32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn ring_write(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: &crate::Ring,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn attend(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: &crate::Ring,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn swiglu(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn top(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn select(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: &crate::Selector,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
     }
 }
