@@ -788,7 +788,12 @@ fn log_taken(
         tracing::info!(
             "device {}: {}",
             h.device.ordinal(),
-            products_line(layouts.full_rate, &layouts.paths, &layouts.layout_tables)
+            products_line(
+                layouts.full_rate,
+                h.device.nvidia(),
+                &layouts.paths,
+                &layouts.layout_tables
+            )
         );
     }
     Ok(())

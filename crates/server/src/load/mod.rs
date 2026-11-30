@@ -160,6 +160,13 @@ impl std::fmt::Debug for Loaded {
     }
 }
 
+/// The devices of `held` the watch over the devices' memory holds while the model is served, and
+/// releases at its unload: the CUDA devices, since it reads NVML and counts them by their CUDA
+/// ordinal (a Vulkan device's index would hit a CUDA device's count).
+fn watched(held: &[Held]) -> impl Iterator<Item = &Held> {
+    held.iter().filter(|h| h.device.cuda().is_some())
+}
+
 impl Loaded {
     pub(crate) fn new(runtime: Runtime, name: String, held: Vec<Held>, ram: u64) -> Self {
         let free_loaded =
@@ -169,8 +176,7 @@ impl Loaded {
         // the memory, and the log says when nothing can.
         let watch = ares_runtime::vram::VramWatch::system();
         watch.on_log(Arc::new(|line| tracing::warn!("{line}")));
-        // The watch reads NVML, which knows the CUDA devices.
-        for h in held.iter().filter(|h| h.device.cuda().is_some()) {
+        for h in watched(&held) {
             watch.hold(h.device.info());
         }
         Self { runtime: Arc::new(runtime), name, held, ram, free_loaded }
@@ -256,7 +262,7 @@ impl Loaded {
             }
         }
         let watch = ares_runtime::vram::VramWatch::system();
-        for h in &held {
+        for h in watched(&held) {
             watch.release(h.device.ordinal());
         }
         // These handles go last; a device no other model is on closes with

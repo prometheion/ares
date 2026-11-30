@@ -58,6 +58,15 @@ impl Opened {
         }
     }
 
+    /// Whether the device is an NVIDIA GPU: every CUDA device, and a Vulkan device of that
+    /// vendor (PCI vendor id 0x10de).
+    pub(crate) fn nvidia(&self) -> bool {
+        match self {
+            Opened::Cuda(_) => true,
+            Opened::Vulkan(device, _) => device.info().vendor_id == 0x10de,
+        }
+    }
+
     /// The CUDA device, for what runs on CUDA only; `None` on Vulkan.
     pub(crate) fn cuda(&self) -> Option<&Device> {
         match self {
@@ -104,22 +113,106 @@ pub(crate) struct Held {
     pub(crate) own: Option<u64>,
 }
 
-/// The backend a load runs on: the one the operator named, else CUDA where its driver reports
-/// a device of a class this build runs, else Vulkan (every other GPU runs through it).
-pub(crate) fn backend(options: &LoadOptions) -> Backend {
+/// The backend a load runs on ([`default_backend`] unless the operator named one), said in the
+/// log with the reason.
+pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
     if let Some(backend) = options.backend {
-        return backend;
+        tracing::info!("backend: {}, as --backend names", backend_name(backend));
+        return Ok(backend);
     }
-    let runs_cuda =
-        ares_cuda::devices().is_ok_and(|known| known.iter().any(|info| info.check_class().is_ok()));
-    if runs_cuda { Backend::Cuda } else { Backend::Vulkan }
+    let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
+    let (backend, why) = default_backend(ares_cuda::devices(), library_named).map_err(refuse)?;
+    tracing::info!("backend: {}, since {why}", backend_name(backend));
+    Ok(backend)
+}
+
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "CUDA",
+        Backend::Vulkan => "Vulkan",
+    }
+}
+
+/// The backend of a load the operator named none for, from what the CUDA driver reported, and
+/// why. CUDA where the driver reports a device of a class this build runs. Vulkan, which runs
+/// every other GPU, where there is no CUDA driver (no library, and [`ares_cuda::LIBRARY_ENV`]
+/// names none), no CUDA device, or none of a class this build runs (a build without the CUDA
+/// toolkit runs none). Any other failure of the driver refuses the load with its error: a CUDA
+/// driver that is there and fails (cuInit, a library that does not match the kernel module, a
+/// named library that does not load) is not turned into the slower backend in silence.
+fn default_backend(
+    cuda: ares_cuda::Result<Vec<DeviceInfo>>,
+    library_named: bool,
+) -> Result<(Backend, String), String> {
+    /// The driver's code for "no CUDA-capable device is detected".
+    const NO_DEVICE: i32 = 100;
+    match cuda {
+        Ok(known) if known.is_empty() => {
+            Ok((Backend::Vulkan, "the CUDA driver reports no device".to_owned()))
+        }
+        Ok(known) => {
+            if known.iter().any(|info| info.check_class().is_ok()) {
+                return Ok((
+                    Backend::Cuda,
+                    "the CUDA driver reports a device of a class this build runs".to_owned(),
+                ));
+            }
+            let why = if ares_cuda::BUILT_CLASSES.is_empty() {
+                "this build has no CUDA kernels (built without the CUDA toolkit)".to_owned()
+            } else {
+                format!(
+                    "the CUDA driver reports no device of a class this build runs: {}",
+                    join(
+                        known.iter().map(|info| format!(
+                            "device {} ({}, compute capability {}.{})",
+                            info.ordinal,
+                            info.name,
+                            info.compute_capability.0,
+                            info.compute_capability.1
+                        )),
+                        ", "
+                    )
+                )
+            };
+            Ok((Backend::Vulkan, why))
+        }
+        Err(error @ ares_cuda::Error::LibraryNotFound(_)) if !library_named => {
+            Ok((Backend::Vulkan, format!("there is no CUDA driver ({error})")))
+        }
+        Err(error) if error.code() == Some(NO_DEVICE) => {
+            Ok((Backend::Vulkan, format!("the CUDA driver reports no device ({error})")))
+        }
+        Err(error) => Err(format!(
+            "the CUDA driver failed: {error}{}. The load does not fall back to Vulkan by itself: \
+             mend the driver, or name --backend vulkan to run the GPUs through Vulkan",
+            if library_named {
+                format!(
+                    " ({} names the library: {})",
+                    ares_cuda::LIBRARY_ENV,
+                    std::env::var_os(ares_cuda::LIBRARY_ENV)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            } else {
+                String::new()
+            }
+        )),
+    }
 }
 
 /// Opens the devices the operator named, or all the driver reports, on the backend of the load
-/// ([`backend`]), and says in the log what each is and which backend runs it. A CUDA device of a
-/// class this build does not run ([`runnable`]) is skipped.
+/// ([`backend`]), and says in the log what each is and which backend runs it. A device the
+/// backend cannot run is skipped ([`runnable`], [`hold_vulkan_devices`]).
 pub(crate) fn hold_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    match backend(options) {
+    hold_devices_on(options, backend(options)?)
+}
+
+/// [`hold_devices`] on `backend`, which the caller took from [`backend`].
+pub(crate) fn hold_devices_on(
+    options: &LoadOptions,
+    backend: Backend,
+) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
+    match backend {
         Backend::Cuda => hold_cuda_devices(options),
         Backend::Vulkan => hold_vulkan_devices(options),
     }
@@ -150,7 +243,57 @@ fn named(options: &LoadOptions, known: &[u32]) -> Result<Vec<u32>, LoadError> {
     Ok(ordinals)
 }
 
-/// [`hold_devices`] on Vulkan: the devices the loader reports, by its index.
+/// The devices of `ordinals` (all in `known`) a load without `--devices` takes on Vulkan: the
+/// discrete GPUs when there is one, since an integrated GPU next to it (the one in most desktop
+/// processors) shares the system's memory and is slower; every device when there is none, or
+/// when the operator named them. The others are said in the log.
+fn preferred(known: &[ares_vulkan::DeviceInfo], ordinals: &[u32], named: bool) -> Vec<u32> {
+    let discrete = |ordinal: &u32| {
+        known.iter().any(|info| {
+            info.ordinal == *ordinal && info.device_type == ares_vulkan::DeviceType::Discrete
+        })
+    };
+    if named || !ordinals.iter().any(discrete) {
+        return ordinals.to_vec();
+    }
+    for ordinal in ordinals.iter().filter(|o| !discrete(o)) {
+        let info = known.iter().find(|info| info.ordinal == *ordinal).expect("a known device");
+        tracing::info!(
+            "skipped: Vulkan device {ordinal} ({}, {:?}): a discrete GPU is there; --devices \
+             names it to use it",
+            info.name,
+            info.device_type
+        );
+    }
+    ordinals.iter().copied().filter(discrete).collect()
+}
+
+/// What of `tried` (a device each, or why it cannot run the model) the load keeps: those that
+/// can, the others skipped with a log line while one remains; when none remains, the load is
+/// refused with the reason of each.
+fn survivors<T>(tried: Vec<Result<T, String>>) -> Result<Vec<T>, LoadError> {
+    let mut runs = Vec::new();
+    let mut refused = Vec::new();
+    for outcome in tried {
+        match outcome {
+            Ok(device) => runs.push(device),
+            Err(reason) => refused.push(reason),
+        }
+    }
+    if runs.is_empty() {
+        return Err(refuse(refused.join("\n")));
+    }
+    for reason in &refused {
+        tracing::warn!("skipped: {reason}");
+    }
+    Ok(runs)
+}
+
+/// [`hold_devices`] on Vulkan: the devices the loader reports, by its index. Without
+/// `--devices`, the discrete GPUs when there is one ([`preferred`]). A device that cannot open
+/// (below Vulkan 1.2) or cannot load the attention kernels (what the weight kernels need: the
+/// integer dot product, 8- and 16-bit storage, subgroups of 32 or 64) is skipped with the reason
+/// while another remains, as a CUDA device of an untested class is ([`runnable`]).
 fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
     if super::vram::capped() {
         return Err(refuse(
@@ -164,14 +307,26 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     }
     tracing::info!("Vulkan: {} device(s); the devices run through the Vulkan backend", known.len());
     let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
+    let ordinals = preferred(&known, &ordinals, options.devices.is_some());
+    // What the attention's planner aims for on a device is measured when its kernels load
+    // (Vulkan reports no count of multiprocessors): the plan reads it as CUDA's
+    // multiprocessors, which its planner aims three blocks at.
+    let open = |ordinal: u32| -> ares_vulkan::Result<(ares_vulkan::Device, u32)> {
+        let device = ares_vulkan::Device::open(ordinal)?;
+        let attention = ares_vulkan::AttentionKernels::load(&device)?;
+        Ok((device, attention.plan_config().target_blocks))
+    };
+    let opened = survivors(
+        ordinals
+            .iter()
+            .map(|&ordinal| {
+                open(ordinal).map_err(|error| format!("Vulkan device {ordinal}: {error}"))
+            })
+            .collect(),
+    )?;
+    let ordinals = opened.iter().map(|(device, _)| device.info().ordinal).collect();
     let mut held = Vec::new();
-    for ordinal in &ordinals {
-        let device = ares_vulkan::Device::open(*ordinal).map_err(ares_gpu::Error::from)?;
-        // What the attention's planner aims for on this device is measured when its kernels
-        // load (Vulkan reports no count of multiprocessors): the plan reads it as CUDA's
-        // multiprocessors, which its planner aims three blocks at.
-        let attention =
-            ares_vulkan::AttentionKernels::load(&device).map_err(ares_gpu::Error::from)?;
+    for (device, target_blocks) in opened {
         let info = device.info();
         let facts = DeviceInfo {
             ordinal: info.ordinal,
@@ -182,7 +337,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             pci: info.pci.map_or(ares_cuda::PciAddress { domain: 0, bus: 0, device: 0 }, |p| {
                 ares_cuda::PciAddress { domain: p.domain, bus: p.bus, device: p.device }
             }),
-            multiprocessors: attention.plan_config().target_blocks.div_ceil(3).max(1),
+            multiprocessors: target_blocks.div_ceil(3).max(1),
             memory_bus_width_bits: 0,
             memory_clock_khz: 0,
             max_shared_per_block_optin: 0,
@@ -236,22 +391,16 @@ fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), Loa
 /// on. A device of another class is skipped with a log line while others remain;
 /// when none remains, the load is refused with the reason of each.
 fn runnable(known: &[DeviceInfo], ordinals: &[u32]) -> Result<Vec<u32>, LoadError> {
-    let mut runs = Vec::new();
-    let mut refused = Vec::new();
-    for ordinal in ordinals {
-        let info = known.iter().find(|info| info.ordinal == *ordinal).expect("a known device");
-        match info.check_class() {
-            Ok(()) => runs.push(*ordinal),
-            Err(error) => refused.push(error.to_string()),
-        }
-    }
-    if runs.is_empty() {
-        return Err(refuse(refused.join("\n")));
-    }
-    for reason in &refused {
-        tracing::warn!("skipped: {reason}");
-    }
-    Ok(runs)
+    survivors(
+        ordinals
+            .iter()
+            .map(|ordinal| {
+                let info =
+                    known.iter().find(|info| info.ordinal == *ordinal).expect("a known device");
+                info.check_class().map(|()| *ordinal).map_err(|error| error.to_string())
+            })
+            .collect(),
+    )
 }
 
 /// The device the image tower runs on: in the RAM home, where every new image
@@ -398,11 +547,8 @@ pub(crate) fn multiprocessors_of(held: &[Held]) -> Vec<u32> {
 mod tests {
     use super::*;
 
-    /// A device of a class this build does not run is skipped while another
-    /// remains and refused when none does, for every device and for `--devices`.
-    #[test]
-    fn devices_of_a_class_this_build_does_not_run_are_skipped() {
-        let card = |ordinal, compute_capability| DeviceInfo {
+    fn cuda_card(ordinal: u32, compute_capability: (u32, u32)) -> DeviceInfo {
+        DeviceInfo {
             ordinal,
             name: format!("Card {ordinal}"),
             uuid: [0; 16],
@@ -414,10 +560,107 @@ mod tests {
             memory_clock_khz: 7_501_000,
             max_shared_per_block_optin: 101_376,
             l2_cache_bytes: 3 << 20,
+        }
+    }
+
+    /// Without `--backend`: CUDA where its driver reports a device this build runs; Vulkan
+    /// where there is no CUDA driver, no device or none this build runs, with the reason; a
+    /// CUDA driver that is there and fails refuses the load with its error.
+    #[test]
+    fn the_default_backend_says_why_and_does_not_hide_a_failing_cuda_driver() {
+        let driver_error = |code: i32, name: &str| ares_cuda::Error::Driver {
+            call: "cuInit",
+            code,
+            name: name.to_owned(),
+            description: "a description".to_owned(),
         };
+        // No library and none named: a machine without the NVIDIA driver.
+        let missing = || ares_cuda::Error::LibraryNotFound("libcuda.so.1: not found".to_owned());
+        let (backend, why) = default_backend(Err(missing()), false).unwrap();
+        assert_eq!(backend, Backend::Vulkan);
+        assert!(why.starts_with("there is no CUDA driver"), "{why}");
+        // A library ARES_LIBCUDA names that does not load is the operator's to mend.
+        let refused = default_backend(Err(missing()), true).unwrap_err();
+        assert!(refused.starts_with("the CUDA driver failed: "), "{refused}");
+        assert!(refused.contains(ares_cuda::LIBRARY_ENV), "{refused}");
+        assert!(refused.contains("--backend vulkan"), "{refused}");
+        // cuInit: no device is Vulkan's; a library that does not match the module is refused.
+        let (backend, why) =
+            default_backend(Err(driver_error(100, "CUDA_ERROR_NO_DEVICE")), false).unwrap();
+        assert_eq!(backend, Backend::Vulkan);
+        assert!(why.contains("CUDA_ERROR_NO_DEVICE"), "{why}");
+        let mismatch = driver_error(803, "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH");
+        let refused = default_backend(Err(mismatch), false).unwrap_err();
+        assert!(refused.contains("CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"), "{refused}");
+        assert!(refused.contains("does not fall back to Vulkan"), "{refused}");
+        let old = ares_cuda::Error::MissingSymbol("cuMemMap");
+        let refused = default_backend(Err(old), false).unwrap_err();
+        assert!(refused.contains("cuMemMap"), "{refused}");
+        // The devices the driver reports.
+        let (backend, why) = default_backend(Ok(Vec::new()), false).unwrap();
+        assert_eq!((backend, why.as_str()), (Backend::Vulkan, "the CUDA driver reports no device"));
+        let (backend, why) = default_backend(Ok(vec![cuda_card(0, (7, 5))]), false).unwrap();
+        assert_eq!(backend, Backend::Vulkan);
+        if ares_cuda::BUILT_CLASSES.is_empty() {
+            assert!(why.contains("without the CUDA toolkit"), "{why}");
+        } else {
+            assert!(why.contains("device 0 (Card 0, compute capability 7.5)"), "{why}");
+            let runs = ares_cuda::BUILT_CLASSES[0];
+            let both = vec![cuda_card(0, (7, 5)), cuda_card(1, runs)];
+            assert_eq!(default_backend(Ok(both), true).unwrap().0, Backend::Cuda);
+        }
+    }
+
+    fn vulkan_card(ordinal: u32, device_type: ares_vulkan::DeviceType) -> ares_vulkan::DeviceInfo {
+        ares_vulkan::DeviceInfo {
+            ordinal,
+            name: format!("GPU {ordinal}"),
+            vendor_id: 0x1002,
+            device_id: 0,
+            device_type,
+            api_version: (1, 3, 0),
+            driver_version: 0,
+            total_memory: 16 << 30,
+            pci: None,
+            uuid: [0; 16],
+            subgroup_size: 64,
+            cooperative_matrix: Vec::new(),
+            integer_dot_product: true,
+        }
+    }
+
+    /// Without `--devices`, an integrated or virtual GPU next to a discrete one is left out;
+    /// with no discrete one, or named, it is taken.
+    #[test]
+    fn a_vulkan_load_prefers_the_discrete_gpus() {
+        use ares_vulkan::DeviceType::{Discrete, Integrated, Virtual};
+        let known = [vulkan_card(0, Integrated), vulkan_card(1, Discrete), vulkan_card(2, Virtual)];
+        assert_eq!(preferred(&known, &[0, 1, 2], false), [1]);
+        assert_eq!(preferred(&known, &[0, 1, 2], true), [0, 1, 2]);
+        assert_eq!(preferred(&known, &[0, 2], false), [0, 2]);
+        let two = [vulkan_card(0, Discrete), vulkan_card(1, Integrated), vulkan_card(2, Discrete)];
+        assert_eq!(preferred(&two, &[0, 1, 2], false), [0, 2]);
+    }
+
+    /// A device that cannot run the model is skipped while another remains, and the load is
+    /// refused with every reason when none does.
+    #[test]
+    fn devices_that_cannot_run_are_skipped_while_one_remains() {
+        let tried = vec![Err("device 0: no".to_owned()), Ok(1), Ok(2)];
+        assert_eq!(survivors(tried).unwrap(), [1, 2]);
+        let tried: Vec<Result<u32, String>> =
+            vec![Err("device 0: no".to_owned()), Err("device 1: neither".to_owned())];
+        assert_eq!(survivors(tried).unwrap_err().to_string(), "device 0: no\ndevice 1: neither");
+    }
+
+    /// A device of a class this build does not run is skipped while another
+    /// remains and refused when none does, for every device and for `--devices`.
+    #[test]
+    fn devices_of_a_class_this_build_does_not_run_are_skipped() {
         // No build has code for 7.5 or 6.1: `build.rs` builds nothing below 8.0.
         let runs = ares_cuda::BUILT_CLASSES[0];
-        let known = [card(0, (7, 5)), card(1, runs), card(2, (6, 1)), card(3, runs)];
+        let known =
+            [cuda_card(0, (7, 5)), cuda_card(1, runs), cuda_card(2, (6, 1)), cuda_card(3, runs)];
         assert_eq!(runnable(&known, &[0, 1, 2, 3]).unwrap(), [1, 3]);
         assert_eq!(runnable(&known, &[2, 3]).unwrap(), [3]);
         assert_eq!(runnable(&known, &[1]).unwrap(), [1]);

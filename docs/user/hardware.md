@@ -19,9 +19,19 @@ A device of another class is refused when it is opened: the server skips it and
 logs why, and the load fails only when no device is left. Code for 8.6 does not
 run an 8.7 device. Every other GPU runs through the Vulkan backend (`--backend`,
 [options.md](options.md)): the 27B and the smaller `qwen35` models on one device, without
-the image tower so far; Flash-Next does not run there yet. The server takes Vulkan
-when the CUDA driver reports no device of a class this build runs. A build without the
-CUDA toolkit (no `nvcc`) runs on Vulkan only and refuses every CUDA device.
+the image tower so far; Flash-Next does not run there yet. Without `--backend` the server
+takes CUDA when its driver reports a device of a class this build runs, and Vulkan when
+there is no CUDA driver, no CUDA device or none of such a class; the log says which and why.
+A CUDA driver that is there but fails (cuInit, a library that does not match the kernel
+module, a library `ARES_LIBCUDA` names that does not load) refuses the load with its error
+instead: `--backend vulkan` takes Vulkan on purpose. A build without the CUDA toolkit (no
+`nvcc`) runs on Vulkan only and refuses every CUDA device.
+
+On Vulkan, a load without `--devices` takes the discrete GPUs when there is one, and leaves
+an integrated GPU next to it (the one in most desktop processors) out, with a log line. A
+Vulkan device that cannot run the model (below Vulkan 1.2, or without what the weight
+kernels need: the integer dot product, 8- and 16-bit storage, subgroups of 32 or 64) is
+skipped and logged as a CUDA device of another class is.
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
 for one RTX 40 card. The default is the tested classes, `86,89`. A class that is
