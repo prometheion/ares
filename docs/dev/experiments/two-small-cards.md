@@ -531,6 +531,25 @@ With the fix (346443a7, release build), each start loaded:
 Single starts in a row, the tiers cold, r12 to r14 beside other work: no speed claim. The
 alternating comparisons are owed.
 
+Does the rule slow a pass where peer access works? On the split by layers main's pass did not run
+at all, so the check is the tensor split (both devices on every layer, the patched driver), main
+against the fix in turn, `--devices 0,1 --split tensor --kv q8 --ram 16G`, a prompt of 17 761
+tokens read alone (one pass), each start from an empty cache directory, alone on the machine
+(`quiet.sh exclusive`):
+
+| Start | Build | Load at start | Ready | Warm-up pass | Prompt | Decode, 60 tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | main 192928b8 | 5.83 | 140.9 s | 117.1 s | 394.6 tokens/s | 16.0 |
+| 2 | fix 346443a7 | 2.69 | 110.6 s | 87.7 s | 471.2 tokens/s | 14.9 |
+| 3 | main 192928b8 | 2.33 | 146.5 s | 123.6 s | 361.5 tokens/s | 15.5 |
+| 4 | fix 346443a7 | 2.93 | 123.8 s | 100.9 s | 461.7 tokens/s | 15.4 |
+
+The prompt +17 to +30 % and the warm-up 15 to 29 % shorter with the rule, probably because
+the two devices of every layer took the store from each other too. Decode within 4 % over 60
+tokens, too few to say; an A/B of decode is owed. The tensor split's warm-up pass (564 rows)
+took 88 to 124 s against 22 to 24 s on the split by layers, both from cold tiers: not looked
+into.
+
 ## Proposals (not built)
 
 Ranked by what they would give the colleague's setup:
