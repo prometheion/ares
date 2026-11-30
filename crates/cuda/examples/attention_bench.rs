@@ -10,15 +10,13 @@
 //! when the pools allow it). The bytes of K and V read per second are the bytes
 //! the blocks load, per item, against the memory bandwidth of the card.
 //!
-//! Draft windows (`--windows 9,12,16`): a window of that many rows of one sequence planned
-//! as the rows alone (`Planner::window`) at the end of each `--hist`, with wide windows off
-//! and on in turn (`PlanConfig::wide_windows`: two items of the 48 shape against one of the
-//! paired shape), `--rounds` times each.
+//! Draft windows (`--windows 1,8,16`): a window of that many rows of one sequence planned
+//! as the rows alone (`Planner::window`) at the end of each `--hist`.
 //!
 //! ```sh
 //! cargo run --release -p ares-cuda --example attention_bench -- \
 //!     [--pairs q8/q8,f16/f16] [--hist 4096,32768,262144] [--rows 1,4,8] [--seqs 1,4] \
-//!     [--prompt 1024,2048] [--windows 9,12,16 [--rounds 3]] [--device N] [--iters N] \
+//!     [--prompt 1024,2048] [--windows 1,8,16] [--device N] [--iters N] \
 //!     [--kv 4] [--g 6] [--heads N]
 //! ```
 //!
@@ -28,7 +26,7 @@ use std::time::Instant;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    Event, PlanConfig, Planner, Result, Stream, Wait, devices,
+    Event, Planner, Result, Stream, Wait, devices,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -246,8 +244,8 @@ struct Timing {
 enum Rows {
     /// As the rows of a prompt or of sequences without drafts (`Planner::dense`).
     Dense,
-    /// As the rows of a draft window (`Planner::window`), with wide windows or without.
-    Window { wide: bool },
+    /// As the rows of a draft window (`Planner::window`).
+    Window,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,12 +268,8 @@ fn time_step(
     let q: Vec<f32> = (0..n_rows * q_total * D).map(|_| rng.normal()).collect();
     let q_dev = upload(device, &f32_bytes(&q))?;
     let out = DeviceBuffer::new(device, (n_rows * q_total * D * 4) as u64)?;
-    let config = PlanConfig {
-        wide_windows: matches!(how, Rows::Window { wide: true }),
-        ..kernels.plan_config()
-    };
-    let mut planner = Planner::new(*geo, config, n_rows as u32);
-    if let Rows::Window { .. } = how {
+    let mut planner = Planner::new(*geo, kernels.plan_config(), n_rows as u32);
+    if let Rows::Window = how {
         for (s, &(off, len)) in setup.seqs.iter().enumerate() {
             let entries = &setup.table[off as usize..off as usize + len.div_ceil(TILE)];
             let (first, pos0) = ((s * rows) as u32, (len - rows) as u32);
@@ -364,11 +358,10 @@ fn main() -> Result<()> {
         .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_default();
     let step: usize = arg("--step").map_or(256, |x| x.parse().unwrap());
-    // `--windows R,..`: draft windows of R rows, with wide windows off and on in turn.
+    // `--windows R,..`: draft windows of R rows.
     let windows: Vec<usize> = arg("--windows")
         .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_default();
-    let rounds: usize = arg("--rounds").map_or(3, |x| x.parse().unwrap());
     // `--kv N --g M`: the model's KV heads (4) and query heads per KV head (6), the 27B's;
     // Flash-Next has 2 of 12.
     let kv_total: usize = arg("--kv").map_or(4, |x| x.parse().unwrap());
@@ -438,32 +431,26 @@ fn main() -> Result<()> {
                         t0.elapsed().as_secs_f64()
                     );
                     for &r in &windows {
-                        // The same window with wide windows off and on in turn.
-                        for _ in 0..rounds {
-                            for wide in [false, true] {
-                                let t = time_step(
-                                    &device,
-                                    &kernels,
-                                    &stream,
-                                    &setup,
-                                    r,
-                                    1,
-                                    iters,
-                                    Rows::Window { wide },
-                                )?;
-                                println!(
-                                    "| window{} | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
-                                    if wide { ", wide" } else { "" },
-                                    name(k),
-                                    name(v),
-                                    t.pieces,
-                                    t.us,
-                                    t.us * 16.0 / 1e3,
-                                    t.gbps,
-                                    100.0 * t.gbps / bandwidth
-                                );
-                            }
-                        }
+                        let t = time_step(
+                            &device,
+                            &kernels,
+                            &stream,
+                            &setup,
+                            r,
+                            1,
+                            iters,
+                            Rows::Window,
+                        )?;
+                        println!(
+                            "| window | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
+                            name(k),
+                            name(v),
+                            t.pieces,
+                            t.us,
+                            t.us * 16.0 / 1e3,
+                            t.gbps,
+                            100.0 * t.gbps / bandwidth
+                        );
                     }
                     for &r in &rows {
                         if views > 1 && n_seqs == 1 {

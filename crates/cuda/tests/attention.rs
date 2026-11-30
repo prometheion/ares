@@ -1185,10 +1185,9 @@ fn own_heads(geo: &CacheGeometry, rows: &[f32], n: usize) -> Vec<u32> {
 /// A row of a window planned with [`Planner::window`] has, bit for bit, the
 /// output it has as the only row of a step: for every pair of formats, for
 /// windows of one tile of vectors and of several, for a window that begins a
-/// new entry (where the pieces of a row change), with as few pieces as make a
-/// piece span several entries, and with wide windows (16 of the rows in one item
-/// of the paired shape). Drafts rely on this: what a window holds besides a row
-/// must not change the row.
+/// new entry (where the pieces of a row change), and with as few pieces as
+/// make a piece span several entries. Drafts rely on this: what a window
+/// holds besides a row must not change the row.
 #[test]
 fn a_row_of_a_window_has_the_bits_it_has_alone() {
     let Some(devices) = gpus() else { return };
@@ -1224,10 +1223,6 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
                         for cfg in [
                             PlanConfig::for_multiprocessors(sm),
                             PlanConfig { target_blocks: 8, ..PlanConfig::for_multiprocessors(sm) },
-                            PlanConfig {
-                                wide_windows: true,
-                                ..PlanConfig::for_multiprocessors(sm)
-                            },
                         ] {
                             let q: Vec<f32> =
                                 (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
@@ -1267,10 +1262,9 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
                                     own_heads(&geo, &together[range], 1),
                                     own_heads(&geo, &alone, 1),
                                     "{} {k}/{v} d {d}: row {r} of the {rows} rows at {pos0}, \
-                                     {} blocks, wide windows {}",
+                                     {} blocks",
                                     device.info().name,
-                                    cfg.target_blocks,
-                                    cfg.wide_windows
+                                    cfg.target_blocks
                                 );
                                 compared += 1;
                             }
@@ -1283,25 +1277,20 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
     }
 }
 
-/// The bound of the tests that compare every row of windows and prompt steps of every pair of
-/// formats with the reference (relative to the largest output element of a row and head):
-/// there the tensor-core kernels' error, from their f16 operands, has a tail up to 1.49e-2 at a
-/// head size of 256 (q7/q6, 6 query heads per KV head, a window of 16 rows across the entry at
-/// 1 536 cells, in the wide test's data on the RTX 4070) and 1.2e-2 at 128 (2026-11-30; the
-/// same data gives the same bits on both cards), where the tests of 16 rows a case stay below
-/// 8e-3. The tail reaches this bound: a larger one needs the tail's source found first. That the tail is the data's and not the cut's rests on two
-/// things: the wide windows' rows have the narrow shapes' bits, and a prompt step cut for
-/// seven waves is, on the same data, within [`CUT_BOUND`] of main's cut and has its error
-/// (`a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair`); a diagnosis on
-/// other data (`one_planned_case_from_the_environment`: cuts for 4, 12 and 46 multiprocessors,
-/// windows alone, wide and dense) gave the same error under every plan. This bound does not
-/// catch a missing or doubled cell: one cell of a few thousand moves a row by far less.
+/// The bound of the test that compares the rows of prompt steps of every pair of formats with
+/// the reference (relative to the largest output element of a row and head): there the
+/// tensor-core kernels' error, from their f16 operands, has a tail up to 9e-3 (2026-11-30; on
+/// windows of every pair it reached 1.49e-2 at a head size of 256 and 1.2e-2 at 128, the same
+/// bits on both cards), where the tests of 16 rows a case stay below 8e-3. That the tail is the
+/// data's and not the cut's rests on the same data under two cuts: they are within [`CUT_BOUND`]
+/// of each other and have the same error. This bound does not catch a missing or doubled cell:
+/// one cell of a few thousand moves a row by far less.
 const EVERY_ROW_BOUND: f64 = 1.5e-2;
 
 /// The most two cuts of the same prompt step into pieces may differ (relative to the largest
 /// output element of a row and head of the one): the pieces round their probabilities to f16
-/// against their own running maximum, which moved main's cut and the cut for seven waves up to
-/// 1.9e-3 apart (2026-11-30, both cards); this is twice that. A cut that loses or doubles
+/// against their own running maximum, which moved a cut into one piece a tile and one into three
+/// up to 1.9e-3 apart (2026-11-30, both cards); this is twice that. A cut that loses or doubles
 /// cells shows only where that moves a row by more: a whole piece does, one cell of thousands
 /// does not (nor, in most rows, a chunk of 32), which only the planner's host tests (`check`
 /// of the ranges every row reads) rule out.
@@ -1369,124 +1358,6 @@ fn window_error(
         }
     }
     worst
-}
-
-/// A window of more than 48 vectors with wide windows ([`PlanConfig::wide_windows`]) runs on
-/// the paired shape, two blocks per item that each read one cell group: its rows equal the
-/// reference, and have bit for bit the outputs of the same window cut into items of up to 48
-/// vectors (whose rows have the bits they have alone, the test above); the twin plan of each
-/// window shows that it has items of the paired shape, and the narrow one none. For every
-/// pair of formats at a head size of 256 with 6 query heads per KV head (the 27B: 9 to 16
-/// rows) and with 12 (Flash-Next: 5 to 16 rows, two paired items at 16), and at 128 with 4
-/// (13 to 24 rows): in the entry that is still filling, across the entry that
-/// begins at 1536 (a tile of the paired shape next to one of the narrow ones), and with as
-/// few pieces as make a piece span several entries. Pairs with an `f16` side read chunks of
-/// 16 cells, so the second cell group has none and its block leaves the merge to the first.
-#[test]
-fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
-    let Some(devices) = gpus() else { return };
-    let mut rng = Rng(0x96);
-    for device in devices {
-        let kernels = AttentionKernels::load(device).unwrap();
-        let stream = Stream::new(device, 0).unwrap();
-        let sm = device.info().multiprocessors;
-        let (mut worst, mut bad, mut compared) = (Error::default(), Vec::new(), 0usize);
-        let mut worst_at = String::new();
-        for k in KvFormat::ALL {
-            for v in KvFormat::ALL {
-                for (d, g) in [(256usize, 6u32), (256, 12), (128, 4)] {
-                    let mut geo = test_geometry(k, v, d);
-                    geo.q_per_kv = g;
-                    // 1580 cells: with a tile mean the first tile and the newest are exact.
-                    let case = Case { k, v, d, hist: 1500, rows: 80 };
-                    let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
-                    let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
-                    // (first position, rows): more than 48 vectors inside the entry that
-                    // begins at 1536, and a window across it.
-                    let windows: &[(usize, usize)] = match g {
-                        6 => &[(1540, 9), (1541, 12), (1542, 16), (1530, 16)],
-                        12 => &[(1540, 5), (1541, 8), (1542, 16), (1530, 16)],
-                        _ => &[(1540, 13), (1536, 24), (1525, 24)],
-                    };
-                    for &(pos0, rows) in windows {
-                        for (c, cfg) in [
-                            PlanConfig::for_multiprocessors(sm),
-                            PlanConfig { target_blocks: 8, ..PlanConfig::for_multiprocessors(sm) },
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let q: Vec<f32> =
-                                (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
-                            let gate: Vec<f32> =
-                                (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
-                            let run = |cfg: PlanConfig| {
-                                attend_planned(
-                                    &kernels,
-                                    &stream,
-                                    &geo,
-                                    &pools,
-                                    &seq.table,
-                                    cfg,
-                                    rows,
-                                    &q,
-                                    &gate,
-                                    |p| p.window(0, &seq.table, 0, rows as u32, pos0 as u32, None),
-                                )
-                            };
-                            // The twin plans: the wide one has paired items, the narrow none.
-                            let paired = |cfg: PlanConfig| {
-                                let mut twin = Planner::new(geo, cfg, rows as u32);
-                                twin.window(0, &seq.table, 0, rows as u32, pos0 as u32, None);
-                                let plan = twin.finish();
-                                let groups = plan.groups.iter().filter(|(s, _)| s.paired());
-                                groups.map(|(_, r)| r.len()).sum::<usize>()
-                            };
-                            let wide_cfg = PlanConfig { wide_windows: true, ..cfg };
-                            assert!(
-                                paired(wide_cfg) > 0 && paired(cfg) == 0,
-                                "{k}/{v} d {d} g {g}: {rows} rows at {pos0}: paired items {} \
-                                 wide, {} narrow",
-                                paired(wide_cfg),
-                                paired(cfg)
-                            );
-                            let wide = run(wide_cfg);
-                            let narrow = run(cfg);
-                            assert!(own_heads(&geo, &wide, rows).iter().any(|x| *x != 0));
-                            assert_eq!(
-                                own_heads(&geo, &wide, rows),
-                                own_heads(&geo, &narrow, rows),
-                                "{} {k}/{v} d {d} g {g}: {rows} rows at {pos0}, {} blocks",
-                                device.info().name,
-                                cfg.target_blocks
-                            );
-                            compared += rows;
-                            // The reference once per window (the pieces do not change it).
-                            if c == 0 {
-                                let err = window_error(&geo, &seq, &q, &gate, &wide, pos0, rows, 1);
-                                let at = format!("{k}/{v} d {d} g {g} {rows} rows at {pos0}");
-                                if err.max_rel >= EVERY_ROW_BOUND {
-                                    bad.push(format!("{at}: {:.2e}", err.max_rel));
-                                }
-                                if err.max_rel > worst.max_rel {
-                                    worst_at = at;
-                                }
-                                worst = worst.worse(err);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        println!(
-            "{}: {compared} rows of wide windows equal the narrow shapes; against the reference \
-             max {:.2e} ({worst_at}), rms {:.2e}",
-            device.info().name,
-            worst.max_rel,
-            worst.rms_rel
-        );
-        assert!(bad.is_empty(), "{bad:#?}");
-    }
 }
 
 /// A step of a prompt cut into pieces for seven waves of the prompt kernel's blocks
@@ -1582,11 +1453,10 @@ fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
 }
 
 /// One planned step from the environment, for investigations:
-/// `ARES_ATTN_PLAN=k,v,hist,rows,d,g,sms,how`, `how` one of `dense`, `window` (the rows planned
-/// alone) and `wide` (alone, with wide windows): `rows` rows after `hist` cells, planned as for
-/// `sms` multiprocessors, every row against the reference. Prints the worst error over all rows
-/// and the rows above 4e-3. The same specification gives the same rows and queries, so plans can
-/// be compared on the same data.
+/// `ARES_ATTN_PLAN=k,v,hist,rows,d,g,sms,how`, `how` one of `dense` and `window` (the rows planned
+/// alone): `rows` rows after `hist` cells, planned as for `sms` multiprocessors, every row against
+/// the reference. Prints the worst error over all rows and the rows above 4e-3. The same
+/// specification gives the same rows and queries, so plans can be compared on the same data.
 #[test]
 fn one_planned_case_from_the_environment() {
     let Some(devices) = gpus() else { return };
@@ -1606,10 +1476,7 @@ fn one_planned_case_from_the_environment() {
         let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
         let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
         let gate: Vec<f32> = (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
-        let cfg = PlanConfig {
-            wide_windows: how == "wide",
-            ..PlanConfig::for_multiprocessors(sms as u32)
-        };
+        let cfg = PlanConfig::for_multiprocessors(sms as u32);
         let got = attend_planned(
             &kernels,
             &stream,

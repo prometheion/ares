@@ -81,7 +81,7 @@ unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
 
 /// The most arguments a kernel of this engine takes.
-pub const MAX_ARGS: usize = 20;
+pub const MAX_ARGS: usize = 16;
 
 /// The arguments of one launch, in the kernel's parameter order.
 ///

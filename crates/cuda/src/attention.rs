@@ -103,10 +103,7 @@
 //!   the tile and enters the scores and the accumulator once per tile) and multiplied with
 //!   f32 accumulation. A decode step has few vectors, so the cells are the rows of the
 //!   product (16 of them) and the vectors the columns (tiles of 8); a wide step has the
-//!   vectors as rows. The queries are rotated once per block. A window of up to 96 vectors
-//!   with [`PlanConfig::wide_windows`] runs on the paired decode shape
-//!   ([`AttnShape::Decode96`]): two blocks per item, one per cell group of the decode
-//!   shapes, which merge their states across the blocks as the other shapes do in theirs.
+//!   vectors as rows. The queries are rotated once per block.
 //! - **Prompt** (`kernels/attn_prompt.cuh`, [`AttnShape::Prompt128`]), for the rows of a
 //!   prompt: items of up to 128 vectors over one range of cells, 8 warps of 16 vectors, chunks
 //!   of 32 cells, the stored rows of the next chunk prefetched into registers. These are bound
@@ -131,8 +128,7 @@
 mod plan;
 
 pub use plan::{
-    AttnItem, AttnShape, MIN_HEAD_DIM, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan,
-    PlanConfig, Planner,
+    AttnItem, AttnShape, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanConfig, Planner,
 };
 
 use crate::device::Device;
@@ -348,8 +344,6 @@ pub struct PlanBuffers {
     n_rows: u32,
     state_slots: u64,
     needs_merge: bool,
-    /// The first state slot of the records of the paired items ([`Plan::pair_slot`]).
-    pair_slot: u64,
 }
 
 impl PlanBuffers {
@@ -463,7 +457,6 @@ impl Plan {
             n_rows: self.rows.len() as u32,
             state_slots: u64::from(self.state_slots),
             needs_merge: self.needs_merge,
-            pair_slot: u64::from(self.pair_slot),
         }
     }
 
@@ -606,9 +599,6 @@ impl AttentionKernels {
         let st_acc = buffers.scratch;
         let st_lse = buffers.scratch.offset(acc_bytes);
         let gate = buffers.gate.unwrap_or(DevicePtr::NULL);
-        // The records of the paired items, in the partial outputs of their state slots: the
-        // items of each paired launch take the next ones.
-        let mut pair_record = 0u64;
         for (shape, first, count, max_rows, direct) in &plan.groups {
             let vecs = max_rows * geo.q_per_kv;
             let quantized = *direct && geo.k != CacheFormat::F16 && geo.v != CacheFormat::F16;
@@ -661,7 +651,7 @@ impl AttentionKernels {
                 what: "attention",
                 detail: format!("no kernel for a head size of {d}"),
             })?;
-            let mut args = Args::new()
+            let args = Args::new()
                 .ptr(plan.items.offset(*first as u64 * 48))
                 .ptr(plan.ranges)
                 .ptr(plan.rows)
@@ -678,28 +668,11 @@ impl AttentionKernels {
                 .u64(geo.config())
                 .f32(scale * std::f32::consts::LOG2_E)
                 .u32(shape.rawcap(d));
-            // The tensor-core kernels take the launch's records of paired items (the prompt
-            // kernel takes none).
-            let mut blocks = *count as u32;
-            if shape.paired() {
-                // A block per cell group of each item, and the launch's records: the counters
-                // (zeroed here), then the maxima and sums.
-                let records = st_acc
-                    .offset(plan.pair_slot * hq * u64::from(d) * 4)
-                    .offset(pair_record * u64::from(AttnShape::PAIR_RECORD_BYTES));
-                pair_record += *count as u64;
-                // SAFETY: the plan's state slots hold the records of its paired items.
-                unsafe { stream.fill(records, 0, *count * 4)? };
-                args = args.ptr(records);
-                blocks *= 2;
-            } else if *shape != AttnShape::Prompt128 {
-                args = args.ptr(DevicePtr::NULL);
-            }
             // SAFETY: the caller's contract.
             unsafe {
                 function.launch(
                     stream,
-                    [blocks, 1, 1],
+                    [*count as u32, 1, 1],
                     [shape.threads(), 1, 1],
                     shape.smem_bytes(d),
                     args,
