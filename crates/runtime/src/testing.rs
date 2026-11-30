@@ -252,13 +252,27 @@ impl std::fmt::Debug for HostExecutor {
 }
 
 impl HostExecutor {
-    /// A row that carries a mask picks the first token the mask allows from
-    /// its own pick on (and on around the vocabulary): still a fixed function
-    /// of the row, and a pick the mask forbids is never made.
+    /// A row that carries a mask, or bans (corrections with a bias of minus
+    /// infinity, which a device never picks), picks the first token they allow
+    /// from its own pick on (and on around the vocabulary): still a fixed
+    /// function of the row, and a pick they forbid is never made.
     fn apply_masks(view: &RecordView<'_>, picks: &mut [Pick], vocab: u32) {
         for (index, pick) in picks.iter_mut().enumerate() {
-            let Some(mask) = view.sampler(index as u32).mask() else { continue };
-            let allowed = |t: u32| view.mask_word(mask, t / 32) >> (t % 32) & 1 != 0;
+            let row = view.sampler(index as u32);
+            let (first, count) = row.entries();
+            let banned: Vec<u32> = (first..first + count)
+                .map(|i| view.correction(i))
+                .filter(|entry| entry.bias == f32::NEG_INFINITY)
+                .map(|entry| entry.token)
+                .collect();
+            let mask = row.mask();
+            if mask.is_none() && banned.is_empty() {
+                continue;
+            }
+            let allowed = |t: u32| {
+                !banned.contains(&t)
+                    && mask.is_none_or(|mask| view.mask_word(mask, t / 32) >> (t % 32) & 1 != 0)
+            };
             if let Some(token) = (0..vocab).map(|k| (pick.token + k) % vocab).find(|&t| allowed(t))
             {
                 pick.token = token;

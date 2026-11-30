@@ -195,17 +195,14 @@ fn a_call_opened_inside_the_reasoning_is_bound_with_drafts_and_without() {
             check(&calls);
             assert!(!calls.is_empty(), "{}", run.text);
             let rows = rows.lock().unwrap();
-            if must_call {
-                // The reasoning may not end the reply: its rows carry a mask.
-                assert_eq!(rows.unmasked, 0, "every wanted row carries a mask");
-            } else {
-                assert!(
-                    rows.unmasked >= at && rows.unmasked < rows.wanted,
-                    "the marker is at {at}: {} rows, {} without a mask",
-                    rows.wanted,
-                    rows.unmasked
-                );
-            }
+            // The rows of the reasoning carry no mask; a reply that has to call
+            // may not end there, and its rows ban the end token instead.
+            assert!(
+                rows.unmasked >= at && rows.unmasked < rows.wanted,
+                "the marker is at {at}: {} rows, {} without a mask",
+                rows.wanted,
+                rows.unmasked
+            );
             if speculation {
                 let stats = rt.stats().expect("stats");
                 assert!(stats.drafts_proposed > 0, "no drafts were verified: nothing was tested");

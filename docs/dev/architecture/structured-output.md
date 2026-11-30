@@ -62,6 +62,21 @@ about the question of that test in a loop to any limit, with the rule and
 without, so the test puts a bias on the token of the closing tag, the least
 of a ladder with which the reply ends by itself (1 for the 0.8B).
 
+*The end of a reply that thinks.* A structure without a trigger binds every
+reply: a `response_format`, a `json_schema` or a `grammar`, and the tools' rule
+with `required` or a named function, which binds through its own rule or the
+interrupt's (below). Such a reply may not end while it thinks, with no answer
+after it: the guide's mask of a row of its reasoning is every token but the ones
+that end a reply, and a draft that would end it there is cut. The sampler writes
+that mask as bans on the end tokens (`RequestSampler::row`), which the device
+draws the same with, so those rows carry no mask, cost a few entries where a
+mask costs a word for every 32 tokens, and count as free for the model's drafts
+(`Guide::free_rows`): the chain is asked for while the reply thinks, as without
+a rule. With a trigger (`auto` tools) a reply need not reach the rule, and may
+end in its reasoning. llama-server reaches the same for a schema by a grammar
+over the whole reply, reasoning and answer. A reasoning that runs into the
+limit of tokens still ends with `length`.
+
 *A rule on a trigger.* A `Structure` may name a trigger: the answer is then
 free from where the rule would start until its text contains the trigger, and
 the rule binds what follows it; a reply that never writes the trigger stays
@@ -82,11 +97,7 @@ closing tag and for that text; at whichever comes first the reasoning ends, and
 after the text the interrupt's rule binds, from the token after the one that
 completes it, as after a trigger. After the closing tag the structure's own
 rule and trigger apply as without an interrupt, and a trigger that begins in
-the token of the closing tag is seen. A structure with an interrupt and without
-a trigger binds every reply, through one rule or the other, so such a reply may
-not end while it thinks: the rows of its reasoning carry a mask of every token
-but the ones that end a reply, and a draft that would end it there is cut. With
-a trigger the reasoning carries no mask, and a reply may end in it. The guide
+the token of the closing tag is seen. The guide
 compiles the interrupt's rule next to the structure's (one grammar when the two
 are the same), and refuses an interrupt whose text is empty. No field of a
 request sets an interrupt; the server writes one for the tools of a request
