@@ -691,7 +691,14 @@ impl Planning<'_> {
                     ", and of up to {max_rows} rows for a prompt read alone, on VRAM the expert \
                      slots lend for the step ({}: each step reads every layer's missing experts \
                      again)",
-                    if self.asked.dflash.is_some() {
+                    if own.part.own_rows() < 2 * MAX_ROWS {
+                        format!(
+                            "not layer by layer: the parts' own steps of {} rows are below the \
+                             {} a pass's micro-batches take (--ubatch-size)",
+                            own.part.own_rows(),
+                            2 * MAX_ROWS
+                        )
+                    } else if self.asked.dflash.is_some() {
                         "not layer by layer: the DFlash drafter reads the residual of a step's \
                          rows"
                             .to_owned()
