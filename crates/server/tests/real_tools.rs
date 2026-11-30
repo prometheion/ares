@@ -275,6 +275,49 @@ async fn a_call_that_is_required_or_named_is_a_valid_call() {
     }
 }
 
+/// A string argument follows the `pattern`, the `format` and the lengths of
+/// its schema, which the grammar of calls writes for the raw text of a value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_string_argument_follows_the_rules_of_its_schema() {
+    let Some(served) = Served::any().await else { return };
+    let tools = json!([{"type": "function", "function": {
+        "name": "book_flight",
+        "description": "Book a flight.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string", "pattern": "^[A-Z]{3}$",
+                         "description": "The IATA code of the airport"},
+                "date": {"type": "string", "format": "date"},
+                "passenger": {"type": "string", "minLength": 2, "maxLength": 12},
+            },
+            "required": ["from", "date", "passenger"],
+        },
+    }}]);
+    let body = json!({
+        "model": "q",
+        "messages": [{"role": "user",
+                      "content": "Book a flight for Anna from Paris on the 3rd of March 2027."}],
+        "tools": tools,
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+        "max_tokens": 200,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": false},
+    });
+    let reply = served.ask(&body).await;
+    println!("RES {reply:?}");
+    assert_eq!(reply.finish, "tool_calls", "{reply:?}");
+    let arguments: Value = serde_json::from_str(&reply.calls[0].1).unwrap();
+    let from = arguments["from"].as_str().expect("a string");
+    assert!(from.len() == 3 && from.chars().all(|c| c.is_ascii_uppercase()), "{arguments}");
+    let date = arguments["date"].as_str().expect("a string").as_bytes();
+    let digits = date.iter().filter(|b| b.is_ascii_digit()).count();
+    assert!(date.len() == 10 && date[4] == b'-' && date[7] == b'-' && digits == 8, "{arguments}");
+    let passenger = arguments["passenger"].as_str().expect("a string");
+    assert!((2..=12).contains(&passenger.chars().count()), "{arguments}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
     let Some(served) = Served::any().await else { return };

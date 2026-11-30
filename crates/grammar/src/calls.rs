@@ -12,18 +12,17 @@
 //!   more than [`MAX_PERMUTED`]), then the others in any order;
 //! - a value whose schema allows no string is JSON that the schema accepts; a
 //!   value that can only be a string is text up to the closing tag, or one of
-//!   the strings of its `enum` or `const`; a value that may be a string or
-//!   something else is text up to the closing tag;
+//!   the strings of its `enum` or `const`, and follows the `pattern`,
+//!   `format`, `minLength` and `maxLength` of its schema (`crate::strings`);
+//!   a value that may be a string or something else is text up to the closing
+//!   tag;
 //! - a call may be followed by white space and, when several calls are
 //!   allowed, by another call; then the reply ends.
-//!
-//! A string is written as it is, so the schema's `pattern`, `minLength`,
-//! `maxLength` and `format` of a string are not enforced.
 
 use ares_api::{Json, ToolFormat};
 
-use crate::Error;
 use crate::schema::with_options;
+use crate::{Error, strings};
 
 /// Up to this many required arguments are accepted in any order; more are
 /// accepted in the order of the schema (llama.cpp's limit).
@@ -293,6 +292,23 @@ impl CallRule<'_> {
                 }
                 let closed = |s: &String| literal(&format!("{s}{}", format.param_close));
                 format!("({})", strings.iter().map(closed).collect::<Vec<_>>().join(" | "))
+            } else if let Some(held) = kinds
+                .only_string()
+                .then(|| resolve(schema, root, 0))
+                .flatten()
+                .map(strings::rules)
+                .transpose()?
+                .flatten()
+            {
+                // A string with rules: their lexeme, which ends at the first
+                // closing tag as the text of any string does.
+                let close = &format.param_close;
+                rules.push(format!(
+                    "s{index}_{at}[suffix={}]: {held} & {}",
+                    literal(close),
+                    strings::before(close)
+                ));
+                format!("s{index}_{at}")
             } else {
                 *uses_text = true;
                 "text".to_owned()

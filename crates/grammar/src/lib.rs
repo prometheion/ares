@@ -4,12 +4,11 @@ pub mod calls;
 mod compile;
 mod cursor;
 mod error;
-// Used by the grammar of calls from the next commit on.
-#[cfg_attr(not(test), allow(dead_code))]
 mod formats;
 mod gbnf;
 mod guide;
 mod schema;
+mod strings;
 mod vocab;
 
 pub use compile::{Compiler, Grammar, Source};

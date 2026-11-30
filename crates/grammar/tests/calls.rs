@@ -570,3 +570,91 @@ fn without_an_interrupt_or_without_reasoning_nothing_changes() {
     };
     assert!(toy.compiler.guide(&empty).is_err());
 }
+
+#[test]
+fn a_string_follows_the_pattern_the_format_and_the_lengths_of_its_schema() {
+    let toy = toy();
+    let format = format();
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "pattern": "^[A-Z]{2}[0-9]+$"},
+            "word": {"type": "string", "pattern": "ab"},
+            "short": {"type": "string", "minLength": 2, "maxLength": 4},
+            "day": {"$ref": "#/$defs/day"},
+            "free": {"type": "string"},
+        },
+        "$defs": {"day": {"type": "string", "format": "date"}},
+    }))
+    .unwrap();
+    let tools = [Callable { name: "f", parameters: Some(&schema) }];
+    let lark = CallRule { format: &format, tools: &tools, parallel: false, triggered: false }
+        .lark()
+        .expect("a grammar");
+    let with = |key: &str, value: &str| is_sentence(&toy, &lark, &call("f", &[(key, value)]));
+    // An anchored pattern holds for the whole value.
+    assert!(with("code", "DE42") && with("code", "AB1"));
+    assert!(!with("code", "de42") && !with("code", "DE") && !with("code", "xDE42"));
+    // A pattern without anchors is found anywhere in it.
+    assert!(with("word", "ab") && with("word", "a cab b") && !with("word", "a b"));
+    // The lengths count characters, not bytes.
+    assert!(with("short", "ab") && with("short", "äöüß") && with("short", "x\ny"));
+    assert!(!with("short", "a") && !with("short", "abcde"));
+    // A format, through a reference into the definitions.
+    assert!(with("day", "2026-11-29") && !with("day", "29.11.2026") && !with("day", "2026-13-01"));
+    // A string without rules is any text, as before.
+    assert!(with("free", "") && with("free", "a <b>tag</b>"));
+    // The value ends at the first closing tag, rules or not: what follows the
+    // tag is never more of the value.
+    let text = "<tool_call>\n<function=f>\n<parameter=short>\nab\n</parameter>\nc";
+    assert_eq!(taken(&toy, &lark, text).0, text.len() - 1);
+    // A rule that makes no sense is refused with the tool.
+    let bad: Json = serde_json::from_value(
+        json!({"properties": {"s": {"type": "string", "minLength": 3, "maxLength": 1}}}),
+    )
+    .unwrap();
+    let tools = [Callable { name: "f", parameters: Some(&bad) }];
+    assert!(
+        CallRule { format: &format, tools: &tools, parallel: false, triggered: false }
+            .lark()
+            .is_err()
+    );
+}
+
+#[test]
+fn random_strings_are_sentences_exactly_when_they_follow_the_rules() {
+    // A property test: strings of an alphabet with the pieces of the closing
+    // tag, against what the rules say, checked by hand.
+    let toy = toy();
+    let format = format();
+    let schema: Json = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"s": {"type": "string", "pattern": "^[a<]*b", "minLength": 1, "maxLength": 6}},
+    }))
+    .unwrap();
+    let tools = [Callable { name: "f", parameters: Some(&schema) }];
+    let lark = CallRule { format: &format, tools: &tools, parallel: false, triggered: false }
+        .lark()
+        .unwrap();
+    let alphabet = ["a", "b", "<", "\n", "</parameter>", "é"];
+    let mut seed = 0x5eed_u64;
+    for _ in 0..300 {
+        let mut value = String::new();
+        let n = {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % 6
+        };
+        for _ in 0..n {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            value.push_str(alphabet[(seed >> 33) as usize % alphabet.len()]);
+        }
+        let chars = value.chars().count();
+        let prefix = value.trim_start_matches(['a', '<']);
+        // The first closing tag after the value is the one the format writes.
+        let first = format!("{value}\n</parameter>\n").find("\n</parameter>\n");
+        let follows =
+            prefix.starts_with('b') && (1..=6).contains(&chars) && first == Some(value.len());
+        let text = call("f", &[("s", &value)]);
+        assert_eq!(is_sentence(&toy, &lark, &text), follows, "{value:?}");
+    }
+}

@@ -317,8 +317,18 @@ for its references); a value that can only be a string is text up to the closing
 tag, or one of the strings of its `enum` or `const`; a value that may be either
 is text up to the closing tag. A call may be followed by white space and, when
 several calls are allowed, by another call; then the reply ends. That holds
-whether a tool says `strict` or not. A string is written raw, so the
-`pattern`, `minLength`, `maxLength` and `format` of a string are not enforced.
+whether a tool says `strict` or not. A string is written raw, and a value that
+can only be a string follows the rules of its schema all the same
+(`crates/grammar/src/strings.rs`): its `pattern` as JSON Schema reads one (found
+anywhere in the value unless `^` or `$` anchor it, `\d` and `\w` of ASCII), its
+`format` by the expressions the engine's JSON compiler holds a quoted string to
+(taken over from llguidance), and its `minLength` and `maxLength` in characters;
+a lexeme of those rules that holds no closing tag, so the value still ends at
+the first one. A rule that makes no sense (a `minLength` above the `maxLength`,
+a pattern that is no regular expression) refuses the request with a 400; a
+format the engine does not know is left out, as llama-server's reading of
+schemas leaves it. A value that may be a string or something else is text up to
+the closing tag, without its string's rules.
 
 | `tool_choice` | The reply |
 | --- | --- |

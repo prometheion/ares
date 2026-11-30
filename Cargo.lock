@@ -83,6 +83,7 @@ dependencies = [
  "ares-sampler",
  "ares-tokenizer",
  "llguidance",
+ "regex-syntax",
  "serde_json",
  "thiserror",
  "toktrie",
