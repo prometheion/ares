@@ -3,10 +3,10 @@
 //! part's step has got. The runtime's device threads (`runtime.rs`) and the
 //! hand-driven [`Session`](super::Session) step the parts through it alike.
 //!
-//! The store has one owner at a time. It sits behind a lock that no thread
-//! waits for in a step: whoever finds it free serves it for all parts (hands
-//! over the route records that have arrived, polls reads and copies), and
-//! whoever does not goes on. A thread serves it whenever it would otherwise
+//! The store has one owner at a time. It sits behind a lock that a thread
+//! serving it never waits for: whoever finds it free serves it for all parts
+//! (hands over the route records that have arrived, polls reads and copies),
+//! and whoever does not goes on. A thread serves it whenever it would otherwise
 //! wait: for the lead ([`LEAD_LAYERS`]), for the rows of the n-gram table, for
 //! the experts a wide step misses, and for the end of its step. A thread whose
 //! work needs the store (the rounds of a wide step's missed experts) takes it
