@@ -45,9 +45,8 @@ impl Cache {
         let worth = kept && self.text_worth(hash, parent, depth + u32::from(tail.is_some()));
         self.worth.remove(&hash);
         let stored = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash));
-        let at_stop = worth
-            && self.deep(depth + u32::from(tail.is_some()))
-            && !left_behind.contains(&hash);
+        let at_stop =
+            worth && self.deep(depth + u32::from(tail.is_some())) && !left_behind.contains(&hash);
         let held = checkpoint.map(|id| Held { place: id.0 as u32, worth, at_stop, stored, root });
         let Some(ram) = &mut self.in_ram else {
             // Nothing below the devices: the checkpoint goes with its page.

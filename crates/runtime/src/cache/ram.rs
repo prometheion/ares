@@ -560,7 +560,8 @@ mod tests {
         let mut level = level(true);
         page(&mut level, 1, |e| {
             e.stored = true;
-            e.checkpoint = Some(Held { place: 7, worth: true, at_stop: true, stored: false, root: false });
+            e.checkpoint =
+                Some(Held { place: 7, worth: true, at_stop: true, stored: false, root: false });
         });
         assert_eq!(level.checkpoints(), 1);
         // The page goes for nothing; its checkpoint must be written.
