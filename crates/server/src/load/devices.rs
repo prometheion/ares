@@ -152,6 +152,12 @@ fn named(options: &LoadOptions, known: &[u32]) -> Result<Vec<u32>, LoadError> {
 
 /// [`hold_devices`] on Vulkan: the devices the loader reports, by its index.
 fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
+    if super::vram::capped() {
+        return Err(refuse(
+            "--vram caps what NVML counts for the process on a CUDA device; it is not built for \
+             Vulkan devices yet",
+        ));
+    }
     let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
     if known.is_empty() {
         return Err(refuse("the Vulkan loader reports no device"));
