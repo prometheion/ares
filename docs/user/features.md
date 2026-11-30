@@ -78,3 +78,4 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Watchdog | a step that runs longer than 600 s fails its engine; its requests end with the reason |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Version | `ares --version` names the version, the commit and the day of the build; so do the log's first line and `/props` |
+| Self-check | `ares --self-check quick\|full`: the machine, the 0.8B against the CPU reference on every device, fixed benchmarks of the models found; a JSON report and a summary for a hardware report, sent nowhere ([self-check.md](self-check.md)) |

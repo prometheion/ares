@@ -27,6 +27,11 @@ ares-model = { path = "../model" }
 ares-runtime = { path = "../runtime" }
 # The variables of a chat template that are set at start.
 ares-tokenizer.workspace = true
+# The self-check: the Vulkan devices of the machine, and its kernel check on both
+# backends against the CPU's dequantized weights and quantized activations.
+ares-gpu = { path = "../gpu" }
+ares-quant = { path = "../quant" }
+ares-vulkan = { path = "../vulkan" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
@@ -41,7 +46,8 @@ libc.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror.workspace = true
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# io-util: the self-check's requests to the server it started (`selfcheck::client`).
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
