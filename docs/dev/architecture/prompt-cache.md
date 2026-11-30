@@ -177,8 +177,14 @@ and after a restart of the server. Nothing is written as it is computed.
   `Cache::text_worth`), and every checkpoint the index gives up while the
   devices keep its pages, however short its text (`Cache::index_state_out`):
   an agent's next turn makes the text long only after the first turn's
-  checkpoints have left the one place of the floor. A tail's state goes
-  under the tail's name one deeper than its page. The store counts a state
+  checkpoints have left the one place of the floor. A request's end state is
+  not written when the index gives it up (since 2026-11-30): the next turn
+  that keeps the reply resumes there while it is in its place, and the
+  index gives it up for that turn's anchor or for one of a turn that parts
+  inside the reply. On a nearly full QLC drive that also holds the model,
+  every write can put the drive into a phase of up to a minute in which it
+  reads the experts at a fifth to two fifths of its rate (review 1 of #90).
+  A tail's state goes under the tail's name one deeper than its page. The store counts a state
   it keeps without its page as reached while the process that wrote it runs,
   since the pages may be on its devices, and as reached by nothing once it
   is opened again (`PageStore::victim`; until 2026-11-29 such a state was
@@ -192,7 +198,11 @@ and after a restart of the server. Nothing is written as it is computed.
   cache keeps one place) the drive held none of the turns' checkpoints, and
   the turns replayed 512, 6135 and 193 rows (#90). When an engine
   ends (a clean stop, an unload in router mode) everything worth writing that
-  the drive does not have is written, the checkpoints first, then what only
+  the drive does not have is written, the checkpoints first (those at page
+  boundaries and ends of tails deep enough that no later request has left
+  behind, `Cache::stop_out`: the ones a turn asked again needs go to the
+  drive only while the engine serves, so that a stop waits for no more than
+  it did before #90), then what only
   RAM holds, the coldest first, then the pages of the devices; the engine
   waits for the writer up to two minutes. A record the store has is not
   written again. A tail with the state at its end (a prompt's anchor at the

@@ -142,7 +142,9 @@ one array per part, indexed by page number.
     question looked before the write was done and replayed every row from
     the root (review 1 of #90: 6144 to 6406 rows, 26 to 35 s against main's
     7 to 12). An anchor that is a tail's state stays: the drive keeps a
-    tail's page only with its state.
+    tail's page only with its state. The end state is not written when the
+    index gives it up (`Cache::index_state_out`): the next turn has passed
+    it or parted before it by then.
     A root keeps its mark when its page goes to RAM and comes back, is
     written to the drive when it leaves RAM (if its text is worth writing)
     or the index (whatever its text), and comes back from the drive as a
