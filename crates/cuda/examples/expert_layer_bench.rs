@@ -17,8 +17,12 @@
 //! per layer).
 //!
 //! ```sh
-//! cargo run --release -p ares-cuda --example expert_layer_bench -- <model-00001-of-00002.gguf> [device]
+//! cargo run --release -p ares-cuda --example expert_layer_bench -- <model-00001-of-00002.gguf> [device] [--plain]
 //! ```
+//!
+//! `--plain` neither measures the kernels nor times the forms: the first shape of gate and up
+//! and the template's down, in a process that allocates what main's bench did (to tell a
+//! kernel's change from one of where the bench's buffers land).
 
 use std::time::Instant;
 
@@ -139,6 +143,7 @@ fn main() -> Result<()> {
         std::process::exit(2);
     };
     let only_device: Option<u32> = args.get(1).and_then(|a| a.parse().ok());
+    let plain = args.iter().any(|a| a == "--plain");
     let gguf = Gguf::open(path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -196,7 +201,12 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let started = Instant::now();
-            let choice = kernels.measure(&shape, &samples)?;
+            let choice = if plain {
+                kernels.keep_choice(&shape, ExpertChoice::DEFAULT);
+                ExpertChoice::DEFAULT
+            } else {
+                kernels.measure(&shape, &samples)?
+            };
             println!(
                 "    {name}: measured in {:.1} ms: gate and up in the second shape at 1/2/4/8 \
                  rows {:?} ({:?} us), down in rows {} ({:?} us)",
