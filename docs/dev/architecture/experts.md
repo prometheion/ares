@@ -107,7 +107,12 @@ beside the CPU where that is sooner:
   (2026-11-22: a loan of VRAM gives thousands back empty, and filled a step's room at a time
   they left the reply after a long prompt at 10 to 13 tokens/s against 36 on the local cards;
   the split of the steps' misses counts every upload on the link, so it gives the CPU what
-  would wait behind the fill).
+  would wait behind the fill). The pairing runs while both devices wait for the next step, so
+  it walks the slots of the two tiers (`SlotSet::holdings`) instead of every expert of a layer,
+  passes over a layer where no outsider can take a free slot and no candidate beats the
+  coldest member, and takes the others' pairs from heaps (`Pairs`): the same pairs in the same
+  order as sorting both lists whole, which took 0.5 to 0.65 ms a step of Flash-Next on the two
+  local cards (2026-11-29, [`kernel-profile.md`](../experiments/kernel-profile.md), "Lever 6").
 - *At the start and while nothing runs* the fill makes VRAM the hottest of every layer
   without that margin (see the usage profile above): no step waits then.
 

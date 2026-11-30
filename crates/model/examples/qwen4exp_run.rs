@@ -1119,7 +1119,7 @@ fn run() -> Result<(), AnyError> {
                 profile.pause(!timed);
             }
             session.take_store_stats();
-            let mut host = [Duration::ZERO; 4];
+            let mut host = [Duration::ZERO; 10];
             let mut ms = Vec::new();
             let mut kinds: Vec<StepKind> = Vec::new();
             // Picks and hits since the last `--every` line.
@@ -1162,9 +1162,19 @@ fn run() -> Result<(), AnyError> {
                     );
                     window = (0, 0);
                 }
-                for (total, part) in
-                    host.iter_mut().zip([time.prepare, time.rows, time.enqueue, time.wait])
-                {
+                let parts = [
+                    time.prepare,
+                    time.rows,
+                    time.enqueue,
+                    time.begin,
+                    time.launch,
+                    time.lead,
+                    time.wait,
+                    time.end,
+                    time.store,
+                    time.end_store,
+                ];
+                for (total, part) in host.iter_mut().zip(parts) {
                     *total += part;
                 }
             }
@@ -1179,7 +1189,9 @@ fn run() -> Result<(), AnyError> {
                 "decode at {} tokens of context ({:.1} s to read the context): {:.2} ms per step \
                  (median of {}), mean {mean:.2} ms = {:.1} tokens/s, fastest {fastest:.2} ms, 90 % \
                  below {:.2} ms; host per step: prepare {:.3} ms, n-gram rows {:.3} ms, enqueue \
-                 {:.3} ms, wait {:.3} ms (load average {}){}",
+                 {:.3} ms (begin {:.3}, launches {:.3}, held back by the lead {:.3}), wait {:.3} \
+                 ms, end {:.3} ms (the store's end of the step {:.3}); the store's work {:.3} ms \
+                 (load average {}){}",
                 context + first,
                 reading.as_secs_f64(),
                 median(&mut ms.clone()),
@@ -1190,6 +1202,12 @@ fn run() -> Result<(), AnyError> {
                 host_ms[1],
                 host_ms[2],
                 host_ms[3],
+                host_ms[4],
+                host_ms[5],
+                host_ms[6],
+                host_ms[7],
+                host_ms[9],
+                host_ms[8],
                 load_average(),
                 if timed { ", with timed events" } else { "" },
             );
@@ -1238,6 +1256,7 @@ fn windows(
         // The device idles between two counts: the gap marks them in a trace.
         std::thread::sleep(Duration::from_millis(300));
         let mut ms = Vec::new();
+        let mut host = [Duration::ZERO; 7];
         for step in 0..args.decode_steps + 4 {
             let position = session.position(0) as usize;
             let mut window = vec![token];
@@ -1255,7 +1274,20 @@ fn windows(
                 session.accept(&[1])?;
             }
             if step >= 4 {
-                ms.push(session.last_time().wall.as_secs_f64() * 1e3);
+                let time = session.last_time();
+                ms.push(time.wall.as_secs_f64() * 1e3);
+                let parts = [
+                    time.begin,
+                    time.launch,
+                    time.lead,
+                    time.wait,
+                    time.end,
+                    time.end_store,
+                    time.store,
+                ];
+                for (total, part) in host.iter_mut().zip(parts) {
+                    *total += part;
+                }
             }
             // With `--breakdown` the measured steps are timed by kind.
             if let (Some(profile), 3) = (profile, step) {
@@ -1278,6 +1310,13 @@ fn windows(
             ms.len(),
             wall / base,
             load_average()
+        );
+        let host = host.map(|d| d.as_secs_f64() * 1e3 / ms.len().max(1) as f64);
+        println!(
+            "  host per step: begin {:.3} ms, launches {:.3} ms, held back by the lead {:.3} ms, \
+             wait {:.3} ms, end {:.3} ms (the store's end of the step {:.3}); the store's work \
+             {:.3} ms",
+            host[0], host[1], host[2], host[3], host[4], host[5], host[6]
         );
         breakdown(profile, session);
     }

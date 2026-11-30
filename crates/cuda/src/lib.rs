@@ -31,6 +31,7 @@ mod driver;
 mod error;
 mod experts;
 pub mod gate;
+mod graph;
 mod kernels;
 mod layers;
 mod memory;
@@ -65,6 +66,7 @@ pub use experts::{
     ExpertShape, HostShare, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
     ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
 };
+pub use graph::{Graph, GraphExec};
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, Kernels, LayoutKernel, LayoutRows, LayoutTable,
     MAX_BATCH, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout, WeightRange,

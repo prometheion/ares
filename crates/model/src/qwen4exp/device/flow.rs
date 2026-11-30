@@ -64,6 +64,33 @@ const GROW_SLICE: Duration = Duration::from_millis(40);
 const FAR_WAIT: Duration = Duration::from_secs(10);
 const FAR_SHRINK_WAIT: Duration = Duration::from_millis(200);
 
+/// Where the host's time of the steps went, in nanoseconds summed over the threads that
+/// drive them: enqueuing layers, the store's work (route records handed over, reads and
+/// copies polled; only by the thread that held it), and waiting for the lead
+/// ([`LEAD_LAYERS`]; the store's work inside that wait counts as the store's).
+#[derive(Debug, Default)]
+pub(super) struct HostClock {
+    launch: AtomicU64,
+    store: AtomicU64,
+    lead: AtomicU64,
+    finish: AtomicU64,
+}
+
+impl HostClock {
+    fn add(counter: &AtomicU64, since: Instant) -> Duration {
+        let spent = since.elapsed();
+        counter.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
+        spent
+    }
+
+    /// What was counted since the last call, as (launches, store, lead, the store's end of
+    /// the step), and zero again.
+    pub(super) fn take(&self) -> [Duration; 4] {
+        let take = |c: &AtomicU64| Duration::from_nanos(c.swap(0, Ordering::Relaxed));
+        [take(&self.launch), take(&self.store), take(&self.lead), take(&self.finish)]
+    }
+}
+
 /// The expert store, the rows of the n-gram table, and the counters that tell
 /// the threads how far each part's step has got.
 pub(super) struct Flow {
@@ -134,6 +161,8 @@ pub(super) struct Flow {
     pub(super) ordinals: Vec<u32>,
     pub(super) vram_allowed: Vec<AtomicU64>,
     pub(super) vram_seen: Mutex<Vec<VramHeld>>,
+    /// Where the host's time went.
+    pub(super) host: HostClock,
 }
 
 impl Flow {
@@ -188,6 +217,7 @@ impl Flow {
             ordinals: Vec::new(),
             vram_allowed: (0..parts).map(|_| AtomicU64::new(u64::MAX)).collect(),
             vram_seen: Mutex::new(Vec::new()),
+            host: HostClock::default(),
         }
     }
 
@@ -573,13 +603,21 @@ impl Flow {
     /// the reads of table rows work, if no other thread is doing that now.
     /// Never waits.
     pub(super) fn pump(&self) -> Result<(), ModelError> {
+        self.pump_timed().map(|_| ())
+    }
+
+    /// [`Flow::pump`], and how long this thread served the store in it.
+    fn pump_timed(&self) -> Result<Duration, ModelError> {
+        let mut served = Duration::ZERO;
         match self.feed.try_lock() {
             Ok(mut feed) => {
+                let began = Instant::now();
                 let enqueued = self.enqueued_layers();
                 feed.pump(&enqueued)?;
                 for (counter, followed) in self.followed.iter().zip(feed.followed()) {
                     counter.store(*followed, Ordering::Release);
                 }
+                served = HostClock::add(&self.host.store, began);
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Poisoned(_)) => {
@@ -589,7 +627,7 @@ impl Flow {
         if let Ok(mut ngram) = self.ngram.try_lock() {
             ngram.poll();
         }
-        Ok(())
+        Ok(served)
     }
 
     /// A number that changes whenever a layer is enqueued or followed or the store finishes
@@ -676,13 +714,16 @@ impl Flow {
     /// ahead of the records it has handled.
     pub(super) fn throttle(&self, part: usize) -> Result<(), ModelError> {
         let started = Instant::now();
+        let mut served = Duration::ZERO;
         while self.enqueued[part].load(Ordering::Acquire)
             >= self.followed[part].load(Ordering::Acquire) + LEAD_LAYERS
         {
             self.check(started, "the host held back the next layer")?;
-            self.pump()?;
+            served += self.pump_timed()?;
             std::hint::spin_loop();
         }
+        let waited = started.elapsed().saturating_sub(served);
+        self.host.lead.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -743,6 +784,10 @@ impl Flow {
     /// the store, unless it only drafted (`store` false).
     pub(super) fn finish(&self, store: bool) -> Result<(), ModelError> {
         if self.finished.fetch_add(1, Ordering::AcqRel) + 1 == self.parts() {
+            let began = Instant::now();
+            let _clock = Finally(|| {
+                HostClock::add(&self.host.finish, began);
+            });
             let mut feed = self.lock_feed();
             if store {
                 // What the watch over the devices' memory allows now: the end
@@ -789,7 +834,9 @@ impl Flow {
         i: usize,
     ) -> Result<(), ModelError> {
         self.throttle(index)?;
+        let began = Instant::now();
         part.enqueue_layer(env, i)?;
+        HostClock::add(&self.host.launch, began);
         self.mark_enqueued(index, i + 1);
         Ok(())
     }
@@ -866,6 +913,15 @@ impl Flow {
             self.pump()?;
             std::hint::spin_loop();
         }
+    }
+}
+
+/// Runs its closure when dropped.
+struct Finally<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 

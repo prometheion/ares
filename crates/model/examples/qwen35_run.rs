@@ -9,7 +9,7 @@
 //!     [--pipeline-rows 256] [--no-profile] [--balance FILE] [--balance-out FILE]
 //!     [--step-rows N] [--layouts measured|file|device] [--prompt-weight 1]
 //!     [--show-layouts] [--kv q8,q8] [--fingerprint FILE] [--windows 1,8,16]
-//!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]]
+//!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]] [--launches]
 //! ```
 //!
 //! - `--attention-shares A,B`: with a tensor split, the devices' shares of
@@ -86,6 +86,11 @@
 //!   per pick with its token and its logit's bits, to compare two builds bit
 //!   for bit (with `--layouts file` or `device`: the measured layouts change
 //!   between loads).
+//!
+//! - `--launches`: every step's kernels launched one by one, where the server runs the
+//!   blocks of steps of up to 16 rows as CUDA graphs: the reference of the graphs, bit for
+//!   bit, with `--fingerprint`.
+//! - Every run ends with the time the model took to unload (`RES unload`).
 //!
 //! - `--wire FORM`: how the partial results of a tensor split cross between
 //!   the devices: `f16`, the default and what the server runs, or `f32`, the
@@ -216,6 +221,8 @@ struct Args {
     quality_out: Option<PathBuf>,
     against: Option<PathBuf>,
     quality_rows: u32,
+    /// Steps launched kernel by kernel, not in CUDA graphs ([`Options::graphs`]).
+    launches: bool,
 }
 
 impl Args {
@@ -271,6 +278,7 @@ fn parse() -> Args {
         quality_out: None,
         against: None,
         quality_rows: 128,
+        launches: false,
     };
     let mut it = std::env::args().skip(1);
     let list = |v: String| v.split(',').map(str::to_owned).collect::<Vec<_>>();
@@ -314,6 +322,7 @@ fn parse() -> Args {
             "--text" => args.text = Some(value().into()),
             "--pipeline-rows" => args.pipeline_rows = value().parse().expect("rows"),
             "--no-profile" => args.profile = false,
+            "--launches" => args.launches = true,
             "--balance" => args.balance = Some(value().into()),
             "--balance-out" => args.balance_out = Some(value().into()),
             "--step-rows" => args.step_rows = Some(value().parse().expect("rows")),
@@ -812,6 +821,7 @@ fn main() {
         draft_vocabulary: vocabulary,
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
+        graphs: !args.launches,
         ..Options::default()
     };
     let devices: Vec<Device> =
@@ -1013,6 +1023,10 @@ fn main() {
         let next = position + generated.len() - 1;
         windows(&mut session, &profile, &args, &tokens, *generated.last().expect("a token"), next);
     }
+    let begun = Instant::now();
+    drop(session);
+    drop(model);
+    println!("RES unload {:.2} s", begun.elapsed().as_secs_f64());
 }
 
 /// `--windows`: steps of draft windows of each count of rows at the position `position`
@@ -1205,6 +1219,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         }),
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
+        graphs: !args.launches,
     };
     let devices: Vec<Device> =
         args.devices.iter().map(|d| Device::open(*d, Wait::Block).expect("open device")).collect();
@@ -1415,6 +1430,12 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
                 shown.join(", ")
             };
             let chains: Vec<String> = snapshot.chain_ms.iter().map(|c| prices(c)).collect();
+            let g = c.graphs;
+            println!(
+                "RES {name} {how}: CUDA graphs: {} pieces of steps, {} instantiated, {} \
+                 instantiations failed at the first try",
+                g.pieces, g.instantiated, g.failed
+            );
             println!(
                 "RES {name} {how}: prices now, ms by rows: {}; drafters by drafts: {}",
                 prices(&snapshot.step_ms),
@@ -1422,11 +1443,17 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
             );
             let devices: Vec<String> = (0..snapshot.devices.len())
                 .map(|d| {
+                    let phase = |p| snapshot.device_phase(d, p);
                     format!(
-                        "device {d}: {:.2} ms on the device, sampler {:.3} ms, enqueue {:.2} ms",
-                        snapshot.device_phase(d, DevicePhase::Device).p50_us / 1e3,
-                        snapshot.device_phase(d, DevicePhase::Pick).p50_us / 1e3,
-                        snapshot.device_phase(d, DevicePhase::Enqueue).p50_us / 1e3,
+                        "device {d}: {:.2} ms on the device, sampler {:.3} ms, enqueue {:.2} ms, \
+                         idle between steps {:.3} ms (90 % below {:.3}), the thread's wake-up \
+                         {:.3} ms",
+                        phase(DevicePhase::Device).p50_us / 1e3,
+                        phase(DevicePhase::Pick).p50_us / 1e3,
+                        phase(DevicePhase::Enqueue).p50_us / 1e3,
+                        phase(DevicePhase::Gap).p50_us / 1e3,
+                        phase(DevicePhase::Gap).p90_us / 1e3,
+                        phase(DevicePhase::Wake).p50_us / 1e3,
                     )
                 })
                 .collect();
@@ -1435,12 +1462,14 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
                 .fold(0.0, f64::max);
             println!(
                 "RES {name} {how}: per step (medians): {}; host besides the devices {:.3} ms \
-                 (plan {:.3}, record {:.3}, commit {:.3})",
+                 (plan {:.3}, record {:.3}, commit {:.3}, from the last device's end to the next \
+                 dispatch {:.3})",
                 devices.join("; "),
                 (step.p50_us - slowest) / 1e3,
                 snapshot.phase(Phase::Plan).p50_us / 1e3,
                 snapshot.phase(Phase::Write).p50_us / 1e3,
                 snapshot.phase(Phase::Commit).p50_us / 1e3,
+                snapshot.phase(Phase::Turnaround).p50_us / 1e3,
             );
             if args.profile {
                 print_profile(&profile, &format!("{name} {how}"));
@@ -1492,7 +1521,11 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
              without"
         );
     }
+    let begun = Instant::now();
     runtime.shutdown();
+    drop(runtime);
+    drop(model);
+    println!("RES unload {:.2} s", begun.elapsed().as_secs_f64());
 }
 
 /// One request of a conversation: the messages, the seconds from the submit to
@@ -1574,6 +1607,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
         window_rows: if args.window > 1 { 2 * args.window } else { 0 },
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
+        graphs: !args.launches,
         ..Options::default()
     };
     let devices: Vec<Device> =

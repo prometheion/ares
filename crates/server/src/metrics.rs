@@ -56,7 +56,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
 /// The counters and gauges of `GET /metrics`.
 fn stats_text(stats: &ares_api::EngineStats) -> String {
     let (ram, ssd) = (&stats.ram, &stats.ssd);
-    let rows: [(&str, &str, &str, u64); 68] = [
+    let rows: [(&str, &str, &str, u64); 71] = [
         (
             "cache_transfer_nanoseconds_total",
             "counter",
@@ -181,6 +181,24 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             stats.requests_displaced,
         ),
         ("steps_total", "counter", "Steps of the engine", stats.steps),
+        (
+            "graph_pieces_total",
+            "counter",
+            "Pieces of steps the devices ran as CUDA graphs",
+            stats.graph_pieces,
+        ),
+        (
+            "graph_instances_total",
+            "counter",
+            "Pieces of steps that needed a graph instance of their own instead of updating one",
+            stats.graph_instances,
+        ),
+        (
+            "graph_failures_total",
+            "counter",
+            "Graph instances the driver could not make at the first try",
+            stats.graph_failures,
+        ),
         ("prompt_tokens_total", "counter", "Prompt tokens computed", stats.prompt_tokens),
         ("generated_tokens_total", "counter", "Tokens generated", stats.generated_tokens),
         ("drafts_proposed_total", "counter", "Draft tokens put to the test", stats.drafts_proposed),

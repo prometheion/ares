@@ -708,6 +708,9 @@ impl Engine for Runtime {
                 pending: c.ssd.pending,
                 checkpoints_skipped: c.ssd.states_skipped,
             },
+            graph_pieces: c.graphs.pieces,
+            graph_instances: c.graphs.instantiated,
+            graph_failures: c.graphs.failed,
         })
     }
 }
