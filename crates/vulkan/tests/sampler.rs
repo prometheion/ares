@@ -26,7 +26,7 @@ use ares_sampler::{
 };
 use ares_vulkan::{
     Args, Device, DeviceBuffer, DevicePtr, Module, SampleBatch, SamplePlan, SamplerKernels,
-    Segment, StepRecord, Stream, device_count,
+    Stream, device_count,
 };
 
 /// Ends the process at once when it exits, with the status it exits with: no exit handler of
@@ -1140,14 +1140,12 @@ fn the_arithmetic_of_the_shaders_equals_the_hosts() {
 }
 
 /// The kernels that keep a draft chain on the device move exactly what they name: the picks into
-/// the records the next kernels read, the rows of the hidden state a chain starts from, and the
-/// carry of each sequence through a step, a window that verified and its commit.
+/// the records the next kernels read, and the rows of the hidden state a chain starts from.
 #[test]
 fn the_draft_kernels_move_what_they_name() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x5eed_1234_abcd_0007);
     let d = 37usize;
-    let carry_rows = 4usize;
     let floats = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| rng.normal()).collect() };
     let read_f32 = |buffer: &DeviceBuffer| -> Vec<f32> {
         let mut bytes = vec![0u8; buffer.len() as usize];
@@ -1238,126 +1236,5 @@ fn the_draft_kernels_move_what_they_name() {
                 "row {r} of the gather"
             );
         }
-
-        // A step of three windows: a first window of a sequence at position 0 (slot 1), a direct
-        // window (slot 0), and a window that continues a sequence (slot 2).
-        let seg = |row0, n_rows, slot, pos0, direct| Segment { row0, n_rows, slot, pos0, direct };
-        let segments = [seg(0, 3, 1, 0, false), seg(3, 4, 0, 5, true), seg(7, 2, 2, 9, false)];
-        let mut step = StepRecord::new(&segments, &[0; 9], None, &[]).unwrap();
-        let hidden = floats(&mut rng, 9 * d);
-        let carry = floats(&mut rng, 3 * carry_rows * d);
-        let step_buffer = buffer(device, step.as_bytes());
-        let hidden_buffer = buffer(device, &f32_bytes(&hidden));
-        let carry_buffer = buffer(device, &f32_bytes(&carry));
-        let out = DeviceBuffer::new(device, (9 * d * 4) as u64).unwrap();
-        let dims = step.dims();
-        // SAFETY: the buffers hold the record, the rows and the carries the calls name.
-        unsafe {
-            kernels
-                .shift_hidden(
-                    &stream,
-                    step_buffer.ptr(),
-                    dims.n_segs,
-                    dims.max_seg_rows,
-                    hidden_buffer.ptr(),
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    out.ptr(),
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let shifted = read_f32(&out);
-        let carry_row = |slot: usize, row: usize| &carry[(slot * carry_rows + row) * d..][..d];
-        for s in &segments {
-            for i in 0..s.n_rows as usize {
-                let r = s.row0 as usize + i;
-                let want: Vec<f32> = if i > 0 {
-                    hidden[(r - 1) * d..r * d].to_vec()
-                } else if s.pos0 == 0 {
-                    vec![0.0; d]
-                } else {
-                    carry_row(s.slot as usize, 0).to_vec()
-                };
-                assert_eq!(
-                    shifted[r * d..(r + 1) * d].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "row {r} of the shift"
-                );
-            }
-        }
-
-        // Keeping the step's final hidden states in the carries: every row of a window that is
-        // not direct (up to the carry's rows), the last row of a direct one in row 0.
-        // SAFETY: as above.
-        unsafe {
-            kernels
-                .keep_hidden(
-                    &stream,
-                    step_buffer.ptr(),
-                    dims.n_segs,
-                    dims.max_seg_rows,
-                    hidden_buffer.ptr(),
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let mut want = carry.clone();
-        for s in &segments {
-            for i in 0..s.n_rows as usize {
-                let r = s.row0 as usize + i;
-                let at = if s.direct {
-                    if i + 1 != s.n_rows as usize {
-                        continue;
-                    }
-                    0
-                } else if i >= carry_rows {
-                    continue;
-                } else {
-                    i
-                };
-                want[(s.slot as usize * carry_rows + at) * d..][..d]
-                    .copy_from_slice(&hidden[r * d..(r + 1) * d]);
-            }
-        }
-        let kept = read_f32(&carry_buffer);
-        assert_eq!(
-            kept.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the carries after keep"
-        );
-
-        // The commit: a window that verified two of its three rows moves row 1 to row 0; one
-        // that kept one row, and a direct one, leave the carry as it is.
-        step.set_accepted(0, 2).unwrap();
-        step.set_accepted(2, 1).unwrap();
-        let commit = buffer(device, step.as_bytes());
-        // SAFETY: as above.
-        unsafe {
-            kernels
-                .commit_hidden(
-                    &stream,
-                    commit.ptr(),
-                    dims.n_segs,
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let row1 = want[(carry_rows + 1) * d..][..d].to_vec();
-        want[carry_rows * d..][..d].copy_from_slice(&row1);
-        let committed = read_f32(&carry_buffer);
-        assert_eq!(
-            committed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the carries after the commit"
-        );
-        println!("{}: the draft kernels move what they name", device.info().name);
     }
 }

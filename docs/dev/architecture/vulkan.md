@@ -125,8 +125,9 @@ GPU that CUDA 13 does not run on.
   several devices hold them, the radix descents of top-k, top-p and typical
   sampling, top-n-sigma, min-p, XTC, temperature and its dynamic form,
   mirostat 1 and 2, the draw, the probabilities before and after the chain,
-  and the draft kernels (picks into the next records, hidden-state gather,
-  shift, keep and commit of the carry). `tests/sampler.rs` is the twin of
+  and the draft kernels (picks into the next records, hidden-state gather;
+  the carry of a draft chain's hidden state from step to step was dropped on
+  both backends, it had no caller). `tests/sampler.rs` is the twin of
   CUDA's: 1312 rows of 41 settings, four shapes of rows and vocabularies
   from one token to Qwen's equal the records of `sample_reference` bit for
   bit on both cards, and so do rows with corrections and masks, with a token
