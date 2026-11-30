@@ -1,0 +1,376 @@
+//! Which of their kernels the experts' decode steps run on a device, measured when a model is
+//! loaded ([`ExpertKernels::measure`]).
+//!
+//! Two choices depend on the card, not on the shape alone (measured 2026-11-29,
+//! `docs/dev/experiments/kernel-profile.md`, "Lever 1, the rest"):
+//!
+//! - Gate and up of the plain form have two shapes that give the same bits: 8 warps a block of
+//!   32 values, each 4 one after the other, or 4 warps of 8, two at a time. A step of few rows
+//!   is a grid of a block per 32 values of each expert, a wave or two of blocks on these cards,
+//!   and which shape fills the card's multiprocessors better depends on how many it has and
+//!   how many blocks it holds at once; with many rows the first shape is never slower.
+//! - Down of the types of blocks of 32 values in the UD files (Q5_1, Q8_0) has the template's
+//!   kernel and the kernel in rows (a warp takes 4 output rows whole), which sum in another
+//!   order: one of them runs for every number of rows, so that a row has the same bits alone
+//!   and in a batch.
+//!
+//! The probe times each on the model's own experts ([`ExpertSample`]: how fast IQ2_S decodes
+//! depends on which rows of its codebook the weights name, and random bytes measured the second
+//! shape slower than the first at 4 rows where a real layer has it 6 % faster; random bytes only
+//! where no sample is given), in turn, for steps of 1, 2, 4 and 8 rows whose rows pick experts
+//! as a model's do (a row shares a fifth of its experts with the next: 10, 18, 34 and 66
+//! experts of a step for a top 10, each in a slot of its own; no layer of a burst reads the
+//! experts of the layer before, and no burst finds the one before in the L2 cache, as a model's
+//! layers, whose experts are their own), and keeps the faster; a kernel within [`AS_FAST_WITHIN`] of the
+//! other is not taken for it. Down is timed after gate and up, as a model's layer runs it (timed
+//! alone, a burst's down kernels find much of the step's down matrices in the L2 cache, which a
+//! model's gate and up read over in between: the kernel in rows then measured 3 to 10 % faster
+//! at 8 rows than in a layer, on the RTX 4070 and the RTX 4060 Ti), and the kernel in rows is
+//! taken only when the layer is faster with it over all numbers of rows and slower at none, not
+//! even within the probe's noise: its gains at 1 to 4 rows do not buy a loss at 8 (on the RTX
+//! 4060 Ti the bench measured it 0.4 to 0.6 % slower at 8 rows of the UD files' types, where the
+//! probe of down alone had it 2 to 4 % faster).
+
+use std::sync::Mutex;
+
+use super::{EXPERT_ROWS, ExpertChoice, ExpertKernels, ExpertShape, HEADER_BYTES, Launch};
+use crate::error::{Result, invalid};
+use crate::kernels::types;
+use crate::memory::DeviceBuffer;
+use crate::stream::{Event, Stream};
+
+/// The other kernel is taken only when it is faster than this factor of the first: the
+/// probe's noise is about a percent.
+const AS_FAST_WITHIN: f32 = 0.98;
+
+/// For how many of the numbers of rows of [`EXPERT_ROWS`] (1, 2 and 4) gate and up may take
+/// the second shape. At 8 rows its kernel (115 registers) ran 4 % faster than the first on the
+/// RTX 4060 Ti over 192 MB of slots and 8 % slower over 384 MB (`expert_layer_bench`, IQ2_S),
+/// while the first ran the same over both: it depends on how much memory the slots span, which
+/// the probe's 100 to 300 MB cannot show for a model's gigabytes of slots.
+const SHAPED_ROWS: usize = 3;
+
+/// The bytes of one of a model's experts, as a slot holds them: the probe of
+/// [`ExpertKernels::measure`] times the kernels on such experts.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertSample<'a> {
+    /// Gate, up and down, each the bytes of one expert's matrix in the shape's types.
+    pub gate: &'a [u8],
+    pub up: &'a [u8],
+    pub down: &'a [u8],
+}
+
+/// Every choice measured in this process, with the ordinal of its device: the kernels of a
+/// device loaded again (a part opened for a trial of its placement, then for good, or a model
+/// loaded again) take the first measurement instead of probing once more.
+static MEASURED: Mutex<Vec<(u32, ExpertShape, ExpertChoice)>> = Mutex::new(Vec::new());
+
+impl ExpertKernels {
+    /// Makes every later [`ExpertKernels::measure`] of `shape` on the device `ordinal` in this
+    /// process take `choice` without probing, as if it had measured it: for a test or a bench
+    /// that runs a model on kernels the probe may choose on another card.
+    pub fn assume(ordinal: u32, shape: &ExpertShape, choice: ExpertChoice) {
+        let mut measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+        measured.retain(|(device, s, _)| !(*device == ordinal && s == shape));
+        measured.push((ordinal, *shape, ExpertChoice { measured: true, ..choice }));
+    }
+
+    /// Measures which kernels run the layers of `shape` on this device and keeps the choice for
+    /// [`ExpertKernels::experts`]; returns it, and the same without measuring again if it has
+    /// been measured on the device in this process. A loader calls it once per expert shape of
+    /// its model, before the expert slots are filled and while the device is idle (a kernel of
+    /// another context that runs at the same time is measured into the choice).
+    ///
+    /// `samples` are some of the model's experts of the shape (8 are plenty; none: random
+    /// bytes). A shape whose types have one kernel each is not probed. Otherwise the probe takes as many
+    /// slots of the shape as a step of 8 rows picks experts (66 for a top 10; more on a card
+    /// whose L2 cache holds a third of them) and a few MiB beside them, freed on return: 100
+    /// MiB for Flash-Next's IQ2_XS file, 200 to 290 MiB for its UD files; fewer slots when that
+    /// much is not free. It takes 20 to 100 ms.
+    pub fn measure(
+        &self,
+        shape: &ExpertShape,
+        samples: &[ExpertSample<'_>],
+    ) -> Result<ExpertChoice> {
+        let known = self.choice(shape);
+        if known.measured {
+            return Ok(known);
+        }
+        let ordinal = self.device.ordinal();
+        let earlier = MEASURED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(device, s, _)| *device == ordinal && s == shape)
+            .map(|(_, _, choice)| *choice);
+        if let Some(choice) = earlier {
+            self.keep_choice(shape, choice);
+            return Ok(choice);
+        }
+        shape.check()?;
+        let has = |table: &[Option<[crate::module::Function; 4]>], ty| {
+            types::index(ty).is_some_and(|i| table[i].is_some())
+        };
+        let shaped = has(&self.gate_up_w4, shape.gate_ty);
+        let in_rows = has(&self.down_rows, shape.down_ty) && !Self::fields(shape);
+        let mut choice = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
+        if shaped || in_rows {
+            let (gate_up_us, down_us) = self.probe(shape, samples, shaped, in_rows)?;
+            choice.gate_up_us = gate_up_us;
+            choice.down_us = down_us;
+            for (rows, us) in gate_up_us.iter().enumerate().take(SHAPED_ROWS) {
+                choice.gate_up_w4[rows] = shaped && us[1] < us[0] * AS_FAST_WITHIN;
+            }
+            // One down kernel for every number of rows: the kernel in rows when it is faster by
+            // the margin over all of them and slower at none (the probe stops timing it at the
+            // first number of rows where it is slower, which leaves the others at 0).
+            let measured = down_us.iter().all(|us| us[0] > 0.0 && us[1] > 0.0);
+            let relative = down_us.map(|us| us[1] / us[0]);
+            let mean = relative.iter().sum::<f32>() / relative.len() as f32;
+            choice.down_rows =
+                in_rows && measured && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= 1.0);
+        }
+        MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((ordinal, *shape, choice));
+        self.keep_choice(shape, choice);
+        Ok(choice)
+    }
+
+    /// The time of each kernel the probe compares, microseconds a layer, for 1, 2, 4 and 8
+    /// rows: `[gate and up in the first shape, in the second]` and the layer's experts whole
+    /// `[with down by the template, in rows]`, 0 for what is not compared.
+    #[allow(clippy::type_complexity)]
+    fn probe(
+        &self,
+        shape: &ExpertShape,
+        samples: &[ExpertSample<'_>],
+        shaped: bool,
+        in_rows: bool,
+    ) -> Result<([[f32; 2]; 4], [[f32; 2]; 4])> {
+        /// Every kernel is timed this many times, in turn with the other, as a run of `BURST`
+        /// layers; its fastest run counts. The first round warms the clocks and the caches up
+        /// and is not counted.
+        const ROUNDS: usize = 3;
+        const BURST: u32 = 12;
+        /// The bytes of random data the weights are made of without samples, repeated.
+        const PATTERN: usize = 1 << 20;
+        let device = &self.device;
+        let k = shape.top_k;
+        let slot = shape.slot_bytes().unwrap_or(u64::MAX);
+        let max_rows = *EXPERT_ROWS.last().unwrap_or(&1);
+        // A slot for every expert a step of the most rows picks, and at least three times the
+        // L2 cache, so that the experts of a step and of consecutive layers come from memory;
+        // fewer (down to 2 top_k) when that much memory is not free.
+        let l2 = u64::from(device.info().l2_cache_bytes);
+        let wanted = (u64::from(picked_by(k, max_rows)).max((3 * l2).div_ceil(slot)) as u32)
+            .min(shape.n_experts);
+        let mut n_slots = wanted;
+        let pool = loop {
+            match DeviceBuffer::new(device, u64::from(n_slots) * slot) {
+                Ok(pool) => break pool,
+                Err(e) if n_slots <= 2 * k => return Err(e),
+                Err(_) => n_slots = (n_slots / 2).max(2 * k).min(shape.n_experts),
+            }
+        };
+        let stream = Stream::new(device, 0)?;
+        // The samples in the first slots, then copied into the others; or random bytes.
+        let mut filled = if samples.is_empty() {
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let pattern: Vec<u8> = (0..PATTERN.min(pool.len() as usize))
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 32) as u8
+                })
+                .collect();
+            pool.write(0, &pattern)?;
+            pattern.len() as u64
+        } else {
+            let parts = [
+                (0, shape.gate_bytes()),
+                (shape.up_offset().unwrap_or(0), shape.gate_bytes()),
+                (shape.down_offset().unwrap_or(0), shape.down_bytes()),
+            ];
+            let n = samples.len().min(n_slots as usize);
+            for (i, sample) in samples[..n].iter().enumerate() {
+                let data = [sample.gate, sample.up, sample.down];
+                for ((offset, bytes), data) in parts.iter().zip(data) {
+                    if *bytes != Some(data.len() as u64) {
+                        return Err(invalid(
+                            "expert sample",
+                            format!("{} bytes where the shape has {bytes:?}", data.len()),
+                        ));
+                    }
+                    pool.write(i as u64 * slot + offset, data)?;
+                }
+            }
+            n as u64 * slot
+        };
+        while filled < pool.len() {
+            let len = filled.min(pool.len() - filled);
+            // SAFETY: both ranges are inside `pool` and do not overlap.
+            unsafe { stream.copy(pool.ptr().offset(filled), pool.ptr(), len as usize)? };
+            filled += len;
+        }
+        // Expert e is in slot e m mod n_slots, m prime to n_slots: the experts of a group of
+        // rows are scattered over the slots, as a model's are.
+        let m = [37u32, 41, 43, 47].into_iter().find(|m| !n_slots.is_multiple_of(*m)).unwrap_or(1);
+        let table: Vec<u8> = (0..shape.n_experts)
+            .flat_map(|e| if e < n_slots { (e * m % n_slots) as i32 } else { -1 }.to_le_bytes())
+            .collect();
+        let table_buffer = DeviceBuffer::new(device, table.len() as u64)?;
+        table_buffer.write(0, &table)?;
+        let record_stride = shape.record_bytes(max_rows).next_multiple_of(16);
+        let records = DeviceBuffer::new(device, u64::from(BURST) * record_stride)?;
+        let act = DeviceBuffer::new(
+            device,
+            crate::Kernels::quantized_activation_bytes(shape.n_embd, max_rows),
+        )?;
+        let hidden = DeviceBuffer::new(device, shape.hidden_bytes(max_rows))?;
+        let out = DeviceBuffer::new(device, 4 * u64::from(max_rows) * u64::from(shape.n_embd))?;
+        // The rows' codes random, their scales and the hidden values of the byte 0x3c (finite
+        // numbers in every form).
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let codes = (crate::Kernels::quantized_activation_bytes(shape.n_embd, max_rows) as usize)
+            .min(max_rows as usize * shape.n_embd as usize);
+        let mut bytes = vec![0x3cu8; act.len() as usize];
+        for b in &mut bytes[..codes] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 32) as u8;
+        }
+        act.write(0, &bytes)?;
+        // SAFETY: the whole of each buffer.
+        unsafe {
+            stream.fill(hidden.ptr(), 0x3c, hidden.len() as usize)?;
+            stream.fill(out.ptr(), 0, out.len() as usize)?;
+        }
+        stream.synchronize()?;
+        // Written before every timed run, so that it finds nothing of the run before in the
+        // L2 cache (the runs of the two kernels take turns over the same slots).
+        let flush = DeviceBuffer::new(device, 2 * l2.max(1 << 20))?;
+        let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+        let mut gate_up_us = [[0.0f32; 2]; 4];
+        let mut down_us = [[0.0f32; 2]; 4];
+        // From the most rows down: the kernel in rows is out at the first number of rows where
+        // the layer is slower with it, and the others need not time it.
+        let mut rows_out = !in_rows;
+        for (index, &n_rows) in EXPERT_ROWS.iter().enumerate().rev() {
+            // Each layer of a burst starts after the experts of the layer before
+            // ([`probe_record`]), so that it reads none of them from the L2 cache.
+            for layer in 0..BURST {
+                let first = layer * picked_by(k, n_rows);
+                let record = probe_record(shape, n_rows, first, n_slots);
+                records.write(u64::from(layer) * record_stride, &record)?;
+            }
+            let groups = Some(shape.top_k * n_rows);
+            let time = |choice: &ExpertChoice, launch: Launch| -> Result<f32> {
+                // SAFETY: the whole of the buffer.
+                unsafe { stream.fill(flush.ptr(), 0, flush.len() as usize)? };
+                start.record(&stream)?;
+                for layer in 0..BURST {
+                    let record = records.ptr().offset(u64::from(layer) * record_stride);
+                    // SAFETY: the buffers were sized for this shape and up to 8 rows; every
+                    // expert a record names is in its slot.
+                    unsafe {
+                        self.experts_with(
+                            &stream,
+                            shape,
+                            pool.ptr(),
+                            table_buffer.ptr(),
+                            record,
+                            act.ptr(),
+                            hidden.ptr(),
+                            out.ptr(),
+                            None,
+                            n_rows,
+                            groups,
+                            choice,
+                            launch,
+                        )?
+                    };
+                }
+                end.record(&stream)?;
+                end.synchronize()?;
+                Ok(end.elapsed_ms_since(&start)? * 1000.0 / BURST as f32)
+            };
+            let mut gate_best = [f32::INFINITY; 2];
+            let mut down_best = [f32::INFINITY; 2];
+            for round in 0..=ROUNDS {
+                for other in [false, true] {
+                    if other && (!shaped || index >= SHAPED_ROWS) {
+                        continue;
+                    }
+                    let choice = ExpertChoice { gate_up_w4: [other; 4], ..ExpertChoice::DEFAULT };
+                    let us = time(&choice, Launch::GateUp)?;
+                    if round > 0 {
+                        gate_best[usize::from(other)] = gate_best[usize::from(other)].min(us);
+                    }
+                }
+                // The whole layer, gate and up in the first shape (module docs).
+                for other in [false, true].into_iter().filter(|_| !rows_out) {
+                    let choice = ExpertChoice { down_rows: other, ..ExpertChoice::DEFAULT };
+                    let us = time(&choice, Launch::Both)?;
+                    if round > 0 {
+                        down_best[usize::from(other)] = down_best[usize::from(other)].min(us);
+                    }
+                }
+            }
+            let finite = |us: f32| if us.is_finite() { us } else { 0.0 };
+            gate_up_us[index] = gate_best.map(finite);
+            down_us[index] = down_best.map(finite);
+            rows_out |= down_best[1] > down_best[0];
+        }
+        Ok((gate_up_us, down_us))
+    }
+}
+
+/// The experts of the slots each row of a probe step picks after the first: a row shares a
+/// fifth of its `k` experts with the row before (rows of a model's step pick 64 to 74
+/// experts of 80 at a top 10 of 512).
+fn row_step(k: u32) -> u32 {
+    (k - k / 5).max(1)
+}
+
+/// How many experts a probe step of `n_rows` rows picks.
+fn picked_by(k: u32, n_rows: u32) -> u32 {
+    (n_rows - 1) * row_step(k) + k
+}
+
+/// The route record of a probe step of `n_rows` rows whose first row picks the experts `first`
+/// to `first + k - 1` of the slots, and row b those from `first + b` [`row_step`] on (module
+/// docs): its header, the picks (unused by the decode kernels) and the groups, as
+/// `ares_expert_select` writes them.
+fn probe_record(shape: &ExpertShape, n_rows: u32, first: u32, n_slots: u32) -> Vec<u8> {
+    let k = shape.top_k;
+    let mut rows_of = std::collections::BTreeMap::<u32, u32>::new();
+    for b in 0..n_rows {
+        for j in 0..k {
+            let expert = (first + b * row_step(k) + j) % n_slots;
+            *rows_of.entry(expert).or_insert(0) |= 1 << b;
+        }
+    }
+    let cap = (k * n_rows) as usize;
+    let mut record = vec![0u8; HEADER_BYTES + cap * 8];
+    // The header: token, groups, missing experts, pairs.
+    let header = [1u32, rows_of.len() as u32, 0, cap as u32];
+    for (at, word) in header.iter().enumerate() {
+        record[4 * at..4 * at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut first_pair = 0u32;
+    for (expert, rows) in rows_of {
+        let mut group = Vec::with_capacity(super::GROUP_BYTES);
+        group.extend_from_slice(&expert.to_le_bytes());
+        group.extend_from_slice(&(expert as i32).to_le_bytes());
+        group.extend_from_slice(&rows.to_le_bytes());
+        group.extend_from_slice(&first_pair.to_le_bytes());
+        for b in 0..crate::kernels::MAX_BATCH {
+            let weight = if rows >> b & 1 == 1 { 0.1f32 } else { 0.0 };
+            group.extend_from_slice(&weight.to_le_bytes());
+        }
+        record.extend_from_slice(&group);
+        first_pair += rows.count_ones();
+    }
+    record
+}

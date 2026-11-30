@@ -16,6 +16,19 @@ pub const TOP_LOGPROBS_MAX: u32 = 20;
 /// ([`SamplerKind::order_problem`]).
 pub const SAMPLER_STAGES_MAX: usize = 16;
 
+/// The tokens of thinking that, all one cycle, end the thinking (the loop
+/// guard's built-in value of `reasoning_loop_tokens`).
+pub const LOOP_TOKENS: u32 = 512;
+/// The longest cycle of tokens that counts as a loop in the thinking (the
+/// built-in value of `reasoning_loop_period`).
+pub const LOOP_PERIOD: u32 = 64;
+/// The longest cycle a request may ask the guard to look for: the guard
+/// compares every token with the ones before it, a cycle's length back.
+pub const LOOP_PERIOD_MAX: u32 = 1024;
+/// The times one token in a row that end a reply (the built-in value of
+/// `repeat_run_tokens`).
+pub const RUN_TOKENS: u32 = 256;
+
 /// A token, or a text whose tokens, that a logit bias names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BiasKey {
@@ -222,6 +235,54 @@ pub struct Sampling {
     /// spent (llama.cpp's `reasoning_budget_message`); `None` or empty:
     /// nothing.
     pub reasoning_budget_message: Option<String>,
+    /// The guard against a loop in the thinking: it is ended when its last
+    /// this many tokens go round one cycle (see
+    /// [`reasoning_loop_period`](Sampling::reasoning_loop_period)). `Some(0)`
+    /// switches the check off; `None`: [`LOOP_TOKENS`].
+    pub reasoning_loop_tokens: Option<u32>,
+    /// The longest cycle of tokens that counts as a loop in the thinking, at
+    /// most [`LOOP_PERIOD_MAX`] and at most half of
+    /// [`reasoning_loop_tokens`](Sampling::reasoning_loop_tokens); `None`:
+    /// [`LOOP_PERIOD`].
+    pub reasoning_loop_period: Option<u32>,
+    /// The guard against whole passages that come again and again in the
+    /// thinking, whatever the length of their cycle: the share (above 0, at
+    /// most 1) of the thinking's last stretch that lies inside passages seen
+    /// three times, at which the thinking is ended. `Some(0.0)` or `None`:
+    /// not looked for, as it can take repeated useful text (code, a table)
+    /// for a loop.
+    pub reasoning_loop_passages: Option<f32>,
+    /// One token this many times in a row ends a reply, as a limit does; of a
+    /// thinking model's reply, in its answer. `Some(0)` switches the check
+    /// off; `None`: [`RUN_TOKENS`].
+    pub repeat_run_tokens: Option<u32>,
+}
+
+/// What the loop guard looks for: a request's fields with the built-in
+/// values where it names none ([`Sampling::loop_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopLimits {
+    /// The thinking's last this many tokens, all one cycle, end it; 0: no such
+    /// check.
+    pub thinking_tokens: u32,
+    /// The longest such cycle.
+    pub thinking_period: u32,
+    /// The share of repeated passages that ends the thinking; 0: not looked
+    /// for.
+    pub passage_share: f32,
+    /// One token this many times in a row ends a reply; 0: no such check.
+    pub run_tokens: u32,
+}
+
+impl Default for LoopLimits {
+    fn default() -> Self {
+        Self {
+            thinking_tokens: LOOP_TOKENS,
+            thinking_period: LOOP_PERIOD,
+            passage_share: 0.0,
+            run_tokens: RUN_TOKENS,
+        }
+    }
 }
 
 /// A sampling parameter outside its valid range.
@@ -237,6 +298,52 @@ pub struct SamplingError {
 }
 
 impl Sampling {
+    /// The loop guard's thresholds, from the fields that are set and the
+    /// built-in values for the rest; a pair that cannot hold together (a
+    /// cycle that would not come round twice in the tokens it is looked for
+    /// in) is refused. The pair is judged where the request and the model's
+    /// defaults have come together, not in [`validate`](Sampling::validate):
+    /// a default of the model alone is judged against the built-in value of
+    /// the other.
+    pub fn loop_limits(&self) -> Result<LoopLimits, SamplingError> {
+        self.check_loop_fields()?;
+        let limits = LoopLimits {
+            thinking_tokens: self.reasoning_loop_tokens.unwrap_or(LOOP_TOKENS),
+            thinking_period: self.reasoning_loop_period.unwrap_or(LOOP_PERIOD),
+            passage_share: self.reasoning_loop_passages.unwrap_or(0.0),
+            run_tokens: self.repeat_run_tokens.unwrap_or(RUN_TOKENS),
+        };
+        if limits.thinking_tokens != 0
+            && u64::from(limits.thinking_tokens) < 2 * u64::from(limits.thinking_period)
+        {
+            return Err(SamplingError {
+                field: "reasoning_loop_tokens",
+                requirement: "0 (no check) or at least twice reasoning_loop_period, so that a \
+                              cycle comes round twice",
+                value: f64::from(limits.thinking_tokens),
+            });
+        }
+        Ok(limits)
+    }
+
+    /// The range of each field of the loop guard on its own.
+    fn check_loop_fields(&self) -> Result<(), SamplingError> {
+        check(
+            "reasoning_loop_passages",
+            "a number from 0 (not looked for) to 1",
+            self.reasoning_loop_passages,
+            |v| (0.0..=1.0).contains(&v),
+        )?;
+        match self.reasoning_loop_period {
+            Some(period) if !(1..=LOOP_PERIOD_MAX).contains(&period) => Err(SamplingError {
+                field: "reasoning_loop_period",
+                requirement: "from 1 to 1024 tokens",
+                value: f64::from(period),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Checks every set field. NaN and infinities are refused everywhere: they
     /// do not come out of a JSON parser, but a front end that builds values
     /// from other sources must not be able to push one into the sampler,
@@ -333,7 +440,7 @@ impl Sampling {
                 value: f64::from(l.top),
             });
         }
-        Ok(())
+        self.check_loop_fields()
     }
 }
 
@@ -509,5 +616,53 @@ mod tests {
         let letters: Vec<_> = "dkypsmtxe".chars().map(SamplerKind::from_letter).collect();
         assert!(letters.iter().all(Option::is_some));
         assert_eq!(SamplerKind::from_letter('i'), None);
+    }
+
+    #[test]
+    fn the_loop_guard_has_built_in_values_and_refuses_what_cannot_hold() {
+        assert_eq!(Sampling::default().loop_limits(), Ok(LoopLimits::default()));
+        assert_eq!(
+            LoopLimits::default(),
+            LoopLimits {
+                thinking_tokens: 512,
+                thinking_period: 64,
+                passage_share: 0.0,
+                run_tokens: 256
+            }
+        );
+        let set = with(|s| {
+            s.reasoning_loop_tokens = Some(2048);
+            s.reasoning_loop_period = Some(1024);
+            s.reasoning_loop_passages = Some(0.5);
+            s.repeat_run_tokens = Some(0);
+        });
+        assert_eq!(set.validate(), Ok(()));
+        let limits = set.loop_limits().unwrap();
+        assert_eq!(limits.thinking_tokens, 2048);
+        assert_eq!(limits.thinking_period, 1024);
+        assert_eq!(limits.passage_share, 0.5);
+        assert_eq!(limits.run_tokens, 0);
+        // The check off: any period is then only the range's.
+        let off = with(|s| s.reasoning_loop_tokens = Some(0));
+        assert_eq!(off.loop_limits().unwrap().thinking_tokens, 0);
+        // Each field alone is judged by its range; the pair where they meet.
+        let short = with(|s| s.reasoning_loop_tokens = Some(100));
+        assert_eq!(short.validate(), Ok(()));
+        assert_eq!(short.loop_limits().unwrap_err().field, "reasoning_loop_tokens");
+        let both = with(|s| {
+            s.reasoning_loop_tokens = Some(100);
+            s.reasoning_loop_period = Some(50);
+        });
+        assert!(both.loop_limits().is_ok());
+        let wide = with(|s| s.reasoning_loop_period = Some(1025));
+        assert_eq!(wide.validate().unwrap_err().field, "reasoning_loop_period");
+        assert_eq!(
+            with(|s| s.reasoning_loop_period = Some(0)).validate().unwrap_err().field,
+            "reasoning_loop_period"
+        );
+        for share in [-0.1, 1.1, f32::NAN] {
+            let bad = with(|s| s.reasoning_loop_passages = Some(share));
+            assert_eq!(bad.validate().unwrap_err().field, "reasoning_loop_passages", "{share}");
+        }
     }
 }

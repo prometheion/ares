@@ -146,6 +146,19 @@ async fn a_json_schema_is_obeyed_and_the_reply_parses() {
     assert!(is_person(&serde_json::from_str(text).expect(text)), "{text:?}");
 }
 
+/// `ignore_eos` with a schema: the reply ends where the schema is whole, with
+/// `stop`, and not in an error.
+#[tokio::test]
+async fn with_ignore_eos_a_reply_ends_where_its_schema_is_whole() {
+    let Some(served) = Served::start(false).await else { return };
+    let extra = json!({"json_schema": person_schema(), "ignore_eos": true, "seed": 1});
+    let choice = served.chat("Describe a made-up person.", extra).await;
+    let text = content(&choice);
+    let value: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+    assert!(is_person(&value), "{text:?}");
+    assert_eq!(choice["finish_reason"], "stop", "{text:?}");
+}
+
 #[tokio::test]
 async fn json_object_gives_an_object_that_parses() {
     let Some(served) = Served::start(false).await else { return };

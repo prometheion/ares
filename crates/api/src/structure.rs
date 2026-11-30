@@ -47,8 +47,7 @@ impl Structure {
 ///
 /// A structure with an interrupt and without a trigger binds every reply: it
 /// either closes its reasoning and follows the structure's rule, or writes
-/// the text and follows this one. Such a reply may not end while it thinks:
-/// the end tokens are not allowed in its reasoning.
+/// the text and follows this one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interrupt {
     /// The text; it is not empty.
@@ -78,7 +77,10 @@ pub enum Start {
     /// At the first token of the reply.
     Reply,
     /// After the reasoning: the reply thinks first, and the rule binds the text
-    /// that follows the closing tag. The tokens of the reasoning are free.
+    /// that follows the closing tag. The tokens of the reasoning are free, but
+    /// for the end of the reply when the structure has no trigger: a rule that
+    /// binds every reply is not left out by a reply that ends while it
+    /// thinks.
     AfterReasoning {
         /// The tag that opens the reasoning, for a reply that may begin with
         /// it (the prompt did not write it): the reply either starts with this

@@ -102,7 +102,7 @@ fn say(runtime: &Runtime, text: &str) -> Result<String, EngineError> {
             model: "q".into(),
             prompt: Prompt::Chat {
                 messages: vec![Message::new(Role::User, text)],
-                tools: None,
+                tools: Vec::new(),
                 variables: Vec::new(),
                 continue_final: false,
             },

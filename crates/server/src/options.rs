@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use ares_tokenizer::Json;
+use ares_api::Json;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
@@ -741,6 +741,43 @@ pub const OPTIONS: &[Opt] = &[
         "What is written before the end of the thinking when its budget is spent \
          [default: none]"
     ),
+    field!(
+        "--reasoning-loop-tokens",
+        reasoning_loop_tokens,
+        count,
+        "<N>",
+        "a number of tokens, 0 for no such check, and at least twice --reasoning-loop-period",
+        "The tokens of thinking that, all going round one cycle, end it (as a spent budget \
+         ends it): the guard against a loop; 0 looks for none [default: 512]"
+    ),
+    field!(
+        "--reasoning-loop-period",
+        reasoning_loop_period,
+        count,
+        "<N>",
+        "a number of tokens from 1 to 1024, at most half of --reasoning-loop-tokens",
+        "The longest cycle, in tokens, that counts as a loop in the thinking [default: 64]"
+    ),
+    field!(
+        "--reasoning-loop-passages",
+        reasoning_loop_passages,
+        number,
+        "<SHARE>",
+        "a number from 0 (not looked for) to 1",
+        "Also look for whole passages that come again in the thinking, whatever the length of \
+         their cycle: the thinking is ended when this share of its last 1024 tokens lies in \
+         passages of 16 tokens that it has three times or more. It can take repeated code or a \
+         table for a loop [default: 0, not looked for]"
+    ),
+    field!(
+        "--repeat-run-tokens",
+        repeat_run_tokens,
+        count,
+        "<N>",
+        "a number of tokens, 0 for no such check",
+        "The times one token in a row that end a reply, as a limit of tokens would (in the \
+         answer of a model that thinks); 0 looks for none [default: 256]"
+    ),
     Opt::model(
         defaults::MAX_TOKENS,
         "<N>",
@@ -976,7 +1013,7 @@ fn chat_variable(value: &str) -> Result<(String, Json), Invalid> {
     if name.is_empty() {
         return Err(invalid("--chat-var", value, expected));
     }
-    let value = Json::parse(value).unwrap_or_else(|_| Json::String(value.to_owned()));
+    let value = serde_json::from_str(value).unwrap_or_else(|_| Json::String(value.to_owned()));
     Ok((name.to_owned(), value))
 }
 

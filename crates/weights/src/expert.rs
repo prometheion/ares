@@ -510,6 +510,16 @@ impl SlotSet {
         })
     }
 
+    /// Every expert whose data is in place ([`SlotSet::contains`]), with whether it is
+    /// on loan ([`SlotSet::is_loaned`]), in the order of the slots: a walk over the
+    /// slots instead of a look at every expert of the layer.
+    pub fn holdings(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.slots.iter().zip(&self.loaned).filter_map(|(s, loaned)| match s {
+            Slot::Holds(e) => Some((*e, *loaned)),
+            _ => None,
+        })
+    }
+
     /// Makes `expert`, a member on loan, a member like any other, and puts
     /// `instead`, a member, on loan in its place: a promotion that moves no
     /// bytes.
@@ -923,6 +933,42 @@ mod tests {
         set.routed(&[5], 3);
         assert_eq!(set.start_read(6, Want::Spare, 4, heat.layer(0)), Start::NoRoom);
         assert!(matches!(set.start_read(6, Want::Guess, 4, heat.layer(0)), Start::Slot(_)));
+    }
+
+    #[test]
+    fn the_holdings_are_the_members_with_their_loans() {
+        let heat = [0.0, 9.0, 5.0, 7.0, 8.0, 1.0];
+        let mut set = SlotSet::new(6, 4);
+        let holdings = |set: &SlotSet| {
+            let mut walked: Vec<(u32, bool)> = set.holdings().collect();
+            walked.sort_unstable();
+            let looked: Vec<(u32, bool)> =
+                (0..6).filter(|e| set.contains(*e)).map(|e| (e, set.is_loaned(e))).collect();
+            assert_eq!(walked, looked);
+            walked
+        };
+        for expert in [1, 2, 3] {
+            let Start::Slot(swap) = set.start_read(expert, Want::Demand, 1, &heat) else {
+                unreachable!("free slots");
+            };
+            set.commit(&swap);
+        }
+        // An expert on its way is no holding yet.
+        let Start::Slot(loading) = set.start_read(5, Want::Demand, 1, &heat) else {
+            unreachable!("a free slot");
+        };
+        assert_eq!(holdings(&set), [(1, false), (2, false), (3, false)]);
+        set.lend(2);
+        set.commit(&loading);
+        assert_eq!(holdings(&set), [(1, false), (2, true), (3, false), (5, false)]);
+        // A read that evicts the member on loan, and a slot given back.
+        let Start::Slot(swap) = set.start_read(4, Want::Demand, 2, &heat) else {
+            unreachable!("a member on loan");
+        };
+        assert_eq!(swap.evict, Some(2));
+        set.commit(&swap);
+        assert_eq!(set.give_back(1, 3, &heat).len(), 1);
+        assert_eq!(holdings(&set).len(), 3);
     }
 
     #[test]

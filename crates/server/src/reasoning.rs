@@ -23,6 +23,7 @@
 //! | `--reasoning-preserve` | start (on); `chat_template_kwargs` | `preserve_reasoning` as a chat variable |
 //! | `chat_template_kwargs` | per request | chat variables |
 //! | `--reasoning-budget-tokens`, `--reasoning-budget-message` | start; `reasoning_budget_tokens`, `thinking_budget_tokens`, vLLM's `thinking_token_budget`, `reasoning_budget_message` per request | the sampler's budget of thinking: see below |
+//! | `--reasoning-loop-tokens`, `--reasoning-loop-period`, `--reasoning-loop-passages` | start; the same names per request | what the guard takes for a loop in the thinking (Ares's own: `ares-runtime`'s guard) |
 //!
 //! llama-server enforces a budget of thinking tokens in its sampler: once the
 //! thinking has taken that many tokens it forces the tokens of a message and of
@@ -67,6 +68,9 @@ pub(crate) const FIELDS: &[&str] = &[
     "thinking_budget_tokens",
     "thinking_token_budget",
     "reasoning_budget_message",
+    "reasoning_loop_tokens",
+    "reasoning_loop_period",
+    "reasoning_loop_passages",
     "reasoning_control",
 ];
 
@@ -110,6 +114,11 @@ pub(crate) struct Asked {
     /// ends the thinking when it is spent.
     pub budget: Option<u32>,
     pub budget_message: Option<String>,
+    /// What the request says counts as a loop in the thinking (the guard's
+    /// thresholds, [`Sampling::loop_limits`](ares_api::Sampling::loop_limits)).
+    pub loop_tokens: Option<u32>,
+    pub loop_period: Option<u32>,
+    pub loop_passages: Option<f32>,
 }
 
 /// Reads the fields of a chat request that are about thinking, and refuses
@@ -154,7 +163,16 @@ pub(crate) fn asked(fields: &Fields<'_>) -> Result<Asked, ApiError> {
     // llama.cpp arms its route that ends the thinking with it; here every reply
     // can be ended by that route, so it says nothing more, and is a boolean.
     fields.bool("reasoning_control")?;
-    Ok(Asked { format, variables, effort, budget, budget_message })
+    Ok(Asked {
+        format,
+        variables,
+        effort,
+        budget,
+        budget_message,
+        loop_tokens: fields.uint("reasoning_loop_tokens")?,
+        loop_period: fields.uint("reasoning_loop_period")?,
+        loop_passages: fields.f32("reasoning_loop_passages")?,
+    })
 }
 
 /// The budget of thinking tokens a request names: llama.cpp's
@@ -269,6 +287,21 @@ fn plan(
             "a budget of thinking tokens is for a model that thinks: the chat template of this \
              model has no thinking",
         ));
+    }
+    for (name, set) in [
+        ("reasoning_loop_tokens", asked.loop_tokens.is_some()),
+        ("reasoning_loop_period", asked.loop_period.is_some()),
+        ("reasoning_loop_passages", asked.loop_passages.is_some()),
+    ] {
+        if set && thinking.is_none() {
+            return Err(ApiError::invalid_param(
+                name,
+                format!(
+                    "{name} is for a model that thinks: the chat template of this model has no \
+                     thinking"
+                ),
+            ));
+        }
     }
     let mut variables = asked.variables.clone();
     let mut set = |name: &str, value: Json| {

@@ -45,6 +45,12 @@
 // thread block with a thread per expert.
 #define ARES_EXPERT_MAX_EXPERTS 1024
 
+// Warps of a block of the router's logits, a warp per expert (experts.cu): blocks small enough
+// that a layer's 512 experts spread evenly over the multiprocessors of the cards (the shape of
+// the dense float kernel, 8 experts a block, gave 64 blocks: 2 or 3 on each of an RTX 3060's
+// 28 multiprocessors).
+#define ARES_ROUTER_WARPS 2
+
 // The most experts the router picks per row.
 #define ARES_EXPERT_MAX_K 16
 

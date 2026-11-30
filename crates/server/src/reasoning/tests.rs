@@ -480,6 +480,33 @@ fn a_budget_for_the_thinking_is_read_under_every_name() {
 
 // What it comes to.
 
+#[test]
+fn what_counts_as_a_loop_in_the_thinking_is_read_and_is_for_a_model_that_thinks() {
+    let asked = asked_from(&[
+        ("reasoning_loop_tokens", Json::Int(2048)),
+        ("reasoning_loop_period", Json::Int(100)),
+        ("reasoning_loop_passages", Json::Float(0.25)),
+    ])
+    .unwrap();
+    assert_eq!((asked.loop_tokens, asked.loop_period), (Some(2048), Some(100)));
+    assert_eq!(asked.loop_passages, Some(0.25));
+    // 0 is a value (no check), `null` is none.
+    assert_eq!(
+        asked_from(&[("reasoning_loop_tokens", Json::Int(0))]).unwrap().loop_tokens,
+        Some(0)
+    );
+    assert_eq!(asked_from(&[("reasoning_loop_tokens", Json::Null)]).unwrap().loop_tokens, None);
+    assert!(refused(&[("reasoning_loop_tokens", Json::Int(-1))]).contains("reasoning_loop_tokens"));
+    assert!(refused(&[("reasoning_loop_period", text("long"))]).contains("reasoning_loop_period"));
+    assert!(refused(&[("reasoning_loop_passages", Json::Bool(true))]).contains("a number"));
+    // A model that does not think has no thinking for a loop to be in.
+    for name in ["reasoning_loop_tokens", "reasoning_loop_period", "reasoning_loop_passages"] {
+        let error = planned(&[(name, Json::Int(100))], None).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some(name));
+    }
+    assert!(planned(&[], None).is_ok());
+}
+
 fn planned(members: &[(&str, Json)], thinking: Option<&ThinkingFormat>) -> Result<Plan, ApiError> {
     plan(&asked_from(members)?, thinking, ReasoningFormat::Auto)
 }

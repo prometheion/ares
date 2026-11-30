@@ -455,6 +455,18 @@ pub struct ModelDrafts {
     pub tokens: u32,
 }
 
+/// How a device part ran the pieces of its steps as CUDA graphs, counted since it was made
+/// ([`DeviceModel::graph_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphCounts {
+    /// Pieces recorded and launched as graphs.
+    pub pieces: u64,
+    /// Of those, the ones that needed an instance of their own: the rest updated one they had.
+    pub instantiated: u64,
+    /// Instances the driver could not make at the first try (out of memory, most likely).
+    pub failed: u64,
+}
+
 /// A prompt as the model's tokens, where the parts of a conversation end in
 /// them ([`Model::encode_with_boundaries`]), and the images in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -529,6 +541,12 @@ pub trait DeviceModel: Send {
     /// part without a tower.
     fn tower(&mut self, _stream: &Stream, _job: &mut TowerJob) -> Result<(), ModelError> {
         Err(ModelError::Invalid("this part has no image tower".into()))
+    }
+
+    /// How the part ran pieces of its steps as CUDA graphs so far; zero for a part that
+    /// launches kernel by kernel. Asked after each step.
+    fn graph_counts(&self) -> GraphCounts {
+        GraphCounts::default()
     }
 
     /// Device milliseconds the part's own drafter took in the step that ran

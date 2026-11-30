@@ -119,10 +119,24 @@ pub struct StepTime {
     pub prepare: Duration,
     /// Waiting for the rows of the n-gram table.
     pub rows: Duration,
-    /// Enqueuing the kernels (the device runs meanwhile).
+    /// Enqueuing the kernels (the device runs meanwhile), of which:
     pub enqueue: Duration,
-    /// Waiting for the devices after everything was enqueued.
+    /// the step's beginning on the store and on every part, up to the first layer;
+    pub begin: Duration,
+    /// the layers' launches;
+    pub launch: Duration,
+    /// held back by the lead over the route records the store has handled.
+    pub lead: Duration,
+    /// Waiting for the device with the head after everything was enqueued.
     pub wait: Duration,
+    /// The step's end on the host once the head's logits are in: the picks, the
+    /// n-gram rows asked for, the other parts, the store's end of the step;
+    pub end: Duration,
+    /// of which the store's end of the step (`ExpertStore::end_step` and what goes with it).
+    pub end_store: Duration,
+    /// The store's work on the route records, reads and copies, wherever the step
+    /// served it (inside the lead, the waits and the end).
+    pub store: Duration,
 }
 
 /// What one layer left on its device, for [`Probe::after`].
@@ -262,6 +276,8 @@ pub struct Session<'g> {
     picks: Vec<u32>,
     n_out: usize,
     last: StepTime,
+    /// The parts' beginnings of the running step on the host's clock.
+    begin_time: Duration,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -453,6 +469,7 @@ impl<'g> Session<'g> {
             picks: Vec::new(),
             n_out: 0,
             last: StepTime::default(),
+            begin_time: Duration::ZERO,
         })
     }
 
@@ -633,6 +650,7 @@ impl<'g> Session<'g> {
         // call (`ares_cuda::gate`).
         self.flow.lock_feed().store.grow_ram(1).map_err(|e| Error::invalid(e.to_string()))?;
         let _steps = ares_cuda::gate::Steps::begin();
+        self.flow.host.take();
 
         // The step begins for the store, as the runtime's does: its windows
         // verify drafts (no row is worth less than its expert here).
@@ -643,6 +661,7 @@ impl<'g> Session<'g> {
             let windows = Some((windows.as_slice(), None));
             self.flow.begin(u64::from(self.step), dims.n_rows, windows, index, stream, None)?;
         }
+        self.begin_time = prepared.elapsed();
         // The exchanges between a mixer and its worker are numbered through
         // the steps: eight per layer.
         let per_step = 8 * (self.c.n_layer as u32 + 1);
@@ -663,6 +682,7 @@ impl<'g> Session<'g> {
         if let Some(head) = head {
             self.flow.wait_for(&self.done[head], "a device ran the step")?;
         }
+        let logits_in = Instant::now();
 
         // The picks, and where the sequences are now.
         self.n_out = n_out as usize;
@@ -708,12 +728,19 @@ impl<'g> Session<'g> {
             part.flush_profile()?;
         }
         let ended = Instant::now();
+        let [launch, store, lead, end_store] = self.flow.host.take();
         self.last = StepTime {
             wall: ended - started,
             prepare: prepared - started,
             rows: waited_rows,
             enqueue: (enqueued - prepared).saturating_sub(waited_rows),
-            wait: ended - enqueued,
+            begin: self.begin_time,
+            launch,
+            lead,
+            wait: logits_in - enqueued,
+            end: ended - logits_in,
+            end_store,
+            store,
         };
         Ok(())
     }
@@ -753,7 +780,9 @@ impl<'g> Session<'g> {
                 inbound =
                     Some(unsafe { self.lanes[device - 1].receive(&self.streams[device], parcel)? });
             }
+            let began = Instant::now();
             self.parts[device].begin(&step_env!(self, step, device, fetched, inbound))?;
+            self.begin_time += began.elapsed();
             if let Some(parcel) = parcel.take() {
                 self.lanes[device - 1].release(&self.streams[device], parcel)?;
             }
@@ -844,7 +873,9 @@ impl<'g> Session<'g> {
         let rows = dims.n_rows as usize;
         let mut fetched: Option<Vec<u8>> = None;
         for device in [mixer, worker] {
+            let began = Instant::now();
             self.parts[device].begin(&step_env!(self, step, device, fetched, None))?;
+            self.begin_time += began.elapsed();
         }
         // In front of and behind a probed layer both devices come to rest.
         let both = [worker, mixer];

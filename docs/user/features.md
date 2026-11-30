@@ -56,12 +56,14 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize` ([api.md](api.md)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
-| Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a loop guard |
+| Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a way to end it while it runs, a loop guard with its thresholds as options and request fields, and an opt-in look for passages that come again |
 | Structured output | GBNF `grammar`, `json_schema`, `response_format`; the thinking stays free |
-| Tool calls | held to the tools' schemas by a grammar, streamed, also when opened inside the thinking |
+| Tool calls | held to the tools' schemas by a grammar (the rules of a string argument too), streamed, also when opened inside the thinking; a call the model writes without its marker is read back |
 | Claude Code | works against `/v1/messages`, with `context_management` and `thinking.display` |
 | Reply length | `--max-tokens` and the cap `--max-tokens-limit` |
 | Continuing a message | a last assistant message is continued (prefill) |
+| llama.cpp's web UI | its chat page works against Ares: `/props` as it reads it, `/slots`, `/tools`, a stream that goes on after a reload and is read again from a byte (`X-Conversation-Id`), `n_predict: 0` to fill the prompt cache, `typ_p` ([api.md](api.md#llamacpps-web-ui)) |
+| Documents | text files in a prompt on the three routes, where the part stands (chat `file`, Messages `document`, Responses `input_file`); a PDF is not read yet ([api.md](api.md#documents)) |
 | Prompt progress | llama.cpp's `return_progress` on streams: `prompt_progress` as the prompt is read, also through a pass of Flash-Next ([api.md](api.md#prompt-progress)) |
 | Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits, the state computed once and forked into the questions, several requests in one body |
 

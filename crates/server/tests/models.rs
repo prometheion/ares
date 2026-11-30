@@ -927,4 +927,20 @@ async fn props_of_a_model_that_is_not_loaded_are_read_from_its_preset_and_file()
     // A name no preset has is not found.
     let (status, _) = json(get(&app, "/props?model=nope").await).await;
     assert_eq!(status, 404);
+    // Several models are a router: its own properties have no model in them
+    // (llama.cpp's web UI asks for them first), and each model's say so.
+    let (status, own) = json(get(&app, "/props?autoload=false").await).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["role"], "router");
+    assert_eq!(own["build_info"], ares_server::BUILD_INFO);
+    assert!(
+        own.get("model").is_none() && own.get("default_generation_settings").is_none(),
+        "{own}"
+    );
+    let (_, props) = json(get(&app, "/props?model=t&autoload=false").await).await;
+    assert_eq!(
+        (props["role"].as_str(), props["model_alias"].as_str()),
+        (Some("router"), Some("t"))
+    );
+    assert_eq!(props["total_slots"], 4);
 }

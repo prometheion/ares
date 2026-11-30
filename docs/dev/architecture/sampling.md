@@ -41,7 +41,9 @@ pick what the sequence picks one token at a time. They are:
   rounding.
 - a logit bias: a token and a number, `false` for a token that must never be
   picked, or a text, of which every token gets the bias; `ignore_eos` is a ban
-  on the tokens that end a generation.
+  on the tokens that end a generation, except on a row whose rule (a grammar,
+  a schema, the tools' rule) allows nothing but the end: a reply that is whole
+  ends there, with `stop`, and not in an error.
 
 A request with corrections that depend on the path (penalties, DRY) takes no
 drafts from the model's MTP block: those are made on the device while the

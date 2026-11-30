@@ -2,11 +2,12 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ares_api::Tool;
 use ares_gguf::Gguf;
 
 use crate::bpe::encode_word;
 use crate::cache::{MAX_WORD, WordCache};
-use crate::chat::{ChatError, ChatOptions, ChatTemplate, Message, Tool};
+use crate::chat::{ChatError, ChatOptions, ChatTemplate, Message};
 use crate::error::{Error, Result};
 use crate::pretok;
 use crate::unicode::{classes, sanitize};

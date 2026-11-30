@@ -94,6 +94,7 @@ dependencies = [
  "ares-sampler",
  "ares-tokenizer",
  "llguidance",
+ "regex-syntax",
  "serde_json",
  "thiserror",
  "toktrie",
@@ -226,6 +227,7 @@ dependencies = [
  "ares-api",
  "ares-gguf",
  "minijinja",
+ "serde_json",
  "sha2",
  "thiserror",
 ]

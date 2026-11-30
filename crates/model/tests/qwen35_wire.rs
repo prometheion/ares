@@ -67,7 +67,7 @@ fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_token
                 model: "q".into(),
                 prompt: Prompt::Chat {
                     messages: vec![Message::new(Role::User, question)],
-                    tools: None,
+                    tools: Vec::new(),
                     variables: Vec::new(),
                     continue_final: false,
                 },
