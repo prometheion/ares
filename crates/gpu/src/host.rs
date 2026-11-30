@@ -67,14 +67,19 @@ impl HostDevice {
     /// As `ares_cuda::HostRegistration::new`: the range stays mapped until the lock is
     /// dropped, page-aligned, a whole number of pages.
     pub unsafe fn register(&self, ptr: *const u8, len: usize, read_only: bool) -> Result<HostLock> {
-        // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(match self {
-            HostDevice::Cuda(device) => HostLock::Cuda(unsafe {
-                ares_cuda::HostRegistration::new(device, ptr, len, read_only)?
-            }),
-            HostDevice::Vulkan(device) => HostLock::Vulkan(unsafe {
-                ares_vulkan::HostRegistration::new(device, ptr, len, read_only)?
-            }),
+            HostDevice::Cuda(device) => {
+                // SAFETY: the caller's guarantee is the one of the call it forwards to.
+                let lock =
+                    unsafe { ares_cuda::HostRegistration::new(device, ptr, len, read_only)? };
+                HostLock::Cuda(lock)
+            }
+            HostDevice::Vulkan(device) => {
+                // SAFETY: as above.
+                let lock =
+                    unsafe { ares_vulkan::HostRegistration::new(device, ptr, len, read_only)? };
+                HostLock::Vulkan(lock)
+            }
         })
     }
 
@@ -85,13 +90,14 @@ impl HostDevice {
     ///
     /// As for [`HostDevice::register`].
     pub unsafe fn mapped(&self, ptr: *mut u8, len: usize) -> Result<(HostLock, DevicePtr)> {
-        // SAFETY: as above.
         Ok(match self {
             HostDevice::Cuda(device) => {
+                // SAFETY: the caller's guarantee is the one of the call it forwards to.
                 let (lock, at) = unsafe { ares_cuda::HostRegistration::mapped(device, ptr, len)? };
                 (HostLock::Cuda(lock), at)
             }
             HostDevice::Vulkan(device) => {
+                // SAFETY: as above.
                 let (lock, at) =
                     unsafe { ares_vulkan::HostRegistration::mapped(device, ptr, len)? };
                 (HostLock::Vulkan(lock), crate::vulkan::ptr(at))

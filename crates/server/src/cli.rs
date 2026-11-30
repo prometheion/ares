@@ -545,7 +545,7 @@ mod tests {
     use ares_cuda::{CacheFormat, PruneRule};
     use ares_server::ReasoningFormat;
     use ares_server::defaults::Defaults;
-    use ares_server::plan::{Drafter, ExpertPrune, LoadOptions, SplitKind};
+    use ares_server::plan::{Backend, Drafter, ExpertPrune, LoadOptions, SplitKind};
 
     use super::*;
 
@@ -598,6 +598,8 @@ mod tests {
             "m.gguf",
             "--devices",
             "1,0",
+            "--backend",
+            "vulkan",
             "--split",
             "tensor",
             "--shares",
@@ -622,6 +624,7 @@ mod tests {
         ]);
         let load = options.model.load;
         assert_eq!(load.devices, Some(vec![1, 0]));
+        assert_eq!(load.backend, Some(Backend::Vulkan));
         assert_eq!(load.split, Some(SplitKind::Tensor));
         assert_eq!(load.shares, Some(vec![0.625, 0.375]));
         assert_eq!(load.context, Some(4096));
@@ -906,6 +909,7 @@ mod tests {
         assert_eq!(parse_strs(&["--model=m", "--model=n"]), Err(CliError::Repeated("--model")));
         for (args, flag) in [
             (&["--split", "diagonal"][..], "--split"),
+            (&["--backend", "metal"], "--backend"),
             (&["--devices", "0,one"], "--devices"),
             (&["--devices", ""], "--devices"),
             (&["--shares", "0.5,-0.5"], "--shares"),

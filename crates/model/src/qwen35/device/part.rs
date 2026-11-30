@@ -912,7 +912,7 @@ pub fn exact_bytes(
 
 /// The bytes of partial states the attention plans of an attention block with geometry
 /// `geo` can take on a device with `opts` and `slots` sequences
-/// ([`PlanConfig::state_slots_bound`]): a step of up to `max_rows` rows, of which the
+/// ([`ares_gpu::PlanConfig::state_slots_bound`]): a step of up to `max_rows` rows, of which the
 /// generated rows (one per sequence) or the rows of draft windows (`window_rows`) are
 /// planned alone. A state is, per query head, the weighted V and the log of the sum.
 pub fn partial_state_bytes<C: ares_gpu::PlanConfig>(
