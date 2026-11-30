@@ -18,11 +18,33 @@ impl Cache {
         self.ssd.as_ref().map_or_else(SsdCounters::default, Ssd::counters)
     }
 
+    /// Whether a prompt waits or is computed (`hold`): the writer holds the
+    /// checkpoints it gets back until none does, and writes pages only. On
+    /// the RTX 3060 alone (the model and `--cache` on one QLC drive) the two
+    /// checkpoints that the second turn of an agent's conversation gives up
+    /// and writes ahead, 236 MB, were written inside its prompt, which took
+    /// 0.7 to 1.0 s longer than main's in 3 of 5 sessions; on the test
+    /// machine 0.1 to 0.7 s (review 2 of #90). They go to the drive while
+    /// the reply is computed, as the anchor written ahead must
+    /// ([`Cache::save_end`]). The conductor says it before every pump; the
+    /// drain writes everything.
+    pub(crate) fn hold_writes(&mut self, hold: bool) {
+        if let Some(ssd) = &self.ssd {
+            ssd.hold(hold && !self.draining);
+        }
+    }
+
     /// A buffer for a checkpoint on its way out of its place, which is added
     /// to `batch`: when the batch so far holds every one, it is carried out
     /// first, and when the writer holds every one, the loop waits for it
     /// briefly. This is the one place where the step loop waits for the
-    /// drive, besides a page that would be lost otherwise.
+    /// drive, besides a page that would be lost otherwise. The writer holds
+    /// checkpoints back while a prompt waits ([`Cache::hold_writes`]): when
+    /// it has every buffer, it writes them now, as before, so that a busy
+    /// engine whose prompts never stop writes what main wrote. It does not
+    /// wait while the cache gives way to running requests
+    /// ([`Cache::give_way`]), which wait for the memory: the checkpoint is
+    /// not written.
     pub(in crate::cache) fn state_room(
         &mut self,
         pool: &mut PagePool,
@@ -40,7 +62,14 @@ impl Cache {
                 self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
                 continue;
             }
-            if begun.elapsed() >= patience || !self.wait_for_writer() {
+            // The writer gives buffers back only when it writes: the
+            // checkpoints it holds back go now.
+            if let Some(ssd) = &self.ssd
+                && ssd.holding()
+            {
+                ssd.hold(false);
+            }
+            if self.yielding || begun.elapsed() >= patience || !self.wait_for_writer() {
                 return None;
             }
         }
@@ -102,9 +131,46 @@ impl Cache {
         }
     }
 
+    /// Waits for the writer to store the checkpoints of `hashes` that it
+    /// holds, for [`PATIENCE`] at most: a checkpoint that left its place for
+    /// the drive as a request ended is on its way there while the next turn
+    /// of the conversation comes in, which parts inside the reply and wants
+    /// it back ([`Cache::want_state`]). Until 2026-11-29 that turn found it
+    /// neither in the index nor on the drive and replayed every row from the
+    /// root (the chat suite of review 1 of #90: 6272 to 6406 rows, 26 to 30
+    /// s to the first token on the RTX 3060).
+    ///
+    /// The writer holds checkpoints back while a prompt waits
+    /// ([`Cache::hold_writes`]): this one waits for them, so they go now.
+    pub(in crate::cache) fn await_states(&mut self, hashes: &[ChainHash]) {
+        let begun = Instant::now();
+        loop {
+            self.collect();
+            let Some(ssd) = &mut self.ssd else { return };
+            let away = hashes.iter().any(|hash| ssd.queued.contains(&(Kind::State, *hash)));
+            if away {
+                ssd.hold(false);
+            }
+            let left = PATIENCE.saturating_sub(begun.elapsed());
+            if !away || left.is_zero() || ssd.writing == 0 {
+                return;
+            }
+            match ssd.from_writer.recv_timeout(left) {
+                Ok(done) => self.written(done),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// The writer has finished a record: a page's buffers go back to its
     /// entry in RAM, which the drive has now too, and a checkpoint's buffer
-    /// to the others.
+    /// to the others. The buffer of the checkpoint written last keeps it
+    /// until a buffer is wanted ([`Ssd::state_buffer`]): a prompt that wants
+    /// it back takes it from there, without a read. That is a chat's next
+    /// question, which parts inside the reply and resumes from the anchor
+    /// written ahead while the reply was computed ([`Cache::save_end`]): it
+    /// waited for the read, 41 to 55 ms on the RTX 3060's drive, and in line
+    /// behind it (review 2 of #90).
     pub(super) fn written(&mut self, done: WriteDone) {
         let Some(ssd) = &mut self.ssd else { return };
         ssd.writing -= 1;
@@ -123,6 +189,10 @@ impl Cache {
             }
         }
         match done.kind {
+            Kind::State if done.bytes.is_some() => {
+                let old = ssd.kept.replace((done.hash, done.parts));
+                ssd.free_states.extend(old.map(|(_, parts)| parts));
+            }
             Kind::State => ssd.free_states.push(done.parts),
             Kind::Page => {
                 let Some(ram) = &mut self.in_ram else { return };
@@ -212,22 +282,35 @@ impl Cache {
             }
             if let (Some(state), false) = (job.state, job.state_asked) {
                 let hash = job.pages[state].0;
-                let located = ssd.shared.store().locate(Kind::State, hash);
-                match (located, ssd.state_buffer()) {
-                    (Some(located), Some(parts)) => {
+                // The checkpoint written last may still be in its buffer.
+                let kept = ssd.take_kept(hash);
+                let located = match kept {
+                    Some(_) => None,
+                    None => ssd.shared.store().locate(Kind::State, hash),
+                };
+                match (kept, located) {
+                    (Some(parts), _) => {
                         let job = &mut ssd.jobs[at];
                         job.state_asked = true;
-                        job.outstanding += 1;
-                        let _ = readers.send(ReadJob { job: job.id, index: STATE, located, parts });
+                        job.state_parts = Some(parts);
                     }
-                    // The limit took the checkpoint since the run was planned.
-                    (None, parts) => {
-                        ssd.free_states.extend(parts);
-                        ssd.jobs[at].failed = true;
-                        continue;
-                    }
-                    // No buffer now: the pages wait for the checkpoint.
-                    (Some(_), None) => {}
+                    (None, located) => match (located, ssd.state_buffer()) {
+                        (Some(located), Some(parts)) => {
+                            let job = &mut ssd.jobs[at];
+                            job.state_asked = true;
+                            job.outstanding += 1;
+                            let _ =
+                                readers.send(ReadJob { job: job.id, index: STATE, located, parts });
+                        }
+                        // The limit took the checkpoint since the run was planned.
+                        (None, parts) => {
+                            ssd.free_states.extend(parts);
+                            ssd.jobs[at].failed = true;
+                            continue;
+                        }
+                        // No buffer now: the pages wait for the checkpoint.
+                        (Some(_), None) => {}
+                    },
                 }
             }
             loop {
@@ -278,6 +361,8 @@ impl Cache {
     /// need next, one batch of transfers, and what it came to.
     pub(in crate::cache) fn round(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         self.ask();
+        self.write_parked();
+        self.write_anchor_ahead();
         let per_page = u64::from(self.cells_per_page);
         let (mut batch, mut notes) = (Vec::new(), Vec::new());
         // What left the devices and what leaves RAM, first: the pages of the
@@ -286,6 +371,10 @@ impl Cache {
         let settle = u64::from(self.durable.as_ref().map_or(0, |durable| durable.settle_cells));
         let jobs = self.ssd.as_ref().map_or(0, |ssd| ssd.jobs.len());
         for at in 0..jobs {
+            if self.ssd.as_ref().is_some_and(|ssd| ssd.jobs[at].alone) {
+                self.land_alone(at, pool, exec, &mut batch, &mut notes);
+                continue;
+            }
             loop {
                 let ssd = self.ssd.as_mut().expect("only with a level on SSD");
                 let job = &mut ssd.jobs[at];
@@ -384,6 +473,80 @@ impl Cache {
         }
     }
 
+    /// The checkpoint of the import `at`, which brings it back alone, goes
+    /// into a place once the readers have it: a transfer of `batch`. Without
+    /// a place the import ends.
+    fn land_alone(
+        &mut self,
+        at: usize,
+        pool: &mut PagePool,
+        exec: &mut dyn Executor,
+        batch: &mut Vec<Transfer>,
+        notes: &mut Vec<Note>,
+    ) {
+        let Some(ssd) = &mut self.ssd else { return };
+        let job = &mut ssd.jobs[at];
+        if job.failed || job.done > 0 {
+            return;
+        }
+        let Some(parts) = job.state_parts.take() else { return };
+        let id = job.id;
+        match self.import_place().0 {
+            Some(place) => {
+                // The checkpoint that had the place leaves it for the drive
+                // before this one comes in.
+                self.push_leaving(pool, exec, batch, notes);
+                batch.push(Transfer {
+                    kind: TransferKind::StateIn,
+                    object: place,
+                    keep_form: false,
+                    tail: false,
+                    parts,
+                    ok: false,
+                });
+                notes.push(Note::StateAlone { job: id });
+            }
+            None => {
+                let ssd = self.ssd.as_mut().expect("checked above");
+                ssd.free_states.push(parts);
+                if let Some(job) = ssd.jobs.iter_mut().find(|job| job.id == id) {
+                    job.failed = true;
+                }
+            }
+        }
+    }
+
+    /// The checkpoint that the import `id` brought back alone came into
+    /// `place` (`ok`): it hangs on its page or tail of the index, unless the
+    /// index gave that up meanwhile.
+    pub(in crate::cache) fn state_alone(
+        &mut self,
+        id: u64,
+        place: u32,
+        parts: Vec<TransitPart>,
+        ok: bool,
+    ) {
+        let Some(ssd) = &mut self.ssd else { return };
+        ssd.free_states.push(parts);
+        let Some(job) = ssd.jobs.iter_mut().find(|job| job.id == id) else {
+            self.free(place);
+            return;
+        };
+        let (hash, owner) = (job.pages[0].0, job.owner);
+        let came = ok && !job.failed;
+        // One that did not come is cut, when the round is over.
+        job.done = usize::from(came);
+        job.failed = !came;
+        if !(came && self.hang(hash, place, owner, false)) {
+            self.free(place);
+            return;
+        }
+        // Until a prompt finds it in the index, it is not asked for again:
+        // a trim that took it before would make the prompt read it again and
+        // again ([`Cache::want_state`]).
+        self.ssd.as_mut().expect("checked above").cut(Some(hash));
+    }
+
     /// Lets go of the pages of the runs that ended in the last pump: the
     /// index alone holds them now. The trim after that pump calls it when it
     /// is done, so that it never takes a run from the prompt that waited for
@@ -475,11 +638,13 @@ impl Cache {
             job.failed = true;
         }
         self.draining = true;
+        ssd.hold(false);
         let begun = Instant::now();
         let order = self.in_ram.as_ref().map_or_else(Vec::new, |ram| ram.in_order());
         let cards = self.index.cached_pages();
         let left_behind = self.left_behind();
-        // Checkpoints: of RAM, and of the devices' pages. One whose save
+        // Checkpoints: of RAM, and of the devices' pages, as far as they are
+        // due at the stop ([`Cache::stop_out`]). One whose save
         // waits for a record that will not run (a request's end state, saved
         // with the next record) is not in its place yet: it is not written.
         let saved = |cache: &Self, place: u32| !cache.saves.iter().any(|copy| copy.place == place);
@@ -488,7 +653,7 @@ impl Cache {
                 entry.parts.is_some()
                     && entry
                         .checkpoint
-                        .is_some_and(|h| h.worth && !h.stored && saved(self, h.place))
+                        .is_some_and(|h| h.at_stop && !h.stored && saved(self, h.place))
             });
             if due {
                 self.clean(Item::Checkpoint, *hash);
@@ -500,7 +665,7 @@ impl Cache {
                 && !left_behind.contains(&page.hash)
                 && saved(self, id.0 as u32)
                 && let Some(mut out) =
-                    self.state_out(id.0 as u32, page.hash, page.parent, page.depth)
+                    self.stop_out(id.0 as u32, page.hash, page.parent, page.depth)
             {
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, page.hash);
@@ -519,7 +684,7 @@ impl Cache {
                 }
                 continue;
             }
-            if let Some(mut out) = self.state_out(place, tail.hash, tail.prior, tail.depth + 1) {
+            if let Some(mut out) = self.stop_out(place, tail.hash, tail.prior, tail.depth + 1) {
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, tail.hash);
                 self.states_out.push(out);

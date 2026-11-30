@@ -265,7 +265,10 @@ fn a_shrink_writes_what_only_ram_holds_and_gives_the_memory_back() {
     let s = e.written();
     assert!(s.counters.ssd.pages_written * PAGE_BYTES + FLOOR >= held, "{s}");
     assert_eq!(s.counters.ram.pages_dropped, 0, "{s}");
-    assert_eq!(s.counters.ssd.states_skipped, 0, "{s}");
+    // The last request's end state is saved with the next record, which an
+    // idle engine does not write: given up, it is due on the drive and was
+    // never in its place.
+    assert!(s.counters.ssd.states_skipped <= 1, "{s}");
     e.consistent();
 
     // What went is on the drive: each conversation's next turn finds it, on

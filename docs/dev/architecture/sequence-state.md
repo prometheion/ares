@@ -128,10 +128,27 @@ one array per part, indexed by page number.
     the same prompt asked a second time, 6784 of its 6832 tokens cached,
     took 31.2 s against 30.3 s for the first ask: it replayed from the root.
     The host executor's test of the suite replayed 672 of 736 cached rows.)
+    With a level on SSD (`--cache`) the anchor at a page boundary goes to
+    the drive ahead, staying in its place, once its copy has run
+    (`Cache::write_anchor_ahead`), and the end state takes the place from
+    it once the drive has it: the anchor comes back alone for a turn that
+    parts inside the reply (`Cache::want_state`), and a turn that sends the
+    reply back whole, as an agent's does after a tool call, resumes at the
+    end (#90: once the agent's second turn kept its anchor, the third
+    replayed the 245 rows of the reply, 10.3 s to the first token against
+    3.9 s). Until the drive has it the anchor stays, as without a drive: a
+    chat's next question comes at once, and when the end state took the
+    place from an anchor that went to the drive only as it left, the
+    question looked before the write was done and replayed every row from
+    the root (review 1 of #90: 6144 to 6406 rows, 26 to 35 s against main's
+    7 to 12). An anchor that is a tail's state stays: the drive keeps a
+    tail's page only with its state. The end state is not written when the
+    index gives it up (`Cache::index_state_out`): the next turn has passed
+    it or parted before it by then.
     A root keeps its mark when its page goes to RAM and comes back, is
-    never "left behind" for the drive (it is written when it leaves RAM, if
-    its text is long enough for the drive), and comes back from the drive as
-    a plain checkpoint.
+    written to the drive when it leaves RAM (if its text is worth writing)
+    or the index (whatever its text), and comes back from the drive as a
+    plain checkpoint.
 - **Where the parts of a conversation end** (`ares-model`, `chat.rs`). The
   engine renders the template, so it renders a conversation a second time,
   with a mark (a character of the private use area and the message's number)

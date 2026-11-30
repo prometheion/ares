@@ -716,6 +716,8 @@ impl Engine for Runtime {
                 store_bytes: c.ssd.store_bytes,
                 pending: c.ssd.pending,
                 checkpoints_skipped: c.ssd.states_skipped,
+                checkpoints_held: c.ssd.states_held,
+                checkpoints_kept: c.ssd.states_kept,
             },
             graph_pieces: c.graphs.pieces,
             graph_instances: c.graphs.instantiated,
