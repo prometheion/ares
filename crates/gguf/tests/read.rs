@@ -228,3 +228,28 @@ fn opens_split_models_from_any_part() {
     let err = Gguf::open(renamed).unwrap_err();
     assert!(err.to_string().contains("does not end in"), "{err}");
 }
+
+#[test]
+fn a_hollow_model_has_the_header_of_its_file_and_zeros_for_its_data() {
+    let whole = sample().build();
+    let data = whole.len() - 32 - 288 - 32;
+    // The header of a model of 100 GiB: a matrix nothing holds, which takes no memory here.
+    let bytes = 100u64 << 30;
+    let gguf = Gguf::hollow(&whole[..data], whole.len() as u64).unwrap();
+    assert!(gguf.is_hollow());
+    assert_eq!(gguf.file_size(), whole.len() as u64);
+    assert_eq!(gguf.u64("testarch.block_count"), Some(3));
+    assert_eq!(gguf.tensors().len(), 3);
+    let tensor = gguf.tensor("blk.0.ffn.weight").unwrap();
+    assert_eq!((tensor.ty, tensor.size), (GgmlType::Q4_K, 288));
+    assert!(gguf.data(tensor).iter().all(|byte| *byte == 0));
+    let large = Gguf::hollow(&whole[..data], bytes).unwrap();
+    assert_eq!(large.file_size(), bytes);
+    // A header whose tensors end behind the file is refused as it is in a file.
+    assert!(matches!(
+        Gguf::hollow(&whole[..data], data as u64 + 10),
+        Err(Error::Truncated { what: "tensor data", .. })
+    ));
+    let dir = TempDir::new("hollow");
+    assert!(!Gguf::open(dir.file("model.gguf", &whole)).unwrap().is_hollow());
+}

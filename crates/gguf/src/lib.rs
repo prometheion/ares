@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use ares_core::GgmlType;
 use ares_core::units::align_up;
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 
 pub use builder::GgufBuilder;
 pub use error::{Error, Result};
@@ -108,6 +108,8 @@ pub struct Gguf {
     meta_index: HashMap<String, usize>,
     tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
+    /// Made from a header alone ([`Gguf::hollow`]).
+    hollow: bool,
 }
 
 impl std::fmt::Debug for Gguf {
@@ -135,26 +137,7 @@ impl Gguf {
             _ => path.to_owned(),
         };
 
-        let part0 = map_file(&first)?;
-        let parsed = parse(&part0, 0)?;
-
-        let mut gguf = Self {
-            parts: Vec::new(),
-            version: parsed.version,
-            alignment: parsed.alignment,
-            meta: Vec::new(),
-            meta_index: HashMap::new(),
-            tensors: Vec::new(),
-            tensor_index: HashMap::new(),
-        };
-        for (i, entry) in parsed.meta.into_iter().enumerate() {
-            if gguf.meta_index.insert(entry.key.clone(), i).is_some() {
-                return Err(invalid(&first, format!("metadata key '{}' appears twice", entry.key)));
-            }
-            gguf.meta.push(entry);
-        }
-        gguf.parts.push(part0);
-        gguf.add_tensors(parsed.tensors)?;
+        let mut gguf = Self::of_first(map_file(&first)?)?;
 
         let count = gguf.u64("split.count").unwrap_or(0);
         if count > 1 {
@@ -182,6 +165,54 @@ impl Gguf {
                 gguf.add_tensors(parsed.tensors)?;
             }
         }
+        Ok(gguf)
+    }
+
+    /// A model of which only the header is there: `header` is the start of a
+    /// file of `bytes` bytes, whose data reads as zeros. The directory, the
+    /// metadata and every size are those of the file, so that what a model
+    /// would take can be planned before its file is there; the zeros take
+    /// address space and no memory. Such a model must not be served
+    /// ([`Gguf::is_hollow`]).
+    pub fn hollow(header: &[u8], bytes: u64) -> Result<Self> {
+        let path = PathBuf::from("(a model that is not there)");
+        let io = |source| Error::Io { path: path.clone(), source };
+        let len = usize::try_from(bytes).unwrap_or(usize::MAX).max(header.len());
+        let mut map = MmapOptions::new().len(len).no_reserve_swap().map_anon().map_err(io)?;
+        map[..header.len()].copy_from_slice(header);
+        let map = map.make_read_only().map_err(io)?;
+        let mut gguf = Self::of_first(Part { path: path.clone(), map })?;
+        gguf.hollow = true;
+        Ok(gguf)
+    }
+
+    /// Whether the model is a header without data ([`Gguf::hollow`]).
+    pub fn is_hollow(&self) -> bool {
+        self.hollow
+    }
+
+    /// The model of its first part.
+    fn of_first(part: Part) -> Result<Self> {
+        let parsed = parse(&part, 0)?;
+        let mut gguf = Self {
+            parts: Vec::new(),
+            version: parsed.version,
+            alignment: parsed.alignment,
+            meta: Vec::new(),
+            meta_index: HashMap::new(),
+            tensors: Vec::new(),
+            tensor_index: HashMap::new(),
+            hollow: false,
+        };
+        for (i, entry) in parsed.meta.into_iter().enumerate() {
+            if gguf.meta_index.insert(entry.key.clone(), i).is_some() {
+                let what = format!("metadata key '{}' appears twice", entry.key);
+                return Err(invalid(&part.path, what));
+            }
+            gguf.meta.push(entry);
+        }
+        gguf.parts.push(part);
+        gguf.add_tensors(parsed.tensors)?;
         Ok(gguf)
     }
 
