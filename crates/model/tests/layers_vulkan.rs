@@ -83,7 +83,10 @@ fn gpus() -> Option<&'static [Device]> {
         // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
         // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
         let ordinals = test_devices().expect("the Vulkan loader");
-        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
+        if ordinals.is_empty() {
+            eprintln!("skipped: the switches leave no device (the reasons are above)");
+            return None;
+        }
         let opened: Vec<Device> =
             ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
@@ -115,12 +118,12 @@ impl Gpu {
 const ROUNDED_EVERY_ROW: bool = true;
 
 /// The largest difference of a delta rule's outputs from the reference's with the state in
-/// f16. The two computations round some elements to different neighbours (they differ by f32
-/// rounding before the store: about one element in a thousand per step, printed), and such a
-/// difference stays in the state of the next step. One step of f16 on one element moves an
-/// output by up to 1e-4 of the largest: measured 3.8e-5 to 9.0e-5 over the shapes, against
-/// 1e-6 with the state in f32.
-const F16_OUTPUT_LIMIT: f64 = 2e-4;
+/// f16: a value the two compute a few f32 steps apart can round to different neighbours in
+/// f16, and the rows after it go on from there (a neighbour is 1e-3 of one of 128 values).
+/// CUDA's limit. Measured 4.9e-5 to 1.3e-4 over the shapes on both cards (2026-11-30); with the
+/// state rounded by `packHalf2x16`, whose rounding Vulkan leaves open, the first step already
+/// gave 2.7e-4 on the RTX 4070, so the shaders round it on its bits, to nearest even.
+const F16_OUTPUT_LIMIT: f64 = 5e-4;
 
 /// The layer kernels with each shape of the delta rule the tests run in `format`: every
 /// compiled shape, in both formats.
@@ -180,9 +183,8 @@ struct Prepared {
     /// The prepared form, with the buffer that holds it.
     act: DevicePtr,
     _buf: DeviceBuffer,
-    /// The rows as f32, which the decode kernels of the float types read as they are.
-    x: DevicePtr,
-    /// The buffer `x` lies in, when the rows are a fused kernel's own copy.
+    /// The buffer the rows the form was made from lie in, when they are a fused kernel's
+    /// own copy: kept alive while the products read the form.
     _x_owner: Option<DeviceBuffer>,
     n_in: u32,
     n: u32,
@@ -233,7 +235,7 @@ impl<'a> Chain<'a> {
                 buf
             }
         };
-        Prepared { act: buf.ptr(), _buf: buf, x, _x_owner: x_owner, n_in, n }
+        Prepared { act: buf.ptr(), _buf: buf, _x_owner: x_owner, n_in, n }
     }
 
     fn prepare(&self, x: DevicePtr, n_in: u32, n: u32) -> Prepared {
@@ -246,7 +248,7 @@ impl<'a> Chain<'a> {
         let n_values = u64::from(n_in) * u64::from(n);
         let copy = fused.ptr().offset(act::Layout::of(n_values).values_at);
         match self.path(n) {
-            None => Prepared { act: fused.ptr(), x: copy, _buf: fused, _x_owner: None, n_in, n },
+            None => Prepared { act: fused.ptr(), _buf: fused, _x_owner: None, n_in, n },
             Some(_) => self.prepare_from(copy, Some(fused), n_in, n),
         }
     }
