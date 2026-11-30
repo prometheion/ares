@@ -31,6 +31,22 @@ impl Gpu for Cuda {
     type SamplerKernels = ares_cuda::SamplerKernels;
     type SamplePlan = ares_cuda::SamplePlan;
     type LayoutTable = ares_cuda::LayoutTable;
+    type Mesh = ares_cuda::Mesh;
+    type Lane = ares_cuda::Lane;
+    type Parcel = ares_cuda::Parcel;
+    type DflashKernels = ares_cuda::DflashKernels;
+
+    fn cuda_stream(stream: &ares_cuda::Stream) -> Option<&ares_cuda::Stream> {
+        Some(stream)
+    }
+
+    fn cuda_device(device: &ares_cuda::Device) -> Option<&ares_cuda::Device> {
+        Some(device)
+    }
+
+    fn cuda_kernels(kernels: &ares_cuda::Kernels) -> Option<&ares_cuda::Kernels> {
+        Some(kernels)
+    }
 }
 
 impl crate::Device<Cuda> for ares_cuda::Device {
@@ -49,6 +65,18 @@ impl crate::Device<Cuda> for ares_cuda::Device {
     fn mem_info(&self) -> Result<(u64, u64)> {
         let info = ares_cuda::Device::mem_info(self)?;
         Ok((info.free, info.total))
+    }
+
+    fn room(&self) -> Result<u64> {
+        Ok(ares_cuda::Device::room(self)?)
+    }
+
+    fn host(&self) -> crate::HostDevice {
+        crate::HostDevice::Cuda(self.clone())
+    }
+
+    fn l2_cache_bytes(&self) -> u32 {
+        self.info().l2_cache_bytes
     }
 }
 
@@ -91,6 +119,11 @@ impl crate::Stream<Cuda> for ares_cuda::Stream {
     unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe { ares_cuda::Stream::fill(self, dst, value, len) }?)
+    }
+
+    unsafe fn copy_any(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Stream::copy_any(self, dst, src, len) }?)
     }
 }
 
@@ -403,6 +436,9 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 }
 
 impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
+    const GATED_NORM_F16_MAX_HEADS: u32 = ares_cuda::LayerKernels::GATED_NORM_F16_MAX_HEADS;
+    const SWIGLU_F16_MAX_WIDTH: u32 = ares_cuda::LayerKernels::SWIGLU_F16_MAX_WIDTH;
+
     fn load(kernels: &ares_cuda::Kernels) -> Result<Self> {
         Ok(ares_cuda::LayerKernels::load(kernels.device())?)
     }
@@ -935,6 +971,10 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
 }
 
 impl crate::PlanConfig for ares_cuda::PlanConfig {
+    fn target_blocks(&self) -> u32 {
+        self.target_blocks
+    }
+
     fn state_slots_bound(
         &self,
         kv_heads: u32,
@@ -1041,6 +1081,10 @@ impl crate::PlanBuffers for ares_cuda::PlanBuffers {
 impl crate::SamplePlan for ares_cuda::SamplePlan {
     fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
         ares_cuda::SamplePlan::of(rows)
+    }
+
+    fn logprobs(&self) -> bool {
+        ares_cuda::SamplePlan::logprobs(self)
     }
 }
 
@@ -1163,6 +1207,285 @@ impl crate::SamplerKernels<Cuda> for ares_cuda::SamplerKernels {
         // SAFETY: as above.
         Ok(unsafe {
             ares_cuda::SamplerKernels::gather_hidden(self, stream, dst, src, index, n, d)
+        }?)
+    }
+}
+
+impl crate::Mesh<Cuda> for ares_cuda::Mesh {
+    fn new(devices: &[ares_cuda::Device], max_values: u32) -> Result<Self> {
+        Ok(ares_cuda::Mesh::new(devices, max_values)?)
+    }
+
+    fn with_slots(self, slots: u32, slot_bytes: u64) -> Result<Self> {
+        Ok(ares_cuda::Mesh::with_slots(self, slots, slot_bytes)?)
+    }
+
+    fn release_waiters(&self) -> Result<()> {
+        Ok(ares_cuda::Mesh::release_waiters(self)?)
+    }
+
+    fn release_waiters_until_idle(
+        &self,
+        stream: &Stream,
+        patience: std::time::Duration,
+    ) -> Result<bool> {
+        Ok(ares_cuda::Mesh::release_waiters_until_idle(self, stream, patience)?)
+    }
+
+    unsafe fn sum_f32(&self, streams: &[&Stream], partials: &[DevicePtr], n: u32) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_cuda::Mesh::sum_f32(self, streams, partials, n) }?)
+    }
+
+    fn push_bytes(&self) -> u64 {
+        ares_cuda::Mesh::push_bytes(self)
+    }
+
+    fn push(&self, rank: usize) -> Option<PushSlot> {
+        ares_cuda::Mesh::push(self, rank)
+    }
+
+    fn slots(&self) -> u32 {
+        ares_cuda::Mesh::slots(self)
+    }
+
+    fn slot_bytes(&self) -> u64 {
+        ares_cuda::Mesh::slot_bytes(self)
+    }
+
+    fn outbox(&self, rank: usize, stream: &Stream, slot: u32) -> Result<DevicePtr> {
+        Ok(ares_cuda::Mesh::outbox(self, rank, stream, slot)?)
+    }
+
+    unsafe fn post(&self, rank: usize, stream: &Stream, slot: u32, bytes: u64) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Mesh::post(self, rank, stream, slot, bytes) }?)
+    }
+
+    unsafe fn arrive(&self, rank: usize, stream: &Stream, slot: u32) -> Result<DevicePtr> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Mesh::arrive(self, rank, stream, slot) }?)
+    }
+
+    fn consumed(&self, rank: usize, stream: &Stream, slot: u32) -> Result<()> {
+        Ok(ares_cuda::Mesh::consumed(self, rank, stream, slot)?)
+    }
+}
+
+impl crate::Lane<Cuda> for ares_cuda::Lane {
+    fn new(
+        mesh: &ares_cuda::Mesh,
+        from: usize,
+        to: usize,
+        slots: u32,
+        max_values: u32,
+    ) -> Result<Self> {
+        Ok(ares_cuda::Lane::new(mesh, from, to, slots, max_values)?)
+    }
+
+    unsafe fn send_f32(
+        &self,
+        sender: &Stream,
+        src: DevicePtr,
+        n: u32,
+    ) -> Result<ares_cuda::Parcel> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Lane::send_f32(self, sender, src, n) }?)
+    }
+
+    unsafe fn receive(&self, receiver: &Stream, parcel: &ares_cuda::Parcel) -> Result<DevicePtr> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Lane::receive(self, receiver, parcel) }?)
+    }
+
+    fn release(&self, receiver: &Stream, parcel: ares_cuda::Parcel) -> Result<()> {
+        Ok(ares_cuda::Lane::release(self, receiver, parcel)?)
+    }
+}
+
+impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::DflashKernels::load(device)?)
+    }
+
+    unsafe fn tap(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        n: u32,
+        stream_pitch: u64,
+        row_pitch: u32,
+        dst: DevicePtr,
+        dst_pitch: u32,
+        d: u32,
+        rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::tap(
+                self,
+                stream,
+                src,
+                n,
+                stream_pitch,
+                row_pitch,
+                dst,
+                dst_pitch,
+                d,
+                rows,
+            )
+        }?)
+    }
+
+    unsafe fn conv(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        dynamic: DevicePtr,
+        base: DevicePtr,
+        y: DevicePtr,
+        d: u32,
+        group: u32,
+        kernel: u32,
+        side: u32,
+        block: u32,
+        rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::conv(
+                self, stream, x, dynamic, base, y, d, group, kernel, side, block, rows,
+            )
+        }?)
+    }
+
+    unsafe fn head_norm_rope(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        norm: Option<DevicePtr>,
+        heads: u32,
+        dim: u32,
+        positions: DevicePtr,
+        base: f32,
+        eps: f32,
+        rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::head_norm_rope(
+                self, stream, x, norm, heads, dim, positions, base, eps, rows,
+            )
+        }?)
+    }
+
+    unsafe fn ring_write(
+        &self,
+        stream: &Stream,
+        k: DevicePtr,
+        v: DevicePtr,
+        ring: &ares_cuda::Ring,
+        slots: DevicePtr,
+        positions: DevicePtr,
+        layer: u32,
+        rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::ring_write(
+                self, stream, k, v, ring, slots, positions, layer, rows,
+            )
+        }?)
+    }
+
+    unsafe fn attend(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        k: DevicePtr,
+        v: DevicePtr,
+        ring: &ares_cuda::Ring,
+        out: DevicePtr,
+        seqs: DevicePtr,
+        layer: u32,
+        window: u32,
+        block: u32,
+        heads: u32,
+        kv_heads: u32,
+        sequences: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::attend(
+                self, stream, q, k, v, ring, out, seqs, layer, window, block, heads, kv_heads,
+                sequences,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        out: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::DflashKernels::swiglu(self, stream, gate, up, out, n) }?)
+    }
+
+    unsafe fn top(
+        &self,
+        stream: &Stream,
+        logits: DevicePtr,
+        n: u32,
+        stride: u32,
+        k: u32,
+        cols: DevicePtr,
+        vals: DevicePtr,
+        rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::top(self, stream, logits, n, stride, k, cols, vals, rows)
+        }?)
+    }
+
+    unsafe fn select(
+        &self,
+        stream: &Stream,
+        cols: DevicePtr,
+        vals: DevicePtr,
+        gate: DevicePtr,
+        head_tokens: DevicePtr,
+        selector: &ares_cuda::Selector,
+        positions: u32,
+        seqs: DevicePtr,
+        lattice: DevicePtr,
+        record_tokens: DevicePtr,
+        drafts: DevicePtr,
+        probs: DevicePtr,
+        sequences: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::DflashKernels::select(
+                self,
+                stream,
+                cols,
+                vals,
+                gate,
+                head_tokens,
+                selector,
+                positions,
+                seqs,
+                lattice,
+                record_tokens,
+                drafts,
+                probs,
+                sequences,
+            )
         }?)
     }
 }

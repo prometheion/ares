@@ -34,9 +34,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    AttendBuffers, AttentionShape, AttnRow, DeviceBuffer, DevicePtr, ENTRY_CELLS, KeptRows,
-    Kernels, LayerKernels, Plan, Planner, PrefillPath, Segment, Stream,
+use ares_cuda::{Kernels, Segment};
+use ares_gpu::{
+    AttendBuffers, AttentionShape, AttnRow, Cuda, DevicePtr, ENTRY_CELLS, Gpu, KeptRows,
+    PrefillPath,
+};
+use ares_gpu::{
+    AttentionKernels as _, DeviceBuffer as _, Kernels as _, LayerKernels as _, Plan as _,
+    PlanBuffers as _, Planner as _, Stream as _,
 };
 use ares_runtime::{ModelDrafts, ModelError};
 
@@ -100,9 +105,9 @@ pub(super) struct MtpSizes {
 
 /// The sizes for the MTP block of `w`, whose pool starts at byte `pool` of
 /// the pages; `None` on a device without it.
-pub(super) fn sizes(
+pub(super) fn sizes<B: Gpu>(
     c: &Config,
-    w: &DeviceWeights,
+    w: &DeviceWeights<B>,
     max_slots: u32,
     pages: u32,
     target_blocks: u32,
@@ -152,19 +157,19 @@ struct Scratch {
 /// The 27B's MTP layer: its weights, its K/V group and the scratch of a
 /// link.
 #[derive(Debug)]
-pub(super) struct Layer {
+pub(super) struct Layer<B: Gpu> {
     pub(super) at: AttentionAt,
     /// The K/V group of the block's layer: its exact pool and table.
-    pub(super) kv: kv::Group,
+    pub(super) kv: kv::Group<B>,
     w: MtpW,
-    scratch: DeviceBuffer,
+    scratch: B::DeviceBuffer,
     s: Scratch,
     /// The attention plans of the links laid out for the step, in their order.
-    plans: VecDeque<Plan>,
+    plans: VecDeque<B::Plan>,
     step_scratch: u64,
 }
 
-impl Layer {
+impl<B: Gpu> Layer<B> {
     fn at(&self, offset: u64) -> DevicePtr {
         self.scratch.ptr().offset(offset)
     }
@@ -177,21 +182,21 @@ impl Layer {
 
 /// The driver and the layer of a part's MTP block.
 #[derive(Debug)]
-pub(super) struct Mtp {
-    pub(super) driver: Driver,
-    pub(super) layer: Layer,
+pub(super) struct Mtp<B: Gpu = Cuda> {
+    pub(super) driver: Driver<B>,
+    pub(super) layer: Layer<B>,
 }
 
-impl Mtp {
+impl<B: Gpu> Mtp<B> {
     /// Reserves and allocates what the block needs besides its weights and
     /// its pool; `table` is the embedding table on the host, for the tokens
     /// whose rows the device does not keep.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         c: &Config,
-        device: &ares_cuda::Device,
+        device: &B::Device,
         ledger: &mut Ledger,
-        w: &DeviceWeights,
+        w: &DeviceWeights<B>,
         opts: &Options,
         setup: Setup,
         sizes: Option<MtpSizes>,
@@ -236,7 +241,7 @@ impl Mtp {
         s.rope = take(rows * (c.attention.rope.dim as u64 / 2) * 8);
         s.len = len;
         ledger.reserve("qwen35 MTP block: link scratch", s.len)?;
-        let scratch = DeviceBuffer::new(device, s.len)?;
+        let scratch = B::DeviceBuffer::new(device, s.len)?;
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
         let exact_slots = kv::slots_for(MTP_KV.0, MTP_KV.1, sizing);
@@ -295,12 +300,12 @@ impl Mtp {
 }
 
 /// The layer with the part around it, as the driver drives it.
-struct PartLayer<'a> {
-    part: &'a mut Part,
-    layer: &'a mut Layer,
+struct PartLayer<'a, B: Gpu> {
+    part: &'a mut Part<B>,
+    layer: &'a mut Layer<B>,
 }
 
-impl MtpLayer for PartLayer<'_> {
+impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
     fn lag(&self) -> u32 {
         0
     }
@@ -339,7 +344,7 @@ impl MtpLayer for PartLayer<'_> {
         // A link's attention plan: each row the only row of its step, over
         // the block's cells up to its own.
         let geo = layer.at.geo;
-        let mut planner = Planner::new(geo, part.plan_config, segments.len() as u32);
+        let mut planner = B::Planner::new(geo, part.plan_config, segments.len() as u32);
         for (row, segment) in segments.iter().enumerate() {
             let table = segment.slot * part.table_stride;
             let need = (segment.pos0 as u32 + 1).div_ceil(ENTRY_CELLS) as usize;
@@ -350,13 +355,13 @@ impl MtpLayer for PartLayer<'_> {
         if plan.state_bytes(&geo) > part.s.attn_state_bytes {
             return Err(invalid("a link's attention plan needs more partial states"));
         }
-        let bytes = plan.layout().bytes as usize;
+        let bytes = plan.bytes() as usize;
         plan.write(out.get_mut(..bytes).ok_or_else(full)?);
         layer.plans.push_back(plan);
         Ok(bytes)
     }
 
-    fn keys(&mut self, rows: &Rows<'_>) -> Result<(), ModelError> {
+    fn keys(&mut self, rows: &Rows<'_, B>) -> Result<(), ModelError> {
         let (part, layer) = (&mut *self.part, &*self.layer);
         let (stream, dims) = (rows.stream, rows.record.dims());
         let (n, d, eps) = (dims.n_rows, part.d, part.eps);
@@ -425,7 +430,7 @@ impl MtpLayer for PartLayer<'_> {
 
     fn link(
         &mut self,
-        rows: &Rows<'_>,
+        rows: &Rows<'_, B>,
         out: DevicePtr,
         logits: DevicePtr,
     ) -> Result<LinkLogits, ModelError> {
@@ -534,12 +539,12 @@ impl MtpLayer for PartLayer<'_> {
         self.layer.plans.clear();
     }
 
-    fn save(&mut self, _stream: &Stream, _slots: &[u32]) -> Result<(), ModelError> {
+    fn save(&mut self, _stream: &B::Stream, _slots: &[u32]) -> Result<(), ModelError> {
         // The block keeps no state per sequence besides its cells.
         Ok(())
     }
 
-    fn restore(&mut self, _stream: &Stream, _slots: &[u32]) -> Result<(), ModelError> {
+    fn restore(&mut self, _stream: &B::Stream, _slots: &[u32]) -> Result<(), ModelError> {
         Ok(())
     }
 
@@ -554,14 +559,15 @@ impl MtpLayer for PartLayer<'_> {
 
 /// What a closure over the MTP block gets: the driver, the layer with the
 /// part around it, and the part's layer kernels.
-type WithMtp<'a, 'b> = (&'a mut Driver, &'a mut PartLayer<'b>, &'a LayerKernels);
+type WithMtp<'a, 'b, B> =
+    (&'a mut Driver<B>, &'a mut PartLayer<'b, B>, &'a <B as Gpu>::LayerKernels);
 
-impl Part {
+impl<B: Gpu> Part<B> {
     /// Runs `f` with the MTP driver and the layer with the part around it;
     /// `None` without the block.
     fn with_mtp<T>(
         &mut self,
-        f: impl FnOnce(WithMtp<'_, '_>) -> Result<T, ModelError>,
+        f: impl FnOnce(WithMtp<'_, '_, B>) -> Result<T, ModelError>,
     ) -> Result<Option<T>, ModelError> {
         let Some(mut m) = self.mtp.take() else { return Ok(None) };
         let layers = self.layers.clone();
@@ -628,7 +634,7 @@ impl Part {
     /// The drafters of the part, which hand out the step's drafts: the MTP
     /// block's and the DFlash drafter's in one list, the MTP block's when the
     /// part has one.
-    pub(crate) fn drafters(&self) -> Drafters<'_> {
+    pub(crate) fn drafters(&self) -> Drafters<'_, B> {
         Drafters { mtp: self.mtp.as_ref().map(|m| &m.driver), dflash: self.dflash.as_ref() }
     }
 
@@ -646,13 +652,13 @@ impl Part {
 
     /// The block's exact K/V entries (its cells are in them while their tile is
     /// exact: see [`MTP_KV`]), for tests that read the cells it wrote.
-    pub fn mtp_exact_entries(&self) -> Option<&DeviceBuffer> {
+    pub fn mtp_exact_entries(&self) -> Option<&B::DeviceBuffer> {
         self.mtp.as_ref().and_then(|m| m.layer.kv.exact_buffer())
     }
 
     /// The hidden states kept per sequence slot (`d` f32 each, and a row of
     /// zeros behind them), for tests that put a hidden state on the device.
-    pub fn mtp_carry(&self) -> Option<&DeviceBuffer> {
+    pub fn mtp_carry(&self) -> Option<&B::DeviceBuffer> {
         self.mtp.as_ref().map(|m| m.driver.carry())
     }
 
@@ -660,7 +666,7 @@ impl Part {
     /// link `link` (a row of `d` values per chain), of the logits of the last
     /// link that ran (a row of the draft head per chain) and of the picks of
     /// link `link` ([`ares_sampler::SamplePick`] records): for tests.
-    pub fn mtp_scratch(&self, link: u32) -> Option<(&DeviceBuffer, [u64; 3])> {
+    pub fn mtp_scratch(&self, link: u32) -> Option<(&B::DeviceBuffer, [u64; 3])> {
         self.mtp.as_ref().map(|m| m.driver.scratch(link))
     }
 
@@ -683,7 +689,7 @@ impl Part {
     /// itself when this was not called.
     pub fn mtp_follow(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         tables: DevicePtr,
         pages: DevicePtr,
     ) -> Result<(), ModelError> {
@@ -701,7 +707,11 @@ impl Part {
     /// Before the model's blocks: the block follows the last step if that
     /// was not done, writes the newest cells of the sequences that do not
     /// draft and enqueues the chains. `only` is a step that only drafts.
-    pub(super) fn mtp_before(&mut self, env: &StepEnv<'_>, only: bool) -> Result<(), ModelError> {
+    pub(super) fn mtp_before(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        only: bool,
+    ) -> Result<(), ModelError> {
         if self.mtp.is_none() {
             return Ok(());
         }
@@ -726,7 +736,7 @@ impl Part {
 
     /// After the model's blocks and its head: the final hidden state of the
     /// step's rows, which the block follows at the start of the next step.
-    pub(super) fn mtp_after(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub(super) fn mtp_after(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.mtp.is_none() {
             return Ok(());
         }
@@ -754,7 +764,7 @@ impl Part {
     /// and makes the chains of [`Part::mtp_step`].
     pub fn enqueue_mtp_step(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         hidden: &[f32],
     ) -> Result<(), ModelError> {
         if self.mtp.is_none() {

@@ -4,9 +4,9 @@
 //! back. The runtime drives the same [`Part`] through `Qwen35`.
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, ENTRY_CELLS, Kernels, Segment, StateFormat, StepDims, StepRecord, Stream,
-};
+use ares_cuda::{Segment, StepRecord};
+use ares_gpu::{Cuda, ENTRY_CELLS, Gpu, GpuDevice, StateFormat, StepDims};
+use ares_gpu::{Device as _, DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
@@ -16,13 +16,13 @@ use crate::qwen35::weights::Weights;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]
-pub struct Harness {
-    device: Device,
-    stream: Stream,
-    part: Part,
-    record: DeviceBuffer,
-    tables: DeviceBuffer,
-    pages: DeviceBuffer,
+pub struct Harness<B: Gpu = Cuda> {
+    device: B::Device,
+    stream: B::Stream,
+    part: Part<B>,
+    record: B::DeviceBuffer,
+    tables: B::DeviceBuffer,
+    pages: B::DeviceBuffer,
     ledger: Ledger,
     d: usize,
     state: StateFormat,
@@ -38,11 +38,11 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-impl Harness {
+impl<B: Gpu> Harness<B> {
     /// Opens the whole model on `device` for `slots` sequences of up to
     /// `cells` positions each. Every sequence owns its pages from the start.
-    pub fn open(
-        device: &Device,
+    pub fn open<D: GpuDevice<Gpu = B>>(
+        device: &D,
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
@@ -54,8 +54,8 @@ impl Harness {
 
     /// [`Harness::open`] for a placement on one device: [`Placement::single`],
     /// possibly with the MTP block ([`Placement::with_mtp`]).
-    pub fn open_placed(
-        device: &Device,
+    pub fn open_placed<D: GpuDevice<Gpu = B>>(
+        device: &D,
         c: &Config,
         w: &Weights<'_>,
         placement: &Placement,
@@ -66,11 +66,13 @@ impl Harness {
         if placement.n_devices() != 1 {
             return Err(ModelError::Invalid("a harness drives one device".into()));
         }
-        let kernels = Kernels::load(device)?;
-        let stream = Stream::new(device, 0)?;
+        let device = ares_gpu::device_of(device);
+        let kernels = B::Kernels::load(device)?;
+        let stream = B::Stream::new(device)?;
         let table_stride = cells.div_ceil(ENTRY_CELLS).max(1);
         let pages = slots * table_stride;
-        let mut ledger = Ledger::new(format!("CUDA{}", device.ordinal()), device.mem_info()?.free);
+        let mut ledger =
+            Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info()?.0);
         let page_bytes = super::part::page_bytes(c, placement, 0, opts);
         let pool_bytes = (u64::from(pages) * page_bytes).max(64);
         let record_bytes =
@@ -101,9 +103,9 @@ impl Harness {
         let mut harness = Self {
             device: device.clone(),
             part,
-            record: DeviceBuffer::new(device, record_bytes)?,
-            tables: DeviceBuffer::new(device, (u64::from(pages) * 4).max(16))?,
-            pages: DeviceBuffer::new(device, pool_bytes)?,
+            record: B::DeviceBuffer::new(device, record_bytes)?,
+            tables: B::DeviceBuffer::new(device, (u64::from(pages) * 4).max(16))?,
+            pages: B::DeviceBuffer::new(device, pool_bytes)?,
             ledger,
             d: c.n_embd,
             state: opts.state,
@@ -123,7 +125,7 @@ impl Harness {
     }
 
     /// The part.
-    pub fn part(&self) -> &Part {
+    pub fn part(&self) -> &Part<B> {
         &self.part
     }
 
@@ -178,7 +180,7 @@ impl Harness {
             None
         } else {
             let values: Vec<f32> = rows.iter().flat_map(|(_, v)| v.iter().copied()).collect();
-            let buffer = ares_cuda::DeviceBuffer::new(&self.device, values.len() as u64 * 4)?;
+            let buffer = B::DeviceBuffer::new(&self.device, values.len() as u64 * 4)?;
             buffer.write(0, &bytes_of(&values))?;
             let bytes = self.d as u64 * 4;
             let splices = rows
@@ -347,7 +349,7 @@ impl Harness {
             let geo = place.geo;
             let d = u64::from(geo.head_dim);
             out.push(u8::from(place.converted));
-            let mut take = |buffer: &DeviceBuffer, at: u64, len: u64| {
+            let mut take = |buffer: &B::DeviceBuffer, at: u64, len: u64| {
                 let mut bytes = vec![0u8; len as usize];
                 buffer.read(at, &mut bytes).map(|()| out.extend(bytes))
             };
@@ -452,8 +454,8 @@ impl Harness {
         if cells == 0 {
             return Ok(());
         }
-        let k_dev = DeviceBuffer::new(&self.device, (k.len() * 4) as u64)?;
-        let v_dev = DeviceBuffer::new(&self.device, (v.len() * 4) as u64)?;
+        let k_dev = B::DeviceBuffer::new(&self.device, (k.len() * 4) as u64)?;
+        let v_dev = B::DeviceBuffer::new(&self.device, (v.len() * 4) as u64)?;
         k_dev.write(0, &bytes_of(k))?;
         v_dev.write(0, &bytes_of(v))?;
         self.part.write_kv(
@@ -475,7 +477,9 @@ impl Harness {
         self.stream.synchronize()?;
         self.part.flush_profile()
     }
+}
 
+impl Harness {
     /// The device time of one step of `segments` three ways, `repeats` times each in turn:
     /// launched kernel by kernel on the stream, as the part runs it (its blocks in pieces
     /// recorded as CUDA graphs, [`Part::set_graphs`]), and recorded whole into one graph. A

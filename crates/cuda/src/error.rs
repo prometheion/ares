@@ -20,7 +20,8 @@ pub enum Error {
     #[error(
         "device {ordinal} ({name}) has compute capability {major}.{minor}, a class this build \
          does not run: CUDA runs only on tested GPU classes, and this build has machine code for \
-         {built}. Other GPUs are to run through the Vulkan backend, which does not run models yet"
+         {built}. Other GPUs run through the Vulkan backend (--backend vulkan), which runs the \
+         dense Qwen3.5 and Qwen3.8 models (qwen35) on one device"
     )]
     UntestedClass { ordinal: u32, name: String, major: u32, minor: u32, built: String },
     #[error("the kernel module has no function '{0}'")]

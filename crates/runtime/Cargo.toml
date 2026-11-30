@@ -11,6 +11,10 @@ repository.workspace = true
 ares-api = { path = "../api" }
 ares-core.workspace = true
 ares-cuda.workspace = true
+# One surface over the device layers: the executor, the links and a model's device part run on
+# CUDA or Vulkan.
+ares-gpu = { path = "../gpu" }
+ares-vulkan = { path = "../vulkan" }
 ares-grammar.workspace = true
 ares-sampler.workspace = true
 ares-io = { path = "../io" }

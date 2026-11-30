@@ -37,14 +37,16 @@ use ares_runtime::Model;
 use ares_runtime::expert_store::ExpertNeighbours;
 use ares_tokenizer::Tokenizer;
 
-use super::devices::{Held, describe_links, hold_devices, ordinals, tower_of};
+use super::devices::{Held, backend, describe_links, hold_devices_on, ordinals, tower_of};
 use super::files::{chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
 use super::{LoadError, Loaded, VRAM_HEADROOM, join, log_context, model_error, refuse, short};
 use crate::models::Site;
-use crate::plan::{self, CELLS_PER_PAGE, DEFAULT_PARALLEL, Drafter, LoadOptions, SplitKind};
+use crate::plan::{
+    self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, Drafter, LoadOptions, SplitKind,
+};
 use tiers::{fill_tiers, log_expert_costs, profile_dir};
 use watch::{watch_drafts, watch_reads};
 
@@ -104,7 +106,10 @@ pub(super) fn load(
 
     // The devices, and how the model is spread over them.
     let OnDevices { held, spread, why_split, tower_at } = hold_and_spread(options, &asked)?;
-    let devices: Vec<Device> = held.iter().map(|h| h.device.clone()).collect();
+    let devices: Vec<Device> =
+        held.iter().map(|h| h.device.cuda().cloned()).collect::<Option<_>>().ok_or_else(|| {
+            refuse("Qwen3.8-Flash-Next does not run on Vulkan yet: --backend cuda")
+        })?;
     // How two devices share every layer is measured at load, and the state of
     // a sequence is laid out by it: the prompt cache on SSD keeps state that
     // another load reads only with the same split. With `--cache` the split
@@ -418,7 +423,16 @@ struct OnDevices {
 /// device the image tower runs on, whose VRAM is held back before anything
 /// is planned (the expert slots take less).
 fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, LoadError> {
-    let (_, mut held) = hold_devices(options)?;
+    // Refused before a device is opened: the hold of Vulkan devices would measure their
+    // attention kernels, and the links of several would be asked of the CUDA driver.
+    let backend = backend(options)?;
+    if backend == Backend::Vulkan {
+        return Err(refuse(
+            "Qwen3.8-Flash-Next does not run on Vulkan yet: it runs on CUDA devices (--backend \
+             cuda)",
+        ));
+    }
+    let (_, mut held) = hold_devices_on(options, backend)?;
     match options.split {
         Some(SplitKind::Single) if options.devices.as_ref().is_some_and(|d| d.len() > 1) => {
             return Err(refuse(
@@ -823,7 +837,7 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
         tracing::info!(
             "device {}: {}",
             h.device.ordinal(),
-            products_line(report.full_rate, &report.paths, &[])
+            products_line(report.full_rate, true, &report.paths, &[])
         );
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());

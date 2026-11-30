@@ -6,23 +6,32 @@
 //! is measured, capped or not, and the faster path runs; there is no option for
 //! another (issue #54).
 
-use ares_cuda::{ExpertChoice, ExpertShape, LayoutTable, PrefillChoice, PrefillPath};
+use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
+use ares_gpu::LayoutSummary;
 
 use super::join;
 
-/// The log's line of one device, without its number.
+/// The log's line of one device, without its number. `nvidia` says whether the device is an
+/// NVIDIA GPU (every CUDA device, and a Vulkan device of that vendor): only there the line names
+/// the tensor cores and the cap of GeForce cards; other vendors' matrix units are named as such.
 pub(crate) fn products_line(
     full_rate: bool,
+    nvidia: bool,
     paths: &[PrefillChoice],
-    tables: &[LayoutTable],
+    tables: &[LayoutSummary],
 ) -> String {
+    let units = if nvidia { "the tensor cores" } else { "the matrix units" };
     let rate = if full_rate {
-        "the tensor cores add f16 products into f32 at full rate"
+        format!("{units} add f16 products into f32 at full rate")
+    } else if nvidia {
+        format!(
+            "{units} add f16 products into f32 at half the rate of f16 sums (the cap of GeForce \
+             cards, which gpu-unlock lifts)"
+        )
     } else {
-        "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
-         GeForce cards, which gpu-unlock lifts)"
+        format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
-    let mut parts = vec![rate.to_owned()];
+    let mut parts = vec![rate];
     if !paths.is_empty() {
         parts.push(format!(
             "tile kernels of the file's layout per weight type (a probe product in ms: int8 / \
@@ -57,7 +66,7 @@ fn path_text(choice: &PrefillChoice) -> String {
     format!("{name} ({} / {} / {})", ms(int8), ms(f16), ms(flushed))
 }
 
-fn table_text(table: &LayoutTable) -> String {
+fn table_text(table: &LayoutSummary) -> String {
     let rows = table.rows.iter().map(|bucket| {
         let up_to = match bucket.up_to_rows {
             u32::MAX => "above".to_owned(),
@@ -148,7 +157,7 @@ mod tests {
             path: PrefillPath::Int8,
             probe_ms: [0.0; 3],
         };
-        let line = products_line(false, &[measured, floats, kept], &[]);
+        let line = products_line(false, true, &[measured, floats, kept], &[]);
         assert_eq!(
             line,
             "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
@@ -158,8 +167,17 @@ mod tests {
              measured: the kept rule)"
         );
         assert_eq!(
-            products_line(true, &[], &[]),
+            products_line(true, true, &[], &[]),
             "the tensor cores add f16 products into f32 at full rate"
+        );
+        // Another vendor's device (on Vulkan) is not told of GeForce cards or gpu-unlock.
+        assert_eq!(
+            products_line(false, false, &[], &[]),
+            "the matrix units add f16 products into f32 at half the rate of f16 sums"
+        );
+        assert_eq!(
+            products_line(true, false, &[], &[]),
+            "the matrix units add f16 products into f32 at full rate"
         );
     }
 
