@@ -114,7 +114,7 @@ pub use device::{
 };
 pub use error::{Error, Result};
 pub use host::{HostRegistration, PinnedBuffer};
-pub use instance::{require_subgroup_size, without_cooperative_matrices};
+pub use instance::{require_subgroup_size, with_processor_devices, without_cooperative_matrices};
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };

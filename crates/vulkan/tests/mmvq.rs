@@ -143,16 +143,29 @@ fn gpus() -> Option<&'static [Gpu]> {
             eprintln!("skipped: the switches leave no device (the reasons are above)");
             return None;
         }
+        // A device that refuses the quantized kernels (lavapipe: its subgroups are narrower
+        // than 32) is skipped, with its reason.
         let opened: Vec<Gpu> = ordinals
             .into_iter()
-            .map(|i| {
+            .filter_map(|i| {
                 let device = Device::open(i).expect("open device");
                 let kernels = Kernels::load(&device).expect("load kernels");
-                assert!(kernels.has_quantized_kernels(), "{:?}", device.info());
-                Gpu { device, kernels }
+                if !kernels.has_quantized_kernels() {
+                    let report = &ares_vulkan::device_reports().unwrap()[i as usize];
+                    eprintln!(
+                        "skipped on {}: {}",
+                        device.info().name,
+                        report.quantized_unsupported.as_deref().unwrap_or("no quantized kernels")
+                    );
+                    return None;
+                }
+                Some(Gpu { device, kernels })
             })
             .collect();
         leave_at_exit();
+        if opened.is_empty() {
+            return None;
+        }
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Gpu])
     })
 }

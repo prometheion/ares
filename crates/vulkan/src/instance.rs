@@ -84,6 +84,25 @@ pub fn require_subgroup_size(lanes: u32) -> Result<()> {
     Ok(())
 }
 
+/// Whether [`with_processor_devices`] was asked for.
+static PROCESSORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A switch for tests: processor-based devices (Mesa's lavapipe, `llvmpipe` in its name) are
+/// described and opened like the others, as `DeviceType::Other`, so that the twin tests run
+/// on a device with other subgroup widths (4, 8 or 16, with the processor's vectors) on a
+/// machine without such a GPU. The engine never lists them. It must be called before the
+/// first device is described or opened, and is refused after.
+pub fn with_processor_devices() -> Result<()> {
+    if INSTANCE.get().is_some() {
+        return Err(Error::invalid(
+            "with_processor_devices",
+            "the devices were described already; call it before anything else of the crate",
+        ));
+    }
+    PROCESSORS.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// What a device reports about the widths of its subgroups in compute shaders.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WidthFacts {
@@ -376,12 +395,15 @@ fn version_string(version: u32) -> String {
 
 /// Reads everything about a physical device that does not need a logical one.
 /// Returns `None` for processor-based implementations (llvmpipe and the like),
-/// which the engine never uses.
+/// which the engine never uses (but a test may, [`with_processor_devices`]).
 fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) -> Option<Physical> {
     // SAFETY: `raw` was enumerated from this live instance; the queries only
     // write the structures passed to them.
     let props = unsafe { instance.get_physical_device_properties(raw) };
     let device_type = match props.device_type {
+        vk::PhysicalDeviceType::CPU if PROCESSORS.load(std::sync::atomic::Ordering::Relaxed) => {
+            DeviceType::Other
+        }
         vk::PhysicalDeviceType::CPU => return None,
         vk::PhysicalDeviceType::DISCRETE_GPU => DeviceType::Discrete,
         vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceType::Integrated,

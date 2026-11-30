@@ -2,7 +2,12 @@
 //! in the shapes of other devices on the cards there are.
 //!
 //! - `ARES_TEST_VULKAN_DEVICE=<text>`: only the devices whose name holds `text` (any case),
-//!   for example `llvmpipe` for Mesa's CPU device (lavapipe).
+//!   for example `llvmpipe` for Mesa's CPU device (lavapipe). With this switch the processor
+//!   devices are listed too ([`crate::with_processor_devices`]), which the engine never uses.
+//!   Lavapipe runs one subgroup width, a quarter of the bits of its vectors: 8 by default (256
+//!   bits), 4 or 16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs the
+//!   kernels that take any width (the sampler, the first kernels) and refuses the others by
+//!   name, which the tests then skip.
 //! - `ARES_TEST_VULKAN_SUBGROUP=<n>`: every pipeline requires subgroups of `n` invocations
 //!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline;
 //!   a device that cannot run them in every pipeline is skipped by name.
@@ -32,6 +37,9 @@ pub fn test_devices() -> Result<Vec<u32>> {
             }
             if std::env::var_os("ARES_TEST_VULKAN_PLAIN").is_some() {
                 crate::without_cooperative_matrices()?;
+            }
+            if std::env::var_os("ARES_TEST_VULKAN_DEVICE").is_some() {
+                crate::with_processor_devices()?;
             }
             *applied = true;
         }

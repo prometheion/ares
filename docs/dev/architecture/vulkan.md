@@ -48,7 +48,12 @@ GPU that CUDA 13 does not run on.
   where the device can run it (a device that cannot is skipped; 16 and 64
   on NVIDIA, whose only width is 32), `ARES_TEST_VULKAN_PLAIN=1` hides the
   cooperative matrices so that the paths of a device without them run, and
-  `ARES_TEST_VULKAN_DEVICE=<name>` picks a device by name.
+  `ARES_TEST_VULKAN_DEVICE=<name>` picks a device by name and lists the
+  processor devices too, which the engine never uses (lavapipe: `llvmpipe`;
+  its one width is a quarter of the bits of its vectors, 8 by default, 4 or
+  16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs the
+  sampler and the first kernels, and the tests of the others skip it with
+  the reason).
 - Page-locked host memory takes CUDA's calls (`PinnedBuffer`,
   `HostRegistration`, `copy_from_host` and `copy_to_host` with any pointer
   into such memory): a range is imported into every device that is open when
