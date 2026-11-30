@@ -95,6 +95,7 @@ mod memory;
 mod mesh;
 mod module;
 mod prefill;
+mod report;
 mod sampler;
 mod stream;
 mod testing;
@@ -126,6 +127,7 @@ pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, St
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use prefill::{Precision, PrefillPath};
+pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
