@@ -94,10 +94,21 @@ does and never alone (see [Speculation](speculation.md)).
   675 MiB on the card with the head that the tiers do not get (2.49 GiB with the Q8_0
   experts of the model's own `shared-Q8_0` file). The placement counts them, with the
   rest of the drafters' bytes, on the device that takes the head (`Options::drafter_bytes`,
-  since 2026-11-30): a split by layers balances every device's share of its layers' experts
-  in VRAM as the store lays the slots out, where it used to give the head's card a range as
-  if the block took nothing (with the Q8_0 block on the RTX 4070, 25 % of its layers' experts
-  in VRAM against 50 % on the RTX 3060). Until 2026-11-16
+  since 2026-11-30), where it used to give the head's card a range as if the block took
+  nothing (with the Q8_0 block on the RTX 4070, 25 % of its layers' experts in VRAM against
+  50 % on the RTX 3060). The block's layer never misses, so transit (the slots a wide step's
+  misses pass through) is sized by the other layers' slots, not by the block's larger
+  experts (since 2026-11-30; before, Unsloth's Q8_0 block made every transit slot on its card
+  5 MiB instead of 1.4, about 0.5 GiB more). The drafters' bytes count the rows of the
+  embedding table the block keeps (497 MiB without a draft vocabulary), and a split by layers
+  counts the inbox of the residual on every device after the first (two parcels of a step's
+  rows, 640 MiB with steps of 8192 rows), both since 2026-11-30; before, the head's card ran
+  its layers with 1.6 GiB fewer slots than the split balanced for (with the Q8_0 block: 31 %
+  of its layers' experts in VRAM against 42 % on the other card;
+  [`two-small-cards.md`](../experiments/two-small-cards.md); with both counted 38.5 against
+  38.9 %, which on the RTX 3060 x4 + RTX 4070 put two more layers on the slower card and was
+  not faster there). The estimate still leaves out transit (about 0.2 GiB a card); the load
+  lists each device's ledger. Until 2026-11-16
   the block had the slots of a layer (111 in VRAM and 73 in RAM of its 512
   experts with both cards on every layer, 260 and 146 with a range of layers
   each), and a link took 5.4 to 8.1 ms while most of them were in no slot.

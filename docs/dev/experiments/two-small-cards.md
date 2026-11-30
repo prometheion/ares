@@ -31,34 +31,72 @@ Ares could not draft: Unsloth's own MTP file was refused.
 
 ## Where Ares loses, in short
 
-- **Decode: Ares did not draft, Strata did.** Ares refused Unsloth's own MTP file (architecture
-  `qwen4exp`, the block under llama.cpp's names); it takes it since 9790b5ce. On the test
-  machine the block adds 13 to 23 % to the second decode (greedy, `kv = q8`; sampled with the
-  colleague's `q5`, 18 to 38 %); on the local x4 + x16 pair 6 to 16 %. Strata's 31.3 includes
-  its own drafts.
+Every number below is one session unless it says otherwise, and the sessions of a table ran
+one after the other in a fixed order: the tables name the 1-minute load at each start. Where
+the fix round ran alternating sessions (A, B, A, B, each started at a load below 1.5), the
+section says so.
+
+- **Decode: the drafts are part of the gap, not all of it.** Ares refused Unsloth's own MTP file
+  (architecture `qwen4exp`, the block under llama.cpp's names); it takes it since 9790b5ce.
+  The block added 13 to 23 % to the second decode on the test machine (single sessions,
+  greedy, `kv = q8`; +20 and +28 % in two alternating pairs at low load), 18 to 38 % sampled
+  with the colleague's `q5` (single sessions), and
+  6 / 16 % on the local x4 + x16 pair. The colleague's gap is +53 % (20.5 against 31.3): the
+  best greedy gain takes his 20.5 to about 25, the best single sampled session (+38 %, the
+  Q4_K_M block with `q5`) to about 28. **Part of the gap is not explained by the drafts** (more
+  than half by the greedy numbers), and nothing here measured Strata without its drafts (retest
+  E is the first). What the data
+  point to, none of it measured on his machine: his six cores (here -9 to -18 % decode with his
+  settings), the QLC drive under a RAM tier that leaves experts in no tier (on the test machine
+  with the drive held to 420 MB/s: +3 to 8 % decode from 30G to 48G, alternating), and the
+  split's turns and hand-offs through host memory (7 % of a step on the x4 card).
 - **Prefill: `kv = q5` turns off the passes layer by layer.** A long prompt then runs in lent
   steps that each read the experts VRAM lacks again; with `kv = q8` one pass reads them once:
-  +45 % on the test machine (630 to 916 tokens/s at 13 560 tokens, above Strata's 622 on the
-  colleague's machine). The load now says why a prompt is not read layer by layer.
-- **RAM: not the gap.** A tier that holds every expert changes decode by nothing and the prompt
-  by 2 % (test machine), 2 to 4 % on the colleague's QLC drive (`ram = 34G`). With the MTP block,
-  whose experts halve the VRAM tier, it matters again (+20 % decode from 30G to 48G with `q5`,
-  sampled). The load now warns when `--ram` leaves experts on the drive while the machine has
-  the memory.
+  630 to 916 tokens/s at 13 560 tokens on the test machine (three `q5` sessions at 630 to 643,
+  two `q8` sessions at 916 and 918; above Strata's 622 on the colleague's machine). The load now
+  says why a prompt is not read layer by layer. **But on a split by layers without peer access
+  `kv = q8` does not load:** locally (x4 + x16, IQ2_XS, `--ram 16G`) the warm-up's first pass
+  stood still on the first card after two layers, and the second card gave up after 30 s
+  waiting for its rows ("a step stood still for 30s while the device before handed a pass's
+  rows over"), in both orders of the cards, with and without the MTP block, with main's
+  placement (b1) and this branch's (b4) alike (four sessions, each at load below 1.5). Not
+  fixed: until it is, `q8` is for one card or the tensor split.
+- **RAM: on a slow drive the prompt loses half.** On the test machine's fast drive (Samsung 990)
+  a tier that holds every expert changed little (single sessions in a fixed order, within their
+  spread), and the colleague's `ram = 34G` (+4 GiB, far from a tier that holds every expert) gave
+  +2 / +4 %. With the drive's reads held to 420 MB/s (his drive's rate in his log), his settings
+  read the 13.5k prompt at 312 and 316 tokens/s with `--ram 30G` and at 606 and 589 with `--ram
+  48G` (+91 %, two alternating pairs), and decoded 3 to 8 % faster. So on his QLC drive his
+  `ram = 30G` likely costs a large part of the prompt's gap; retest F measures it there. With the
+  MTP block, whose experts halve the VRAM tier, the RAM tier matters more (single
+  sessions: 31.7 to 37.9 tokens/s from 30G to 48G with `q5`, sampled). The load now warns when
+  `--ram` leaves experts on the drive while the machine has the memory.
 - **The MTP block's VRAM.** Its experts stay resident: 2.49 GiB for Unsloth's recommended
   shared-Q8_0, which on the CPU reference guesses no better than Strata's Q2_0 block (0.66 GiB).
   The split by layers did not count them, so the head's card held its range of layers with
-  2.6 GiB fewer slots (25 % of its experts in VRAM against 50 % on the other card); it counts
-  them now. On the local cards, whose speeds differ, that moves three layers and changes decode
-  and prompts within the spread of single sessions (below); on the colleague's equal cards it is
-  what the split means to do.
+  2.6 GiB fewer slots than planned; it counts them now (6d4f7e64). That did not balance the
+  split: at runtime the head's card still had 1.6 GiB less for slots than the estimate (31 % of
+  its layers' experts in VRAM against 42 % on the other card). The rest, found in this round:
+  the residual's inbox on every card after the first (0.62 GiB with steps of 8192 rows, with or
+  without a block), the embedding rows the block keeps (0.49 GiB), and transit slots sized by
+  the block's 5 MiB experts, which never miss (about 0.65 GiB against about 0.2 at the model's
+  width). All three are fixed (272e4537, e7aeb3ae, ce50ad86): the estimate now matches the
+  runtime to transit (0.25 GiB a card) and the shares come out balanced (38.5 / 38.9 % locally).
+  On the local unequal cards that moves two more layers to the slower x4 card: in two
+  alternating pairs the first decode was 6 / 10 % faster, the second 21 % slower and the prompt
+  16 / 2 % slower than with the transit fix alone. On the colleague's equal cards untested. The
+  transit fix alone gives the block's sessions on one card 12 to 13 % more slots, with decode
+  within 3 %.
 - **The split** puts the head on the last card, as Strata's main card; the cards take turns on a
   token and on a prompt (neither engine pipelines a single prompt by default). The hand-offs
   through host memory cost the x4 card 7 % of a step; peer access would be worth 22 to 26 %.
-- **Six cores** cost decode 10 to 23 % (more with the block) and the prompt nothing.
-- **What to set** (the retest list below): `kv = q8`, the model's own MTP file, and no `ram` that
-  is smaller than what the machine can give. On the test machine that takes his preset from 26.9
-  to 34.0 tokens/s (40.0 with every expert in RAM) and from 630 to 805 tokens/s of prompt.
+- **Six cores** cost decode 9 to 23 % (more with the block) and the prompt nothing.
+- **What to set** (the retest list below): the model's own MTP file and a `ram` that holds
+  every expert (52G on his machine, or none); `kv = q8` only once its passes load on a split by
+  layers (above). On the test machine (one card), sampled, at his `ram = 30G`: from 26.9 to 33.9 tokens/s and from 630 to 805 tokens/s
+  of prompt (single sessions, the second at load 6.5). Greedy with every expert in RAM (`--ram
+  48G`, other sessions) the block decoded at 39.9. Whether `ram` above 30G helps on his drive is
+  what retest D and F answer.
 
 ## What the file is
 
@@ -128,18 +166,47 @@ side, the embedding's columns first; every norm weight `1 + w`). Ares reads them
 UD-IQ3_XXS on the test machine (RTX 4060 Ti 16 GB on PCIe 4.0 x4, Core Ultra 5 235HX, 62 GiB,
 Samsung 990), the colleague's preset on one card (`--parallel 4 --context 131072 --kv q5
 --drafters none`), every session with the model's pages dropped from the page cache first, the
-tester's two prompts twice each (tokens/s of the second decode; the first prefill):
+tester's two prompts twice each (tokens/s of the second decode; the first prefill). Single
+sessions, 30G first:
 
-| `--ram` | VRAM slots | RAM tier | In no tier | Decode | Prefill 13 560 | Ready after |
-| --- | --- | --- | --- | --- | --- | --- |
-| 30G (load 1.4) | 4224 (17.2 %) | 15 488 (29.19 GiB, 63 %) | 4864 (9.17 GiB) | 26.9 | 630.5 | 35.3 s |
-| 48G (load 7.0) | 4224 | 21 360 (39.79 GiB) | none | 26.7 | 642.4 | 38.2 s |
+| `--ram` | Load at start | VRAM slots | RAM tier | In no tier | Decode | Prefill 13 560 | Ready after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 30G | 1.42 | 4224 (17.2 %) | 15 488 (29.19 GiB, 63 %) | 4864 (9.17 GiB) | 26.9 | 630.5 | 35.3 s |
+| 48G | 5.65 | 4224 | 21 360 (39.79 GiB) | none | 26.7 | 642.4 | 38.2 s |
+
+Greedy with `--kv q8` (single sessions, 30G first): decode 29.1 against 30.3 (+4 %), the prompt
+917.8 against 852.8 (-7 %; two `q8` sessions at 30G gave 915.6 and 917.8, so the drop is more
+than their spread and is not explained).
 
 At 30G the load now warns: "experts: 4864 (9.17 GiB) are in no tier ...: --ram 40G would hold
-every expert in RAM". A tier that holds every expert changes decode by nothing and the prompt
-by 2 %: on this drive the reads of the experts in no tier are not what bounds either. The
-colleague's `ram = 34G` gave +2 % decode and +4 % prompt on a QLC drive. So **a larger RAM
-budget does not close the gap**: at most a few percent of the prompt on a slow drive.
+every expert in RAM". On this drive (4 GB/s) the reads of the experts in no tier are not what
+bounds decode or the prompt. That says nothing of the colleague's QLC drive: his log of the
+13.5k prompt read 8.18 GiB at 419 MB/s (median 10 ms a read) and waited 4.0 of 19.8 s of layer
+time for misses at `ram = 30G`, and every lent step of `q5` reads the missing experts again. His
+`ram = 34G` (+4 GiB, still far from a tier that holds every expert) gave +2 % decode and +4 %
+prompt.
+
+*The drive held to the colleague's rate* (fix round): the server in a cgroup whose reads of the
+system drive are limited to 420 MB/s (`systemd-run --user --scope -p "IOReadBandwidthMax=/dev/nvme0n1
+420M"`; dd read 434 MB/s in it against 4.0 GB/s outside), his settings (`--kv q5 --drafters
+none`), sampled, alternating 30G and 48G, each session started below load 1.5, the model's
+pages dropped from the page cache first:
+
+| Session | `--ram` | In no tier | Decode 1st / 2nd | Prefill 13 560 | Read from the drive in the runs | Ready after |
+| --- | --- | --- | --- | --- | --- | --- |
+| c1 | 30G | 4864 (9.17 GiB) | 24.0 / 28.8 | 311.6 | 14.5 GiB | 114.6 s |
+| c1 | 48G | none | 25.8 / 29.8 | 605.9 | 5.2 GiB | 111.0 s |
+| c2 | 30G | 4864 (9.17 GiB) | 24.0 / 28.3 | 316.2 | 15.1 GiB | 114.7 s |
+| c2 | 48G | none | 26.0 / 30.4 | 589.4 | 5.0 GiB | 110.8 s |
+
+On a drive of his rate the tier that holds every expert reads the prompt 1.9 times as fast and
+decodes 3 to 8 % faster (the first decode 8 %): the experts in no tier are read again by every
+lent step of `q5`. The fill of the tiers at load takes 111 to 115 s there either way (35 s on the
+fast drive). On the fast drive (the table above) neither changed much. The test machine's other
+differences from his (one 16 GB card, 14 cores) remain; retest F measures it on his machine.
+Since Ares already takes what the machine has when `--ram` is not named, the load's warning
+(the experts a named `--ram` leaves on the drive while the machine has the memory) is the
+change; whether a named limit that small deserves more than a warning is the owner's call.
 
 ## K and V in q5 turn the passes off
 
@@ -149,58 +216,82 @@ card, and by his log on the colleague's cards too), and every step reads the exp
 again.
 The same card and file, `--ram 30G`, no drafts:
 
-| `--kv` | VRAM slots | Prompt read | Decode | Prefill 13 560 |
-| --- | --- | --- | --- | --- |
-| q5 | 4224 | 2 lent steps of up to 8192 rows | 26.9 | 630.5 |
-| q8 (load 1.4) | 4560 | 1 pass layer by layer | 29.6 | 915.6 |
+| `--kv` | Load at start | VRAM slots | Prompt read | Decode | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| q5 | 1.42 | 4224 | 2 lent steps of up to 8192 rows | 26.9 | 630.5 |
+| q8 | 1.41 | 4560 | 1 pass layer by layer | 29.5 | 915.6 |
 
-`q8` is faster both ways here: the prompt by 45 %, and its step buffers leave 336 more slots
-than `q5`'s exact pool. The load now says why a prompt is not read layer by layer.
+`q8` is faster both ways here: the prompt by 45 % (the other sessions agree: `q5` 630.3 and 643.1
+on six cores, `q8` 917.8 greedy), and its step buffers leave 336 more slots than `q5`'s exact
+pool; decode by 10 %, single sessions. On one card. On the local split by layers without peer
+access `q8` did not load (the warm-up's pass stood still, see the summary), so this is no setting
+for the colleague's two cards yet. The load now says why a prompt is not read layer by layer.
 
 ## The MTP files measured on the test machine
 
 UD-IQ3_XXS, `--ram 30G`, the colleague's preset otherwise, the tester's prompts sampled at
 temperature 1 as he ran them (so a draft's acceptance varies from run to run: one session each
-is a hint, not a measurement to a few percent). Decode and prefill as above; the acceptance is
-the server's per request (accepted of proposed), first and second decode:
+is a hint, not a measurement to a few percent). The sessions ran in a fixed order, each
+drafter's after another session (load 6 to 7.5 at their start), the drafterless ones first after a
+pause (load 1.4): the load favours the sessions without drafts. Decode and prefill as above; the
+acceptance is the server's per request (accepted of proposed), first and second decode; VRAM
+slots before the transit fix of this round:
 
-| `--kv`, drafter | VRAM slots | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
-| --- | --- | --- | --- | --- |
-| q5, none | 4224 | 23.3 / 26.9 | | 630.5 |
-| q5, shared-Q8_0 | 2304 | 25.7 / 31.7 | 0.59 / 0.66 | 354.5 |
-| q5, shared-Q4_K_M | 2880 | 25.7 / 37.2 | 0.62 / 0.80 | 570.6 |
-| q5, Strata's mtp-q2_0 | 3504 | 27.3 / 36.9 | 0.69 / 0.72 | 597.0 |
-| q8, none | 4560 | 25.6 / 29.6 | | 915.6 |
-| q8, shared-Q8_0 | 2496 | 26.5 / 34.0 | 0.70 / 0.82 | 805.0 |
-| q5, shared-Q8_0, `--ram 48G` | 2304 | 32.8 / 38.0 | 0.77 / 0.79 | 393.2 |
+| `--kv`, drafter | Load at start | VRAM slots | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| q5, none | 1.42 | 4224 | 23.2 / 26.9 | | 630.5 |
+| q5, shared-Q8_0 | 7.02 | 2304 | 25.7 / 31.7 | 0.59 / 0.66 | 354.5 |
+| q5, shared-Q4_K_M | 7.51 | 2880 | 25.7 / 37.1 | 0.62 / 0.80 | 570.6 |
+| q5, Strata's mtp-q2_0 | 6.75 | 3504 | 27.3 / 36.8 | 0.69 / 0.72 | 597.0 |
+| q8, none | 1.41 | 4560 | 25.6 / 29.5 | | 915.6 |
+| q8, shared-Q8_0 | 6.49 | 2496 | 26.4 / 33.9 | 0.70 / 0.82 | 805.0 |
+| q5, shared-Q8_0, `--ram 48G` | 7.49 | 2304 | 32.7 / 37.9 | 0.77 / 0.79 | 393.2 |
 
 A link of the block takes 2.75 to 2.93 ms on the RTX 4060 Ti; the first link of a window was
 accepted 70 to 74 % of the times it was verified, the second 63 %.
 
-The same greedy (temperature 0), `--kv q8`, `--ram 30G`, so that the blocks guess the same text:
+The same greedy (temperature 0), `--kv q8`, `--ram 30G`, so that the blocks guess the same text
+(single sessions in this order, the same load bias):
 
-| Drafter | VRAM slots | Decode 1st / 2nd | Acceptance | Link | Prefill 13 560 |
+| Drafter | Load at start | VRAM slots | Decode 1st / 2nd | Acceptance | Link | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | 1.48 | 4560 (18.6 %) | 24.7 / 29.1 | | | 917.8 |
+| Unsloth shared-Q8_0 | 7.82 | 2496 (10.2 %) | 25.6 / 34.1 | 0.71 / 0.81 | 2.93 ms | 802.2 |
+| Unsloth shared-Q4_K_M | 7.27 | 3120 (12.7 %) | 27.4 / 33.0 | 0.64 / 0.72 | 2.75 ms | 806.9 |
+| Strata's mtp-q2_0 | 8.73 | 3744 (15.2 %) | 29.3 / 35.9 | 0.68 / 0.64 | 2.88 ms | 835.3 |
+
+In these sessions every block added 13 to 23 % to the second decode and cost the prompt 9 to
+13 %; the smaller its experts, the more slots the tier keeps, and Strata's Q2_0 block was ahead
+on both.
+
+*Alternating, at low load* (fix round, the transit fix built in: b3, 272e4537): no block and
+shared-Q8_0 in turn (none, Q8_0, none, Q8_0), greedy, `--kv q8 --ram 30G`, each session started
+below load 1.5:
+
+| Session | Drafter | Load at start | VRAM slots | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- | --- |
+| a1 | none | 1.44 | 4560 (18.6 %) | 24.8 / 28.8 | | 900.3 |
+| a1 | shared-Q8_0 | 1.44 | 2832 (11.5 %) | 28.5 / 34.6 | 0.61 / 0.69 | 815.6 |
+| a2 | none | 1.39 | 4560 | 24.9 / 29.0 | | 900.7 |
+| a2 | shared-Q8_0 | 1.43 | 2832 | 28.1 / 37.1 | 0.57 / 0.80 | 814.5 |
+
+The block adds 13 to 15 % to the first decode, 20 and 28 % to the second (the acceptance of the
+second varies, 0.69 and 0.80), and costs the prompt 9.5 %, both pairs alike. With transit sized
+by the model's layers the block's sessions keep 2832 slots instead of 2496 (+13 %).
+
+With `--ram 48G` (every expert in a tier), greedy, `q8` (single sessions in this order):
+
+| Drafter | Load at start | RAM tier | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
 | --- | --- | --- | --- | --- | --- |
-| none | 4560 (18.6 %) | 24.8 / 29.2 | | | 917.8 |
-| Unsloth shared-Q8_0 | 2496 (10.2 %) | 25.6 / 34.1 | 0.71 / 0.81 | 2.93 ms | 802.2 |
-| Unsloth shared-Q4_K_M | 3120 (12.7 %) | 27.5 / 33.1 | 0.64 / 0.72 | 2.75 ms | 806.9 |
-| Strata's mtp-q2_0 | 3744 (15.2 %) | 29.4 / 36.0 | 0.68 / 0.64 | 2.88 ms | 835.3 |
+| none | 1.41 | 21 024 (39.17 GiB) | 26.1 / 30.3 | | 852.8 |
+| Unsloth shared-Q8_0 | 6.05 | 22 800 (42.57 GiB) | 33.8 / 39.9 | 0.68 / 0.81 | 774.7 |
+| Unsloth shared-Q4_K_M | 6.61 | 22 368 (41.72 GiB) | 32.0 / 39.0 | 0.61 / 0.72 | 775.3 |
 
-Every block adds 13 to 23 % to the second decode and costs the prompt 9 to 13 %; the smaller its
-experts, the more slots the tier keeps, and Strata's Q2_0 block is ahead on both here.
-
-With `--ram 48G` (every expert in a tier), greedy, `q8`:
-
-| Drafter | RAM tier | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
-| --- | --- | --- | --- | --- |
-| none | 21 024 (39.17 GiB) | 26.2 / 30.3 | | 852.8 |
-| Unsloth shared-Q8_0 | 22 800 (42.57 GiB) | 33.8 / 40.0 | 0.68 / 0.81 | 774.7 |
-| Unsloth shared-Q4_K_M | 22 368 (41.72 GiB) | 32.0 / 39.1 | 0.61 / 0.72 | 775.3 |
-
-With the block, the RAM tier that holds every expert adds 15 to 32 % to decode (34.1 to 40.0 for
-Q8_0); without the block 4 to 6 %. The best of these, `q8`, a block and 48 GiB, decodes the
-tester's essay at 40 tokens/s and reads his prompt at 775 tokens/s on one 16 GB card, against 26.9
-and 630 with his settings.
+Against the greedy sessions at 30G, the tier that holds every expert gave 17 to 18 % more second
+decode with a block (34.1 to 39.9 for Q8_0, 33.0 to 39.0 for Q4_K_M) and 4 % without (29.1 to
+30.3). The best of these, `q8`, a block and 48 GiB, decoded the tester's essay at 39.9 tokens/s
+greedy and read his prompt at 775 tokens/s on one 16 GB card; his settings gave 26.9 and 630
+sampled (another session, so not like for like).
 
 *Checked against the CPU reference* (`qwen4exp_real` `the_mtp_block_guesses_what_the_trunk_writes`:
 fed the trunk's residual, how often the block's largest logit is the token one further, on the
@@ -222,8 +313,9 @@ times their VRAM.
   slots fall by half and, with `q5`, the lent steps shrink (6144 rows with Q8_0: the prompt ran
   as 6144, 2048 and 5361 rows, the step of 2048 rows alone 16.7 s). With `q8` the prompt is one
   pass whatever the slots, and the block costs it 12 %.
-- *With the block the RAM tier matters again*: from 30G to 48G decode went from 31.7 to 38.0
-  (without the block 26.9 to 26.7), since the half-sized VRAM tier misses more.
+- *With the block the RAM tier matters more*: from 30G to 48G decode went from 31.7 to 37.9
+  (sampled, single sessions; without the block 26.9 to 26.7), since the half-sized VRAM tier
+  misses more.
 
 ## Six cores
 
@@ -231,16 +323,18 @@ The colleague's CPU has six cores without SMT. On the test machine the server ra
 its six performance cores (`systemd-run --user --scope -p AllowedCPUs=0-5`: unlike `taskset`, its
 threads cannot widen the set when Ares binds its workers), UD-IQ3_XXS, `--ram 30G`, sampled:
 
-| Cores | `--kv`, drafter | CPU job an expert | Decode 1st / 2nd | Prefill 13 560 |
-| --- | --- | --- | --- | --- |
-| 14 | q5, none (his settings) | 70 us | 23.3 / 26.9 | 630.5 |
-| 6 | q5, none | 120 us | 21.1 / 22.1 | 630.3 |
-| 14 | q8, shared-Q8_0 | | 26.5 / 34.0 | 805.0 |
-| 6 | q8, shared-Q8_0 | | 20.9 / 26.1 | 804.7 |
+| Cores | `--kv`, drafter | Load at start | CPU job an expert | Decode 1st / 2nd | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| 14 | q5, none (his settings) | 1.42 | 70 us | 23.2 / 26.9 | 630.5 |
+| 6 | q5, none | 0.18 | 120 us | 21.1 / 22.1 | 630.3 |
+| 14 | q8, shared-Q8_0 | 6.49 | | 26.4 / 33.9 | 805.0 |
+| 6 | q8, shared-Q8_0 | 0.22 | | 20.9 / 26.0 | 804.7 |
 
-Six cores cost decode 10 to 18 % with his settings and 21 to 23 % with the block, whose experts
-halve the VRAM tier so that the CPU serves more misses; the prompt does not wait for the CPU.
-On six cores the recommended settings still give +18 % decode and +28 % prompt over his.
+In these single sessions six cores cost decode 9 to 18 % with his settings and 21 to 23 % with
+the block, whose experts halve the VRAM tier so that the CPU serves more misses (the 14-core
+session with the block started at load 6.5, which, if anything, favours the six cores); the
+prompt does not wait for the CPU. On six cores the recommended settings gave +18 % decode and
++28 % prompt over his.
 
 ## How Strata reads the prompt on a split
 
@@ -259,21 +353,23 @@ The local RTX 3060 sits on PCIe 3.0 x4 like the colleague's GPU0 and the RTX 407
 x16 like his GPU1, so `--devices 1,0` puts them in his order: the x4 card first, the x16 card
 last with the head (and the MTP block). No `ARES_LIBCUDA`: no peer access, the hand-offs go
 through page-locked host memory. Swift IQ2_XS (63.5 GiB, experts 33 GiB), `--ram 16G`, the
-colleague's preset otherwise, sampled, the tester's prompts (load at the start of each session):
+colleague's preset otherwise, sampled, the tester's prompts; single sessions in this order (load
+at the start of each):
 
-| Cards (`--devices`) | Layers | VRAM slots | Decode 1st / 2nd | Prefill 13 560 |
-| --- | --- | --- | --- | --- |
-| x4 first (`1,0`; 1.47) | 3060 0..25, 4070 25..48 | 6225 + 5451 (47.5 %) | 30.5 / 44.8 | 467.8 |
-| x4 first, Unsloth's shared-Q8_0 (3.97) | the same | 6250 + 2967 (37.5 %) | 32.2 / 52.0 | 283.4 |
-| x16 first (`0,1`; 4.17) | 4070 0..25, 3060 25..48 | 6175 + 5497 (47.5 %) | 36.8 / 49.1 | 491.7 |
-| the 3060 alone (`1`; 3.98) | all | 4464 (18.2 %) | 17.7 / 27.5 | 337.9 |
+| Cards (`--devices`) | Load at start | Layers | VRAM slots | Decode 1st / 2nd | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| x4 first (`1,0`) | 1.47 | 3060 0..25, 4070 25..48 | 6225 + 5451 (47.5 %) | 30.4 / 44.7 | 467.8 |
+| x4 first, Unsloth's shared-Q8_0 | 3.97 | the same | 6250 + 2967 (37.5 %) | 32.2 / 51.9 | 283.4 |
+| x16 first (`0,1`) | 4.17 | 4070 0..25, 3060 25..48 | 6175 + 5497 (47.5 %) | 36.8 / 49.1 | 491.7 |
+| the 3060 alone (`1`) | 3.98 | all | 4464 (18.2 %) | 17.7 / 27.4 | 337.9 |
 
 Two cards against the x4 card alone: decode +63 %, the prompt +38 % (the colleague: +39 % and
-+37 %). The faster card first decodes 10 to 20 % faster and reads the prompt 5 % faster: the
-split balances the share of each card's experts in VRAM, not the cards' speed, and with the
-order the 4070 takes 25 layers instead of 23. The MTP block raises decode by 6 and 16 % here and
-costs the prompt 39 % with `kv = q5` (the block's experts on the 4070 leave its 23 layers 25 % of
-their experts in VRAM).
++37 %). The faster card first decoded 10 to 21 % faster and read the prompt 5 % faster (single
+sessions, the x16-first one at load 4.2 against 1.5): the split balances the share of each
+card's experts in VRAM, not the cards' speed, and with the order the 4070 takes 25 layers
+instead of 23. The MTP block raised decode by 6 and 16 % here and cost the prompt 39 % with
+`kv = q5` (main's split left the 4070's 23 layers 25 % of their experts in VRAM beside the
+block's).
 
 ### Where a decode step goes on the split
 
@@ -295,35 +391,113 @@ steps of 512 rows, then 256 decode steps untimed and 256 with timed events; b1; 
 - *The hand-offs through host memory* cost the x4 card 1.5 to 1.6 ms a step ("exchange": its
   copies of the residual and its waits at the lane), the x16 card 0.2 ms: 7 % of a step on the
   x4 card, whichever comes first.
-- *With peer access* (the patched driver, `--spread tensor`; the roles' trial put the experts
-  only on the 3060) a step takes 17.12 ms (56.6 tokens/s), 22 to 26 % less than either order of
-  the split by layers: what peer access is worth on these cards. The colleague's cards have none
+- *With peer access* (the patched driver, `--spread tensor`; the roles' trial put all the dense
+  work on the 4070, core share 1.0 with the shared expert on the mixer, and the experts on both:
+  slot shares 0.396 | 0.604, 5376 slots on the 4070 and 8208 on the 3060) a step takes 17.12 ms
+  (56.6 tokens/s), 22 to 26 % less than either order of the split by layers (one profile run
+  each): what peer access is worth on these cards. The colleague's cards have none
   (`PHB`); whether the patched driver gives it to two RTX 3060 behind a host bridge is untested.
 - *The CPU* serves the misses at 0.10 to 0.12 ms a layer; five workers do it as fast as fifteen
   while VRAM holds 95 % of the picks. With the colleague's file (1.88 MiB experts, about a third
   of them in VRAM) the misses are several times as many, and his six cores are what serves them.
 
-### The drafters' bytes in the split, A/B
+### The drafters' bytes in the split
 
-b1 (main's placement) against b2 (the drafters' bytes counted on the head's device), Unsloth's
-shared-Q8_0, `--kv q5 --ram 16G`, greedy (load at each session's start):
+b1 (main's placement) against b2 (the drafters' bytes counted on the head's device, 6d4f7e64),
+Unsloth's shared-Q8_0, `--kv q5 --ram 16G`, greedy; one session each in the order of the table
+(not alternating):
 
-| Order | Build | Load | Layers on the head's card | Its slots | Decode 1st / 2nd | Acceptance | Prefill |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| x4 first | b1 | 1.44 | 4070 25..48 | 2967 | 34.4 / 63.7 | 0.63 / 0.84 | 403.5 |
-| x4 first | b2 | 4.17 | 4070 28..48 | 3140 | 33.7 / 58.0 | 0.58 / 0.70 | 405.7 |
-| x16 first | b1 | 4.03 | 3060 25..48 | 3013 | 28.0 / 50.8 | 0.55 / 0.61 | 419.7 |
-| x16 first | b2 | 3.74 | 3060 28..48 | 3180 | 33.7 / 51.9 | 0.58 / 0.77 | 406.0 |
+| Order | Build | Load at start | Layers on the head's card | Its slots (of them the block's) | K and V in VRAM | Decode 1st / 2nd | Acceptance | Prefill | Ready after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| x4 first | b1 | 1.44 | 4070 25..48 | 2967 in 6.55 GiB (512) | 69 760 tokens | 34.3 / 63.5 | 0.63 / 0.84 | 403.5 | 91.0 s |
+| x4 first | b2 | 4.17 | 4070 28..48 | 3140 in 6.80 GiB (512) | 59 264 tokens | 33.6 / 57.8 | 0.58 / 0.70 | 405.8 | 40.0 s |
+| x16 first | b1 | 4.03 | 3060 25..48 | 3013 in 6.61 GiB (512) | 70 272 tokens | 27.9 / 50.7 | 0.55 / 0.61 | 419.7 | 50.5 s |
+| x16 first | b2 | 3.74 | 3060 28..48 | 3180 in 6.85 GiB (512) | 58 880 tokens | 33.6 / 51.8 | 0.58 / 0.77 | 406.0 | 77.5 s |
 
-The head's card gets 5 to 6 % more slots for fewer layers and the other card keeps 4 % fewer
-for more; decode moves with the drafts' acceptance, which differs between sessions of the same
-greedy text by the windows the policy chooses (0.61 to 0.84), and the prompt within 3 %. Second
-round in the colleague's order: (hold-l5).
+Both cards were full in every session (11.28 to 11.39 GiB taken of 11.5, 185 to 245 MiB free);
+what moves is how the bytes divide. With b2 the head's card holds 3 layers fewer with 5 to 6 %
+more slots, the other card 3 more with 4 % fewer, and K and V of 15 % fewer tokens stay in
+VRAM (the pages in VRAM are a share of the slots' room): more of a deep context goes to RAM.
+The load times differ by the warm-up and the fill from its heat (22 to 41 s of the 40 to 91 s),
+not by the build. Decode moved with the drafts' acceptance, which differs between sessions of
+the same greedy text by the windows the policy chooses (0.61 to 0.84), and the prompt stayed
+within 4 %: no speed claim either way.
+
+*b2 did not balance the split.* The estimate gave the head's card (the 4070, x4 first) room for
+5.92 GiB of slots, 42.1 % of its 20 layers' experts, and the other card 43.2 %; at runtime the
+head's card had 3140 slots in 6.80 GiB, of which 2.49 GiB are the block's 512 experts: 4.31 GiB,
+30.7 % of its layers' experts, against 42.0 % (6020 slots) on the other card (x16 first: 31.1
+against 41.6 %; a second b2 session x4 first, `l5-b2-1`, placed exactly the same). The head's
+card had 1.61 GiB less for the model's slots than estimated, the other card 0.22 GiB, and
+without a block (`l1-x4first-none`) the head's card 0.84 GiB less (8.30 GiB estimated, 7.46 at
+runtime). What the estimate left out, found from the ledger that the load now lists (on the
+test machine's one card, where the estimate is within 0.05 GiB of the runtime besides transit)
+and from the code:
+
+| Left out | Where | Bytes |
+| --- | --- | --- |
+| The inbox of the residual: two parcels of a step's rows (`Model::links`, 8192 rows × 10 240 floats each), which the runtime takes before the model opens | every card after the first, with or without a block | 0.62 GiB |
+| The rows of the embedding table the MTP block keeps for every token it can draft | the head's card, with a block | 0.49 GiB (497 MiB) |
+| Transit, sized by the largest slot of the card's layers, the block's resident 4.98 MiB experts among them | the head's card, with a block | about 0.65 GiB, against about 0.2 at the model's width |
+| Transit at the model's width | every card | about 0.2 GiB (the other card's 0.22) |
+
+All but the last are fixed in this round: transit is sized by the layers that can miss (a
+resident layer never misses; 272e4537, with a test of the store,
+`transit_is_sized_by_the_layers_that_can_miss`), the placement counts the inbox on every
+device after the first (e7aeb3ae, with a test that the receiving device's bytes hold it), and
+the drafters' bytes count the kept embedding rows (ce50ad86). The transit fix applies to one
+card as well: on the test machine the block's sessions keep 2832 slots instead of 2496 (the
+alternating sessions above). What the three do to the split on two cards:
+
+Two alternating pairs on the local cards, the colleague's order (x4 first), shared-Q8_0,
+`--kv q5 --ram 16G`, greedy, each session started below load 1.5: b3 (transit fixed, the split
+as b2) against b4 (the inbox and the kept rows counted too, ce50ad86). Shares of the model's
+experts in VRAM at runtime (the block's 512 slots aside):
+
+| Session | Build | Layers 3060 / 4070 | Slots 3060 / 4070 | In VRAM 3060 / 4070 | K and V in VRAM | Decode 1st / 2nd | Acceptance | Prefill | Lent steps | Ready after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| l6 | b4 | 0..30 / 30..48 | 5910 / 3582 | 38.5 / 38.9 % | 58 112 tokens | 33.4 / 53.1 | 0.55 / 0.69 | 341.1 | 7424 rows | 47.7 s |
+| l6 | b3 | 0..28 / 28..48 | 6020 / 3460 | 42.0 / 33.8 % | 59 264 tokens | 31.7 / 67.1 | 0.53 / 0.75 | 408.2 | 7680 rows | 39.1 s |
+| l7 | b4 | 0..30 / 30..48 | 5910 / 3582 | 38.5 / 38.9 % | 58 112 tokens | 36.7 / 51.9 | 0.54 / 0.70 | 414.7 | 7424 rows | 46.3 s |
+| l7 | b3 | 0..28 / 28..48 | 6020 / 3460 | 42.0 / 33.8 % | 59 264 tokens | 33.5 / 65.6 | 0.54 / 0.81 | 424.6 | 7680 rows | 39.3 s |
+
+(b2 in the same order and settings, `l5-b2-1` at load 1.48: 3140 slots on the 4070, 30.7 %;
+decode 37.0 / 48.0, acceptance 0.63 / 0.59, prefill 381.5.) Without a block b4 places as main
+(`l6-b4-none`: 3060 0..25 / 4070 25..48, 48.6 / 46.3 %; the estimate now says 47.6 % for the
+4070 where it said 51.5).
+
+- *The estimate holds now.* b4's estimate gave 39.8 / 40.9 %, the runtime 38.5 / 38.9 %: the
+  gap is transit on each card (0.25 GiB). The shares are balanced, as the split means.
+- *The transit fix* gives the head's card 320 slots more (3140 to 3460) with the split
+  unchanged; on the test machine's one card 288 to 336 more (below).
+- *Balanced shares are not faster on these unequal cards.* b4 moves two more layers to the
+  slower RTX 3060 on x4: the first decode was 6 and 10 % faster than b3's, the second 21 % slower
+  in both pairs (with the drafts accepted less: 0.69 / 0.70 against 0.75 / 0.81, the windows the
+  policy chose from the step's price differing), and the prompt 16 and 2 % slower. On the
+  colleague's two equal cards balanced shares are what the split is for; there it is untested
+  (the retest list). The split weighs no card's speed (proposal 4).
+
+The transit fix alone on the test machine's one card, alternating (b2, b3, b2, b3), Unsloth's
+shared-Q8_0, `--kv q5 --ram 30G`, greedy, each session started below load 1.5:
+
+| Session | Build | VRAM slots | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| b1 | b2 | 2352 (9.6 %) | 26.3 / 35.0 | 0.72 / 0.75 | 519.1 |
+| b1 | b3 | 2640 (10.7 %) | 26.6 / 34.6 | 0.72 / 0.76 | 456.4 |
+| b2 | b2 | 2352 | 25.2 / 34.1 | 0.66 / 0.78 | 375.2 |
+| b2 | b3 | 2640 | 27.0 / 35.1 | 0.73 / 0.78 | 457.4 |
+
+288 more slots (+12 %); decode within 3 % (the first +1 and +7 %), and the prompt with `q5` and
+the block varies more between two sessions of the same build (375 to 519) than between the
+builds: no speed claim. VRAM and the load's time are the same (35 to 36 s to ready).
 
 ## Proposals (not built)
 
 Ranked by what they would give the colleague's setup:
 
+0. **The pass on a split by layers without peer access stands still** (a bug, on main too): with
+   `kv = q8` the first card stops after two layers of the warm-up's pass and the second gives up
+   after 30 s waiting for its rows. Until it is found, the passes below help one card only.
 1. **Passes layer by layer with the tile formats of K and V** (`q7` to `q4`). They are off
    because the exact tiles convert per step for every layer at once; a pass would have to
    convert per micro-batch and layer. With them, `kv = q5` would read a long prompt as `q8`
@@ -358,29 +532,55 @@ the same way as before:
 
 ```sh
 cd inference/ares && git fetch origin && git checkout <commit> && cd ../..
-docker compose build ares && docker compose up -d --force-recreate ares
+docker compose build ares
 ```
 
-Run every test as before (`docker restart ares`, the 27B unloaded, the prompt cache cleared, the
-two prompts twice), and keep for each test:
+Test C needs the smaller MTP file, from the same revision as the Q8_0 one (1 907 151 936 bytes):
 
-- the **whole** Ares log from the start (`docker logs ares > ares-<test>.log 2>&1`), not only the
-  tail: the lines `plan:`, `estimate`, `device N (...)`, `experts:` and `steps of up to` say how
-  the model was placed;
-- `curl -s http://localhost:<port>/metrics > metrics-<test>.txt` after the decode runs;
-- `nvidia-smi` samples during the decode **and during the prefill**, as before.
+```sh
+cd /opt/ai/models/Qwen3.8-Flash-Next-GGUF/MTP
+curl -L -o mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf \
+  https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/f5d175de2cf7f720d45d6064019a81fcf056e986/MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf
+echo "f521868a9e143718bef513772f6e04d9642551e362cf2439636d2abdbd149dfc  mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf" | sha256sum -c
+```
+
+Run every test as before (the 27B unloaded, the prompt cache cleared, the two prompts twice),
+but start each test with a fresh container, so that its log holds that test alone:
+
+```sh
+docker compose up -d --force-recreate ares    # instead of docker restart ares
+# ... the test ...
+docker logs ares > ares-<test>-<round>.log 2>&1
+curl -s http://localhost:<port>/metrics > metrics-<test>-<round>.txt
+```
+
+Keep the **whole** log (the lines `plan:`, `estimate`, `device N (...)`, `the ledger holds`,
+`experts:` and `steps of up to` say how the model was placed) and `nvidia-smi` samples during
+the decode **and during the prefill**, as before.
 
 All tests change only `[qwen3.8-flash-next]` (the 27B stays unloaded):
 
 | Test | Change against test 1 of the debrief | What it shows |
 | --- | --- | --- |
-| A | `kv = q8` | a long prompt read in one pass layer by layer instead of lent steps of up to 8192 rows |
-| B | `kv = q8`, `drafters = /models/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | the model's own MTP file |
+| 1 | none (his settings, again on this build) | the baseline of this build |
+| F | `ram = 52G` here and in `[*]`, nothing else changed (`kv = q5`, no drafters) | the RAM tier on his QLC drive: whether the experts that `ram = 30G` leaves on the drive cost the prompt (on a drive held to 420 MB/s here: 1.9 times the prompt) |
+| B | `drafters = /models/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | the model's own MTP file, with his `kv = q5` |
 | C | as B with `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` | the smaller block: 1.71 GiB of VRAM on GPU1 instead of 2.49 |
-| D | as B, and delete `ram = 30G` here and `ram = 44G` in `[*]` (or set `ram = 52G`) | the RAM tier with the block |
-| E | Strata without drafts (no `--spec 4` and `--mtp`, or drafting off in its config) | Strata like for like with Ares without drafts |
+| D | as C, and `ram = 52G` here and in `[*]` | the block with the RAM tier that holds every expert |
+| A | `kv = q8` | whether a long prompt read in one pass layer by layer loads on his split: here it did not (below); run it once, and send the log either way |
+| E | Strata without drafts (no `--spec 4` and `--mtp`, or drafting off in its config) | Strata like for like with Ares without drafts: how much of Strata's 31.3 its drafts are |
 
-For B to D the log should name the MTP file in `plan: K in q8, V in q8; the model's MTP block
-(...) drafts` and print `draft acceptance = ...` for every request. Also send
-`sha256sum /opt/ai/models/Qwen3.8-Flash-Next-GGUF/UD-IQ3_XXS/*.gguf` (which revision of
-Unsloth's repository the file is) and the Strata version.
+Run the list **twice, in two rounds** (1, F, B, C, D, A, E, then again 1, F, B, C, D, E; A once)
+and report both rounds' numbers of every run, not only the second decode: the essay is sampled
+at temperature 1, so the drafts' acceptance and the speed vary from run to run, and one run is
+a hint, not a measurement. If the harness can, add the essay once at `temperature = 0` per test.
+
+For B to D the log should name the MTP file in `plan: K in q5, V in q5; the model's MTP block
+(...) drafts` and print `draft acceptance = ...` for every request. Test A on the local cards
+(two 12 GB cards split by layers, no peer access) did not load: the warm-up failed with "a step
+stood still for 30s while the device before handed a pass's rows over". If it fails the same way
+on his machine, send the log's last 40 lines; if it loads, send the `steps of up to` line and the
+numbers. If B, C or D is refused at load, send the log's last 40 lines and run it again with
+`context = 65536`.
+Also send `sha256sum /opt/ai/models/Qwen3.8-Flash-Next-GGUF/UD-IQ3_XXS/*.gguf` (which revision
+of Unsloth's repository the file is) and the Strata version.
