@@ -524,6 +524,7 @@ impl Planning<'_> {
                 pool_pages: pages,
                 near_pages: near,
                 prune: asked.prune.clone(),
+                drafter_bytes: asked.drafter_bytes,
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -578,7 +579,7 @@ impl Planning<'_> {
             .zip(&page_bytes)
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
-        let floors = slot_floors(config, &placement, self.asked.drafter_bytes);
+        let floors = slot_floors(config, &placement);
         let parts =
             page_parts(&gguf, self.devices, &trial_options, &placement).map_err(model_error)?;
         let asked = self.options.context;
@@ -600,7 +601,7 @@ impl Planning<'_> {
         tracing::info!(
             "plan: the context takes {} of the bytes for expert slots (the indexer's keys of \
              every page and K and V of {} pages; at least {} stay for the fewest slots each layer \
-             needs and the drafters){}",
+             needs){}",
             join(
                 parts.iter().zip(&slots).map(|((kv, keys), room)| format!(
                     "{} of {}",
@@ -667,7 +668,6 @@ impl Planning<'_> {
                 pages,
                 &page_bytes,
                 asked,
-                self.asked.drafter_bytes,
             )
             .map_err(model_error)?;
             if batch.is_some_and(|b| max_rows < b) {

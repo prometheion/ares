@@ -91,7 +91,13 @@ does and never alone (see [Speculation](speculation.md)).
 - *Its experts are resident in VRAM*, as layer 0 of the expert store in front of
   the model's layers, read from the block's file when the store is built: all
   512 of them, in a pool of their own outside the tiers (`LayerSpec::resident`),
-  675 MiB on the card with the head that the tiers do not get. Until 2026-11-16
+  675 MiB on the card with the head that the tiers do not get (2.49 GiB with the Q8_0
+  experts of the model's own `shared-Q8_0` file). The placement counts them, with the
+  rest of the drafters' bytes, on the device that takes the head (`Options::drafter_bytes`,
+  since 2026-11-30): a split by layers balances every device's share of its layers' experts
+  in VRAM as the store lays the slots out, where it used to give the head's card a range as
+  if the block took nothing (with the Q8_0 block on the RTX 4070, 25 % of its layers' experts
+  in VRAM against 50 % on the RTX 3060). Until 2026-11-16
   the block had the slots of a layer (111 in VRAM and 73 in RAM of its 512
   experts with both cards on every layer, 260 and 146 with a range of layers
   each), and a link took 5.4 to 8.1 ms while most of them were in no slot.

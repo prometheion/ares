@@ -67,10 +67,11 @@ pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -
 
 /// The bytes of expert slots each device of `placement` cannot do without: a
 /// row's picks and the free slots of every layer it holds slots for (what the
-/// store gives a layer when the CPU serves what VRAM cannot take), a tenth
-/// more for the rounding of slots, and on the device with the head `drafter`
-/// bytes for the drafters ([`drafter_bytes`]).
-pub fn slot_floors(config: &Config, placement: &Placement, drafter: u64) -> Vec<u64> {
+/// store gives a layer when the CPU serves what VRAM cannot take) and a tenth
+/// more for the rounding of slots. The drafters' bytes on the device with the
+/// head ([`drafter_bytes`]) are no slots: the placement took them out of that
+/// device's room already ([`Options::drafter_bytes`]).
+pub fn slot_floors(config: &Config, placement: &Placement) -> Vec<u64> {
     let all: u64 = placement.devices.iter().map(|d| d.experts).sum();
     let reserve = StoreConfig::VRAM_RESERVE as u64;
     let per_slot = (config.experts.used as u64 + reserve) * 11 / 10;
@@ -81,7 +82,7 @@ pub fn slot_floors(config: &Config, placement: &Placement, drafter: u64) -> Vec<
             // One expert of every layer the device holds slots for.
             let round = if placement.tensor.is_some() { all } else { d.experts };
             let round = round / config.experts.count.max(1) as u64;
-            per_slot * round + if d.head { drafter } else { 0 }
+            per_slot * round
         })
         .collect()
 }
@@ -136,10 +137,9 @@ pub fn widest_rows<E>(
 /// good, which the slots lose, as do the parcels a split by layers hands the
 /// residual over in (80 KiB a row on the receiving device); what is estimated
 /// here leaves a tenth of the lendable room spare for what the plan of the
-/// store takes besides (transit). `drafter` is what the drafters take of the bytes for
-/// slots on the device with the head (the MTP block's experts stay resident there), which
-/// the slots of that device do not have.
-#[allow(clippy::too_many_arguments)]
+/// store takes besides (transit). What the drafters take on the device with the head (the
+/// MTP block's experts stay resident there) the placement has taken out of that device's
+/// slots already ([`Options::drafter_bytes`]).
 pub fn batch_rows(
     gguf: &Gguf,
     devices: &[Device],
@@ -148,7 +148,6 @@ pub fn batch_rows(
     pages: u32,
     page_bytes: &[u64],
     asked: u32,
-    drafter: u64,
 ) -> Result<u32, OpenError> {
     let config = Config::from_gguf(gguf)?;
     let weights = Weights::load(gguf, &config)?;
@@ -196,8 +195,7 @@ pub fn batch_rows(
             };
             let extra = f.step_bytes(&wide).saturating_sub(g.step_bytes(&narrow)) + lanes;
             let pool = u64::from(pages) * page_bytes.get(d).copied().unwrap_or(0);
-            let drafters = if plan.head { drafter } else { 0 };
-            let room = plan.slots.saturating_sub(pool + extra + drafters);
+            let room = plan.slots.saturating_sub(pool + extra);
             let (all, pools) = &rounds[d];
             let per_layer = (room / (*all).max(1)).saturating_sub(floor);
             let pieces: Vec<u64> = pools.iter().map(|sum| per_layer * sum / 10 * 9).collect();

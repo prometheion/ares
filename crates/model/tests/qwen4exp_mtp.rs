@@ -361,3 +361,71 @@ fn a_file_of_the_forks_names_is_a_block_only_as_the_layer_after_the_models() {
     let error = MtpWeights::load(&file, &config).expect_err("another depth");
     assert!(matches!(&error, Error::Inconsistent { what } if what.contains("layer")), "{error}");
 }
+
+/// A split by layers counts the drafters' bytes on the device that takes the head (the MTP
+/// block's experts stay resident there): that device's room for slots is what is left beside
+/// them, so the split balances the share of each device's experts in VRAM as the store will
+/// lay it out, and gives the head's device no more layers than without the drafters.
+#[test]
+fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
+    use ares_model::qwen4exp::device::{DeviceMemory, Options, Placement};
+    use ares_model::qwen4exp::synthetic::Shape;
+    // A shape whose experts the device's kernels take (as the runtime's tests make it).
+    let shape = Shape {
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        state_size: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        n_expert: 48,
+        n_expert_used: 3,
+        expert_ff: 64,
+        shared_ff: 64,
+        ngram: None,
+        ..Shape::small()
+    };
+    let model = Synthetic { shape, ..Synthetic::small(19) }.types(Types::Shipped);
+    let gguf = open("split-model", &model.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let n = config.n_layer;
+    let memory = |budget: u64| DeviceMemory { budget, multiprocessors: 46 };
+    let (plain, drafters) = (Options::default(), 4096u64);
+    let with = Options { drafter_bytes: drafters, ..Options::default() };
+    // The least budget on which all layers and the head fit one device, by halving.
+    let fits =
+        |budget: u64| Placement::at(&config, &weights, &plain, &[memory(budget)], &[0, n]).is_ok();
+    let (mut lo, mut hi) = (0u64, 16u64 << 30);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid }
+    }
+    // A budget with a few slots' room beside that: less than the experts take.
+    let alone =
+        Placement::at(&config, &weights, &plain, &[memory(hi + (1 << 20))], &[0, n]).unwrap();
+    let room = alone.devices[0].slots.min(alone.devices[0].experts / 2);
+    let budget = hi + room;
+    let one = |opts: &Options| {
+        Placement::at(&config, &weights, opts, &[memory(budget)], &[0, n]).unwrap().devices[0].slots
+    };
+    assert_eq!(one(&plain), room);
+    assert_eq!(one(&with), room - drafters, "the head's device has the drafters' bytes less room");
+    // Two such devices: the head's device takes no more layers with the drafters than without.
+    let two =
+        |opts: &Options| Placement::plan(&config, &weights, opts, &[memory(budget); 2]).unwrap();
+    let (a, b) = (two(&plain), two(&with));
+    assert!(a.devices[1].head && b.devices[1].head, "the last device takes the head");
+    assert!(
+        b.devices[1].layers.len() <= a.devices[1].layers.len(),
+        "{:?} against {:?}",
+        b.devices,
+        a.devices
+    );
+}

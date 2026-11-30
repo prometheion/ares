@@ -335,7 +335,8 @@ impl Placement {
             }
             let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
             let step = frame.step_bytes(opts);
-            let fixed = dense + state + frame.pool_bytes() + step + MARGIN;
+            let drafters = if shape.head { opts.drafter_bytes } else { 0 };
+            let fixed = dense + drafters + state + frame.pool_bytes() + step + MARGIN;
             let left = memory.budget.checked_sub(fixed).ok_or_else(|| {
                 ModelError::NoRoom(format!(
                     "the {role:?}'s share ({} MiB of weights, and state, K/V for {} cells and \
@@ -395,9 +396,11 @@ impl Placement {
         let shape = PartShape::whole(c, layers.clone(), head);
         let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
+        // The drafters' bytes are the head's device's, beside its share of the model.
+        let drafters = if head { opts.drafter_bytes } else { 0 };
         let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
         let step = frame.step_bytes(opts);
-        let fixed = dense + state + frame.pool_bytes() + step + MARGIN;
+        let fixed = dense + drafters + state + frame.pool_bytes() + step + MARGIN;
         let experts: u64 =
             layers.clone().map(|l| expert_bytes(w, l) * c.experts.count as u64).sum();
         // The fewest slots a step can need of every layer must fit as well;

@@ -127,8 +127,8 @@ fn the_mtp_block_guesses_what_the_trunk_writes() {
     // packing keeps gate and up of an expert side by side in one tensor (Q2_0:
     // 460 800 bytes each), the model's own MTP files in tensors of their own.
     let moe = &head.layer.moe;
-    let gate_bytes = moe.gate.ty().bytes_for(config.n_embd as u64).unwrap() as usize
-        * config.experts.ff;
+    let gate_bytes =
+        moe.gate.ty().bytes_for(config.n_embd as u64).unwrap() as usize * config.experts.ff;
     assert_eq!(moe.gate.expert_bytes(), gate_bytes);
     let packed = file.architecture() == Some("qwen4exp-mtp");
     let span = if packed { (gate_bytes, 2 * gate_bytes) } else { (0, gate_bytes) };

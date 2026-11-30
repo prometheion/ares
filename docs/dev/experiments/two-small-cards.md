@@ -43,15 +43,22 @@ Ares could not draft: Unsloth's own MTP file was refused.
 - **RAM: not the gap.** A tier that holds every expert changes decode by nothing and the prompt
   by 2 % (test machine), 2 to 4 % on the colleague's QLC drive (`ram = 34G`). With the MTP block,
   whose experts halve the VRAM tier, it matters again (+20 % decode from 30G to 48G with `q5`,
-  sampled). The load
-  now warns when `--ram` leaves experts on the drive while the machine has the memory.
+  sampled). The load now warns when `--ram` leaves experts on the drive while the machine has
+  the memory.
 - **The MTP block's VRAM.** Its experts stay resident: 2.49 GiB for Unsloth's recommended
   shared-Q8_0, which on the CPU reference guesses no better than Strata's Q2_0 block (0.66 GiB).
   The split by layers did not count them, so the head's card held its range of layers with
   2.6 GiB fewer slots (25 % of its experts in VRAM against 50 % on the other card); it counts
-  them now (b2, A/B below).
+  them now. On the local cards, whose speeds differ, that moves three layers and changes decode
+  and prompts within the spread of single sessions (below); on the colleague's equal cards it is
+  what the split means to do.
 - **The split** puts the head on the last card, as Strata's main card; the cards take turns on a
-  token and on a prompt (neither engine pipelines a single prompt by default).
+  token and on a prompt (neither engine pipelines a single prompt by default). The hand-offs
+  through host memory cost the x4 card 7 % of a step; peer access would be worth 22 to 26 %.
+- **Six cores** cost decode 10 to 23 % (more with the block) and the prompt nothing.
+- **What to set** (the retest list below): `kv = q8`, the model's own MTP file, and no `ram` that
+  is smaller than what the machine can give. On the test machine that takes his preset from 26.9
+  to 34.0 tokens/s (40.0 with every expert in RAM) and from 630 to 805 tokens/s of prompt.
 
 ## What the file is
 
@@ -218,6 +225,23 @@ times their VRAM.
 - *With the block the RAM tier matters again*: from 30G to 48G decode went from 31.7 to 38.0
   (without the block 26.9 to 26.7), since the half-sized VRAM tier misses more.
 
+## Six cores
+
+The colleague's CPU has six cores without SMT. On the test machine the server ran in a cgroup of
+its six performance cores (`systemd-run --user --scope -p AllowedCPUs=0-5`: unlike `taskset`, its
+threads cannot widen the set when Ares binds its workers), UD-IQ3_XXS, `--ram 30G`, sampled:
+
+| Cores | `--kv`, drafter | CPU job an expert | Decode 1st / 2nd | Prefill 13 560 |
+| --- | --- | --- | --- | --- |
+| 14 | q5, none (his settings) | 70 us | 23.3 / 26.9 | 630.5 |
+| 6 | q5, none | 120 us | 21.1 / 22.1 | 630.3 |
+| 14 | q8, shared-Q8_0 | | 26.5 / 34.0 | 805.0 |
+| 6 | q8, shared-Q8_0 | | 20.9 / 26.1 | 804.7 |
+
+Six cores cost decode 10 to 18 % with his settings and 21 to 23 % with the block, whose experts
+halve the VRAM tier so that the CPU serves more misses; the prompt does not wait for the CPU.
+On six cores the recommended settings still give +18 % decode and +28 % prompt over his.
+
 ## How Strata reads the prompt on a split
 
 Strata's engine reads a prompt in chunks of up to 8192 rows whose buffers its expert cache can
@@ -278,6 +302,23 @@ steps of 512 rows, then 256 decode steps untimed and 256 with timed events; b1; 
 - *The CPU* serves the misses at 0.10 to 0.12 ms a layer; five workers do it as fast as fifteen
   while VRAM holds 95 % of the picks. With the colleague's file (1.88 MiB experts, about a third
   of them in VRAM) the misses are several times as many, and his six cores are what serves them.
+
+### The drafters' bytes in the split, A/B
+
+b1 (main's placement) against b2 (the drafters' bytes counted on the head's device), Unsloth's
+shared-Q8_0, `--kv q5 --ram 16G`, greedy (load at each session's start):
+
+| Order | Build | Load | Layers on the head's card | Its slots | Decode 1st / 2nd | Acceptance | Prefill |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| x4 first | b1 | 1.44 | 4070 25..48 | 2967 | 34.4 / 63.7 | 0.63 / 0.84 | 403.5 |
+| x4 first | b2 | 4.17 | 4070 28..48 | 3140 | 33.7 / 58.0 | 0.58 / 0.70 | 405.7 |
+| x16 first | b1 | 4.03 | 3060 25..48 | 3013 | 28.0 / 50.8 | 0.55 / 0.61 | 419.7 |
+| x16 first | b2 | 3.74 | 3060 28..48 | 3180 | 33.7 / 51.9 | 0.58 / 0.77 | 406.0 |
+
+The head's card gets 5 to 6 % more slots for fewer layers and the other card keeps 4 % fewer
+for more; decode moves with the drafts' acceptance, which differs between sessions of the same
+greedy text by the windows the policy chooses (0.61 to 0.84), and the prompt within 3 %. Second
+round in the colleague's order: (hold-l5).
 
 ## Proposals (not built)
 
