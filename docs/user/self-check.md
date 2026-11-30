@@ -60,14 +60,15 @@ architecture `qwen4exp-mtp` in the same places.
 
 1. **The machine.** The OS and kernel; the CPU (model, cores, AVX2, AVX-VNNI,
    AVX-512, AVX-512 VNNI); the RAM; for each GPU through CUDA its name, class,
-   compute capability, VRAM, PCIe link, whether it drives a display and whether
+   compute capability, VRAM, PCIe link (as Linux reports it now, which an idle
+   card may have slowed, and at most), whether it drives a display and whether
    this build runs it; the NVIDIA driver; peer access between every pair of
    cards; and every Vulkan device with its vendor, driver (by name and version),
    subgroup widths, f16 and f64 arithmetic, cooperative matrix shapes, integer
    dot products, and what of the engine cannot run on it and why.
 2. **The drive** of the first place named: its model and file system, and how
-   fast the largest model file there reads past the page cache, in order
-   (1 GiB, quick; 4 GiB, full) and in reads of 1 MiB at random places from four
+   fast the largest model file there reads past the page cache, in order by one
+   reader in blocks of 8 MiB (1 GiB, quick; 4 GiB, full) and in reads of 1 MiB at random places from four
    threads (256 MiB; 1 GiB).
 3. **The kernels.** On every device of both backends, CUDA and Vulkan, without
    a model: the activations quantized on the device must equal the CPU's bit for

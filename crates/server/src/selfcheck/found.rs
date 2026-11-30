@@ -15,7 +15,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
-    /// Qwen3.5 0.8B: `qwen35`, 24 blocks of width 1024.
+    /// Qwen3.5 0.8B: `qwen35`, 24 blocks of width 1024 (an MTP block not
+    /// counted).
     Small,
     /// Qwen3.8 27B: `qwen35`, 64 blocks of width 5120.
     Dense,
@@ -171,7 +172,9 @@ fn look(file: &Path) -> Result<Option<Candidate>, String> {
     let gguf = ares_gguf::Gguf::open(file).map_err(|e| e.to_string())?;
     let Some(architecture) = gguf.architecture() else { return Ok(None) };
     let architecture = architecture.to_owned();
-    let blocks = gguf.u64(&format!("{architecture}.block_count"));
+    // The count of blocks holds the MTP block of a file that carries one.
+    let nextn = gguf.u64(&format!("{architecture}.nextn_predict_layers")).unwrap_or(0);
+    let blocks = gguf.u64(&format!("{architecture}.block_count")).map(|n| n.saturating_sub(nextn));
     let width = gguf.u64(&format!("{architecture}.embedding_length"));
     let Some(role) = Role::of(&architecture, blocks, width) else { return Ok(None) };
     let bytes = (0..gguf.n_parts())
@@ -216,7 +219,11 @@ mod tests {
         big = big.tensor_f32("y", &[4096], &[0.0; 4096]);
         big.write(dir.join("other-27b.gguf")).unwrap();
         model("qwen35", 64, 5120).write(dir.join("Qwen3.8-27B-UD-IQ2_XXS.gguf")).unwrap();
-        model("qwen35", 64, 5120).write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf")).unwrap();
+        // A file with its MTP block counts it among its blocks.
+        model("qwen35", 65, 5120)
+            .u32("qwen35.nextn_predict_layers", 1)
+            .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
+            .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
         std::fs::write(dir.join("broken.gguf"), b"not a gguf").unwrap();
         std::fs::write(dir.join("notes.txt"), b"").unwrap();

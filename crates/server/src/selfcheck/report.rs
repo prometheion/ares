@@ -125,7 +125,12 @@ pub(super) fn summary(report: &Report) -> String {
                 d.class,
                 d.compute_capability,
                 gib(d.vram_bytes),
-                or_dash(d.pcie.as_ref().map(|p| format!("{} x{}", p.speed, p.width))),
+                or_dash(d.pcie.as_ref().map(|p| match (&p.max_speed, p.max_width) {
+                    (Some(speed), Some(width)) => {
+                        format!("{} x{} (at most {speed} x{width})", p.speed, p.width)
+                    }
+                    _ => format!("{} x{}", p.speed, p.width),
+                })),
                 or_dash(d.display.map(yes)),
                 if d.runs { "yes" } else { "refused" }
             );
@@ -141,7 +146,8 @@ pub(super) fn summary(report: &Report) -> String {
                 d.kind,
                 gib(d.vram_bytes),
                 or_dash(d.pci.as_deref()),
-                d.cuda_ordinal.map_or("no model yet".to_owned(), |o| format!("CUDA {o}")),
+                d.cuda_ordinal
+                    .map_or("kernels only".to_owned(), |o| format!("kernels only; is CUDA {o}")),
             );
         }
         let links: Vec<String> = m
