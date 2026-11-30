@@ -296,6 +296,137 @@ impl Synthetic {
         file.build()
     }
 
+    /// The bytes of a file that holds the same MTP block as
+    /// [`Synthetic::draft_bytes`] under the fork's names, as llama.cpp's
+    /// converter writes the model's own MTP files: the architecture
+    /// `qwen4exp` with `block_count` one more than the model's and
+    /// `nextn_predict_layers` 1, the block as that last layer under the
+    /// model's tensor names and `nextn.*`, its two input projections side by
+    /// side in `nextn.eh_proj` (the embedding's columns first), gate, up and
+    /// the indexer's projections in tensors of their own and every norm
+    /// weight as `1 + w`. The stored blocks are those of the packed file.
+    /// `copies` adds an embedding and a head of the model's shape (made-up
+    /// values), as the self-contained variants carry.
+    pub fn draft_bytes_named(
+        &self,
+        experts: Option<(GgmlType, GgmlType)>,
+        copies: bool,
+    ) -> Vec<u8> {
+        let s = &self.shape;
+        let mut packed = File::keeping();
+        self.mtp_tensors(&mut packed, experts);
+        let mut tensors: std::collections::HashMap<String, (Vec<usize>, GgmlType, Vec<u8>)> =
+            packed
+                .take_kept()
+                .into_iter()
+                .map(|(name, dims, ty, data)| (name, (dims, ty, data)))
+                .collect();
+        let mut take = |name: &str| tensors.remove(name).unwrap_or_else(|| panic!("no {name}"));
+        let mut file = File::default();
+        let layer = s.n_layer;
+        file.put(|f| f.str("general.architecture", "qwen4exp"));
+        file.put(|f| f.str("general.name", "ares synthetic qwen4exp MTP block, the fork's names"));
+        file.put(|f| f.u32("qwen4exp.block_count", layer as u32 + 1));
+        file.put(|f| f.u32("qwen4exp.nextn_predict_layers", 1));
+        file.put(|f| f.u32("qwen4exp.embedding_length", s.n_embd as u32));
+        file.put(|f| f.bool("qwen4exp.nextn_shared_target_tensors", !copies));
+        let named = |what: &str| format!("blk.{layer}.{what}");
+        // Rows of `rows` stored rows each, as the first `first` rows of each group and the rest.
+        let split = |data: &[u8], groups: usize, rows: usize, first: usize| {
+            let row = data.len() / (groups * rows);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for group in data.chunks_exact(rows * row) {
+                a.extend_from_slice(&group[..first * row]);
+                b.extend_from_slice(&group[first * row..]);
+            }
+            (a, b)
+        };
+        let plus_one = |data: Vec<u8>| -> Vec<u8> {
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|v| (f32::from_le_bytes(*v) + 1.0).to_le_bytes())
+                .collect()
+        };
+        // The two projections side by side, row by row.
+        let (dims, ty, embedding) = take("mtp.fc_embedding.weight");
+        let (_, hidden_ty, hidden) = take("mtp.fc_hidden.weight");
+        assert_eq!(ty, hidden_ty, "the two projections are of one type");
+        let row = embedding.len() / dims[1];
+        let eh: Vec<u8> = embedding
+            .chunks_exact(row)
+            .zip(hidden.chunks_exact(row))
+            .flat_map(|(e, h)| e.iter().chain(h).copied())
+            .collect();
+        file.raw_tensor(&named("nextn.eh_proj.weight"), &[2 * dims[0], dims[1]], ty, eh);
+        let renamed = [
+            ("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight", true),
+            ("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight", true),
+            ("mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight", true),
+            (
+                "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+                "nextn.hc_head_down.weight",
+                false,
+            ),
+            (
+                "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+                "nextn.hc_head_up.weight",
+                false,
+            ),
+            ("mtp.layers.0.self_attn.q_proj.weight", "attn_q.weight", false),
+            ("mtp.layers.0.self_attn.k_proj.weight", "attn_k.weight", false),
+            ("mtp.layers.0.self_attn.v_proj.weight", "attn_v.weight", false),
+            ("mtp.layers.0.self_attn.o_proj.weight", "attn_output.weight", false),
+            ("mtp.layers.0.self_attn.q_norm.weight", "attn_q_norm.weight", true),
+            ("mtp.layers.0.self_attn.k_norm.weight", "attn_k_norm.weight", true),
+            ("mtp.layers.0.self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight", true),
+            ("mtp.layers.0.self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight", true),
+            ("mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight", false),
+            ("mtp.layers.0.mlp.experts.down_proj", "ffn_down_exps.weight", false),
+            ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", false),
+            ("mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", false),
+            ("mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", false),
+        ];
+        for (from, to, norm) in renamed {
+            let (dims, ty, data) = take(from);
+            file.raw_tensor(&named(to), &dims, ty, if norm { plus_one(data) } else { data });
+        }
+        for (from, to) in [("attn_hyper_connection", "attn"), ("mlp_hyper_connection", "ffn")] {
+            let from = |what: &str| format!("mtp.layers.0.{from}.{what}.weight");
+            let to = |what: &str| named(&format!("hc_{to}_{what}.weight"));
+            let (dims, ty, data) = take(&from("hc_norm"));
+            file.raw_tensor(&to("norm"), &dims, ty, plus_one(data));
+            for (a, b) in [
+                ("input_mix_weight_down", "down"),
+                ("input_mix_weight_up", "up"),
+                ("block_inject_weight", "inject"),
+            ] {
+                let (dims, ty, data) = take(&from(a));
+                file.raw_tensor(&to(b), &dims, ty, data);
+            }
+        }
+        let (dims, ty, data) = take("mtp.layers.0.mlp.shared_expert_gate.weight");
+        file.raw_tensor(&named("ffn_gate_inp_shexp.weight"), &dims[..1], ty, data);
+        let (dims, ty, data) = take("mtp.layers.0.self_attn.indexer.index_qk_proj.weight");
+        let queries = s.indexer_heads * s.indexer_dim;
+        let (q, k) = split(&data, 1, dims[1], queries);
+        file.raw_tensor(&named("indexer.q_proj.weight"), &[dims[0], queries], ty, q);
+        file.raw_tensor(&named("indexer.k_proj.weight"), &[dims[0], dims[1] - queries], ty, k);
+        let (dims, ty, data) = take("mtp.layers.0.mlp.experts.gate_up_proj");
+        let (gate, up) = split(&data, dims[2], dims[1], dims[1] / 2);
+        let one = [dims[0], dims[1] / 2, dims[2]];
+        file.raw_tensor(&named("ffn_gate_exps.weight"), &one, ty, gate);
+        file.raw_tensor(&named("ffn_up_exps.weight"), &one, ty, up);
+        assert!(tensors.is_empty(), "every tensor of the block is renamed: {:?}", tensors.keys());
+        if copies {
+            for name in ["token_embd.weight", "output.weight"] {
+                let values = self.normal(&format!("copy {name}"), s.n_embd * s.n_vocab, 1.0, 0.0);
+                file.tensor(name, &[s.n_embd, s.n_vocab], GgmlType::F32, &values);
+            }
+        }
+        file.build()
+    }
+
     /// The bytes of the model file with its MTP block in it: the model's
     /// tensors (the routed experts as [`Synthetic::bytes_with_experts`] gives
     /// them) and the block's of [`Synthetic::draft_bytes`], under the same
@@ -727,11 +858,27 @@ const MULTIPLIERS: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
 /// The file being written: a builder of `ares_gguf` that the writes below
 /// change in place.
 #[derive(Default)]
-struct File(GgufBuilder);
+struct File {
+    builder: GgufBuilder,
+    /// When set, the tensors are kept here instead of being written.
+    kept: Option<Vec<Kept>>,
+}
+
+/// A tensor kept by a [`File`]: its name, dimensions, type and stored bytes.
+type Kept = (String, Vec<usize>, GgmlType, Vec<u8>);
 
 impl File {
+    /// A file that keeps its tensors for [`File::take_kept`].
+    fn keeping() -> Self {
+        Self { kept: Some(Vec::new()), ..Self::default() }
+    }
+
+    fn take_kept(&mut self) -> Vec<Kept> {
+        self.kept.take().unwrap_or_default()
+    }
+
     fn put(&mut self, write: impl FnOnce(GgufBuilder) -> GgufBuilder) {
-        self.0 = write(std::mem::take(&mut self.0));
+        self.builder = write(std::mem::take(&mut self.builder));
     }
 
     /// Adds a tensor of `values` in GGUF dimension order, encoded as `ty`.
@@ -765,12 +912,15 @@ impl File {
 
     /// Adds a tensor whose stored bytes are `data`.
     fn raw_tensor(&mut self, name: &str, dims: &[usize], ty: GgmlType, data: Vec<u8>) {
+        if let Some(kept) = &mut self.kept {
+            return kept.push((name.to_owned(), dims.to_vec(), ty, data));
+        }
         let dims: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
         self.put(|file| file.tensor(name, &dims, ty, data));
     }
 
     fn build(&self) -> Vec<u8> {
-        self.0.build()
+        self.builder.build()
     }
 }
 

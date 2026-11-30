@@ -1851,6 +1851,47 @@ fn a_store_without_transit_says_so() {
     rig.store.transit_guess(0, &[1], None).unwrap();
 }
 
+/// A resident layer (a drafter's experts, in more bits than the model's) never misses: the
+/// transit slots of its device are as wide as the other layers' slots, and its own misses
+/// have no transit. Sized by the resident layer, transit took 3.5 times the bytes on the
+/// device with Unsloth's Q8_0 MTP block (5 MiB experts against 1.4) out of its slots.
+#[test]
+fn transit_is_sized_by_the_layers_that_can_miss() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    let mut layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, resident: false };
+            LAYERS];
+    layers[0] = LayerSpec { slot_bytes: 4 * SLOT_BYTES, resident: true, ..layers[0] };
+    let vram = (16 * 4 + 2 * 4 + 2) * SLOT_BYTES;
+    let mut config = StoreConfig::new(1, 2, vec![vram], u64::MAX / 4);
+    config.vram_reserve = 1;
+    config.transit_slots = vec![2];
+    config.staging_slots = 2;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+    config.ram_bytes = 64 * probe.ram_slot_bytes(1);
+    let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+    assert_eq!(plan.transit_bytes(0), 2 * SLOT_BYTES, "two slots of the missing layers' width");
+    assert_eq!(plan.slots(0).0, 16, "every expert of the resident layer");
+    assert_eq!((plan.slots(1).0, plan.slots(2).0), (4, 4), "the rest of the budget");
+    let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
+    let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+    let mut rig =
+        Rig { store: ExpertStore::new(plan, map, reader, vec![device], region).unwrap(), dir };
+    assert!(rig.store.transit_pool(0).is_none(), "the resident layer has no transit");
+    assert!(rig.store.transit_want(0, &[1]).is_err());
+    let (_, stride, slots) = rig.store.transit_pool(1).unwrap();
+    assert_eq!((stride, slots), (SLOT_BYTES, 2));
+    rig.fill(0, &(0..EXPERTS).collect::<Vec<_>>());
+    rig.store.begin_step();
+    rig.store.transit_want(1, &[7, 9]).unwrap();
+    rig.settle();
+    assert_eq!(rig.take_transit(1), [7, 9]);
+}
+
 #[test]
 fn an_expert_let_go_on_its_way_is_brought_when_it_is_named_again() {
     let mut rig = transit_rig(2, 2);

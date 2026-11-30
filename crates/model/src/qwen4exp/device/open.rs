@@ -220,12 +220,21 @@ pub struct PartReport {
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
     pub experts: Vec<(ares_cuda::ExpertShape, ares_cuda::ExpertChoice)>,
+    /// What the device's ledger holds when the part is open, by name: what the
+    /// plan's estimate is checked against.
+    pub ledger: Vec<(String, u64)>,
 }
 
 impl PartReport {
     /// The report of `part`, the `index`-th, with `n_slots` expert slots of
-    /// `slots` bytes and `reserved` bytes booked on its device in all.
-    pub(super) fn of(part: &Part, index: usize, slots: u64, n_slots: usize, reserved: u64) -> Self {
+    /// `slots` bytes and what `ledger` has booked on its device.
+    pub(super) fn of(
+        part: &Part,
+        index: usize,
+        slots: u64,
+        n_slots: usize,
+        ledger: &Ledger,
+    ) -> Self {
         let per_1000 = |bytes: u64| bytes * 1000 / u64::from(ENTRY_CELLS);
         Self {
             index,
@@ -239,11 +248,12 @@ impl PartReport {
             kv_per_1000: per_1000(part.page_bytes()),
             keys_per_1000: per_1000(part.key_page_bytes()),
             scratch: part.scratch_bytes(),
-            reserved,
+            reserved: ledger.reserved(),
             upload: part.upload_time(),
             full_rate: part.tensor_cores_full_rate(),
             paths: part.prefill_paths(),
             experts: part.expert_choices(),
+            ledger: ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
         }
     }
 }

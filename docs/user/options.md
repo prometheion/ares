@@ -83,7 +83,7 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--ram <SIZE>` | The most RAM the whole engine may use, for all loaded models together. What the engine needs to run comes first; the rest is for Flash-Next's experts that have no slot in VRAM, then for the prompt cache in RAM. Below the limit the engine gives memory back when other programs need it, the prompt cache first. A limit too small to run is refused with every share named. In a model's section of a preset file: that model's part. | all the machine has |
+| `--ram <SIZE>` | The most RAM the whole engine may use, for all loaded models together. What the engine needs to run comes first; the rest is for Flash-Next's experts that have no slot in VRAM, then for the prompt cache in RAM. Below the limit the engine gives memory back when other programs need it, the prompt cache first. A limit too small to run is refused with every share named. When Flash-Next's experts do not all fit VRAM and the tier, the load says how many stay on the drive, and warns when the limit is what keeps them there while the machine has the memory. In a model's section of a preset file: that model's part. | all the machine has |
 
 ## Prompt cache on the SSD
 

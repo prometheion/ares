@@ -178,6 +178,11 @@ pub struct Options {
     /// The buffers of the CPU's share are sized for passes of up to [`Options::cpu_rows`] rows
     /// too.
     pub pass_rows: u32,
+    /// Bytes the drafters take on the device with the output head beside the model: the MTP
+    /// block, whose experts stay resident there, and a DFlash drafter. A split by layers counts
+    /// them on the device that takes the head, so that every device's share of its layers'
+    /// experts in VRAM is what the split balances.
+    pub drafter_bytes: u64,
 }
 
 impl Default for Options {
@@ -203,6 +208,7 @@ impl Default for Options {
             head_order: None,
             cpu_rows: wide::CPU_ROWS,
             pass_rows: 0,
+            drafter_bytes: 0,
         }
     }
 }

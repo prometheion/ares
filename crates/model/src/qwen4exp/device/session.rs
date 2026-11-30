@@ -524,7 +524,7 @@ impl<'g> Session<'g> {
                     .map(|l| feed.store.slots(layout.store_layer(index, l)).0)
                     .sum();
                 let slots = self.placement.devices[index].slots;
-                PartReport::of(part, index, slots, n_slots, self.ledgers[index].reserved())
+                PartReport::of(part, index, slots, n_slots, &self.ledgers[index])
             })
             .collect()
     }

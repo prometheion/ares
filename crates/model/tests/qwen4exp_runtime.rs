@@ -2420,6 +2420,44 @@ fn the_mtp_block_drafts_what_the_reference_drafts_in_every_placement() {
     }
 }
 
+/// The block from a file of the fork's names (as the model's own MTP files on Hugging Face hold
+/// it: its two input projections side by side, its norms as `1 + w`, gate and up in tensors of
+/// their own, and the copies of the embedding and head of the self-contained variants) drafts
+/// on the device what the reference drafts, in every placement. The reference's chains are the
+/// packed file's, which are the same to the bit (`qwen4exp_mtp.rs`).
+#[test]
+fn the_mtp_block_of_a_file_of_the_forks_names_drafts_what_the_reference_drafts() {
+    if !enabled() {
+        return;
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-1-draft-named.gguf");
+    let named = model(1).draft_bytes_named(Some((GgmlType::IQ2_S, GgmlType::Q2_0)), true);
+    std::fs::write(&path, named).expect("the test directory is writable");
+    let prompt = prompt(21, 3);
+    for placement in placements() {
+        let config = RuntimeConfig { window_rows: 8, warm_up: false, ..RuntimeConfig::default() };
+        let (runtime, model) =
+            start_with(&gguf_path(1), Some(&path), placement, 16, config, MAX_ROWS, Cache::On);
+        warm(&model);
+        model.take_mtp_chains();
+        let answer = ask(&runtime, 1, &prompt, 40);
+        let chains = model.take_mtp_chains();
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.shutdown();
+        let Judged { compared, agreed, wrong, .. } =
+            chains_against_the_reference(1, &chains, &prompt, &answer);
+        eprintln!(
+            "RES {placement:?}, the fork's names: {} chains of {} links; against the reference \
+             per link {agreed:?} of {compared:?}",
+            chains.len(),
+            counters.model_draft_links,
+        );
+        assert!(counters.model_draft_links > 0, "{placement:?}: the block drafted nothing");
+        assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
+        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
+    }
+}
+
 /// The MTP block follows a prompt read layer by layer micro-batch by micro-batch, after the
 /// pass (its last micro-batch at the next step's start, from the residual the pass copies to
 /// the own scratch): its chains after the prompt draft what the reference's draft from the same

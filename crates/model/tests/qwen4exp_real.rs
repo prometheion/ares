@@ -97,6 +97,8 @@ const ENGLISH_GIVEN: usize = 19;
 ///   cargo test --release -p ares-model --test qwen4exp_real draft -- --nocapture
 /// ```
 ///
+/// The block's file may also be one of the model's own MTP files
+/// (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` and its kin).
 /// `ARES_TEST_QWEN4EXP_DRAFT_TOKENS` runs fewer than the 99 tokens (a token of
 /// the trunk takes about nine seconds on a machine that is busy).
 #[test]
@@ -121,8 +123,17 @@ fn the_mtp_block_guesses_what_the_trunk_writes() {
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
     let head = MtpWeights::load(&file, &config).expect("the MTP block");
-    assert_eq!(head.layer.moe.gate.expert_bytes(), 460_800);
-    assert_eq!(head.layer.moe.up.span(), (460_800, 921_600));
+    // An expert's gate is 640 rows of 2560 values in the file's type: Strata's
+    // packing keeps gate and up of an expert side by side in one tensor (Q2_0:
+    // 460 800 bytes each), the model's own MTP files in tensors of their own.
+    let moe = &head.layer.moe;
+    let gate_bytes =
+        moe.gate.ty().bytes_for(config.n_embd as u64).unwrap() as usize * config.experts.ff;
+    assert_eq!(moe.gate.expert_bytes(), gate_bytes);
+    let packed = file.architecture() == Some("qwen4exp-mtp");
+    let span = if packed { (gate_bytes, 2 * gate_bytes) } else { (0, gate_bytes) };
+    assert_eq!(moe.up.span(), span);
+    eprintln!("the block's experts: gate and up {}, down {}", moe.gate.ty(), moe.down.ty());
 
     let reference = Reference::new(&config, &weights).keep_residual(false);
     let tokens = &ENGLISH[..n];

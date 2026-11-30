@@ -31,14 +31,13 @@ use ares_model::qwen4exp::device::{
     TensorChoice, batch_rows, drafter_bytes, page_parts, place, profile_key, reads_layer_by_layer,
     slot_floors, step_rows,
 };
-use ares_model::qwen4exp::weights::MTP_ARCHITECTURE;
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
 use ares_runtime::expert_store::ExpertNeighbours;
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{Held, backend, describe_links, hold_devices_on, ordinals, tower_of};
-use super::files::{chat_options, drafter_files, open_projector, read_vocabulary};
+use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
@@ -233,7 +232,7 @@ pub(super) fn load(
     // again from the first steps on, on the filled tiers.
     runtime.age_prices();
     log_expert_costs(&model);
-    log_taken(&model, &config, &held)?;
+    log_taken(&model, &config, &held, options.ram)?;
     match near {
         Some(near) => tracing::info!(
             "context: {} tokens of sequence state; K and V of {} tokens in VRAM, of the rest in \
@@ -291,7 +290,14 @@ impl Asked {
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
         // nothing.
-        let files = drafter_files(options, MTP_ARCHITECTURE)?;
+        let files = drafter_files(
+            options,
+            &MtpFiles {
+                is_block: MtpWeights::is_block_file,
+                described: "a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that holds \
+                            the block alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+            },
+        )?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
         let mtp = match files.mtp {
@@ -315,7 +321,6 @@ impl Asked {
             MtpWeights::load(file, config)
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
-        let drafter_bytes = drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref());
         let window = options.window.unwrap_or(DRAFT_WINDOW);
         let drafts = mtp.is_some() || dflash.is_some();
         if options.window.is_some() && !drafts {
@@ -335,6 +340,12 @@ impl Asked {
             Some(path) => Some(read_vocabulary(path)?),
             None => None,
         };
+        let drafter_bytes = drafter_bytes(
+            gguf,
+            mtp.as_ref().map(|(_, file)| file),
+            dflash.as_deref(),
+            vocabulary.as_ref().map(|list| list.len() as u32),
+        );
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
             return Err(refuse(format!(
@@ -532,6 +543,7 @@ impl Planning<'_> {
                 pool_pages: pages,
                 near_pages: near,
                 prune: asked.prune.clone(),
+                drafter_bytes: asked.drafter_bytes,
                 ..Options::default()
             },
             headroom: VRAM_HEADROOM,
@@ -586,7 +598,7 @@ impl Planning<'_> {
             .zip(&page_bytes)
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
-        let floors = slot_floors(config, &placement, self.asked.drafter_bytes);
+        let floors = slot_floors(config, &placement);
         let parts =
             page_parts(&gguf, self.devices, &trial_options, &placement).map_err(model_error)?;
         let asked = self.options.context;
@@ -608,7 +620,7 @@ impl Planning<'_> {
         tracing::info!(
             "plan: the context takes {} of the bytes for expert slots (the indexer's keys of \
              every page and K and V of {} pages; at least {} stay for the fewest slots each layer \
-             needs and the drafters){}",
+             needs){}",
             join(
                 parts.iter().zip(&slots).map(|((kv, keys), room)| format!(
                     "{} of {}",
@@ -675,7 +687,6 @@ impl Planning<'_> {
                 pages,
                 &page_bytes,
                 asked,
-                self.asked.drafter_bytes,
             )
             .map_err(model_error)?;
             if batch.is_some_and(|b| max_rows < b) {
@@ -697,7 +708,31 @@ impl Planning<'_> {
             } else if max_rows > own_rows {
                 format!(
                     ", and of up to {max_rows} rows for a prompt read alone, on VRAM the expert \
-                     slots lend for the step"
+                     slots lend for the step ({}: each step reads every layer's missing experts \
+                     again)",
+                    if own.part.own_rows() < 2 * MAX_ROWS {
+                        format!(
+                            "not layer by layer: the parts' own steps of {} rows are below the \
+                             {} a pass's micro-batches take (--ubatch-size)",
+                            own.part.own_rows(),
+                            2 * MAX_ROWS
+                        )
+                    } else if self.asked.dflash.is_some() {
+                        "not layer by layer: the DFlash drafter reads the residual of a step's \
+                         rows"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "not layer by layer: K and V in {} keep exact tiles, which a pass \
+                             does not take; with q8 or f16 a long prompt is read in one pass",
+                            match own.part.kv {
+                                (k, v) if k == v => plan::format_name(k).to_owned(),
+                                (k, v) => {
+                                    format!("{},{}", plan::format_name(k), plan::format_name(v))
+                                }
+                            }
+                        )
+                    }
                 )
             } else {
                 String::new()
@@ -813,7 +848,12 @@ fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u3
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
-fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<(), LoadError> {
+fn log_taken(
+    model: &Arc<Qwen4Exp>,
+    config: &Config,
+    held: &[Held],
+    asked_ram: Option<u64>,
+) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
         tracing::info!(
@@ -842,6 +882,16 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
+        tracing::info!(
+            "device {}: the ledger holds {} in {} reservations when the part is open: {}",
+            h.device.ordinal(),
+            Bytes(report.ledger.iter().map(|(_, bytes)| bytes).sum()),
+            report.ledger.len(),
+            join(
+                report.ledger.iter().map(|(name, bytes)| format!("{name} {}", Bytes(*bytes))),
+                "; "
+            ),
+        );
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
         let all = config.n_layer * config.experts.count;
@@ -852,6 +902,7 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
             Bytes(ram_bytes),
             100.0 * ram_slots as f64 / all as f64,
         );
+        log_on_the_drive(all.saturating_sub(vram + ram_slots), ram_slots, ram_bytes, asked_ram);
     }
     watch_reads(Arc::downgrade(model));
     if let Some(report) = model.mtp_report() {
@@ -868,6 +919,38 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
         );
     }
     Ok(())
+}
+
+/// Says what of the experts no tier holds, so that a step reads it from the
+/// drive whenever it picks it (`outside` experts, at least: the RAM tier may
+/// hold copies of experts VRAM holds), and, when `--ram` keeps the tier from
+/// the memory the machine has available, what a larger limit would hold.
+/// `--ram` stays the upper limit; this only says what it costs.
+fn log_on_the_drive(outside: usize, ram_slots: usize, ram_bytes: u64, asked_ram: Option<u64>) {
+    use ares_runtime::MemorySource;
+    if outside == 0 || ram_slots == 0 {
+        return;
+    }
+    let more = outside as u64 * (ram_bytes / ram_slots as u64);
+    let available = ares_runtime::Meminfo.available().unwrap_or(0);
+    match asked_ram {
+        Some(limit) if available > more => tracing::warn!(
+            "experts: {outside} ({}) are in no tier and are read from the drive whenever a step \
+             picks them; --ram {} leaves them there while the machine has {} available beside \
+             the engine: --ram {}G would hold every expert in RAM (the tier still gives memory \
+             back when other programs need it)",
+            Bytes(more),
+            Bytes(limit),
+            Bytes(available),
+            (limit + more).div_ceil(1 << 30),
+        ),
+        _ => tracing::info!(
+            "experts: {outside} ({}) are in no tier and are read from the drive whenever a step \
+             picks them; the machine has {} available beside the engine",
+            Bytes(more),
+            Bytes(available),
+        ),
+    }
 }
 
 /// What `--expert-prune` asks of the routers, with the table of similar

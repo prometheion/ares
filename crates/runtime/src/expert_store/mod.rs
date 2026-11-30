@@ -889,13 +889,19 @@ impl StorePlan {
         }
         let vram_layers: Vec<(usize, u64)> =
             layers.iter().map(|s| (s.device, s.slot_bytes)).collect();
-        // Transit and staging come out of the budgets of the tiers.
+        // Transit and staging come out of the budgets of the tiers. A resident layer never
+        // misses, so its slots (a drafter's experts, often in more bits than the model's) do
+        // not size them.
         let mut transit =
             TransitPlan { pools: vec![None; config.vram_bytes.len()], ..TransitPlan::default() };
         let mut vram_budget = config.vram_bytes.clone();
         for (device, budget) in vram_budget.iter_mut().enumerate() {
             let slots = config.transit_slots.get(device).copied().unwrap_or(0);
-            let stride = layers.iter().filter(|s| s.device == device).map(|s| s.slot_bytes).max();
+            let stride = layers
+                .iter()
+                .filter(|s| s.device == device && !s.resident)
+                .map(|s| s.slot_bytes)
+                .max();
             if let (true, Some(stride)) = (slots > 0, stride) {
                 *budget = budget.checked_sub(stride * u64::from(slots)).ok_or_else(|| {
                     plan_error(format!(
@@ -906,8 +912,13 @@ impl StorePlan {
             }
         }
         transit.stage_slots = config.staging_slots;
-        transit.stage_bytes =
-            ram_layers.iter().map(|(_, bytes)| *bytes as usize).max().unwrap_or(0);
+        transit.stage_bytes = ram_layers
+            .iter()
+            .zip(layers)
+            .filter(|(_, spec)| !spec.resident)
+            .map(|((_, bytes), _)| *bytes as usize)
+            .max()
+            .unwrap_or(0);
         let ram_budget =
             config.ram_bytes.checked_sub(transit.stage_len() as u64).ok_or_else(|| {
                 plan_error(format!(

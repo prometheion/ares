@@ -3,7 +3,8 @@
 //! summation.
 
 pub use crate::reference::{
-    dot, l2_norm, matmul, par_ranges, rms_norm, rms_scale, sigmoid, silu, softplus, widen,
+    dot, l2_norm, matmul, matmul_columns, par_ranges, rms_norm, rms_scale, sigmoid, silu, softplus,
+    widen,
 };
 
 /// The causal convolution over a history: for each of `n` rows and each of

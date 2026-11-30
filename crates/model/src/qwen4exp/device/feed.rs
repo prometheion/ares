@@ -233,15 +233,30 @@ pub(super) fn plan_transit(
     room: &[u64],
 ) {
     let all = layout.expert_bytes.max(1) as f64;
-    let vram: u64 = config.vram_bytes.iter().sum();
+    // The model's share of VRAM: the MTP block's experts are in the budgets but not in `all`.
+    let mtp = layout.mtp.map_or(0, |(_, bytes)| bytes);
+    let vram = config.vram_bytes.iter().sum::<u64>().saturating_sub(mtp);
     let outside_vram = (1.0 - vram as f64 / all).clamp(0.0, 1.0);
     let in_no_tier = (1.0 - (vram as f64 + config.ram_bytes as f64) / all).clamp(0.0, 1.0);
     let n_experts = f64::from(layout.shapes[0].n_experts);
-    let stride = layout.specs.iter().map(|s| s.slot_bytes).max().unwrap_or(1).max(1);
+    // A slot of transit or staging takes an expert of a layer that can miss: the MTP block's
+    // experts stay resident (and are larger in Unsloth's Q8_0 file, 5 MiB against 1.4), so
+    // they size neither.
+    let stride_of = |device: Option<usize>| {
+        layout
+            .specs
+            .iter()
+            .filter(|spec| !spec.resident && device.is_none_or(|d| spec.device == d))
+            .map(|spec| spec.slot_bytes)
+            .max()
+            .unwrap_or(0)
+    };
+    let stride = stride_of(None).max(1);
     let floor = 2 * config.top_k;
     // What the tiers must keep: the slots a decode step needs in every layer, or where the
     // CPU computes what VRAM cannot take, a row's.
     let tier_floor = config.vram_floor() as u64;
+    let all_experts = u64::from(layout.shapes[0].n_experts);
     config.transit_slots = config
         .vram_bytes
         .iter()
@@ -251,9 +266,12 @@ pub(super) fn plan_transit(
                 .specs
                 .iter()
                 .filter(|spec| spec.device == device)
-                .map(|spec| spec.slot_bytes * tier_floor)
+                .map(|spec| {
+                    let kept = if spec.resident { all_experts } else { tier_floor };
+                    spec.slot_bytes * kept
+                })
                 .sum();
-            let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride;
+            let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(Some(device)).max(1);
             let most = most.min(u64::from(u32::MAX)) as u32;
             let wanted = (n_experts / layout.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
             let slots = slots.unwrap_or(wanted.max(floor)).min(most);
@@ -278,14 +296,7 @@ pub(super) fn plan_transit(
         let transit = u64::from(config.transit_slots.get(device).copied().unwrap_or(0));
         let room = room.get(device).copied().unwrap_or(0);
         if transit > 0 && room > *budget {
-            let stride = layout
-                .specs
-                .iter()
-                .filter(|spec| spec.device == device)
-                .map(|spec| spec.slot_bytes)
-                .max()
-                .unwrap_or(0);
-            *budget = (*budget + transit * stride).min(room);
+            *budget = (*budget + transit * stride_of(Some(device))).min(room);
         }
     }
 }
