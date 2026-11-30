@@ -1068,7 +1068,10 @@ can be computed over any split of its cells.
 Writing is bit-exact against the golden files of the formats and against
 `KvHead` for appends, drafts and conversions. Reading is within about 1e-3
 of the largest output element of `KvHead::attend` on the same stored bytes
-(6e-3 at worst), which is the `f16` operands of the tensor cores; it does
+(6e-3 at worst in cases of 16 rows; checked on every row of windows and prompt
+steps of every pair of formats, 2026-11-30, the tail reaches 6.6e-3 at a head
+size of 256 and 1.2e-2 at 128, and the same data has the same error whatever
+the cut into pieces), which is the `f16` operands of the tensor cores; it does
 not depend on the format, and `q4` / `q4` on captured rows of Qwen3.8-27B
 is as close as `f16` / `f16`.
 

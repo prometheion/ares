@@ -1283,6 +1283,15 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
     }
 }
 
+/// The bound of the tests that compare every row of windows and prompt steps of every pair of
+/// formats with the reference (relative to the largest output element of a row and head):
+/// there the tensor-core kernels' error, from their f16 operands, has a tail up to 1.2e-2 at a
+/// head size of 128 and 6.6e-3 at 256 (2026-11-30, both cards the same), where the tests of 16
+/// rows a case stay below 8e-3. It does not depend on the cut into pieces: a step cut for 4, 12
+/// or 46 multiprocessors and a window planned alone, wide or dense have the same error on the
+/// same data (`one_planned_case_from_the_environment`). A missing or doubled cell is far above.
+const EVERY_ROW_BOUND: f64 = 1.5e-2;
+
 /// The error of the rows `pos0..pos0 + rows` of one sequence (`got`, `[row][q_heads][D]`)
 /// against `KvHead::attend` with the gate, as `attend_many_q` measures it: every `stride`-th
 /// row and the last.
@@ -1405,7 +1414,7 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
                             // The reference once per window (the pieces do not change it).
                             if c == 0 {
                                 let err = window_error(&geo, &seq, &q, &gate, &wide, pos0, rows, 1);
-                                if err.max_rel >= 8e-3 {
+                                if err.max_rel >= EVERY_ROW_BOUND {
                                     bad.push(format!(
                                         "{k}/{v} d {d} {rows} rows at {pos0}: {:.2e}",
                                         err.max_rel
@@ -1476,7 +1485,7 @@ fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
                         },
                     );
                     let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
-                    if err.max_rel >= 8e-3 {
+                    if err.max_rel >= EVERY_ROW_BOUND {
                         bad.push(format!("{k}/{v} d {d}: {:.2e}", err.max_rel));
                     }
                     assert_eq!(cut, [3], "{k}/{v} d {d}: the converted pieces of the first tile");
@@ -1491,6 +1500,81 @@ fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
             worst.rms_rel
         );
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+/// One planned step from the environment, for investigations:
+/// `ARES_ATTN_PLAN=k,v,hist,rows,d,g,sms,how`, `how` one of `dense`, `window` (the rows planned
+/// alone) and `wide` (alone, with wide windows): `rows` rows after `hist` cells, planned as for
+/// `sms` multiprocessors, every row against the reference. Prints the worst error over all rows
+/// and the rows above 4e-3. The same specification gives the same rows and queries, so plans can
+/// be compared on the same data.
+#[test]
+fn one_planned_case_from_the_environment() {
+    let Some(devices) = gpus() else { return };
+    let Ok(spec) = std::env::var("ARES_ATTN_PLAN") else { return };
+    let f: Vec<&str> = spec.split(',').collect();
+    let (k, v): (KvFormat, KvFormat) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+    let [hist, rows, d, g, sms]: [usize; 5] = std::array::from_fn(|i| f[2 + i].parse().unwrap());
+    let how = f[7];
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(5);
+        let case = Case { k, v, d, hist, rows };
+        let mut geo = test_geometry(k, v, d);
+        geo.q_per_kv = g as u32;
+        let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+        let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
+        let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+        let gate: Vec<f32> = (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+        let cfg = PlanConfig {
+            wide_windows: how == "wide",
+            ..PlanConfig::for_multiprocessors(sms as u32)
+        };
+        let got = attend_planned(
+            &kernels,
+            &stream,
+            &geo,
+            &pools,
+            &seq.table,
+            cfg,
+            rows,
+            &q,
+            &gate,
+            |p| {
+                if how == "dense" {
+                    p.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                } else {
+                    p.window(0, &seq.table, 0, rows as u32, hist as u32, None);
+                }
+            },
+        );
+        let mut worst = Error::default();
+        let mut high = Vec::new();
+        for r in 0..rows {
+            let at = r * per_row..(r + 1) * per_row;
+            let err = window_error(
+                &geo,
+                &seq,
+                &q[at.clone()],
+                &gate[at.clone()],
+                &got[at],
+                hist + r,
+                1,
+                1,
+            );
+            if err.max_rel > 4e-3 {
+                high.push(format!("row {r}: {:.2e} / {:.2e}", err.max_rel, err.rms_rel));
+            }
+            worst = worst.worse(err);
+        }
+        println!(
+            "{} {spec}: max {:.2e} rms {:.2e}; rows above 4e-3: {high:?}",
+            device.info().name,
+            worst.max_rel,
+            worst.rms_rel
+        );
     }
 }
 
