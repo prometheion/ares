@@ -41,6 +41,21 @@ How to read it:
 | 2026-11-30 | B | ae4c72b7 | Strata's GSQ-RCO IQ3_XXS and its `mtp-q2_0` block, split by layers, `ram 62G` (the whole machine), parallel 4 | 32.7 | – | 13.5k: 433 | – | Strata: 37, prompt 622 |
 | 2026-11-30 | D | b9005ed9 (#123's branch) | unsloth UD-Q4_K_XL, one card, `--ram 40G --cache` | – | 19.0-35.9 (second ask) | – | agent turns asked again 1.5-5.6 s (main before #123: 8.3-24.1 s) | Strata (0.2.22, 2026-11-26): agent turns asked again 0.35-5.0 s |
 
+### Flash-Next against the RAM it gets, machine A, 2026-11-30, 192928b8
+
+Unsloth UD-IQ4_XS (87 GiB), the RTX 4080 at a 14.8 GB VRAM limit, context 90,112, the tester's
+drive (2.4 GB/s); the machine's free RAM held down by a program, `--ram` as the tester's tool
+recommended it. Median of 6 runs (22k and 16k prompts) each; decode in tok/s with Strata's
+`mtp-q2_0` block / without a drafter; prompt in tok/s; next turn from the cache.
+
+| Machine's RAM | `--ram` | Decode, MTP / none | Prompt, MTP / none | Next turn, MTP / none |
+| --- | --- | ---: | ---: | ---: |
+| 64 GB | 53G | 20.7 / 20.4 | 1,332 / 1,524 | 1.1 / 1.2 s |
+| 48 GB | 36G | 24.0 / 18.1 | 1,424 / 1,436 | 1.4 / 1.3 s |
+| 32 GB | 23G | 14.2 / 13.7 | 1,198 / 1,316 | 2.2 / 1.8 s |
+| 24 GB | 16G | 10.7 / 10.4 | 1,020 / 1,148 | 2.8 / 2.3 s |
+| 16 GB | 9G | 9.4 / 8.2 | 910 / 1,012 | 3.9 / 3.3 s |
+
 ## Where the numbers come from
 
 - A: a tester's report to the owner, issue #127.
