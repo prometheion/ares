@@ -115,8 +115,9 @@ pub struct ExpertChoice {
     /// the template run.
     pub measured: bool,
     /// What the probe measured, microseconds a layer, for 1, 2, 4 and 8 rows: gate and up in
-    /// the first and the second shape, down in the template's kernel and in rows; 0 where
-    /// nothing was measured (a type without the other kernel).
+    /// the first and the second shape, and the layer's experts whole (gate and up in the first
+    /// shape) with down in the template's kernel and in rows; 0 where nothing was measured (a
+    /// type without the other kernel).
     pub gate_up_us: [[f32; 2]; 4],
     pub down_us: [[f32; 2]; 4],
 }
@@ -610,7 +611,6 @@ fn other_kernel(
 enum Launch {
     Both,
     GateUp,
-    Down,
 }
 
 /// The kernels of the mixture of experts on one device.
@@ -1234,9 +1234,8 @@ impl ExpertKernels {
         }
     }
 
-    /// [`ExpertKernels::experts`] with the kernels `choice` names, and only gate and up or
-    /// only down when `launch` says so (the probe of [`ExpertKernels::measure`] times them one
-    /// by one).
+    /// [`ExpertKernels::experts`] with the kernels `choice` names, and only gate and up when
+    /// `launch` says so (the probe of [`ExpertKernels::measure`] times them alone).
     ///
     /// # Safety
     ///
@@ -1313,11 +1312,9 @@ impl ExpertKernels {
             Some(w4) => (w4, GATE_UP_W4_THREADS),
             None => (gate_up, GATE_UP_THREADS),
         };
-        if launch != Launch::Down {
-            // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
-            // the ranges are the caller's guarantee.
-            unsafe { gate_up.launch(stream, [tiles, groups, 1], [threads, 1, 1], 0, args)? };
-        }
+        // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
+        // the ranges are the caller's guarantee.
+        unsafe { gate_up.launch(stream, [tiles, groups, 1], [threads, 1, 1], 0, args)? };
         if launch == Launch::GateUp {
             return Ok(());
         }

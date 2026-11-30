@@ -22,8 +22,14 @@
 //! experts of a step for a top 10, each in a slot of its own; no layer of a burst reads the
 //! experts of the layer before, and no burst finds the one before in the L2 cache, as a model's
 //! layers, whose experts are their own), and keeps the faster; a kernel within [`AS_FAST_WITHIN`] of the
-//! other is not taken for it. Down in rows is taken only when it is faster over all numbers of
-//! rows and slower at none by more than the probe's noise ([`NOISE`]).
+//! other is not taken for it. Down is timed after gate and up, as a model's layer runs it (timed
+//! alone, a burst's down kernels find much of the step's down matrices in the L2 cache, which a
+//! model's gate and up read over in between: the kernel in rows then measured 3 to 10 % faster
+//! at 8 rows than in a layer, on the RTX 4070 and the RTX 4060 Ti), and the kernel in rows is
+//! taken only when the layer is faster with it over all numbers of rows and slower at none, not
+//! even within the probe's noise: its gains at 1 to 4 rows do not buy a loss at 8 (on the RTX
+//! 4060 Ti the bench measured it 0.4 to 0.6 % slower at 8 rows of the UD files' types, where the
+//! probe of down alone had it 2 to 4 % faster).
 
 use std::sync::Mutex;
 
@@ -44,11 +50,6 @@ const AS_FAST_WITHIN: f32 = 0.98;
 /// the probe's 100 to 300 MB cannot show for a model's gigabytes of slots.
 const SHAPED_ROWS: usize = 3;
 
-/// How much slower than the template's down the kernel in rows may measure at one number of
-/// rows and still be taken for all of them: the probe's noise (the two kernels at 8 rows of
-/// Q5_1 and Q8_0 measure 0.1 to 0.3 % apart either way, on real layers too).
-const NOISE: f32 = 1.01;
-
 /// The bytes of one of a model's experts, as a slot holds them: the probe of
 /// [`ExpertKernels::measure`] times the kernels on such experts.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +66,15 @@ pub struct ExpertSample<'a> {
 static MEASURED: Mutex<Vec<(u32, ExpertShape, ExpertChoice)>> = Mutex::new(Vec::new());
 
 impl ExpertKernels {
+    /// Makes every later [`ExpertKernels::measure`] of `shape` on the device `ordinal` in this
+    /// process take `choice` without probing, as if it had measured it: for a test or a bench
+    /// that runs a model on kernels the probe may choose on another card.
+    pub fn assume(ordinal: u32, shape: &ExpertShape, choice: ExpertChoice) {
+        let mut measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+        measured.retain(|(device, s, _)| !(*device == ordinal && s == shape));
+        measured.push((ordinal, *shape, ExpertChoice { measured: true, ..choice }));
+    }
+
     /// Measures which kernels run the layers of `shape` on this device and keeps the choice for
     /// [`ExpertKernels::experts`]; returns it, and the same without measuring again if it has
     /// been measured on the device in this process. A loader calls it once per expert shape of
@@ -112,11 +122,13 @@ impl ExpertKernels {
                 choice.gate_up_w4[rows] = shaped && us[1] < us[0] * AS_FAST_WITHIN;
             }
             // One down kernel for every number of rows: the kernel in rows when it is faster by
-            // the margin over all of them and slower at none beyond the noise.
+            // the margin over all of them and slower at none (the probe stops timing it at the
+            // first number of rows where it is slower, which leaves the others at 0).
+            let measured = down_us.iter().all(|us| us[0] > 0.0 && us[1] > 0.0);
             let relative = down_us.map(|us| us[1] / us[0]);
             let mean = relative.iter().sum::<f32>() / relative.len() as f32;
             choice.down_rows =
-                in_rows && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= NOISE);
+                in_rows && measured && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= 1.0);
         }
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((ordinal, *shape, choice));
         self.keep_choice(shape, choice);
@@ -124,8 +136,8 @@ impl ExpertKernels {
     }
 
     /// The time of each kernel the probe compares, microseconds a layer, for 1, 2, 4 and 8
-    /// rows: `[gate and up in the first shape, in the second]` and `[down by the template, in
-    /// rows]`, 0 for what is not compared.
+    /// rows: `[gate and up in the first shape, in the second]` and the layer's experts whole
+    /// `[with down by the template, in rows]`, 0 for what is not compared.
     #[allow(clippy::type_complexity)]
     fn probe(
         &self,
@@ -241,7 +253,10 @@ impl ExpertKernels {
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
         let mut gate_up_us = [[0.0f32; 2]; 4];
         let mut down_us = [[0.0f32; 2]; 4];
-        for (index, &n_rows) in EXPERT_ROWS.iter().enumerate() {
+        // From the most rows down: the kernel in rows is out at the first number of rows where
+        // the layer is slower with it, and the others need not time it.
+        let mut rows_out = !in_rows;
+        for (index, &n_rows) in EXPERT_ROWS.iter().enumerate().rev() {
             // Each layer of a burst starts after the experts of the layer before
             // ([`probe_record`]), so that it reads none of them from the L2 cache.
             for layer in 0..BURST {
@@ -293,12 +308,10 @@ impl ExpertKernels {
                         gate_best[usize::from(other)] = gate_best[usize::from(other)].min(us);
                     }
                 }
-                for other in [false, true] {
-                    if other && !in_rows {
-                        continue;
-                    }
+                // The whole layer, gate and up in the first shape (module docs).
+                for other in [false, true].into_iter().filter(|_| !rows_out) {
                     let choice = ExpertChoice { down_rows: other, ..ExpertChoice::DEFAULT };
-                    let us = time(&choice, Launch::Down)?;
+                    let us = time(&choice, Launch::Both)?;
                     if round > 0 {
                         down_best[usize::from(other)] = down_best[usize::from(other)].min(us);
                     }
@@ -307,6 +320,7 @@ impl ExpertKernels {
             let finite = |us: f32| if us.is_finite() { us } else { 0.0 };
             gate_up_us[index] = gate_best.map(finite);
             down_us[index] = down_best.map(finite);
+            rows_out |= down_best[1] > down_best[0];
         }
         Ok((gate_up_us, down_us))
     }

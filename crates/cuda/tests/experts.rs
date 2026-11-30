@@ -1259,8 +1259,8 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         for rows in 0..4 {
             assert_eq!(choice.gate_up_us[rows][1] > 0.0, rows < 3, "{choice:?}");
             assert!(choice.gate_up_us[rows][0] > 0.0, "{choice:?}");
-            assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
         }
+        assert_down_timed(&choice);
         assert!(!choice.gate_up_w4[3], "{choice:?}");
         eprintln!("{}: {choice:?}", device.info().name);
         assert_eq!(kernels.choice(&probed), choice);
@@ -1270,6 +1270,21 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         assert_eq!(one.gate_up_w4, [false; 4]);
         assert!(!one.down_rows);
         assert_eq!(one.gate_up_us, [[0.0; 2]; 4]);
+    }
+}
+
+/// The probe's down: the whole layer with each down kernel at 8 rows, at fewer rows only until
+/// the kernel in rows is slower once, and taken only when it was timed at every number of rows
+/// and slower at none.
+fn assert_down_timed(choice: &ExpertChoice) {
+    assert!(choice.down_us[3].iter().all(|us| *us > 0.0), "{choice:?}");
+    let slower = (0..4).rev().find(|&rows| choice.down_us[rows][1] > choice.down_us[rows][0]);
+    for rows in 0..4 {
+        let timed = slower.is_none_or(|at| rows >= at);
+        assert_eq!(choice.down_us[rows].iter().all(|us| *us > 0.0), timed, "{choice:?}");
+    }
+    if choice.down_rows {
+        assert!(slower.is_none(), "{choice:?}");
     }
 }
 
@@ -1293,8 +1308,8 @@ fn the_probe_times_samples_of_the_shape() {
         for rows in 0..4 {
             assert_eq!(choice.gate_up_us[rows][1] > 0.0, rows < 3, "{choice:?}");
             assert!(choice.gate_up_us[rows][0] > 0.0, "{choice:?}");
-            assert!(choice.down_us[rows].iter().all(|us| *us > 0.0), "{choice:?}");
         }
+        assert_down_timed(&choice);
         assert!(!choice.gate_up_w4[3], "{choice:?}");
         eprintln!("{} on samples: {choice:?}", device.info().name);
     }
@@ -1326,22 +1341,24 @@ fn a_missing_expert_is_waited_for_on_the_device() {
     for gate_ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_S] {
         for (layer, n_rows) in waiting_layers(gate_ty, 31) {
             for device in gpus {
-                check_missing_expert(device, &layer, n_rows);
+                check_missing_expert(device, &layer, n_rows, ExpertChoice::DEFAULT);
             }
         }
     }
 }
 
-/// A step of `n_rows` rows on `layer` with the last picked expert missing: the step waits for
-/// it, and when it is uploaded the result is the bits of a step that had it from the start.
-fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32) {
+/// A step of `n_rows` rows on `layer` with the last picked expert missing, on the kernels
+/// `choice` names: the step waits for it, and when it is uploaded the result is the bits of a
+/// step that had it from the start.
+fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice: ExpertChoice) {
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
     let mut rng = Rng(7);
     let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
-    let reference = run_layer(device, layer, &x, n_rows, true);
+    let reference = run_layer_as(device, layer, &x, n_rows, true, choice);
 
     let rig = Rig::new(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+    rig.experts.keep_choice(shape, choice);
     let record = rig.route(shape, &x, n_rows, 1);
     let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
         .unwrap()
@@ -1403,26 +1420,28 @@ fn a_claimed_expert_comes_from_the_host() {
     for gate_ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS] {
         for (layer, n_rows) in waiting_layers(gate_ty, 47) {
             for device in gpus {
-                check_claimed_expert(device, &layer, n_rows);
+                check_claimed_expert(device, &layer, n_rows, ExpertChoice::DEFAULT);
             }
         }
     }
 }
 
-/// A step of `n_rows` rows on `layer` whose last group the host claims.
-fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32) {
+/// A step of `n_rows` rows on `layer` whose last group the host claims, on the kernels
+/// `choice` names.
+fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice: ExpertChoice) {
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
     let rows = n_rows as usize;
     let mut rng = Rng(11);
     let x: Vec<f32> = (0..rows * n).map(|_| rng.activation()).collect();
-    let reference = run_layer(device, layer, &x, n_rows, true);
+    let reference = run_layer_as(device, layer, &x, n_rows, true, choice);
 
     // One step with the experts in `resident` in slots and the others
     // claimed, the host delivering `sums`. Returns the output and
     // whether the step waited for the host.
     let run = |token: u32, resident: &dyn Fn(usize, usize) -> bool, sums: &[f32]| {
         let rig = Rig::with_host(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+        rig.experts.keep_choice(shape, choice);
         let record = rig.route(shape, &x, n_rows, token);
         let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
             .unwrap()
@@ -1493,6 +1512,40 @@ fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32) {
         layer.name
     );
     assert!(only.iter().any(|v| *v != 0.0), "the claimed expert contributes something");
+}
+
+/// The kernels a device may choose instead of the first ones (the second shape of gate and up,
+/// down in rows) wait for a missing expert and take a claimed one's sums from the host as the
+/// first ones do: steps of 2 rows on a small layer, of 4 and 8 at the model's widths, with the
+/// down types of the UD files.
+#[test]
+fn the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts() {
+    let Some(gpus) = gpus() else { return };
+    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let pairs = [
+        (GgmlType::IQ2_S, GgmlType::Q5_1),
+        (GgmlType::Q4_K, GgmlType::Q5_1),
+        (GgmlType::Q5_K, GgmlType::Q8_0),
+    ];
+    for (i, (gate_ty, down_ty)) in pairs.into_iter().enumerate() {
+        let seed = 61 + 4 * i as u64;
+        let wide = |seed| {
+            let shape = wide_shape(gate_ty, down_ty);
+            let name = format!("{gate_ty} and {down_ty}, {} x {}", shape.n_embd, shape.n_ff);
+            layer_of(name, shape, seed, &mut random_blocks_of_one_size)
+        };
+        let layers = [
+            (synthetic_layer_of(gate_ty, down_ty, seed), 2),
+            (wide(seed + 1), 4),
+            (wide(seed + 2), 8),
+        ];
+        for (layer, n_rows) in &layers {
+            for device in gpus {
+                check_missing_expert(device, layer, *n_rows, other);
+                check_claimed_expert(device, layer, *n_rows, other);
+            }
+        }
+    }
 }
 
 #[test]

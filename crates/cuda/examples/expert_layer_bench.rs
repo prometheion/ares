@@ -286,7 +286,7 @@ fn main() -> Result<()> {
 fn forms_of(choice: &ExpertChoice) -> Vec<(&'static str, ExpertChoice)> {
     let first = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
     let shaped = choice.gate_up_us[0][1] > 0.0;
-    let in_rows = choice.down_us[0][1] > 0.0;
+    let in_rows = choice.down_us.iter().any(|us| us[1] > 0.0);
     let mut forms = vec![("first", first)];
     if shaped {
         forms.push(("w4", ExpertChoice { gate_up_w4: [true; 4], ..first }));

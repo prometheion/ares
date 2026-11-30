@@ -780,10 +780,12 @@ the many-row kernels also take the width in steps of 128 and the inner width in 
   experts of another layer there; a group's experts scattered over the slots), in turn: gate
   and up take the faster shape for each number of rows up to 4 (at 8 the second shape's
   kernel was faster or slower with how much memory the slots span, which a probe cannot show
-  for a model's gigabytes of slots), down one kernel for all of them (so a row has the same bits alone and in a batch),
-  the kernel in rows only when it is slower at no number of rows beyond the probe's noise
-  (1 %); the other kernel only when it is 2 % faster. Once per device and shape in a process;
-  the log says what was measured. `expert_layer_bench` times every form on a layer's own
+  for a model's gigabytes of slots), down one kernel for all of them (so a row has the same
+  bits alone and in a batch), timed in the whole layer after gate and up (timed alone, a
+  burst's down kernels find much of a step's down matrices in the L2 cache), from 8 rows down
+  and only until the kernel in rows is slower once: it is taken only when the layer is slower
+  with it at no number of rows, not even within the probe's noise; the other kernel only when
+  it is 2 % faster. Once per device and shape in a process; the log says what was measured. `expert_layer_bench` times every form on a layer's own
   experts beside the choice. The types with a second shape are IQ2_S, Q4_K and Q5_K
   (`GATE_UP_SHAPED`), those with down in rows Q5_1 and Q8_0 (`DOWN_IN_ROWS`).
 - *Many-row kernels.* IQ2_S, IQ2_XXS, IQ1_M and IQ1_S as gate and up and Q2_0 as down have a
