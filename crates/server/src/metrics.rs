@@ -56,7 +56,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
 /// The counters and gauges of `GET /metrics`.
 fn stats_text(stats: &ares_api::EngineStats) -> String {
     let (ram, ssd) = (&stats.ram, &stats.ssd);
-    let rows: [(&str, &str, &str, u64); 68] = [
+    let rows: [(&str, &str, &str, u64); 73] = [
         (
             "cache_transfer_nanoseconds_total",
             "counter",
@@ -151,6 +151,19 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             ssd.checkpoints_skipped,
         ),
         (
+            "cache_ssd_checkpoints_held_total",
+            "counter",
+            "Checkpoints of recurrent state the writer held back while a prompt waited or was computed",
+            ssd.checkpoints_held,
+        ),
+        (
+            "cache_ssd_checkpoints_kept_total",
+            "counter",
+            "Checkpoints of recurrent state brought back from the buffer they were written from, \
+             without a read",
+            ssd.checkpoints_kept,
+        ),
+        (
             "requests_finished_total",
             "counter",
             "Requests that ran to their end",
@@ -181,6 +194,24 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             stats.requests_displaced,
         ),
         ("steps_total", "counter", "Steps of the engine", stats.steps),
+        (
+            "graph_pieces_total",
+            "counter",
+            "Pieces of steps the devices ran as CUDA graphs",
+            stats.graph_pieces,
+        ),
+        (
+            "graph_instances_total",
+            "counter",
+            "Pieces of steps that needed a graph instance of their own instead of updating one",
+            stats.graph_instances,
+        ),
+        (
+            "graph_failures_total",
+            "counter",
+            "Graph instances the driver could not make at the first try",
+            stats.graph_failures,
+        ),
         ("prompt_tokens_total", "counter", "Prompt tokens computed", stats.prompt_tokens),
         ("generated_tokens_total", "counter", "Tokens generated", stats.generated_tokens),
         ("drafts_proposed_total", "counter", "Draft tokens put to the test", stats.drafts_proposed),

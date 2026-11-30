@@ -1009,8 +1009,14 @@ impl Conductor {
             // checkpoints that went called unused, so that no transfer reads
             // or writes memory that is given back. Every transfer of the pump
             // has returned by then, and no step runs.
+            // While a prompt waits or is computed, the writer holds back the
+            // checkpoints that go to the drive: their writes slowed the
+            // prompt's reads of experts from the same drive (review 2 of
+            // #90). A request that comes in holds them at once.
+            let prompting = self.prompting();
             let moving = match &mut self.cache {
                 Some(cache) => {
+                    cache.hold_writes(prompting);
                     cache.pump(&mut self.pool, &mut *self.exec);
                     let dropped = cache.trim(&mut self.pool, &mut *self.exec);
                     self.stats.counters.checkpoints_dropped += u64::from(dropped);
@@ -1076,9 +1082,22 @@ impl Conductor {
         self.exec.shutdown();
     }
 
+    /// Whether a prompt waits or is computed.
+    fn prompting(&self) -> bool {
+        !self.waiting.is_empty()
+            || self.slots.iter().flatten().any(|a| !a.generating() && a.prefill_left() > 0)
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Submit(submission) => self.enqueue(*submission),
+            Command::Submit(submission) => {
+                // A prompt waits from now on: what its look carries out for
+                // the drive waits with the writer ([`Cache::hold_writes`]).
+                if let Some(cache) = &mut self.cache {
+                    cache.hold_writes(true);
+                }
+                self.enqueue(*submission)
+            }
             Command::Decide(submission) => self.take_decision(*submission),
             Command::Cancel(id) if self.decisions.contains_key(&id) => {
                 self.end_decision(id, ares_api::DecisionOutcome::Cancelled)

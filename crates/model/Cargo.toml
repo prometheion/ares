@@ -13,6 +13,9 @@ ares-io = { path = "../io" }
 ares-api = { path = "../api" }
 ares-core.workspace = true
 ares-cuda.workspace = true
+# One surface over the device layers: the shared blocks and `qwen35` run on CUDA or Vulkan.
+ares-gpu = { path = "../gpu" }
+ares-vulkan = { path = "../vulkan" }
 ares-gguf.workspace = true
 ares-quant = { path = "../quant" }
 ares-runtime = { path = "../runtime" }
@@ -42,9 +45,6 @@ path = "tools/q4trace.rs"
 name = "qwen35_run"
 # Its tests (the analysis of `--quality`) run with the crate's.
 test = true
-
-[dev-dependencies]
-ares-vulkan = { path = "../vulkan" }
 
 [lints]
 workspace = true

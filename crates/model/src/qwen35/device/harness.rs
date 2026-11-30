@@ -4,9 +4,9 @@
 //! back. The runtime drives the same [`Part`] through `Qwen35`.
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, ENTRY_CELLS, Kernels, Segment, StateFormat, StepDims, StepRecord, Stream,
-};
+use ares_cuda::{Segment, StepRecord};
+use ares_gpu::{Cuda, ENTRY_CELLS, Gpu, GpuDevice, StateFormat, StepDims};
+use ares_gpu::{Device as _, DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
@@ -16,13 +16,13 @@ use crate::qwen35::weights::Weights;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]
-pub struct Harness {
-    device: Device,
-    stream: Stream,
-    part: Part,
-    record: DeviceBuffer,
-    tables: DeviceBuffer,
-    pages: DeviceBuffer,
+pub struct Harness<B: Gpu = Cuda> {
+    device: B::Device,
+    stream: B::Stream,
+    part: Part<B>,
+    record: B::DeviceBuffer,
+    tables: B::DeviceBuffer,
+    pages: B::DeviceBuffer,
     ledger: Ledger,
     d: usize,
     state: StateFormat,
@@ -38,11 +38,11 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-impl Harness {
+impl<B: Gpu> Harness<B> {
     /// Opens the whole model on `device` for `slots` sequences of up to
     /// `cells` positions each. Every sequence owns its pages from the start.
-    pub fn open(
-        device: &Device,
+    pub fn open<D: GpuDevice<Gpu = B>>(
+        device: &D,
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
@@ -54,8 +54,8 @@ impl Harness {
 
     /// [`Harness::open`] for a placement on one device: [`Placement::single`],
     /// possibly with the MTP block ([`Placement::with_mtp`]).
-    pub fn open_placed(
-        device: &Device,
+    pub fn open_placed<D: GpuDevice<Gpu = B>>(
+        device: &D,
         c: &Config,
         w: &Weights<'_>,
         placement: &Placement,
@@ -66,11 +66,13 @@ impl Harness {
         if placement.n_devices() != 1 {
             return Err(ModelError::Invalid("a harness drives one device".into()));
         }
-        let kernels = Kernels::load(device)?;
-        let stream = Stream::new(device, 0)?;
+        let device = ares_gpu::device_of(device);
+        let kernels = B::Kernels::load(device)?;
+        let stream = B::Stream::new(device)?;
         let table_stride = cells.div_ceil(ENTRY_CELLS).max(1);
         let pages = slots * table_stride;
-        let mut ledger = Ledger::new(format!("CUDA{}", device.ordinal()), device.mem_info()?.free);
+        let mut ledger =
+            Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info()?.0);
         let page_bytes = super::part::page_bytes(c, placement, 0, opts);
         let pool_bytes = (u64::from(pages) * page_bytes).max(64);
         let record_bytes =
@@ -101,9 +103,9 @@ impl Harness {
         let mut harness = Self {
             device: device.clone(),
             part,
-            record: DeviceBuffer::new(device, record_bytes)?,
-            tables: DeviceBuffer::new(device, (u64::from(pages) * 4).max(16))?,
-            pages: DeviceBuffer::new(device, pool_bytes)?,
+            record: B::DeviceBuffer::new(device, record_bytes)?,
+            tables: B::DeviceBuffer::new(device, (u64::from(pages) * 4).max(16))?,
+            pages: B::DeviceBuffer::new(device, pool_bytes)?,
             ledger,
             d: c.n_embd,
             state: opts.state,
@@ -123,8 +125,13 @@ impl Harness {
     }
 
     /// The part.
-    pub fn part(&self) -> &Part {
+    pub fn part(&self) -> &Part<B> {
         &self.part
+    }
+
+    /// Whether steps of few rows run their blocks as CUDA graphs ([`Part::set_graphs`]).
+    pub fn set_graphs(&mut self, on: bool) {
+        self.part.set_graphs(on);
     }
 
     /// The device's memory accounts: who reserved what.
@@ -173,7 +180,7 @@ impl Harness {
             None
         } else {
             let values: Vec<f32> = rows.iter().flat_map(|(_, v)| v.iter().copied()).collect();
-            let buffer = ares_cuda::DeviceBuffer::new(&self.device, values.len() as u64 * 4)?;
+            let buffer = B::DeviceBuffer::new(&self.device, values.len() as u64 * 4)?;
             buffer.write(0, &bytes_of(&values))?;
             let bytes = self.d as u64 * 4;
             let splices = rows
@@ -342,7 +349,7 @@ impl Harness {
             let geo = place.geo;
             let d = u64::from(geo.head_dim);
             out.push(u8::from(place.converted));
-            let mut take = |buffer: &DeviceBuffer, at: u64, len: u64| {
+            let mut take = |buffer: &B::DeviceBuffer, at: u64, len: u64| {
                 let mut bytes = vec![0u8; len as usize];
                 buffer.read(at, &mut bytes).map(|()| out.extend(bytes))
             };
@@ -447,8 +454,8 @@ impl Harness {
         if cells == 0 {
             return Ok(());
         }
-        let k_dev = DeviceBuffer::new(&self.device, (k.len() * 4) as u64)?;
-        let v_dev = DeviceBuffer::new(&self.device, (v.len() * 4) as u64)?;
+        let k_dev = B::DeviceBuffer::new(&self.device, (k.len() * 4) as u64)?;
+        let v_dev = B::DeviceBuffer::new(&self.device, (v.len() * 4) as u64)?;
         k_dev.write(0, &bytes_of(k))?;
         v_dev.write(0, &bytes_of(v))?;
         self.part.write_kv(
@@ -470,4 +477,110 @@ impl Harness {
         self.stream.synchronize()?;
         self.part.flush_profile()
     }
+}
+
+impl Harness {
+    /// The device time of one step of `segments` three ways, `repeats` times each in turn:
+    /// launched kernel by kernel on the stream, as the part runs it (its blocks in pieces
+    /// recorded as CUDA graphs, [`Part::set_graphs`]), and recorded whole into one graph. A
+    /// measurement and nothing else: every launch runs the step again on the same cells, so
+    /// what the part holds afterwards is no sequence's.
+    pub fn graph_probe(
+        &mut self,
+        segments: &[Segment],
+        tokens: &[u32],
+        out_rows: &[u32],
+        repeats: usize,
+    ) -> Result<GraphProbe, ModelError> {
+        let record = StepRecord::new(segments, tokens, None, out_rows)?;
+        self.part.set_rotary(Vec::new());
+        let dims = self.upload(&record)?;
+        let env = StepEnv {
+            stream: &self.stream,
+            step: self.record.ptr(),
+            dims,
+            tokens,
+            segments,
+            tables: self.tables.ptr(),
+            pages: self.pages.ptr(),
+            exchange: None,
+            replay: &[],
+        };
+        let (start, end) =
+            (ares_cuda::Event::timed(&self.device)?, ares_cuda::Event::timed(&self.device)?);
+        let mut probe = GraphProbe::default();
+        // Once each way first: what the part allocates and instantiates for this shape.
+        for graphs in [false, true] {
+            self.part.set_graphs(graphs);
+            self.part.enqueue(&env)?;
+            self.stream.synchronize()?;
+        }
+        let mut exec: Option<ares_cuda::GraphExec> = None;
+        let result = (|| {
+            for _ in 0..repeats {
+                for (graphs, ms, enqueue_ms) in [
+                    (false, &mut probe.stream_ms, &mut probe.enqueue_ms),
+                    (true, &mut probe.pieces_ms, &mut probe.pieces_enqueue_ms),
+                ] {
+                    self.part.set_graphs(graphs);
+                    start.record(&self.stream)?;
+                    let began = std::time::Instant::now();
+                    self.part.enqueue(&env)?;
+                    enqueue_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                    end.record(&self.stream)?;
+                    end.synchronize()?;
+                    ms.push(end.elapsed_ms_since(&start)?);
+                }
+
+                self.part.set_graphs(false);
+                let began = std::time::Instant::now();
+                self.stream.begin_capture()?;
+                let enqueued = self.part.enqueue(&env);
+                let graph = self.stream.end_capture()?;
+                enqueued?;
+                probe.capture_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                probe.nodes = graph.nodes()?;
+                let began = std::time::Instant::now();
+                match &exec {
+                    Some(exec) if exec.update(&graph)? => {
+                        probe.update_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                    }
+                    _ => {
+                        let made = graph.instantiate()?;
+                        made.upload(&self.stream)?;
+                        probe.instantiate_ms = began.elapsed().as_secs_f64() * 1e3;
+                        exec = Some(made);
+                    }
+                }
+                self.stream.synchronize()?;
+                let Some(exec) = &exec else { unreachable!("instantiated above") };
+                start.record(&self.stream)?;
+                exec.launch(&self.stream)?;
+                end.record(&self.stream)?;
+                end.synchronize()?;
+                probe.graph_ms.push(end.elapsed_ms_since(&start)?);
+            }
+            Ok::<(), ModelError>(())
+        })();
+        self.part.set_graphs(true);
+        result.map(|()| probe)
+    }
+}
+
+/// What [`Harness::graph_probe`] measured: device milliseconds of each run of the step
+/// launched kernel by kernel, in the part's pieces of graphs and as one graph; the one graph's
+/// nodes; and the host's milliseconds to enqueue the step kernel by kernel and in pieces, to
+/// record it whole, to instantiate that graph (once) and to update its instance from a graph
+/// recorded again.
+#[derive(Clone, Debug, Default)]
+pub struct GraphProbe {
+    pub stream_ms: Vec<f32>,
+    pub pieces_ms: Vec<f32>,
+    pub graph_ms: Vec<f32>,
+    pub nodes: usize,
+    pub enqueue_ms: Vec<f64>,
+    pub pieces_enqueue_ms: Vec<f64>,
+    pub capture_ms: Vec<f64>,
+    pub instantiate_ms: f64,
+    pub update_ms: Vec<f64>,
 }

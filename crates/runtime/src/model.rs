@@ -10,7 +10,7 @@
 
 use ares_api::{ChatFormat, EngineError, ModelCard, Prompt};
 use ares_core::Ledger;
-use ares_cuda::{Device, DevicePtr, Event, Kernels, Stream};
+use ares_gpu::{Cuda, DevicePtr, Event as _, Gpu, Vulkan};
 use ares_sampler::SampleParams;
 use ares_state::{Boundary, PageLayout};
 
@@ -183,7 +183,7 @@ pub struct Drafter {
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error(transparent)]
-    Cuda(#[from] ares_cuda::Error),
+    Gpu(#[from] ares_gpu::Error),
     #[error(transparent)]
     Memory(#[from] ares_core::LedgerError),
     /// The configuration cannot be built on these devices.
@@ -206,9 +206,21 @@ impl ModelError {
     pub fn is_no_room(&self) -> bool {
         match self {
             Self::NoRoom(_) | Self::Memory(_) => true,
-            Self::Cuda(e) => e.is_out_of_memory(),
+            Self::Gpu(e) => e.is_out_of_memory(),
             Self::Invalid(_) | Self::Aborted => false,
         }
+    }
+}
+
+impl From<ares_cuda::Error> for ModelError {
+    fn from(error: ares_cuda::Error) -> Self {
+        Self::Gpu(error.into())
+    }
+}
+
+impl From<ares_vulkan::Error> for ModelError {
+    fn from(error: ares_vulkan::Error) -> Self {
+        Self::Gpu(error.into())
     }
 }
 
@@ -288,8 +300,8 @@ impl Durable {
 
 /// What a device part is given to carry out a transfer.
 #[derive(Debug)]
-pub struct TransferContext<'a> {
-    pub stream: &'a Stream,
+pub struct TransferContext<'a, B: Gpu = Cuda> {
+    pub stream: &'a B::Stream,
     /// The memory of the state pages on this device, as in [`StepContext`].
     pub pages: DevicePtr,
 }
@@ -317,13 +329,13 @@ unsafe impl Send for DeviceTransfer {}
 
 /// What a device part is built from.
 #[derive(Debug)]
-pub struct DeviceContext<'a> {
+pub struct DeviceContext<'a, B: Gpu = Cuda> {
     /// Which device part this is, in `0..devices`.
     pub index: usize,
     pub devices: usize,
-    pub device: &'a Device,
-    pub kernels: &'a Kernels,
-    pub stream: &'a Stream,
+    pub device: &'a B::Device,
+    pub kernels: &'a B::Kernels,
+    pub stream: &'a B::Stream,
     /// The device's memory accounts: a part reserves every allocation here
     /// first, so a configuration that does not fit is refused at load, naming
     /// who holds what.
@@ -350,12 +362,12 @@ pub struct DeviceContext<'a> {
 
 /// What the runtime gives a device part to enqueue one step.
 #[derive(Debug)]
-pub struct StepContext<'a> {
+pub struct StepContext<'a, B: Gpu = Cuda> {
     pub index: usize,
     pub devices: usize,
-    pub device: &'a Device,
-    pub kernels: &'a Kernels,
-    pub stream: &'a Stream,
+    pub device: &'a B::Device,
+    pub kernels: &'a B::Kernels,
+    pub stream: &'a B::Stream,
     /// The step's rows, as the conductor wrote them.
     pub record: RecordView<'a>,
     /// The device copy of the record, uploaded on `stream` before the model
@@ -372,7 +384,7 @@ pub struct StepContext<'a> {
     pub pages: DevicePtr,
     pub bytes_per_page: u64,
     /// The paths to the other devices.
-    pub links: &'a Links,
+    pub links: &'a Links<B>,
     /// The image stage: the rows of the step's image cells, `f32` rows of
     /// [`Vision::width`] values in page-locked memory, which the record's
     /// image runs name ([`RecordView::image_run`](crate::RecordView)). Null
@@ -455,6 +467,18 @@ pub struct ModelDrafts {
     pub tokens: u32,
 }
 
+/// How a device part ran the pieces of its steps as CUDA graphs, counted since it was made
+/// ([`DeviceModel::graph_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphCounts {
+    /// Pieces recorded and launched as graphs.
+    pub pieces: u64,
+    /// Of those, the ones that needed an instance of their own: the rest updated one they had.
+    pub instantiated: u64,
+    /// Instances the driver could not make at the first try (out of memory, most likely).
+    pub failed: u64,
+}
+
 /// A prompt as the model's tokens, where the parts of a conversation end in
 /// them ([`Model::encode_with_boundaries`]), and the images in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -467,8 +491,8 @@ pub struct EncodedPrompt {
     pub images: Vec<ImageSpan>,
 }
 
-/// One device's part of a model.
-pub trait DeviceModel: Send {
+/// One device's part of a model, on a device of backend `B` (CUDA unless named).
+pub trait DeviceModel<B: Gpu = Cuda>: Send {
     /// The number of logits per row this device part produces (0 for a part
     /// without an output head), so the runtime can size its read-back buffer
     /// before the first step.
@@ -482,7 +506,7 @@ pub trait DeviceModel: Send {
     /// The order between devices is kept on the devices, through the links.
     /// Returns where this device left the logits, or `None` for a device
     /// that holds no output head.
-    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError>;
+    fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError>;
 
     /// Waits until the step has ended on the device: `end` is recorded behind
     /// everything the step enqueued, the sampler's kernels and the read-back
@@ -490,7 +514,7 @@ pub trait DeviceModel: Send {
     /// the host to go on while the device runs (kernels that wait for an
     /// expert the host brings) serves it here and returns when `end` has
     /// happened and the host has nothing left to do for the step.
-    fn wait(&mut self, end: &Event) -> Result<(), ModelError> {
+    fn wait(&mut self, end: &B::Event) -> Result<(), ModelError> {
         Ok(end.synchronize()?)
     }
 
@@ -518,7 +542,7 @@ pub trait DeviceModel: Send {
     /// that says it is [`Model::durable`] is asked.
     fn transfer(
         &mut self,
-        _cx: &TransferContext<'_>,
+        _cx: &TransferContext<'_, B>,
         _item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
         Err(ModelError::Invalid("this model moves no state to the host".into()))
@@ -527,8 +551,14 @@ pub trait DeviceModel: Send {
     /// Runs a job of the image tower, between steps, and returns when it has
     /// run: only the part [`Vision::device`] names is asked. The default is a
     /// part without a tower.
-    fn tower(&mut self, _stream: &Stream, _job: &mut TowerJob) -> Result<(), ModelError> {
+    fn tower(&mut self, _stream: &B::Stream, _job: &mut TowerJob) -> Result<(), ModelError> {
         Err(ModelError::Invalid("this part has no image tower".into()))
+    }
+
+    /// How the part ran pieces of its steps as CUDA graphs so far; zero for a part that
+    /// launches kernel by kernel. Asked after each step.
+    fn graph_counts(&self) -> GraphCounts {
+        GraphCounts::default()
     }
 
     /// Device milliseconds the part's own drafter took in the step that ran
@@ -830,6 +860,42 @@ pub trait Model: Send + Sync + 'static {
 
     /// Builds device part `cx.index`. Called on that device's thread.
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError>;
+
+    /// [`Model::open`] on a Vulkan device. The default is a model that runs on CUDA only.
+    fn open_vulkan(
+        &self,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        let _ = cx;
+        Err(ModelError::Invalid(format!("{} does not run on Vulkan", self.card().id)))
+    }
+}
+
+/// A backend the executor runs a model on: which of the model's ways to build a device part
+/// ([`Model::open`], [`Model::open_vulkan`]) serves its devices.
+pub trait Backend: Gpu {
+    fn open_part(
+        model: &dyn Model,
+        cx: DeviceContext<'_, Self>,
+    ) -> Result<Box<dyn DeviceModel<Self>>, ModelError>;
+}
+
+impl Backend for Cuda {
+    fn open_part(
+        model: &dyn Model,
+        cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
+        model.open(cx)
+    }
+}
+
+impl Backend for Vulkan {
+    fn open_part(
+        model: &dyn Model,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        model.open_vulkan(cx)
+    }
 }
 
 #[cfg(test)]

@@ -425,8 +425,9 @@ mod tests {
             check_class(&card((8, 7)), &built).unwrap_err().to_string(),
             "device 1 (Test Card) has compute capability 8.7, a class this build does not run: \
              CUDA runs only on tested GPU classes, and this build has machine code for Ampere \
-             (8.6, RTX 30) and Ada (8.9, RTX 40). Other GPUs are to run through the Vulkan \
-             backend, which does not run models yet"
+             (8.6, RTX 30) and Ada (8.9, RTX 40). Other GPUs run through the Vulkan backend \
+             (--backend vulkan), which runs the dense Qwen3.5 and Qwen3.8 models (qwen35) on one \
+             device"
         );
     }
 
@@ -452,7 +453,11 @@ mod tests {
 
     #[test]
     fn this_build_runs_what_it_built() {
-        assert!(!BUILT_CLASSES.is_empty());
+        // A build without the CUDA toolkit (`build.rs`) built no class and refuses them all.
+        if BUILT_CLASSES.is_empty() {
+            assert!(card((8, 6)).check_class().is_err() && card((8, 9)).check_class().is_err());
+            return;
+        }
         for class in BUILT_CLASSES {
             assert!(card(*class).check_class().is_ok(), "{class:?}");
         }

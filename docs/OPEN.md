@@ -423,22 +423,12 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       Flash-Next file that carries the block, and this machine has none (the swift IQ2_XS has no
       `mtp.*` tensor); on the test machine, check the unsloth files for `mtp.fc_embedding.weight`
       and measure with and without it at the owner's budget before it becomes the default.
-- [ ] Larger. The roots and left-behind checkpoints with one place in RAM (Flash-Next at
-      `--ram 8G`): a root that comes back from the drive is a plain checkpoint again (the store
-      keeps no mark); message checkpoints that later requests left behind are not written to the
-      drive, and a checkpoint left behind at deeper page boundaries is not written when it leaves
-      the index (one that leaves with its page, after the deeper ones of its text left, is); so an
-      edit far back resumes from the root or from the drive's deepest checkpoint before it. With
-      one place (measured 2026-11-22, Flash-Next `--ram 8G --cache`) the roots do not pay yet: the
-      root leaves the place for later checkpoints and goes to the drive, but a prompt asks the
-      drive only for pages the index does not hold, so a new conversation with the same 12k-token
-      system prompt still replayed 18 304 rows (221 s), and a new Claude Code session reads all its
-      16 thousand tokens again. Wanted: a checkpoint brought back from the drive for a page the
-      index holds (the SSD level imports runs of pages with their deepest state only), or more
-      places (int8 checkpoints, "Store of levers", "Checkpoints"). Files: `crates/runtime/src/cache/ssd/mod.rs`
-      (`Cache::probe`), `cache/ssd/pump.rs` (`drain`), `cache/places.rs`, `crates/state/src/checkpoint.rs`
-      (`left_behind_on_pages`), `crates/store/src/lib.rs`. Left by `fix/server-sweep` (2026-11-25) as
-      larger than a fix.
+- [ ] A root that comes back from the drive is a plain checkpoint again (the store keeps no
+      mark), so with one place in RAM (Flash-Next at `--ram 8G` or `--ram 40G`) a later
+      checkpoint pushes it out before other conversations start from it. The rest of this item
+      (left-behind checkpoints not written, a checkpoint never brought back for a page the index
+      holds) was done 2026-11-29 for #90. Files: `crates/store/src/lib.rs`,
+      `crates/runtime/src/cache/ssd/pump.rs`.
 
 ### Model, runtime, kernels
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are
@@ -700,9 +690,12 @@ Pieces of real work, days each, in the order of work where the owner placed them
       after each step only (the share inside a step comes from the pass alone); the acceptance
       of drafts by position is in `/metrics`, not in a request's lines (llama.cpp prints it at
       trace).
-- [ ] Left of the thinking budget and the loop guard (K03, K05, done 2026-11-22): the
-      thresholds are fixed (no option); a passage loop of longer cycles (Strata's opt-in #728)
-      is not looked for.
+- [ ] Left of the thinking budget and the loop guard (K03, K05, done 2026-11-22; #32): the
+      thresholds are options and request fields now (`--reasoning-loop-tokens`,
+      `--reasoning-loop-period`, `--repeat-run-tokens`), a look for passages of longer cycles
+      is built, opt-in (`--reasoning-loop-passages`), and `reasoning_control` is built (PR #62).
+      Open: the real-model check of the opt-in look on a model that loops, and whether a share
+      that suits models in agent work is worth naming a default for.
 - [ ] Left of priorities (S06, done 2026-11-22): a prompt of a worse priority still takes its
       share of the time next to generation of a better one (the floor of generation, not the
       priority, bounds it); a threshold of the gap before a running request gives way (SGLang's,
@@ -730,7 +723,14 @@ Pieces of real work, days each, in the order of work where the owner placed them
 Image input (F11) is built, pieces 0 to 8 (2026-11-15 to 2026-11-22; [`dev/history.md`](dev/history.md)); what
 is left of it to speed up is in "Store of levers".
 - [ ] Fetching remote image URLs (backlog; refused with a 400 today).
-- [ ] Documents as input (PDF, text), as Basalt takes them next to images; video stays backlog.
+- [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
+      `docs/user/api.md`, "Documents"). Open: PDF, which is the next piece (the owner chose a crate on 2026-11-29: `lopdf`, MIT, or another
+      MIT/Apache-2.0 one, no hand-written extractor; scanned PDFs without a text layer stay out of scope; a PDF is
+      refused by its media type or first bytes until then); video stays backlog.
+- [ ] llama.cpp's web UI (#61, 2026-11-29): every route it calls was read at `f6d944f6d`
+      (`docs/dev/studies/llama-webui-routes.md`) and the missing ones are built (`/slots`, `/tools`, the stream replay
+      behind `X-Conversation-Id`, `n_predict: 0`, `typ_p` read as `typical_p`, the members of `/props`). Open: the page
+      itself, in a browser, through a chat with thinking, tools and a reload, against a running Ares.
 - [ ] Audio, video and Gemma 4 are backlog: none of them blocks the first release (the owner,
       2026-11-16).
 

@@ -90,6 +90,12 @@ pub struct SsdStats {
     /// checkpoint was given up (host memory ran short) before the step that
     /// saves it had run.
     pub checkpoints_skipped: u64,
+    /// Checkpoints the writer held back while a prompt waited or was
+    /// computed, and wrote after it.
+    pub checkpoints_held: u64,
+    /// Checkpoints brought back from the buffer they were written from,
+    /// without a read.
+    pub checkpoints_kept: u64,
 }
 
 /// What the level of the prompt cache in RAM has done since the engine
@@ -176,6 +182,15 @@ pub struct EngineStats {
     /// What the prompt cache did on SSD.
     #[serde(default)]
     pub ssd: SsdStats,
+    /// Pieces of steps the devices ran as CUDA graphs, the ones of them that needed an
+    /// instance of their own (the rest updated one they kept), and the instantiations that
+    /// failed at the first try; summed over the devices.
+    #[serde(default)]
+    pub graph_pieces: u64,
+    #[serde(default)]
+    pub graph_instances: u64,
+    #[serde(default)]
+    pub graph_failures: u64,
 }
 
 impl EngineStats {

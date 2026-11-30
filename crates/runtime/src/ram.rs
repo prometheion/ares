@@ -57,7 +57,8 @@ use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
-use ares_cuda::{Device, DevicePtr, HostRegistration, PinnedBuffer};
+use ares_cuda::{DevicePtr, HostRegistration};
+use ares_gpu::{HostDevice, HostLock, HostPinned};
 use ares_store::Aligned;
 
 pub(crate) use machine::{Follow, share};
@@ -279,7 +280,7 @@ pub(crate) struct Shared {
     /// The devices that the pages of the prompt cache are locked for, one
     /// per device part; none for an executor without devices, whose pages
     /// are ordinary memory, booked all the same.
-    devices: Mutex<Vec<Device>>,
+    devices: Mutex<Vec<HostDevice>>,
 }
 
 impl Shared {
@@ -421,7 +422,7 @@ impl PinnedRam {
 
     /// The pages of the prompt cache are locked for `devices`, one per
     /// device part, from now on.
-    pub fn lock_for(&self, devices: Vec<Device>) {
+    pub fn lock_for(&self, devices: Vec<HostDevice>) {
         *self.shared.devices.lock().unwrap_or_else(|e| e.into_inner()) = devices;
     }
 
@@ -500,9 +501,13 @@ impl PinnedRam {
     /// `len` bytes of address space for the K/V of the context beyond VRAM
     /// on `device`, of which nothing is locked yet: [`ContextRegion::lock`]
     /// locks, maps and books pieces of it.
-    pub fn context_region(&self, device: &Device, len: usize) -> Result<ContextRegion, ModelError> {
+    pub fn context_region(
+        &self,
+        device: impl Into<HostDevice>,
+        len: usize,
+    ) -> Result<ContextRegion, ModelError> {
         let map = Arc::new(Mapping::new(len).map_err(ModelError::Invalid)?);
-        Ok(ContextRegion { ram: self.clone(), device: device.clone(), map })
+        Ok(ContextRegion { ram: self.clone(), device: device.into(), map })
     }
 
     fn book_context(&self, bytes: u64) -> Result<(), u64> {
@@ -598,7 +603,7 @@ impl PinnedRam {
     /// What locks the pieces of the tier of experts: each piece is booked
     /// here, locked for `device`, and gives its booking back when its lock
     /// is dropped.
-    pub fn expert_pieces(&self, device: &Device) -> Box<dyn Locker> {
+    pub fn expert_pieces(&self, device: &ares_cuda::Device) -> Box<dyn Locker> {
         Box::new(ExpertPieces { ram: self.clone(), device: device.clone() })
     }
 
@@ -646,7 +651,7 @@ impl PinnedRam {
     /// booked all the same. The bytes are booked until the chunk is dropped.
     pub fn lock_checkpoints(
         &self,
-        device: Option<&Device>,
+        device: Option<&HostDevice>,
         bytes: usize,
     ) -> Result<LockedChunk, ModelError> {
         self.book_checkpoints(bytes as u64)?;
@@ -655,7 +660,7 @@ impl PinnedRam {
         let booking = Booking { ram: self.clone(), user: Booked::Checkpoints, bytes: bytes as u64 };
         let mut chunk = LockedChunk { memory: None, booking: Some(booking) };
         chunk.memory = Some(match device {
-            Some(device) => ChunkMemory::Locked(PinnedBuffer::new(device, bytes)?),
+            Some(device) => ChunkMemory::Locked(device.pinned(bytes)?),
             None => ChunkMemory::Plain(Aligned::new(bytes), bytes),
         });
         Ok(chunk)
@@ -683,9 +688,7 @@ impl PinnedRam {
         let mut buffer =
             CacheBuffer { memory: CacheMemory::Plain(None), booking: Some(booking), len };
         buffer.memory = match device {
-            Some(device) => {
-                CacheMemory::Locked(PinnedBuffer::new(&device, len).map_err(|e| e.to_string())?)
-            }
+            Some(device) => CacheMemory::Locked(device.pinned(len).map_err(|e| e.to_string())?),
             None => CacheMemory::Plain(Some(Aligned::new(len))),
         };
         Ok(buffer)
@@ -705,7 +708,7 @@ impl PinnedRam {
     /// given back the same way.
     pub fn place_chunks(
         &self,
-        device: Option<&Device>,
+        device: Option<&HostDevice>,
         bytes: u64,
         capacity: u32,
         chunk: usize,
@@ -904,7 +907,7 @@ impl Drop for Mapping {
 /// ([`ContextRegion::lock`]); the rest takes no memory.
 pub struct ContextRegion {
     ram: PinnedRam,
-    device: Device,
+    device: HostDevice,
     map: Arc<Mapping>,
 }
 
@@ -958,13 +961,13 @@ impl ContextRegion {
         // keeps alive.
         let ptr = unsafe { self.map.base.cast::<u8>().add(at) };
         // SAFETY: as above.
-        let (registration, device) = unsafe { HostRegistration::mapped(&self.device, ptr, len) }
-            .map_err(|e| Err(e.into()))?;
+        let (registration, device) =
+            unsafe { self.device.mapped(ptr, len) }.map_err(|e| Err(e.into()))?;
         if device.as_raw() != ptr as u64 {
             return Err(Err(ModelError::Invalid(format!(
-                "device {} reads page-locked host memory at another address than the host's: \
+                "{} reads page-locked host memory at another address than the host's: \
                  K/V beyond VRAM is not built for it",
-                self.device.ordinal()
+                self.device.name()
             ))));
         }
         Ok(ContextLock {
@@ -981,7 +984,7 @@ impl ContextRegion {
 /// unbooked when dropped, in that order, where no step runs (at once between
 /// steps, else when the step ends: [`ares_cuda::gate::retire`]).
 pub struct ContextLock {
-    registration: Option<HostRegistration>,
+    registration: Option<HostLock>,
     booking: Option<Booking>,
     map: Arc<Mapping>,
     ptr: *mut u8,
@@ -1067,7 +1070,7 @@ impl Drop for Booking {
 /// Locks pieces of the tier of experts for a device and books them.
 struct ExpertPieces {
     ram: PinnedRam,
-    device: Device,
+    device: ares_cuda::Device,
 }
 
 impl Locker for ExpertPieces {
@@ -1103,7 +1106,7 @@ pub struct LockedChunk {
 
 /// The memory of a [`LockedChunk`].
 enum ChunkMemory {
-    Locked(PinnedBuffer),
+    Locked(HostPinned),
     /// Ordinary memory of an executor without devices, and its length.
     Plain(Aligned, usize),
 }
@@ -1160,7 +1163,7 @@ pub struct CacheBuffer {
 }
 
 enum CacheMemory {
-    Locked(PinnedBuffer),
+    Locked(HostPinned),
     /// Ordinary memory; `None` only while the buffer is being made.
     Plain(Option<Aligned>),
 }
@@ -1213,7 +1216,7 @@ impl Drop for CacheBuffer {
 pub struct PlaceChunks {
     ram: PinnedRam,
     /// `None` for an executor without devices.
-    device: Option<Device>,
+    device: Option<HostDevice>,
     /// The bytes of one place.
     bytes: usize,
     capacity: u32,

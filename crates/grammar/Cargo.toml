@@ -16,6 +16,9 @@ toktrie.workspace = true
 # arguments of a call when they are too many to be accepted in any order.
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror.workspace = true
+# The pattern of a string argument, read as the grammar engine reads it, to be
+# searched for in the raw text of the value.
+regex-syntax = "0.8"
 
 [dev-dependencies]
 # The cost of a step is measured on the vocabulary of a real model.

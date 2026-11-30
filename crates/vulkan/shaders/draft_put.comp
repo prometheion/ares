@@ -3,9 +3,8 @@
 
 // What drafts that stay on the device need besides the block that computes them: a draft chain's
 // picks go straight into the records the next kernels read (the next link's token, the verify
-// window's token, the list the host reads at the end of the step), and the hidden state a chain
-// starts from is kept per sequence from step to step (`draft_rows`, `draft_shift`, `draft_keep`,
-// `draft_commit`).
+// window's token, the list the host reads at the end of the step), and the rows of the hidden
+// state a chain starts from are gathered (`draft_rows`).
 //
 // One workgroup. The tokens of `n` picks: pick `c` goes to `next_tokens[c]` (for `c < n_next`;
 // the token array of the next link's record), to `record_tokens[record_rows[c]]` (the step

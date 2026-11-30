@@ -1,0 +1,26 @@
+#version 450
+#include "layer_common.glsl"
+
+// Puts `n_rows` rows of `width` f32 values at `src` into rows of `dst_width` values at `dst`,
+// from column `at` on (CUDA's `ares_place_rows`): the place of a result that was computed as
+// some columns of a wider one. One invocation per value.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t src;
+    uint64_t dst;
+    uint n_rows;
+    uint width;
+    uint dst_width;
+    uint at;
+} pc;
+
+void main() {
+    const uint64_t i = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (i >= uint64_t(pc.n_rows) * pc.width) {
+        return;
+    }
+    const uint64_t r = i / pc.width;
+    const uint64_t c = i % pc.width;
+    FloatRef(pc.dst + 4 * (r * pc.dst_width + pc.at + c)).v[0] = ldf(pc.src + 4 * i);
+}

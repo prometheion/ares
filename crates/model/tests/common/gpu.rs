@@ -43,11 +43,45 @@ fn hold_the_cards() {
 /// ends (see [`CARDS`]).
 pub fn enabled() -> bool {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
-        eprintln!("skipped: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
+        eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
         return false;
     }
     hold_the_cards();
     true
+}
+
+/// Whether the tests that open Vulkan devices run: `ARES_TEST_VULKAN` is set. When they do,
+/// the test on this thread has the cards until it ends (see [`CARDS`]).
+pub fn vulkan_enabled() -> bool {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        return false;
+    }
+    hold_the_cards();
+    true
+}
+
+/// The Vulkan device of the tests, opened once for all the tests of a file: the one
+/// `ARES_TEST_DEVICE` names among those the switches of `ares_vulkan::test_devices` leave
+/// (`ARES_TEST_VULKAN_DEVICE`, `_SUBGROUP`, `_PLAIN`), the first by default; `None` without
+/// `ARES_TEST_VULKAN` or when the switches leave none. Like CUDA's devices, it is never
+/// closed: the driver has crashed when a device was destroyed at exit
+/// (`docs/dev/architecture/vulkan.md`).
+pub fn vulkan() -> Option<&'static ares_vulkan::Device> {
+    static DEVICE: OnceLock<Option<ares_vulkan::Device>> = OnceLock::new();
+    if !vulkan_enabled() {
+        return None;
+    }
+    DEVICE
+        .get_or_init(|| {
+            let at: usize =
+                std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let device = vulkan_devices().get(at).cloned();
+            if device.is_none() {
+                eprintln!("skipped: the Vulkan test switches leave no device {at}");
+            }
+            device
+        })
+        .as_ref()
 }
 
 /// The device `ARES_TEST_DEVICE` names (0 by default), opened once for all the
@@ -110,4 +144,52 @@ pub fn download(buffer: &DeviceBuffer, bytes: u64) -> Vec<u8> {
     let mut raw = vec![0u8; bytes as usize];
     buffer.read(0, &mut raw).unwrap();
     raw
+}
+
+/// A device of the tests on either backend: how many there are, one opened by its ordinal
+/// among them, and whether a model splits over several of them there.
+pub trait TestDevice: ares_gpu::GpuDevice<Gpu: ares_runtime::Backend> {
+    /// Whether a model splits over several devices on this backend (CUDA; not built on Vulkan).
+    const SPLITS: bool;
+    /// The devices the tests can open.
+    fn count() -> u32;
+    /// Device `ordinal` of [`TestDevice::count`].
+    fn open(ordinal: u32) -> Self;
+}
+
+impl TestDevice for Device {
+    const SPLITS: bool = true;
+
+    fn count() -> u32 {
+        device_count().expect("the CUDA driver")
+    }
+
+    fn open(ordinal: u32) -> Self {
+        Device::open(ordinal, Wait::Block).expect("open device")
+    }
+}
+
+/// The Vulkan devices the switches leave, each opened once for the tests of a file (a Vulkan
+/// device is never closed, see [`vulkan`]).
+fn vulkan_devices() -> &'static [ares_vulkan::Device] {
+    static DEVICES: OnceLock<Vec<ares_vulkan::Device>> = OnceLock::new();
+    DEVICES.get_or_init(|| {
+        let ordinals = ares_vulkan::test_devices().expect("the Vulkan loader");
+        ordinals
+            .iter()
+            .map(|o| ares_vulkan::Device::open(*o).expect("open the Vulkan device"))
+            .collect()
+    })
+}
+
+impl TestDevice for ares_vulkan::Device {
+    const SPLITS: bool = false;
+
+    fn count() -> u32 {
+        vulkan_devices().len() as u32
+    }
+
+    fn open(ordinal: u32) -> Self {
+        vulkan_devices()[ordinal as usize].clone()
+    }
 }

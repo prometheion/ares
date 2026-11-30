@@ -35,8 +35,19 @@ behind it, and its own final mixer in front of the model's output head. The
 IQ2_XS file carries none; `--drafters FILE` names the file Strata packs it in
 (architecture `qwen4exp-mtp`, 889 MB for Flash-Next: 175 MiB of dense weights,
 the experts in Q2_0), and `--drafters mtp` reads the block from a model file
-that carries its `mtp.*` tensors. The server refuses a file that is no block of
-this model before a device is touched. `--draft-vocab` is the head view of
+that carries its `mtp.*` tensors. `--drafters FILE` takes the model's own MTP
+files too (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of Unsloth's repository, made by
+llama.cpp's converter, since 2026-11-30): architecture `qwen4exp`,
+`nextn_predict_layers` 1 and `block_count` one more than the model's, the block
+as that last layer under the model's own tensor names (`weights.rs`,
+`MtpForm::Named`). What differs from Strata's packing is read where it is: the
+two input projections are the two halves of the columns of `nextn.eh_proj`
+(the embedding's first; on the device the columns of every row, as the tensor
+split cuts a matrix), the final mixer is `nextn.hc_head_*`, gate and up and the
+indexer's two projections are tensors of their own, and every norm weight holds
+`1 + w` as the model's do. A self-contained variant's own embedding and head
+are left: the block uses the model's, as with every file. The server refuses a
+file that is no block of this model before a device is touched. `--draft-vocab` is the head view of
 every drafter of the model (`blocks/head.rs`): the output head's rows of its
 tokens come first, the model's logits in that order. Without a block the model
 does not speculate: the n-gram drafter takes part as soon as a model drafter
@@ -80,7 +91,24 @@ does and never alone (see [Speculation](speculation.md)).
 - *Its experts are resident in VRAM*, as layer 0 of the expert store in front of
   the model's layers, read from the block's file when the store is built: all
   512 of them, in a pool of their own outside the tiers (`LayerSpec::resident`),
-  675 MiB on the card with the head that the tiers do not get. Until 2026-11-16
+  675 MiB on the card with the head that the tiers do not get (2.49 GiB with the Q8_0
+  experts of the model's own `shared-Q8_0` file). The placement counts them, with the
+  rest of the drafters' bytes, on the device that takes the head (`Options::drafter_bytes`,
+  since 2026-11-30), where it used to give the head's card a range as if the block took
+  nothing (with the Q8_0 block on the RTX 4070, 25 % of its layers' experts in VRAM against
+  50 % on the RTX 3060). The block's layer never misses, so transit (the slots a wide step's
+  misses pass through) is sized by the other layers' slots, not by the block's larger
+  experts (since 2026-11-30; before, Unsloth's Q8_0 block made every transit slot on its card
+  5 MiB instead of 1.4, about 0.5 GiB more). The drafters' bytes count the rows of the
+  embedding table the block keeps (497 MiB without a draft vocabulary), and a split by layers
+  counts the inbox of the residual on every device after the first (two parcels of a step's
+  rows, 640 MiB with steps of 8192 rows), both since 2026-11-30; before, the head's card ran
+  its layers with 1.6 GiB fewer slots than the split balanced for (with the Q8_0 block: 31 %
+  of its layers' experts in VRAM against 42 % on the other card;
+  [`two-small-cards.md`](../experiments/two-small-cards.md); with both counted 38.5 against
+  38.9 %, which on the RTX 3060 x4 + RTX 4070 put two more layers on the slower card and was
+  not faster there). The estimate still leaves out transit (about 0.2 GiB a card); the load
+  lists each device's ledger. Until 2026-11-16
   the block had the slots of a layer (111 in VRAM and 73 in RAM of its 512
   experts with both cards on every layer, 260 and 146 with a range of layers
   each), and a link took 5.4 to 8.1 ms while most of them were in no slot.

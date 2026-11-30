@@ -250,7 +250,7 @@ async fn a_plain_request_is_the_chat_request_and_its_reply_one_text_block() {
         (Role::User, "How is the weather in Köln?")
     );
     // Thinking is left to the server when the request does not say.
-    assert!(tools.is_none() && variables.is_empty(), "{variables:?}");
+    assert!(tools.is_empty() && variables.is_empty(), "{variables:?}");
 }
 
 #[tokio::test]
@@ -287,9 +287,8 @@ async fn system_blocks_and_the_turns_of_a_conversation_reach_the_template() {
     assert_eq!(turn.content, "One moment.");
     assert_eq!(turn.reasoning_content.as_deref(), Some("I look it up."));
     assert_eq!(
-        serde_json::to_value(turn.tool_calls.as_ref().unwrap()).unwrap(),
-        json!([{"id": "toolu_1", "type": "function",
-            "function": {"name": "get_weather", "arguments": {"city": "Köln", "days": 3}}}])
+        serde_json::to_value(&turn.tool_calls).unwrap(),
+        json!([{"id": "toolu_1", "name": "get_weather", "arguments": {"city": "Köln", "days": 3}}])
     );
     assert_eq!(
         (messages[3].content.as_str(), messages[3].tool_call_id.as_deref()),
@@ -314,11 +313,11 @@ async fn tools_reach_the_template_and_the_reply_gets_the_rule_of_the_tool_choice
         let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
         assert_eq!(
             serde_json::to_value(sent).unwrap()[0],
-            json!({"type": "function", "function": {
+            json!({
                 "name": "get_weather",
                 "description": "The weather of a city.",
                 "parameters": tools()[0]["input_schema"],
-            }})
+            })
         );
         let structure = request.structure.as_ref().unwrap();
         assert_eq!(structure.trigger.as_deref(), Some("<tool_call>"));
@@ -339,12 +338,12 @@ async fn tools_reach_the_template_and_the_reply_gets_the_rule_of_the_tool_choice
     assert!(grammar.contains("<function=get_weather>") && !grammar.contains("<function=now>"));
     assert!(!grammar.contains("(WS? next)*"), "one call: {grammar}");
     let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
-    assert_eq!(sent.as_ref().unwrap().len(), 2, "the prompt lists every tool");
+    assert_eq!(sent.len(), 2, "the prompt lists every tool");
 
     // none: the tools are in the prompt and the reply is text.
     let request = submitted(json!({"tools": tools(), "tool_choice": {"type": "none"}})).await;
     let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
-    assert!(sent.is_some() && request.structure.is_none());
+    assert!(!sent.is_empty() && request.structure.is_none());
 }
 
 #[tokio::test]

@@ -1,11 +1,13 @@
 # Options
 
-`ares --help` prints the same list. There are three ways to start the server:
+`ares --help` prints the same list. There are three ways to start the server, and
+one to check the machine instead:
 
 ```sh
 ares --model <PATH> [OPTIONS]          # one model
 ares --models-preset <FILE> [OPTIONS]  # several models from a preset file
 ares --config <FILE> [OPTIONS]         # options from a file (which names the model)
+ares --self-check <quick|full> [...]   # check the machine instead (see self-check.md)
 ```
 
 How an option is written:
@@ -58,7 +60,8 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--devices <LIST>` | CUDA devices to use, by the driver's index, such as `0,1`. A GPU of a class this build does not run is skipped. | all devices the driver reports |
+| `--devices <LIST>` | Devices to use, by the driver's index, such as `0,1` (CUDA's, or the Vulkan loader's on Vulkan). A CUDA device of a class this build does not run is skipped. | all devices the driver reports |
+| `--backend <NAME>` | `cuda`: the devices run through CUDA (the GPU classes it was tested on, [hardware.md](hardware.md)). `vulkan`: the devices run through the Vulkan backend: one device, the `qwen35` models without the image tower so far. The log says which backend runs each device. | `cuda` where the CUDA driver reports a device of a class this build runs; `vulkan` where there is no CUDA driver, no CUDA device or none of such a class; a CUDA driver that fails refuses the load ([hardware.md](hardware.md#gpus)) |
 | `--split <KIND>` | `single`: one device holds the model (of several devices, the 27B takes the first that holds it, Flash-Next the one with the most free memory; `--devices` may not name several). `tensor`: every device holds a slice of every block (Flash-Next: exactly two devices on every layer). `layer`: every device holds a range of blocks. | `single` on one device. 27B: `single` when one device holds the model with the context `--context` names, or without it 8192 tokens (the model's own, if less); else `tensor`. Flash-Next: `tensor` on two devices that can write each other's memory (peer access), else `layer` |
 | `--shares <LIST>` | Each device's share of the weights under a split, such as `0.625,0.375`. Refused for Flash-Next, whose split of each layer is measured at load. | in proportion to the memory bandwidth each device reports, lowered where a device's memory is too small for its share |
 
@@ -74,19 +77,19 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--vram <SIZE>` | Server option. The most VRAM the engine may hold on a device, all loaded models together and everything the driver counts for the process there (its context and the kernels' code too, what `nvidia-smi` shows): one size for every device it uses (`10G`), or a size for each device by the driver's number (`0:10G,1:11G`; a device not named has no cap). Every plan keeps under it: weights, K and V, the expert slots of Flash-Next, step buffers, drafters and the image tower; the shares of a split and the context follow from what is left. A device with a cap keeps no reserve. A size of 0, a device the driver does not report or that `--devices` leaves out, a device named twice and a size above what a device has are errors. Needs NVML (`libnvidia-ml.so.1`, part of the NVIDIA driver). | no cap. A device that drives a display, or on which other programs hold memory, keeps a reserve for them (see [hardware.md](hardware.md#vram)) |
+| `--vram <SIZE>` | Server option, for CUDA devices (a load on Vulkan devices is refused with it). The most VRAM the engine may hold on a device, all loaded models together and everything the driver counts for the process there (its context and the kernels' code too, what `nvidia-smi` shows): one size for every device it uses (`10G`), or a size for each device by the driver's number (`0:10G,1:11G`; a device not named has no cap). Every plan keeps under it: weights, K and V, the expert slots of Flash-Next, step buffers, drafters and the image tower; the shares of a split and the context follow from what is left. A device with a cap keeps no reserve. A size of 0, a device the driver does not report or that `--devices` leaves out, a device named twice and a size above what a device has are errors. Needs NVML (`libnvidia-ml.so.1`, part of the NVIDIA driver). | no cap. A device that drives a display, or on which other programs hold memory, keeps a reserve for them (see [hardware.md](hardware.md#vram)) |
 
 ## Host memory
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--ram <SIZE>` | The most RAM the whole engine may use, for all loaded models together. What the engine needs to run comes first; the rest is for Flash-Next's experts that have no slot in VRAM, then for the prompt cache in RAM. Below the limit the engine gives memory back when other programs need it, the prompt cache first. A limit too small to run is refused with every share named. In a model's section of a preset file: that model's part. | all the machine has |
+| `--ram <SIZE>` | The most RAM the whole engine may use, for all loaded models together. What the engine needs to run comes first; the rest is for Flash-Next's experts that have no slot in VRAM, then for the prompt cache in RAM. Below the limit the engine gives memory back when other programs need it, the prompt cache first. A limit too small to run is refused with every share named. When Flash-Next's experts do not all fit VRAM and the tier, the load says how many stay on the drive, and warns when the limit is what keeps them there while the machine has the memory. In a model's section of a preset file: that model's part. | all the machine has |
 
 ## Prompt cache on the SSD
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM; what RAM and the devices hold is written at an unload or a stop. One directory may serve all models. Flash-Next keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
+| `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and every checkpoint of recurrent state the cache gives up, so that a turn asked again or edited resumes from its own checkpoint; what RAM and the devices hold is written at an unload or a stop. One directory may serve all models. Flash-Next keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
 | `--cache-size <SIZE>` | The most the directory may take, at least `1G`; what was used least recently goes first. | `32G` |
 
 ## Drafts and steps
@@ -172,6 +175,10 @@ engine's own: without options a reply is greedy.
 | `--seed <N>` | The seed of a request that names none, which then draws the same for the same prompt; a request asks for a draw of its own with `seed: -1` | a whole number from 0 | a new seed for every request |
 | `--reasoning-budget-tokens <N>` | The most tokens the thinking of a reply may take; then the budget's message and the end of the thinking are written, and the answer follows | a number of tokens | none: no budget |
 | `--reasoning-budget-message <TEXT>` | What is written before the end of the thinking when its budget is spent | text | none |
+| `--reasoning-loop-tokens <N>` | The guard against a loop in the thinking: the thinking is ended (as a spent budget ends it) when its last N tokens go round one cycle | a number of tokens, at least twice `--reasoning-loop-period`; `0` looks for no loop | `512` |
+| `--reasoning-loop-period <N>` | The longest cycle, in tokens, that counts as such a loop | 1 to 1024 | `64` |
+| `--reasoning-loop-passages <SHARE>` | Also look for whole passages that come again in the thinking, whatever the length of their cycle: it is ended when this share of its last 1024 tokens lies inside passages of 16 tokens that it has three times or more, checked every 256 tokens once the thinking is 1024 tokens long. It can take repeated code or a table for a loop, so it is not on unless asked for | 0 to 1; `0` does not look | `0` (off) |
+| `--repeat-run-tokens <N>` | One token this many times in a row ends a reply as a limit of tokens does (in the answer of a model that thinks) | a number of tokens; `0` looks for none | `256` |
 
 ## The length of a reply
 
@@ -192,9 +199,22 @@ All three are server options.
 
 The log level is the `RUST_LOG` environment variable (default `info`).
 
+## The self-check
+
+`ares --self-check <quick|full>` checks the machine instead of serving and
+writes a report ([self-check.md](self-check.md)). These three options are for
+the command line only.
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
+| `--self-check-models <LIST>` | Directories and model files to find the models in, separated by commas. Only with `--self-check`. | the current directory |
+| `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
+
 ## The environment
 
-Every option except `--config`, `--help` and `--version` is also an environment variable:
+Every option except `--config`, `--help`, `--version` and the three of the
+self-check is also an environment variable:
 `ARES_`, then the option's name without its leading dashes, with every dash
 turned into an underscore, in capitals.
 
@@ -225,7 +245,8 @@ reader as the preset file, without sections.
 | an empty line | nothing |
 
 - A key stands once, except `chat-var`.
-- Server options and `models-preset` may stand here; `config`, `help` and `version` may not.
+- Server options and `models-preset` may stand here; `config`, `help`, `version` and the
+  options of the self-check may not.
 - `[section]` lines are an error: several models go in a preset file.
 - An unknown key or a wrong value is an error that names the file and the line.
 - Paths are taken as written: `~` is not expanded, and a relative path starts at

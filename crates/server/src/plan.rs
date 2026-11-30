@@ -7,9 +7,9 @@
 
 use std::path::PathBuf;
 
+use ares_api::Json;
 use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, PruneRule};
-use ares_tokenizer::Json;
 
 /// The cells of a page of sequence state: what the attention kernels store
 /// per page-table entry.
@@ -39,6 +39,14 @@ pub const DEFAULT_PARALLEL: u32 = 4;
 /// least this much context (or the model's own context, if that is less).
 /// Below that a split over more devices is the better default.
 pub const SINGLE_DEVICE_MIN_CONTEXT: u32 = 8192;
+
+/// The device layer a model runs on (`--backend`): a fact about the machine, whose GPUs CUDA
+/// runs (the classes it was tested on) or the Vulkan backend runs (every other GPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Cuda,
+    Vulkan,
+}
 
 /// How a model is spread over the devices, as an operator names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +104,10 @@ pub struct LoadOptions {
     /// The id the model is served under: the name of its section in a preset
     /// file. `None`: the file's name without its extension.
     pub name: Option<String>,
-    /// The devices to use, by the driver's index.
+    /// The device layer the model runs on; `None`: CUDA where its driver reports a device of
+    /// a class this build runs, else Vulkan.
+    pub backend: Option<Backend>,
+    /// The devices to use, by the driver's index (CUDA's, or the Vulkan loader's).
     pub devices: Option<Vec<u32>>,
     pub split: Option<SplitKind>,
     /// Each device's share of the weights under a split.
@@ -189,6 +200,7 @@ impl LoadOptions {
         Self {
             model: model.into(),
             name: None,
+            backend: None,
             devices: None,
             split: None,
             shares: None,

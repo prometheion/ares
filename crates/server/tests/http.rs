@@ -192,15 +192,16 @@ async fn the_engine_receives_everything_the_client_sent_and_nothing_else() {
     assert_eq!(messages[1].name.as_deref(), Some("anna"));
     assert_eq!(messages[2].content, "", "null content is empty text");
     assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
-    assert_eq!(messages[0].tool_calls, None);
-    // Tool calls and tool definitions are not interpreted: same members, same order.
+    assert!(messages[0].tool_calls.is_empty());
+    // Tool calls and tool definitions are read into their types, the JSON in them in its
+    // order: what the template is given.
     assert_eq!(
         serde_json::to_string(&messages[2].tool_calls).unwrap(),
-        r#"[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"z\":1,\"a\":2}"}}]"#
+        r#"[{"id":"call_1","name":"f","arguments":{"z":1,"a":2}}]"#
     );
     assert_eq!(
         serde_json::to_string(&tools).unwrap(),
-        r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}}}]"#
+        r#"[{"name":"f","description":"","parameters":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}}]"#
     );
 }
 
@@ -211,7 +212,7 @@ async fn unset_means_unset_so_the_model_default_applies() {
     assert_eq!(request.max_tokens, None);
     assert!(request.stop.is_empty());
     let Prompt::Chat { tools, .. } = request.prompt else { panic!() };
-    assert_eq!(tools, None);
+    assert!(tools.is_empty());
 
     // `null` is how many clients write "not set".
     let nulls = json!({"temperature": null, "top_p": null, "max_tokens": null, "stop": null,
@@ -849,6 +850,9 @@ async fn metrics_are_the_engines_statistics_as_text() {
             pages_read: 3,
             ..ares_api::SsdStats::default()
         },
+        graph_pieces: 110,
+        graph_instances: 12,
+        graph_failures: 0,
     });
     let response = get(&app(&engine).await, "/metrics").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -876,6 +880,9 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_requests_outranked_total 0",
         "ares_requests_displaced_total 0",
         "ares_steps_total 5",
+        "ares_graph_pieces_total 110",
+        "ares_graph_instances_total 12",
+        "ares_graph_failures_total 0",
         "ares_prompt_tokens_total 40",
         "ares_generated_tokens_total 9",
         "ares_drafts_proposed_total 6",

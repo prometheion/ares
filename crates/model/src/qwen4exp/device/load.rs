@@ -27,7 +27,7 @@ use crate::blocks::head::runs_of;
 use crate::blocks::invalid;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{
-    Layer, Matrix, Mixer, MtpWeights, RecurrentWeights, StreamMixer, Weights,
+    Layer, Matrix, Mixer, MtpWeights, Projection, RecurrentWeights, StreamMixer, Weights,
 };
 
 /// What a part is to the residual streams of the model.
@@ -461,13 +461,22 @@ impl<'g> Layout<'g> {
         }
     }
 
-    fn mtp_in(&mut self, w: &MtpWeights<'g>) -> MtpInW {
-        MtpInW {
+    fn mtp_in(&mut self, w: &MtpWeights<'g>) -> Result<MtpInW, ModelError> {
+        Ok(MtpInW {
             norm_embedding: self.floats(&w.norm_embedding),
             norm_hidden: self.floats(&w.norm_hidden),
-            fc_embedding: self.matrix(&w.fc_embedding),
-            fc_hidden: self.matrix(&w.fc_hidden),
+            fc_embedding: self.projection(&w.fc_embedding)?,
+            fc_hidden: self.projection(&w.fc_hidden)?,
+        })
+    }
+
+    /// One of an MTP block's input projections: the matrix, or its columns
+    /// when it shares its rows with the other one.
+    fn projection(&mut self, p: &Projection<'g>) -> Result<Mat, ModelError> {
+        if p.columns.len() == p.matrix.cols() {
+            return Ok(self.matrix(&p.matrix));
         }
+        self.columns(&p.matrix, vec![p.columns.clone()])
     }
 }
 
@@ -587,7 +596,7 @@ impl DeviceWeights {
         let mut layout = Layout { ranges: Some(Ranges::default()), ..Layout::default() };
         let layer = layout.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
         let mixer = layout.mixer(&w.output_mixer);
-        let mtp_in = layout.mtp_in(w);
+        let mtp_in = layout.mtp_in(w)?;
         let len = layout.len.max(ALIGN);
         ledger.reserve("qwen4exp MTP block weights", len)?;
         let arena = DeviceBuffer::new(device, len)?;

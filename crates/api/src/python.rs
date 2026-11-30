@@ -41,7 +41,7 @@ fn dump(value: &Json, out: &mut String) {
         }
         Json::Object(members) => {
             out.push('{');
-            for (i, (key, item)) in kept(members).into_iter().enumerate() {
+            for (i, (key, item)) in members.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
@@ -52,19 +52,6 @@ fn dump(value: &Json, out: &mut String) {
             out.push('}');
         }
     }
-}
-
-/// The members of an object as the dict Python's `json` module reads: the
-/// last value of a repeated key, at the place of the first.
-fn kept(members: &[(String, Json)]) -> Vec<(&str, &Json)> {
-    let mut kept: Vec<(&str, &Json)> = Vec::with_capacity(members.len());
-    for (key, item) in members {
-        match kept.iter_mut().find(|(k, _)| *k == key.as_str()) {
-            Some(entry) => entry.1 = item,
-            None => kept.push((key, item)),
-        }
-    }
-    kept
 }
 
 /// A JSON string as `json.dumps` writes it with `ensure_ascii=False`.
@@ -123,7 +110,7 @@ fn repr(value: &Json, out: &mut String) {
         }
         Json::Object(members) => {
             out.push('{');
-            for (i, (key, item)) in kept(members).into_iter().enumerate() {
+            for (i, (key, item)) in members.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
@@ -297,11 +284,11 @@ mod tests {
         assert_eq!(str_of(&Json::Null), "None");
         assert_eq!(str_of(&Json::Bool(false)), "False");
         assert_eq!(str_of(&Json::Float(1e-5)), "1e-05");
-        let value = Json::Object(vec![
-            ("k".into(), s("it's")),
-            ("l".into(), Json::Array(vec![s("a\nb"), Json::Null, Json::Float(0.5)])),
-            ("q".into(), s("both ' and \"")),
-            ("k".into(), Json::Int(2)),
+        let value = Json::object([
+            ("k", s("it's")),
+            ("l", Json::Array(vec![s("a\nb"), Json::Null, Json::Float(0.5)])),
+            ("q", s("both ' and \"")),
+            ("k", Json::Int(2)),
         ]);
         assert_eq!(str_of(&value), "{'k': 2, 'l': ['a\\nb', None, 0.5], 'q': 'both \\' and \"'}");
         assert_eq!(str_of(&Json::Array(vec![s("it's")])), "[\"it's\"]");

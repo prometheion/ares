@@ -13,15 +13,19 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use ares_core::Ledger;
-use ares_cuda::{
-    ActivationForm, AttentionKernels, AttentionShape, CacheFormat, CacheGeometry, Device,
-    DeviceBuffer, DevicePtr, ENTRY_CELLS, EmbedRows, Event, Kernels, LayerKernels, MAX_BATCH,
-    OutputGate, PUSH_MAX_VALUES, PinnedBuffer, Plan, PlanBuffers, PlanConfig, Planner, Precision,
-    PrefillPath, RopeParams, Segment, StateFormat, StepDims, Stream, WeightLayout, WeightRange,
+use ares_cuda::{MAX_BATCH, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Segment, WeightRange};
+use ares_gpu::{
+    ActivationForm, AttentionShape, CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS,
+    EmbedRows, Gpu, OutputGate, Precision, PrefillPath, PushSlot, RopeParams, StateFormat,
+    StepDims, WeightLayout, Wire,
 };
-use ares_cuda::{PUSH_MAX_ROWS, PushSlot, Wire};
+use ares_gpu::{
+    AttentionKernels as _, Device as _, DeviceBuffer as _, Event as _, Kernels as _,
+    LayerKernels as _, PinnedBuffer as _, Plan as _, PlanBuffers as _, PlanConfig as _,
+    Planner as _, Stream as _,
+};
 use ares_quant::act;
-use ares_runtime::{Links, Logits, ModelError, PinnedRam, Split};
+use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
 use super::choose::{Balance, LayoutReport, Layouts, decode_in_batches, file_path};
 use super::load::{
@@ -39,6 +43,7 @@ mod resume;
 mod tensor;
 
 use crate::blocks::forms::Reach;
+use crate::blocks::graphs::{self, StepGraphs};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -59,6 +64,12 @@ pub use crate::blocks::mtp::MTP_KV;
 /// pool is sized for them: one per slot serves a conversation that goes on from
 /// its last answer (`blocks/slots.rs`, the same for every model).
 pub const TAILS_PER_SLOT: u32 = crate::blocks::slots::TAILS_PER_SLOT;
+
+/// The most rows of a step whose blocks run as CUDA graphs: the steps of a generating
+/// sequence and its draft windows. A wider step reads a prompt, whose row counts differ from
+/// step to step, and whose kernels are long enough that the time between them does not
+/// count.
+pub const GRAPH_ROWS: u32 = 16;
 
 /// The choices of a device implementation.
 #[derive(Clone, Debug)]
@@ -137,6 +148,11 @@ pub struct Options {
     pub pipeline_rows: u32,
     /// Where the parts add up the device time of their kernels, by kind.
     pub profile: Option<Arc<Profile>>,
+    /// Whether steps of few rows run their blocks as CUDA graphs (`GRAPH_ROWS`,
+    /// `blocks/graphs.rs`). The server always runs them; the launches kernel by kernel are a
+    /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
+    /// the launches.
+    pub graphs: bool,
 }
 
 impl Default for Options {
@@ -156,6 +172,7 @@ impl Default for Options {
             dflash: None,
             pipeline_rows: 256,
             profile: None,
+            graphs: true,
         }
     }
 }
@@ -265,9 +282,9 @@ impl Profile {
 
 /// The marks of one step on a part's stream.
 #[derive(Debug)]
-struct Marks {
+struct Marks<B: Gpu> {
     profile: Arc<Profile>,
-    events: Vec<Event>,
+    events: Vec<B::Event>,
     /// The marks that end a merge of a tensor split.
     merges: Vec<usize>,
     /// The phase that ends at each event (the first event starts the step).
@@ -277,13 +294,13 @@ struct Marks {
 /// The paths to the other devices, as a part uses them: the runtime's links
 /// seen from device `index`, whose stream waits for them.
 #[derive(Clone, Copy, Debug)]
-pub struct Exchange<'a> {
-    pub links: &'a Links,
+pub struct Exchange<'a, B: Gpu = Cuda> {
+    pub links: &'a Links<B>,
     pub index: usize,
-    pub stream: &'a Stream,
+    pub stream: &'a B::Stream,
 }
 
-impl Exchange<'_> {
+impl<B: Gpu> Exchange<'_, B> {
     /// The bytes one pushed sum may write, or 0 when the devices have no
     /// push path.
     fn push_bytes(&self) -> u64 {
@@ -337,11 +354,11 @@ impl Exchange<'_> {
 
 /// What a part is built from.
 #[derive(Debug)]
-pub struct PartSetup<'a> {
+pub struct PartSetup<'a, B: Gpu = Cuda> {
     /// Which part of the placement this is.
     pub index: usize,
-    pub device: &'a Device,
-    pub kernels: &'a Kernels,
+    pub device: &'a B::Device,
+    pub kernels: &'a B::Kernels,
     /// The device's memory accounts.
     pub ledger: &'a mut Ledger,
     /// Sequences at once: the slots of recurrent state.
@@ -360,8 +377,8 @@ pub struct PartSetup<'a> {
 }
 
 /// One step, as a part needs it.
-pub struct StepEnv<'a> {
-    pub stream: &'a Stream,
+pub struct StepEnv<'a, B: Gpu = Cuda> {
+    pub stream: &'a B::Stream,
     /// The step record on the device, in the layout of the layer kernels.
     pub step: DevicePtr,
     pub dims: StepDims,
@@ -377,20 +394,24 @@ pub struct StepEnv<'a> {
     /// memory of the pages.
     pub tables: DevicePtr,
     pub pages: DevicePtr,
-    pub exchange: Option<&'a Exchange<'a>>,
+    pub exchange: Option<&'a Exchange<'a, B>>,
     /// The rows of the step that are a replay (rows of the whole step): they
     /// read the cells their sequence has cached already and append none.
     pub replay: &'a [Range<u32>],
 }
 
-impl std::fmt::Debug for StepEnv<'_> {
+impl<B: Gpu> std::fmt::Debug for StepEnv<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepEnv").field("dims", &self.dims).finish_non_exhaustive()
     }
 }
 
+/// The line of the devices' caches buffers of activations start on (CUDA's
+/// `Kernels::ACTIVATION_LINE`, which holds on the other backends' devices too).
+const ACTIVATION_LINE: u64 = ares_cuda::Kernels::ACTIVATION_LINE;
+
 /// Hands out the buffers of a scratch, one behind the other, each from the
-/// start of a line of the devices' caches ([`Kernels::ACTIVATION_LINE`]).
+/// start of a line of the devices' caches ([`ACTIVATION_LINE`]).
 ///
 /// The f16 activations have to start there: a step of the tile kernels reads
 /// one line of each of their rows from a start on a line and two from a start
@@ -406,7 +427,7 @@ impl Carve {
     /// The offset of the next buffer, of `bytes` bytes (at least 16).
     fn take(&mut self, bytes: u64) -> u64 {
         let at = self.len;
-        self.len = (at + bytes.max(16)).next_multiple_of(Kernels::ACTIVATION_LINE);
+        self.len = (at + bytes.max(16)).next_multiple_of(ACTIVATION_LINE);
         at
     }
 }
@@ -470,14 +491,14 @@ struct Survey {
 impl Survey {
     /// The survey of the blocks of `w`, with pools of `pages` pages and
     /// `exact_slots` exact entries for `max_slots` sequences.
-    fn of(
+    fn of<B: Gpu>(
         c: &Config,
-        w: &DeviceWeights,
+        w: &DeviceWeights<B>,
         opts: &Options,
         pages: u32,
         exact_slots: u32,
         max_slots: u32,
-        plan_config: PlanConfig,
+        plan_config: B::PlanConfig,
     ) -> Self {
         let mut v = Self {
             cd: 0,
@@ -533,11 +554,11 @@ impl Scratch {
     /// found them (with the MTP block's needs in it), the rows the host staged
     /// in front when the part stages them (`stage`, their bytes), and room for
     /// the MTP block's activations (`mtp`).
-    fn lay_out(
+    fn lay_out<B: Gpu>(
         c: &Config,
         opts: &Options,
         survey: &Survey,
-        w: &DeviceWeights,
+        w: &DeviceWeights<B>,
         stage: Option<u64>,
         mtp: Option<&mtp::MtpSizes>,
     ) -> Self {
@@ -587,11 +608,11 @@ impl Scratch {
         // of `MAX_BATCH`, each batch with its scales behind it: room for the last, partial one
         // as for a whole batch, and for the padding between the batches.
         s.act_q = take(
-            Kernels::quantized_activation_bytes(
+            B::Kernels::quantized_activation_bytes(
                 widest as u32,
                 opts.max_rows.next_multiple_of(MAX_BATCH),
             )
-            .max(Kernels::quantized_activation_bytes(
+            .max(B::Kernels::quantized_activation_bytes(
                 d as u32,
                 opts.logit_rows.next_multiple_of(MAX_BATCH),
             ))
@@ -599,7 +620,7 @@ impl Scratch {
                 + 256,
         );
         s.act_h = take(
-            Kernels::prefill_activation_bytes(
+            B::Kernels::prefill_activation_bytes(
                 PrefillPath::F16,
                 widest as u32,
                 opts.max_rows.max(opts.logit_rows),
@@ -636,11 +657,11 @@ fn group_bytes(placement: &Placement, opts: &Options, max_slots: u32) -> u64 {
 /// for one: an allocation or a blocking copy inside a step can wait for a kernel
 /// that waits for the other device's thread, the libcuda deadlock of
 /// `ares_cuda::gate`.
-fn plan_bytes(
+fn plan_bytes<C: ares_gpu::PlanConfig>(
     attention_at: &[Option<AttentionAt>],
     placement: &Placement,
     opts: &Options,
-    config: PlanConfig,
+    config: C,
     slots: u32,
 ) -> u64 {
     let mut geos: Vec<CacheGeometry> = attention_at.iter().flatten().map(|a| a.geo).collect();
@@ -669,9 +690,9 @@ const PLAN_LINE: u64 = 64;
 /// it. `None` when the plan does not fit: the room holds every plan a step of
 /// the part can make, and a step neither allocates nor waits for the device
 /// for one that is larger (`Plan::upload` would do both).
-fn stage_plan(room: &mut [u8], used: &mut usize, plan: &Plan) -> Option<u64> {
+fn stage_plan<B: Gpu>(room: &mut [u8], used: &mut usize, plan: &B::Plan) -> Option<u64> {
     let at = used.next_multiple_of(PLAN_LINE as usize);
-    let bytes = plan.layout().bytes as usize;
+    let bytes = plan.bytes() as usize;
     plan.write(room.get_mut(at..at.checked_add(bytes)?)?);
     *used = at + bytes;
     Some(at as u64)
@@ -732,16 +753,16 @@ struct Group {
 }
 
 /// One device's part of the model.
-pub struct Part {
+pub struct Part<B: Gpu = Cuda> {
     index: usize,
     n_devices: usize,
     split: Split,
     opts: Options,
-    device: Device,
-    kernels: Kernels,
-    layers: LayerKernels,
-    attention: Option<AttentionKernels>,
-    w: DeviceWeights,
+    device: B::Device,
+    kernels: B::Kernels,
+    layers: B::LayerKernels,
+    attention: Option<B::AttentionKernels>,
+    w: DeviceWeights<B>,
     /// The embedding table in host memory, when this part embeds and the
     /// host stages rows (`blocks/rows.rs`).
     embed: Option<Stage>,
@@ -756,22 +777,22 @@ pub struct Part {
     eps: f32,
     rope: RopeParams,
     attn_head_dim: u32,
-    scratch: DeviceBuffer,
+    scratch: B::DeviceBuffer,
     s: Scratch,
     /// Per block of `w.blocks`.
     recurrent_at: Vec<Option<RecurrentAt>>,
     attention_at: Vec<Option<AttentionAt>>,
     /// The slot arena: the recurrent state of every sequence slot.
-    state: Arena,
+    state: Arena<B>,
     /// What a checkpoint of a sequence keeps, and the places for checkpoints
     /// on the host (`resume.rs`).
     checkpoint: Checkpoint,
-    places: Places,
+    places: Places<B>,
     /// Pages of the pool.
     n_pages: u32,
     /// The recurrent blocks: their state's format and a draft window's kept
     /// inputs.
-    rec: Recurrent,
+    rec: Recurrent<B>,
     /// The step whose deferred segments wait for their commit.
     has_deferred: bool,
     /// The outcome of the last step's draft windows, as (slot, rows that
@@ -787,26 +808,26 @@ pub struct Part {
     page_tab: Vec<u32>,
     /// The K/V group of the model's attention blocks: their exact pool and
     /// table, and the rules of their rows.
-    kv: kv::Group,
-    plan_config: PlanConfig,
+    kv: kv::Group<B>,
+    plan_config: B::PlanConfig,
     /// The attention plans of the step, by group and number of KV heads.
-    plans: Vec<(usize, u32, PlanBuffers)>,
+    plans: Vec<(usize, u32, B::PlanBuffers)>,
     /// Where the plans of a step are written on the host and where one copy
     /// on the step's stream puts them on the device.
-    plan_host: PinnedBuffer,
-    plan_device: DeviceBuffer,
+    plan_host: B::PinnedBuffer,
+    plan_device: B::DeviceBuffer,
     /// The groups of the step, when it is cut into groups; their records on
     /// the host and on the device.
     groups: Vec<Group>,
-    group_host: PinnedBuffer,
-    group_records: DeviceBuffer,
+    group_host: B::PinnedBuffer,
+    group_records: B::DeviceBuffer,
     /// The group being enqueued and its first row: buffers of the step's
     /// rows are addressed from there.
     group: usize,
     row_base: u32,
-    status_host: PinnedBuffer,
+    status_host: B::PinnedBuffer,
     status_pending: bool,
-    marks: Option<Marks>,
+    marks: Option<Marks<B>>,
     /// The most rows of a sum that is pushed (tensor split).
     push_rows: u32,
     /// Per slot of the exchange: where this device's parcel is.
@@ -818,13 +839,17 @@ pub struct Part {
     batched: std::cell::Cell<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
-    mtp: Option<mtp::Mtp>,
+    mtp: Option<mtp::Mtp<B>>,
     /// A DFlash drafter from a file of its own, on the device of the draft
     /// plan.
-    dflash: Option<crate::dflash::Drafter>,
+    dflash: Option<crate::dflash::Drafter<B>>,
+    /// The blocks of steps of few rows, recorded as CUDA graphs in pieces (by the piece's
+    /// first block), and whether steps use them.
+    graphs: StepGraphs<usize>,
+    use_graphs: bool,
 }
 
-impl std::fmt::Debug for Part {
+impl<B: Gpu> std::fmt::Debug for Part<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part")
             .field("index", &self.index)
@@ -887,11 +912,11 @@ pub fn exact_bytes(
 
 /// The bytes of partial states the attention plans of an attention block with geometry
 /// `geo` can take on a device with `opts` and `slots` sequences
-/// ([`PlanConfig::state_slots_bound`]): a step of up to `max_rows` rows, of which the
+/// ([`ares_gpu::PlanConfig::state_slots_bound`]): a step of up to `max_rows` rows, of which the
 /// generated rows (one per sequence) or the rows of draft windows (`window_rows`) are
 /// planned alone. A state is, per query head, the weighted V and the log of the sum.
-pub fn partial_state_bytes(
-    config: PlanConfig,
+pub fn partial_state_bytes<C: ares_gpu::PlanConfig>(
+    config: C,
     geo: &CacheGeometry,
     opts: &Options,
     slots: u32,
@@ -904,8 +929,9 @@ pub fn partial_state_bytes(
 }
 
 /// The most bytes of partial states any attention block of device `index` of
-/// `placement` can take ([`partial_state_bytes`]), for a device of
-/// `multiprocessors` multiprocessors.
+/// `placement` can take ([`partial_state_bytes`]), for a CUDA device of
+/// `multiprocessors` multiprocessors (the estimate before a model is opened; a
+/// part sizes its own by its device's plan).
 pub fn attention_state_bytes(
     c: &Config,
     placement: &Placement,
@@ -914,7 +940,7 @@ pub fn attention_state_bytes(
     slots: u32,
     multiprocessors: u32,
 ) -> u64 {
-    let config = PlanConfig::for_multiprocessors(multiprocessors);
+    let config = ares_cuda::PlanConfig::for_multiprocessors(multiprocessors);
     placement.devices[index]
         .blocks
         .iter()
@@ -947,7 +973,7 @@ fn geometry(c: &Config, kv: (CacheFormat, CacheFormat), kv_heads: u32) -> CacheG
     }
 }
 
-impl Part {
+impl<B: Gpu> Part<B> {
     /// Builds part `setup.index` of `placement`: uploads its weights and
     /// reserves and allocates its state and scratch.
     pub fn open(
@@ -955,7 +981,7 @@ impl Part {
         weights: &Weights<'_>,
         placement: &Placement,
         opts: &Options,
-        setup: PartSetup<'_>,
+        setup: PartSetup<'_, B>,
     ) -> Result<Self, ModelError> {
         Self::open_balanced(c, weights, placement, opts, setup, None)
     }
@@ -971,7 +997,7 @@ impl Part {
         weights: &Weights<'_>,
         placement: &Placement,
         opts: &Options,
-        setup: PartSetup<'_>,
+        setup: PartSetup<'_, B>,
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
         let PartSetup {
@@ -1007,7 +1033,7 @@ impl Part {
             (Split::Layer, per) if opts.max_rows < 2 * per => opts.max_rows,
             (_, per) => per.min(opts.max_rows),
         };
-        let layers = LayerKernels::load(device)?;
+        let layers = B::LayerKernels::load(kernels)?;
         let w = DeviceWeights::load(
             device,
             kernels,
@@ -1032,7 +1058,10 @@ impl Part {
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
         let exact_slots = kv::slots_for(opts.kv.0, opts.kv.1, sizing);
-        let plan_config = PlanConfig::for_multiprocessors(device.info().multiprocessors);
+        // How the planner cuts a step on this device (for its multiprocessors on CUDA, for
+        // what it was measured to run at once on Vulkan).
+        let attention_kernels = B::AttentionKernels::load(device)?;
+        let plan_config = attention_kernels.plan_config();
         let mut survey = Survey::of(c, &w, opts, pages, exact_slots, max_slots, plan_config);
         // The K/V group of the attention blocks, with the exact pool when their
         // formats have a tile mean.
@@ -1050,7 +1079,8 @@ impl Part {
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
-        let mtp_sizes = mtp::sizes(c, &w, max_slots, pages, plan_config.target_blocks, survey.pool);
+        let mtp_sizes =
+            mtp::sizes(c, &w, max_slots, pages, plan_config.target_blocks(), survey.pool);
         let without_mtp = (survey.hq, survey.hkv, survey.state_slots);
         if let Some(sizes) = &mtp_sizes {
             survey.pool += sizes.pool;
@@ -1071,21 +1101,22 @@ impl Part {
             (Some(table), true, _) => Some(table),
             (None, true, Some(e)) => {
                 let m = &weights.token_embd;
-                Some(Arc::new(HostTable::pinned(device, e.table, |bytes| read_matrix(m, bytes))?))
+                let host = device.host();
+                Some(Arc::new(HostTable::pinned(&host, e.table, |bytes| read_matrix(m, bytes))?))
             }
             _ => None,
         };
         let embed = match (&w.embedding, &table) {
             (Some(e), Some(table)) if e.embeds => {
-                Some(Stage::new(device, table.clone(), opts.max_rows)?)
+                Some(Stage::new(&device.host(), table.clone(), opts.max_rows)?)
             }
             _ => None,
         };
         let stage_bytes = embed.as_ref().map(|host| rows * host.row_bytes() as u64);
-        let s = Scratch::lay_out(c, opts, &survey, &w, stage_bytes, mtp_sizes.as_ref());
+        let s = Scratch::lay_out::<B>(c, opts, &survey, &w, stage_bytes, mtp_sizes.as_ref());
 
         ledger.reserve("qwen35 step scratch", s.len)?;
-        let scratch = DeviceBuffer::new(device, s.len)?;
+        let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state =
             Arena::new(device, ledger, "qwen35 recurrent state", survey.slot.bytes(), max_slots)?;
         let rec = Recurrent::new(device, ledger, "qwen35", &survey.rec_layout)?;
@@ -1096,7 +1127,7 @@ impl Part {
         let plan_bytes = plan_bytes(&survey.attention_at, placement, opts, plan_config, max_slots);
         ledger.reserve("qwen35 attention plans", plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
-        let attention = has_attention.then(|| AttentionKernels::load(device)).transpose()?;
+        let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks {
             profile: profile.clone(),
             events: Vec::new(),
@@ -1169,14 +1200,14 @@ impl Part {
             kv,
             plan_config,
             plans: Vec::new(),
-            plan_host: PinnedBuffer::new(device, plan_bytes as usize)?,
-            plan_device: DeviceBuffer::new(device, plan_bytes)?,
+            plan_host: B::PinnedBuffer::new(device, plan_bytes as usize)?,
+            plan_device: B::DeviceBuffer::new(device, plan_bytes)?,
             groups: Vec::new(),
-            group_host: PinnedBuffer::new(device, group_bytes as usize)?,
-            group_records: DeviceBuffer::new(device, group_bytes)?,
+            group_host: B::PinnedBuffer::new(device, group_bytes as usize)?,
+            group_records: B::DeviceBuffer::new(device, group_bytes)?,
             group: 0,
             row_base: 0,
-            status_host: PinnedBuffer::new(device, 16)?,
+            status_host: B::PinnedBuffer::new(device, 16)?,
             status_pending: false,
             marks,
             push_rows: (PUSH_MAX_VALUES / d as u32).clamp(1, opts.max_rows).min(PUSH_MAX_ROWS),
@@ -1186,6 +1217,8 @@ impl Part {
             page_bytes,
             mtp,
             dflash,
+            graphs: StepGraphs::default(),
+            use_graphs: opts.graphs,
         })
     }
 
@@ -1265,7 +1298,7 @@ impl Part {
     }
 
     /// The scratch buffer, for reading results in tests.
-    pub fn scratch(&self) -> &DeviceBuffer {
+    pub fn scratch(&self) -> &B::DeviceBuffer {
         &self.scratch
     }
 
@@ -1306,11 +1339,11 @@ impl Part {
 
     // --- profile ---------------------------------------------------------------
 
-    fn mark(&mut self, stream: &Stream, phase: Phase) -> Result<(), ModelError> {
+    fn mark(&mut self, stream: &B::Stream, phase: Phase) -> Result<(), ModelError> {
         let Some(marks) = &mut self.marks else { return Ok(()) };
         let i = marks.phases.len();
         if marks.events.len() <= i {
-            marks.events.push(Event::timed(&self.device)?);
+            marks.events.push(B::Event::timed(&self.device)?);
         }
         marks.events[i].record(stream)?;
         marks.phases.push(phase);
@@ -1360,7 +1393,7 @@ impl Part {
     /// only what the size of its weights leaves of the tile kernels
     /// (`WeightRange`, found when the model was loaded).
     fn path(&self, m: &Mat, n: u32) -> Result<Option<PrefillPath>, ModelError> {
-        Ok(m.range.path(file_path(&self.kernels, self.opts.precision, m.ty, n)?))
+        Ok(m.range.path(file_path::<B>(&self.kernels, self.opts.precision, m.ty, n)?))
     }
 
     /// Whether the products of `mats` with `n` rows are taken, for those in
@@ -1386,7 +1419,7 @@ impl Part {
         let file = || mats.iter().filter(|m| m.layout == WeightLayout::File);
         let fast = matches!(self.opts.precision, Precision::Fast);
         file().next().is_some()
-            && (decode_in_batches(self.opts.precision, file().map(|m| m.ty), n)
+            && (decode_in_batches::<B>(self.opts.precision, file().map(|m| m.ty), n)
                 || (n > MAX_BATCH && fast && self.generating)
                 || (n > MAX_BATCH && file().any(|m| m.range == WeightRange::Beyond)))
     }
@@ -1418,10 +1451,10 @@ impl Part {
         batched: bool,
         n_in: u32,
         n: u32,
-    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<> {
+    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<B> {
         let act_q = self.at(self.s.act_q);
         let per = if batched { MAX_BATCH } else { n.max(1) };
-        let stride = Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);
+        let stride = B::Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);
         (0..n.div_ceil(per))
             .map(move |b| (b * per, per.min(n - b * per), act_q.offset(u64::from(b) * stride)))
     }
@@ -1438,7 +1471,7 @@ impl Part {
     /// `have.int8`; the scratch must hold what `have` names.
     unsafe fn prepare(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         x: DevicePtr,
         n_in: u32,
         n: u32,
@@ -1507,7 +1540,7 @@ impl Part {
     /// stream's device.
     unsafe fn gated_norm(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         r: &RecurrentW,
         o: DevicePtr,
         z: DevicePtr,
@@ -1520,7 +1553,7 @@ impl Part {
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows; the weight is in the arena.
         unsafe {
-            if forms.f16 && shape.n_v_heads <= LayerKernels::GATED_NORM_F16_MAX_HEADS {
+            if forms.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
                 self.layers.gated_norm_f16(
                     stream,
                     OutputGate::Silu,
@@ -1568,7 +1601,7 @@ impl Part {
     /// device.
     unsafe fn swiglu(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         gate: DevicePtr,
         up: DevicePtr,
         inner: u32,
@@ -1580,7 +1613,7 @@ impl Part {
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows.
         unsafe {
-            if forms.f16 && inner <= LayerKernels::SWIGLU_F16_MAX_WIDTH {
+            if forms.f16 && inner <= B::LayerKernels::SWIGLU_F16_MAX_WIDTH {
                 self.layers.swiglu_f16(stream, gate, up, self.at(self.s.act_h), n, inner)?;
                 return Ok(());
             }
@@ -1613,7 +1646,7 @@ impl Part {
     /// `weight` must address `d` f32 values on the stream's device.
     unsafe fn normed_input(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         weight: DevicePtr,
         mats: &[&Mat],
     ) -> Result<(), ModelError> {
@@ -1642,7 +1675,7 @@ impl Part {
     /// `y` must address `n * m.n_out` f32 values on the stream's device.
     unsafe fn product(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         n: u32,
         y: DevicePtr,
@@ -1718,7 +1751,7 @@ impl Part {
     /// Adds the result `p` of a half block to the residual stream. (Under a
     /// tensor split `p` is a partial result and the merges of
     /// `Part::enqueue_tensor` do this.)
-    fn merge(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn merge(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let n = env.dims.n_rows;
         let (x, p) = (self.rows(self.s.x, self.d), self.rows(self.s.p, self.d));
         // SAFETY: `x` and `p` hold the step's rows of `d` values.
@@ -1728,7 +1761,7 @@ impl Part {
 
     /// Zeroes the partial result: this device holds nothing of the part of the
     /// block that is being summed.
-    fn zero_partial(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn zero_partial(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let bytes = env.dims.n_rows as usize * self.d as usize * 4;
         // SAFETY: `p` holds the step's rows.
         unsafe { env.stream.fill(self.rows(self.s.p, self.d), 0, bytes)? };
@@ -1737,7 +1770,7 @@ impl Part {
 
     // --- the step ------------------------------------------------------------------
 
-    fn check(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn check(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let dims = env.dims;
         if dims.n_rows > self.opts.max_rows || dims.n_out > self.opts.logit_rows {
             return Err(invalid(format!(
@@ -1766,7 +1799,7 @@ impl Part {
 
     /// What must happen before the kernels of a step are enqueued: the result
     /// of the last step's checks, its profile, and the attention plans.
-    fn begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.check(env)?;
         if self.has_deferred {
             return Err(invalid(
@@ -1811,16 +1844,17 @@ impl Part {
                 // The plan goes to the device with the one copy below, which
                 // the stream orders in front of the step's kernels; nothing
                 // is allocated and the host does not wait.
-                let at = stage_plan(&mut self.plan_host, &mut planned, &plan).ok_or_else(|| {
-                    invalid(format!(
-                        "an attention plan of {} bytes ({heads} KV heads, a step of {} rows) \
+                let at =
+                    stage_plan::<B>(&mut self.plan_host, &mut planned, &plan).ok_or_else(|| {
+                        invalid(format!(
+                            "an attention plan of {} bytes ({heads} KV heads, a step of {} rows) \
                          does not fit the {} bytes kept for the plans of a step, {planned} of \
                          them taken",
-                        plan.layout().bytes,
-                        env.dims.n_rows,
-                        self.plan_host.len()
-                    ))
-                })?;
+                            plan.bytes(),
+                            env.dims.n_rows,
+                            self.plan_host.len()
+                        ))
+                    })?;
                 // SAFETY: the copy below puts the plan's bytes at `at` of the
                 // device's room before any launch of the step reads them, and
                 // the room lives as long as the part.
@@ -1848,7 +1882,7 @@ impl Part {
     /// get exact slots, and the tables of the groups that have exact entries
     /// name them. The conversions are queued here, in front of the step's
     /// kernels.
-    fn prepare_kv(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn prepare_kv(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let reaches = kv::reaches(env.segments, env.replay);
         let (kernels, status) = (self.attention.as_ref(), self.at(self.s.status));
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
@@ -1858,7 +1892,11 @@ impl Part {
 
     /// The MTP block's part of [`Part::prepare_kv`]: its exact entries and
     /// table for the cells the step's rows reach.
-    fn prepare_mtp_kv(&mut self, env: &StepEnv<'_>, reaches: &[Reach]) -> Result<(), ModelError> {
+    fn prepare_mtp_kv(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        reaches: &[Reach],
+    ) -> Result<(), ModelError> {
         let (kernels, status) = (self.attention.as_ref(), self.at(self.s.status));
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
         if let Some(m) = &mut self.mtp {
@@ -1874,7 +1912,7 @@ impl Part {
     /// model runs. The cells of links after the first are provisional; the
     /// step after the round that verifies the drafts writes them from the
     /// model's hidden states.
-    pub fn enqueue_chains(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn enqueue_chains(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.check(env)?;
         if self.has_deferred {
             return Err(invalid(
@@ -1912,7 +1950,7 @@ impl Part {
     /// one and a tensor split sums one by one, and enqueues the upload of
     /// their records. A step that verifies drafts, or a short one, stays
     /// whole.
-    fn plan_groups(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn plan_groups(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.groups.clear();
         let n = env.dims.n_rows;
         // A layer split hands over groups of `pipeline_rows` rows once there
@@ -1990,14 +2028,14 @@ impl Part {
     }
 
     /// Clears the recurrent state of the slots in which a sequence starts.
-    fn start_sequences(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn start_sequences(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.state.clear_starting(env.stream, env.segments)
     }
 
     /// Enqueues one step: the embedding (or the hand-over from the device
     /// before), this device's blocks, and the head or the hand-over to the
     /// next device. Returns where the logits of the wanted rows will be.
-    pub fn enqueue(&mut self, env: &StepEnv<'_>) -> Result<Option<Logits>, ModelError> {
+    pub fn enqueue(&mut self, env: &StepEnv<'_, B>) -> Result<Option<Logits>, ModelError> {
         // The MTP block follows the last step before anything of this one
         // converts the tiles it writes.
         self.mtp_follow(env.stream, env.tables, env.pages)?;
@@ -2012,9 +2050,7 @@ impl Part {
             self.enqueue_tensor(env)?;
         } else if self.groups.is_empty() {
             self.enqueue_input(env)?;
-            for i in 0..self.w.blocks.len() {
-                self.enqueue_block(env, i)?;
-            }
+            self.enqueue_blocks(env, |part, i| part.enqueue_block(env, i))?;
             self.enqueue_handover(env)?;
         } else {
             // The first device embeds the whole step; every device then takes
@@ -2058,7 +2094,7 @@ impl Part {
 
     /// One group of a step under a layer split: its rows from the device
     /// before, this device's blocks, its rows to the device after.
-    fn enqueue_group(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn enqueue_group(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.index > 0 {
             self.enqueue_receive(env)?;
         }
@@ -2069,7 +2105,7 @@ impl Part {
     }
 
     /// Takes the rows of the step (or group) from the device before.
-    fn enqueue_receive(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn enqueue_receive(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let exchange =
             env.exchange.ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
         let bytes = env.dims.n_rows as usize * self.d as usize * 4;
@@ -2083,7 +2119,7 @@ impl Part {
 
     /// Hands the rows of the step (or group) to the device after, under a
     /// layer split.
-    fn enqueue_handover(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn enqueue_handover(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.split == Split::Layer && self.index + 1 < self.n_devices {
             let exchange = env
                 .exchange
@@ -2098,7 +2134,7 @@ impl Part {
     /// `step` is a record with those segments and their accepted rows.
     pub fn enqueue_commit(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
     ) -> Result<(), ModelError> {
@@ -2131,16 +2167,16 @@ impl Part {
 
     /// The first stage of [`Part::enqueue`], for tests that drive a block
     /// alone: checks and plans.
-    pub fn enqueue_begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn enqueue_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.begin(env)
     }
 
     /// The last stage of [`Part::enqueue`].
-    pub fn enqueue_finish(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn enqueue_finish(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.finish(env)
     }
 
-    fn finish(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn finish(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.attention.is_some() {
             // SAFETY: the pinned word lives as long as the part and is read
             // only after the step has run.
@@ -2162,14 +2198,14 @@ impl Part {
     /// copy of the step before has run: a step ends before the next one is
     /// enqueued. A part that does not embed, or keeps the whole table, has
     /// nothing to stage.
-    pub(super) fn stage_embedding(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub(super) fn stage_embedding(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let Some(host) = &mut self.embed else { return Ok(()) };
         if env.tokens.is_empty() {
             return Ok(());
         }
         // SAFETY: the stage of the scratch holds a row of the table's form for
         // every row of the largest step.
-        unsafe { host.upload(env.stream, self.scratch.ptr().offset(self.s.stage), env.tokens) }
+        unsafe { host.upload::<B>(env.stream, self.scratch.ptr().offset(self.s.stage), env.tokens) }
     }
 
     /// Where the gather finds the rows of the embedding: the rows this part
@@ -2221,7 +2257,7 @@ impl Part {
         }
     }
 
-    fn enqueue_input(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn enqueue_input(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let (stream, dims) = (env.stream, env.dims);
         let x = self.at(self.s.x);
         if self.w.embedding.is_some_and(|e| e.embeds) {
@@ -2243,7 +2279,7 @@ impl Part {
 
     /// Enqueues the rotary table of the step's rows, which every attention
     /// block of the step reads. [`Part::enqueue`] does this with the input.
-    pub fn enqueue_rope(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn enqueue_rope(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.attention.is_some() {
             // SAFETY: the table buffer holds a row of pairs per step row.
             unsafe {
@@ -2260,7 +2296,7 @@ impl Part {
         Ok(())
     }
 
-    fn enqueue_head(&mut self, env: &StepEnv<'_>) -> Result<Option<Logits>, ModelError> {
+    fn enqueue_head(&mut self, env: &StepEnv<'_, B>) -> Result<Option<Logits>, ModelError> {
         let (stream, dims) = (env.stream, env.dims);
         let Some(head) = self.w.head.clone() else { return Ok(None) };
         if dims.n_out == 0 {
@@ -2313,8 +2349,48 @@ impl Part {
         Ok(Some(Logits { ptr: logits, stride: head.n_out, first_token: head.first_token }))
     }
 
+    /// Enqueues every block of the step with `block`: for a step of few rows (at most
+    /// [`GRAPH_ROWS`]) in pieces recorded as CUDA graphs (`blocks/graphs.rs`), otherwise
+    /// launch by launch. The profile's marks are events the
+    /// host reads, which a graph does not record: a part that keeps a profile launches.
+    pub(super) fn enqueue_blocks(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        mut block: impl FnMut(&mut Self, usize) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        let n_blocks = self.w.blocks.len();
+        let rows = env.dims.n_rows;
+        // CUDA graphs are CUDA's: a part on another backend launches.
+        let cuda = B::cuda_stream(env.stream);
+        let Some(stream) = cuda.filter(|_| {
+            self.use_graphs && !self.graphs.failed && self.marks.is_none() && rows <= GRAPH_ROWS
+        }) else {
+            return (0..n_blocks).try_for_each(|i| block(self, i));
+        };
+        let mut step_graphs = std::mem::take(&mut self.graphs);
+        let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
+            step_graphs.run(stream, piece.start, self, |part| {
+                piece.clone().try_for_each(|i| block(part, i))
+            })
+        });
+        self.graphs = step_graphs;
+        result
+    }
+
+    /// Whether steps of few rows run their blocks as CUDA graphs (`Part::enqueue_blocks`):
+    /// on unless a test compares them with the launches.
+    pub fn set_graphs(&mut self, on: bool) {
+        self.use_graphs = on;
+    }
+
+    /// How many pieces of steps ran as graphs, and how many of them needed an instance of
+    /// their own.
+    pub fn graph_counts(&self) -> GraphCounts {
+        self.graphs.counts
+    }
+
     /// Enqueues block `i` of this part for the rows of the step.
-    pub fn enqueue_block(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
+    pub fn enqueue_block(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         if self.split == Split::Tensor {
             return Err(invalid("a block of a tensor split cannot be enqueued without its merges"));
         }
@@ -2341,7 +2417,7 @@ impl Part {
 
     fn recurrent(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         block: &BlockW,
         r: &RecurrentW,
         at: RecurrentAt,
@@ -2397,7 +2473,7 @@ impl Part {
 
     fn attend(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         block: &BlockW,
         a: &AttentionW,
         at: AttentionAt,
@@ -2480,7 +2556,7 @@ impl Part {
         self.mark(stream, Phase::Weights)
     }
 
-    fn ffn(&mut self, env: &StepEnv<'_>, block: &BlockW, f: &FfnW) -> Result<(), ModelError> {
+    fn ffn(&mut self, env: &StepEnv<'_, B>, block: &BlockW, f: &FfnW) -> Result<(), ModelError> {
         let (stream, n) = (env.stream, env.dims.n_rows);
         let s = self.s;
         let inner = f.gate.n_out;
@@ -2516,7 +2592,7 @@ impl Part {
     }
 
     /// The arena of recurrent state.
-    pub fn state(&self) -> &DeviceBuffer {
+    pub fn state(&self) -> &B::DeviceBuffer {
         self.state.buffer()
     }
 
@@ -2537,7 +2613,7 @@ impl Part {
 
     /// The pool of exact K/V entries of the attention blocks, when their
     /// formats have a tile mean.
-    pub fn exact_kv(&self) -> Option<&DeviceBuffer> {
+    pub fn exact_kv(&self) -> Option<&B::DeviceBuffer> {
         self.kv.exact_buffer()
     }
 
@@ -2548,7 +2624,7 @@ impl Part {
     #[allow(clippy::too_many_arguments)]
     pub fn write_kv(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         tables: DevicePtr,
         pages: DevicePtr,
         i: usize,
@@ -2565,7 +2641,7 @@ impl Part {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
         let table = slot * self.table_stride;
         let need = (pos0 + n).div_ceil(ENTRY_CELLS) as usize;
-        let mut planner = Planner::new(at.geo, self.plan_config, n);
+        let mut planner = B::Planner::new(at.geo, self.plan_config, n);
         planner.dense(table, &self.page_tab[table as usize..table as usize + need], 0, n, pos0);
         let plan = planner.finish().upload(&self.device)?;
         // SAFETY: the caller's buffers hold `n` rows of the block's KV heads;
@@ -2609,10 +2685,10 @@ mod tests {
             first_kv_head: 0,
             q_per_kv: 6,
         };
-        let config = PlanConfig::for_multiprocessors(46);
+        let config = ares_cuda::PlanConfig::for_multiprocessors(46);
         let plan = |rows: u32, pos0: u32| {
             let entries: Vec<u32> = (0..(pos0 + rows).div_ceil(ENTRY_CELLS)).collect();
-            let mut planner = Planner::new(geo, config, rows);
+            let mut planner = ares_cuda::Planner::new(geo, config, rows);
             planner.dense(0, &entries, 0, rows, pos0);
             planner.finish()
         };
@@ -2621,12 +2697,17 @@ mod tests {
         assert!(large.layout().bytes as usize > 2 * small_bytes);
         let mut room = vec![0u8; 2 * small_bytes.next_multiple_of(PLAN_LINE as usize)];
         let mut used = 0;
-        assert_eq!(stage_plan(&mut room, &mut used, &small), Some(0));
+        assert_eq!(stage_plan::<Cuda>(&mut room, &mut used, &small), Some(0));
         assert_eq!(used, small_bytes);
         let before = room.clone();
-        assert_eq!(stage_plan(&mut room, &mut used, &large), None, "the large plan is refused");
+        assert_eq!(
+            stage_plan::<Cuda>(&mut room, &mut used, &large),
+            None,
+            "the large plan is refused"
+        );
         assert_eq!((used, &room), (small_bytes, &before), "a refused plan leaves the room");
-        let at = stage_plan(&mut room, &mut used, &small).expect("a second small plan fits");
+        let at =
+            stage_plan::<Cuda>(&mut room, &mut used, &small).expect("a second small plan fits");
         assert_eq!(at, small_bytes.next_multiple_of(PLAN_LINE as usize) as u64);
         let mut written = vec![0u8; small_bytes];
         small.write(&mut written);
@@ -2637,7 +2718,7 @@ mod tests {
     /// buffers in front of it, and none reaches into the next.
     #[test]
     fn the_buffers_of_a_scratch_start_on_a_line() {
-        let line = Kernels::ACTIVATION_LINE;
+        let line = ACTIVATION_LINE;
         let sizes = [0, 1, 16, 63, 64, 65, 127, 128, 192, 2200, 17600, 1_126_400, 10_485_760];
         for first in sizes {
             let mut carve = Carve::default();

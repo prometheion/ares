@@ -12,19 +12,17 @@
 //!   more than [`MAX_PERMUTED`]), then the others in any order;
 //! - a value whose schema allows no string is JSON that the schema accepts; a
 //!   value that can only be a string is text up to the closing tag, or one of
-//!   the strings of its `enum` or `const`; a value that may be a string or
-//!   something else is text up to the closing tag;
+//!   the strings of its `enum` or `const`, and follows the `pattern`,
+//!   `format`, `minLength` and `maxLength` of its schema (`crate::strings`);
+//!   a value that may be a string or something else is text up to the closing
+//!   tag;
 //! - a call may be followed by white space and, when several calls are
 //!   allowed, by another call; then the reply ends.
-//!
-//! A string is written as it is, so the schema's `pattern`, `minLength`,
-//! `maxLength` and `format` of a string are not enforced.
 
-use ares_api::ToolFormat;
-use serde_json::{Map, Value, json};
+use ares_api::{Json, ToolFormat};
 
-use crate::Error;
 use crate::schema::with_options;
+use crate::{Error, strings};
 
 /// Up to this many required arguments are accepted in any order; more are
 /// accepted in the order of the schema (llama.cpp's limit).
@@ -38,7 +36,7 @@ const SPACE: &str = r"/ |\n{1,2}[ \t]{0,20}/";
 pub struct Callable<'a> {
     pub name: &'a str,
     /// The JSON schema of the arguments (`parameters`), if the tool has one.
-    pub parameters: Option<&'a Value>,
+    pub parameters: Option<&'a Json>,
 }
 
 /// What a reply that calls tools may be.
@@ -69,7 +67,7 @@ impl ValueTypes {
 
     /// The kinds the property `key` of the schema `parameters` allows; every
     /// kind for a property the schema does not describe.
-    pub fn of(parameters: Option<&Value>, key: &str) -> Self {
+    pub fn of(parameters: Option<&Json>, key: &str) -> Self {
         let Some(root) = parameters else { return Self(Self::ALL) };
         match property(root, key) {
             Some(schema) => Self::of_schema(schema, root),
@@ -81,7 +79,7 @@ impl ValueTypes {
     /// that contradicts itself allows no kind and no value; it is read as
     /// one that says nothing, so that the grammar and the reader of the reply
     /// agree on how its value is written.
-    fn of_schema(schema: &Value, root: &Value) -> Self {
+    fn of_schema(schema: &Json, root: &Json) -> Self {
         match types(schema, root, 0) {
             0 => Self(Self::ALL),
             kinds => Self(kinds),
@@ -99,30 +97,30 @@ impl ValueTypes {
     }
 
     /// Whether `value` is of one of the kinds.
-    pub fn allows(self, value: &Value) -> bool {
+    pub fn allows(self, value: &Json) -> bool {
         self.0 & kind(value) != 0
     }
 }
 
-fn kind(value: &Value) -> u8 {
+fn kind(value: &Json) -> u8 {
     match value {
-        Value::String(_) => ValueTypes::STRING,
-        Value::Number(_) => ValueTypes::NUMBER,
-        Value::Bool(_) => ValueTypes::BOOLEAN,
-        Value::Null => ValueTypes::NULL,
-        Value::Object(_) => ValueTypes::OBJECT,
-        Value::Array(_) => ValueTypes::ARRAY,
+        Json::String(_) => ValueTypes::STRING,
+        Json::Int(_) | Json::Uint(_) | Json::Float(_) => ValueTypes::NUMBER,
+        Json::Bool(_) => ValueTypes::BOOLEAN,
+        Json::Null => ValueTypes::NULL,
+        Json::Object(_) => ValueTypes::OBJECT,
+        Json::Array(_) => ValueTypes::ARRAY,
     }
 }
 
 /// The schema of the property `key`.
-fn property<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+fn property<'a>(root: &'a Json, key: &str) -> Option<&'a Json> {
     resolve(root, root, 0)?.get("properties")?.get(key)
 }
 
 /// `schema` with a chain of local `$ref` followed.
-fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<&'a Value> {
-    match schema.get("$ref").and_then(Value::as_str) {
+fn resolve<'a>(schema: &'a Json, root: &'a Json, depth: u8) -> Option<&'a Json> {
+    match schema.get("$ref").and_then(Json::as_str) {
         Some(_) if depth > 16 => None,
         Some(reference) => {
             let target = root.pointer(reference.strip_prefix('#')?)?;
@@ -136,8 +134,11 @@ fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<&'a Valu
 /// `const`, `enum`, `type`, a `$ref`, the union of `anyOf` and `oneOf` and the
 /// intersection of `allOf`. A schema that says none of it allows every kind; a
 /// reference that cannot be followed allows none.
-fn types(schema: &Value, root: &Value, depth: u8) -> u8 {
-    let Value::Object(members) = schema else { return ValueTypes::ALL };
+fn types(schema: &Json, root: &Json, depth: u8) -> u8 {
+    if !matches!(schema, Json::Object(_)) {
+        return ValueTypes::ALL;
+    }
+    let members = schema;
     if depth > 16 {
         return 0;
     }
@@ -145,10 +146,10 @@ fn types(schema: &Value, root: &Value, depth: u8) -> u8 {
     if let Some(value) = members.get("const") {
         allowed &= kind(value);
     }
-    if let Some(Value::Array(values)) = members.get("enum") {
+    if let Some(Json::Array(values)) = members.get("enum") {
         allowed &= values.iter().fold(0, |all, value| all | kind(value));
     }
-    let named = |name: &Value| match name.as_str() {
+    let named = |name: &Json| match name.as_str() {
         Some("string") => ValueTypes::STRING,
         Some("number" | "integer") => ValueTypes::NUMBER,
         Some("boolean") => ValueTypes::BOOLEAN,
@@ -158,43 +159,43 @@ fn types(schema: &Value, root: &Value, depth: u8) -> u8 {
         _ => 0,
     };
     match members.get("type") {
-        Some(Value::Array(names)) => allowed &= names.iter().fold(0, |all, n| all | named(n)),
+        Some(Json::Array(names)) => allowed &= names.iter().fold(0, |all, n| all | named(n)),
         Some(name) => allowed &= named(name),
         None => {}
     }
-    if let Some(reference) = members.get("$ref").and_then(Value::as_str) {
+    if let Some(reference) = members.get("$ref").and_then(Json::as_str) {
         allowed &= reference
             .strip_prefix('#')
             .and_then(|pointer| root.pointer(pointer))
             .map_or(0, |target| types(target, root, depth + 1));
     }
     for union in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(children)) = members.get(union) {
+        if let Some(Json::Array(children)) = members.get(union) {
             allowed &= children.iter().fold(0, |all, c| all | types(c, root, depth + 1));
         }
     }
-    if let Some(Value::Array(children)) = members.get("allOf") {
+    if let Some(Json::Array(children)) = members.get("allOf") {
         allowed &= children.iter().fold(ValueTypes::ALL, |all, c| all & types(c, root, depth + 1));
     }
     allowed
 }
 
 /// The strings a string-only schema is limited to by `enum` or `const`.
-fn choices(schema: &Value, root: &Value) -> Option<Vec<String>> {
+fn choices(schema: &Json, root: &Json) -> Option<Vec<String>> {
     let schema = resolve(schema, root, 0)?;
-    let strings = |values: &[Value]| -> Option<Vec<String>> {
+    let strings = |values: &[Json]| -> Option<Vec<String>> {
         values.iter().map(|v| v.as_str().map(str::to_owned)).collect()
     };
     match (schema.get("const"), schema.get("enum")) {
         (Some(value), _) => strings(std::slice::from_ref(value)),
-        (None, Some(Value::Array(values))) => strings(values),
+        (None, Some(Json::Array(values))) => strings(values),
         _ => None,
     }
 }
 
 /// A string literal of the grammar.
 fn literal(text: &str) -> String {
-    Value::String(text.to_owned()).to_string()
+    serde_json::to_string(text).expect("a string is JSON")
 }
 
 impl CallRule<'_> {
@@ -257,15 +258,14 @@ impl CallRule<'_> {
         uses_text: &mut bool,
     ) -> Result<String, Error> {
         let format = self.format;
-        let root = tool.parameters.unwrap_or(&Value::Null);
+        let root = tool.parameters.unwrap_or(&Json::Null);
         let object = resolve(root, root, 0);
-        let empty = Map::new();
         let properties =
-            object.and_then(|o| o.get("properties")).and_then(Value::as_object).unwrap_or(&empty);
+            object.and_then(|o| o.get("properties")).and_then(Json::as_object).unwrap_or(&[]);
         let is_required = |key: &str| {
             object
                 .and_then(|o| o.get("required"))
-                .and_then(Value::as_array)
+                .and_then(Json::as_array)
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(key)))
         };
         let (mut required, mut optional) = (Vec::new(), Vec::new());
@@ -292,6 +292,23 @@ impl CallRule<'_> {
                 }
                 let closed = |s: &String| literal(&format!("{s}{}", format.param_close));
                 format!("({})", strings.iter().map(closed).collect::<Vec<_>>().join(" | "))
+            } else if let Some(held) = kinds
+                .only_string()
+                .then(|| resolve(schema, root, 0))
+                .flatten()
+                .map(strings::rules)
+                .transpose()?
+                .flatten()
+            {
+                // A string with rules: their lexeme, which ends at the first
+                // closing tag as the text of any string does.
+                let close = &format.param_close;
+                rules.push(format!(
+                    "s{index}_{at}[suffix={}]: {held} & {}",
+                    literal(close),
+                    strings::before(close)
+                ));
+                format!("s{index}_{at}")
             } else {
                 *uses_text = true;
                 "text".to_owned()
@@ -333,29 +350,35 @@ impl CallRule<'_> {
 /// The schema of one argument as the engine reads it inside a grammar: with
 /// the definitions of the tool's schema, which its references point into, and
 /// with the options every schema of a request is read with.
-fn embedded(schema: &Value, root: &Value) -> Result<Value, Error> {
+fn embedded(schema: &Json, root: &Json) -> Result<String, Error> {
     let mut schema = schema.clone();
-    if let Value::Object(members) = &mut schema {
+    if matches!(schema, Json::Object(_)) {
         for definitions in ["$defs", "definitions"] {
             if let Some(shared) = root.get(definitions)
-                && !members.contains_key(definitions)
+                && schema.get(definitions).is_none()
             {
-                members.insert(definitions.to_owned(), shared.clone());
+                schema.insert(definitions, shared.clone());
             }
         }
-    } else if schema == Value::Bool(true) {
-        schema = json!({});
+    } else if schema == Json::Bool(true) {
+        schema = Json::Object(Vec::new());
     }
-    with_options(schema)
+    Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
+    fn value(json: serde_json::Value) -> Json {
+        serde_json::from_value(json).unwrap()
+    }
+
     #[test]
     fn the_kinds_of_a_value_follow_the_schema() {
-        let schema = json!({
+        let schema = value(json!({
             "type": "object",
             "properties": {
                 "s": {"type": "string"},
@@ -369,21 +392,21 @@ mod tests {
                 "both": {"allOf": [{"type": ["string", "number"]}, {"type": "number"}]},
             },
             "$defs": {"count": {"type": "number"}},
-        });
+        }));
         let of = |key| ValueTypes::of(Some(&schema), key);
         assert!(of("s").only_string());
         assert!(!of("n").has_string());
         assert!(of("either").has_string() && !of("either").only_string());
-        assert!(of("either").allows(&Value::Null) && !of("either").allows(&json!(1)));
+        assert!(of("either").allows(&Json::Null) && !of("either").allows(&Json::Int(1)));
         assert!(of("choice").only_string());
-        assert!(of("mixed").has_string() && of("mixed").allows(&json!(1)));
-        assert!(!of("ref").has_string() && of("ref").allows(&json!(1.5)));
+        assert!(of("mixed").has_string() && of("mixed").allows(&Json::Int(1)));
+        assert!(!of("ref").has_string() && of("ref").allows(&Json::Float(1.5)));
         assert_eq!(of("any"), ValueTypes(ValueTypes::ALL));
         assert_eq!(of("not there"), ValueTypes(ValueTypes::ALL));
-        assert!(of("union").allows(&json!(true)) && of("union").allows(&json!([])));
-        assert!(!of("both").has_string() && of("both").allows(&json!(2)));
+        assert!(of("union").allows(&Json::Bool(true)) && of("union").allows(&Json::Array(vec![])));
+        assert!(!of("both").has_string() && of("both").allows(&Json::Uint(u64::MAX)));
         // A schema that allows nothing is read as one that says nothing.
-        let never = json!({"properties": {"x": {"type": "string", "enum": [1]}}});
+        let never = value(json!({"properties": {"x": {"type": "string", "enum": [1]}}}));
         assert_eq!(ValueTypes::of(Some(&never), "x"), ValueTypes(ValueTypes::ALL));
         assert_eq!(ValueTypes::of(None, "s"), ValueTypes(ValueTypes::ALL));
     }

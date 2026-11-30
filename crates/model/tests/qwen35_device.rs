@@ -1,18 +1,20 @@
 //! The device implementation of `qwen35` on one GPU against the CPU reference
 //! and against what llama.cpp computed, on the real Qwen3.5-0.8B.
 //!
-//! Needs `ARES_TEST_CUDA=1`, `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
+//! Needs `ARES_TEST_CUDA=1` (on CUDA) or `ARES_TEST_VULKAN=1` (on Vulkan, with the switches
+//! of `ares_vulkan::test_devices`), `ARES_TEST_QWEN35_0_8B` (the 0.8B file) and
 //! `ARES_TEST_QWEN35_CAPTURE` (the capture directory of `tools/capture`), and
 //! says so when it skips. `ARES_TEST_DEVICE` picks the GPU (default 0). Lines
-//! that start with `ERR` or `RES` are the measurements.
+//! that start with `ERR` or `RES` are the measurements; they name the backend.
 
 use std::path::Path;
 
 use ares_cuda::{CacheFormat, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_gpu::{Gpu, GpuDevice};
+use ares_model::qwen35::device::{Harness, Layouts, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
-use common::gpu::gpu;
+use common::gpu::{gpu, vulkan};
 use common::helpers::{argmax, argmax_lead, env_path, read_f32, rel_l2, rel_max};
 
 mod common;
@@ -39,11 +41,21 @@ fn direct(n: usize, pos0: usize) -> [Segment; 1] {
 /// the reference has there: the error of one block's kernels.
 #[test]
 fn every_block_of_the_0_8b_matches_the_reference() {
-    let (Some(device), Some(path), Some(capture)) =
-        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    let (Some(path), Some(capture)) =
+        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
     else {
         return;
     };
+    if let Some(device) = gpu() {
+        every_block_on(device, &path, &capture);
+    }
+    if let Some(device) = vulkan() {
+        every_block_on(device, &path, &capture);
+    }
+}
+
+fn every_block_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
+    let backend = D::Gpu::NAME;
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -112,7 +124,7 @@ fn every_block_of_the_0_8b_matches_the_reference() {
                     );
                 }
                 eprintln!(
-                    "ERR block {language} n={n} {precision:?} kv {kv:?} recurrent {worst_r:.2e} attention {worst_a:.2e} state {worst_state:.2e}"
+                    "ERR {backend} block {language} n={n} {precision:?} kv {kv:?} recurrent {worst_r:.2e} attention {worst_a:.2e} state {worst_state:.2e}"
                 );
                 // An attention block also carries the f16 operands of its
                 // tensor-core kernel and, with q8, the format of K and V.
@@ -133,8 +145,8 @@ fn every_block_of_the_0_8b_matches_the_reference() {
 
 /// Feeds `tokens` from position `pos0` in steps of `chunk` rows and returns
 /// the arg-max of every row's logits and the logits of the last row.
-fn feed(
-    harness: &mut Harness,
+fn feed<B: Gpu>(
+    harness: &mut Harness<B>,
     tokens: &[u32],
     pos0: usize,
     chunk: usize,
@@ -168,11 +180,20 @@ fn feed(
 /// 40 greedy tokens.
 #[test]
 fn the_forward_pass_agrees_with_the_reference_and_llama_cpp() {
-    let (Some(device), Some(path), Some(capture)) =
-        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    let (Some(path), Some(capture)) =
+        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
     else {
         return;
     };
+    if let Some(device) = gpu() {
+        forward_pass_on(device, &path, &capture);
+    }
+    if let Some(device) = vulkan() {
+        forward_pass_on(device, &path, &capture);
+    }
+}
+
+fn forward_pass_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -219,7 +240,8 @@ fn the_forward_pass_agrees_with_the_reference_and_llama_cpp() {
                     .filter(|(p, r)| **p != r.0)
                     .map(|(_, r)| r.1)
                     .fold(0.0f32, f32::max);
-                let tag = format!("{language} {precision:?} state {state_format:?}");
+                let tag =
+                    format!("{} {language} {precision:?} state {state_format:?}", D::Gpu::NAME);
                 eprintln!(
                     "RES top1 {tag}: {agree_ref}/{n} with the reference (widest missed margin {widest_miss:.3}), {agree_llama}/{n} with llama.cpp; reference with llama.cpp {}/{n}",
                     ref_rows.iter().zip(&llama_picks).filter(|(r, l)| r.0 == **l).count()
@@ -264,15 +286,88 @@ fn the_forward_pass_agrees_with_the_reference_and_llama_cpp() {
     }
 }
 
-/// A draft window whose rows are partly rejected, then its commit: the
-/// sequence goes on as if only the accepted rows had ever run.
+/// Steps of few rows run their blocks as CUDA graphs, recorded again at every step: the
+/// logits are those of the same steps launched kernel by kernel, bit for bit, through decode
+/// steps, draft windows with their commits and a wide step between them.
 #[test]
-fn a_draft_window_and_its_commit_equal_the_direct_steps() {
+fn steps_in_graphs_give_the_bits_of_their_launches() {
     let (Some(device), Some(path), Some(capture)) =
         (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
     else {
         return;
     };
+    let gguf = Gguf::open(path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let ids = read_ids(&capture.join("english/base/prompt.tokens"));
+    let prompt = 60usize;
+    // The layouts fixed: measured at each load, they may differ between the two harnesses.
+    for (precision, layouts) in [
+        (Precision::Fast, Layouts::File),
+        (Precision::Fast, Layouts::Device),
+        (Precision::Exact, Layouts::File),
+    ] {
+        let opts = Options { layouts, ..options(precision) };
+        let run = |graphs: bool| {
+            let mut harness = Harness::open(device, &c, &w, &opts, 1, 512).unwrap();
+            harness.set_graphs(graphs);
+            let bits = |logits: Vec<f32>| logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let mut out = Vec::new();
+            // A prompt in steps of 40 and 20 rows: the first launches, the second is few.
+            let (_, last) = feed(&mut harness, &ids[..prompt], 0, 40, false);
+            out.push(bits(last));
+            for i in 0..6 {
+                let logits = harness.step(&direct(1, prompt + i), &[ids[prompt + i]], &[0]);
+                out.push(bits(logits.unwrap()));
+            }
+            let at = prompt + 6;
+            let mut tokens: Vec<u32> = ids[at..at + 3].to_vec();
+            tokens.extend([11u32, 12, 13]);
+            let window = [Segment { row0: 0, n_rows: 6, slot: 0, pos0: at as i32, direct: false }];
+            out.push(bits(harness.step(&window, &tokens, &[0, 1, 2, 3, 4, 5]).unwrap()));
+            harness.commit(&[3]).unwrap();
+            for i in 0..4 {
+                let p = at + 3 + i;
+                out.push(bits(harness.step(&direct(1, p), &[ids[p]], &[0]).unwrap()));
+            }
+            // Sixteen rows, the most a graph takes, and seventeen, which launch.
+            let (_, last) = feed(&mut harness, &ids[at + 7..at + 40], at + 7, 16, false);
+            out.push(bits(last));
+            (out, harness.part().graph_counts())
+        };
+        let (launched, none) = run(false);
+        let (graphed, counts) = run(true);
+        assert_eq!(none.pieces, 0);
+        assert!(counts.pieces > 0 && counts.instantiated < counts.pieces, "{counts:?}");
+        eprintln!("RES graphs {precision:?} {layouts:?}: {counts:?}");
+        assert_eq!(launched.len(), graphed.len());
+        for (i, (a, b)) in launched.iter().zip(&graphed).enumerate() {
+            assert!(
+                a == b,
+                "{precision:?} {layouts:?}: step {i} differs between launches and graphs"
+            );
+        }
+    }
+}
+
+/// A draft window whose rows are partly rejected, then its commit: the
+/// sequence goes on as if only the accepted rows had ever run.
+#[test]
+fn a_draft_window_and_its_commit_equal_the_direct_steps() {
+    let (Some(path), Some(capture)) =
+        (env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    else {
+        return;
+    };
+    if let Some(device) = gpu() {
+        draft_window_on(device, &path, &capture);
+    }
+    if let Some(device) = vulkan() {
+        draft_window_on(device, &path, &capture);
+    }
+}
+
+fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -319,7 +414,8 @@ fn a_draft_window_and_its_commit_equal_the_direct_steps() {
                 worst_state.max(rel_max(&conv_b, &conv_a)).max(rel_max(&delta_b, &delta_a));
         }
         eprintln!(
-            "ERR drafts {precision:?}: logits {worst:.2e}, state {worst_state:.2e} from the direct run"
+            "ERR {} drafts {precision:?}: logits {worst:.2e}, state {worst_state:.2e} from the direct run",
+            D::Gpu::NAME
         );
         let limit = match precision {
             Precision::Fast => 5e-2,

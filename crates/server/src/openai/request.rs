@@ -13,7 +13,7 @@
 
 use ares_api::{
     BiasKey, GenerateRequest, Image, Json, LogitBias, LogprobRequest, Message, Prompt, RequestId,
-    Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX,
+    Role, SamplerKind, Sampling, TOP_LOGPROBS_MAX, ToolCall,
 };
 
 use crate::chat_body::cache_control;
@@ -195,6 +195,7 @@ const SERVED: &[&str] = &[
     "repeat_last_n",
     "typical_p",
     "typical",
+    "typ_p",
     "top_n_sigma",
     "xtc_probability",
     "xtc_threshold",
@@ -210,6 +211,7 @@ const SERVED: &[&str] = &[
     "dry_sequence_breakers",
     "logit_bias",
     "ignore_eos",
+    "repeat_run_tokens",
     "samplers",
     "logprobs",
     "top_logprobs",
@@ -325,7 +327,7 @@ pub(crate) fn from_json(
         .ok_or_else(|| ApiError::invalid_param("model", "model is required"))?
         .to_owned();
 
-    let prompt = match endpoint {
+    let mut prompt = match endpoint {
         Endpoint::Chat => chat_prompt(&fields)?,
         Endpoint::Completions => text_prompt(&fields)?,
     };
@@ -342,9 +344,17 @@ pub(crate) fn from_json(
         Endpoint::Chat => (reasoning::asked(&fields)?, tools::asked(&fields)?),
         Endpoint::Completions => (Asked::default(), tools::Asked::default()),
     };
+    // Every tool of the request is in the prompt, whatever the rule of the
+    // reply makes of it.
+    if let Prompt::Chat { tools: offered, .. } = &mut prompt {
+        offered.clone_from(tools.offered());
+    }
     let sampling = Sampling {
         reasoning_budget_tokens: reasoning.budget,
         reasoning_budget_message: reasoning.budget_message.clone(),
+        reasoning_loop_tokens: reasoning.loop_tokens,
+        reasoning_loop_period: reasoning.loop_period,
+        reasoning_loop_passages: reasoning.loop_passages,
         ..sampling
     };
     let request = GenerateRequest {
@@ -561,7 +571,7 @@ pub(crate) struct Fields<'a>(pub(crate) &'a [(String, Json)]);
 
 impl<'a> Fields<'a> {
     pub(crate) fn get(&self, name: &str) -> Option<&'a Json> {
-        self.0.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v).filter(|v| !v.is_null())
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v).filter(|v| !v.is_null())
     }
 
     pub(crate) fn string(&self, name: &str) -> Result<Option<&'a str>, ApiError> {
@@ -605,7 +615,7 @@ impl<'a> Fields<'a> {
 
     /// An `f32` parameter. Values that do not fit become infinite and are then
     /// refused by `Sampling::validate`, which names the field.
-    fn f32(&self, name: &str) -> Result<Option<f32>, ApiError> {
+    pub(crate) fn f32(&self, name: &str) -> Result<Option<f32>, ApiError> {
         Ok(self.float(name)?.map(|v| v as f32))
     }
 
@@ -641,7 +651,7 @@ impl<'a> Fields<'a> {
     }
 
     /// A whole number of at least 0.
-    fn uint(&self, name: &str) -> Result<Option<u32>, ApiError> {
+    pub(crate) fn uint(&self, name: &str) -> Result<Option<u32>, ApiError> {
         match self.int(name)? {
             None => Ok(None),
             Some(n) => u32::try_from(n).map(Some).map_err(|_| {
@@ -700,7 +710,7 @@ fn sampling(fields: &Fields<'_>) -> Result<Sampling, ApiError> {
         frequency_penalty: fields.f32("frequency_penalty")?,
         repeat_penalty: fields.f32_alias(&["repeat_penalty", "repetition_penalty"])?,
         repeat_last_n: fields.window("repeat_last_n")?,
-        typical_p: fields.f32_alias(&["typical_p", "typical"])?,
+        typical_p: fields.f32_alias(&["typical_p", "typical", "typ_p"])?,
         top_n_sigma: fields.f32("top_n_sigma")?,
         xtc_probability: fields.f32("xtc_probability")?,
         xtc_threshold: fields.f32("xtc_threshold")?,
@@ -731,6 +741,10 @@ fn sampling(fields: &Fields<'_>) -> Result<Sampling, ApiError> {
         // Read with the rest of thinking (`reasoning::asked`).
         reasoning_budget_tokens: None,
         reasoning_budget_message: None,
+        reasoning_loop_tokens: None,
+        reasoning_loop_period: None,
+        reasoning_loop_passages: None,
+        repeat_run_tokens: fields.uint("repeat_run_tokens")?,
         samplers: samplers(fields)?,
         logprobs: None,
         seed: seed(fields)?,
@@ -896,6 +910,11 @@ fn max_tokens(fields: &Fields<'_>, endpoint: Endpoint) -> Result<Option<u32>, Ap
     match fields.alias(names, Fields::int)? {
         // llama.cpp clients write "no limit" as -1.
         Some((_, n)) if n < 0 => Ok(None),
+        // llama.cpp's `n_predict: 0`: the prompt is read and no token is
+        // written (its web UI sends it to fill the prompt cache for the next
+        // turn). The route answers it (`openai::respond`). The names OpenAI's
+        // clients use do not mean that.
+        Some(("n_predict", 0)) => Ok(Some(0)),
         Some((name, 0)) => Err(ApiError::invalid_param(name, format!("{name} must be at least 1"))),
         Some((_, n)) => Ok(Some(u32::try_from(n).unwrap_or(u32::MAX))),
         None => Ok(None),
@@ -943,14 +962,9 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
     }
     let messages =
         raw.iter().enumerate().map(|(i, m)| message(i, m)).collect::<Result<Vec<_>, _>>()?;
-
-    let tools = match fields.get("tools") {
-        None => None,
-        Some(Json::Array(tools)) => Some(tools.clone()),
-        Some(other) => return Err(wrong_type("tools", "an array", other)),
-    };
     let continue_final = continues(fields, &messages)?;
-    Ok(Prompt::Chat { messages, tools, variables: Vec::new(), continue_final })
+    // The tools are read with `tool_choice` (`tools::asked`).
+    Ok(Prompt::Chat { messages, tools: Vec::new(), variables: Vec::new(), continue_final })
 }
 
 /// Whether the reply continues the last message of the conversation: when it
@@ -961,7 +975,7 @@ fn chat_prompt(fields: &Fields<'_>) -> Result<Prompt, ApiError> {
 /// what follows calls are their results.
 fn continues(fields: &Fields<'_>, messages: &[Message]) -> Result<bool, ApiError> {
     let last = messages.last().filter(|message| message.role == Role::Assistant);
-    let calls = last.is_some_and(|message| message.tool_calls.is_some());
+    let calls = last.is_some_and(|message| !message.tool_calls.is_empty());
     let continues = match (
         fields.bool("continue_final_message")?,
         fields.bool("add_generation_prompt")?,
@@ -1151,13 +1165,12 @@ fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
         }
     };
     let tool_calls = match fields.get("tool_calls") {
-        None => None,
-        Some(Json::Array(calls)) => {
-            for (j, call) in calls.iter().enumerate() {
-                tool_call(&format!("{}[{j}]", at("tool_calls")), call)?;
-            }
-            Some(calls.clone())
-        }
+        None => Vec::new(),
+        Some(Json::Array(calls)) => calls
+            .iter()
+            .enumerate()
+            .map(|(j, call)| tool_call(&format!("{}[{j}]", at("tool_calls")), call))
+            .collect::<Result<_, _>>()?,
         Some(other) => {
             return Err(ApiError::invalid_param(
                 at("tool_calls"),
@@ -1197,11 +1210,12 @@ fn message(index: usize, value: &Json) -> Result<Message, ApiError> {
     })
 }
 
-/// Checks a call of an assistant message: `{"id", "type": "function",
+/// Reads a call of an assistant message: `{"id", "type": "function",
 /// "function": {"name", "arguments"}}`, the arguments an object as JSON text
-/// (OpenAI's form) or as it is. `index` (its place in a stream's deltas) and
-/// a cache marker may come with it and change nothing.
-fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
+/// (OpenAI's form) or as it is, and none or empty text for `{}`. `index` (its
+/// place in a stream's deltas) and a cache marker may come with it and change
+/// nothing.
+fn tool_call(at: &str, call: &Json) -> Result<ToolCall, ApiError> {
     let refuse = |message: String| Err(ApiError::invalid_param(at, message));
     let Json::Object(members) = call else {
         return refuse(format!("{at} must be an object, got {}", call.kind()));
@@ -1220,9 +1234,11 @@ fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
         }
         Some(other) => return refuse(format!("{at}.type must be a string, got {}", other.kind())),
     }
-    if !matches!(fields.get("id"), None | Some(Json::String(_))) {
-        return refuse(format!("{at}.id must be a string"));
-    }
+    let id = match fields.get("id") {
+        None => None,
+        Some(Json::String(id)) => Some(id.clone()),
+        Some(_) => return refuse(format!("{at}.id must be a string")),
+    };
     if !matches!(fields.get("index"), None | Some(Json::Int(_) | Json::Uint(_))) {
         return refuse(format!("{at}.index must be a whole number"));
     }
@@ -1230,61 +1246,79 @@ fn tool_call(at: &str, call: &Json) -> Result<(), ApiError> {
         return refuse(format!("{at}.function must be an object"));
     };
     only(&format!("{at}.function"), at, inner, &["name", "arguments"], unread)?;
-    if !matches!(function.get("name"), Some(Json::String(name)) if !name.is_empty()) {
-        return refuse(format!("{at}.function.name must be a string that is not empty"));
-    }
-    let object = match function.get("arguments") {
-        None | Some(Json::Null | Json::Object(_)) => true,
-        Some(Json::String(text)) if text.trim().is_empty() => true,
-        Some(Json::String(text)) => {
-            matches!(serde_json::from_str::<Json>(text), Ok(Json::Object(_)))
-        }
-        Some(_) => false,
+    let name = match function.get("name") {
+        Some(Json::String(name)) if !name.is_empty() => name.clone(),
+        _ => return refuse(format!("{at}.function.name must be a string that is not empty")),
     };
-    if !object {
+    let arguments = match function.get("arguments") {
+        None | Some(Json::Null) => Json::Object(Vec::new()),
+        Some(Json::String(text)) if text.trim().is_empty() => Json::Object(Vec::new()),
+        Some(Json::String(text)) => serde_json::from_str::<Json>(text).unwrap_or(Json::Null),
+        Some(other) => other.clone(),
+    };
+    if !matches!(arguments, Json::Object(_)) {
         return refuse(format!(
             "{at}.function.arguments must be a JSON object, as text or as it is"
         ));
     }
-    Ok(())
+    Ok(ToolCall { id, name, arguments })
 }
 
 /// Flattens `content` to text and its images. It is a string, a list of
-/// typed parts (`text`, `image_url`), or `null` (an assistant message that
-/// only carries tool calls).
+/// typed parts (`text`, `image_url`, `file`), or `null` (an assistant message
+/// that only carries tool calls).
 ///
-/// The text parts of a message without images are joined as they are. A
-/// message with images is joined as llama-server joins it: a line break between
-/// two text parts, none before or after an image, which stands at its place
-/// in the text.
+/// The text parts of a message without images or files are joined as they are.
+/// A message with images or files is joined as llama-server joins it: a line
+/// break between two text parts, none before or after an image, which stands
+/// at its place in the text. A file is a block of text at its place, with a
+/// blank line between it and the text before and after it
+/// ([`crate::documents`]).
 fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Image>), ApiError> {
     let at = format!("messages[{index}].content");
     match Fields(members).get("content") {
         None => Ok((String::new(), Vec::new())),
         Some(Json::String(text)) => Ok((text.clone(), Vec::new())),
         Some(Json::Array(parts)) => {
-            let has_images = parts
-                .iter()
-                .any(|part| part.get("type").and_then(Json::as_str) == Some("image_url"));
+            let has_images = parts.iter().any(|part| {
+                matches!(part.get("type").and_then(Json::as_str), Some("image_url" | "file"))
+            });
             let mut text = String::new();
             let mut images: Vec<Image> = Vec::new();
             let mut after_image = false;
+            let mut after_file = false;
             for (j, part) in parts.iter().enumerate() {
                 let kind = part.get("type").and_then(Json::as_str);
                 part_members(&format!("{at}[{j}]"), part, kind)?;
                 match (kind, part.get("text").and_then(Json::as_str)) {
                     (Some("text"), Some(piece)) => {
-                        if has_images && !after_image && (!text.is_empty() || !images.is_empty()) {
+                        if after_file {
+                            text.push_str("\n\n");
+                        } else if has_images
+                            && !after_image
+                            && (!text.is_empty() || !images.is_empty())
+                        {
                             text.push('\n');
                         }
                         text.push_str(piece);
                         after_image = false;
+                        after_file = false;
                     }
                     (Some("text"), None) => {
                         return Err(ApiError::invalid_param(
                             format!("{at}[{j}]"),
                             format!("{at}[{j}] is a text part without a 'text' string"),
                         ));
+                    }
+                    (Some("file"), _) => {
+                        let place = format!("{at}[{j}].file");
+                        let document = file_part(&place, part.get("file"))?;
+                        crate::documents::push_block(
+                            &mut text,
+                            &crate::documents::block(&document),
+                        );
+                        after_image = false;
+                        after_file = true;
                     }
                     (Some("image_url"), _) => {
                         let place = format!("{at}[{j}].image_url");
@@ -1308,13 +1342,14 @@ fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Imag
                         };
                         images.push(crate::images::from_url(&place, url)?.at(text.len()));
                         after_image = true;
+                        after_file = false;
                     }
                     (other, _) => {
                         return Err(ApiError::invalid_param(
                             format!("{at}[{j}]"),
                             format!(
                                 "{at}[{j}]: content parts of type '{}' are not supported, \
-                                 only 'text' and 'image_url' parts are",
+                                 only 'text', 'image_url' and 'file' parts are",
                                 other.unwrap_or("(none)")
                             ),
                         ));
@@ -1330,6 +1365,32 @@ fn content(index: usize, members: &[(String, Json)]) -> Result<(String, Vec<Imag
     }
 }
 
+/// The document of a `file` part: OpenAI's `{"filename", "file_data"}`, the
+/// data a data URL or base64. A file kept by the server (`file_id`) is not
+/// there to read.
+fn file_part(at: &str, file: Option<&Json>) -> Result<crate::documents::Document, ApiError> {
+    let Some(Json::Object(members)) = file else {
+        return Err(ApiError::invalid_param(
+            at,
+            format!("{at} must be an object with a 'file_data'"),
+        ));
+    };
+    only(at, at, members, &["filename", "file_data", "file_id"], unread)?;
+    let fields = Fields(members);
+    if fields.get("file_id").is_some() {
+        return Err(ApiError::invalid_param(
+            format!("{at}.file_id"),
+            format!(
+                "{at}.file_id: files are not kept by this server; send the file as 'file_data'"
+            ),
+        ));
+    }
+    let data = fields.string("file_data")?.ok_or_else(|| {
+        ApiError::invalid_param(format!("{at}.file_data"), format!("{at}.file_data is required"))
+    })?;
+    crate::documents::read(at, fields.string("filename")?, data)
+}
+
 /// Refuses a member of a part (of the type `kind`) that the server does not
 /// read; the cache markers are checked and change nothing.
 fn part_members(at: &str, part: &Json, kind: Option<&str>) -> Result<(), ApiError> {
@@ -1337,6 +1398,7 @@ fn part_members(at: &str, part: &Json, kind: Option<&str>) -> Result<(), ApiErro
     let names: &[&str] = match kind {
         Some("text") => &["type", "text", "cache_control", "prompt_cache_breakpoint"],
         Some("image_url") => &["type", "image_url", "cache_control", "prompt_cache_breakpoint"],
+        Some("file") => &["type", "file", "cache_control", "prompt_cache_breakpoint"],
         // Refused by its type.
         _ => return Ok(()),
     };

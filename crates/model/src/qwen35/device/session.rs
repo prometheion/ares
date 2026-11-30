@@ -7,10 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ares_cuda::{Device, ENTRY_CELLS};
+use ares_gpu::{ENTRY_CELLS, GpuDevice};
 use ares_runtime::{
-    Commit, Executor, FREED_PER_RECORD, GpuConfig, GpuExecutor, Model, Pick, RecordWriter, Row,
-    RuntimeError, StepMeta, StepOutput, TableUpdate,
+    Backend, Commit, Executor, FREED_PER_RECORD, GpuConfig, GpuExecutor, GraphCounts, Model, Pick,
+    RecordWriter, Row, RuntimeError, StepMeta, StepOutput, TableUpdate,
 };
 
 use ares_sampler::{LogprobOut, Logprobs, SampleParams};
@@ -76,7 +76,8 @@ pub struct StepTime {
 /// A model on its devices, stepped by hand.
 pub struct Session {
     model: Arc<Qwen35>,
-    exec: GpuExecutor,
+    /// The executor on the devices' backend.
+    exec: Box<dyn Executor>,
     out: StepOutput,
     step: u64,
     table_stride: u32,
@@ -98,13 +99,16 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// Opens `model` on `devices` for `slots` sequences of up to `cells`
     /// positions each, leaving `headroom` bytes of each device unreserved.
-    pub fn start(
+    pub fn start<D: GpuDevice>(
         model: Arc<Qwen35>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
         slots: u32,
         cells: u32,
         headroom: u64,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<Self, RuntimeError>
+    where
+        D::Gpu: Backend,
+    {
         let table_stride = cells.div_ceil(ENTRY_CELLS).max(1);
         let pages = slots * table_stride;
         let layout = model.page_layout(ENTRY_CELLS);
@@ -123,7 +127,7 @@ impl Session {
             // checkpoints.
             checkpoints: 0,
         };
-        let exec = GpuExecutor::start(model.clone(), devices, config)?;
+        let exec = Box::new(GpuExecutor::<D::Gpu>::start(model.clone(), devices, config)?);
         Ok(Self {
             model,
             exec,
@@ -291,6 +295,12 @@ impl Session {
     /// What the last step took.
     pub fn last_time(&self) -> StepTime {
         self.last
+    }
+
+    /// How each device has run pieces of its steps as CUDA graphs so far, as of the last
+    /// step.
+    pub fn graph_counts(&self) -> Vec<GraphCounts> {
+        self.out.devices.iter().map(|d| d.graphs).collect()
     }
 }
 

@@ -204,6 +204,91 @@ fn a_stream_runs_its_work_in_order() {
     }
 }
 
+/// A graph recorded from a stream's launches does what they do when it is launched, as often as
+/// it is launched, and an instance updated from a graph recorded again with other arguments
+/// takes them; one of another shape is refused and leaves the instance as it was.
+#[test]
+fn a_recorded_graph_runs_what_was_recorded() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let kernels = Kernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let n = 1000u32;
+        let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let (dx, dy, dz) = (
+            upload_f32(device, &x),
+            upload_f32(device, &vec![0.0; n as usize]),
+            upload_f32(device, &vec![0.0; n as usize]),
+        );
+        let record = |into: &DeviceBuffer, times: usize| {
+            stream.begin_capture().unwrap();
+            for _ in 0..times {
+                // SAFETY: both buffers hold `n` values on this device.
+                unsafe { kernels.add_f32(&stream, into.ptr(), dx.ptr(), n).unwrap() };
+            }
+            stream.end_capture().unwrap()
+        };
+        let graph = record(&dy, 3);
+        assert_eq!(graph.nodes().unwrap(), 3);
+        // Nothing ran while it was recorded.
+        stream.synchronize().unwrap();
+        assert!(read_f32(&dy, n as usize).iter().all(|v| *v == 0.0));
+        let exec = graph.instantiate().unwrap();
+        exec.upload(&stream).unwrap();
+        exec.launch(&stream).unwrap();
+        exec.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let six: Vec<f32> = x.iter().map(|v| 6.0 * v).collect();
+        assert_eq!(read_f32(&dy, n as usize), six);
+        // The same shape into another buffer: the instance takes the new argument.
+        assert!(exec.update(&record(&dz, 3)).unwrap());
+        exec.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let three: Vec<f32> = x.iter().map(|v| 3.0 * v).collect();
+        assert_eq!(read_f32(&dz, n as usize), three);
+        assert_eq!(read_f32(&dy, n as usize), six);
+        // Another shape is refused; the instance still adds three times into `dz`.
+        assert!(!exec.update(&record(&dy, 2)).unwrap());
+        exec.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let six_z: Vec<f32> = x.iter().map(|v| 6.0 * v).collect();
+        assert_eq!(read_f32(&dz, n as usize), six_z);
+        assert_eq!(read_f32(&dy, n as usize), six);
+
+        // An event recorded inside the graph is recorded by each launch: another stream that
+        // waits for it after the launch runs behind the graph's kernels before it.
+        let other = Stream::new(device, 0).unwrap();
+        let (dw, event) = (upload_f32(device, &vec![0.0; n as usize]), Event::new(device).unwrap());
+        stream.begin_capture().unwrap();
+        // SAFETY: both buffers hold `n` values on this device.
+        unsafe { kernels.add_f32(&stream, dw.ptr(), dx.ptr(), n).unwrap() };
+        event.record_in_graph(&stream).unwrap();
+        // SAFETY: as above.
+        unsafe { kernels.add_f32(&stream, dw.ptr(), dx.ptr(), n).unwrap() };
+        let graph = stream.end_capture().unwrap();
+        assert_eq!(graph.nodes().unwrap(), 3);
+        let exec = graph.instantiate().unwrap();
+        for launch in 1..=2 {
+            exec.launch(&stream).unwrap();
+            other.wait_event(&event).unwrap();
+            // SAFETY: as above; `dz` holds `n` values: it takes `dw` as the first add left it.
+            unsafe { kernels.add_f32(&other, dz.ptr(), dw.ptr(), n).unwrap() };
+            other.synchronize().unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(
+                read_f32(&dw, n as usize),
+                x.iter().map(|v| 2.0 * launch as f32 * v).collect::<Vec<_>>()
+            );
+        }
+        // `dz` had six times `x`, then took `dw` after the first add of each launch (1x, then
+        // 3x) or after more of it: at least 10 times `x`, at most 12.
+        let z = read_f32(&dz, n as usize);
+        for (got, v) in z.iter().zip(&x) {
+            assert!(*got >= 10.0 * v && *got <= 12.0 * v, "{got} for {v}");
+        }
+    }
+}
+
 #[test]
 fn add_and_rms_norm_match_the_cpu() {
     let Some(gpus) = gpus() else { return };

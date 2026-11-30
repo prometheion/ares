@@ -50,9 +50,10 @@ use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
     ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnItem, AttnRow, AttnShape,
     CacheFormat, CommitSet, Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event,
-    ExpertKernels, ExpertRowKernels, KeptRows, Kernels, KeyFormat, LayerKernels, ListHandOver,
-    MAX_BATCH, MixerMatrix, OutputGate, PinnedBuffer, Plan, Planner, Precision, Q4Kernels,
-    ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord, Stream, WeightLayout,
+    ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels,
+    KeyFormat, LayerKernels, ListHandOver, MAX_BATCH, MixerMatrix, OutputGate, PinnedBuffer, Plan,
+    Planner, Precision, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule, StateFormat,
+    StepRecord, Stream, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -86,7 +87,7 @@ use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
 use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::Weights;
+use crate::qwen4exp::weights::{Moe, Weights};
 
 pub use crate::blocks::PAGE_ENTRY;
 
@@ -94,6 +95,11 @@ pub use crate::blocks::mtp::MTP_KV;
 
 /// The most pieces a row's device-made list is cut into.
 const MAX_PIECES: u32 = 16;
+
+/// How many of a layer's experts in the file the measurement of the expert kernels times
+/// ([`Part::measure_experts`]): they are read from the file once, 12 to 35 MB for
+/// Flash-Next's files.
+const SAMPLED_EXPERTS: usize = 8;
 
 /// The rows of a step whose block scores one launch holds: a step past the
 /// dense limit scores and selects its rows this many at a time.
@@ -172,6 +178,11 @@ pub struct Options {
     /// The buffers of the CPU's share are sized for passes of up to [`Options::cpu_rows`] rows
     /// too.
     pub pass_rows: u32,
+    /// Bytes the drafters take on the device with the output head beside the model: the MTP
+    /// block, whose experts stay resident there, and a DFlash drafter. A split by layers counts
+    /// them on the device that takes the head, so that every device's share of its layers'
+    /// experts in VRAM is what the split balances.
+    pub drafter_bytes: u64,
 }
 
 impl Default for Options {
@@ -197,6 +208,7 @@ impl Default for Options {
             head_order: None,
             cpu_rows: wide::CPU_ROWS,
             pass_rows: 0,
+            drafter_bytes: 0,
         }
     }
 }
@@ -646,6 +658,7 @@ impl Part {
         )?;
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
+        let moes: Vec<&Moe<'_>> = layers.clone().map(|l| &weights.layers[l].moe).collect();
         let mut part =
             Self::assemble(c, opts, index, role, head, f, w, device, ledger, starts, "qwen4exp")?;
         if let Some(order) = order {
@@ -658,7 +671,54 @@ impl Part {
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
             part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts.count)?);
         }
+        part.measure_experts(&moes);
         Ok(part)
+    }
+
+    /// The shapes of the routed experts of the part's layers, each once.
+    fn expert_shapes(&self) -> Vec<ExpertShape> {
+        let mut shapes: Vec<ExpertShape> = Vec::new();
+        for layer in &self.w.layers {
+            if !shapes.contains(&layer.moe.shape) {
+                shapes.push(layer.moe.shape);
+            }
+        }
+        shapes
+    }
+
+    /// Measures which of the experts' decode kernels the device runs for each shape of the
+    /// part's layers (`ExpertKernels::measure`: once per device and shape in the process,
+    /// before the slots are filled), on the first [`SAMPLED_EXPERTS`] experts of the first of
+    /// its layers in the file; `moes` are the layers' experts in the file, in the part's order.
+    /// A probe that fails, as one that finds no memory, leaves the kernels that run
+    /// unmeasured, and the report says so.
+    pub(super) fn measure_experts(&self, moes: &[&Moe<'_>]) {
+        for shape in self.expert_shapes() {
+            let samples: Vec<ExpertSample<'_>> = self
+                .w
+                .layers
+                .iter()
+                .zip(moes)
+                .find(|(layer, _)| layer.moe.shape == shape)
+                .map(|(_, moe)| {
+                    (0..moe.gate.n_expert().min(SAMPLED_EXPERTS))
+                        .map(|e| ExpertSample {
+                            gate: moe.gate.expert(e).bytes(),
+                            up: moe.up.expert(e).bytes(),
+                            down: moe.down.expert(e).bytes(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if self.experts.measure(&shape, &samples).is_err() {
+                self.experts.keep_choice(&shape, ExpertChoice::DEFAULT);
+            }
+        }
+    }
+
+    /// What `Part::measure_experts` chose, per shape.
+    pub fn expert_choices(&self) -> Vec<(ExpertShape, ExpertChoice)> {
+        self.expert_shapes().into_iter().map(|s| (s, self.experts.choice(&s))).collect()
     }
 
     /// The part around its weights `w` and its frame `f`: reserves (under

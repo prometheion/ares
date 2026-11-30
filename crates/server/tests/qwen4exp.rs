@@ -141,6 +141,26 @@ fn a_drafter_that_is_no_mtp_block_of_the_model_is_refused_by_name() {
 }
 
 #[test]
+fn a_file_of_the_block_under_the_forks_names_is_taken_as_the_block() {
+    // The model's own MTP files (`mtp-<model>-*.gguf`, made by llama.cpp's
+    // converter) are of the model's architecture with the block as the layer
+    // after the model's: such a file passes as a block, so the load goes on to
+    // the next option it refuses.
+    let path = model().with_file_name("made-draft-named.gguf");
+    let named = made_up().draft_bytes_named(Some((GgmlType::IQ2_S, GgmlType::Q2_0)), false);
+    std::fs::write(&path, named).unwrap();
+    let stderr = refuses(&["--drafters", path.to_str().unwrap(), "--window", "9"], "--window");
+    assert!(stderr.contains("2 to 8"), "{stderr}");
+    // A block made for a model of another depth is no block of this model.
+    let mut deeper = made_up();
+    deeper.shape.n_layer += 4;
+    let path = model().with_file_name("deeper-draft-named.gguf");
+    std::fs::write(&path, deeper.draft_bytes_named(None, false)).unwrap();
+    let stderr = refuses(&["--drafters", path.to_str().unwrap()], "--drafters");
+    assert!(stderr.contains("layer"), "it says which layer the block is: {stderr}");
+}
+
+#[test]
 fn the_window_of_a_drafting_model_fits_the_step_that_verifies() {
     let block = mtp_file().to_str().unwrap();
     // A window is the newest token and at least one draft, and a step that

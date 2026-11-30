@@ -51,6 +51,16 @@ budget no place while the cache held less than its allowance, so nothing made
 them go, and a request whose run came back from the drive waited for it again
 and again (#98).
 
+**Experts left on the drive are said at load** (`load/qwen4exp.rs`, `log_on_the_drive`, since
+2026-11-30). After the tiers are filled the load says how many experts have a slot in neither
+VRAM nor the tier (at least: the tier may hold copies of experts VRAM holds) and their bytes, the
+reads a step makes of the drive whenever it picks one of them. When `--ram` is what keeps them
+there while the machine has that much more available, it warns and names the limit that would
+hold them all: the limit stays the operator's, the warning only says what it costs. (A
+colleague's `ram = 30G` on a machine of 62 GiB left about 15 % of every layer's experts of an
+82 GB file to a QLC drive, which every pass of a prompt read again at 419 MB/s; see
+[`two-small-cards.md`](../experiments/two-small-cards.md).)
+
 **Room before a step** (`conductor/room.rs`, `Model::make_room`,
 `Flow::make_room`; 2026-11-25). Before the conductor writes a step it hands
 the model the pool pages in use (held by a sequence or by the prompt cache),

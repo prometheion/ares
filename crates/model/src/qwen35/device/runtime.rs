@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ares_api::{ChatFormat, EngineError, ModelCard, Prompt};
-use ares_cuda::{DevicePtr, ENTRY_CELLS, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::Device as _;
+use ares_gpu::{DevicePtr, ENTRY_CELLS, Gpu, Vulkan};
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, LinkSpec, Logits,
-    Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext,
-    Vision,
+    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, GraphCounts,
+    LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob,
+    TransferContext, Vision,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -461,6 +462,23 @@ impl Model for Qwen35 {
     }
 
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError> {
+        self.open_on(cx)
+    }
+
+    fn open_vulkan(
+        &self,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        self.open_on(cx)
+    }
+}
+
+impl Qwen35 {
+    /// [`Model::open`] on a device of either backend.
+    fn open_on<B: Gpu>(
+        &self,
+        cx: DeviceContext<'_, B>,
+    ) -> Result<Box<dyn DeviceModel<B>>, ModelError> {
         if cx.cells_per_page != ENTRY_CELLS {
             return Err(ModelError::Invalid(format!(
                 "pages of {} cells; the K/V entries of this model hold {ENTRY_CELLS}",
@@ -483,7 +501,8 @@ impl Model for Qwen35 {
             if shared.is_none() {
                 let m = &weights.token_embd;
                 let shape = table_shape(m);
-                let table = HostTable::pinned(cx.device, shape, |bytes| read_matrix(m, bytes))?;
+                let host = cx.device.host();
+                let table = HostTable::pinned(&host, shape, |bytes| read_matrix(m, bytes))?;
                 *shared = Some(Arc::new(table));
             }
             shared.clone()
@@ -494,9 +513,18 @@ impl Model for Qwen35 {
         // what is left of the device.
         let tower = match &self.text.projector {
             Some((projector, device)) if *device == index => {
+                // The image tower's kernels are CUDA's (`ares_cuda::TowerKernels`).
+                let (Some(device), Some(kernels)) =
+                    (B::cuda_device(cx.device), B::cuda_kernels(cx.kernels))
+                else {
+                    return Err(ModelError::Invalid(format!(
+                        "the image tower is not built on {}: load the model without --mmproj",
+                        B::NAME
+                    )));
+                };
                 cx.ledger.reserve("image tower", projector.vram_bytes())?;
                 let tower = projector
-                    .load(cx.device, cx.kernels)
+                    .load(device, kernels)
                     .map_err(|e| ModelError::Invalid(format!("the image tower: {e}")))?;
                 Some(tower)
             }
@@ -523,7 +551,7 @@ impl Model for Qwen35 {
         )?;
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(PartReport {
             index,
-            device: cx.device.info().name.clone(),
+            device: cx.device.name().to_owned(),
             blocks: part.n_blocks(),
             weight_bytes: part.weight_bytes(),
             upload: part.upload_time(),
@@ -552,8 +580,8 @@ impl Model for Qwen35 {
 
 /// A part behind the runtime's interface.
 #[derive(Debug)]
-struct Qwen35Device {
-    part: Part,
+struct Qwen35Device<B: Gpu> {
+    part: Part<B>,
     /// The image tower, on the part that runs it.
     tower: Option<TowerAt>,
     /// The step being enqueued as the record says it, kept to reuse the
@@ -563,12 +591,12 @@ struct Qwen35Device {
     n_vocab: u32,
 }
 
-impl DeviceModel for Qwen35Device {
+impl<B: Gpu> DeviceModel<B> for Qwen35Device<B> {
     fn logits_per_row(&self) -> u32 {
         self.part.logits_per_row()
     }
 
-    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+    fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let record = &step.record;
         // The draft windows of the step before settle the cells they accepted
         // (in the tables of that step, which this record's updates may replace),
@@ -651,16 +679,16 @@ impl DeviceModel for Qwen35Device {
         })
     }
 
-    fn tower(&mut self, stream: &Stream, job: &mut TowerJob) -> Result<(), ModelError> {
-        match &mut self.tower {
-            Some(tower) => tower.run(stream, job),
-            None => Err(ModelError::Invalid("this part has no image tower".into())),
+    fn tower(&mut self, stream: &B::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        match (&mut self.tower, B::cuda_stream(stream)) {
+            (Some(tower), Some(stream)) => tower.run(stream, job),
+            _ => Err(ModelError::Invalid("this part has no image tower".into())),
         }
     }
 
     fn transfer(
         &mut self,
-        cx: &TransferContext<'_>,
+        cx: &TransferContext<'_, B>,
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
         self.part.transfer(cx.stream, cx.pages, item)
@@ -680,5 +708,9 @@ impl DeviceModel for Qwen35Device {
 
     fn model_draft_ms(&mut self) -> f64 {
         self.part.draft_ms()
+    }
+
+    fn graph_counts(&self) -> GraphCounts {
+        self.part.graph_counts()
     }
 }

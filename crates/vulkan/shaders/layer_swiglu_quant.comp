@@ -19,7 +19,7 @@ void main() {
     const bool live = chunk < uint64_t(pc.n_values >> 2);
     vec4 y = vec4(0.0);
     if (live) {
-        y = l_silu(ldv4(pc.gate + 16 * chunk)) * ldv4(pc.up + 16 * chunk);
+        y = swiglu4(ldv4(pc.gate + 16 * chunk), ldv4(pc.up + 16 * chunk));
     }
     quant_chunk(y, live, chunk, pc.q, uint64_t(pc.n_values));
 }

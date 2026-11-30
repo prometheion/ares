@@ -127,6 +127,11 @@ struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
+    /// Whether this mode runs on the device: both do on CUDA.
+    fn available(&self) -> bool {
+        true
+    }
+
     fn new(gpu: &'a Gpu, mode: Mode) -> Self {
         let path = match mode {
             Mode::Fast => PrefillPath::Int8,

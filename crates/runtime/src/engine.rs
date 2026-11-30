@@ -10,7 +10,7 @@ use ares_api::{
     ChatFormat, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats, EventSink,
     GenerateRequest, Json, Labels, ModelCard, Prompt, RequestId, SINGLE_LABELS, ThinkingFormat,
 };
-use ares_cuda::Device;
+use ares_gpu::GpuDevice;
 
 use crate::conductor::{
     Command, Conductor, DecisionSubmission, Role, SequenceInfo, StatsCopy, Submission,
@@ -20,7 +20,7 @@ use crate::error::RuntimeError;
 use crate::exec::{ExecError, Executor};
 use crate::gpu::{GpuConfig, GpuExecutor};
 use crate::guard::Guard;
-use crate::model::{EncodedPrompt, Model};
+use crate::model::{Backend, EncodedPrompt, Model};
 use crate::sampling::TokenFilter;
 use crate::structured::Grammars;
 use crate::timing::Snapshot;
@@ -241,27 +241,34 @@ impl Runtime {
         self
     }
 
-    /// Starts a runtime with a thread per device over `devices`. The engine
-    /// holds whatever the RAM limit of `gpu` allows.
-    pub fn start_gpu(
+    /// Starts a runtime with a thread per device over `devices`, on their
+    /// backend. The engine holds whatever the RAM limit of `gpu` allows.
+    pub fn start_gpu<D: GpuDevice>(
         model: Arc<dyn Model>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
         config: RuntimeConfig,
         gpu: GpuConfig,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<Self, RuntimeError>
+    where
+        D::Gpu: Backend,
+    {
         Self::start_gpu_following(model, devices, config, gpu, None)
     }
 
     /// [`Runtime::start_gpu`] for an engine that follows the memory of
     /// `machine` below the RAM limit of `gpu` (see [`crate::Machine`]).
-    pub fn start_gpu_following(
+    pub fn start_gpu_following<D: GpuDevice>(
         model: Arc<dyn Model>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
         config: RuntimeConfig,
         gpu: GpuConfig,
         machine: Option<Arc<crate::Machine>>,
-    ) -> Result<Self, RuntimeError> {
-        let executor = GpuExecutor::start_following(model.clone(), devices, gpu, machine)?;
+    ) -> Result<Self, RuntimeError>
+    where
+        D::Gpu: Backend,
+    {
+        let executor =
+            GpuExecutor::<D::Gpu>::start_following(model.clone(), devices, gpu, machine)?;
         Self::start(model, Box::new(executor), config)
     }
 
@@ -349,12 +356,14 @@ impl Runtime {
             // (a default of the model, say) has nothing to bound.
             None => Vec::new(),
         };
+        let limits = request.sampling.loop_limits()?;
         let model = self.model.clone();
         let filter: Option<Box<dyn TokenFilter>> = Some(Box::new(Guard::new(
             Arc::new(move |token, text: &mut Vec<u8>| model.piece(token, text)),
             filter,
             thinking.clone(),
             request.sampling.reasoning_budget_tokens,
+            limits,
             forced,
         )));
         let submission = Box::new(Submission {
@@ -707,7 +716,12 @@ impl Engine for Runtime {
                 store_bytes: c.ssd.store_bytes,
                 pending: c.ssd.pending,
                 checkpoints_skipped: c.ssd.states_skipped,
+                checkpoints_held: c.ssd.states_held,
+                checkpoints_kept: c.ssd.states_kept,
             },
+            graph_pieces: c.graphs.pieces,
+            graph_instances: c.graphs.instantiated,
+            graph_failures: c.graphs.failed,
         })
     }
 }

@@ -1,0 +1,238 @@
+//! The weight kernels and the few others of `ares_cuda::Kernels`, which a model's step calls
+//! between its layer kernels.
+
+use ares_core::GgmlType;
+
+use crate::WeightLayout;
+use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+
+/// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
+/// methods are `ares_cuda::Kernels`'s, with its documentation; where a backend has no
+/// counterpart of a choice CUDA measures, its method says what the backend does instead.
+#[allow(clippy::too_many_arguments)]
+pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
+    fn load(device: &B::Device) -> Result<Self>;
+    fn device(&self) -> &B::Device;
+
+    /// `y[i] += x[i]` for `n` f32 values.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::add_f32`.
+    unsafe fn add_f32(&self, stream: &B::Stream, y: DevicePtr, x: DevicePtr, n: u32) -> Result<()>;
+
+    /// `out[i] = a[i] + b[i]` for `n` f32 values.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::add_to_f32`.
+    unsafe fn add_to_f32(
+        &self,
+        stream: &B::Stream,
+        out: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        n: u32,
+    ) -> Result<()>;
+
+    /// RMS normalisation of `rows` rows of `n` values with `weight` (null: none).
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::rms_norm_f32`.
+    unsafe fn rms_norm_f32(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()>;
+
+    /// The bytes of the int8 form of `n_batch` rows of `n_in` activations
+    /// (`ares_quant::act::Layout`, the f32 copy included, on both backends).
+    fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64;
+
+    /// Whether the decode kernels take weights of `ty`.
+    fn has_fast_matvec(ty: GgmlType) -> bool;
+
+    /// Quantizes `n_batch` rows of `n_in` activations for the decode kernels.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::quantize_activations`.
+    unsafe fn quantize_activations(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()>;
+
+    /// The decode kernel: `y[b] = W x[b]` for up to `MAX_BATCH` rows of quantized
+    /// activations.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matvec`.
+    unsafe fn matvec(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()>;
+
+    /// Whether the tensor cores run f16 products with f32 accumulation at full rate.
+    fn tensor_cores_full_rate(&self) -> bool;
+
+    /// Up to how many rows the decode kernel of `ty` is the kernel of a step (None: the type
+    /// has none).
+    fn decode_kernel_rows(ty: GgmlType) -> Option<u32>;
+
+    /// Whether [`Kernels::matmul`] has a kernel of `path` for weights of `ty`.
+    fn has_prefill_path(&self, ty: GgmlType, path: PrefillPath) -> bool;
+
+    /// The path of the tile kernels for `ty` at `precision`.
+    fn prefill_path_for(&self, ty: GgmlType, precision: Precision) -> Result<PrefillPath>;
+
+    /// The bytes of `n_rows` rows of `n_in` activations prepared for `path`.
+    fn prefill_activation_bytes(path: PrefillPath, n_in: u32, n_rows: u32) -> u64;
+
+    /// Prepares `n_rows` rows of `n_in` activations for the tile kernels of `path`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::prepare_prefill_activations`.
+    unsafe fn prepare_prefill_activations(
+        &self,
+        stream: &B::Stream,
+        path: PrefillPath,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()>;
+
+    /// The tile kernels in the file's layout.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matmul`.
+    unsafe fn matmul(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()>;
+
+    /// Whether a matrix of `ty` with rows of `n_in` values has a device layout.
+    fn has_device_layout(ty: GgmlType, n_in: u32) -> bool;
+
+    /// The layout a matrix of `ty` gets on this device by default.
+    fn layout_for(&self, ty: GgmlType, n_in: u32) -> WeightLayout;
+
+    /// The bytes of a matrix of `ty` in `layout` (None: the layout does not exist for it).
+    fn layout_bytes(ty: GgmlType, layout: WeightLayout, n_out: u32, n_in: u32) -> Option<u64>;
+
+    /// The alignment a matrix of `ty` in `layout` needs.
+    fn layout_alignment(ty: GgmlType, layout: WeightLayout) -> u64;
+
+    /// Rearranges a matrix of `ty` from the file's layout into the device layout.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::rearrange`.
+    unsafe fn rearrange(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_out: u32,
+        n_in: u32,
+    ) -> Result<()>;
+
+    /// The table of the device layout of `ty` this device keeps (measured or not).
+    fn layout_table(&self, ty: GgmlType) -> Result<B::LayoutTable>;
+
+    /// Measures the table of the device layout of `ty` on this device.
+    fn measure_layout(&self, ty: GgmlType) -> Result<B::LayoutTable>;
+
+    /// The form of the activations [`Kernels::product`] reads.
+    fn activation_form(
+        &self,
+        ty: GgmlType,
+        layout: WeightLayout,
+        precision: Precision,
+        n_rows: u32,
+    ) -> Result<ActivationForm>;
+
+    /// The bytes of `n_rows` rows of `n_in` activations in `form`.
+    fn activation_bytes(form: ActivationForm, n_in: u32, n_rows: u32) -> u64;
+
+    /// Prepares activations in `form`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::prepare_activations`.
+    unsafe fn prepare_activations(
+        &self,
+        stream: &B::Stream,
+        form: ActivationForm,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()>;
+
+    /// The product of a matrix in either layout with prepared activations.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::product`.
+    unsafe fn product(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        layout: WeightLayout,
+        precision: Precision,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()>;
+
+    /// Tunes how the kernels of a few rows of the device layout launch for a matrix of this
+    /// shape (CUDA); a backend without such kernels has nothing to tune.
+    fn tune_layout(&self, ty: GgmlType, n_out: u32, n_in: u32) -> Result<()>;
+
+    /// As [`Kernels::tune_layout`], reading the probe's weights from `region`.
+    fn tune_layout_over(
+        &self,
+        ty: GgmlType,
+        n_out: u32,
+        n_in: u32,
+        region: &B::DeviceBuffer,
+    ) -> Result<()>;
+
+    /// Which path of the tile kernels multiplies `ty` in the file's layout, measured where
+    /// the backend measures it (CUDA); a backend that chooses its path from the device's
+    /// properties at load gives that path, not measured.
+    fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice>;
+}

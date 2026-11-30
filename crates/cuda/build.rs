@@ -25,6 +25,11 @@
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
 //!   does not list, or one below Ampere (`AMPERE`), is an error.
+//!
+//! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
+//! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
+//! it is built for no GPU class, so it refuses every CUDA device by name
+//! (`ares_cuda::BUILT_CLASSES` is empty), and the build says so in a warning.
 
 use std::env;
 use std::fs;
@@ -43,6 +48,27 @@ const TESTED: &[u32] = &[86, 89];
 /// Ampere.
 const AMPERE: u32 = 80;
 
+/// The kernels' modules: each source and the fat binary it becomes.
+const MODULES: &[(&str, &str)] = &[
+    ("module.cu", "kernels.fatbin"),
+    ("prefill.cu", "prefill.fatbin"),
+    ("prefill_more.cu", "prefill_more.fatbin"),
+    ("layers.cu", "layers.fatbin"),
+    ("attention.cu", "attention.fatbin"),
+    ("experts.cu", "experts.fatbin"),
+    ("expertrows.cu", "expertrows.fatbin"),
+    ("expertrows_k.cu", "expertrows_k.fatbin"),
+    ("expertrows_i.cu", "expertrows_i.fatbin"),
+    ("expertrows_l.cu", "expertrows_l.fatbin"),
+    ("expertrows_f.cu", "expertrows_f.fatbin"),
+    ("q4.cu", "q4.fatbin"),
+    ("q4_reads.cu", "q4_reads.fatbin"),
+    ("mmv_exact.cu", "mmv_exact.fatbin"),
+    ("tower.cu", "tower.fatbin"),
+    ("sampler.cu", "sampler.fatbin"),
+    ("dflash.cu", "dflash.fatbin"),
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -51,12 +77,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ARES_CUDA_ARCHS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let nvcc = find_nvcc().unwrap_or_else(|| {
-        panic!(
-            "nvcc was not found. The CUDA toolkit (13.0 or newer) is needed to build the \
-             kernels; set NVCC to the compiler or CUDA_PATH to the toolkit."
-        )
-    });
+    let Some(nvcc) = find_nvcc() else {
+        if env::var_os("ARES_CUDA_ARCHS").is_some() {
+            panic!(
+                "ARES_CUDA_ARCHS names GPU classes to build and nvcc was not found. The CUDA \
+                 toolkit (13.0 or newer) is needed to build the kernels; set NVCC to the \
+                 compiler or CUDA_PATH to the toolkit."
+            );
+        }
+        without_kernels(&out_dir);
+        return;
+    };
 
     let archs = classes(&nvcc);
     // The classes the crate runs, for `ares_cuda::BUILT_CLASSES`.
@@ -66,26 +97,7 @@ fn main() {
         .expect("write classes.rs");
 
     // The modules build side by side: each nvcc run is single-threaded.
-    let modules = [
-        ("module.cu", "kernels.fatbin"),
-        ("prefill.cu", "prefill.fatbin"),
-        ("prefill_more.cu", "prefill_more.fatbin"),
-        ("layers.cu", "layers.fatbin"),
-        ("attention.cu", "attention.fatbin"),
-        ("experts.cu", "experts.fatbin"),
-        ("expertrows.cu", "expertrows.fatbin"),
-        ("expertrows_k.cu", "expertrows_k.fatbin"),
-        ("expertrows_i.cu", "expertrows_i.fatbin"),
-        ("expertrows_l.cu", "expertrows_l.fatbin"),
-        ("expertrows_f.cu", "expertrows_f.fatbin"),
-        ("q4.cu", "q4.fatbin"),
-        ("q4_reads.cu", "q4_reads.fatbin"),
-        ("mmv_exact.cu", "mmv_exact.fatbin"),
-        ("tower.cu", "tower.fatbin"),
-        ("sampler.cu", "sampler.fatbin"),
-        ("dflash.cu", "dflash.fatbin"),
-    ];
-    let children: Vec<_> = modules
+    let children: Vec<_> = MODULES
         .iter()
         .map(|(source, fatbin)| {
             let mut cmd = Command::new(&nvcc);
@@ -163,6 +175,24 @@ fn classes(nvcc: &Path) -> Vec<u32> {
         }
     }
     archs
+}
+
+/// The crate without kernels: no GPU class built, an empty image per module (no device opens,
+/// so none is loaded). Cargo runs this again when a compiler appears where the search looks.
+fn without_kernels(out_dir: &Path) {
+    println!(
+        "cargo:warning=nvcc was not found: ares-cuda is built without kernels and refuses every \
+         CUDA device (the GPUs of this build run through the Vulkan backend); set NVCC or \
+         CUDA_PATH to build the CUDA kernels"
+    );
+    println!("cargo:rerun-if-env-changed=PATH");
+    for path in ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    fs::write(out_dir.join("classes.rs"), "&[]\n").expect("write classes.rs");
+    for (_, fatbin) in MODULES {
+        fs::write(out_dir.join(fatbin), []).expect("write an empty module");
+    }
 }
 
 fn find_nvcc() -> Option<PathBuf> {

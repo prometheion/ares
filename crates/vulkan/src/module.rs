@@ -21,6 +21,8 @@ struct ModuleInner {
     raw: vk::ShaderModule,
     /// The entry points the SPIR-V declares.
     entries: Vec<String>,
+    /// Whether its kernels are written for subgroups of exactly 32 ([`Module::load_32`]).
+    exactly_32: bool,
 }
 
 impl Drop for ModuleInner {
@@ -90,6 +92,17 @@ impl Module {
     /// `shaders/common.glsl`: no descriptor sets, at most 128 bytes of push
     /// constants.
     pub fn load(device: &Device, spirv: &[u8]) -> Result<Self> {
+        Self::load_with(device, spirv, false)
+    }
+
+    /// Like [`Module::load`], for kernels written for subgroups of exactly 32 invocations
+    /// (the tile kernels of cooperative matrices): their pipelines require 32 where the
+    /// device's kernels run at another width, and are refused by name where it cannot run 32.
+    pub(crate) fn load_32(device: &Device, spirv: &[u8]) -> Result<Self> {
+        Self::load_with(device, spirv, true)
+    }
+
+    fn load_with(device: &Device, spirv: &[u8], exactly_32: bool) -> Result<Self> {
         let words = spirv_words(spirv)?;
         let entries = entry_points(&words)?;
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
@@ -97,7 +110,7 @@ impl Module {
         // length it declares; the driver copies it.
         let raw = unsafe { device.raw().create_shader_module(&info, None) }
             .check("vkCreateShaderModule")?;
-        Ok(Self(Arc::new(ModuleInner { device: device.clone(), raw, entries })))
+        Ok(Self(Arc::new(ModuleInner { device: device.clone(), raw, entries, exactly_32 })))
     }
 
     /// The kernel with entry point `name`. The returned handle keeps the module
@@ -126,12 +139,42 @@ impl Module {
             .collect();
         let data: Vec<u8> = constants.iter().flat_map(|(_, value)| value.to_le_bytes()).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let device = &self.0.device;
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(self.0.raw)
             .name(&c_name)
             .specialization_info(&specialization);
-        let device = &self.0.device;
+        // The subgroup width the device's pipelines require, when it is not its default
+        // (`Physical::required_subgroup`), and 32 for a module of exactly 32 where the other
+        // pipelines run at another width. With 32, every subgroup of a workgroup is asked to
+        // be full where the device can promise it: every kernel's workgroup is a whole
+        // multiple of 32 invocations (some are exactly 32, so a wider width a test forces
+        // cannot ask for that).
+        let physical = device.physical();
+        let required = if self.0.exactly_32 && physical.info.subgroup_size != 32 {
+            if !physical.runs_32 {
+                return Err(Error::Unsupported {
+                    device: physical.info.name.clone(),
+                    reason: format!(
+                        "{name} needs subgroups of exactly 32 invocations, which it cannot \
+                         require (its width: {})",
+                        physical.info.subgroup_size
+                    ),
+                });
+            }
+            Some(32)
+        } else {
+            physical.required_subgroup
+        };
+        let mut width = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(required.unwrap_or(0));
+        if let Some(lanes) = required {
+            stage = stage.push_next(&mut width);
+            if physical.full_subgroups && lanes == 32 {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+        }
         let mut info =
             vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.0.device.0.layout);
         if device.0.pipeline_stats.is_some() {
@@ -320,6 +363,7 @@ impl Function {
 pub(crate) struct Lazy {
     device: Device,
     image: &'static [u8],
+    exactly_32: bool,
     cell: std::sync::OnceLock<Function>,
 }
 
@@ -331,9 +375,19 @@ impl std::fmt::Debug for Lazy {
 
 impl Lazy {
     pub(crate) fn new(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::with(device, image, false)
+    }
+
+    /// A kernel written for subgroups of exactly 32 ([`Module::load_32`]).
+    pub(crate) fn new_32(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::with(device, image, true)
+    }
+
+    fn with(device: &Device, image: &'static [u8], exactly_32: bool) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             device: device.clone(),
             image,
+            exactly_32,
             cell: std::sync::OnceLock::new(),
         })
     }
@@ -344,7 +398,8 @@ impl Lazy {
         if let Some(function) = self.cell.get() {
             return Ok(function);
         }
-        let made = Module::load(&self.device, self.image)?.function("main")?;
+        let made =
+            Module::load_with(&self.device, self.image, self.exactly_32)?.function("main")?;
         Ok(self.cell.get_or_init(|| made))
     }
 }

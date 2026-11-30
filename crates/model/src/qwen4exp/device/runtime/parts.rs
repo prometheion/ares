@@ -245,7 +245,7 @@ impl Qwen4Exp {
         if let Some(peer) = peer {
             open::connect(&mut part, &self.placement, c, index, peer)?;
         }
-        let report = PartReport::of(&part, index, slots, n_slots, cx.ledger.reserved());
+        let report = PartReport::of(&part, index, slots, n_slots, cx.ledger);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
         // The checkpoints of this device: what the model said it keeps of a
         // sequence here is what it copies.

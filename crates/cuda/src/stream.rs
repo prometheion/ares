@@ -227,6 +227,14 @@ impl Event {
         Ok(Self { device: device.clone(), raw })
     }
 
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn raw(&self) -> CUevent {
+        self.raw
+    }
+
     /// Marks the current end of `stream`: the event has happened once the
     /// work enqueued before this call has finished. The stream must be on
     /// this event's device.

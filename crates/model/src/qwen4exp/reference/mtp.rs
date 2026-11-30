@@ -24,9 +24,9 @@
 
 use crate::qwen4exp::config::Config;
 use crate::qwen4exp::error::{Error, Result};
-use crate::qwen4exp::weights::{Mixer, MtpWeights};
+use crate::qwen4exp::weights::{Mixer, MtpWeights, Projection};
 
-use super::ops::matmul;
+use super::ops::{matmul, matmul_columns};
 use super::{
     LayerRows, LayerState, LogitRows, Observer, Reference, Routing, commit_attention, pieces,
     text_position,
@@ -158,13 +158,13 @@ impl Reference<'_, '_> {
             self.weights.token_embd.decode_row(token as usize, &mut x);
             pieces::rms_norm(&x, &head.norm_embedding, c.rms_eps, en);
         }
-        let e = matmul(self.threads, &head.fc_embedding, &en, n);
+        let e = project(self.threads, &head.fc_embedding, &en, n);
         let mut hn = vec![0.0f32; n * wide];
         for (src, dst) in rt.chunks_exact(wide).zip(hn.chunks_exact_mut(wide)) {
             pieces::stream_norm(src, &head.norm_hidden, n_embd, c.rms_eps, dst);
         }
         // Every stream is a row of the projection.
-        let mut r = matmul(self.threads, &head.fc_hidden, &hn, n * c.n_stream);
+        let mut r = project(self.threads, &head.fc_hidden, &hn, n * c.n_stream);
         for (row, e) in r.chunks_exact_mut(wide).zip(e.chunks_exact(n_embd)) {
             for stream in row.chunks_exact_mut(n_embd) {
                 for (r, e) in stream.iter_mut().zip(e) {
@@ -324,4 +324,9 @@ impl Reference<'_, '_> {
 /// what a device part that runs the block alone is built from.
 pub(crate) fn mtp_config(c: &Config) -> Config {
     Config { n_layer: 1, attention_layers: vec![true], ngram: None, ..c.clone() }
+}
+
+/// One of the block's input projections times `n` rows.
+fn project(threads: usize, p: &Projection<'_>, x: &[f32], n: usize) -> Vec<f32> {
+    matmul_columns(threads, &p.matrix, p.columns.clone(), x, n)
 }

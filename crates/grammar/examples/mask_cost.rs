@@ -55,11 +55,11 @@ fn calls(text: bool) -> String {
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
     };
-    let write: serde_json::Value = serde_json::from_str(
+    let write: ares_api::Json = serde_json::from_str(
         r#"{"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}"#,
     )
     .unwrap();
-    let set: serde_json::Value = serde_json::from_str(
+    let set: ares_api::Json = serde_json::from_str(
         r#"{"type": "object", "properties": {"level": {"type": "integer"}, "mode": {"enum": ["quiet", "loud"]}, "on": {"type": "boolean"}, "tags": {"type": "array", "items": {"type": "number"}}}, "required": ["level", "mode", "on", "tags"]}"#,
     )
     .unwrap();

@@ -9,7 +9,7 @@ use crate::model::ModelError;
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error(transparent)]
-    Cuda(#[from] ares_cuda::Error),
+    Gpu(#[from] ares_gpu::Error),
     #[error("model: {0}")]
     Model(#[from] ModelError),
     #[error("device memory: {0}")]
@@ -32,13 +32,25 @@ pub enum RuntimeError {
     NoRoom { device: usize, message: String },
 }
 
+impl From<ares_cuda::Error> for RuntimeError {
+    fn from(error: ares_cuda::Error) -> Self {
+        Self::Gpu(error.into())
+    }
+}
+
+impl From<ares_vulkan::Error> for RuntimeError {
+    fn from(error: ares_vulkan::Error) -> Self {
+        Self::Gpu(error.into())
+    }
+}
+
 impl RuntimeError {
     /// Whether the error is a lack of memory on a device or in page-locked
     /// host memory: next to other models, unloading one may make room.
     pub fn is_no_room(&self) -> bool {
         match self {
             Self::NoRoom { .. } | Self::Memory(_) | Self::Pinned(_) => true,
-            Self::Cuda(e) => e.is_out_of_memory(),
+            Self::Gpu(e) => e.is_out_of_memory(),
             Self::Model(e) => e.is_no_room(),
             Self::Config(_) | Self::Thread(_) | Self::Device { .. } => false,
         }
@@ -61,7 +73,7 @@ mod tests {
             name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
             description: "out of memory".into(),
         };
-        assert!(RuntimeError::Model(ModelError::Cuda(oom)).is_no_room());
+        assert!(RuntimeError::Model(ModelError::from(oom)).is_no_room());
         // Words about memory in another kind of error are no lack of it.
         assert!(!RuntimeError::Device { device: 0, message: "memory".into() }.is_no_room());
         assert!(!RuntimeError::Model(ModelError::Invalid("does not fit".into())).is_no_room());

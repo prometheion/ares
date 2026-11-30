@@ -43,7 +43,11 @@ other types take a slower path on the CPU.
 Two names set K and V apart: `--kv q8,f16` is K in `q8` and V in `f16`. Fewer bits
 leave room for more context. On Flash-Next, `q7` to `q4` change how a long prompt
 is read alone (steps of up to 8192 rows instead of passes layer by layer, see
-`--batch-size` in [options.md](options.md)).
+`--batch-size` in [options.md](options.md)): every such step reads the experts that
+VRAM lacks again, so a long prompt is slower. On one RTX 4060 Ti with `--ram 30G`,
+UD-IQ3_XXS read a prompt of 13 560 tokens at 916 tokens/s with `q8` and at 631 with
+`q5`, and `q5`'s exact tiles left fewer expert slots (4224 against 4560). The load
+says which way a prompt is read and why.
 
 ## Drafters
 
@@ -56,6 +60,7 @@ the text without.
 | --- | --- | --- |
 | `mtp` | the MTP block in the model file | the default on the 27B when the file has one; refused for a file without one |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
+| Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts stay in VRAM: 2.49 GiB for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf` |
 | a file of architecture `dflash` | a DFlash2 block drafter | not under a layer split |
 | `none` | no drafter | the server does not speculate at all |
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |

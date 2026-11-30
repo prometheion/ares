@@ -15,10 +15,11 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and the SSD; the CPU computes missed ones |
 | Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context` (all sequences together), or the model's own (262 144), with the K and V beyond the first pages in RAM |
-| MTP drafts | the block in the model file or in a file of its own; exact | the block from a file of its own or from the model file; exact |
+| MTP drafts | the block in the model file or in a file of its own; exact | the block from a file of its own (Strata's packing or the model's own MTP files) or from the model file; exact |
 | DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj` | with `--mmproj` |
+| Vulkan (`--backend vulkan`) | one card; no image tower and no DFlash2 drafter yet | not yet |
 
 ## Speed
 
@@ -44,7 +45,7 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Checkpoints | at the end of the system prompt and the tools, at every message boundary, every 8192 tokens of a prompt, and at the end of its last message where that costs no step (the page boundary before it otherwise, and on Flash-Next): a repeated prompt computes only the few tokens after its last message, also from the drive |
 | Claude Code's billing stamp | pinned on `/v1/messages` as upstream llama.cpp does, so its turns hit the cache |
 | Prompt cache in RAM | inside `--ram`, the lowest user of it; one checkpoint place is always kept |
-| Prompt cache on SSD | `--cache <DIR>`, `--cache-size`; a conversation resumes after an unload and a restart |
+| Prompt cache on SSD | `--cache <DIR>`, `--cache-size`; a conversation resumes after an unload and a restart, and an earlier turn asked again resumes from its own checkpoint |
 | One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a device that drives a display or that other programs use keeps a reserve for them without asking |
 | Usage profile | Flash-Next fills its expert tiers from a profile of use at the start |
@@ -56,12 +57,14 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize` ([api.md](api.md)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
-| Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a loop guard |
+| Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a way to end it while it runs, a loop guard with its thresholds as options and request fields, and an opt-in look for passages that come again |
 | Structured output | GBNF `grammar`, `json_schema`, `response_format`; the thinking stays free |
-| Tool calls | held to the tools' schemas by a grammar, streamed, also when opened inside the thinking |
+| Tool calls | held to the tools' schemas by a grammar (the rules of a string argument too), streamed, also when opened inside the thinking; a call the model writes without its marker is read back |
 | Claude Code | works against `/v1/messages`, with `context_management` and `thinking.display` |
 | Reply length | `--max-tokens` and the cap `--max-tokens-limit` |
 | Continuing a message | a last assistant message is continued (prefill) |
+| llama.cpp's web UI | its chat page works against Ares: `/props` as it reads it, `/slots`, `/tools`, a stream that goes on after a reload and is read again from a byte (`X-Conversation-Id`), `n_predict: 0` to fill the prompt cache, `typ_p` ([api.md](api.md#llamacpps-web-ui)) |
+| Documents | text files in a prompt on the three routes, where the part stands (chat `file`, Messages `document`, Responses `input_file`); a PDF is not read yet ([api.md](api.md#documents)) |
 | Prompt progress | llama.cpp's `return_progress` on streams: `prompt_progress` as the prompt is read, also through a pass of Flash-Next ([api.md](api.md#prompt-progress)) |
 | Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits, the state computed once and forked into the questions, several requests in one body |
 
@@ -76,3 +79,4 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Watchdog | a step that runs longer than 600 s fails its engine; its requests end with the reason |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Version | `ares --version` names the version, the commit and the day of the build; so do the log's first line and `/props` |
+| Self-check | `ares --self-check quick\|full`: the machine, the 0.8B against the CPU reference on every device, fixed benchmarks of the models found; a JSON report and a summary for a hardware report, sent nowhere ([self-check.md](self-check.md)) |

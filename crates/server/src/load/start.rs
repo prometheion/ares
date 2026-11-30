@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::Device;
-use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig, SsdConfig};
+use ares_gpu::GpuDevice;
+use ares_runtime::{Backend, GpuConfig, Model, Runtime, RuntimeConfig, SsdConfig};
 
 use super::ram::{self, Budget, Rest};
 use super::{LoadError, VRAM_HEADROOM, join, short};
@@ -35,16 +35,19 @@ pub(crate) struct Engine {
 /// lack of memory says the way around it, and is no room next to other
 /// models at `site`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start<M: Model + 'static>(
+pub(crate) fn start<M: Model + 'static, D: GpuDevice>(
     model: &Arc<M>,
-    devices: Vec<Device>,
+    devices: Vec<D>,
     options: &LoadOptions,
     site: &Site,
     budget: &Budget,
     engine: Engine,
     template: Option<String>,
     begun: Instant,
-) -> Result<Runtime, LoadError> {
+) -> Result<Runtime, LoadError>
+where
+    D::Gpu: Backend,
+{
     if template.is_none() {
         tracing::warn!(
             "the model file has no chat template: /v1/chat/completions will refuse requests, \

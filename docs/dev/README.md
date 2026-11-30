@@ -34,7 +34,7 @@ repository and are not needed to build, run or test Ares.
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
-| [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, tool calls, the Messages and Responses APIs |
+| [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, JSON values, tool calls, the Messages and Responses APIs |
 
 ## Experiments
 
@@ -45,6 +45,7 @@ repository and are not needed to build, run or test Ares.
 | [`flash-next.md`](experiments/flash-next.md) | Flash-Next's decode through the server, K and V beyond VRAM, files in any type, the usage profile, members and loans, reading ahead, the gap between 17 and 22 ms, pruning |
 | [`flash-next-prompts.md`](experiments/flash-next-prompts.md) | wide steps, their float matrices, transit, lent VRAM, passes layer by layer |
 | [`against-strata.md`](experiments/against-strata.md) | Flash-Next against Strata on the test machine, from the SSD |
+| [`two-small-cards.md`](experiments/two-small-cards.md) | Flash-Next on a colleague's two RTX 3060 against Strata: the file, the RAM tier, the model's own MTP files, the split by layers without peer access, prompts |
 | [`ssd-decode-profile.md`](experiments/ssd-decode-profile.md) | where a decode step of Flash-Next goes with most experts off the card, and the levers of the SSD ranked by it |
 | [`against-the-fork.md`](experiments/against-the-fork.md) | the 27B against the owner's llama.cpp fork at production settings, alone and in parallel |
 | [`claude-code.md`](experiments/claude-code.md) | Claude Code against Ares |
@@ -91,7 +92,11 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 
 The CUDA tests of `ares-model`'s test binaries take the cards one test at a time
 (`crates/model/tests/common/gpu.rs`), so they run with the default test threads
-as well; the other crates' GPU tests still need `--test-threads=1`.
+as well; the other crates' GPU tests still need `--test-threads=1`. With
+`ARES_TEST_VULKAN=1` the `qwen35` device tests of `ares-model` (`qwen35_device`,
+`qwen35_device_runtime`) run on the Vulkan device the switches of
+`ares_vulkan::test_devices` leave (`ARES_TEST_DEVICE` picks among them), one device: the
+splits and the CUDA graphs are CUDA's.
 
 Tests against real models skip with a message unless their model files are
 named, one variable for each file, the same in every crate:
@@ -119,6 +124,7 @@ ports, limits).
 | `crates/quant` | CPU reference for every quantization type; the K/V formats |
 | `crates/cuda` | CUDA device layer and kernels |
 | `crates/vulkan` | Vulkan device layer and shaders |
+| `crates/gpu` | One surface over both device layers (`Gpu`: the backends' types and traits), for the code above them; the benchmarks that run both |
 | `crates/state` | Sequence state: pages, prefix sharing, checkpoints |
 | `crates/store` | Sequence state on disk (the prompt cache that survives restarts) |
 | `crates/io` | Reads of weights straight from the model file (io_uring, direct I/O) |

@@ -21,10 +21,11 @@
 //!   of what only it holds a little ahead when it is full, so that what comes
 //!   from the devices finds room. A page that the store has is not written
 //!   again: its name says what it holds.
-//! - **A checkpoint** at a page boundary, at least that deep, when it leaves
-//!   RAM: copied out of its place into a buffer of its own first. One that
-//!   later requests have left behind at deeper page boundaries is not
-//!   written: a deeper one on its branch is where a prompt resumes.
+//! - **A checkpoint** when it leaves RAM (or the index gives it up), if its
+//!   text is worth writing, the shallow ones of a text that went on long
+//!   enough too: copied out of its place into a buffer of its own first. One
+//!   that later requests have left behind is written as well: a turn that is
+//!   asked again, edited or forked resumes there (#90).
 //! - **A tail** (a partly used page) with the state at its end, a prompt's
 //!   anchor at the end of its last message or a request's end, as a page and
 //!   its checkpoint are: a page record under the tail's name, one deeper than
@@ -47,7 +48,9 @@
 //! each page a page of the pool, the devices take the bytes, and the page
 //! enters the index (and stays in RAM as a copy). The checkpoint goes into a
 //! checkpoint place and is attached to its page before that page is
-//! published. The prompt then starts as from any cached prefix: it restores
+//! published. A checkpoint the index lost on a page or tail it still holds
+//! comes back alone, into a place, and hangs on that page
+//! ([`Cache::want_state`]). The prompt then starts as from any cached prefix: it restores
 //! the checkpoint, replays the rows after it and computes the rest.
 //!
 //! # Failure
@@ -59,13 +62,13 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, Priority, Sequence};
+use ares_state::{Chain, ChainHash, Owner, PageId, PagePool, PrefixMatch, Priority, Sequence};
 use ares_store::{Aligned, Fingerprint, Kind, Located, PageStore, Part};
 
 use super::ram::{Entry, Item};
@@ -201,6 +204,12 @@ pub struct SsdCounters {
     pub store_pages: u64,
     pub store_states: u64,
     pub store_bytes: u64,
+    /// Checkpoints the writer held back while a prompt waited or was
+    /// computed (`Cache::hold_writes`).
+    pub states_held: u64,
+    /// Checkpoints a prompt got back from the buffer they were written from
+    /// or wait in unwritten, without a read (`Cache::written`).
+    pub states_kept: u64,
     /// Host memory the buffers of checkpoints in transit take.
     pub transit_bytes: u64,
     /// Pages and checkpoints that are being written.
@@ -214,6 +223,13 @@ struct Shared {
     config: ares_store::Config,
     /// Nanoseconds the writer spent in syncs.
     sync_ns: AtomicU64,
+    /// Checkpoints wait with the writer: a prompt waits or is computed
+    /// ([`Cache::hold_writes`]).
+    ///
+    /// [`Cache::hold_writes`]: super::Cache::hold_writes
+    hold: AtomicBool,
+    /// Checkpoints the writer held back.
+    held: AtomicU64,
 }
 
 impl Shared {
@@ -317,19 +333,34 @@ struct WriteDone {
 const SYNC_IDLE: Duration = Duration::from_secs(1);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
 
+/// How often the writer looks whether the checkpoints it holds back may go.
+const HOLD_LOOK: Duration = Duration::from_millis(5);
+
 fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>) {
     // When the oldest record that no sync has covered was written.
     let mut unsynced: Option<Instant> = None;
+    // Checkpoints held back while a prompt waits or is computed, oldest
+    // first. Pages are not: RAM waits for their buffers to make room.
+    let mut held: VecDeque<WriteJob> = VecDeque::new();
     loop {
+        if !held.is_empty() && !shared.hold.load(Ordering::Acquire) {
+            let job = held.pop_front().expect("checked above");
+            if !write_one(&shared, job, &mut unsynced, &done) {
+                break;
+            }
+            continue;
+        }
         // What was written goes through to the drive when nothing else comes
         // for a moment, and every few seconds while records keep coming.
         let job = match unsynced {
+            _ if !held.is_empty() => jobs.recv_timeout(HOLD_LOOK),
             None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(since) if since.elapsed() >= SYNC_EVERY => Err(RecvTimeoutError::Timeout),
             Some(_) => jobs.recv_timeout(SYNC_IDLE),
         };
         let job = match job {
             Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) if !held.is_empty() => continue,
             Err(RecvTimeoutError::Timeout) => {
                 let begun = Instant::now();
                 shared.sync();
@@ -337,18 +368,50 @@ fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>
                 shared.sync_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                // The level closes: what was held back is written now.
+                for job in held.drain(..) {
+                    write_one(&shared, job, &mut unsynced, &done);
+                }
+                break;
+            }
         };
-        let WriteJob { kind, hash, parent, depth, parts } = job;
-        let begun = Instant::now();
-        let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
-        unsynced = unsynced.or(Some(begun));
-        let ns = begun.elapsed().as_nanos() as u64;
-        if done.send(WriteDone { kind, hash, parts, bytes, ns }).is_err() {
+        if job.kind == Kind::State && shared.hold.load(Ordering::Acquire) {
+            shared.held.fetch_add(1, Ordering::Relaxed);
+            held.push_back(job);
+            // When it holds every buffer, the oldest goes: a prompt that
+            // gives up more checkpoints than it holds waits for the drive as
+            // it waited before the hold, not for the end of the prompt.
+            if held.len() < STATE_BUFFERS {
+                continue;
+            }
+            let job = held.pop_front().expect("pushed above");
+            if !write_one(&shared, job, &mut unsynced, &done) {
+                break;
+            }
+            continue;
+        }
+        if !write_one(&shared, job, &mut unsynced, &done) {
             break;
         }
     }
     shared.sync();
+}
+
+/// Writes one record and hands its buffers back. `false` when nobody takes
+/// them any more.
+fn write_one(
+    shared: &Shared,
+    job: WriteJob,
+    unsynced: &mut Option<Instant>,
+    done: &Sender<WriteDone>,
+) -> bool {
+    let WriteJob { kind, hash, parent, depth, parts } = job;
+    let begun = Instant::now();
+    let bytes = shared.write(kind, hash, parent, depth, &parts).ok();
+    *unsynced = unsynced.or(Some(begun));
+    let ns = begun.elapsed().as_nanos() as u64;
+    done.send(WriteDone { kind, hash, parts, bytes, ns }).is_ok()
 }
 
 /// The index of a read that is a run's checkpoint and not one of its pages.
@@ -424,6 +487,9 @@ struct Import {
     /// later pages does not take its earlier ones.
     held: Sequence,
     failed: bool,
+    /// Only the checkpoint comes back: its page or tail is in the index
+    /// already, which lost the checkpoint it had there ([`Cache::want_state`]).
+    alone: bool,
 }
 
 impl Import {
@@ -440,6 +506,18 @@ pub(crate) struct Ssd {
     recurrent: bool,
     pub(super) free_states: Vec<Vec<TransitPart>>,
     made_states: usize,
+    /// The checkpoint written last, still in the buffer it was written
+    /// from, until a buffer is wanted: a prompt that wants it back gets it
+    /// without a read ([`Cache::written`]).
+    ///
+    /// [`Cache::written`]: super::Cache::written
+    pub(super) kept: Option<(ChainHash, Vec<TransitPart>)>,
+    /// A checkpoint the index gave up whose text is not worth writing yet
+    /// (name, parent, number), unwritten in a buffer that was spare, until a
+    /// buffer is wanted ([`Cache::write_parked`]).
+    ///
+    /// [`Cache::write_parked`]: super::Cache::write_parked
+    parked: Option<(ChainHash, ChainHash, u32, Vec<TransitPart>)>,
     /// What is with the writer or on its way there.
     queued: HashSet<(Kind, ChainHash)>,
     to_writer: Option<Sender<WriteJob>>,
@@ -478,6 +556,63 @@ fn spawn<T: Send + 'static>(
         .name(name.into())
         .spawn(body)
         .map_err(|e| format!("cannot start the thread {name}: {e}"))
+}
+
+impl Cache {
+    /// The deepest checkpoint the drive keeps at the end of a page or of the
+    /// tail of `found` that the index holds without one, when it lies at
+    /// least a page deeper than where a prompt of `prompt_len` cells resumes
+    /// now: it comes back alone, into a place, and hangs on its page there.
+    /// The prompt waits for it as for a run (`Some`: the page or tail and who
+    /// brings it), and a look while it comes waits for the same one.
+    ///
+    /// The index gives checkpoints up before their pages, and a conversation
+    /// whose pages stayed on the devices found nothing on the drive: until
+    /// 2026-11-29 a prompt asked the drive only for the pages after the
+    /// index's, so the agent turns of the Strata comparison asked again
+    /// replayed every cached row while the drive had their checkpoints (#90).
+    pub(super) fn want_state(
+        &mut self,
+        found: &PrefixMatch,
+        prompt_len: u64,
+    ) -> Option<(ChainHash, Owner)> {
+        let per_page = u64::from(self.cells_per_page);
+        let resume = self.policy.resume(found, prompt_len);
+        let from = if resume.restore.is_some() { resume.replay.start } else { 0 };
+        // A tail the prompt shares whole, then the pages from the deepest up.
+        let tail = found.tail.filter(|tail| tail.checkpoint.is_none()).and_then(|tail| {
+            let (prior, depth, cells) = self.index.tail(tail.hash)?;
+            (cells == tail.cells as usize).then_some((
+                tail.hash,
+                prior,
+                depth + 1,
+                resume.cached_cells,
+            ))
+        });
+        let pages = (found.hashes.iter().zip(&found.checkpoints).enumerate().rev())
+            .filter(|(_, (_, checkpoint))| checkpoint.is_none())
+            .filter_map(|(i, (hash, _))| {
+                let (_, parent, depth) = self.index.page(*hash)?;
+                Some((*hash, parent, depth, (i as u64 + 1) * per_page))
+            });
+        let wanted: Vec<(ChainHash, ChainHash, u32, u64)> =
+            tail.into_iter().chain(pages).take_while(|(.., at)| *at >= from + per_page).collect();
+        // One that is on its way to the drive is waited for.
+        let names: Vec<ChainHash> = wanted.iter().map(|(hash, ..)| *hash).collect();
+        self.await_states(&names);
+        let owner = self.import_owner();
+        let index = &self.index;
+        let ssd = self.ssd.as_mut()?;
+        // What came back alone and is in the index now may come again later.
+        ssd.cut.retain(|hash| index.checkpoint(*hash).is_none());
+        let (hash, parent, depth, _) = {
+            let store = ssd.shared.store();
+            wanted
+                .into_iter()
+                .find(|(hash, ..)| ssd.keeps(*hash) || store.contains(Kind::State, *hash))?
+        };
+        ssd.want_alone(hash, parent, depth, owner)
+    }
 }
 
 impl Ssd {
@@ -527,6 +662,8 @@ impl Ssd {
             fingerprint,
             config: limits,
             sync_ns: AtomicU64::new(0),
+            hold: AtomicBool::new(false),
+            held: AtomicU64::new(0),
         });
         let (to_writer, writer_jobs) = mpsc::channel();
         let (writer_done, from_writer) = mpsc::channel();
@@ -549,6 +686,8 @@ impl Ssd {
             recurrent,
             free_states: Vec::new(),
             made_states: 0,
+            kept: None,
+            parked: None,
             queued: HashSet::new(),
             to_writer: Some(to_writer),
             from_writer,
@@ -578,6 +717,7 @@ impl Ssd {
             store_states: store.states() as u64,
             store_bytes: store.bytes(),
             write_ns: self.counters.write_ns + self.shared.sync_ns.load(Ordering::Relaxed),
+            states_held: self.shared.held.load(Ordering::Relaxed),
             transit_bytes: self.made_states as u64 * self.durable.state_room(),
             pending: self.writing as u64,
             ..self.counters
@@ -588,6 +728,11 @@ impl Ssd {
     /// while it is.
     fn busy(&self) -> bool {
         self.writing > 0 || !self.jobs.is_empty()
+    }
+
+    /// Whether the store has a record of `kind` under `hash`, written.
+    pub(super) fn stored(&self, kind: Kind, hash: ChainHash) -> bool {
+        self.shared.store().contains(kind, hash)
     }
 
     /// The store has the record, or it is on its way there.
@@ -652,9 +797,81 @@ impl Ssd {
         }
     }
 
-    /// A buffer for a checkpoint in transit, without waiting.
+    /// The buffers for checkpoints in transit that are free or can still be
+    /// made, without waiting for the writer.
+    pub(super) fn spare_state_buffers(&self) -> usize {
+        self.free_states.len()
+            + STATE_BUFFERS.saturating_sub(self.made_states)
+            + usize::from(self.kept.is_some())
+            + usize::from(self.parked.is_some())
+    }
+
+    /// A checkpoint that is not due on the drive waits in `parts`
+    /// ([`Ssd::parked`]), in place of the one that waited.
+    pub(super) fn park(
+        &mut self,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+        parts: Vec<TransitPart>,
+    ) {
+        let old = self.parked.replace((hash, parent, depth, parts));
+        self.free_states.extend(old.map(|(.., parts)| parts));
+    }
+
+    /// The checkpoint that waits unwritten: its name, parent and number.
+    pub(super) fn parked(&self) -> Option<(ChainHash, ChainHash, u32)> {
+        self.parked.as_ref().map(|(hash, parent, depth, _)| (*hash, *parent, *depth))
+    }
+
+    /// The buffer of the checkpoint that waits unwritten.
+    pub(super) fn take_parked(&mut self) -> Option<Vec<TransitPart>> {
+        self.parked.take().map(|(.., parts)| parts)
+    }
+
+    /// A buffer for a checkpoint to wait in, without waiting: a free one, a
+    /// new one, or the one of the checkpoint that waits now. Never the
+    /// buffer of one that is with the writer or was written last.
+    pub(super) fn park_buffer(&mut self) -> Option<Vec<TransitPart>> {
+        if self.free_states.is_empty() && self.made_states >= STATE_BUFFERS {
+            return self.take_parked();
+        }
+        self.state_buffer()
+    }
+
+    /// Whether the writer holds checkpoints back ([`Ssd::hold`]).
+    pub(super) fn holding(&self) -> bool {
+        self.shared.hold.load(Ordering::Acquire)
+    }
+
+    /// The writer holds checkpoints back (`true`) or writes them.
+    pub(super) fn hold(&self, hold: bool) {
+        self.shared.hold.store(hold, Ordering::Release);
+    }
+
+    /// The checkpoint `hash` from the buffer it was written from, when it is
+    /// the one written last and no buffer was wanted since, or from the one
+    /// it waits in unwritten.
+    pub(super) fn take_kept(&mut self, hash: ChainHash) -> Option<Vec<TransitPart>> {
+        let kept = self.kept.take_if(|(kept, _)| *kept == hash).map(|(_, parts)| parts);
+        let parts = kept.or_else(|| {
+            self.parked.take_if(|(parked, ..)| *parked == hash).map(|(.., parts)| parts)
+        })?;
+        self.counters.states_kept += 1;
+        Some(parts)
+    }
+
+    /// Whether a buffer holds `hash`: the checkpoint written last, or the one
+    /// that waits unwritten.
+    pub(super) fn keeps(&self, hash: ChainHash) -> bool {
+        self.kept.as_ref().is_some_and(|(kept, _)| *kept == hash)
+            || self.parked.as_ref().is_some_and(|(parked, ..)| *parked == hash)
+    }
+
+    /// A buffer for a checkpoint in transit, without waiting: the one the
+    /// checkpoint written last stays in goes last.
     fn state_buffer(&mut self) -> Option<Vec<TransitPart>> {
-        self.free_states.pop().or_else(|| {
+        let made = self.free_states.pop().or_else(|| {
             (self.made_states < STATE_BUFFERS).then(|| {
                 self.made_states += 1;
                 self.durable
@@ -667,7 +884,8 @@ impl Ssd {
                     })
                     .collect()
             })
-        })
+        });
+        made.or_else(|| self.take_parked()).or_else(|| self.kept.take().map(|(_, parts)| parts))
     }
 
     /// Looks for the pages of a prompt of `looked` tokens (its last one is
@@ -757,11 +975,51 @@ impl Ssd {
             ready: BTreeMap::new(),
             held: Sequence::new(),
             failed: false,
+            alone: false,
         });
         self.next_job += 1;
         self.counters.imports += 1;
         index.announce(owner, &announced);
         Some((first, owner))
+    }
+
+    /// The import of the checkpoint alone at the end of the index's page or
+    /// tail `hash` (`parent` and `depth` as the store has them), for `owner`:
+    /// `None` when one came back alone and the index lost it again before a
+    /// prompt found it there, or when it was cut: the prompt goes on with
+    /// what the cache has, and the drive does not read it again and again.
+    fn want_alone(
+        &mut self,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+        owner: Owner,
+    ) -> Option<(ChainHash, Owner)> {
+        if let Some(job) = self.jobs.iter().find(|job| job.alone && job.pages[0].0 == hash) {
+            return Some((hash, job.owner));
+        }
+        if self.cut.remove(&hash) {
+            return None;
+        }
+        self.jobs.push_back(Import {
+            id: self.next_job,
+            owner,
+            pages: vec![(hash, parent, depth)],
+            state: Some(0),
+            tail: None,
+            state_parts: None,
+            state_asked: false,
+            asked: 1,
+            outstanding: 0,
+            done: 0,
+            ready: BTreeMap::new(),
+            held: Sequence::new(),
+            failed: false,
+            alone: true,
+        });
+        self.next_job += 1;
+        self.counters.imports += 1;
+        Some((hash, owner))
     }
 
     /// The import of the run that ends at `last` was cut ([`Ssd::want`]).

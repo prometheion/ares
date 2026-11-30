@@ -83,6 +83,8 @@ pub enum LoadError {
     Options(String),
     #[error("devices: {0}")]
     Cuda(#[from] ares_cuda::Error),
+    #[error("devices: {0}")]
+    Gpu(#[from] ares_gpu::Error),
     #[error("the model cannot be set up: {0}")]
     Model(String),
     #[error("the model could not be loaded onto the devices: {0}")]
@@ -158,6 +160,13 @@ impl std::fmt::Debug for Loaded {
     }
 }
 
+/// The devices of `held` the watch over the devices' memory holds while the model is served, and
+/// releases at its unload: the CUDA devices, since it reads NVML and counts them by their CUDA
+/// ordinal (a Vulkan device's index would hit a CUDA device's count).
+fn watched(held: &[Held]) -> impl Iterator<Item = &Held> {
+    held.iter().filter(|h| h.device.cuda().is_some())
+}
+
 impl Loaded {
     pub(crate) fn new(runtime: Runtime, name: String, held: Vec<Held>, ram: u64) -> Self {
         let free_loaded =
@@ -167,7 +176,7 @@ impl Loaded {
         // the memory, and the log says when nothing can.
         let watch = ares_runtime::vram::VramWatch::system();
         watch.on_log(Arc::new(|line| tracing::warn!("{line}")));
-        for h in &held {
+        for h in watched(&held) {
             watch.hold(h.device.info());
         }
         Self { runtime: Arc::new(runtime), name, held, ram, free_loaded }
@@ -220,6 +229,7 @@ impl Loaded {
         };
         drop(runtime);
         let mut devices = Vec::new();
+        let mut checks = Vec::new();
         for ((held, before), loaded) in held.iter().zip(free_before).zip(free_loaded) {
             let info = held.device.info();
             match (before, held.device.mem_info()) {
@@ -239,21 +249,12 @@ impl Loaded {
                         Bytes(release.taken),
                         Bytes(after.free),
                     );
-                    // Allocation granularity aside, all of it comes back: what the
-                    // process holds is what it held before the load, by NVML's count
-                    // (the expert slots gave and took VRAM while the model ran), or
-                    // by what the device has free without it.
-                    let kept = match (held.own, ares_cuda::device_use(info.pci)) {
-                        (Some(before), Ok(now)) => now.own.saturating_sub(before),
-                        _ => release.taken.saturating_sub(back),
-                    };
-                    if kept > 16 * MIB {
-                        tracing::warn!(
-                            "device {}: {} of what the model took did not come back",
-                            info.ordinal,
-                            Bytes(kept)
-                        );
-                    }
+                    checks.push((
+                        info.ordinal,
+                        info.pci,
+                        held.own,
+                        release.taken.saturating_sub(back),
+                    ));
                     devices.push(release);
                 }
                 (_, Err(error)) => tracing::warn!("device {}: {error}", info.ordinal),
@@ -261,12 +262,29 @@ impl Loaded {
             }
         }
         let watch = ares_runtime::vram::VramWatch::system();
-        for h in &held {
+        for h in watched(&held) {
             watch.release(h.device.ordinal());
         }
         // These handles go last; a device no other model is on closes with
         // its driver context.
         drop(held);
+        // Allocation granularity aside, all of it comes back: what the process holds is what
+        // it held before the load, by NVML's count (the expert slots gave and took VRAM while
+        // the model ran), or by what the device has free without it. NVML counts after the
+        // handles have gone: the driver keeps the memory of CUDA graph instances in a pool of
+        // the context's until the context closes (`docs/dev/architecture/overview.md`).
+        for (ordinal, pci, own, fallback) in checks {
+            let kept = match (own, ares_cuda::device_use(pci)) {
+                (Some(before), Ok(now)) => now.own.saturating_sub(before),
+                _ => fallback,
+            };
+            if kept > 16 * MIB {
+                tracing::warn!(
+                    "device {ordinal}: {} of what the model took did not come back",
+                    Bytes(kept)
+                );
+            }
+        }
         let rss = rss_before.zip(resident());
         let seconds = begun.elapsed().as_secs_f64();
         tracing::info!(

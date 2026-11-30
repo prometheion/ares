@@ -2,26 +2,36 @@
 //! loaded, for the log: whether its tensor cores add f16 products into f32 at
 //! full rate, which path of the tile kernels each weight type of the file's
 //! layout takes, and which kernels of the device layout serve the rows above a
-//! decode step's. Every card is measured, capped or not, and the faster path
-//! runs; there is no option for another (issue #54).
+//! decode step's; and which decode kernels the routed experts take. Every card
+//! is measured, capped or not, and the faster path runs; there is no option for
+//! another (issue #54).
 
-use ares_cuda::{LayoutTable, PrefillChoice, PrefillPath};
+use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
+use ares_gpu::LayoutSummary;
 
 use super::join;
 
-/// The log's line of one device, without its number.
+/// The log's line of one device, without its number. `nvidia` says whether the device is an
+/// NVIDIA GPU (every CUDA device, and a Vulkan device of that vendor): only there the line names
+/// the tensor cores and the cap of GeForce cards; other vendors' matrix units are named as such.
 pub(crate) fn products_line(
     full_rate: bool,
+    nvidia: bool,
     paths: &[PrefillChoice],
-    tables: &[LayoutTable],
+    tables: &[LayoutSummary],
 ) -> String {
+    let units = if nvidia { "the tensor cores" } else { "the matrix units" };
     let rate = if full_rate {
-        "the tensor cores add f16 products into f32 at full rate"
+        format!("{units} add f16 products into f32 at full rate")
+    } else if nvidia {
+        format!(
+            "{units} add f16 products into f32 at half the rate of f16 sums (the cap of GeForce \
+             cards, which gpu-unlock lifts)"
+        )
     } else {
-        "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
-         GeForce cards, which gpu-unlock lifts)"
+        format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
-    let mut parts = vec![rate.to_owned()];
+    let mut parts = vec![rate];
     if !paths.is_empty() {
         parts.push(format!(
             "tile kernels of the file's layout per weight type (a probe product in ms: int8 / \
@@ -56,7 +66,7 @@ fn path_text(choice: &PrefillChoice) -> String {
     format!("{name} ({} / {} / {})", ms(int8), ms(f16), ms(flushed))
 }
 
-fn table_text(table: &LayoutTable) -> String {
+fn table_text(table: &LayoutSummary) -> String {
     let rows = table.rows.iter().map(|bucket| {
         let up_to = match bucket.up_to_rows {
             u32::MAX => "above".to_owned(),
@@ -76,6 +86,49 @@ fn table_text(table: &LayoutTable) -> String {
     });
     let measured = if table.measured { "" } else { " (not measured: the kept table)" };
     format!("{} {}{measured}", table.ty.name(), join(rows, ", "))
+}
+
+/// The log's line of the experts' decode kernels of one device, without its number: per shape
+/// of its layers with two kernels to choose from, which one each number of rows takes and the
+/// probe's times (microseconds a layer at 1, 2, 4 and 8 rows); `None` when no shape has two.
+pub(crate) fn experts_line(choices: &[(ExpertShape, ExpertChoice)]) -> Option<String> {
+    let probed: Vec<String> = choices
+        .iter()
+        .filter(|(_, c)| !c.measured || c.gate_up_us[0][1] > 0.0 || c.down_us[0][1] > 0.0)
+        .map(|(shape, c)| {
+            let name = format!("{} / {}", shape.gate_ty.name(), shape.down_ty.name());
+            if !c.measured {
+                return format!("{name} not measured (the probe failed): the first kernels");
+            }
+            let times =
+                |us: &[[f32; 2]; 4]| join(us.iter().map(|[a, b]| format!("{a:.1} / {b:.1}")), ", ");
+            let mut parts = Vec::new();
+            if c.gate_up_us[0][1] > 0.0 {
+                let rows: Vec<String> = [1, 2, 4, 8]
+                    .iter()
+                    .zip(c.gate_up_w4)
+                    .filter(|(_, w4)| *w4)
+                    .map(|(rows, _)| rows.to_string())
+                    .collect();
+                let second = if rows.is_empty() { "none".to_owned() } else { rows.join(", ") };
+                parts.push(format!(
+                    "gate and up in the second shape at rows {second} (first / second: {})",
+                    times(&c.gate_up_us)
+                ));
+            }
+            if c.down_us[0][1] > 0.0 {
+                let form = if c.down_rows { "in rows" } else { "by the template" };
+                parts.push(format!("down {form} (template / rows: {})", times(&c.down_us)));
+            }
+            format!("{name}: {}", parts.join(", "))
+        })
+        .collect();
+    (!probed.is_empty()).then(|| {
+        format!(
+            "experts' decode kernels measured (us a layer at 1, 2, 4 and 8 rows): {}",
+            probed.join("; ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -104,7 +157,7 @@ mod tests {
             path: PrefillPath::Int8,
             probe_ms: [0.0; 3],
         };
-        let line = products_line(false, &[measured, floats, kept], &[]);
+        let line = products_line(false, true, &[measured, floats, kept], &[]);
         assert_eq!(
             line,
             "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
@@ -114,8 +167,52 @@ mod tests {
              measured: the kept rule)"
         );
         assert_eq!(
-            products_line(true, &[], &[]),
+            products_line(true, true, &[], &[]),
             "the tensor cores add f16 products into f32 at full rate"
         );
+        // Another vendor's device (on Vulkan) is not told of GeForce cards or gpu-unlock.
+        assert_eq!(
+            products_line(false, false, &[], &[]),
+            "the matrix units add f16 products into f32 at half the rate of f16 sums"
+        );
+        assert_eq!(
+            products_line(true, false, &[], &[]),
+            "the matrix units add f16 products into f32 at full rate"
+        );
+    }
+
+    #[test]
+    fn the_experts_line_names_what_each_shape_with_two_kernels_takes() {
+        let shape = |gate_ty, down_ty| ExpertShape {
+            n_embd: 2560,
+            n_ff: 640,
+            n_experts: 512,
+            top_k: 10,
+            gate_ty,
+            down_ty,
+        };
+        let us = [[40.0, 38.0], [80.0, 79.5], [150.0, 160.0], [300.0, 310.0]];
+        let both = ExpertChoice {
+            gate_up_w4: [true, false, false, false],
+            down_rows: true,
+            measured: true,
+            gate_up_us: us,
+            down_us: [[50.0, 45.0], [100.0, 90.0], [180.0, 170.0], [330.0, 330.0]],
+        };
+        let single = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
+        let choices = [
+            (shape(GgmlType::Q4_K, GgmlType::Q5_1), both),
+            (shape(GgmlType::IQ2_XXS, GgmlType::Q2_0), single),
+            (shape(GgmlType::IQ2_S, GgmlType::Q2_0), ExpertChoice::DEFAULT),
+        ];
+        assert_eq!(
+            experts_line(&choices).unwrap(),
+            "experts' decode kernels measured (us a layer at 1, 2, 4 and 8 rows): q4_K / q5_1: \
+             gate and up in the second shape at rows 1 (first / second: 40.0 / 38.0, 80.0 / \
+             79.5, 150.0 / 160.0, 300.0 / 310.0), down in rows (template / rows: 50.0 / 45.0, \
+             100.0 / 90.0, 180.0 / 170.0, 330.0 / 330.0); iq2_s / q2_0 not measured (the probe \
+             failed): the first kernels"
+        );
+        assert_eq!(experts_line(&choices[1..2]), None);
     }
 }

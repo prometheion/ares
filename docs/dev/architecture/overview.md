@@ -175,6 +175,7 @@ machine (RTX 4070 + RTX 3060, Qwen3.8-27B) or read from the engines listed in
 | `ares-cuda` | Driver API bound at run time, devices, memory, streams, events, modules, decode weight kernels for all 28 weight types, prefill weight kernels for eleven, the layer kernels of `qwen35`, attention over the stored K/V formats, the sampler's kernels, the image tower's kernels besides its products, the mesh that sums across devices over peer access or the host | Device layer, decode, layer and attention kernels done; prefill kernels verified, their pass over the weights 1.3 times as fast as the fork's whole prefill; tested on both GPUs, with and without peer access |
 | `ares-grammar` | The grammar engine on the host: GBNF grammars, JSON schemas and Lark grammars turned into the set of tokens that may come next (llguidance behind a vocabulary of bytes per token), the reasoning gate, the cut of forbidden drafts | Done; GPU-free tests of the engine, and through the runtime and the server; see [Sampling](sampling.md) |
 | `ares-vulkan` | The same device-level surface on Vulkan; decode and prefill weight kernels for all 28 weight types as compute shaders, the prefill ones on cooperative matrices; the layer kernels; attention over the stored K/V formats; the sampler's kernels; sums between devices | Device layer and weight, layer, attention and sampler kernels done (23 device, 9 kernel, 8 layer, 4 layout, 9 mesh, 9 attention and 8 sampler tests on both GPUs; the sampler's records equal `ares-sampler`'s reference bit for bit); no expert or `qwen4exp` kernels and no model yet |
+| `ares-gpu` | One surface over `ares-cuda` and `ares-vulkan`: the trait `Gpu`, which names a backend by its types, and traits with `ares-cuda`'s methods for the device layer, the weight, layer, attention, sampler and DFlash kernels, the attention planner, the mesh and the lane; page-locked memory of either backend for the books of the RAM limit; `Cuda` forwards, `Vulkan` converts the plain data; the benchmarks that run both backends side by side | Used by the shared blocks, `qwen35`, the runtime and the server (2026-11-30): `qwen35` runs on one Vulkan device; Flash-Next, the splits, the image tower and DFlash stay CUDA's (GitHub issue #42) |
 | `ares-state` | Page pool, page tables with copy on write, the prefix index (pages published as they fill, tails, announcements, priority classes), the checkpoint policy for recurrent state, page layouts | Done as bookkeeping; randomised model checks; the conductor's prefix cache uses them (see `ares-runtime`) |
 | `ares-store` | State on disk: pages and checkpoints by content hash in segment files, per fingerprint, with a size limit, read and written with direct I/O outside of its index | Done as a store of opaque bytes, tested against restarts, the limit and damaged files; the prefix cache of `qwen35` keeps its level on SSD in it (`--cache`) |
 | `ares-io` | Reads of weights straight from the model file: io_uring with direct I/O, demand before prefetch, cancel and promote, copies of a file on several drives with the reads spread over them, a map from experts to file ranges, row reads behind a cache | Done, tested against real files and on two drives; 1.4 to 1.7 GiB/s of random expert-sized reads per SSD of the development machine and 2.9 to 3.0 GiB/s over both; the expert store and the n-gram rows of `qwen4exp` read through it |
@@ -503,6 +504,38 @@ model whose step needs the host to go on while the device runs, because a layer
 waits for an expert that the host brings, also serves that in
 `DeviceModel::wait`, where the thread would otherwise block in the driver for the
 end of its step.
+**The 27B's steps of few rows run as CUDA graphs** (`blocks/graphs.rs`, 2026-11-29). A
+device runs the kernels of a graph with less time between them than kernels launched one by
+one: 0.95 to 1.27 us less a kernel on the RTX 3060, 0.52 to 0.65 on the RTX 4070, where a step of
+the 27B has about 1 300 kernels on a device ([`kernel-profile.md`](../experiments/kernel-profile.md),
+"Lever 6"). A step's kernels take other arguments at every step, so the part records its blocks
+into a graph at every step (recording runs nothing and costs the host about what launching
+does) and brings an instance it keeps for the piece up to date from it, the way of llama.cpp.
+An instance takes the arguments, grids and kernels of any recording of its piece with as many
+nodes, so a piece keeps one instance a shape (up to four), not one a row count: an instance
+holds about 7 KiB of the device's memory a kernel, and instances by row count kept 200 MiB on
+each card for the steps with drafts. The blocks are recorded in pieces of 1, 2, 4 and then 8,
+so that the device starts on the first while the host records the next, in steps of up to 16
+rows (`GRAPH_ROWS`) on one device and under a tensor split whose merges push their rows;
+prompts, steps cut into groups and a part that keeps a profile launch kernel by kernel. The
+output is the launches' bit for bit: `qwen35_device` on one device, `qwen35_device_runtime` on
+every placement with two sequences at once, f16 and f32 merges and windows of 2 to 17 rows, and
+the 27B's fingerprint on two cards against `qwen35_run --launches` (`Options::graphs`, a tool of
+the tests). `/metrics` counts the pieces, those that needed an instance of their own and the
+instantiations that failed (`ares_graph_pieces_total` and the two after it). An instance takes
+memory of the driver's own pool, outside the plan's buffers and inside the headroom the server
+leaves every device for the driver (`VRAM_HEADROOM`, 256 MiB): 20 to 28 MiB a card at the
+production settings. An instantiation that fails drops the part's instances (the driver gives
+their memory to the next) and tries once more; when that fails too, the step ends with the
+error and the part launches kernel by kernel from then on. The recorded piece cannot be
+launched kernel by kernel instead: the tensor split's merges took their tokens when it was
+recorded.
+Making a new instance can wait until the device has run everything enqueued before it (when
+the driver grows its memory for graphs): harmless for the 27B, whose queued kernels need
+nothing from the host. Flash-Next's layers do (a missing expert is brought by the host while
+its kernel waits), and with each layer as a graph its reading of a context stood still on the
+real model in such a wait, also with the instance made on a thread of its own while the host
+served the store; its layers launch kernel by kernel.
 A model whose device side carries out the step record's copies and replay
 segments says so (`Model::prefix_cache`, with the bytes of one checkpoint on
 each device) and takes part in the prefix cache; one that does not has none.

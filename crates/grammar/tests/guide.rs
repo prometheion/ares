@@ -31,13 +31,23 @@ fn a_structure_from_the_reply_start_binds_the_first_token() {
     assert_eq!(allowed_tokens(&mask), vec![b'e' as u32]);
 }
 
+/// Whether the mask after `reply` is the one of a reply that thinks and may
+/// not end: every token but the end.
+fn thinking(toy: &Toy, g: &mut Guide, reply: &[u32]) -> bool {
+    g.mask(reply, &[]).unwrap().is_some_and(|mask| {
+        let allowed = allowed_tokens(&mask);
+        allowed.len() as u32 == toy.vocab.len() - 1 && !allowed.contains(&toy.eos)
+    })
+}
+
 #[test]
 fn the_reasoning_is_free_and_the_answer_after_its_closing_tag_is_bound() {
     let toy = toy();
     let mut g = guide(&toy, Shape::Gbnf(YES_NO.into()), after_reasoning(None));
     let think = toy.tokens("hmm, maybe 100? ");
-    assert!(g.mask(&[], &[]).unwrap().is_none(), "free from the first token");
-    assert!(g.mask(&think, &[]).unwrap().is_none(), "free while it thinks");
+    // Free from the first token, but for the end: the reply has an answer.
+    assert!(thinking(&toy, &mut g, &[]), "free from the first token");
+    assert!(thinking(&toy, &mut g, &think), "free while it thinks");
     let mut reply = think.clone();
     reply.extend(toy.tokens("</think>"));
     let mask = g.mask(&reply, &[]).unwrap().expect("bound after the tag");
@@ -57,7 +67,7 @@ fn a_closing_tag_spelled_with_several_tokens_closes_the_reasoning_too() {
     let mut g = guide(&toy, Shape::Gbnf(YES_NO.into()), after_reasoning(None));
     // "</" "think" ">" as separate byte tokens.
     let reply = bytes("</think>");
-    assert!(g.mask(&reply[..7], &[]).unwrap().is_none());
+    assert!(thinking(&toy, &mut g, &reply[..7]));
     let mask = g.mask(&reply, &[]).unwrap().expect("bound");
     assert_eq!(allowed_tokens(&mask), vec![b'n' as u32, b'y' as u32]);
 }
@@ -90,7 +100,7 @@ fn a_reply_that_may_begin_with_the_opening_tag_may_think_or_answer() {
     assert!(first.contains(&(b'y' as u32)) && first.contains(&(b'n' as u32)), "or the answer");
     assert!(!first.contains(&(b'z' as u32)));
     // The tag was taken: the reasoning is free until it is closed.
-    assert!(g.mask(&[think], &[]).unwrap().is_none());
+    assert!(thinking(&toy, &mut g, &[think]));
     let mut reply = vec![think];
     reply.extend(toy.tokens("ok</think>"));
     let mask = g.mask(&reply, &[]).unwrap().expect("bound");
@@ -109,7 +119,7 @@ fn an_opening_tag_in_several_tokens_is_followed_token_by_token() {
     let mask = g.mask(&reply, &[]).unwrap().expect("still in the tag");
     assert!(mask_allows(&mask, b'n' as u32) && !mask_allows(&mask, b'y' as u32));
     let mut reply = bytes("<think>");
-    assert!(g.mask(&reply, &[]).unwrap().is_none(), "thinking");
+    assert!(thinking(&toy, &mut g, &reply), "thinking");
     reply.extend(toy.tokens("</think>"));
     assert!(g.mask(&reply, &[]).unwrap().is_some(), "answering");
 }

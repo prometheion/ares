@@ -57,10 +57,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
+use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::{Gguf, Value};
-use ares_tokenizer::{
-    ChatOptions, EncodeOptions, Json, Message, TokenKind, Tokenizer, Tool, ToolCall,
-};
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
 use sha2::{Digest, Sha256};
 
 const USAGE: &str = "usage:
@@ -237,7 +236,7 @@ fn probe_conversation(tokenizer: &Tokenizer) -> Option<String> {
     assistant.tool_calls = vec![ToolCall {
         id: Some("call_0".to_owned()),
         name: "run".to_owned(),
-        arguments: r#"{"command": "ls"}"#.to_owned(),
+        arguments: Json::Object(vec![("command".to_owned(), text("ls"))]),
     }];
     let mut result = Message::new("tool", "a b");
     result.name = "run".to_owned();

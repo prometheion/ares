@@ -25,8 +25,8 @@ use ares_sampler::{
     SampleParams, SamplePick, SampleRow, Stage, TokenMask, sample_reference,
 };
 use ares_vulkan::{
-    Args, Device, DeviceBuffer, DevicePtr, Module, SampleBatch, SamplePlan, SamplerKernels,
-    Segment, StepRecord, Stream, device_count,
+    Args, Device, DeviceBuffer, DevicePtr, Module, SampleBatch, SamplePlan, SamplerKernels, Stream,
+    test_devices,
 };
 
 /// Ends the process at once when it exits, with the status it exits with: no exit handler of
@@ -59,10 +59,15 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
             return None;
         }
-        let count = device_count().expect("the Vulkan loader");
-        assert!(count > 0, "ARES_TEST_VULKAN is set but the loader reports no device");
+        // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
+        // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
+        let ordinals = test_devices().expect("the Vulkan loader");
+        if ordinals.is_empty() {
+            eprintln!("skipped: the switches leave no device (the reasons are above)");
+            return None;
+        }
         let opened: Vec<Device> =
-            (0..count).map(|i| Device::open(i).expect("open device")).collect();
+            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })
@@ -608,6 +613,81 @@ fn a_token_map_and_slices_give_the_same_picks() {
     }
 }
 
+/// Rows that are hard for the kernels that find the best tokens and build
+/// the histograms: every logit equal, the best tokens next to each other or
+/// all in the columns one thread of a block reads, and fewer tokens than
+/// candidates.
+#[test]
+fn rows_whose_best_tokens_crowd_together_equal_the_host() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x5eed_1234_abcd_0005);
+    let lp = |top, after_chain| Logprobs { top, chosen: true, after_chain };
+    for device in devices {
+        let kernels = SamplerKernels::load(device).unwrap();
+        for n in [5000usize, 248_320] {
+            let sampled = SampleParams {
+                temperature: 1.0,
+                seed: 0x0123_4567_89ab_cdef,
+                vocab: n as u32,
+                ..SampleParams::GREEDY
+            };
+            let own = SampleParams { logprobs: lp(20, false), ..SampleParams::GREEDY };
+            let settings = [
+                SampleParams::GREEDY,
+                own,
+                SampleParams { top_k: 40, top_p: 0.9, logprobs: lp(20, true), ..sampled },
+                SampleParams { top_k: 1000, ..sampled },
+                SampleParams { top_p: 0.95, ..sampled },
+                SampleParams { typical_p: 0.8, ..sampled },
+                SampleParams { min_p: 0.05, logprobs: lp(20, true), ..sampled },
+            ];
+            let shapes: Vec<(&str, Vec<f32>)> = vec![
+                ("equal", vec![1.5; n]),
+                ("descending", (0..n).map(|i| -(i as f32) * 1e-3).collect()),
+                ("ascending", (0..n).map(|i| i as f32 * 1e-3).collect()),
+                // The columns one thread of a block of 256 reads.
+                (
+                    "one thread",
+                    (0..n)
+                        .map(|i| if i % 256 == 7 { 30.0 + (i % 1000) as f32 } else { rng.normal() })
+                        .collect(),
+                ),
+                // Forty neighbours, most of them equal.
+                (
+                    "neighbours",
+                    (0..n)
+                        .map(
+                            |i| {
+                                if (4100..4140).contains(&i) { 20.0 + (i % 7) as f32 } else { -3.0 }
+                            },
+                        )
+                        .collect(),
+                ),
+                (
+                    "three tokens",
+                    (0..n)
+                        .map(|i| if i % (n / 3) == 11 { 2.0 } else { f32::NEG_INFINITY })
+                        .collect(),
+                ),
+                ("no token", vec![f32::NEG_INFINITY; n]),
+            ];
+            // A permutation: column i is token map[i].
+            let mut map: Vec<u32> = (0..n as u32).collect();
+            for i in (1..n).rev() {
+                map.swap(i, rng.below(i + 1));
+            }
+            for (what, logits) in &shapes {
+                let params: Vec<SampleRow> =
+                    settings.iter().enumerate().map(|(i, p)| p.row(i as u32)).collect();
+                let rows = vec![logits.clone(); params.len()];
+                let extras = Extras::none(rows.len());
+                check(device, &kernels, &rows, &params, &extras, &[], None, what);
+                check(device, &kernels, &rows, &params, &extras, &[n * 5 / 8], Some(&map), what);
+            }
+        }
+    }
+}
+
 /// Corrections of random tokens and random masks for `rows` rows of a
 /// vocabulary of `vocab` tokens.
 fn random_extras(rng: &mut Rng, vocab: usize, rows: usize) -> Extras {
@@ -674,6 +754,95 @@ fn corrections_and_masks_equal_the_host() {
                 }
             }
         }
+    }
+}
+
+/// The logits of chosen tokens at wanted rows (`SamplerKernels::scores`, what a decision reads):
+/// the value of the token's column in the row, or NaN for a token another slice holds, with and
+/// without a token map, for the whole vocabulary and for slices of it.
+#[test]
+fn the_scores_of_chosen_tokens_are_their_logits() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x5eed_1234_abcd_0008);
+    for device in devices {
+        let kernels = SamplerKernels::load(device).unwrap();
+        let stream = Stream::new(device).unwrap();
+        let (n, n_rows) = (4097usize, 3usize);
+        let rows: Vec<Vec<f32>> = (0..n_rows).map(|_| row(&mut rng, n, Shape::Peaked)).collect();
+        let params = vec![SampleParams::GREEDY.row(0); n_rows];
+        let extras = Extras::none(n_rows);
+        let mut map: Vec<u32> = (0..n as u32).collect();
+        for i in (1..n).rev() {
+            map.swap(i, rng.below(i + 1));
+        }
+        let pairs: Vec<[u32; 2]> = (0..300)
+            .map(|k| {
+                // Tokens past the vocabulary too: no slice holds them.
+                let token = if k % 50 == 7 { n as u32 + 3 } else { rng.below(n) as u32 };
+                [rng.below(n_rows) as u32, token]
+            })
+            .collect();
+        let pair_words: Vec<u32> = pairs.iter().flatten().copied().collect();
+        let pairs_buffer = buffer(device, &u32_bytes(&pair_words));
+        for with_map in [false, true] {
+            let map = with_map.then_some(&map[..]);
+            for range in [0..n, 0..n * 5 / 8, n * 5 / 8..n] {
+                let slice = Slice::new(
+                    device,
+                    &stream,
+                    &kernels,
+                    &rows,
+                    &params,
+                    &extras,
+                    range.clone(),
+                    map,
+                    1,
+                    0,
+                );
+                let out = DeviceBuffer::new(device, pairs.len() as u64 * 4).unwrap();
+                // SAFETY: the slice holds `n_rows` rows, the pairs name rows below that.
+                unsafe {
+                    kernels
+                        .scores(
+                            &stream,
+                            &slice.batch,
+                            pairs_buffer.ptr(),
+                            pairs.len() as u32,
+                            out.ptr(),
+                        )
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let mut bytes = vec![0u8; pairs.len() * 4];
+                out.read(0, &mut bytes).unwrap();
+                for (k, (got, [r, token])) in bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .zip(&pairs)
+                    .enumerate()
+                {
+                    let column = match map {
+                        Some(map) => map.iter().position(|t| t == token),
+                        None => Some(*token as usize).filter(|&c| c < n),
+                    };
+                    let want = column.filter(|c| range.contains(c)).map(|c| rows[*r as usize][c]);
+                    match want {
+                        Some(v) => assert_eq!(
+                            got.to_bits(),
+                            v.to_bits(),
+                            "pair {k} (row {r}, token {token}), map {with_map}, {range:?}"
+                        ),
+                        None => assert!(
+                            got.is_nan(),
+                            "pair {k} (row {r}, token {token}) is not in {range:?}: {got}"
+                        ),
+                    }
+                }
+            }
+        }
+        println!("{}: the scores equal the logits", device.info().name);
     }
 }
 
@@ -1065,14 +1234,12 @@ fn the_arithmetic_of_the_shaders_equals_the_hosts() {
 }
 
 /// The kernels that keep a draft chain on the device move exactly what they name: the picks into
-/// the records the next kernels read, the rows of the hidden state a chain starts from, and the
-/// carry of each sequence through a step, a window that verified and its commit.
+/// the records the next kernels read, and the rows of the hidden state a chain starts from.
 #[test]
 fn the_draft_kernels_move_what_they_name() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x5eed_1234_abcd_0007);
     let d = 37usize;
-    let carry_rows = 4usize;
     let floats = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| rng.normal()).collect() };
     let read_f32 = |buffer: &DeviceBuffer| -> Vec<f32> {
         let mut bytes = vec![0u8; buffer.len() as usize];
@@ -1163,126 +1330,5 @@ fn the_draft_kernels_move_what_they_name() {
                 "row {r} of the gather"
             );
         }
-
-        // A step of three windows: a first window of a sequence at position 0 (slot 1), a direct
-        // window (slot 0), and a window that continues a sequence (slot 2).
-        let seg = |row0, n_rows, slot, pos0, direct| Segment { row0, n_rows, slot, pos0, direct };
-        let segments = [seg(0, 3, 1, 0, false), seg(3, 4, 0, 5, true), seg(7, 2, 2, 9, false)];
-        let mut step = StepRecord::new(&segments, &[0; 9], None, &[]).unwrap();
-        let hidden = floats(&mut rng, 9 * d);
-        let carry = floats(&mut rng, 3 * carry_rows * d);
-        let step_buffer = buffer(device, step.as_bytes());
-        let hidden_buffer = buffer(device, &f32_bytes(&hidden));
-        let carry_buffer = buffer(device, &f32_bytes(&carry));
-        let out = DeviceBuffer::new(device, (9 * d * 4) as u64).unwrap();
-        let dims = step.dims();
-        // SAFETY: the buffers hold the record, the rows and the carries the calls name.
-        unsafe {
-            kernels
-                .shift_hidden(
-                    &stream,
-                    step_buffer.ptr(),
-                    dims.n_segs,
-                    dims.max_seg_rows,
-                    hidden_buffer.ptr(),
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    out.ptr(),
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let shifted = read_f32(&out);
-        let carry_row = |slot: usize, row: usize| &carry[(slot * carry_rows + row) * d..][..d];
-        for s in &segments {
-            for i in 0..s.n_rows as usize {
-                let r = s.row0 as usize + i;
-                let want: Vec<f32> = if i > 0 {
-                    hidden[(r - 1) * d..r * d].to_vec()
-                } else if s.pos0 == 0 {
-                    vec![0.0; d]
-                } else {
-                    carry_row(s.slot as usize, 0).to_vec()
-                };
-                assert_eq!(
-                    shifted[r * d..(r + 1) * d].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "row {r} of the shift"
-                );
-            }
-        }
-
-        // Keeping the step's final hidden states in the carries: every row of a window that is
-        // not direct (up to the carry's rows), the last row of a direct one in row 0.
-        // SAFETY: as above.
-        unsafe {
-            kernels
-                .keep_hidden(
-                    &stream,
-                    step_buffer.ptr(),
-                    dims.n_segs,
-                    dims.max_seg_rows,
-                    hidden_buffer.ptr(),
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let mut want = carry.clone();
-        for s in &segments {
-            for i in 0..s.n_rows as usize {
-                let r = s.row0 as usize + i;
-                let at = if s.direct {
-                    if i + 1 != s.n_rows as usize {
-                        continue;
-                    }
-                    0
-                } else if i >= carry_rows {
-                    continue;
-                } else {
-                    i
-                };
-                want[(s.slot as usize * carry_rows + at) * d..][..d]
-                    .copy_from_slice(&hidden[r * d..(r + 1) * d]);
-            }
-        }
-        let kept = read_f32(&carry_buffer);
-        assert_eq!(
-            kept.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the carries after keep"
-        );
-
-        // The commit: a window that verified two of its three rows moves row 1 to row 0; one
-        // that kept one row, and a direct one, leave the carry as it is.
-        step.set_accepted(0, 2).unwrap();
-        step.set_accepted(2, 1).unwrap();
-        let commit = buffer(device, step.as_bytes());
-        // SAFETY: as above.
-        unsafe {
-            kernels
-                .commit_hidden(
-                    &stream,
-                    commit.ptr(),
-                    dims.n_segs,
-                    carry_buffer.ptr(),
-                    carry_rows as u32,
-                    d as u32,
-                )
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let row1 = want[(carry_rows + 1) * d..][..d].to_vec();
-        want[carry_rows * d..][..d].copy_from_slice(&row1);
-        let committed = read_f32(&carry_buffer);
-        assert_eq!(
-            committed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the carries after the commit"
-        );
-        println!("{}: the draft kernels move what they name", device.info().name);
     }
 }

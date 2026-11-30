@@ -1,0 +1,246 @@
+//! Host memory that the devices copy from and to on their streams: the counterpart of
+//! CUDA's page-locked memory (`PinnedBuffer`, `HostRegistration`), with the same calls.
+//!
+//! Vulkan's copy commands name buffers, not host addresses, so host memory reaches a device
+//! as an import (`VK_EXT_external_memory_host`): a buffer of the device over the same
+//! physical pages. CUDA's page-locked memory is portable (every device of the process copies
+//! from it), and so is this: a range is imported into every device that is open when it is
+//! locked ([`Device::open_devices`]), and a process-wide table maps a host address to its
+//! address on each device. [`Stream::copy_from_host`](crate::Stream::copy_from_host) and
+//! [`Stream::copy_to_host`](crate::Stream::copy_to_host) look the address up there and record
+//! a copy between two buffers of the device, so they take any pointer into such memory, as
+//! CUDA's do. A pointer outside it, or into memory locked before the stream's device was
+//! opened, is refused with the reason; CUDA would copy ordinary memory through a buffer of
+//! the driver and wait for it.
+//!
+//! The imports are made and dropped where the caller locks and unlocks the memory, which the
+//! engine does between steps (`ares-cuda`'s gate has the rule); dropping a buffer of this
+//! crate waits for its device, as `cuMemFreeHost` does.
+
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
+
+use crate::Device;
+use crate::device::lock;
+use crate::error::{Error, Result};
+use crate::memory::{DeviceBuffer, DevicePtr, HostPages};
+
+/// One locked range and its address on each device it was imported into.
+struct Range {
+    start: usize,
+    len: usize,
+    /// (device, address of `start` on it).
+    at: Vec<(usize, DevicePtr)>,
+}
+
+/// Every locked range of the process.
+static RANGES: Mutex<Vec<Range>> = Mutex::new(Vec::new());
+
+/// A key of a device in [`RANGES`]: the address of its shared state.
+fn key(device: &Device) -> usize {
+    Arc::as_ptr(&device.0) as usize
+}
+
+/// The imports of one range into every open device, in [`RANGES`] while they live.
+struct Imports {
+    start: usize,
+    /// Dropped after the range left the table (fields drop after `Drop::drop`).
+    _buffers: Vec<DeviceBuffer>,
+}
+
+impl Imports {
+    /// Imports `len` bytes at `ptr` (the memory of `pages`, or the caller's) into every open
+    /// device and enters them in the table.
+    ///
+    /// # Safety
+    ///
+    /// The range must stay mapped while the value lives and be aligned for imports.
+    unsafe fn new(ptr: *mut u8, len: usize, pages: Option<&Arc<HostPages>>) -> Result<Self> {
+        let devices = Device::open_devices();
+        if devices.is_empty() {
+            return Err(Error::invalid("page-locked memory", "no device is open"));
+        }
+        let mut buffers = Vec::with_capacity(devices.len());
+        let mut at = Vec::with_capacity(devices.len());
+        for device in &devices {
+            let buffer = match pages {
+                Some(pages) => DeviceBuffer::import_host(device, pages)?,
+                // SAFETY: the caller's guarantee.
+                None => unsafe { DeviceBuffer::import_host_range(device, ptr, len)? },
+            };
+            at.push((key(device), buffer.ptr()));
+            buffers.push(buffer);
+        }
+        let start = ptr as usize;
+        let mut ranges = lock(&RANGES);
+        if ranges.iter().any(|r| r.start < start + len && start < r.start + r.len) {
+            return Err(Error::invalid(
+                "page-locked memory",
+                format!("{len} bytes at {start:#x} overlap memory that is locked already"),
+            ));
+        }
+        ranges.push(Range { start, len, at });
+        Ok(Self { start, _buffers: buffers })
+    }
+}
+
+impl Drop for Imports {
+    fn drop(&mut self) {
+        lock(&RANGES).retain(|r| r.start != self.start);
+    }
+}
+
+/// The address on `device` of the `len` bytes of locked host memory at `ptr`.
+pub(crate) fn address(device: &Device, ptr: usize, len: usize) -> Result<DevicePtr> {
+    let ranges = lock(&RANGES);
+    let range = ranges
+        .iter()
+        .find(|r| r.start <= ptr && ptr.saturating_add(len) <= r.start + r.len)
+        .ok_or_else(|| {
+            Error::invalid(
+                "host copy",
+                format!(
+                    "{len} bytes at {ptr:#x} are not in page-locked memory (PinnedBuffer, \
+                     HostRegistration)"
+                ),
+            )
+        })?;
+    let (_, base) = range.at.iter().find(|(k, _)| *k == key(device)).ok_or_else(|| {
+        Error::invalid(
+            "host copy",
+            format!(
+                "the page-locked memory at {ptr:#x} was locked before device {} was opened",
+                device.ordinal()
+            ),
+        )
+    })?;
+    Ok(base.offset((ptr - range.start) as u64))
+}
+
+/// Page-locked host memory, freed when dropped: `len` zeroed bytes that every device open
+/// when it was made copies from and to on its streams (CUDA's portable `cuMemHostAlloc`).
+/// It counts against a ledger of host RAM as device memory counts against VRAM.
+pub struct PinnedBuffer {
+    pages: Arc<HostPages>,
+    len: usize,
+    _imports: Imports,
+}
+
+// SAFETY: the buffer owns its memory exclusively, like a `Box<[u8]>`; the devices that import
+// it write it only where the caller enqueued a copy.
+unsafe impl Send for PinnedBuffer {}
+// SAFETY: shared access only hands out `&[u8]`.
+unsafe impl Sync for PinnedBuffer {}
+
+impl std::fmt::Debug for PinnedBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedBuffer").field("len", &self.len).finish()
+    }
+}
+
+impl PinnedBuffer {
+    /// Allocates `len` zeroed, page-locked bytes for the open devices, `device` among them.
+    pub fn new(device: &Device, len: usize) -> Result<Self> {
+        if len == 0 {
+            return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
+        }
+        let devices = Device::open_devices();
+        let mut refs: Vec<&Device> = devices.iter().collect();
+        if !devices.iter().any(|d| key(d) == key(device)) {
+            refs.push(device);
+        }
+        let pages = Arc::new(HostPages::new(&refs, len)?);
+        // SAFETY: the pages live as long as the imports (both are fields of the value), and
+        // are aligned for every device's imports.
+        let imports = unsafe { Imports::new(pages.as_ptr(), pages.len(), Some(&pages))? };
+        Ok(Self { pages, len, _imports: imports })
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.pages.as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.pages.as_ptr()
+    }
+}
+
+impl Deref for PinnedBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the pages hold at least `len` zeroed bytes owned by `self`; a device writes
+        // them only through a copy the caller enqueued and waited for.
+        unsafe { std::slice::from_raw_parts(self.pages.as_ptr(), self.len) }
+    }
+}
+
+impl DerefMut for PinnedBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`, and `&mut self` makes the access exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.pages.as_ptr(), self.len) }
+    }
+}
+
+/// Existing host memory that was locked in place for the devices, unlocked when dropped
+/// (CUDA's `cuMemHostRegister`): the engine's large chunks become a source and a target of
+/// copies without a second copy in RAM. Memory mapped without write access (a model file
+/// mapped read-only, CUDA's `read_only`) is refused by name: Vulkan has no read-only import.
+pub struct HostRegistration {
+    _imports: Imports,
+}
+
+// SAFETY: the registration is a set of imports that may be dropped on any thread.
+unsafe impl Send for HostRegistration {}
+
+impl std::fmt::Debug for HostRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostRegistration").finish_non_exhaustive()
+    }
+}
+
+impl HostRegistration {
+    /// Locks `len` bytes at `ptr` for the open devices, `device` among them. `read_only`
+    /// is CUDA's flag for memory that cannot be written, which Vulkan's import does not have:
+    /// such memory is refused with [`Error::Unsupported`] before anything is tried. (Tried
+    /// on the NVIDIA driver, 615.78 on 2026-11-30, the import of a read-only file mapping
+    /// failed as "out of device memory", and after the mapping was unmapped every later
+    /// allocation of the process on that device failed the same way.)
+    ///
+    /// # Safety
+    ///
+    /// The range must stay mapped and unchanged in layout until the returned value is
+    /// dropped, and `ptr` must be aligned to the page size with `len` a multiple of it.
+    pub unsafe fn new(
+        device: &Device,
+        ptr: *const u8,
+        len: usize,
+        read_only: bool,
+    ) -> Result<Self> {
+        if read_only {
+            return Err(Error::Unsupported {
+                device: device.info().name.clone(),
+                reason: "memory mapped without write access cannot be locked: \
+                         VK_EXT_external_memory_host has no read-only import"
+                    .into(),
+            });
+        }
+        // SAFETY: the caller's guarantee.
+        let imports = unsafe { Imports::new(ptr.cast_mut(), len, None)? };
+        Ok(Self { _imports: imports })
+    }
+
+    /// Locks `len` bytes at `ptr` and gives their address for the kernels of `device`, which
+    /// read and write the memory over the bus through it. (On CUDA the address is the same on
+    /// every device; here each device has its own, and this is `device`'s.)
+    ///
+    /// # Safety
+    ///
+    /// As for [`HostRegistration::new`].
+    pub unsafe fn mapped(device: &Device, ptr: *mut u8, len: usize) -> Result<(Self, DevicePtr)> {
+        // SAFETY: the caller's guarantee.
+        let registration = unsafe { Self::new(device, ptr, len, false)? };
+        let at = address(device, ptr as usize, len)?;
+        Ok((registration, at))
+    }
+}

@@ -51,10 +51,6 @@ pub enum ActivationForm {
     Int8,
     /// f16, each row divided by a power of two that is stored behind the values.
     F16,
-    /// The f32 rows as they are: what the decode kernels of the float types (F32, F16,
-    /// BF16 matrices in the file's layout) read. CUDA's int8 form carries this copy
-    /// inside; here it is a form of its own, so that no other product pays for it.
-    F32,
 }
 
 /// One kernel of the family over a device layout: the weight rows and activation
@@ -229,12 +225,12 @@ impl Layouts {
                 let shapes = SHAPES
                     .iter()
                     .map(|shape| {
-                        Ok(Lazy::new(device, image(&format!("mml_{}_{suffix}", shape.name))?))
+                        Ok(Lazy::new_32(device, image(&format!("mml_{}_{suffix}", shape.name))?))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TypeKernels {
                     ty: *ty,
-                    repack: Lazy::new(device, image(&format!("mml_repack_{suffix}"))?),
+                    repack: Lazy::new_32(device, image(&format!("mml_repack_{suffix}"))?),
                     shapes: <[Arc<Lazy>; 6]>::try_from(shapes).expect("six shapes"),
                 })
             })
@@ -295,7 +291,7 @@ fn no_layout(ty: GgmlType) -> Error {
 fn check_near_operands(device: &Device) -> Result<bool> {
     let stream = Stream::new(device)?;
     let out = DeviceBuffer::new(device, 256 * 4)?;
-    let function = Module::load(device, image("coop_layout_check8")?)?.function("main")?;
+    let function = Module::load_32(device, image("coop_layout_check8")?)?.function("main")?;
     // SAFETY: `out` holds the 256 floats the kernel writes.
     unsafe { function.launch(&stream, [1, 1, 1], Args::new().ptr(out.ptr()))? };
     stream.synchronize()?;
@@ -483,9 +479,7 @@ impl Kernels {
                 Ok(ActivationForm::F16)
             }
             Layout::File => Ok(match self.file_path(ty, precision, n_rows)? {
-                None if Self::needs_quantized_activations(ty) => ActivationForm::Int8,
-                None => ActivationForm::F32,
-                Some(PrefillPath::Int8) => ActivationForm::Int8,
+                None | Some(PrefillPath::Int8) => ActivationForm::Int8,
                 Some(PrefillPath::F16 | PrefillPath::F16Flush) => ActivationForm::F16,
             }),
         }
@@ -496,13 +490,10 @@ impl Kernels {
         match form {
             ActivationForm::Int8 => Self::quantized_activation_bytes(n_in, n_rows),
             ActivationForm::F16 => Self::prefill_activation_bytes(PrefillPath::F16, n_in, n_rows),
-            ActivationForm::F32 => u64::from(n_in) * u64::from(n_rows) * 4,
         }
     }
 
-    /// Prepares `n_rows` rows of `n_in` f32 values at `x` in `form` at `out`. For
-    /// [`ActivationForm::F32`] that is a copy; a caller that keeps `x` can pass it to
-    /// the product instead.
+    /// Prepares `n_rows` rows of `n_in` f32 values at `x` in `form` at `out`.
     ///
     /// # Safety
     ///
@@ -524,12 +515,6 @@ impl Kernels {
                 ActivationForm::Int8 => self.quantize_activation_rows(stream, x, out, n_in, n_rows),
                 ActivationForm::F16 => {
                     self.prepare_prefill_activations(stream, PrefillPath::F16, x, out, n_in, n_rows)
-                }
-                ActivationForm::F32 => {
-                    let bytes = Self::activation_bytes(form, n_in, n_rows);
-                    let len = usize::try_from(bytes)
-                        .map_err(|_| Error::invalid("activations", "size overflows usize"))?;
-                    stream.copy(out, x, len)
                 }
             }
         }

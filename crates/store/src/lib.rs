@@ -63,7 +63,7 @@
 //! are is the business of whoever owns the devices; each part carries a tag of
 //! the caller's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -369,6 +369,11 @@ pub struct PageStore {
     segments: BTreeMap<u32, Segment>,
     pages: HashMap<[u8; 16], Location>,
     states: HashMap<[u8; 16], Location>,
+    /// The states this process wrote since it opened the store. Their pages
+    /// may still be on its devices or in its RAM, where the store does not
+    /// see them, so they count as reached ([`PageStore::victim`]) until the
+    /// store is opened again, by a process that holds nothing of theirs.
+    written_here: HashSet<[u8; 16]>,
     /// The pages stored under each parent: the next page of a chain, and the
     /// partly used pages (tails) that go on from it.
     children: HashMap<[u8; 16], Vec<[u8; 16]>>,
@@ -598,6 +603,7 @@ impl PageStore {
             segments: BTreeMap::new(),
             pages: HashMap::new(),
             states: HashMap::new(),
+            written_here: HashSet::new(),
             children: HashMap::new(),
             active: [None; 2],
             foreign: Vec::new(),
@@ -673,6 +679,9 @@ impl PageStore {
 
     /// The record under `hash` is not known any more.
     fn unknown(&mut self, kind: Kind, hash: [u8; 16]) {
+        if kind == Kind::State {
+            self.written_here.remove(&hash);
+        }
         if let Some(location) = self.index(kind).remove(&hash) {
             self.unlink(kind, hash, &location);
         }
@@ -913,6 +922,9 @@ impl PageStore {
         segment.dirty = true;
         self.bytes += record;
         self.known(kind, hash, location);
+        if kind == Kind::State {
+            self.written_here.insert(hash);
+        }
         self.touch(location.segment);
         self.evict_to_fit();
         Some(record)
@@ -1004,7 +1016,12 @@ impl PageStore {
 
     /// Per segment that is not being written, whether a request can still
     /// reach one of its records: a page while every page before it in its
-    /// chain is stored, a state while its page is.
+    /// chain is stored, a state while its page is or while this process may
+    /// hold the page (it wrote the state since it opened the store). A
+    /// checkpoint the devices gave up while they kept its pages is stored
+    /// alone, and until 2026-11-29 it counted as reached by nothing: once the
+    /// store was full, the next segment of pages it wrote took the newest
+    /// such checkpoints first, which a turn asked again comes back from (#90).
     fn reachable_segments(&self) -> HashMap<u32, bool> {
         let mut by_depth: Vec<(&[u8; 16], &Location)> = self.pages.iter().collect();
         by_depth.sort_by_key(|(_, location)| location.depth);
@@ -1016,7 +1033,7 @@ impl PageStore {
             *segments.entry(location.segment).or_default() |= is;
         }
         for (hash, location) in &self.states {
-            let is = reachable.get(hash) == Some(&true);
+            let is = reachable.get(hash) == Some(&true) || self.written_here.contains(hash);
             *segments.entry(location.segment).or_default() |= is;
         }
         segments

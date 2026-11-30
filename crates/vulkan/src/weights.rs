@@ -112,20 +112,15 @@ pub(crate) struct Quantized {
 }
 
 /// The bytes that `quantize_activations` writes for `n_batch` rows of `n_in`
-/// activations: the int8 values, then (from the next multiple of 16 bytes) one
-/// `(scale, sum)` pair of f32 per group of 32 values.
+/// activations, [`ares_quant::act::Layout`]: the int8 values, then (from the next multiple
+/// of 16 bytes) one `(scale, sum)` pair of f32 per group of 32 values, then (from the next
+/// multiple of 16 bytes) the values as f32, which the kernels of the float types read.
 pub(crate) fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64 {
-    let values = u64::from(n_in) * u64::from(n_batch);
-    values.next_multiple_of(16) + values / 32 * 8
+    ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch)).bytes
 }
 
 pub(crate) fn has_fast_matvec(ty: GgmlType) -> bool {
     FAST_TYPES.iter().any(|(t, ..)| *t == ty)
-}
-
-/// Whether the kernel of `ty` reads quantized activations (every type but the float ones).
-pub(crate) fn needs_quantized_activations(ty: GgmlType) -> bool {
-    FAST_TYPES.iter().any(|(t, _, _, acts)| *t == ty && *acts == Acts::Quantized)
 }
 
 fn check_batch(n_batch: u32) -> Result<()> {
@@ -281,9 +276,10 @@ impl Quantized {
         }
         check_alignment("weight matrix", w, *align)?;
         check_alignment("quantized activations", q, 16)?;
-        // The float kernels need no codebook.
+        // The float kernels need no codebook, and read the f32 values behind the codes.
         let args = if *acts == Acts::Float {
-            Args::new().ptr(w).ptr(q).ptr(y)
+            let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
+            Args::new().ptr(w).ptr(q.offset(values.values_at)).ptr(y)
         } else {
             Args::new().ptr(w).ptr(q).ptr(y).ptr(self.tables.ptr())
         };
@@ -355,12 +351,13 @@ mod tests {
 
     #[test]
     fn the_activation_format_has_the_size_of_the_cuda_one() {
-        // values rounded up to 16, then 8 bytes per group of 32.
-        assert_eq!(quantized_activation_bytes(32, 1), 32 + 8);
-        assert_eq!(quantized_activation_bytes(256, 3), 768 + 24 * 8);
-        assert_eq!(quantized_activation_bytes(5120, 8), 40960 + 1280 * 8);
-        // 96 values: 96 is a multiple of 16; the pairs start at 96.
-        assert_eq!(quantized_activation_bytes(96, 1), 96 + 3 * 8);
+        // values rounded up to 16, then 8 bytes per group of 32, rounded up to 16, then the
+        // values as f32.
+        assert_eq!(quantized_activation_bytes(32, 1), 48 + 32 * 4);
+        assert_eq!(quantized_activation_bytes(256, 3), 768 + 24 * 8 + 768 * 4);
+        assert_eq!(quantized_activation_bytes(5120, 8), 40960 + 1280 * 8 + 40960 * 4);
+        // 96 values: 96 is a multiple of 16; the pairs start at 96 and end at 120.
+        assert_eq!(quantized_activation_bytes(96, 1), 128 + 96 * 4);
     }
 
     #[test]
@@ -384,8 +381,6 @@ mod tests {
         }
         assert!(!has_fast_matvec(GgmlType::F64));
         assert!(!has_fast_matvec(GgmlType::Q8_K));
-        assert!(needs_quantized_activations(GgmlType::Q4_K));
-        assert!(!needs_quantized_activations(GgmlType::F32));
         // The widest load of each type fits the block geometry the kernel assumes.
         for (ty, _, align, acts) in FAST_TYPES {
             let block = u64::from(ty.block_bytes());
