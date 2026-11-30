@@ -43,7 +43,11 @@ other types take a slower path on the CPU.
 Two names set K and V apart: `--kv q8,f16` is K in `q8` and V in `f16`. Fewer bits
 leave room for more context. On Flash-Next, `q7` to `q4` change how a long prompt
 is read alone (steps of up to 8192 rows instead of passes layer by layer, see
-`--batch-size` in [options.md](options.md)).
+`--batch-size` in [options.md](options.md)): every such step reads the experts that
+VRAM lacks again, so a long prompt is slower. On one RTX 4060 Ti with `--ram 30G`,
+UD-IQ3_XXS read a prompt of 13 560 tokens at 916 tokens/s with `q8` and at 631 with
+`q5`, and `q5`'s exact tiles left fewer expert slots (4224 against 4560). The load
+says which way a prompt is read and why.
 
 ## Drafters
 

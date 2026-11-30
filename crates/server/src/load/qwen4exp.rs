@@ -689,7 +689,24 @@ impl Planning<'_> {
             } else if max_rows > own_rows {
                 format!(
                     ", and of up to {max_rows} rows for a prompt read alone, on VRAM the expert \
-                     slots lend for the step"
+                     slots lend for the step ({}: each step reads every layer's missing experts \
+                     again)",
+                    if self.asked.dflash.is_some() {
+                        "not layer by layer: the DFlash drafter reads the residual of a step's \
+                         rows"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "not layer by layer: K and V in {} keep exact tiles, which a pass \
+                             does not take; with q8 or f16 a long prompt is read in one pass",
+                            match own.part.kv {
+                                (k, v) if k == v => plan::format_name(k).to_owned(),
+                                (k, v) => {
+                                    format!("{},{}", plan::format_name(k), plan::format_name(v))
+                                }
+                            }
+                        )
+                    }
                 )
             } else {
                 String::new()
