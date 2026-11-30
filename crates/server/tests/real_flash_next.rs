@@ -1,6 +1,7 @@
 //! The `ares` binary serving Qwen3.8-Flash-Next over real sockets: it answers
-//! in both placements and on one card, drafts with its MTP block, and starts
-//! from the usage profile of its experts.
+//! in both placements and on one card, drafts with its MTP block, starts from
+//! the usage profile of its experts, and reads prompts layer by layer on a split
+//! by layers without peer access.
 //!
 //! Needs `ARES_TEST_CUDA=1`, `ARES_TEST_FLASH_NEXT` (the first part of its
 //! split file) and two devices (`ARES_TEST_DEVICES`, default `0,1`); the test
@@ -20,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::model_file;
-use common::process::{Client, ENGLISH, GERMAN, Server, eventually, serve_model};
+use common::process::{Client, ENGLISH, GERMAN, Server, ares, eventually, serve_model};
 use common::socket::{Reply, read_events};
 use serde_json::json;
 
@@ -499,6 +500,63 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
     server.stop();
     assert_ne!(std::fs::read(&written[0]).unwrap(), damaged);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Flash-Next split by layers with `kv = q8`, which reads a prompt layer by layer, on two
+/// devices without peer access (the server runs without `ARES_LIBCUDA`), as a tester's two
+/// RTX 3060 run it. With no usage profile the start reads the warm-up text as one pass; a
+/// prompt of about 1500 tokens read alone is a pass too, and the answer after it is about
+/// light. Until 2026-11-30 the second device's wait for a pass's rows kept the first device's
+/// experts from the store, and the warm-up's pass stood still for 30 s at every start, with
+/// peer access or without: the model did not load (#122).
+#[test]
+fn flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access() {
+    let Some(model) = flash_model() else { return };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    if !devices.contains(',') {
+        eprintln!("skipped: a split by layers needs two devices, ARES_TEST_DEVICES names one");
+        return;
+    }
+    // No profile in the cache directory: the start reads the warm-up text.
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("flash-layer-pass");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let ram = flash_ram();
+    let mut command = ares();
+    command
+        .arg("--model")
+        .arg(&model)
+        .args(["--port", &port(6).to_string(), "--devices", &devices, "--split", "layer"])
+        .args(["--kv", "q8", "--ram", &ram, "--chat-var", "enable_thinking=false"])
+        .args(["--cache", cache.to_str().expect("a path in UTF-8")])
+        // Without the driver library that has peer access, the devices hand their rows over
+        // through page-locked host memory.
+        .env_remove("ARES_LIBCUDA");
+    let begun = Instant::now();
+    let mut server = Server::start(command, SLOW);
+    let log = server.logged().join("\n");
+    for line in log.lines().filter(|l| l.contains("peer access") || l.contains("warm-up read")) {
+        eprintln!("LOG {line}");
+    }
+    eprintln!("RES layer pass: listening after {:.1} s", begun.elapsed().as_secs_f64());
+    assert!(log.contains("plan: layers 0.."), "the plan splits by layers: {log}");
+    assert!(log.contains("layer by layer"), "prompts are read layer by layer: {log}");
+    assert!(log.contains("the warm-up read a text"), "the start read the warm-up text: {log}");
+    let client: &Client = &server;
+    let ask = |question: &str| {
+        let body = client.chat(question, json!({"max_tokens": 80, "temperature": 0}));
+        client.post("/v1/chat/completions", &body)
+    };
+    let long = ask(&format!("{}\n{ENGLISH}", build_log(4, 75)));
+    let text = answer(&long);
+    let prompt = long.json()["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    eprintln!("RES layer pass: {prompt} prompt tokens, answer {text:?}");
+    assert!(prompt > 1000, "a prompt wider than a step of the own rows: {prompt} tokens");
+    assert!(mentions(&text, ENGLISH_WORDS), "an English answer about light: {text:?}");
+    let text = answer(&ask(GERMAN));
+    assert!(mentions(&text, GERMAN_WORDS), "a German answer about light after it: {text:?}");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&cache);
 }
 
 /// About `lines` lines of a build log that differ by `seed`: some twenty tokens a line.

@@ -491,6 +491,46 @@ shared-Q8_0, `--kv q5 --ram 30G`, greedy, each session started below load 1.5:
 the block varies more between two sessions of the same build (375 to 519) than between the
 builds: no speed claim. VRAM and the load's time are the same (35 to 36 s to ready).
 
+## The pass that stood still on a split by layers (#122)
+
+2026-11-30 evening, branch `fix/q8-layer-split`, the local RTX 3060 x4 + RTX 4070 x16, Swift
+IQ2_XS, `--ram 16G --parallel 4 --context 131072 --kv q8 --split layer --drafters none`, every
+start with an empty cache directory, so that it reads the warm-up text (564 rows) as one pass;
+each start below load 5 but the first (load 20).
+
+| Start | Build | Cards, peer access | Outcome |
+| --- | --- | --- | --- |
+| r2 | main 192928b8 | `1,0`, none | stood still at layer 1 of the first card (`[2, 0]` enqueued, `[1, 0]` handled), GPUs at 0 % |
+| r3 | main 192928b8 | `1,0`, `ARES_LIBCUDA` | the same: not the host route |
+| r1 | main + prints, no LTO | `1,0`, none | loaded, the warm-up's pass in 249 s (rounds of 22 experts every 5 to 23 s) |
+| r4 | main + prints after 25 s | `1,0`, none | stood still at layer 0; 66 experts of 419 in 67 s |
+| r5 | main + lock timers | `1,0`, none | stood still at layer 0; waits for the store's lock of 7.4, 20.5 and 26.0 s |
+| r6 | the same binary, helpers yield | `1,0`, none | loaded in 37 s, the warm-up's pass in 22.2 s, no wait over 50 ms |
+
+The first device's rounds of a layer's missed experts take the store's lock and wait for it; the
+second device waits for the pass's rows serving the store, with `try_lock` in a tight loop. In r5
+the helper took the store 30.3 million times (32 s of holds, none over 50 ms) while the first
+device waited for it seconds at a time: std's mutex is not fair. A lent step on the split (`q5`)
+waits for its rows in the link without serving the store, and one card has no second thread: so
+only the passes stood still. The fix (`device/yielding.rs`): a thread that only serves the store
+takes its lock only while no thread waits for it.
+
+With the fix (346443a7, release build), each start loaded:
+
+| Start | Load at start | Cards, peer access, K and V | Ready | Warm-up pass | A prompt of 5465 tokens |
+| --- | --- | --- | --- | --- | --- |
+| r7 | 3.54 | `1,0`, none, q8 | 39.8 s | 24.2 s | |
+| r8 | 3.17 | `0,1`, none, q8 | 36.2 s | 23.0 s | |
+| r9 | 3.50 | `1,0`, `ARES_LIBCUDA`, q8 | 37.4 s | 24.0 s | |
+| r10 | 3.45 | `1,0`, none, q8, Unsloth's shared-Q8_0 | 38.1 s | 21.8 s | |
+| r11 | 4.16 | `1,0`, none, q5 (lent steps) | 50.7 s | 31.5 s | |
+| r12 | 18.52 | `1,0`, none, q8 | 68.9 s | 44.6 s | 205.7 tokens/s |
+| r13 | 19.17 | `1,0`, none, q8, Unsloth's shared-Q8_0 | 62.1 s | 28.4 s | 406.2 tokens/s |
+| r14 | 10.84 | `1,0`, none, q5 (lent steps) | 42.5 s | 24.6 s | 316.6 tokens/s |
+
+Single starts in a row, the tiers cold, r12 to r14 beside other work: no speed claim. The
+alternating comparisons are owed.
+
 ## Proposals (not built)
 
 Ranked by what they would give the colleague's setup:
@@ -498,6 +538,8 @@ Ranked by what they would give the colleague's setup:
 0. **The pass on a split by layers without peer access stands still** (a bug, on main too): with
    `kv = q8` the first card stops after two layers of the warm-up's pass and the second gives up
    after 30 s waiting for its rows. Until it is found, the passes below help one card only.
+   Found and fixed the same evening (#122, "The pass that stood still on a split by layers"
+   below): the store's lock, with peer access too.
 1. **Passes layer by layer with the tile formats of K and V** (`q7` to `q4`). They are off
    because the exact tiles convert per step for every layer at once; a pass would have to
    convert per micro-batch and layer. With them, `kv = q5` would read a long prompt as `q8`
