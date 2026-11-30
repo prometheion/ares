@@ -11,7 +11,7 @@ How to read it:
 - **Prompt** is tokens per second reading a prompt that is not cached, of the size given.
 - **Next turn** is the time to the first token of a conversation's next turn, from the prompt
   cache.
-- The **commit** matters: Ares changes fast, and a number belongs to the build it was taken on.
+- **Every row names the build's commit** (`ares --version` prints it; the self-check's report holds it). Ares changes fast, and a number belongs to the build it was taken on: a run whose commit is not known does not go in.
 - "–" means not measured.
 
 ## The machines
@@ -35,14 +35,13 @@ How to read it:
 | Date | Machine | Commit | Model, setup | Decode with MTP | Decode, no drafter | Prompt | Next turn | Other engine, same machine |
 | --- | --- | --- | --- | ---: | ---: | --- | --- | --- |
 | 2026-11-30 | B | ae4c72b7 | unsloth UD-IQ3_XXS, split by layers, `ram 30G`, K/V q5, parallel 4 | – (unsloth's MTP file was refused then; taken since #126) | 20.5 (one card, the x4 one: 14.8) | 13.5k: 405 (one card: 296) | – | Strata (MTP, `--spec 4`, no RAM limit): 31.3, prompt 622 |
-| 2026-11-30 | B | – | Strata's GSQ-RCO IQ3_XXS and its `mtp-q2_0` block, split by layers, `ram 30G` | ~31 | – | – | – | Strata: 37 |
-| 2026-11-30 | B | – | the same, `ram 62G` (the whole machine) | 32.7 | – | 13.5k: 433 | – | Strata: 37, prompt 622 |
-| 2026-11-30 | D | #123 (fix/agent-turns) | unsloth UD-Q4_K_XL, one card, `--ram 40G --cache` | – | 19.0-35.9 (second ask) | – | agent turns asked again 1.5-5.6 s (main before #123: 8.3-24.1 s) | Strata (0.2.22, 2026-11-26): agent turns asked again 0.35-5.0 s |
-| 2026-11-23 | D | before #90 | unsloth UD-Q3_K_XL, one card, `--ram 40G` | 34.4 | 25.3 | 2k / 8k / 32k: 178 / 260 / 291 | 6-31 s | Strata 0.1.65: 22.0 with drafts, 20.2 without; prompts 241 / 796 / 1,159; next turn 0.3-0.5 s |
+| 2026-11-30 | B | ae4c72b7 | Strata's GSQ-RCO IQ3_XXS and its `mtp-q2_0` block, split by layers, `ram 62G` (the whole machine), parallel 4 | 32.7 | – | 13.5k: 433 | – | Strata: 37, prompt 622 |
+| 2026-11-30 | D | b9005ed9 (#123's branch) | unsloth UD-Q4_K_XL, one card, `--ram 40G --cache` | – | 19.0-35.9 (second ask) | – | agent turns asked again 1.5-5.6 s (main before #123: 8.3-24.1 s) | Strata (0.2.22, 2026-11-26): agent turns asked again 0.35-5.0 s |
 
 ## Where the numbers come from
 
 - A: a tester's report to the owner, issue #127.
 - B: a tester's report to the owner and the runs behind `docs/dev/experiments/two-small-cards.md` (#24, #126).
 - C: the A/B of #113 at the production settings (`kernel-profile.md`, lever 6). Older comparisons with the llama.cpp fork (2026-11-23, builds long replaced) stay in `docs/dev/experiments/against-the-fork.md`.
-- D: the test machine: #123's measurements (`against-strata.md`), and issue #10 for 2026-11-23.
+- D: the test machine: #123's measurements (`against-strata.md`).
+
