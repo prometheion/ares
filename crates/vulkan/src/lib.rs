@@ -86,6 +86,8 @@
 
 mod attention;
 mod device;
+#[cfg(test)]
+mod division;
 mod error;
 mod host;
 mod instance;

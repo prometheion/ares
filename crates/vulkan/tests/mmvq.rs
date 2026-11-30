@@ -412,19 +412,58 @@ fn activation_quantization_matches_the_cpu_bit_for_bit() {
             let mut got = vec![0u8; bytes as usize];
             dq.read(0, &mut got).unwrap();
 
+            // Every group that differs, by part, so that a failure on a device says whether the
+            // codes, the scale `d` or the sum `s` differ and for which inputs (the first few
+            // are printed whole).
             let n_values = n_in * n_batch;
-            let groups: Vec<act::Group> = act::groups(&x).collect();
-            let got_codes: Vec<i8> = got[..n_values].iter().map(|b| *b as i8).collect();
-            let codes: Vec<i8> = groups.iter().flat_map(|g| g.codes).collect();
-            assert_eq!(got_codes, codes, "codes, {n_batch} x {n_in}");
             let ds_at = act::Layout::of(n_values as u64).pairs_at as usize;
-            for (g, group) in groups.iter().enumerate() {
+            let mut wrong = Vec::new();
+            for (g, (group, values)) in act::groups(&x).zip(x.chunks(act::GROUP)).enumerate() {
+                let codes: Vec<i8> =
+                    got[act::GROUP * g..][..act::GROUP].iter().map(|b| *b as i8).collect();
                 let at = ds_at + 8 * g;
                 let gd = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
                 let gs = f32::from_le_bytes(got[at + 4..at + 8].try_into().unwrap());
-                let want = (group.d.to_bits(), group.s.to_bits());
-                assert_eq!((gd.to_bits(), gs.to_bits()), want, "group {g}");
+                let mut parts = Vec::new();
+                if codes != group.codes {
+                    let at: Vec<usize> =
+                        (0..act::GROUP).filter(|&i| codes[i] != group.codes[i]).collect();
+                    parts.push(format!(
+                        "codes at {at:?}: {:?}, the CPU's {:?}",
+                        at.iter().map(|&i| codes[i]).collect::<Vec<_>>(),
+                        at.iter().map(|&i| group.codes[i]).collect::<Vec<_>>()
+                    ));
+                }
+                if gd.to_bits() != group.d.to_bits() {
+                    parts.push(format!(
+                        "d {gd:e} ({:#010x}), the CPU's {:e} ({:#010x})",
+                        gd.to_bits(),
+                        group.d,
+                        group.d.to_bits()
+                    ));
+                }
+                if gs.to_bits() != group.s.to_bits() {
+                    parts.push(format!("s {gs:e}, the CPU's {:e}", group.s));
+                }
+                if !parts.is_empty() {
+                    wrong.push((g, parts.join("; "), values.to_vec()));
+                }
             }
+            for (g, parts, values) in wrong.iter().take(4) {
+                eprintln!(
+                    "{}, {n_batch} x {n_in}, group {g}: {parts}\n  values {:?}",
+                    device.info().name,
+                    values.iter().map(|v| format!("{:#010x}", v.to_bits())).collect::<Vec<_>>()
+                );
+            }
+            let groups = n_values / act::GROUP;
+            assert!(
+                wrong.is_empty(),
+                "{} of {groups} groups differ from the CPU's, {n_batch} x {n_in} (the first are \
+                 printed above): groups {:?}",
+                wrong.len(),
+                wrong.iter().map(|w| w.0).take(32).collect::<Vec<_>>()
+            );
         }
     }
 }

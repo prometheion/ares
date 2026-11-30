@@ -127,19 +127,7 @@ uint64_t act_x_at(uint64_t n_values) {
     return (act_ds_at(n_values) + (n_values / 32) * 8 + 15) & ~uint64_t(15);
 }
 
-float round_away(float x) {
-    const float t = trunc(x);
-    return abs(x - t) >= 0.5 ? t + sign(x) : t;
-}
-// a / b correctly rounded (see quantize_act.comp).
-float div_rn(float a, float b) {
-    precise float r = 1.0 / b;
-    precise float e = fma(-b, r, 1.0);
-    r = fma(e, r, r);
-    precise float q = a * r;
-    precise float rem = fma(-q, b, a);
-    return fma(rem, r, q);
-}
+// `round_away` and `div_rn` (a correctly rounded division) are in common.glsl.
 
 // Quantizes chunk `chunk` (4 consecutive values) of a buffer of `n_values` values at `q`.
 // A group of 32 values is 8 consecutive chunks held by a cluster of 8 invocations, so every

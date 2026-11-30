@@ -26,8 +26,8 @@ GPU that CUDA 13 does not run on.
     pipeline where none is required. Intel's ANV reports 32 and compiles
     SIMD8, 16 or 32 per shader; with SPIR-V 1.5 `gl_SubgroupSize` still reads
     32 while a narrower pipeline's subgroups miss lanes, so the clusters of 32
-    and the warp numbering of the kernels break (the self-check of
-    2026-11-30 on an Intel UHD: every weight type wrong, #42). Every pipeline
+    and the warp numbering of the kernels would break (read from Mesa's
+    source; not yet seen on a device, #42). Every pipeline
     of such a device requires a width: its own where that is 32 or a
     multiple (AMD's 64; which of 32 and 64 is faster there is not measured
     yet), else 32, else its own for the kernels that take any width. Where
@@ -51,9 +51,25 @@ GPU that CUDA 13 does not run on.
   `ARES_TEST_VULKAN_DEVICE=<name>` picks a device by name and lists the
   processor devices too, which the engine never uses (lavapipe: `llvmpipe`;
   its one width is a quarter of the bits of its vectors, 8 by default, 4 or
-  16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs the
-  sampler and the first kernels, and the tests of the others skip it with
-  the reason).
+  16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs only
+  the first kernels; its workgroups have 32768 bytes of shared memory, less
+  than the sampler's histograms need, and the tests of the sampler and of
+  the kernels that need 32 skip it with the reason).
+  `ARES_TEST_VULKAN_SUBGROUP` requires its width also on a device of that
+  one width (32 on NVIDIA), so that the path of a required width and full
+  subgroups runs there.
+- Divisions whose result must be the CPU's bit for bit (the scales of the
+  quantized activations, the codec of the attention rows, the sampler) are
+  `div_rn` in `common.glsl`: the quotient corrected to the nearest float by
+  its remainder, computed exactly from `precise` multiplications and
+  additions (Dekker's product), on operands brought to [0.5, 1) by their
+  exponents. It used to be corrected with GLSL's `fma`, which a shader
+  cannot make fused: glslang never marks it `NoContraction`, Vulkan defines
+  its precision as a multiplication and an addition, and Mesa splits it into
+  the two unless the driver keeps it (`ffma_weak`). Split, about one
+  quotient in eight came out an ulp off, which would make the activations
+  differ from the CPU's on such a driver (`src/division.rs` models both on
+  the host). The sampler's `ddiv` is the same in double precision.
 - Page-locked host memory takes CUDA's calls (`PinnedBuffer`,
   `HostRegistration`, `copy_from_host` and `copy_to_host` with any pointer
   into such memory): a range is imported into every device that is open when
@@ -222,10 +238,10 @@ GPU that CUDA 13 does not run on.
     and shared memory for one value per subgroup; a maximum or a sum of
     64-bit numbers goes through 32-bit halves or 16-bit limbs, so that the
     64-bit subgroup types are not needed.
-  - Division in single and double precision is corrected by fused
-    multiply-adds to the correctly rounded quotient (the division of a
-    shader is only within a few ulp), and every operation is `precise`, so
-    that nothing is fused into a multiply-add.
+  - Division in single and double precision is corrected to the correctly
+    rounded quotient by its exact remainder (the division of a shader is
+    only within a few ulp; `div_rn` and `ddiv`, no `fma`), and every
+    operation is `precise`, so that nothing is fused into a multiply-add.
   - **Double precision.** The reference uses IEEE doubles where a row needs a
     handful of numbers: the entropy and the deviation of a set, the dynamic
     temperature, the limit of mirostat 2, the exponent that mirostat 1
