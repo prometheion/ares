@@ -4,7 +4,7 @@
 //!
 //! The check is a mode of the server, not a tool beside it: it loads the
 //! models with the server's own loader and asks them over the server's own
-//! routes on a port of this machine ([`serve`]), so that its numbers are what
+//! routes on a port of this machine (the `serve` module), so that its numbers are what
 //! a client of `ares --model` gets. Nothing leaves the machine.
 //!
 //! In order:
@@ -14,7 +14,7 @@
 //!    ([`kernels`]);
 //! 4. the small model on every device and placement, against the CPU
 //!    reference ([`correct`]);
-//! 5. the scenarios of the mode on each model that is there ([`bench`]).
+//! 5. the scenarios of the mode on each model that is there ([`bench`](mod@bench)).
 
 pub mod bench;
 mod client;
@@ -483,17 +483,36 @@ fn model_options(file: &Path, options: &Options, context: u32) -> ModelOptions {
     model
 }
 
-/// The placements of the correctness run on `devices` (those this build
-/// runs): each device alone, then all of them in a tensor split and in a
-/// layer split.
-fn placements(devices: &[u32]) -> Vec<(Vec<u32>, SplitKind)> {
-    let mut placements: Vec<(Vec<u32>, SplitKind)> =
-        devices.iter().map(|&d| (vec![d], SplitKind::Single)).collect();
-    if devices.len() >= 2 {
-        placements.push((devices.to_vec(), SplitKind::Tensor));
-        placements.push((devices.to_vec(), SplitKind::Layer));
+/// A placement of the correctness run: the backend, its devices, the split.
+type Placement = (&'static str, Vec<u32>, SplitKind);
+
+/// The placements of the correctness run on the CUDA devices this build runs
+/// (each alone, then all of them in a tensor split and in a layer split) and
+/// on the Vulkan devices (each alone).
+fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
+    let mut placements: Vec<Placement> =
+        cuda.iter().map(|&d| ("cuda", vec![d], SplitKind::Single)).collect();
+    if cuda.len() >= 2 {
+        placements.push(("cuda", cuda.to_vec(), SplitKind::Tensor));
+        placements.push(("cuda", cuda.to_vec(), SplitKind::Layer));
     }
+    placements.extend(vulkan.iter().map(|&d| ("vulkan", vec![d], SplitKind::Single)));
     placements
+}
+
+/// Sets `model` to load on `backend`, or says why the loader of this build
+/// cannot: it serves models on CUDA alone until the Vulkan wiring (#42) gives
+/// it a choice of backend, which then decides here, at the load, what it
+/// serves on Vulkan.
+fn on_backend(model: &mut ModelOptions, backend: &str) -> Result<(), String> {
+    let _ = model;
+    match backend {
+        "cuda" => Ok(()),
+        _ => Err(format!(
+            "the loader of this build serves models on CUDA only, not on {backend}; the kernel \
+             check covers the device"
+        )),
+    }
 }
 
 fn split_name(split: SplitKind) -> &'static str {
@@ -523,15 +542,13 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
             None => runnable.push(device.ordinal),
         }
     }
-    for device in &machine.vulkan.devices {
-        checks.push(skipped(
-            "vulkan",
-            vec![device.ordinal],
-            "the loader of this build serves models on CUDA only; the kernel check covers \
-             the device"
-                .into(),
-        ));
-    }
+    let vulkan: Vec<u32> = machine
+        .vulkan
+        .devices
+        .iter()
+        .filter(|d| d.cuda_ordinal.is_none_or(wanted))
+        .map(|d| d.ordinal)
+        .collect();
     let Some(small) = found.of(Role::Small).first().map(|c| c.path.clone()) else {
         checks.push(skipped(
             "cuda",
@@ -548,24 +565,30 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
     // Every placement answers first; the reference reads the answers after,
     // when no model holds the devices.
     let mut answered = Vec::new();
-    for (devices, split) in placements(&runnable) {
-        say(&format!(
-            "correctness: the 0.8B on devices {devices:?}, {} placement",
-            split_name(split)
-        ));
+    for (backend, devices, split) in placements(&runnable, &vulkan) {
         let mut model = model_options(&small, options, 4096);
         model.load.devices = Some(devices.clone());
         model.load.split = Some(split);
         model.load.drafters = Some(Vec::new());
         let mut check = Check {
-            backend: "cuda",
-            devices,
+            backend,
+            devices: devices.clone(),
             placement: split_name(split),
             status: "error",
             reason: None,
             load_seconds: None,
             judged: None,
         };
+        if let Err(why) = on_backend(&mut model, backend) {
+            check.status = "skipped";
+            check.reason = Some(why);
+            checks.push(check);
+            continue;
+        }
+        say(&format!(
+            "correctness: the 0.8B on {backend} devices {devices:?}, {} placement",
+            split_name(split)
+        ));
         match serve::serve(model).await {
             Ok(served) => {
                 check.load_seconds = Some(served.load_seconds);
@@ -743,11 +766,15 @@ mod tests {
 
     #[test]
     fn placements_cover_each_device_and_both_splits() {
-        assert!(placements(&[]).is_empty());
-        assert_eq!(placements(&[1]), vec![(vec![1], SplitKind::Single)]);
-        let two = placements(&[0, 1]);
-        assert_eq!(two.len(), 4);
-        assert_eq!(two[2], (vec![0, 1], SplitKind::Tensor));
-        assert_eq!(two[3], (vec![0, 1], SplitKind::Layer));
+        assert!(placements(&[], &[]).is_empty());
+        assert_eq!(placements(&[1], &[]), vec![("cuda", vec![1], SplitKind::Single)]);
+        let two = placements(&[0, 1], &[0]);
+        assert_eq!(two.len(), 5);
+        assert_eq!(two[2], ("cuda", vec![0, 1], SplitKind::Tensor));
+        assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));
+        assert_eq!(two[4], ("vulkan", vec![0], SplitKind::Single));
+        let mut model = ModelOptions::default();
+        assert!(on_backend(&mut model, "cuda").is_ok());
+        assert!(on_backend(&mut model, "vulkan").unwrap_err().contains("CUDA only"));
     }
 }

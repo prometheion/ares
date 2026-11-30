@@ -11,7 +11,7 @@
 //!   and the same of a conversation the server has never seen.
 //!
 //! Every number is read from the `timings` of the server's replies, as a
-//! client sees them. The text is made up ([`super::text`]) and cut to its size
+//! client sees them. The text is made up (the `text` module) and cut to its size
 //! in tokens with the server's own `/tokenize` and `/detokenize`.
 
 use std::collections::HashMap;
