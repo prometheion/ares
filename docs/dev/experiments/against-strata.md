@@ -337,23 +337,27 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
   read again. fix9 (75246ee3) does not write an end state the index gives up: 0.83 to 0.94 GB
   (7 or 8), main's volume.
 - *RTX 3060 alone, Flash-Next swift IQ2_XS, `--ram 8G --cache`, main and fix9 alternating*
-  (main, fix9, fix9, main): the slow phases now hit both builds.
+  (main, fix9, fix9, main, main, fix9): the slow phases now hit both builds.
 
-  | | main (2) | fix9 (2) |
+  | | main (3) | fix9 (3) |
   | --- | --- | --- |
-  | Turn 1 / 2 / 3, first round | 16.4-43.4 / 20.1-20.4 / 4.0-14.1 s | 16.4-18.2 / 20.2-21.1 / 3.9-4.1 s |
-  | Turn 1 / 2 / 3 asked again | 24.9 / 23.3 / 11.1 s (512 / 6133 / 133 rows) | 6.0-6.3 / 6.2-6.8 / 3.0-3.1 s (0 rows) |
-  | Chat, cold prompts 1 / 2 / 3 | 17.9 / 17.4-17.5 / 22.1-51.3 s | 17.9-26.8 / 18.3-24.2 / 22.3-22.5 s |
-  | Chat, next question 1 / 2 / 3 | 9.4-34.6 / 8.5-11.3 / 9.0-9.9 s | 11.3-46.1 / 8.1 / 8.4-12.3 s |
-  | Decode, first / second ask (tokens/s) | 4.9-12.7 / 8.3-16.5 | 8.9-12.5 / 14.9-16.6 |
-  | Written to the drive | 0.83 GB, 7 checkpoints | 0.83-0.94 GB, 7-8 |
-  | Ready after / stop | 39.2-43.3 s / 4.0-8.5 s | 39.7-65.0 s / 1.0 s |
+  | Turn 1 / 2 / 3, first round | 16.4-48.3 / 20.1-20.4 / 4.0-14.1 s | 16.4-18.2 / 20.2-21.4 / 3.9-6.6 s |
+  | Turn 1 / 2 / 3 asked again | 24.9-27.6 / 23.3-26.0 / 10.5-11.2 s (512 / 6133 / 133 rows) | 6.0-14.1 / 6.2-9.9 / 3.0-13.1 s (0 rows) |
+  | Chat, cold prompts 1 / 2 / 3 | 17.7-17.9 / 17.4-17.7 / 22.1-51.3 s | 17.6-26.8 / 17.2-24.2 / 22.3-22.5 s |
+  | Chat, next question 1 / 2 / 3 | 9.4-34.6 / 8.0-11.3 / 9.0-11.0 s | 11.3-46.1 / 8.1-9.0 / 8.1-12.3 s |
+  | Decode, first / second ask (tokens/s) | 4.8-13.1 / 8.3-16.8 | 8.5-12.5 / 14.6-16.9 |
+  | Written to the drive | 0.71-0.83 GB, 6 or 7 checkpoints | 0.83-0.94 GB, 7 or 8 |
+  | Ready after / stop | 39.2-44.4 s / 4.0-9.6 s | 39.7-65.0 s / 1.0 s |
   | VRAM | 11703 MiB | the same |
 
-  The third conversation's next question is main's again (8.4 to 12.3 s against 9.0 to 9.9;
-  fix7 and fix8 took 18 to 23 s). The slowest requests of either build (main 43.4 s for turn 1
-  and 51.3 s for a cold prompt; fix9 46.1 s for a next question) lay in the drive's slow
-  phases, whose writes took 1.3 to 13 s for 118 MB in main's sessions too.
+  The third conversation's next question is main's again (8.1 to 12.3 s against 9.0 to 11.0;
+  fix7 and fix8 took 18 to 23 s), and no cold prompt of fix9 took more than 26.8 s (fix7 and
+  fix8: 30 to 42 s in 4 of 8 sessions). The slowest requests of either build (main 48.3 s for
+  turn 1 and 51.3 s for a cold prompt; fix9 46.1 s for a next question, and 13 to 14 s for two
+  turns asked again in its third session) lay in the drive's slow phases. Main's own writes
+  took 1.3 to 13 s for 118 MB in them. fix9 writes what main writes and, per agent
+  conversation, the two anchors a turn asked again resumes from (both in the second turn's
+  window: in fix9's third session the slow phase began after them).
 - *The 27B's stop* at the production settings (fix9 = 62403c4f with 75246ee3: the drain writes
   what main's wrote), alternating, warm-up, decode, agent and chat suites:
 
