@@ -107,9 +107,9 @@ impl Gpu {
     }
 }
 
-/// Whether the delta rule rounds a state held in f16 after every row it advances it by; Vulkan's
-/// rounds it once, at the end of a commit.
-const ROUNDED_EVERY_ROW: bool = false;
+/// Whether the delta rule rounds a state held in f16 after every row it advances it by, in a
+/// window and in a commit, rather than once at the end of a commit: Vulkan's does, as CUDA's.
+const ROUNDED_EVERY_ROW: bool = true;
 
 /// The largest difference of a delta rule's outputs from the reference's with the state in
 /// f16. The two computations round some elements to different neighbours (they differ by f32

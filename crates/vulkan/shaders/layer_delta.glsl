@@ -23,6 +23,12 @@
 // A workgroup owns DELTA_RB rows of S of one head of one segment.
 // Grid: (n_v_heads * d / DELTA_RB, n_segs). Segments of different lengths share a launch.
 //
+// The state is f32 or f16 in memory; the arithmetic is f32 either way. With f16 in memory
+// the matrix is rounded to f16 after every row, in the registers too: a step of one row
+// stores the rounded matrix and the next step loads it, and the rows of a window, a prompt
+// or a commit must go on from the same values, or a row would depend on the step it was
+// computed in (CUDA's `layer_delta.cuh` does the same).
+//
 // The default shape keeps the shared memory (12.4 KiB) inside the 16 KiB every Vulkan
 // device has.
 #include "layer_common.glsl"
@@ -77,10 +83,16 @@ vec4 load_state(uint64_t a) {
 void store_state(uint64_t a, vec4 v) {
     LHalf4(a).v[0] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
 }
+// The values as the state holds them between two rows: rounded to f16 (what a store and a
+// load would give).
+vec4 held(vec4 v) {
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+}
 #else
 const uint64_t CHUNK_BYTES = 16;
 vec4 load_state(uint64_t a) { return ldv4(a); }
 void store_state(uint64_t a, vec4 v) { LVec4(a).v[0] = v; }
+vec4 held(vec4 v) { return v; }
 #endif
 
 void main() {
@@ -191,6 +203,9 @@ void main() {
                 s[j] = fma(vec4(decay), s[j], k4 * d);
             }
 #endif
+            [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
+                s[j] = held(s[j]);
+            }
         }
 #if DELTA_WINDOW
         barrier();
