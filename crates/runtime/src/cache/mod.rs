@@ -64,8 +64,7 @@ use std::time::Instant;
 
 use ares_state::{
     Boundary, Chain, ChainHash, CheckpointId, CheckpointPolicy, CheckpointRank, Evicted, Owner,
-    PageId, PagePool,
-    PageState, PrefixIndex, PrefixMatch, Priority, Resume, Sequence, best_tail,
+    PageId, PagePool, PageState, PrefixIndex, PrefixMatch, Priority, Resume, Sequence, best_tail,
 };
 use ares_store::Kind;
 
