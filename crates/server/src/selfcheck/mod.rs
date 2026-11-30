@@ -8,7 +8,9 @@
 //! a client of `ares --model` gets. Nothing leaves the machine.
 //!
 //! In order:
-//! 1. the machine ([`machine`]) and the drive of the models ([`drive`]);
+//! 1. the machine ([`machine`]) and the drive of the models ([`drive`]), and
+//!    for each model by name what its quants would mean here and which one Ares
+//!    recommends ([`crate::recommend`]; nothing is fetched for it);
 //! 2. the models in the places the user names ([`found`]);
 //! 3. the decode kernels on every device of both backends, against the CPU
 //!    ([`kernels`]);
@@ -39,7 +41,8 @@ use self::found::{Candidate, Found, Role};
 use self::kernels::KernelCheck;
 use self::machine::Machine;
 use crate::options::ModelOptions;
-use crate::plan::{Drafter, SplitKind};
+use crate::plan::{Drafter, LoadOptions, SplitKind};
+use crate::recommend::{DriveFacts, Machine as Surveyed, Recommendation, recommend};
 
 /// The version of the report's layout. It changes when a field changes its
 /// meaning or goes; a new field does not change it.
@@ -122,6 +125,9 @@ pub struct Report {
     pub drive: Option<Drive>,
     pub models: Vec<ModelFound>,
     pub passed_over: Vec<String>,
+    /// For each model by name the quant Ares recommends for the machine, with
+    /// what every quant would mean.
+    pub recommendations: Vec<Recommendation>,
     /// The decode kernels of every device of both backends against the CPU.
     pub kernels: Vec<KernelCheck>,
     pub correctness: Vec<Check>,
@@ -285,6 +291,7 @@ pub async fn run(options: &Options) -> Result<Report, String> {
         drive: None,
         models: Vec::new(),
         passed_over: Vec::new(),
+        recommendations: Vec::new(),
         kernels: Vec::new(),
         correctness: Vec::new(),
         benchmarks: Vec::new(),
@@ -328,6 +335,7 @@ pub async fn run(options: &Options) -> Result<Report, String> {
     }
 
     progress.report.drive = drive_test(options, &found, &mut progress).await;
+    progress.report.recommendations = recommendations(options, &mut progress).await;
 
     kernel_checks(options, &mut progress).await;
 
@@ -435,6 +443,35 @@ async fn drive_test(
     };
     progress.at(format!("the drive of {}", dir.display()));
     tokio::task::spawn_blocking(move || drive::test(&dir, file.as_deref(), amount)).await.ok()
+}
+
+/// What Ares recommends on the machine for each model by name, by its facts and
+/// the drive test. No device is opened and nothing is fetched.
+async fn recommendations(options: &Options, progress: &mut Progress<'_>) -> Vec<Recommendation> {
+    progress.at("the quants of the models by name".into());
+    let mut load = LoadOptions::new("");
+    (load.ram, load.devices) = (options.ram, options.devices.clone());
+    let drive = progress.report.drive.as_ref().map_or_else(DriveFacts::default, |drive| {
+        let random = drive.random.as_ref().map(|rate| rate.bytes_per_second);
+        DriveFacts { rotational: drive.rotational, random }
+    });
+    let all = tokio::task::spawn_blocking(move || {
+        let machine = Surveyed { drive, ..Surveyed::survey(&load, None) };
+        let models = ares_hub::table::models().iter();
+        models.map(|named| recommend(named, &machine, &load)).collect::<Vec<_>>()
+    });
+    let all = all.await.unwrap_or_default();
+    for found in &all {
+        say(&format!(
+            "{}: {}",
+            found.title,
+            match found.quant {
+                Some(quant) => format!("{quant} is recommended here ({})", found.why),
+                None => format!("no quant is recommended here: {}", found.why),
+            }
+        ));
+    }
+    all
 }
 
 /// The directory of `place` as an absolute path, and the largest model file in it.
@@ -880,6 +917,7 @@ mod tests {
             drive: None,
             models: Vec::new(),
             passed_over: Vec::new(),
+            recommendations: Vec::new(),
             kernels: Vec::new(),
             correctness: Vec::new(),
             benchmarks: Vec::new(),

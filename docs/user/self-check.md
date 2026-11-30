@@ -76,7 +76,9 @@ architecture `qwen4exp-mtp` in the same places.
 2. **The drive** of the first place named: its model and file system, and how
    fast the largest model file there reads past the page cache, in order by one
    reader in blocks of 8 MiB (1 GiB, quick; 4 GiB, full) and in reads of 1 MiB at random places from four
-   threads (256 MiB; 1 GiB).
+   threads (256 MiB; 1 GiB). From the machine and the drive it also says, for each
+   model by name, which quant Ares recommends here and what every quant would mean
+   ([models.md](models.md#models-by-name)); nothing is fetched for it.
 3. **The kernels.** On every device of both backends, CUDA and Vulkan, without
    a model: the activations quantized on the device must equal the CPU's bit for
    bit, and the decode kernel of every weight type the device has one for,
@@ -118,7 +120,7 @@ drives a display keeps its reserve ([hardware.md](hardware.md#vram)).
 ## The summary
 
 The `.md` file, also printed at the end, is what goes into the issue: the
-result, any problems, a table of the machine, one of the GPUs, the correctness
+result, any problems, a table of the machine, the recommended quants, one of the GPUs, the correctness
 run, and per model its load and unload times, its VRAM and the median of each
 scenario.
 
@@ -146,6 +148,7 @@ milliseconds as named.
 | `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error` |
 | `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` |
 | `passed_over` | files that were no model of the check, or could not be read |
+| `recommendations[]` | per model by name: `model`, `title`, `quant` (the recommended one, `null` where none runs here), `why`, `quants[]` (`quant`, `download_bytes`, `fits`, `refused` (why this build does not load it at all), `context` and `bits` a weight for the 27B, `vram_share` and `ram_share` of the experts for Flash-Next, `text`) |
 | `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; both over the outputs that are numbers; `non_finite`: outputs that were NaN or infinite, any of which fails the type; `passed`) |
 | `correctness[]` | `backend`, `devices`, `placement` (`single`, `tensor`, `layer`), `status` (`passed`, `failed`, `error`, `skipped`, and `running` for an answer the reference had not read yet when the check stopped), `reason`, `load_seconds`, `judged` (`tokens`, `agree`, `near_ties`, `worst_gap` and `worst_difference` in nats, `failure`) |
 | `benchmarks[]` | per model: `role`, `name`, `file`, `drafter_file`, `attempts` (files that did not load, with why), `skipped`, `load_seconds`, `unload_seconds`, `vram[]` (`ordinal`, `bytes` the process held once loaded), `drafts_exact[]` (`size`, `same_tokens`: the reply with drafts was the reply without), `scenarios[]` |

@@ -127,6 +127,16 @@ pub(super) fn summary(report: &Report) -> String {
     }
     s.push('\n');
 
+    // The models by name.
+    if !report.recommendations.is_empty() {
+        let _ = writeln!(s, "| Model by name | Recommended here | Why |\n| --- | --- | --- |");
+        for found in &report.recommendations {
+            let quant = found.quant.unwrap_or("none");
+            let _ = writeln!(s, "| {} | {quant} | {} |", found.model, found.why);
+        }
+        s.push('\n');
+    }
+
     // The GPUs.
     if !m.cuda.devices.is_empty() || !m.vulkan.devices.is_empty() {
         let _ = writeln!(s, "| GPU | Backend | Class | VRAM | PCIe | Display | Runs |");
