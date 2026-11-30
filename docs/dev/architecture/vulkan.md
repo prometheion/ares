@@ -223,17 +223,32 @@ GPU that CUDA 13 does not run on.
   - A device is also refused for less than 32 KiB of shared memory (the
     histograms of the descent) or workgroups of fewer than 256 invocations,
     with the numbers it reports. Nothing asks for a device's name.
-- The expert and `qwen4exp` kernels and a model on Vulkan do not exist yet.
-  The model and the runtime are bound to `ares-cuda`; `ares-gpu` (2026-11-30)
-  is the first part of their move onto both backends: a trait `Gpu` that
-  names a backend by its types, with traits of `ares-cuda`'s methods for the
-  device layer, the weight, layer, attention and sampler kernels and the
-  attention planner, implemented by `Cuda` (forwarding, so a generic caller
-  on CUDA runs what it ran) and `Vulkan` (converting the plain data, which is
-  `ares-cuda`'s, into its twins). Nothing above uses it yet; the shared blocks,
-  `qwen35`'s device part and the runtime's executor become generic over it
-  next, with the mesh, the gate of page-locked memory and the DFlash and
-  tower kernels still to add.
+- **The model on Vulkan (2026-11-30).** `qwen35` (the 27B and the smaller
+  models of its architecture) runs on one Vulkan device through the same code
+  as on CUDA: `ares-gpu`'s trait `Gpu` names a backend by its types, with
+  traits of `ares-cuda`'s methods for the device layer, the kernels, the
+  attention planner, the mesh and the lane, implemented by `Cuda` (forwarding,
+  so a generic caller on CUDA runs what it ran) and `Vulkan` (converting the
+  plain data, which is `ares-cuda`'s, into its twins). The shared blocks,
+  `qwen35`'s part, the runtime's executor and its links are generic over it,
+  with CUDA as the default type where a type names a backend (Flash-Next's code
+  stays on CUDA as it is); `Model::open_vulkan` builds a part on Vulkan, and
+  the server takes Vulkan devices with `--backend vulkan`, or where the CUDA
+  driver reports no device of a class the build runs. Page-locked memory that
+  the engine books apart from a step (the RAM limit's checkpoints and pages,
+  the host table of the embedding) is one enum of the two backends
+  (`ares_gpu::HostDevice`), off the hot path; it follows CUDA's gate
+  (`ares_gpu::gate`), so an import is never freed under a step that reads it.
+  What is CUDA's only: the CUDA graphs (a part on Vulkan launches kernel by
+  kernel), the image tower and the DFlash drafter's kernels (refused by name),
+  the far pool of K and V, the slots of a mesh and the pushed sums (so the
+  tensor split's merges, and the server refuses a split on Vulkan), the expert
+  and `qwen4exp` kernels. The facts the server's plan reads of a Vulkan device
+  are the loader's, with the work-groups the attention kernels measured to run
+  at once standing for CUDA's multiprocessors; its room is the free memory of
+  the driver's budget, without CUDA's reserve or cap. A build without the CUDA
+  toolkit builds `ares-cuda` without kernels (it refuses every CUDA device), so
+  a machine without `nvcc` builds the server for Vulkan.
 - No direct route between the two cards works on this driver: an exported
   allocation is imported by the other card without an error and carries no
   data. Sums go through host pages that both cards import, at the speed of

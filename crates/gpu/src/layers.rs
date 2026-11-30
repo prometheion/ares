@@ -13,6 +13,11 @@ use crate::{
 /// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name.
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
+    /// The most heads [`LayerKernels::gated_norm_f16`] takes; above it a model runs the int8
+    /// kernel and converts.
+    const GATED_NORM_F16_MAX_HEADS: u32;
+    /// The widest rows [`LayerKernels::swiglu_f16`] takes.
+    const SWIGLU_F16_MAX_WIDTH: u32;
     /// The layer kernels on the device of `kernels` (whose codebooks the gather reads).
     fn load(kernels: &B::Kernels) -> Result<Self>;
     fn device(&self) -> &B::Device;

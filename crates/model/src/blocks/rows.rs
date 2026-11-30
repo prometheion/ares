@@ -30,8 +30,9 @@
 use std::sync::Arc;
 
 use ares_core::GgmlType;
-use ares_cuda::{Device, DevicePtr, EmbedRows, KeptRows, PinnedBuffer, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::Stream as _;
+use ares_gpu::{DevicePtr, EmbedRows, Gpu, GpuStream, HostDevice, HostPinned, KeptRows};
 use ares_runtime::ModelError;
 
 use super::invalid;
@@ -63,7 +64,7 @@ impl TableShape {
 /// Where a table lies on the host.
 enum Home {
     /// Page-locked memory the table was read into.
-    Pinned(PinnedBuffer),
+    Pinned(HostPinned),
     /// The mapping of the model file: the bytes of tensor `tensor`.
     Mapped { gguf: Arc<Gguf>, tensor: usize },
 }
@@ -84,11 +85,11 @@ impl HostTable {
     /// Reads a table of `shape` into page-locked memory on `device` with
     /// `read`, which fills the buffer with the table's bytes.
     pub fn pinned(
-        device: &Device,
+        device: &HostDevice,
         shape: TableShape,
         read: impl FnOnce(&mut [u8]),
     ) -> Result<Self, ModelError> {
-        let mut table = PinnedBuffer::new(device, shape.bytes() as usize)?;
+        let mut table = device.pinned(shape.bytes() as usize)?;
         read(&mut table);
         Ok(Self { shape, home: Home::Pinned(table) })
     }
@@ -180,7 +181,7 @@ impl HostTable {
 /// order of the rows for one upload.
 pub(crate) struct Stage {
     table: Arc<HostTable>,
-    buffer: PinnedBuffer,
+    buffer: HostPinned,
     /// Rows the stage holds.
     capacity: u32,
 }
@@ -198,9 +199,9 @@ impl Stage {
     }
 
     /// A stage of `rows` rows of `table` on `device`.
-    pub fn new(device: &Device, table: Arc<HostTable>, rows: u32) -> Result<Self, ModelError> {
+    pub fn new(device: &HostDevice, table: Arc<HostTable>, rows: u32) -> Result<Self, ModelError> {
         let bytes = Self::locked_bytes(&table.shape(), rows) as usize;
-        Ok(Self { buffer: PinnedBuffer::new(device, bytes)?, table, capacity: rows })
+        Ok(Self { buffer: device.pinned(bytes)?, table, capacity: rows })
     }
 
     /// The table the rows come from.
@@ -241,9 +242,9 @@ impl Stage {
     ///
     /// `to` must have room for a row of the table's form per token, on the
     /// stream's device.
-    pub unsafe fn upload(
+    pub unsafe fn upload<B: Gpu>(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         to: DevicePtr,
         tokens: &[u32],
     ) -> Result<(), ModelError> {
@@ -367,8 +368,23 @@ pub(crate) fn splices_within(
 /// `out` must hold every row the splices name, and each source its rows of
 /// `n_embd` f32 values (on the stream's device, or in page-locked host
 /// memory), alive and unchanged until the copies have run.
-pub(crate) unsafe fn splice(
-    stream: &Stream,
+pub(crate) unsafe fn splice<S: GpuStream>(
+    stream: &S,
+    out: DevicePtr,
+    n_embd: u32,
+    splices: &[Splice],
+) -> Result<(), ModelError> {
+    // SAFETY: the caller's guarantee.
+    unsafe { splice_on::<S::Gpu>(ares_gpu::stream_of(stream), out, n_embd, splices) }
+}
+
+/// [`splice`] on the stream's backend.
+///
+/// # Safety
+///
+/// As for [`splice`].
+pub(crate) unsafe fn splice_on<B: Gpu>(
+    stream: &B::Stream,
     out: DevicePtr,
     n_embd: u32,
     splices: &[Splice],

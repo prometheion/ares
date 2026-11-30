@@ -18,10 +18,8 @@
 //! after it are the model's launch plan.
 
 use ares_core::Ledger;
-use ares_cuda::{
-    CommitSet, Device, DeviceBuffer, DevicePtr, LayerKernels, RecurrentShape, StateFormat,
-    StepDims, Stream,
-};
+use ares_gpu::{CommitSet, Cuda, DevicePtr, Gpu, GpuDevice, RecurrentShape, StateFormat, StepDims};
+use ares_gpu::{DeviceBuffer as _, LayerKernels as _};
 use ares_runtime::ModelError;
 
 use super::invalid;
@@ -105,17 +103,17 @@ pub(crate) struct Inputs {
 /// The recurrent layers of a device: how their delta-rule matrices are stored,
 /// and the inputs a draft window keeps until its commit.
 #[derive(Debug)]
-pub(crate) struct Recurrent {
+pub(crate) struct Recurrent<B: Gpu = Cuda> {
     format: StateFormat,
-    kept: Option<DeviceBuffer>,
+    kept: Option<B::DeviceBuffer>,
 }
 
-impl Recurrent {
+impl<B: Gpu> Recurrent<B> {
     /// The block of layers laid out by `layout`; the kept inputs are reserved
     /// in `ledger` under a name that starts with `label`. Allocates nothing on
     /// a device whose layers keep nothing.
-    pub(crate) fn new(
-        device: &Device,
+    pub(crate) fn new<D: GpuDevice<Gpu = B>>(
+        device: &D,
         ledger: &mut Ledger,
         label: &str,
         layout: &Layout,
@@ -124,13 +122,14 @@ impl Recurrent {
         if bytes > 0 {
             ledger.reserve(format!("{label} draft window inputs"), bytes)?;
         }
-        let kept = (bytes > 0).then(|| DeviceBuffer::new(device, bytes)).transpose()?;
+        let device = ares_gpu::device_of(device);
+        let kept = (bytes > 0).then(|| B::DeviceBuffer::new(device, bytes)).transpose()?;
         Ok(Self { format: layout.format, kept })
     }
 
     /// Bytes a draft window's kept inputs take.
     pub(crate) fn kept_bytes(&self) -> u64 {
-        self.kept.as_ref().map_or(0, DeviceBuffer::len)
+        self.kept.as_ref().map_or(0, |kept| kept.len())
     }
 
     /// Where the rows of a step put the inputs of `layer`: a step that verifies
@@ -167,8 +166,8 @@ impl Recurrent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn window(
         &self,
-        kernels: &LayerKernels,
-        stream: &Stream,
+        kernels: &B::LayerKernels,
+        stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
         layer: &Layer,
@@ -242,8 +241,8 @@ impl Recurrent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn commit(
         &self,
-        kernels: &LayerKernels,
-        stream: &Stream,
+        kernels: &B::LayerKernels,
+        stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
         layer: &Layer,

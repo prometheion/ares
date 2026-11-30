@@ -29,10 +29,13 @@
 //! to 8 rows, the tile kernels above).
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{
-    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DeviceBuffer, DevicePtr,
-    DflashKernels, DflashSelect, DflashSeq, Event, Kernels, MAX_BATCH, PinnedBuffer, PrefillPath,
-    Ring, Selector, Stream, WeightRange,
+use ares_cuda::{Kernels, MAX_BATCH, WeightRange};
+use ares_gpu::{
+    Cuda, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr,
+    DflashSelect, DflashSeq, Gpu, GpuDevice, PrefillPath, Ring, Selector,
+};
+use ares_gpu::{
+    DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
 };
 use ares_runtime::ModelError;
 
@@ -269,17 +272,17 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
 
 /// The DFlash drafter on one device.
 #[derive(Debug)]
-pub struct Drafter {
+pub struct Drafter<B: Gpu = Cuda> {
     c: Config,
-    kernels: DflashKernels,
+    kernels: B::DflashKernels,
     w: DWeights,
-    arena: DeviceBuffer,
-    ring: DeviceBuffer,
+    arena: B::DeviceBuffer,
+    ring: B::DeviceBuffer,
     cells: u32,
-    scratch: DeviceBuffer,
+    scratch: B::DeviceBuffer,
     s: Scratch,
-    host: PinnedBuffer,
-    records: DeviceBuffer,
+    host: B::PinnedBuffer,
+    records: B::DeviceBuffer,
     /// Where the records of the inject and of the pass are in `records`.
     inject_slots: u64,
     inject_positions: u64,
@@ -298,28 +301,29 @@ pub struct Drafter {
     /// The sequences of the pass being enqueued.
     pass: Vec<PassSeq>,
     /// The drafts' shares of the last pass, copied to the host.
-    probs_host: PinnedBuffer,
+    probs_host: B::PinnedBuffer,
     drafted: u32,
-    clock: [Event; 2],
+    clock: [B::Event; 2],
     clock_pending: bool,
     last_ms: f64,
     /// The layers a pass runs: all but in tests ([`Drafter::run_layers`]).
     layers_run: usize,
 }
 
-impl Drafter {
+impl<B: Gpu> Drafter<B> {
     /// Uploads the drafter's weights and reserves its ring and scratch on the
     /// device, in `ledger` first: a drafter that does not fit is refused with
     /// what holds the device's memory. `mask_row` is the model's embedding of
     /// the mask token.
-    pub fn open(
+    pub fn open<D: GpuDevice<Gpu = B>>(
         c: &Config,
         w: &Weights<'_>,
-        device: &ares_cuda::Device,
+        device: &D,
         ledger: &mut Ledger,
         setup: DrafterSetup,
         mask_row: Vec<f32>,
     ) -> Result<Self, ModelError> {
+        let device = ares_gpu::device_of(device);
         if c.head_dim as u32 != DFLASH_HEAD_DIM
             || c.block as u32 > DFLASH_MAX_BLOCK
             || c.top_k as u32 > DFLASH_MAX_TOP_K
@@ -345,7 +349,7 @@ impl Drafter {
         ledger.reserve("dflash drafter: step records", records)?;
 
         // The arena, laid out on the host and uploaded in one copy per tensor.
-        let arena = DeviceBuffer::new(device, weights)?;
+        let arena = B::DeviceBuffer::new(device, weights)?;
         let mut end = 0u64;
         let mut put = |bytes: &[u8]| -> Result<u64, ModelError> {
             let at = end;
@@ -431,8 +435,8 @@ impl Drafter {
             table_ty: table.ty(),
             table_row_bytes: (table.bytes().len() / table.rows()) as u32,
         };
-        let ring = DeviceBuffer::new(device, ring_bytes)?;
-        let scratch_buf = DeviceBuffer::new(device, s.len)?;
+        let ring = B::DeviceBuffer::new(device, ring_bytes)?;
+        let scratch_buf = B::DeviceBuffer::new(device, s.len)?;
         // Records: the inject's rows, then the pass's.
         let pass_rows = u64::from(setup.max_slots) * c.block as u64;
         let inject_slots = 0;
@@ -449,15 +453,15 @@ impl Drafter {
         let drafted = setup.max_slots as usize * c.drafts();
         Ok(Self {
             c: c.clone(),
-            kernels: DflashKernels::load(device)?,
+            kernels: B::DflashKernels::load(device)?,
             w: dw,
             arena,
             ring,
             cells,
             scratch: scratch_buf,
             s,
-            host: PinnedBuffer::new(device, records as usize)?,
-            records: DeviceBuffer::new(device, records)?,
+            host: B::PinnedBuffer::new(device, records as usize)?,
+            records: B::DeviceBuffer::new(device, records)?,
             inject_slots,
             inject_positions,
             pass_positions,
@@ -470,9 +474,9 @@ impl Drafter {
             inject_rows: 0,
             taps: 0,
             pass: Vec::new(),
-            probs_host: PinnedBuffer::new(device, drafted * 4)?,
+            probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
             drafted: 0,
-            clock: [Event::timed(device)?, Event::timed(device)?],
+            clock: [B::Event::timed(device)?, B::Event::timed(device)?],
             clock_pending: false,
             last_ms: 0.0,
             layers_run: c.n_layer,
@@ -508,8 +512,8 @@ impl Drafter {
     /// `y = m x` for `rows` rows of activations at `x`.
     fn product(
         &self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         m: &DMat,
         x: DevicePtr,
         rows: u32,
@@ -526,8 +530,8 @@ impl Drafter {
     #[allow(clippy::too_many_arguments)]
     fn product_at(
         &self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         ty: GgmlType,
         range: WeightRange,
         w: DevicePtr,
@@ -574,8 +578,8 @@ impl Drafter {
     #[allow(clippy::too_many_arguments)]
     pub fn head_product(
         &self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         ty: GgmlType,
         range: WeightRange,
         w: DevicePtr,
@@ -591,7 +595,7 @@ impl Drafter {
     /// ([`Drafter::begin_step`]).
     pub fn begin_segments(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         segments: &[ares_cuda::Segment],
     ) -> Result<(), ModelError> {
         let rows: Vec<(u32, u32)> = segments
@@ -605,7 +609,11 @@ impl Drafter {
     /// the order of the step, whose taps follow. Every row is injected; of a
     /// sequence with more rows in the step than its ring holds cells, only the
     /// last that many.
-    pub fn begin_step(&mut self, stream: &Stream, rows: &[(u32, u32)]) -> Result<(), ModelError> {
+    pub fn begin_step(
+        &mut self,
+        stream: &B::Stream,
+        rows: &[(u32, u32)],
+    ) -> Result<(), ModelError> {
         let n = rows.len();
         if n > self.setup.max_rows as usize {
             return Err(invalid(format!(
@@ -637,7 +645,7 @@ impl Drafter {
             ring.end = position + 1;
         }
         let cells = self.cells;
-        let words = |at: u64, values: &mut dyn Iterator<Item = u32>, host: &mut PinnedBuffer| {
+        let words = |at: u64, values: &mut dyn Iterator<Item = u32>, host: &mut B::PinnedBuffer| {
             let mut at = at as usize;
             for v in values {
                 host[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -680,8 +688,8 @@ impl Drafter {
     #[allow(clippy::too_many_arguments)]
     pub fn tap(
         &mut self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         tap: usize,
         src: DevicePtr,
         streams: u32,
@@ -732,7 +740,7 @@ impl Drafter {
     }
 
     /// After the model's last layer: the fused rows into every layer's ring.
-    pub fn inject(&mut self, kernels: &Kernels, stream: &Stream) -> Result<(), ModelError> {
+    pub fn inject(&mut self, kernels: &B::Kernels, stream: &B::Stream) -> Result<(), ModelError> {
         let n = self.inject_rows;
         if n == 0 {
             return Ok(());
@@ -808,8 +816,8 @@ impl Drafter {
     /// head into [`Drafter::logits`].
     pub fn pass_layers(
         &mut self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         seqs: &[PassSeq],
         embed: &dyn Fn(u32) -> Vec<f32>,
     ) -> Result<(DevicePtr, u32), ModelError> {
@@ -1023,8 +1031,8 @@ impl Drafter {
     /// of each column of the head (null: column `i` is token `i`).
     pub fn pass_select(
         &mut self,
-        kernels: &Kernels,
-        stream: &Stream,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
         head_tokens: DevicePtr,
         record_tokens: DevicePtr,
         drafts: DevicePtr,
@@ -1143,13 +1151,13 @@ impl Drafter {
     /// For tests: the scratch, and in it the lattice of the last pass (per
     /// sequence and position, `k` tokens as f32 then `k * k` scores), the final
     /// hidden rows that made drafts and the logits of the head.
-    pub fn lattice(&self) -> (&DeviceBuffer, u64, u64, u64) {
+    pub fn lattice(&self) -> (&B::DeviceBuffer, u64, u64, u64) {
         (&self.scratch, self.s.lattice, self.s.h, self.s.logits)
     }
 
     /// For tests: the ring's cells of `slot`, layer `layer`: the keys then the
     /// values of every cell, f16.
-    pub fn ring_of(&self, slot: u32, layer: u32) -> (&DeviceBuffer, u64, u64) {
+    pub fn ring_of(&self, slot: u32, layer: u32) -> (&B::DeviceBuffer, u64, u64) {
         let ring = self.ring_view();
         let bytes = u64::from(ring.cells) * u64::from(ring.kv) * 2;
         let at = ((u64::from(slot) * u64::from(ring.layers) + u64::from(layer)) * 2) * bytes;

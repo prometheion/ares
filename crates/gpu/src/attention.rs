@@ -70,6 +70,9 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
 /// How a planner cuts the work (`ares_cuda::PlanConfig`, `ares_vulkan::PlanConfig`), with the
 /// bounds that size the room for its plans.
 pub trait PlanConfig: Copy + Send + Sync + std::fmt::Debug {
+    /// The work-groups (CUDA: blocks) a step aims for, which sizes the room for partial
+    /// states.
+    fn target_blocks(&self) -> u32;
     fn state_slots_bound(
         &self,
         kv_heads: u32,

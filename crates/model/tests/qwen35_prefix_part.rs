@@ -16,22 +16,23 @@
 //! - **A page copy carries every block's cells.** A sequence that reads the
 //!   copy of a page where the first one reads the page gets the same logits.
 //!
-//! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN35_0_8B`.
+//! Needs `ARES_TEST_CUDA=1` (CUDA) or `ARES_TEST_VULKAN=1` (Vulkan) and
+//! `ARES_TEST_QWEN35_0_8B`.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, ENTRY_CELLS, Kernels, Precision, Segment, StepRecord, Stream, Wait,
-};
+use ares_cuda::{ENTRY_CELLS, Precision, Segment, StepRecord};
 use ares_gguf::Gguf;
+use ares_gpu::{Device as _, DeviceBuffer as _, Gpu, Kernels as _, Stream as _};
 use ares_model::qwen35::device::{
     Options, PAGE_ENTRY, Part, PartSetup, Placement, StepEnv, page_bytes,
 };
 use ares_model::qwen35::{Config, Weights};
 use ares_runtime::PinnedRam;
 use ares_tokenizer::{EncodeOptions, Tokenizer};
+use common::gpu::{TestDevice, vulkan_enabled};
 use common::helpers::floats;
 
 mod common;
@@ -39,9 +40,6 @@ mod common;
 const PAGE: u32 = ENTRY_CELLS;
 
 fn model_path() -> Option<PathBuf> {
-    if !common::gpu::enabled() {
-        return None;
-    }
     match std::env::var_os("ARES_TEST_QWEN35_0_8B") {
         Some(path) => Some(path.into()),
         None => {
@@ -53,12 +51,12 @@ fn model_path() -> Option<PathBuf> {
 
 /// The part with its buffers, as the runtime would own them: two slots, a pool
 /// of pages that the tests hand out, and room for two checkpoints.
-struct Rig {
-    stream: Stream,
-    part: Part,
-    record: DeviceBuffer,
-    tables: DeviceBuffer,
-    pages: DeviceBuffer,
+struct Rig<B: Gpu> {
+    stream: B::Stream,
+    part: Part<B>,
+    record: B::DeviceBuffer,
+    tables: B::DeviceBuffer,
+    pages: B::DeviceBuffer,
     table_stride: u32,
     slots: u32,
     logits: usize,
@@ -69,8 +67,8 @@ struct Run {
     logits: Vec<f32>,
 }
 
-impl Rig {
-    fn open(device: &Device, c: &Config, w: &Weights<'_>, placement: &Placement) -> Self {
+impl<B: Gpu> Rig<B> {
+    fn open(device: &B::Device, c: &Config, w: &Weights<'_>, placement: &Placement) -> Self {
         let options = Options {
             precision: Precision::Exact,
             max_rows: 128,
@@ -79,9 +77,9 @@ impl Rig {
             ..Options::default()
         };
         let (slots, table_stride, pages) = (2u32, 8u32, 16u32);
-        let kernels = Kernels::load(device).unwrap();
+        let kernels = B::Kernels::load(device).unwrap();
         let mut ledger =
-            Ledger::new(format!("CUDA{}", device.ordinal()), device.mem_info().unwrap().free);
+            Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info().unwrap().0);
         let ram = PinnedRam::new(1 << 30);
         let part = Part::open(
             c,
@@ -104,11 +102,11 @@ impl Rig {
         .unwrap();
         let pool = u64::from(pages) * page_bytes(c, placement, 0, &options);
         Self {
-            stream: Stream::new(device, 0).unwrap(),
+            stream: B::Stream::new(device).unwrap(),
             part,
-            record: DeviceBuffer::new(device, 256 * 1024).unwrap(),
-            tables: DeviceBuffer::new(device, u64::from(slots * table_stride) * 4).unwrap(),
-            pages: DeviceBuffer::new(device, pool).unwrap(),
+            record: B::DeviceBuffer::new(device, 256 * 1024).unwrap(),
+            tables: B::DeviceBuffer::new(device, u64::from(slots * table_stride) * 4).unwrap(),
+            pages: B::DeviceBuffer::new(device, pool).unwrap(),
             table_stride,
             slots,
             logits: c.n_vocab,
@@ -211,29 +209,39 @@ fn tokens(tokenizer: &Tokenizer, n: usize) -> (Vec<u32>, Vec<u32>) {
     (a, b)
 }
 
-struct Setup {
-    device: Device,
+struct Setup<D> {
+    device: D,
     config: Config,
     gguf: Gguf,
     ids: Vec<u32>,
     other: Vec<u32>,
 }
 
-fn setup() -> Option<Setup> {
+fn setup<D: TestDevice>() -> Option<Setup<D>> {
     let path = model_path()?;
     let gguf = Gguf::open(&path).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let (ids, other) = tokens(&tokenizer, 200);
-    Some(Setup { device: Device::open(0, Wait::Block).unwrap(), config, gguf, ids, other })
+    Some(Setup { device: D::open(0), config, gguf, ids, other })
 }
 
 #[test]
 fn a_replay_writes_no_cell_and_rebuilds_the_recurrent_state() {
-    let Some(s) = setup() else { return };
+    if common::gpu::enabled() {
+        a_replay_writes_no_cell_and_rebuilds_the_recurrent_state_on::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        a_replay_writes_no_cell_and_rebuilds_the_recurrent_state_on::<ares_vulkan::Device>();
+    }
+}
+
+fn a_replay_writes_no_cell_and_rebuilds_the_recurrent_state_on<D: TestDevice>() {
+    let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
     let placement = Placement::single(&s.config);
-    let mut rig = Rig::open(&s.device, &s.config, &weights, &placement);
+    let mut rig =
+        Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let rows = 2 * PAGE as usize;
 
     // Slot 0 reads two pages of text and writes their cells.
@@ -279,10 +287,22 @@ fn a_replay_writes_no_cell_and_rebuilds_the_recurrent_state() {
 
 #[test]
 fn a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly() {
-    let Some(s) = setup() else { return };
+    if common::gpu::enabled() {
+        a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly_on::<ares_cuda::Device>(
+        );
+    }
+    if vulkan_enabled() {
+        a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly_on::<ares_vulkan::Device>(
+        );
+    }
+}
+
+fn a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly_on<D: TestDevice>() {
+    let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
     let placement = Placement::single(&s.config);
-    let mut rig = Rig::open(&s.device, &s.config, &weights, &placement);
+    let mut rig =
+        Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let page = PAGE as usize;
 
     // Slot 0: two pages, a checkpoint, then a third page.
@@ -323,10 +343,20 @@ fn a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly() {
 
 #[test]
 fn a_copied_page_is_read_as_the_page_it_copies() {
-    let Some(s) = setup() else { return };
+    if common::gpu::enabled() {
+        a_copied_page_is_read_as_the_page_it_copies_on::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        a_copied_page_is_read_as_the_page_it_copies_on::<ares_vulkan::Device>();
+    }
+}
+
+fn a_copied_page_is_read_as_the_page_it_copies_on<D: TestDevice>() {
+    let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
     let placement = Placement::single(&s.config);
-    let mut rig = Rig::open(&s.device, &s.config, &weights, &placement);
+    let mut rig =
+        Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let page = PAGE as usize;
 
     // Slot 0 reads three pages, saving the state after two and after three.

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use ares_cuda::{Device, DevicePtr, Lane, Mesh, Parcel, PushSlot, Stream};
+use ares_gpu::{Cuda, DevicePtr, Gpu, Lane, Mesh, PushSlot};
 
 use crate::model::{LinkSpec, ModelError, Split};
 
@@ -40,9 +40,9 @@ use crate::model::{LinkSpec, ModelError, Split};
 pub const MAX_DEVICES: usize = 8;
 
 /// A rendezvous of the device threads in front of a sum.
-struct Collective {
-    mesh: Mesh,
-    streams: Vec<Arc<Stream>>,
+struct Collective<B: Gpu> {
+    mesh: B::Mesh,
+    streams: Vec<Arc<B::Stream>>,
     pointers: Vec<AtomicU64>,
     arrived: AtomicUsize,
     generation: AtomicU64,
@@ -52,34 +52,34 @@ struct Collective {
     consumed: Vec<AtomicU64>,
 }
 
-impl Collective {
+impl<B: Gpu> Collective<B> {
     fn slot(&self, rank: usize, slot: u32) -> usize {
         rank * self.mesh.slots() as usize + slot as usize
     }
 }
 
-struct LaneLink {
-    lane: Lane,
-    state: Mutex<LaneState>,
+struct LaneLink<B: Gpu> {
+    lane: B::Lane,
+    state: Mutex<LaneState<B>>,
 }
 
-struct LaneState {
+struct LaneState<B: Gpu> {
     /// Parcels the sender enqueued and the receiver has not taken.
-    sent: VecDeque<Parcel>,
+    sent: VecDeque<B::Parcel>,
     /// Parcels the receiver has taken and not released.
-    received: VecDeque<Parcel>,
+    received: VecDeque<B::Parcel>,
 }
 
 /// The paths a model uses between its device parts, built by the runtime from
-/// the model's [`LinkSpec`].
-pub struct Links {
-    collective: Option<Collective>,
-    lanes: Vec<LaneLink>,
+/// the model's [`LinkSpec`], on the devices of backend `B`.
+pub struct Links<B: Gpu = Cuda> {
+    collective: Option<Collective<B>>,
+    lanes: Vec<LaneLink<B>>,
     /// Set when a device thread failed, so threads that wait for it give up.
     abort: AtomicBool,
 }
 
-impl std::fmt::Debug for Links {
+impl<B: Gpu> std::fmt::Debug for Links<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Links")
             .field("sums", &self.collective.is_some())
@@ -88,13 +88,13 @@ impl std::fmt::Debug for Links {
     }
 }
 
-impl Links {
+impl<B: Gpu> Links<B> {
     /// Builds the paths `split` needs over `devices`, whose streams are
     /// `streams` (in the same order).
     pub(crate) fn new(
         split: Split,
-        devices: &[Device],
-        streams: &[Arc<Stream>],
+        devices: &[B::Device],
+        streams: &[Arc<B::Stream>],
         spec: LinkSpec,
     ) -> Result<Self, ModelError> {
         if devices.len() > MAX_DEVICES {
@@ -113,7 +113,7 @@ impl Links {
                 let slots = spec.lane_slots.max(1);
                 let counters = || (0..devices.len() * slots as usize).map(|_| AtomicU64::new(0));
                 collective = Some(Collective {
-                    mesh: Mesh::new(devices, spec.sum_values.max(1))?
+                    mesh: B::Mesh::new(devices, spec.sum_values.max(1))?
                         .with_slots(slots, u64::from(spec.lane_values.max(1)) * 4)?,
                     streams: streams.to_vec(),
                     pointers: devices.iter().map(|_| AtomicU64::new(0)).collect(),
@@ -124,10 +124,10 @@ impl Links {
                 });
             }
             Split::Layer => {
-                let mesh = Mesh::new(devices, 1)?;
+                let mesh = B::Mesh::new(devices, 1)?;
                 for hop in 0..devices.len().saturating_sub(1) {
                     lanes.push(LaneLink {
-                        lane: Lane::new(&mesh, hop, hop + 1, spec.lane_slots, spec.lane_values)?,
+                        lane: B::Lane::new(&mesh, hop, hop + 1, spec.lane_slots, spec.lane_values)?,
                         state: Mutex::new(LaneState {
                             sent: VecDeque::with_capacity(spec.lane_slots as usize),
                             received: VecDeque::with_capacity(spec.lane_slots as usize),
@@ -147,7 +147,7 @@ impl Links {
     /// can neither finish its step nor stop. What a released sum computes is
     /// meaningless, so this is for steps whose results nobody reads. Returns
     /// why the kernels could not be released, if they could not.
-    pub(crate) fn abort(&self) -> Result<(), ares_cuda::Error> {
+    pub(crate) fn abort(&self) -> Result<(), ares_gpu::Error> {
         self.abort.store(true, Ordering::SeqCst);
         match &self.collective {
             Some(c) => c.mesh.release_waiters(),
@@ -163,15 +163,17 @@ impl Links {
     /// stream was still busy when `patience` ran out.
     pub(crate) fn abort_until_idle(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         patience: std::time::Duration,
-    ) -> Result<(), ares_cuda::Error> {
+    ) -> Result<(), ares_gpu::Error> {
         self.abort.store(true, Ordering::SeqCst);
         match &self.collective {
             Some(c) => c.mesh.release_waiters_until_idle(stream, patience).and_then(|idle| {
-                idle.then_some(()).ok_or_else(|| ares_cuda::Error::Invalid {
-                    what: "stream",
-                    detail: format!("still busy after {patience:?}"),
+                idle.then_some(()).ok_or_else(|| {
+                    ares_gpu::Error::from(ares_cuda::Error::Invalid {
+                        what: "stream",
+                        detail: format!("still busy after {patience:?}"),
+                    })
                 })
             }),
             None => Ok(()),
@@ -220,7 +222,8 @@ impl Links {
         }
         // The last to arrive: every partial is published, and the others
         // are spinning on the generation.
-        let stream_refs: [&Stream; MAX_DEVICES] = std::array::from_fn(|i| &*c.streams[i % devices]);
+        let stream_refs: [&B::Stream; MAX_DEVICES] =
+            std::array::from_fn(|i| &*c.streams[i % devices]);
         // `DevicePtr` has no constructor from a number; an offset from null is one.
         let pointers: [DevicePtr; MAX_DEVICES] = std::array::from_fn(|i| {
             DevicePtr::NULL.offset(c.pointers[i % devices].load(Ordering::Acquire))
@@ -240,7 +243,7 @@ impl Links {
         result.map_err(ModelError::from)
     }
 
-    fn collective(&self) -> Result<&Collective, ModelError> {
+    fn collective(&self) -> Result<&Collective<B>, ModelError> {
         self.collective
             .as_ref()
             .ok_or_else(|| ModelError::Invalid("this model is not split by tensor".into()))
@@ -336,7 +339,7 @@ impl Links {
     pub fn send(
         &self,
         hop: usize,
-        stream: &Stream,
+        stream: &B::Stream,
         src: DevicePtr,
         n: u32,
     ) -> Result<(), ModelError> {
@@ -354,7 +357,7 @@ impl Links {
     /// parcel of hop `hop` and returns where its values are on that device
     /// until [`Links::release`]. Waits on the host until the sender has
     /// enqueued that parcel.
-    pub fn receive(&self, hop: usize, stream: &Stream) -> Result<DevicePtr, ModelError> {
+    pub fn receive(&self, hop: usize, stream: &B::Stream) -> Result<DevicePtr, ModelError> {
         let link = &self.lanes[hop];
         let mut received = None;
         self.wait_until(|| {
@@ -373,7 +376,7 @@ impl Links {
     /// Enqueues, on `stream`, the end of the use of the oldest received
     /// parcel of hop `hop`: the slot may be sent into again after the work
     /// enqueued so far has read it.
-    pub fn release(&self, hop: usize, stream: &Stream) -> Result<(), ModelError> {
+    pub fn release(&self, hop: usize, stream: &B::Stream) -> Result<(), ModelError> {
         let link = &self.lanes[hop];
         let mut state = link.state.lock().expect("lane state");
         let parcel = state.received.pop_front().ok_or_else(|| {

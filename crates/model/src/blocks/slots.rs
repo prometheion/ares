@@ -35,10 +35,9 @@
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    AttentionKernels, CacheFormat, CacheGeometry, Device, DeviceBuffer, DevicePtr, Event, Segment,
-    Stream,
-};
+use ares_cuda::Segment;
+use ares_gpu::{CacheFormat, CacheGeometry, Cuda, DevicePtr, Gpu, GpuDevice};
+use ares_gpu::{Device as _, DeviceBuffer as _, Event as _, Stream as _};
 use ares_runtime::{
     DeviceTransfer, Durable, ModelError, PinnedRam, PlaceChunks, PrefixCache, RecordView,
     StateCopyKind, TransferKind,
@@ -86,17 +85,17 @@ impl SlotLayout {
 /// The slot arena of a device part: a slot of `slot_bytes` for every
 /// sequence slot of the engine.
 #[derive(Debug)]
-pub(crate) struct Arena {
-    buffer: DeviceBuffer,
+pub(crate) struct Arena<B: Gpu = Cuda> {
+    buffer: B::DeviceBuffer,
     slot_bytes: u64,
     slots: u32,
 }
 
-impl Arena {
+impl<B: Gpu> Arena<B> {
     /// Reserves the arena in `ledger` as `what`, allocates it and clears it:
     /// a slot is cleared again when a sequence starts in it.
-    pub(crate) fn new(
-        device: &Device,
+    pub(crate) fn new<D: GpuDevice<Gpu = B>>(
+        device: &D,
         ledger: &mut Ledger,
         what: &str,
         slot_bytes: u64,
@@ -104,7 +103,7 @@ impl Arena {
     ) -> Result<Self, ModelError> {
         let bytes = (slot_bytes * u64::from(slots)).max(64);
         ledger.reserve(what, bytes)?;
-        let buffer = DeviceBuffer::new(device, bytes)?;
+        let buffer = B::DeviceBuffer::new(ares_gpu::device_of(device), bytes)?;
         buffer.write(0, &vec![0u8; bytes as usize])?;
         Ok(Self { buffer, slot_bytes, slots })
     }
@@ -115,7 +114,7 @@ impl Arena {
     }
 
     /// The arena as a buffer, for tests that read it.
-    pub(crate) fn buffer(&self) -> &DeviceBuffer {
+    pub(crate) fn buffer(&self) -> &B::DeviceBuffer {
         &self.buffer
     }
 
@@ -144,7 +143,7 @@ impl Arena {
     /// row is position 0). Queued on `stream`.
     pub(crate) fn clear_starting(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         segments: &[Segment],
     ) -> Result<(), ModelError> {
         if self.slot_bytes == 0 {
@@ -204,41 +203,42 @@ pub(crate) struct CopyCounts {
 /// The time of the copies of the step that ran last: events in front of the
 /// saves, after them, after the page copies and after the restores.
 #[derive(Debug)]
-struct CopyClock {
-    events: [Event; 4],
+struct CopyClock<B: Gpu> {
+    events: [B::Event; 4],
     pending: Option<CopyCounts>,
 }
 
 /// The places for checkpoints on the host, locked as they come into use and
 /// given back when the checkpoints must make room ([`PlaceChunks`]).
 #[derive(Debug)]
-pub(crate) struct Places {
+pub(crate) struct Places<B: Gpu = Cuda> {
     /// The bytes of one place.
     bytes: usize,
     chunks: Arc<PlaceChunks>,
     /// Chunks that had to be locked for a place, since the part was opened.
     fresh: u32,
-    clock: Option<CopyClock>,
+    clock: Option<CopyClock<B>>,
 }
 
-impl Places {
+impl<B: Gpu> Places<B> {
     /// `capacity` places of `bytes` each in `ram`, for `device`; with `timed`
     /// the copies of a step are timed ([`Places::take_times`]).
-    pub(crate) fn new(
-        device: &Device,
+    pub(crate) fn new<D: GpuDevice<Gpu = B>>(
+        device: &D,
         ram: &PinnedRam,
         bytes: u64,
         capacity: u32,
         timed: bool,
     ) -> Result<Self, ModelError> {
+        let device = ares_gpu::device_of(device);
         let clock = timed
-            .then(|| -> Result<CopyClock, ares_cuda::Error> {
+            .then(|| -> Result<CopyClock<B>, ares_gpu::Error> {
                 Ok(CopyClock {
                     events: [
-                        Event::timed(device)?,
-                        Event::timed(device)?,
-                        Event::timed(device)?,
-                        Event::timed(device)?,
+                        B::Event::timed(device)?,
+                        B::Event::timed(device)?,
+                        B::Event::timed(device)?,
+                        B::Event::timed(device)?,
                     ],
                     pending: None,
                 })
@@ -246,7 +246,7 @@ impl Places {
             .transpose()?;
         Ok(Self {
             bytes: bytes as usize,
-            chunks: ram.place_chunks(Some(device), bytes, capacity, CHUNK_BYTES),
+            chunks: ram.place_chunks(Some(&device.host()), bytes, capacity, CHUNK_BYTES),
             fresh: 0,
             clock,
         })
@@ -292,7 +292,7 @@ impl Places {
     /// once.
     pub(crate) fn save(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         checkpoint: &Checkpoint,
         slot: u32,
         place: u32,
@@ -341,7 +341,7 @@ impl Places {
     /// position). Queued on `stream`, as [`Places::save`].
     pub(crate) fn save_part(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         checkpoint: &Checkpoint,
         slot: u32,
         place: u32,
@@ -400,7 +400,7 @@ impl Places {
     /// host's bytes of the sequence come back in `host`, at once.
     pub(crate) fn restore(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         checkpoint: &Checkpoint,
         slot: u32,
         place: u32,
@@ -488,7 +488,7 @@ impl Places {
         Ok((self.fresh - before, locking.elapsed().as_secs_f64() * 1e3))
     }
 
-    fn mark(&self, stream: &Stream, i: usize) -> Result<(), ModelError> {
+    fn mark(&self, stream: &B::Stream, i: usize) -> Result<(), ModelError> {
         if let Some(clock) = &self.clock {
             clock.events[i].record(stream)?;
         }
@@ -507,21 +507,21 @@ impl Places {
 }
 
 /// A device part that carries out the copies of a step record.
-pub(crate) trait Copies {
+pub(crate) trait Copies<B: Gpu = Cuda> {
     /// The part's checkpoint places.
-    fn places(&mut self) -> &mut Places;
+    fn places(&mut self) -> &mut Places<B>;
 
     /// Queues the save of the checkpoint of `slot` into `place`.
-    fn save(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError>;
+    fn save(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError>;
 
     /// Queues the restore of `place` into `slot`.
-    fn restore(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError>;
+    fn restore(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError>;
 
     /// Queues the copy of page `from` into page `to`; `pages` is the start of
     /// the engine's pool of pages on the device.
     fn copy(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         from: u32,
         to: u32,
@@ -538,9 +538,9 @@ pub(crate) trait Copies {
 /// documentation gives, after the commit of the step before: the saves, the
 /// page copies, the restores. Also settles the time of the copies of the step
 /// that ran last.
-pub(crate) fn enqueue_copies<P: Copies + ?Sized>(
+pub(crate) fn enqueue_copies<B: Gpu, P: Copies<B> + ?Sized>(
     part: &mut P,
-    stream: &Stream,
+    stream: &B::Stream,
     pages: DevicePtr,
     record: &RecordView<'_>,
 ) -> Result<(), ModelError> {
@@ -620,10 +620,10 @@ impl CopyTimes {
 /// A K/V group as the pages of a device part hold it: the group, the start of
 /// the memory its pool lies in, and the kernels and the status word its
 /// conversions use.
-pub(crate) struct PageGroup<'a> {
-    pub group: &'a mut Group,
+pub(crate) struct PageGroup<'a, B: Gpu = Cuda> {
+    pub group: &'a mut Group<B>,
     pub pages: DevicePtr,
-    pub kernels: &'a AttentionKernels,
+    pub kernels: &'a B::AttentionKernels,
     pub status: DevicePtr,
     /// The group writes a cell after the model's cells of it (an MTP block
     /// one token behind): a partly used page may have none of the group's
@@ -642,18 +642,23 @@ pub(crate) struct PageArray {
 
 /// Everything a device part keeps per page: its K/V groups, whose tag bits in
 /// transit are `1 << i` for the `i`-th, then its arrays.
-pub(crate) struct Pages<'a> {
-    pub groups: Vec<PageGroup<'a>>,
+pub(crate) struct Pages<'a, B: Gpu = Cuda> {
+    pub groups: Vec<PageGroup<'a, B>>,
     pub arrays: Vec<PageArray>,
     /// The pages of the pool.
     pub count: u32,
 }
 
-impl Pages<'_> {
+impl<B: Gpu> Pages<'_, B> {
     /// Copies page `from` into page `to`: in every K/V group the converted
     /// entry, or, where the formats have a tile mean, the exact entry
     /// (`Group::copy_page`), and the bytes of every array.
-    pub(crate) fn copy(&mut self, stream: &Stream, from: u32, to: u32) -> Result<(), ModelError> {
+    pub(crate) fn copy(
+        &mut self,
+        stream: &B::Stream,
+        from: u32,
+        to: u32,
+    ) -> Result<(), ModelError> {
         if from >= self.count || to >= self.count || from == to {
             return Err(invalid(format!(
                 "page copy from {from} to {to} among {} pages",
@@ -681,7 +686,7 @@ impl Pages<'_> {
     /// between steps; the caller waits for the stream.
     pub(crate) fn transfer(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
         if item.object >= self.count {

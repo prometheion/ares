@@ -14,7 +14,7 @@
 //! The drafter is on the device of the draft plan. A layer split has none.
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DevicePtr, Stream};
+use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
 use super::{Part, Prepared, StepEnv, invalid};
@@ -27,16 +27,16 @@ use crate::qwen35::weights::Weights;
 /// Opens the drafter of `opts` on device `index` when that is the device of
 /// the draft plan; `None` on any other device or without a drafter.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open(
+pub(super) fn open<B: Gpu>(
     c: &Config,
     weights: &Weights<'_>,
     placement: &Placement,
     opts: &Options,
     index: usize,
-    device: &Device,
+    device: &B::Device,
     ledger: &mut Ledger,
     max_slots: u32,
-) -> Result<Option<Drafter>, ModelError> {
+) -> Result<Option<Drafter<B>>, ModelError> {
     let Some(file) = &opts.dflash else { return Ok(None) };
     let Some(plan) = placement.draft.as_ref().filter(|d| d.device == index) else {
         return Ok(None);
@@ -63,14 +63,14 @@ fn embedding_row(weights: &Weights<'_>, token: u32) -> Result<Vec<f32>, ModelErr
     Ok(out)
 }
 
-impl Part {
+impl<B: Gpu> Part<B> {
     /// Whether this part holds a DFlash drafter.
     pub fn has_dflash(&self) -> bool {
         self.dflash.is_some()
     }
 
     /// The drafter of this part, for its report and its tests.
-    pub fn dflash(&self) -> Option<&Drafter> {
+    pub fn dflash(&self) -> Option<&Drafter<B>> {
         self.dflash.as_ref()
     }
 
@@ -83,7 +83,7 @@ impl Part {
 
     /// The start of a step: the drafter is told its rows, whose taps the
     /// blocks give it and which it injects at the end.
-    pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let Some(d) = &mut self.dflash else { return Ok(()) };
         d.begin_segments(env.stream, env.segments)
     }
@@ -91,7 +91,7 @@ impl Part {
     /// Before block `i` (of the model, this part holds every block on the
     /// drafter's device): the residual stream of the step's rows (of the
     /// group being enqueued) when block `i` is a target layer.
-    pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
+    pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         let Some(d) = &mut self.dflash else { return Ok(()) };
         let Some(tap) = d.config().target_layers.iter().position(|l| *l as usize == i) else {
             return Ok(());
@@ -103,7 +103,7 @@ impl Part {
     }
 
     /// After the model's blocks: the step's rows into the drafter's ring.
-    pub(super) fn dflash_inject(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub(super) fn dflash_inject(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let Some(d) = &mut self.dflash else { return Ok(()) };
         d.inject(&self.kernels, env.stream)
     }
@@ -113,7 +113,7 @@ impl Part {
     /// step record's token array and into `list` at each window's place.
     pub fn dflash_pass(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         record_tokens: DevicePtr,
         seqs: &[PassSeq],
         list: DevicePtr,
