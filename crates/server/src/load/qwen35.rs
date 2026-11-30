@@ -27,7 +27,9 @@ use ares_tokenizer::Tokenizer;
 use super::devices::{
     Held, bandwidth, describe_links, hold_devices, multiprocessors_of, ordinals, room_of, tower_of,
 };
-use super::files::{chat_options, drafter_files, mtp_takes_part, open_projector, read_vocabulary};
+use super::files::{
+    MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector, read_vocabulary,
+};
 use super::products::products_line;
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
@@ -214,7 +216,13 @@ impl Asked {
         // The model drafters that take part: all the model has unless the
         // operator names them, the MTP block of the model file or of a file of
         // its own. Nothing speculates without one, the n-gram drafter included.
-        let files = drafter_files(options, ares_model::qwen35::MTP_ARCHITECTURE)?;
+        let files = drafter_files(
+            options,
+            &MtpFiles {
+                is_block: |gguf| gguf.architecture() == Some(ares_model::qwen35::MTP_ARCHITECTURE),
+                described: "a file of architecture 'qwen35-mtp'",
+            },
+        )?;
         let mtp_file = match files.mtp {
             Some((path, file)) => {
                 // Read before a device is touched: a block of another model

@@ -56,6 +56,7 @@ the text without.
 | --- | --- | --- |
 | `mtp` | the MTP block in the model file | the default on the 27B when the file has one; refused for a file without one |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
+| Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts stay in VRAM: 2.49 GiB for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf` |
 | a file of architecture `dflash` | a DFlash2 block drafter | not under a layer split |
 | `none` | no drafter | the server does not speculate at all |
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |

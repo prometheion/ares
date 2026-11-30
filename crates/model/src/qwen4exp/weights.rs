@@ -16,6 +16,8 @@
 //! (norm weights, time-step parameters, the convolutions) are decoded to `f32`
 //! once.
 
+use std::ops::Range;
+
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
@@ -344,14 +346,58 @@ pub struct MtpWeights<'g> {
     /// `[c * N, (c + 1) * N)` (`pre_fc_norm_hidden`).
     pub norm_hidden: Vec<f32>,
     /// The projection of the normed embedding, `N` to `N` (`fc_embedding`).
-    pub fc_embedding: Matrix<'g>,
+    pub fc_embedding: Projection<'g>,
     /// The projection of each normed stream, `N` to `N` (`fc_hidden`).
-    pub fc_hidden: Matrix<'g>,
+    pub fc_hidden: Projection<'g>,
     /// The block: an attention layer without the n-gram embedding.
     pub layer: Layer<'g>,
     /// The block's own final mixer in front of the model's head, without
     /// inject (`hyper_connection_mixer`).
     pub output_mixer: StreamMixer<'g>,
+    /// The tensors that hold gate, up and down of the routed experts (gate and
+    /// up are one tensor in a file of Strata's packing).
+    expert_tensors: [String; 3],
+}
+
+/// One of the MTP block's two input projections, `N` to `N`: columns of every
+/// row of a stored matrix. A file of Strata's packing stores each as a matrix
+/// of its own (`fc_embedding`, `fc_hidden`, all its columns); a file of the
+/// fork's names stores the two side by side as one (`nextn.eh_proj`, `N` rows
+/// of `2N` values, the embedding's columns first).
+#[derive(Clone, Debug)]
+pub struct Projection<'g> {
+    /// The stored matrix.
+    pub matrix: Matrix<'g>,
+    /// The columns of every row of it that are this projection's.
+    pub columns: Range<usize>,
+}
+
+impl Projection<'_> {
+    /// The number of outputs.
+    pub fn rows(&self) -> usize {
+        self.matrix.rows()
+    }
+
+    /// The number of inputs.
+    pub fn cols(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Decodes the projection's values of row `row` into `out` (`cols`
+    /// values).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `row` or the length of `out` is out of range.
+    pub fn decode_row(&self, row: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols(), "a row has {} values", self.cols());
+        if self.columns.len() == self.matrix.cols() {
+            return self.matrix.decode_row(row, out);
+        }
+        let mut whole = vec![0.0; self.matrix.cols()];
+        self.matrix.decode_row(row, &mut whole);
+        out.copy_from_slice(&whole[self.columns.clone()]);
+    }
 }
 
 /// The value of `general.architecture` in a file that holds an MTP block as
@@ -364,35 +410,99 @@ pub const MTP_ARCHITECTURE: &str = "qwen4exp-mtp";
 /// in a model file that carries it.
 const MTP_PREFIX: &str = "mtp.";
 
+/// How a file holds the MTP block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtpForm {
+    /// As Strata packs it: a file of the architecture [`MTP_ARCHITECTURE`],
+    /// or (`in_model`) a model file with the same tensors among the model's.
+    Packed { in_model: bool },
+    /// Under the fork's names, the block as layer `layer` of a file of the
+    /// model's architecture (`nextn_predict_layers` 1, `block_count` the
+    /// model's layers and one), alone: the model's own MTP files on Hugging
+    /// Face (`mtp-<model>-*.gguf`, made by llama.cpp's converter). Its norm
+    /// weights hold `1 + w`, as the model's do.
+    Named { layer: usize },
+}
+
+impl MtpForm {
+    /// How `gguf` holds the block; `None` when it is no file of a block or of
+    /// the model.
+    fn of(gguf: &Gguf) -> Option<Self> {
+        let model = super::config::ARCHITECTURE;
+        match gguf.architecture()? {
+            MTP_ARCHITECTURE => Some(Self::Packed { in_model: false }),
+            found if found != model => None,
+            _ => {
+                let key = |what: &str| gguf.u64(&format!("{model}.{what}"));
+                let layer = match (key("nextn_predict_layers"), key("block_count")) {
+                    (Some(1), Some(blocks)) if blocks > 0 => Some(blocks as usize - 1),
+                    _ => None,
+                };
+                let named = layer.filter(|layer| {
+                    gguf.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some()
+                        && gguf.tensor("blk.0.ffn_gate_inp.weight").is_none()
+                });
+                Some(named.map_or(Self::Packed { in_model: true }, |layer| Self::Named { layer }))
+            }
+        }
+    }
+
+    /// Whether a tensor of the file is one of the block's.
+    fn holds(self, name: &str) -> bool {
+        match self {
+            Self::Packed { in_model } => !in_model || name.starts_with(MTP_PREFIX),
+            Self::Named { layer } => {
+                name.strip_prefix("blk.").and_then(|rest| rest.split_once('.')).map(|(at, _)| at)
+                    == Some(&*layer.to_string())
+            }
+        }
+    }
+}
+
 impl MtpWeights<'_> {
     /// Whether the model file `gguf` carries the MTP block among its tensors.
     pub fn in_model_file(gguf: &Gguf) -> bool {
         gguf.tensor("mtp.fc_embedding.weight").is_some()
     }
 
-    /// The bytes of the block's tensors in `gguf`: a file of the architecture
-    /// [`MTP_ARCHITECTURE`], or a model file that carries the block.
+    /// Whether `gguf` is a file of an MTP block of this architecture alone:
+    /// one of [`MTP_ARCHITECTURE`], or one of the model's architecture that
+    /// holds the block under the fork's names (`blk.<n>.nextn.*`, as the
+    /// model's own MTP files are made).
+    pub fn is_block_file(gguf: &Gguf) -> bool {
+        matches!(
+            MtpForm::of(gguf),
+            Some(MtpForm::Packed { in_model: false } | MtpForm::Named { .. })
+        )
+    }
+
+    /// The bytes of the block's tensors in `gguf`: a file of the block, or a
+    /// model file that carries it. The copies of the model's embedding and
+    /// head that a file of the block alone may carry are not the block's.
     pub fn file_bytes(gguf: &Gguf) -> u64 {
-        let in_model = gguf.architecture() == Some(super::config::ARCHITECTURE);
-        let tensors = gguf.tensors().iter();
-        tensors.filter(|t| !in_model || t.name.starts_with(MTP_PREFIX)).map(|t| t.size).sum()
+        let form = MtpForm::of(gguf).unwrap_or(MtpForm::Packed { in_model: false });
+        gguf.tensors().iter().filter(|t| form.holds(&t.name)).map(|t| t.size).sum()
     }
 }
 
 impl<'g> MtpWeights<'g> {
-    /// Builds the table from the tensors of `gguf`, a file of the architecture
-    /// [`MTP_ARCHITECTURE`] or a model file that carries its block (the same
-    /// tensors among the model's), for the model `config` describes: every
-    /// shape must be that of the model's own attention layers.
+    /// Builds the table from the tensors of `gguf`, a file of the block (of
+    /// the architecture [`MTP_ARCHITECTURE`], or of the model's under the
+    /// fork's names) or a model file that carries its block as Strata packs
+    /// it, for the model `config` describes: every shape must be that of the
+    /// model's own attention layers.
     pub fn load(gguf: &'g Gguf, config: &Config) -> Result<Self> {
         let found = gguf.architecture().unwrap_or_default();
-        let in_model = found == super::config::ARCHITECTURE;
-        if found != MTP_ARCHITECTURE && !in_model {
-            return Err(Error::NotAnMtpBlock {
-                found: found.to_owned(),
-                expected: MTP_ARCHITECTURE,
-            });
-        }
+        let in_model = match MtpForm::of(gguf) {
+            Some(MtpForm::Packed { in_model }) => in_model,
+            Some(MtpForm::Named { layer }) => return Self::load_named(gguf, config, layer),
+            None => {
+                return Err(Error::NotAnMtpBlock {
+                    found: found.to_owned(),
+                    expected: MTP_ARCHITECTURE,
+                });
+            }
+        };
         let mut table = Table::new(gguf);
         let t = &mut table;
         let c = config;
@@ -449,11 +559,13 @@ impl<'g> MtpWeights<'g> {
             shared_up: t.matrix(&layer("mlp.shared_expert.up_proj.weight"), n, e.shared_ff)?,
             shared_down: t.matrix(&layer("mlp.shared_expert.down_proj.weight"), e.shared_ff, n)?,
         };
+        let whole = |matrix: Matrix<'g>| Projection { columns: 0..matrix.cols(), matrix };
+        let fused = layer("mlp.experts.gate_up_proj");
         let weights = Self {
             norm_embedding: norm_plus_one(t, "mtp.pre_fc_norm_embedding.weight", n)?,
             norm_hidden: norm_plus_one(t, "mtp.pre_fc_norm_hidden.weight", wide)?,
-            fc_embedding: t.matrix("mtp.fc_embedding.weight", n, n)?,
-            fc_hidden: t.matrix("mtp.fc_hidden.weight", n, n)?,
+            fc_embedding: whole(t.matrix("mtp.fc_embedding.weight", n, n)?),
+            fc_hidden: whole(t.matrix("mtp.fc_hidden.weight", n, n)?),
             layer: Layer {
                 attn_mixer,
                 ffn_mixer,
@@ -462,8 +574,68 @@ impl<'g> MtpWeights<'g> {
                 ngram: None,
             },
             output_mixer,
+            expert_tensors: [fused.clone(), fused, layer("mlp.experts.down_proj")],
         };
         table.finish(OF, |name| !in_model || name.starts_with(MTP_PREFIX))?;
+        Ok(weights)
+    }
+
+    /// The block of a file under the fork's names ([`MtpForm::Named`]): an
+    /// attention layer `layer` of the model's own names with the extra tensors
+    /// `nextn.*`. Its input projections are the two halves of the columns of
+    /// `nextn.eh_proj` (the embedding's first), its own final mixer is
+    /// `nextn.hc_head_*`, and every norm weight holds `1 + w` already. A
+    /// copy of the model's embedding and head in the file (the
+    /// self-contained variants) is left: the block uses the model's.
+    fn load_named(gguf: &'g Gguf, config: &Config, layer: usize) -> Result<Self> {
+        let c = config;
+        if layer != c.n_layer {
+            return Err(Error::Inconsistent {
+                what: format!(
+                    "the MTP block's file holds it as layer {layer}; the model has {} layers, so \
+                     its block is layer {}",
+                    c.n_layer, c.n_layer
+                ),
+            });
+        }
+        let mut table = Table::new(gguf);
+        let t = &mut table;
+        let (n, wide) = (c.n_embd, c.wide());
+        let name = |what: &str| format!("blk.{layer}.{what}");
+        let eh = t.matrix(&name("nextn.eh_proj.weight"), 2 * n, n)?;
+        if !n.is_multiple_of(eh.ty().block_values() as usize) {
+            return Err(Error::Inconsistent {
+                what: format!(
+                    "{} in {} cannot be cut into its two projections of {n} columns",
+                    name("nextn.eh_proj.weight"),
+                    eh.ty()
+                ),
+            });
+        }
+        let weights = Self {
+            norm_embedding: t.vector(&name("nextn.enorm.weight"), n)?,
+            norm_hidden: t.vector(&name("nextn.hnorm.weight"), wide)?,
+            fc_embedding: Projection { matrix: eh, columns: 0..n },
+            fc_hidden: Projection { matrix: eh, columns: n..2 * n },
+            layer: Layer {
+                attn_mixer: stream_mixer(t, c, layer, "attn")?,
+                ffn_mixer: stream_mixer(t, c, layer, "ffn")?,
+                mixer: Mixer::Attention(attention(t, c, layer)?),
+                moe: moe(t, c, layer)?,
+                ngram: None,
+            },
+            output_mixer: StreamMixer {
+                norm: t.vector(&name("nextn.hc_head_norm.weight"), wide)?,
+                down: t.matrix(&name("nextn.hc_head_down.weight"), wide, c.mixer_rank)?,
+                up: t.matrix(&name("nextn.hc_head_up.weight"), c.mixer_rank, wide)?,
+                inject: None,
+            },
+            expert_tensors: ["gate", "up", "down"].map(|m| name(&format!("ffn_{m}_exps.weight"))),
+        };
+        for copy in ["token_embd.weight", "output.weight"] {
+            t.find(copy, &[n as u64, c.n_vocab as u64])?;
+        }
+        table.finish(OF, |_| true)?;
         Ok(weights)
     }
 }
@@ -498,13 +670,8 @@ impl MtpWeights<'_> {
                 len: stack.expert_bytes(),
             })
         };
-        let moe = &self.layer.moe;
-        let fused = "mtp.layers.0.mlp.experts.gate_up_proj";
-        Some([
-            place(fused, &moe.gate)?,
-            place(fused, &moe.up)?,
-            place("mtp.layers.0.mlp.experts.down_proj", &moe.down)?,
-        ])
+        let (moe, [gate, up, down]) = (&self.layer.moe, &self.expert_tensors);
+        Some([place(gate, &moe.gate)?, place(up, &moe.up)?, place(down, &moe.down)?])
     }
 }
 

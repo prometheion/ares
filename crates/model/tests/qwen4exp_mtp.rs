@@ -89,7 +89,11 @@ fn a_model_file_gives_its_block_only_when_it_carries_one_and_a_block_of_another_
     let in_model = MtpWeights::load(&carries, &config).expect("the block of the model file");
     let own = open("own-block", &model.draft_bytes(Some(experts)));
     let alone = MtpWeights::load(&own, &config).expect("the block of a file of its own");
-    assert_eq!(in_model.fc_embedding.bytes(), alone.fc_embedding.bytes(), "the same block");
+    assert_eq!(
+        in_model.fc_embedding.matrix.bytes(),
+        alone.fc_embedding.matrix.bytes(),
+        "the same block"
+    );
     assert_eq!(in_model.norm_hidden, alone.norm_hidden);
 
     let mut other = model.clone();
@@ -119,7 +123,7 @@ fn the_input_is_the_projected_streams_plus_the_projected_embedding() {
             + f64::from(config.rms_eps))
         .sqrt()
     };
-    let product = |w: &ares_model::qwen4exp::weights::Matrix<'_>, x: &[f64]| -> Vec<f64> {
+    let product = |w: &ares_model::qwen4exp::weights::Projection<'_>, x: &[f64]| -> Vec<f64> {
         let mut row = vec![0.0f32; w.cols()];
         (0..w.rows())
             .map(|r| {
@@ -253,4 +257,107 @@ fn a_chain_is_its_links_one_by_one_and_leaves_the_state() {
         reference.mtp_commit(&mut state, &link, 1).expect("commit");
         (r, token) = (link.out, *draft);
     }
+}
+
+/// The block of `model` from its packed file and from a file of the fork's
+/// names (with the copies of the embedding and head of the self-contained
+/// variants when `copies`).
+fn both_forms(model: &Synthetic, name: &str, copies: bool) -> (Gguf, Gguf) {
+    let experts = Some((GgmlType::Q8_0, GgmlType::F16));
+    let packed = open(&format!("{name}-packed"), &model.draft_bytes(experts));
+    let named = open(&format!("{name}-named"), &model.draft_bytes_named(experts, copies));
+    (packed, named)
+}
+
+#[test]
+fn a_block_under_the_forks_names_is_the_packed_block() {
+    let model = Synthetic::small(16).types(Types::Shipped);
+    let gguf = open("named-model", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    for copies in [false, true] {
+        let (packed, named) = both_forms(&model, &format!("same-{copies}"), copies);
+        assert!(MtpWeights::is_block_file(&packed) && MtpWeights::is_block_file(&named));
+        let a = MtpWeights::load(&packed, &config).expect("the packed block");
+        let b = MtpWeights::load(&named, &config).expect("the block under the fork's names");
+
+        // The norm weights hold `1 + w` in both, to the bit.
+        assert_eq!(bits(&a.norm_embedding), bits(&b.norm_embedding));
+        assert_eq!(bits(&a.norm_hidden), bits(&b.norm_hidden));
+        assert_eq!(bits(&a.output_mixer.norm), bits(&b.output_mixer.norm));
+        assert_eq!(bits(&a.layer.attn_mixer.norm), bits(&b.layer.attn_mixer.norm));
+
+        // The two projections are the halves of one matrix's columns.
+        assert_eq!(b.fc_embedding.columns, 0..config.n_embd);
+        assert_eq!(b.fc_hidden.columns, config.n_embd..2 * config.n_embd);
+        for p in [(&a.fc_embedding, &b.fc_embedding), (&a.fc_hidden, &b.fc_hidden)] {
+            let (mut x, mut y) = (vec![0.0; config.n_embd], vec![0.0; config.n_embd]);
+            for row in [0, 7, config.n_embd - 1] {
+                p.0.decode_row(row, &mut x);
+                p.1.decode_row(row, &mut y);
+                assert_eq!(bits(&x), bits(&y), "row {row}");
+            }
+        }
+
+        // Gate, up and down of an expert are the same bytes, each from a
+        // tensor of its own.
+        let (ma, mb) = (&a.layer.moe, &b.layer.moe);
+        for e in [0, 5, model.shape.n_expert - 1] {
+            assert_eq!(ma.gate.expert(e).bytes(), mb.gate.expert(e).bytes());
+            assert_eq!(ma.up.expert(e).bytes(), mb.up.expert(e).bytes());
+            assert_eq!(ma.down.expert(e).bytes(), mb.down.expert(e).bytes());
+        }
+        let places = b.expert_places(&named).expect("the experts are in the file");
+        let gate = named.tensor(&format!("blk.{}.ffn_gate_exps.weight", config.n_layer));
+        assert_eq!(places[0].base, gate.expect("gate").offset);
+        assert_eq!(places[1].stride, mb.up.expert_bytes());
+
+        // The copies of the embedding and head are not the block's.
+        let block = MtpWeights::file_bytes(&named);
+        let all: u64 = named.tensors().iter().map(|t| t.size).sum();
+        let copied = if copies { 2 * (config.n_embd * config.n_vocab * 4) as u64 } else { 0 };
+        assert_eq!(block + copied, all);
+    }
+}
+
+#[test]
+fn the_block_under_the_forks_names_drafts_what_the_packed_block_drafts() {
+    let model = Synthetic::small(17).types(Types::Shipped);
+    let gguf = open("named-drafts-model", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let reference = Reference::new(&config, &weights).threads(2);
+    let (packed, named) = both_forms(&model, "drafts", true);
+    let a = MtpWeights::load(&packed, &config).expect("the packed block");
+    let b = MtpWeights::load(&named, &config).expect("the block under the fork's names");
+    let n = 9;
+    let tokens = model.shape.tokens(n + 1, 6);
+    let rt = trunk_out(&reference, &config, &tokens[..n]);
+    assert_eq!(
+        bits(&reference.mtp_input(&a, &rt, &tokens[1..])),
+        bits(&reference.mtp_input(&b, &rt, &tokens[1..]))
+    );
+    let window = |head| {
+        reference
+            .draft_window(head, &MtpState::new(), &rt, &tokens[1..], LogitRows::All)
+            .expect("a window")
+    };
+    let (wa, wb) = (window(&a), window(&b));
+    assert_eq!(bits(&wa.out), bits(&wb.out));
+    assert_eq!(bits(&wa.logits), bits(&wb.logits));
+}
+
+#[test]
+fn a_file_of_the_forks_names_is_a_block_only_as_the_layer_after_the_models() {
+    let model = Synthetic::small(18);
+    let gguf = open("named-refused-model", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    // The model file itself is no file of a block.
+    assert!(!MtpWeights::is_block_file(&gguf));
+    // A block made for a model of another depth is refused by what it is.
+    let mut deeper = model.clone();
+    deeper.shape.n_layer += 4;
+    let file = open("named-deeper", &deeper.draft_bytes_named(None, false));
+    assert!(MtpWeights::is_block_file(&file));
+    let error = MtpWeights::load(&file, &config).expect_err("another depth");
+    assert!(matches!(&error, Error::Inconsistent { what } if what.contains("layer")), "{error}");
 }

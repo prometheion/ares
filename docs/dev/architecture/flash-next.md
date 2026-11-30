@@ -35,8 +35,19 @@ behind it, and its own final mixer in front of the model's output head. The
 IQ2_XS file carries none; `--drafters FILE` names the file Strata packs it in
 (architecture `qwen4exp-mtp`, 889 MB for Flash-Next: 175 MiB of dense weights,
 the experts in Q2_0), and `--drafters mtp` reads the block from a model file
-that carries its `mtp.*` tensors. The server refuses a file that is no block of
-this model before a device is touched. `--draft-vocab` is the head view of
+that carries its `mtp.*` tensors. `--drafters FILE` takes the model's own MTP
+files too (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of Unsloth's repository, made by
+llama.cpp's converter, since 2026-11-30): architecture `qwen4exp`,
+`nextn_predict_layers` 1 and `block_count` one more than the model's, the block
+as that last layer under the model's own tensor names (`weights.rs`,
+`MtpForm::Named`). What differs from Strata's packing is read where it is: the
+two input projections are the two halves of the columns of `nextn.eh_proj`
+(the embedding's first; on the device the columns of every row, as the tensor
+split cuts a matrix), the final mixer is `nextn.hc_head_*`, gate and up and the
+indexer's two projections are tensors of their own, and every norm weight holds
+`1 + w` as the model's do. A self-contained variant's own embedding and head
+are left: the block uses the model's, as with every file. The server refuses a
+file that is no block of this model before a device is touched. `--draft-vocab` is the head view of
 every drafter of the model (`blocks/head.rs`): the output head's rows of its
 tokens come first, the model's logits in that order. Without a block the model
 does not speculate: the n-gram drafter takes part as soon as a model drafter

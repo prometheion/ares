@@ -73,14 +73,20 @@ pub fn par_ranges<T: Send>(
 /// The outputs `range` of `W x[t]` for `n` rows, as `[output][row]`: every
 /// stored row is decoded once ([`ares_quant::dequantize`]) and multiplied
 /// with each input row by [`dot`].
-fn matmul_range(w: &Matrix<'_>, xs: &[f64], n: usize, range: Range<usize>) -> Vec<f32> {
-    let cols = w.cols();
-    let mut stored = vec![0.0f32; cols];
+fn matmul_range(
+    w: &Matrix<'_>,
+    columns: &Range<usize>,
+    xs: &[f64],
+    n: usize,
+    range: Range<usize>,
+) -> Vec<f32> {
+    let cols = columns.len();
+    let mut stored = vec![0.0f32; w.cols()];
     let mut out = Vec::with_capacity(range.len() * n);
     for r in range {
         w.decode_row(r, &mut stored);
         for t in 0..n {
-            out.push(dot(&xs[t * cols..(t + 1) * cols], &stored) as f32);
+            out.push(dot(&xs[t * cols..(t + 1) * cols], &stored[columns.clone()]) as f32);
         }
     }
     out
@@ -95,10 +101,30 @@ fn matmul_range(w: &Matrix<'_>, xs: &[f64], n: usize, range: Range<usize>) -> Ve
 ///
 /// Panics when `x` is not `n` rows of `w.cols()` values.
 pub fn matmul(threads: usize, w: &Matrix<'_>, x: &[f32], n: usize) -> Vec<f32> {
-    let (rows, cols) = (w.rows(), w.cols());
+    matmul_columns(threads, w, 0..w.cols(), x, n)
+}
+
+/// [`matmul`] with the columns `columns` of every row of `w` as the matrix:
+/// row `t` of `x` has `columns.len()` values.
+///
+/// # Panics
+///
+/// Panics when `x` is not `n` rows of `columns.len()` values or `columns`
+/// is outside a row.
+pub fn matmul_columns(
+    threads: usize,
+    w: &Matrix<'_>,
+    columns: Range<usize>,
+    x: &[f32],
+    n: usize,
+) -> Vec<f32> {
+    let (rows, cols) = (w.rows(), columns.len());
+    assert!(columns.end <= w.cols(), "a row has {} values", w.cols());
     assert_eq!(x.len(), n * cols, "x must be {n} rows of {cols} values");
     let xs = widen(x);
-    let by_row = par_ranges(threads, rows, cols * n.max(1), |range| matmul_range(w, &xs, n, range));
+    let columns = &columns;
+    let by_row =
+        par_ranges(threads, rows, cols * n.max(1), |range| matmul_range(w, columns, &xs, n, range));
     if n == 1 {
         return by_row;
     }

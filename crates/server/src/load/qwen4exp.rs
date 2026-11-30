@@ -31,14 +31,13 @@ use ares_model::qwen4exp::device::{
     TensorChoice, batch_rows, drafter_bytes, page_parts, place, profile_key, reads_layer_by_layer,
     slot_floors, step_rows,
 };
-use ares_model::qwen4exp::weights::MTP_ARCHITECTURE;
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
 use ares_runtime::expert_store::ExpertNeighbours;
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{Held, describe_links, hold_devices, ordinals, tower_of};
-use super::files::{chat_options, drafter_files, open_projector, read_vocabulary};
+use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
@@ -286,7 +285,14 @@ impl Asked {
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
         // nothing.
-        let files = drafter_files(options, MTP_ARCHITECTURE)?;
+        let files = drafter_files(
+            options,
+            &MtpFiles {
+                is_block: MtpWeights::is_block_file,
+                described: "a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that holds \
+                            the block alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+            },
+        )?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
         let mtp = match files.mtp {

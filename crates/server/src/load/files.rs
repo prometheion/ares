@@ -33,10 +33,18 @@ pub(crate) fn mtp_takes_part(
 }
 
 /// The drafters from files of their own that `--drafters` names, each
-/// recognised by the architecture its file names: an MTP block of the model
-/// (`mtp_architecture`, the block of a model whose file carries none or
-/// another one) and a DFlash drafter (architecture `dflash`), one of each at
+/// recognised by its file: an MTP block of the model (the block of a model
+/// whose file carries none or another one; [`MtpFiles`] says which files
+/// hold one) and a DFlash drafter (architecture `dflash`), one of each at
 /// most. A file that is no drafter of this model is refused by what it is.
+/// Which files of their own hold a model's MTP block.
+pub(crate) struct MtpFiles {
+    /// Whether a file is one.
+    pub is_block: fn(&Gguf) -> bool,
+    /// What they are, for the refusal of another file ("'qwen35-mtp'").
+    pub described: &'static str,
+}
+
 pub(crate) struct DrafterFiles {
     pub mtp: Option<(PathBuf, Gguf)>,
     pub dflash: Option<Arc<ares_model::dflash::File>>,
@@ -44,32 +52,29 @@ pub(crate) struct DrafterFiles {
 
 pub(crate) fn drafter_files(
     options: &LoadOptions,
-    mtp_architecture: &str,
+    mtp: &MtpFiles,
 ) -> Result<DrafterFiles, LoadError> {
     let mut files = DrafterFiles { mtp: None, dflash: None };
     for drafter in options.drafters.iter().flatten() {
         let Drafter::File(path) = drafter else { continue };
         let named = |e: String| refuse(format!("--drafters {}: {e}", path.display()));
         let gguf = Gguf::open(path).map_err(|e| named(e.to_string()))?;
-        match gguf.architecture() {
-            Some(ares_model::dflash::ARCHITECTURE) if files.dflash.is_none() => {
-                let file =
-                    ares_model::dflash::File::open(path).map_err(|e| named(e.to_string()))?;
-                files.dflash = Some(Arc::new(file));
-            }
-            Some(arch) if arch == mtp_architecture && files.mtp.is_none() => {
-                files.mtp = Some((path.clone(), gguf));
-            }
-            Some(arch) if arch == ares_model::dflash::ARCHITECTURE || arch == mtp_architecture => {
-                return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
-            }
-            other => {
-                return Err(named(format!(
-                    "a file of architecture '{}' is no drafter of this model (an MTP block is \
-                     '{mtp_architecture}', a DFlash drafter 'dflash')",
-                    other.unwrap_or("none")
-                )));
-            }
+        let dflash = gguf.architecture() == Some(ares_model::dflash::ARCHITECTURE);
+        let block = (mtp.is_block)(&gguf);
+        if dflash && files.dflash.is_none() {
+            let file = ares_model::dflash::File::open(path).map_err(|e| named(e.to_string()))?;
+            files.dflash = Some(Arc::new(file));
+        } else if block && files.mtp.is_none() {
+            files.mtp = Some((path.clone(), gguf));
+        } else if dflash || block {
+            return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
+        } else {
+            return Err(named(format!(
+                "a file of architecture '{}' is no drafter of this model (an MTP block is {}, a \
+                 DFlash drafter 'dflash')",
+                gguf.architecture().unwrap_or("none"),
+                mtp.described
+            )));
         }
     }
     if files.mtp.is_some() && options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp) {
