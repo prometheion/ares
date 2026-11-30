@@ -132,7 +132,10 @@ GPU that CUDA 13 does not run on.
   bit on both cards, and so do rows with corrections and masks, with a token
   map, with the vocabulary cut into two or three slices whose exchange is
   added on the host, and in batches of different sizes that share one
-  scratch area. A second test holds each function of the arithmetic (the
+  scratch area; so do CUDA's rows whose best tokens crowd together and a row
+  with no finite logit at all, whose probabilities stay minus infinity (until
+  2026-11-29 the probability of its pick came out `-0.0`). A second test
+  holds each function of the arithmetic (the
   weight, both logarithms, the exponential, the power, the Gumbel noise, the
   terms of a token, the division and the square root in double precision, the
   conversions of 64-bit integers) to `ares_sampler::arith` over 20 000
