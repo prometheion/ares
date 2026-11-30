@@ -62,6 +62,7 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Claude Code | works against `/v1/messages`, with `context_management` and `thinking.display` |
 | Reply length | `--max-tokens` and the cap `--max-tokens-limit` |
 | Continuing a message | a last assistant message is continued (prefill) |
+| llama.cpp's web UI | its chat page works against Ares: `/props` as it reads it, `/slots`, `/tools`, a stream that goes on after a reload and is read again from a byte (`X-Conversation-Id`), `n_predict: 0` to fill the prompt cache, `typ_p` ([api.md](api.md#llamacpps-web-ui)) |
 | Documents | text files in a prompt on the three routes, where the part stands (chat `file`, Messages `document`, Responses `input_file`); a PDF waits for a parser ([api.md](api.md#documents)) |
 | Prompt progress | llama.cpp's `return_progress` on streams: `prompt_progress` as the prompt is read, also through a pass of Flash-Next ([api.md](api.md#prompt-progress)) |
 | Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits, the state computed once and forked into the questions, several requests in one body |

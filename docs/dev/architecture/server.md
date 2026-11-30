@@ -485,16 +485,40 @@ budget does, so the member is a boolean and says nothing more) and
 same either way: Ares samples on the device, a boolean without effect);
 `server/tests/progress.rs` sends that body. What it sends only when a setting or
 an attachment asks: the sampling fields (served), `typ_p` (the web UI's name for
-typical sampling, which llama.cpp's server does not read and ignores; refused here
-by name, as every member it does not know), `samplers` as an array (served),
+typical sampling, which llama.cpp's server does not read and ignores; read here as
+`typical_p`, one more name of it), `samplers` as an array (served),
 `chat_template_kwargs`, `reasoning_effort`, `thinking_budget_tokens`,
 `continue_final_message` and `add_generation_prompt` (served), its `custom` JSON
 (whatever the user writes), and parts `input_audio` and `input_video` (refused:
-there is no audio or video input); the header `X-Conversation-Id` is passed over. Tests:
+there is no audio or video input); the header `X-Conversation-Id` keeps the stream
+(next paragraph). Tests:
 `crates/runtime/tests/cache/prefix.rs` (steps and the cache, the pauses of a
 pass, a long step's share; every test's `Handle::finish` checks the order and
 the rise), `crates/server/tests/progress.rs` (the chunks of the three APIs as
 llama.cpp's test `test_return_progress` checks them, and the log).
+
+**The web UI's other routes** (`webui.rs`, `replay.rs`, `props.rs`;
+`docs/dev/studies/llama-webui-routes.md` lists every route the page calls at llama.cpp's
+`f6d944f6d` and what each answers). *The stream that goes on* is llama.cpp's
+`server-stream.cpp` in Rust: a streamed chat completion whose request has `X-Conversation-Id`
+is run by a task of its own from the start (`openai::try_completion`), and `replay::Keeping::keep`
+writes the response's bytes into a session (a buffer of at most 4 MiB, the oldest bytes first
+out, a condition to wake readers); the client that sent the request reads the session from its
+first byte like every client
+that comes back (`GET /v1/stream?conv_id=&from=`), so a connection that ends changes nothing
+for the generation; `DELETE /v1/stream` cancels the task, which drops the response body and
+with it the request in the engine (llama.cpp lets it run on); a session is dropped 300 s after
+its stream ended, when the sessions are next looked at, and the server keeps at most 256 (a
+request that finds them all running streams without the header's effect). The lookup answers
+for the ids it is given and their `<id>::<model>` forms only, so live streams cannot be listed.
+`/slots` lists `--parallel` slots with the running ones (`EngineStats::sequences`) as
+`is_processing`; `/tools` is `[]` (the page's agent mode then works with the browser's tools,
+which `/props` `ui_agent` says for a model whose template declares calls of tools);
+downloads of models answer 501. `n_predict: 0` is a request for one token that the answer
+leaves out (`openai::respond`): its prompt and that token are in the prompt cache, its usage
+and timings are those of the prompt. Tests: `crates/server/tests/webui.rs` (the page's calls
+over the runtime with the synthetic model, a reload in the middle of a stream, a stop),
+`replay/tests.rs` (the buffer, the sessions, the task), and `real_webui.rs` on the 0.8B.
 
 **Documents** (`documents.rs`): a text file is a `file` part of a chat message, as OpenAI
 writes it, and the Messages `document` block and the Responses `input_file` part are written

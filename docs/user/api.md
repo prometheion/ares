@@ -19,7 +19,11 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `POST` | `/v1/chat/completions/input_tokens`, `/v1/messages/count_tokens`, `/v1/responses/input_tokens` | count the prompt of a request of that API; nothing is generated |
 | `POST` | `/v1/chat/completions/control` | llama.cpp's control of a running completion: `{"id", "action": "reasoning_end", "model"}` ends its thinking ([Thinking](#thinking)) |
 | any | `/v1/responses/{id}`, `/v1/responses/{id}/{what}` | 404: no response is kept |
-| `GET` | `/props` | what a model is (llama.cpp's shape); `?model=<id>` with several models |
+| `GET` | `/props` | what a model is (llama.cpp's shape); `?model=<id>` with several models, without it the server's own |
+| `GET` | `/slots` | the sequences of a model that run at once: `id`, `n_ctx`, `is_processing`; `?model=<id>` with several models |
+| `GET`, `POST` | `/tools` | the tools the server runs itself, none: `[]`, and a 403 for a call |
+| `GET`, `DELETE` | `/v1/stream?conv_id=<id>&from=<byte>` | a streamed chat that went on after its connection: read again from a byte, or stopped ([llama.cpp's web UI](#llamacpps-web-ui)) |
+| `POST` | `/v1/streams/lookup` | `{"conversation_ids": [...]}`: the streams of those conversations |
 | `POST` | `/tokenize`, `/detokenize` | text to tokens and back (llama.cpp's shapes) |
 | `GET` | `/metrics` | counters and histograms in the Prometheus text format; `?model=<id>` with several models |
 | `POST` | `/models/load`, `/models/unload` | `{"model": "<id>"}`: load or unload a model; answers `{"success": true}` at once |
@@ -53,9 +57,9 @@ prompt and those marked "chat".
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
-| `messages` | chat: the conversation | roles `system` (or `developer`), `user`, `assistant`, `tool`; `content` a string or parts `text` and `image_url`; also `name`, `tool_call_id`, `tool_calls`, `reasoning_content` (or `reasoning`, `reasoning_text`, `thinking`: the names other servers give it; two with different texts are refused) |
+| `messages` | chat: the conversation | roles `system` (or `developer`), `user`, `assistant`, `tool`; `content` a string or parts `text`, `image_url` and `file`; also `name`, `tool_call_id`, `tool_calls`, `reasoning_content` (or `reasoning`, `reasoning_text`, `thinking`: the names other servers give it; two with different texts are refused) |
 | `prompt` | completions: the text | one string (or an array of one string); token ids and several prompts are refused |
-| `max_tokens`, `n_predict`; chat: `max_completion_tokens` | the most tokens of the reply | `-1` is no limit of its own; `0` is refused; held to `--max-tokens-limit`; names that give different values are refused |
+| `max_tokens`, `n_predict`; chat: `max_completion_tokens` | the most tokens of the reply | `-1` is no limit of its own; `0` is refused, except `n_predict: 0`, which reads the prompt and writes nothing ([llama.cpp's web UI](#llamacpps-web-ui)); held to `--max-tokens-limit`; names that give different values are refused |
 | `stop` | stop strings | a string or an array; not empty |
 | `stream`, `stream_options.include_usage` | Server-Sent Events; a usage chunk at the end | `include_obfuscation` and `continuous_usage_stats` only `false` |
 | `return_progress` | a stream says how far the prompt has got (llama.cpp's member) | see [Prompt progress](#prompt-progress); changes nothing without `stream` |
@@ -75,7 +79,7 @@ defaults (`temperature`, `top_k`, ..., `samplers`, `seed`), and:
 
 | Field | Notes |
 | --- | --- |
-| `typical`, `repetition_penalty` | other names of `typical_p` and `repeat_penalty`; two names of one field with different values are refused |
+| `typical`, `typ_p`, `repetition_penalty` | other names of `typical_p` and `repeat_penalty` (`typ_p` is llama.cpp's web UI's name for typical sampling, which llama.cpp's own server ignores and Ares reads as `typical_p`); two names of one field with different values are refused |
 | `top_k`, `seed`, `repeat_last_n` | `top_k` `0` or `-1` is no cut; `seed: -1` draws a seed of its own; a window of `-1` (the whole context) is refused |
 | `samplers` | also llama.cpp's string of letters |
 | `logit_bias` | an object (OpenAI) or a list of `[token, bias]` pairs (llama.cpp); a token is an id or a text; `false` bans it; at most 1024 |
@@ -404,6 +408,47 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing |
 | `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, and Flash-Next's experts |
 | `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
+
+## llama.cpp's web UI
+
+llama.cpp's chat page (Llama Chat, `ui/apps/chat` in its tree) works against Ares: a chat with
+thinking and tools, a reload of the page in the middle of a stream, the stop button and the router's
+model list. Ares does not serve the page. Run it apart from the server, for instance with
+`npx @ggml-org/llama-chat --server http://<ares>:<port>`, and start Ares with
+`--cors-origins <the page's address>` (and `--api-key` when the network is not yours). Every route the
+page calls, and what Ares answers, is in
+[`docs/dev/studies/llama-webui-routes.md`](../dev/studies/llama-webui-routes.md).
+
+- **The stream that goes on.** A streamed `/v1/chat/completions` whose request has the header
+  `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or closed), also
+  while its model loads or its prompt is read.
+  The page asks for it again with `GET /v1/stream?conv_id=<id>&from=<byte>`: the bytes of the stream from
+  that byte on, then what follows live, as `text/event-stream`. An id may end in `::<model>`; the lookup of an
+  id finds its streams with a model too. `POST /v1/streams/lookup` takes `{"conversation_ids": [...]}` and
+  answers `[{"conversation_id", "is_done", "total_bytes", "started_at", "completed_at"}]` for those
+  conversations only, so that the streams of others cannot be listed. `DELETE /v1/stream?conv_id=<id>` is
+  the stop: the generation ends and the stream is dropped (204, also for an id that has none). A stream
+  holds its newest 4 MiB, and a request for an older byte is a 400; a stream is kept for 300 seconds after it
+  ended; a new request of the same id ends the old stream; the server keeps at most 256 streams, and one
+  more, when all are running, streams as it would without the header. A request that fails leaves no stream.
+  Without the header a stream ends with its connection, as it always did.
+- **A prompt-only request.** `n_predict: 0` (chat and completions, not streamed, one completion) reads the
+  prompt into the prompt cache and writes nothing: no content, `completion_tokens` 0,
+  `finish_reason: "length"`, and the usage and `timings` of the prompt. The page sends it after a message
+  ("Pre-fill KV cache") and after it compacts a conversation. `max_tokens: 0` is still refused.
+- **`/props`** has what the page reads: `role` (`model`, or `router` with several models; without a model
+  named the `/props` of a router is the server's own: `role`, `build_info`, `ui_agent`), `model_alias`,
+  `total_slots` (`--parallel`), `modalities` with `vision`, `audio` and `video`,
+  `chat_template_caps.reasoning_effort_levels` (the efforts the template honors, lowest first; empty for a
+  template that reads none), the defaults of the sampler under llama.cpp's names (`typ_p` beside
+  `typical_p`), and `ui_agent`, true for a model whose template declares calls of tools: the page then
+  runs its agent mode with the tools of the browser and the MCP servers it reaches itself.
+  `cors_proxy_enabled` is false: the browser reaches MCP servers itself.
+- **`typ_p`** is read as `typical_p`. llama.cpp's server reads only `typical_p`, so the page's setting
+  never did anything there; here it works, and `1` (the page's default, when it sends it) is off.
+- **Not served, and the page does not offer them:** downloads of models from Hugging Face (`POST` and
+  `DELETE /models` answer 501), tools the server runs itself (`/tools` is empty), the proxy for MCP
+  servers (`/cors-proxy`), and audio input (the microphone).
 
 ## Keys and access
 

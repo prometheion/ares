@@ -736,6 +736,10 @@ is left of it to speed up is in "Store of levers".
 - [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
       `docs/user/api.md`, "Documents"). Open: PDF, which waits for the owner's choice of a parser (a PDF is refused by
       name until then); video stays backlog.
+- [ ] llama.cpp's web UI (#61, 2026-11-29): every route it calls was read at `f6d944f6d`
+      (`docs/dev/studies/llama-webui-routes.md`) and the missing ones are built (`/slots`, `/tools`, the stream replay
+      behind `X-Conversation-Id`, `n_predict: 0`, `typ_p` read as `typical_p`, the members of `/props`). Open: the page
+      itself, in a browser, through a chat with thinking, tools and a reload, against a running Ares.
 - [ ] Audio, video and Gemma 4 are backlog: none of them blocks the first release (the owner,
       2026-11-16).
 

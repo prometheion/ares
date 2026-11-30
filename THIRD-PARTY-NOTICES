@@ -19,6 +19,11 @@ crates/server/src/openai/reply.rs, crates/server/src/responses/reply.rs and
 crates/runtime/src/conductor/progress.rs), and the layout of the timings in the
 log (print_timings and print_timings_pp of server-context.cpp; in
 crates/server/src/bridge.rs).
+From its server at commit f6d944f6d (the web UI's routes): the stream replay
+(server-stream.cpp: the session buffer and its limits, `GET /v1/stream`,
+`POST /v1/streams/lookup` and `DELETE /v1/stream`; in crates/server/src/replay.rs)
+and the shape of `GET /slots` and `/props` that the web UI reads (server-context.cpp;
+in crates/server/src/webui.rs and crates/server/src/props.rs).
 
 MIT License
 

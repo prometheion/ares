@@ -221,7 +221,7 @@ async fn cors_lets_the_listed_origins_read_answers_and_answers_their_preflight()
         send(&app, "OPTIONS", "/v1/chat/completions", &preflight, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://chat.example.org");
-    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, POST");
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, POST, DELETE");
     assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_HEADERS], "authorization, content-type");
     assert_eq!(headers[header::VARY], "Origin");
 

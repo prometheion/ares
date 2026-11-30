@@ -195,6 +195,7 @@ const SERVED: &[&str] = &[
     "repeat_last_n",
     "typical_p",
     "typical",
+    "typ_p",
     "top_n_sigma",
     "xtc_probability",
     "xtc_threshold",
@@ -704,7 +705,7 @@ fn sampling(fields: &Fields<'_>) -> Result<Sampling, ApiError> {
         frequency_penalty: fields.f32("frequency_penalty")?,
         repeat_penalty: fields.f32_alias(&["repeat_penalty", "repetition_penalty"])?,
         repeat_last_n: fields.window("repeat_last_n")?,
-        typical_p: fields.f32_alias(&["typical_p", "typical"])?,
+        typical_p: fields.f32_alias(&["typical_p", "typical", "typ_p"])?,
         top_n_sigma: fields.f32("top_n_sigma")?,
         xtc_probability: fields.f32("xtc_probability")?,
         xtc_threshold: fields.f32("xtc_threshold")?,
@@ -904,6 +905,11 @@ fn max_tokens(fields: &Fields<'_>, endpoint: Endpoint) -> Result<Option<u32>, Ap
     match fields.alias(names, Fields::int)? {
         // llama.cpp clients write "no limit" as -1.
         Some((_, n)) if n < 0 => Ok(None),
+        // llama.cpp's `n_predict: 0`: the prompt is read and no token is
+        // written (its web UI sends it to fill the prompt cache for the next
+        // turn). The route answers it (`openai::respond`). The names OpenAI's
+        // clients use do not mean that.
+        Some(("n_predict", 0)) => Ok(Some(0)),
         Some((name, 0)) => Err(ApiError::invalid_param(name, format!("{name} must be at least 1"))),
         Some((_, n)) => Ok(Some(u32::try_from(n).unwrap_or(u32::MAX))),
         None => Ok(None),
