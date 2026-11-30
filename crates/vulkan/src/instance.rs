@@ -62,9 +62,10 @@ fn forced_subgroup_size() -> Option<u32> {
 /// A switch for tests: every pipeline of the devices this process describes requires
 /// subgroups of `lanes` invocations, where a device can run them (`VK_EXT_subgroup_size_control`,
 /// the width within its range for compute shaders), so that the kernels run in the shapes of
-/// other vendors' devices (AMD's 64, Intel's 16) on a device whose own width is another. The
-/// tile kernels, which are written for exactly 32, keep requiring 32. A device that cannot
-/// keeps its width; a test reads `DeviceInfo::subgroup_size` to know.
+/// other vendors' devices (AMD's 64, Intel's 16) on a device whose own width is another, and
+/// at the width asked for on a device whose compiler would pick one per pipeline. The tile
+/// kernels, which are written for exactly 32, keep requiring 32. A device that cannot keeps
+/// the width the engine would give it; `ares_vulkan::test_devices` skips it by name.
 /// It must be called before the first device is described or opened, and is refused after.
 pub fn require_subgroup_size(lanes: u32) -> Result<()> {
     if INSTANCE.get().is_some() {
@@ -81,6 +82,93 @@ pub fn require_subgroup_size(lanes: u32) -> Result<()> {
     }
     FORCED_SUBGROUP.store(lanes, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// What a device reports about the widths of its subgroups in compute shaders.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WidthFacts {
+    /// `subgroupSize`: the width `gl_SubgroupSize` holds in a pipeline that requires none.
+    pub(crate) own: u32,
+    /// The least and the most invocations of a subgroup (`minSubgroupSize`,
+    /// `maxSubgroupSize`), when the device lists `VK_EXT_subgroup_size_control`.
+    pub(crate) range: Option<(u32, u32)>,
+    /// Whether a compute pipeline can require a width (`subgroupSizeControl`, and compute in
+    /// `requiredSubgroupSizeStages`).
+    pub(crate) controlled: bool,
+    /// `maxComputeWorkgroupSubgroups`.
+    pub(crate) max_subgroups: u32,
+}
+
+/// The width the kernels of a device run at, as [`choose_width`] decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Width {
+    /// The width the kernels see.
+    pub(crate) lanes: u32,
+    /// The width every pipeline requires, when one must be required.
+    pub(crate) required: Option<u32>,
+    /// Whether every pipeline runs in subgroups of `lanes`. It is not so on a device that picks
+    /// a width per pipeline and can require none the kernels can take: its pipelines then run
+    /// at any width of its range.
+    pub(crate) fixed: bool,
+    /// Whether a pipeline can run in subgroups of exactly 32 (the tile kernels).
+    pub(crate) runs_32: bool,
+    /// The narrowest subgroup a pipeline may run in: `lanes` where the width is fixed, the
+    /// least of the range where it is not.
+    pub(crate) narrowest: u32,
+}
+
+/// The subgroup width the kernels of a device run at, decided from what it reports.
+///
+/// The kernels are written for subgroups of 32 or a multiple of it (clusters of 32, warps of
+/// 32 lanes inside a subgroup); the sampler and the first kernels take any width of at least
+/// [`MIN_SUBGROUP_SIZE`].
+///
+/// - A device whose range for compute shaders is one width (NVIDIA's 32) runs that width, and
+///   nothing is required: its pipelines are made as they always were.
+/// - A device whose range is wider picks a width for each pipeline where none is required
+///   (Intel's compiler takes SIMD8, 16 or 32 per shader; with SPIR-V 1.5, `gl_SubgroupSize`
+///   still reads the 32 it reports, and the subgroups of a narrower pipeline are 32 wide with
+///   lanes missing). Every pipeline of such a device requires a width: its own where that is
+///   32 or a multiple (which of two such widths is faster is not measured, so none is chosen
+///   over the device's), else 32, else its own (for the kernels that take any width).
+/// - A device whose own width is not a multiple of 32 requires 32 where it can.
+/// - [`require_subgroup_size`] replaces all of these with the width it asks for.
+///
+/// A width is required only where the device allows it: in its range, for compute shaders,
+/// with every workgroup of the kernels ([`LARGEST_WORKGROUP`]) in at most
+/// `maxComputeWorkgroupSubgroups` subgroups of it. A device that picks widths and allows none
+/// of the candidates is not `fixed`, and what needs a fixed width is refused on it by name.
+pub(crate) fn choose_width(facts: WidthFacts, forced: Option<u32>) -> Width {
+    let allowed = |n: u32| {
+        facts.controlled
+            && facts.range.is_some_and(|(least, most)| least <= n && n <= most)
+            && n.saturating_mul(facts.max_subgroups) >= LARGEST_WORKGROUP
+    };
+    let picks = facts.range.is_some_and(|(least, most)| least < most);
+    let candidates: Vec<u32> = match forced {
+        Some(n) => vec![n],
+        None if picks => {
+            let own = facts.own.is_multiple_of(32).then_some(facts.own);
+            own.into_iter().chain([32, facts.own]).collect()
+        }
+        None if !facts.own.is_multiple_of(32) => vec![32],
+        None => vec![],
+    };
+    // On a device of one width, requiring that width changes nothing: it is left out, so that
+    // such a device's pipelines stay exactly what they were.
+    let required = candidates.into_iter().find(|&n| allowed(n) && (picks || n != facts.own));
+    let lanes = required.unwrap_or(facts.own);
+    let fixed = required.is_some() || !picks;
+    Width {
+        lanes,
+        required,
+        fixed,
+        runs_32: allowed(32) || (lanes == 32 && fixed),
+        narrowest: match (fixed, facts.range) {
+            (false, Some((least, _))) => least,
+            _ => lanes,
+        },
+    }
 }
 
 /// The shared memory the sampler's histograms need in a workgroup: 2048 bins of four 32-bit
@@ -171,19 +259,20 @@ pub(crate) struct Physical {
     /// Every device extension the driver lists.
     pub(crate) extensions: Vec<String>,
     /// The subgroup width the engine's pipelines require (`VK_EXT_subgroup_size_control`),
-    /// when it is not the device's own. The kernels are written for subgroups of 32 or a
-    /// multiple of it, so a device whose default is such a width (NVIDIA's 32, AMD's 64)
-    /// keeps it, and 32 is required only where the default is not one (Intel's 8 or 16, a CPU
-    /// device's), for correctness; or the width of [`require_subgroup_size`].
-    /// `info.subgroup_size` is the width the kernels then see. The tile kernels, written for
-    /// exactly 32, require 32 on their own where this width is another ([`Self::runs_32`]).
+    /// when one must be required ([`choose_width`]): on a device whose compiler picks a width
+    /// per pipeline (Intel's 8, 16 or 32), on one whose own width is not 32 or a multiple (a
+    /// CPU device's), or the width of [`require_subgroup_size`]. `info.subgroup_size` is the
+    /// width the kernels then see. The tile kernels, written for exactly 32, require 32 on
+    /// their own where the kernels run at another width ([`Self::runs_32`]).
     pub(crate) required_subgroup: Option<u32>,
+    /// Whether every pipeline runs in subgroups of `info.subgroup_size` (`Width::fixed`).
+    pub(crate) width_fixed: bool,
     /// Whether the device runs pipelines in subgroups of exactly 32: its kernels' width is 32,
     /// or it can require 32 for a pipeline (`Module::load_32`), with every workgroup of the
     /// kernels fitting in `maxComputeWorkgroupSubgroups` subgroups of 32.
     pub(crate) runs_32: bool,
     /// Whether the device runs every subgroup of a workgroup full (`computeFullSubgroups`), which
-    /// pipelines that require a width then ask for.
+    /// a pipeline that requires a width asks for where its workgroup is a multiple of it.
     pub(crate) full_subgroups: bool,
     /// What the device can share with other devices and with host memory.
     pub(crate) sharing: Sharing,
@@ -379,6 +468,9 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let mut lanes = subgroup.subgroup_size;
     let mut required_subgroup = None;
     let mut runs_32 = lanes == 32;
+    // The narrowest subgroup a pipeline may run in (`Width::narrowest`).
+    let mut narrowest = lanes;
+    let mut width_fixed = true;
     let mut max_workgroup_size = props
         .limits
         .max_compute_work_group_invocations
@@ -418,29 +510,43 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;
-        // A width a pipeline may require: in the device's range for compute shaders, with
-        // every workgroup of the kernels in at most `maxComputeWorkgroupSubgroups` subgroups.
-        let allowed = |n: u32| {
-            size_controlled
-                && size_control.min_subgroup_size <= n
-                && n <= size_control.max_subgroup_size
-                && n.saturating_mul(size_control.max_compute_workgroup_subgroups)
-                    >= LARGEST_WORKGROUP
-        };
-        // The device's own width where the kernels are written for it (32 or a multiple):
-        // which of two such widths is faster is not measured, so none is chosen over it.
-        let wanted = match forced_subgroup_size() {
-            Some(n) => Some(n),
-            None if !subgroup.subgroup_size.is_multiple_of(32) => Some(32),
-            None => None,
-        };
-        if let Some(n) = wanted.filter(|&n| allowed(n) && n != subgroup.subgroup_size) {
-            lanes = n;
-            required_subgroup = Some(n);
+        let width = choose_width(
+            WidthFacts {
+                own: subgroup.subgroup_size,
+                range: has_size_control
+                    .then_some((size_control.min_subgroup_size, size_control.max_subgroup_size)),
+                controlled: size_controlled,
+                max_subgroups: size_control.max_compute_workgroup_subgroups,
+            },
+            forced_subgroup_size(),
+        );
+        lanes = width.lanes;
+        narrowest = width.narrowest;
+        required_subgroup = width.required;
+        runs_32 = width.runs_32;
+        width_fixed = width.fixed;
+        if let Some(n) = width.required {
             max_workgroup_size = max_workgroup_size
                 .min(n.saturating_mul(size_control.max_compute_workgroup_subgroups));
         }
-        runs_32 = lanes == 32 || allowed(32);
+        if !width.fixed {
+            no_quantized(format!(
+                "its compiler picks the subgroup width of each pipeline ({} to {} invocations) \
+                 and it cannot require 32 or a multiple for every pipeline{}, which the weight \
+                 kernels, the layer kernels and attention are written for",
+                size_control.min_subgroup_size,
+                size_control.max_subgroup_size,
+                if size_controlled {
+                    format!(
+                        " (at most {} subgroups make a workgroup, {LARGEST_WORKGROUP} \
+                         invocations are needed)",
+                        size_control.max_compute_workgroup_subgroups
+                    )
+                } else {
+                    " (no subgroupSizeControl for compute shaders)".to_owned()
+                }
+            ));
+        }
         if !has_dot_product || dot_features.shader_integer_dot_product != vk::TRUE {
             no_quantized(
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
@@ -499,10 +605,17 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     {
         fail("compute shaders cannot use subgroup arithmetic".into());
     }
-    if lanes < MIN_SUBGROUP_SIZE {
-        fail(format!(
-            "its subgroups have {lanes} invocations, at least {MIN_SUBGROUP_SIZE} are needed"
-        ));
+    if narrowest < MIN_SUBGROUP_SIZE {
+        fail(if narrowest == lanes {
+            format!(
+                "its subgroups have {lanes} invocations, at least {MIN_SUBGROUP_SIZE} are needed"
+            )
+        } else {
+            format!(
+                "its compiler may run a pipeline in subgroups of {narrowest} invocations, at least \
+                 {MIN_SUBGROUP_SIZE} are needed, and it cannot require a width"
+            )
+        });
     }
 
     // The shapes of matrix the tensor cores multiply for a whole subgroup, if the device
@@ -596,6 +709,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             .collect(),
         sharing,
         required_subgroup,
+        width_fixed,
         runs_32,
         full_subgroups,
     })
@@ -659,6 +773,93 @@ fn describe_sharing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts(own: u32, range: Option<(u32, u32)>) -> WidthFacts {
+        WidthFacts { own, range, controlled: range.is_some(), max_subgroups: 64 }
+    }
+
+    #[test]
+    fn a_device_of_one_width_keeps_its_pipelines_as_they_were() {
+        // NVIDIA: 32 only. Nothing is required, the tile kernels run.
+        let width = choose_width(facts(32, Some((32, 32))), None);
+        assert_eq!(
+            width,
+            Width { lanes: 32, required: None, fixed: true, runs_32: true, narrowest: 32 }
+        );
+        // Without the extension the reported width is all there is.
+        let width = choose_width(facts(32, None), None);
+        assert_eq!((width.lanes, width.required, width.fixed), (32, None, true));
+    }
+
+    #[test]
+    fn a_device_that_picks_widths_requires_its_own_on_every_pipeline() {
+        // Intel (Mesa ANV, Rocket Lake): reports 32, compiles SIMD8, 16 or 32 per shader.
+        let width = choose_width(facts(32, Some((8, 32))), None);
+        assert_eq!(
+            width,
+            Width { lanes: 32, required: Some(32), fixed: true, runs_32: true, narrowest: 32 }
+        );
+        // AMD RDNA: 64 by default, 32 by request. Its own is kept, and required.
+        let width = choose_width(facts(64, Some((32, 64))), None);
+        assert_eq!(
+            (width.lanes, width.required, width.fixed, width.runs_32),
+            (64, Some(64), true, true)
+        );
+        // One that reports 16 of 8 to 32 runs 32.
+        let width = choose_width(facts(16, Some((8, 32))), None);
+        assert_eq!((width.lanes, width.required, width.fixed), (32, Some(32), true));
+        // A processor device of 4 to 8: 32 is out of reach, its own 8 is required (the kernels
+        // that take any width run; the weight kernels are refused for the width).
+        let width = choose_width(facts(8, Some((4, 8))), None);
+        assert_eq!(
+            width,
+            Width { lanes: 8, required: Some(8), fixed: true, runs_32: false, narrowest: 8 }
+        );
+    }
+
+    #[test]
+    fn a_device_that_picks_widths_and_can_require_none_is_not_fixed() {
+        // No control for compute shaders.
+        let mut uncontrolled = facts(32, Some((8, 32)));
+        uncontrolled.controlled = false;
+        let width = choose_width(uncontrolled, None);
+        assert_eq!(
+            width,
+            Width { lanes: 32, required: None, fixed: false, runs_32: false, narrowest: 8 }
+        );
+        // Too few subgroups of 32 to make a workgroup of 256.
+        let mut few = facts(32, Some((8, 32)));
+        few.max_subgroups = 4;
+        let width = choose_width(few, None);
+        assert_eq!((width.required, width.fixed, width.runs_32), (None, false, false));
+    }
+
+    #[test]
+    fn a_device_whose_own_width_is_not_a_multiple_of_32_requires_32_where_it_can() {
+        let width = choose_width(facts(16, Some((16, 16))), None);
+        assert_eq!((width.lanes, width.required, width.runs_32), (16, None, false));
+        let width = choose_width(facts(8, None), None);
+        assert_eq!((width.lanes, width.required, width.fixed), (8, None, true));
+    }
+
+    #[test]
+    fn a_forced_width_is_required_where_the_device_allows_it() {
+        // The test switch on a device that picks widths: required even where it is its own.
+        let width = choose_width(facts(32, Some((8, 32))), Some(32));
+        assert_eq!((width.lanes, width.required), (32, Some(32)));
+        let width = choose_width(facts(32, Some((8, 32))), Some(16));
+        assert_eq!(
+            width,
+            Width { lanes: 16, required: Some(16), fixed: true, runs_32: true, narrowest: 16 }
+        );
+        let width = choose_width(facts(32, Some((8, 32))), Some(64));
+        assert_eq!((width.lanes, width.required, width.fixed), (32, None, false));
+        // On NVIDIA only 32 can be asked for, and asking changes nothing.
+        let width = choose_width(facts(32, Some((32, 32))), Some(32));
+        assert_eq!((width.lanes, width.required, width.fixed), (32, None, true));
+        let width = choose_width(facts(32, Some((32, 32))), Some(16));
+        assert_eq!((width.lanes, width.required, width.fixed), (32, None, true));
+    }
 
     #[test]
     fn a_device_without_double_precision_is_refused_with_the_reason() {

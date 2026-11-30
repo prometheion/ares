@@ -23,6 +23,8 @@ struct ModuleInner {
     entries: Vec<String>,
     /// Whether its kernels are written for subgroups of exactly 32 ([`Module::load_32`]).
     exactly_32: bool,
+    /// The invocations of its workgroup along x, as the SPIR-V declares them.
+    workgroup: Workgroup,
 }
 
 impl Drop for ModuleInner {
@@ -87,6 +89,120 @@ pub(crate) fn entry_points(words: &[u32]) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The invocations of a module's workgroup along x: a number of the SPIR-V, or a
+/// specialization constant (`local_size_x_id`) with its default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Workgroup {
+    Fixed(u32),
+    Constant {
+        id: u32,
+        default: u32,
+    },
+    /// Not found, or not one of these forms: nothing is assumed of it.
+    Unknown,
+}
+
+impl Workgroup {
+    /// The invocations along x of a pipeline made with these specialization constants.
+    pub(crate) fn width(self, constants: &[(u32, u32)]) -> Option<u32> {
+        match self {
+            Self::Fixed(n) => Some(n),
+            Self::Constant { id, default } => Some(
+                constants
+                    .iter()
+                    .find(|(given, _)| *given == id)
+                    .map_or(default, |(_, value)| *value),
+            ),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The workgroup of a SPIR-V module along x: the first constituent of the `WorkgroupSize`
+/// built-in where the module has one (that is what `local_size_x_id` makes, and it wins over
+/// the execution modes), else the `LocalSizeId` or `LocalSize` execution mode.
+pub(crate) fn workgroup(words: &[u32]) -> Workgroup {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_SPEC_CONSTANT_COMPOSITE: u32 = 51;
+    const OP_DECORATE: u32 = 71;
+    const OP_EXECUTION_MODE_ID: u32 = 331;
+    const MODE_LOCAL_SIZE: u32 = 17;
+    const MODE_LOCAL_SIZE_ID: u32 = 38;
+    const DECORATION_SPEC_ID: u32 = 1;
+    const DECORATION_BUILT_IN: u32 = 11;
+    const BUILT_IN_WORKGROUP_SIZE: u32 = 25;
+
+    let mut instructions = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        if count == 0 || at + count > words.len() {
+            return Workgroup::Unknown;
+        }
+        instructions.push((opcode, &words[at + 1..at + count]));
+        at += count;
+    }
+    let decorated = |wanted: u32, value: Option<u32>| {
+        instructions.iter().find_map(|(opcode, operands)| {
+            (*opcode == OP_DECORATE
+                && operands.len() >= 2
+                && operands[1] == wanted
+                && value.is_none_or(|v| operands.get(2) == Some(&v)))
+            .then_some(operands)
+        })
+    };
+    // A scalar constant by its result id: a number, or a specialization constant.
+    let scalar = |id: u32| {
+        instructions.iter().find_map(|(opcode, operands)| match *opcode {
+            OP_CONSTANT if operands.len() == 3 && operands[1] == id => {
+                Some(Workgroup::Fixed(operands[2]))
+            }
+            OP_SPEC_CONSTANT if operands.len() == 3 && operands[1] == id => {
+                let spec = instructions.iter().find_map(|(opcode, decoration)| {
+                    (*opcode == OP_DECORATE
+                        && decoration.len() == 3
+                        && decoration[0] == id
+                        && decoration[1] == DECORATION_SPEC_ID)
+                        .then(|| decoration[2])
+                });
+                Some(spec.map_or(Workgroup::Fixed(operands[2]), |spec| Workgroup::Constant {
+                    id: spec,
+                    default: operands[2],
+                }))
+            }
+            _ => None,
+        })
+    };
+    if let Some(decoration) = decorated(DECORATION_BUILT_IN, Some(BUILT_IN_WORKGROUP_SIZE)) {
+        let target = decoration[0];
+        return instructions
+            .iter()
+            .find_map(|(opcode, operands)| {
+                ((*opcode == OP_CONSTANT_COMPOSITE || *opcode == OP_SPEC_CONSTANT_COMPOSITE)
+                    && operands.len() >= 3
+                    && operands[1] == target)
+                    .then(|| scalar(operands[2]))
+                    .flatten()
+            })
+            .unwrap_or(Workgroup::Unknown);
+    }
+    for (opcode, operands) in &instructions {
+        match *opcode {
+            OP_EXECUTION_MODE_ID if operands.len() >= 3 && operands[1] == MODE_LOCAL_SIZE_ID => {
+                return scalar(operands[2]).unwrap_or(Workgroup::Unknown);
+            }
+            OP_EXECUTION_MODE if operands.len() >= 3 && operands[1] == MODE_LOCAL_SIZE => {
+                return Workgroup::Fixed(operands[2]);
+            }
+            _ => {}
+        }
+    }
+    Workgroup::Unknown
+}
+
 impl Module {
     /// Loads a SPIR-V binary. Its kernels must follow the conventions of
     /// `shaders/common.glsl`: no descriptor sets, at most 128 bytes of push
@@ -105,12 +221,19 @@ impl Module {
     fn load_with(device: &Device, spirv: &[u8], exactly_32: bool) -> Result<Self> {
         let words = spirv_words(spirv)?;
         let entries = entry_points(&words)?;
+        let workgroup = workgroup(&words);
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
         // SAFETY: the device is alive and `words` is a SPIR-V binary of the
         // length it declares; the driver copies it.
         let raw = unsafe { device.raw().create_shader_module(&info, None) }
             .check("vkCreateShaderModule")?;
-        Ok(Self(Arc::new(ModuleInner { device: device.clone(), raw, entries, exactly_32 })))
+        Ok(Self(Arc::new(ModuleInner {
+            device: device.clone(),
+            raw,
+            entries,
+            exactly_32,
+            workgroup,
+        })))
     }
 
     /// The kernel with entry point `name`. The returned handle keeps the module
@@ -145,33 +268,35 @@ impl Module {
             .module(self.0.raw)
             .name(&c_name)
             .specialization_info(&specialization);
-        // The subgroup width the device's pipelines require, when it is not its default
-        // (`Physical::required_subgroup`), and 32 for a module of exactly 32 where the other
-        // pipelines run at another width. With 32, every subgroup of a workgroup is asked to
-        // be full where the device can promise it: every kernel's workgroup is a whole
-        // multiple of 32 invocations (some are exactly 32, so a wider width a test forces
-        // cannot ask for that).
+        // The subgroup width the device's pipelines require (`Physical::required_subgroup`),
+        // and 32 for a module of exactly 32 where the other pipelines run at another width or
+        // at a width the compiler picks. Every subgroup of a workgroup is asked to be full
+        // where the device can promise it and the workgroup is a multiple of the width (every
+        // kernel's is a multiple of 32, `tests::every_kernel_has_a_workgroup_of_whole_warps`):
+        // a device that picks widths would otherwise be free to leave lanes of a subgroup out.
         let physical = device.physical();
-        let required = if self.0.exactly_32 && physical.info.subgroup_size != 32 {
-            if !physical.runs_32 {
-                return Err(Error::Unsupported {
-                    device: physical.info.name.clone(),
-                    reason: format!(
-                        "{name} needs subgroups of exactly 32 invocations, which it cannot \
+        let required =
+            if self.0.exactly_32 && !(physical.info.subgroup_size == 32 && physical.width_fixed) {
+                if !physical.runs_32 {
+                    return Err(Error::Unsupported {
+                        device: physical.info.name.clone(),
+                        reason: format!(
+                            "{name} needs subgroups of exactly 32 invocations, which it cannot \
                          require (its width: {})",
-                        physical.info.subgroup_size
-                    ),
-                });
-            }
-            Some(32)
-        } else {
-            physical.required_subgroup
-        };
+                            physical.info.subgroup_size
+                        ),
+                    });
+                }
+                Some(32)
+            } else {
+                physical.required_subgroup
+            };
         let mut width = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(required.unwrap_or(0));
         if let Some(lanes) = required {
             stage = stage.push_next(&mut width);
-            if physical.full_subgroups && lanes == 32 {
+            let whole = self.0.workgroup.width(constants).is_some_and(|x| x.is_multiple_of(lanes));
+            if physical.full_subgroups && whole {
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             }
         }
@@ -436,6 +561,45 @@ mod tests {
             args = args.u64(0);
         }
         let _ = args;
+    }
+
+    #[test]
+    fn the_workgroup_is_read_from_the_spirv() {
+        let image = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
+        let words = spirv_words(image).unwrap();
+        assert_eq!(workgroup(&words), Workgroup::Fixed(256));
+        // `local_size_x_id = 0`: the constant given when the pipeline is made, or its default.
+        let image = include_bytes!(concat!(env!("OUT_DIR"), "/attn_probe.spv"));
+        let shape = workgroup(&spirv_words(image).unwrap());
+        assert!(matches!(shape, Workgroup::Constant { id: 0, .. }), "{shape:?}");
+        assert_eq!(shape.width(&[(0, 640)]), Some(640));
+        assert_eq!(shape.width(&[(1, 640), (0, 96)]), Some(96));
+        // A broken module says nothing about it.
+        let mut broken = words.clone();
+        broken[5] &= 0xffff;
+        assert_eq!(workgroup(&broken), Workgroup::Unknown);
+    }
+
+    /// Every kernel's workgroup is a whole number of warps of 32 along x (the attention probe's
+    /// and the first Q4_K kernels' are constants that the host sets to such a number), so a
+    /// pipeline that requires 8, 16 or 32 can ask for full subgroups.
+    #[test]
+    fn every_kernel_has_a_workgroup_of_whole_warps() {
+        let mut checked = 0;
+        for entry in std::fs::read_dir(env!("OUT_DIR")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "spv") {
+                continue;
+            }
+            let words = spirv_words(&std::fs::read(&path).unwrap()).unwrap();
+            match workgroup(&words) {
+                Workgroup::Fixed(x) => assert!(x.is_multiple_of(32), "{}: {x}", path.display()),
+                Workgroup::Constant { .. } => {}
+                Workgroup::Unknown => panic!("{}: no workgroup found", path.display()),
+            }
+            checked += 1;
+        }
+        assert!(checked > 100, "{checked} kernels");
     }
 
     #[test]

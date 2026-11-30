@@ -4,7 +4,8 @@
 //! - `ARES_TEST_VULKAN_DEVICE=<text>`: only the devices whose name holds `text` (any case),
 //!   for example `llvmpipe` for Mesa's CPU device (lavapipe).
 //! - `ARES_TEST_VULKAN_SUBGROUP=<n>`: every pipeline requires subgroups of `n` invocations
-//!   ([`crate::require_subgroup_size`]); a device that cannot run them is skipped by name.
+//!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline;
+//!   a device that cannot run them in every pipeline is skipped by name.
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
 
 use crate::error::{Error, Result};
@@ -45,12 +46,19 @@ pub fn test_devices() -> Result<Vec<u32>> {
         if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
             continue;
         }
+        let fixed = crate::instance::instance()?
+            .physical
+            .get(info.ordinal as usize)
+            .is_some_and(|physical| physical.width_fixed);
         if let Some(n) = subgroup
-            && info.subgroup_size != n
+            && (info.subgroup_size != n || !fixed)
         {
             eprintln!(
-                "skipped on {}: it cannot run subgroups of {n} invocations (its own: {})",
-                info.name, info.subgroup_size
+                "skipped on {}: it cannot run subgroups of {n} invocations in every pipeline \
+                 (its kernels' width: {}{})",
+                info.name,
+                info.subgroup_size,
+                if fixed { "" } else { ", picked by its compiler per pipeline" }
             );
             continue;
         }
