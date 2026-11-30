@@ -363,9 +363,10 @@ fn a_file_of_the_forks_names_is_a_block_only_as_the_layer_after_the_models() {
 }
 
 /// A split by layers counts the drafters' bytes on the device that takes the head (the MTP
-/// block's experts stay resident there): that device's room for slots is what is left beside
-/// them, so the split balances the share of each device's experts in VRAM as the store will
-/// lay it out, and gives the head's device no more layers than without the drafters.
+/// block's experts stay resident there), and the inbox of the residual on every device after
+/// the first: what is left there is the room for slots, so the split balances the share of
+/// each device's experts in VRAM as the store will lay it out, and the head's device gives up
+/// layers to the drafters.
 #[test]
 fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     use ares_model::qwen4exp::device::{DeviceMemory, Options, Placement};
@@ -446,6 +447,17 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
         b.devices,
         a.devices
     );
+    // A device after the first receives the residual of a step's rows in two parcels, which
+    // the runtime takes there before the model opens: what it has for slots is that less.
+    let (rows, k) = (4096u32, n / 2);
+    let at = |opts: &Options| {
+        Placement::at(&config, &weights, opts, &[memory(1 << 30); 2], &[0, k, n]).unwrap()
+    };
+    let (narrow, wide) = (at(&plain), at(&Options { max_rows: rows, ..Options::default() }));
+    let inbox = 2 * u64::from(rows - plain.max_rows) * (config.n_stream * config.n_embd) as u64 * 4;
+    let grew = |d: usize| wide.devices[d].step - narrow.devices[d].step;
+    // The scratch of both parts grows alike with the rows (no head's logits per row here).
+    assert!(grew(1) >= grew(0) + inbox, "{} against {} and the inbox's {inbox}", grew(1), grew(0));
     let gap = |p: &Placement| (p.devices[0].slot_share() - p.devices[1].slot_share()).abs();
     let kept = Placement::at(
         &config,

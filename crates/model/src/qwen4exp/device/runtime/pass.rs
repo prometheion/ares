@@ -71,7 +71,7 @@ pub(in super::super) struct PassLoan {
 }
 
 /// The parcels a split by layers hands the residual over in (`Model::links`).
-pub(super) const PARCELS: usize = 2;
+pub(super) const PARCELS: usize = super::super::placement::PARCELS;
 
 /// The rows of a pass of `rows` rows on parts whose own scratch holds `own` rows: its
 /// micro-batches and the rows of each of its chunks.

@@ -72,7 +72,8 @@ pub struct DevicePlan {
     /// Bytes of the K/V pools and key pools of its attention layers.
     pub pools: u64,
     /// Bytes of scratch, kept window inputs, route records, step inputs and
-    /// tables.
+    /// tables, and on a device after the first of a split by layers the inbox
+    /// of the residual (`inbox_bytes`).
     pub step: u64,
     /// Bytes left for expert slots.
     pub slots: u64,
@@ -150,6 +151,18 @@ pub struct Placement {
 /// driver rounds every allocation up, and the expert store has tables and
 /// staging of its own.
 pub(super) const MARGIN: u64 = 32 << 20;
+
+/// The parcels a split by layers hands the residual over in (`Model::links`).
+pub(super) const PARCELS: usize = 2;
+
+/// Bytes of the inbox of a device that receives the residual from the one before it in a
+/// split by layers: [`PARCELS`] parcels of a step's rows (`opts.max_rows`, the widest step a
+/// prompt read alone takes when the slots lend for it), each row `n_stream * n_embd` floats.
+/// The runtime takes it on the receiving device before the model opens (`ares_runtime`'s
+/// links), so it is no room for slots there: 640 MiB for Flash-Next's steps of 8192 rows.
+pub(super) fn inbox_bytes(c: &Config, opts: &Options) -> u64 {
+    PARCELS as u64 * u64::from(opts.max_rows) * c.wide() as u64 * 4
+}
 
 /// Bytes of the dense weights of every layer held whole.
 fn whole_layers(c: &Config, w: &Weights<'_>) -> Result<Vec<u64>, ModelError> {
@@ -396,11 +409,13 @@ impl Placement {
         let shape = PartShape::whole(c, layers.clone(), head);
         let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
-        // The drafters' bytes are the head's device's, beside its share of the model.
+        // The drafters' bytes are the head's device's, beside its share of the model; a
+        // device after the first receives the residual in an inbox of its own.
         let drafters = if head { opts.drafter_bytes } else { 0 };
+        let inbox = if layers.start > 0 { inbox_bytes(c, opts) } else { 0 };
         let state = frame.state_bytes_per_slot() * u64::from(opts.max_slots);
         let step = frame.step_bytes(opts);
-        let fixed = dense + drafters + state + frame.pool_bytes() + step + MARGIN;
+        let fixed = dense + drafters + inbox + state + frame.pool_bytes() + step + MARGIN;
         let experts: u64 =
             layers.clone().map(|l| expert_bytes(w, l) * c.experts.count as u64).sum();
         // The fewest slots a step can need of every layer must fit as well;
@@ -411,7 +426,7 @@ impl Placement {
             weights: dense,
             state,
             pools: frame.pool_bytes(),
-            step,
+            step: step + inbox,
             slots: left.min(experts + (experts >> 6)),
             experts,
         }))
