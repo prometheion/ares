@@ -279,6 +279,9 @@ pub(crate) struct Cache {
     /// Pages in the index whose text was long enough to be written, and how
     /// far each running sequence has been looked at for that.
     worth: HashSet<ChainHash>,
+    /// The checkpoints of the index that are requests' end states
+    /// ([`Cache::save_end`]): not written when the index gives them up.
+    ends: HashSet<ChainHash>,
     cursors: HashMap<Owner, usize>,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
@@ -370,6 +373,7 @@ impl Cache {
             leaving: Vec::new(),
             states_out: Vec::new(),
             worth: HashSet::new(),
+            ends: HashSet::new(),
             cursors: HashMap::new(),
             next_import: 0,
             draining: false,

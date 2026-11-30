@@ -300,27 +300,6 @@ impl Cache {
             || [hash, parent].into_iter().any(|hash| self.worth.contains(&hash) || in_ram(hash))
     }
 
-    /// The checkpoint in `place`, at the end of page or tail `hash`, goes to
-    /// the drive when it leaves its place: there is a level on SSD, its text
-    /// is worth writing ([`Cache::text_worth`]), and the drive does not have
-    /// it; the ones later turns of a conversation have left behind too: a
-    /// client that asks a turn again, a turn edited or forked from an earlier
-    /// one, resumes there and not at the newest (#90). Until 2026-11-29 a
-    /// checkpoint that later requests had left behind at deeper page
-    /// boundaries was not written, and neither was one shallower than the
-    /// drive's least text, so the agent turns of the Strata comparison asked
-    /// again replayed 512 to 6135 rows.
-    pub(super) fn state_out(
-        &self,
-        place: u32,
-        hash: ChainHash,
-        parent: ChainHash,
-        depth: u32,
-    ) -> Option<StateOut> {
-        self.text_worth(hash, parent, depth)
-            .then(|| self.unless_stored(place, hash, parent, depth))?
-    }
-
     /// The checkpoint in `place` goes to the drive unless the drive has it.
     fn unless_stored(
         &self,
@@ -365,7 +344,22 @@ impl Cache {
     /// worth; the store counts a state it keeps without them as reached while
     /// this process runs (it cannot see the devices), and as reached by
     /// nothing, the first to go when it is full, once it is opened again.
-    pub(super) fn index_state_out(&self, place: u32, hash: ChainHash) -> Option<StateOut> {
+    ///
+    /// A request's end state is the exception: it is not written. The next
+    /// turn of its conversation that keeps the reply resumes there while it
+    /// is in its place, and the index gives it up for that turn's own anchor,
+    /// deeper on the same text; a turn that parts inside the reply never
+    /// reaches it. Until 2026-11-30 it was written all the same, one write of
+    /// 112.6 MiB per request on Flash-Next, half of what the drive got
+    /// (review 1 of #90). On the RTX 3060 alone (the model and `--cache` on
+    /// one nearly full QLC drive) a burst of such writes put the drive into
+    /// phases of 50 to 70 s in which it read the experts at a fifth to two
+    /// fifths of its rate, and cold prompts late in a session took 30 to 42 s
+    /// against main's 22.
+    pub(super) fn index_state_out(&mut self, place: u32, hash: ChainHash) -> Option<StateOut> {
+        if self.ends.remove(&hash) {
+            return None;
+        }
         if let Some((_, parent, depth)) = self.index.page(hash) {
             return self.unless_stored(place, hash, parent, depth);
         }
@@ -417,7 +411,8 @@ impl Cache {
     /// checkpoint to the drive first when it is due there.
     pub(crate) fn release(&mut self, id: CheckpointId) {
         let place = id.0 as u32;
-        let out = self.placed.get(&place).and_then(|hash| self.index_state_out(place, *hash));
+        let out =
+            self.placed.get(&place).copied().and_then(|hash| self.index_state_out(place, hash));
         self.give_up(place, out);
     }
 
@@ -559,7 +554,13 @@ impl Cache {
         {
             return Saved::default();
         }
-        self.save(slot, hash, owner, false)
+        let saved = self.save(slot, hash, owner, false);
+        if saved.taken {
+            let index = &self.index;
+            self.ends.retain(|end| index.checkpoint(*end).is_some());
+            self.ends.insert(hash);
+        }
+        saved
     }
 
     /// The one checkpoint of the conversations when the budget holds one
