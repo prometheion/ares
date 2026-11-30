@@ -15,6 +15,7 @@ USAGE:
     ares --model <PATH> [OPTIONS]
     ares --models-preset <FILE> [OPTIONS]
     ares --config <FILE> [OPTIONS]
+    ares --self-check <quick|full> [OPTIONS]
 
 Every option is also a variable of the environment, ARES_ and its name in
 capitals with underscores (ARES_TOP_P=0.9 for --top-p), and a line of the file
@@ -145,6 +146,20 @@ pub struct Options {
     pub given: Vec<(&'static str, String)>,
 }
 
+/// What `--self-check` is to do, and the few options it takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelfCheck {
+    pub check: ares_server::selfcheck::Options,
+    /// `--vram`: the most VRAM the engine may hold on its devices.
+    pub vram: Option<VramCap>,
+    pub log: LogOptions,
+}
+
+/// The options a self-check takes besides its own: the facts about the
+/// machine, and where the log goes. Its settings are otherwise fixed, so that
+/// reports compare.
+const SELF_CHECK_TAKES: &[&str] = &["--ram", "--vram", "--devices", "--log-format", "--log-file"];
+
 /// The options of `--log-format`, `--log-file` and `--log-text`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogOptions {
@@ -222,6 +237,8 @@ fn words(flag: &'static str, value: &str, expected: &'static str) -> Result<Vec<
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Run(Box<Options>),
+    /// `--self-check`: check the machine instead of serving.
+    SelfCheck(Box<SelfCheck>),
     Help,
     /// `--version`: print [`ares_server::BUILD_INFO`].
     Version,
@@ -403,6 +420,9 @@ pub fn parse_with(
 ) -> Result<Command, CliError> {
     let mut line = Vec::new();
     let mut config: Option<(PathBuf, Option<String>)> = None;
+    let mut self_check: Option<ares_server::selfcheck::Mode> = None;
+    let mut check_places: Option<Vec<PathBuf>> = None;
+    let mut check_out: Option<PathBuf> = None;
     let mut seen: Vec<&'static str> = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -436,6 +456,45 @@ pub fn parse_with(
                 config = Some((PathBuf::from(value), None));
                 continue;
             }
+            "--self-check" => {
+                if self_check.is_some() {
+                    return Err(CliError::Repeated(flag));
+                }
+                let mode = ares_server::selfcheck::Mode::parse(&value);
+                self_check = Some(mode.ok_or(CliError::InvalidValue {
+                    flag,
+                    value,
+                    expected: "quick or full",
+                })?);
+                continue;
+            }
+            "--self-check-models" => {
+                if check_places.is_some() {
+                    return Err(CliError::Repeated(flag));
+                }
+                let places: Vec<PathBuf> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|place| !place.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if places.is_empty() {
+                    let expected = "directories or model files separated by commas";
+                    return Err(CliError::InvalidValue { flag, value, expected });
+                }
+                check_places = Some(places);
+                continue;
+            }
+            "--self-check-out" => {
+                if check_out.is_some() {
+                    return Err(CliError::Repeated(flag));
+                }
+                if value.trim().is_empty() {
+                    return Err(CliError::InvalidValue { flag, value, expected: "a file" });
+                }
+                check_out = Some(PathBuf::from(value));
+                continue;
+            }
             _ => {}
         }
         // A flag that is given twice is a mistake more often than a choice.
@@ -466,6 +525,38 @@ pub fn parse_with(
         Some((path, _)) => read_config(path)?,
         None => Vec::new(),
     };
+    match (self_check, check_places.is_some(), check_out.is_some()) {
+        (None, true, _) => return Err(only_with_self_check("--self-check-models")),
+        (None, _, true) => return Err(only_with_self_check("--self-check-out")),
+        _ => {}
+    }
+    if self_check.is_some() {
+        // Its settings are fixed: an option it does not take, from any place,
+        // would change what it measures or do nothing.
+        for given in file.iter().chain(&environ).chain(&line) {
+            if !SELF_CHECK_TAKES.contains(&given.flag) {
+                let error = CliError::Conflict {
+                    flags: ["--self-check", given.flag],
+                    reason: format!(
+                        "the self-check runs fixed settings and takes only {}",
+                        SELF_CHECK_TAKES.join(", ")
+                    ),
+                };
+                return Err(match &given.place {
+                    Some(place) => {
+                        CliError::Placed { place: place.clone(), message: error.to_string() }
+                    }
+                    None => error,
+                });
+            }
+        }
+    }
+    let vram_given = file
+        .iter()
+        .chain(&environ)
+        .chain(&line)
+        .rfind(|given| given.flag == "--vram")
+        .map(|given| given.value.clone());
 
     let mut reading = Reading {
         host: "127.0.0.1".to_owned(),
@@ -485,6 +576,19 @@ pub fn parse_with(
         })?;
     }
     let Reading { host, port, timeout, log, access, presets, vram, model, given } = reading;
+    if let Some(mode) = self_check {
+        let check = ares_server::selfcheck::Options {
+            mode,
+            places: check_places.unwrap_or_else(|| vec![PathBuf::from(".")]),
+            out: check_out.unwrap_or_else(|| {
+                ares_server::selfcheck::default_out(std::time::SystemTime::now())
+            }),
+            ram: model.load.ram,
+            vram: vram_given,
+            devices: model.load.devices,
+        };
+        return Ok(Command::SelfCheck(Box::new(SelfCheck { check, vram, log })));
+    }
     let named = !model.load.model.as_os_str().is_empty();
     match (named, &presets) {
         (false, None) => return Err(CliError::NoModel),
@@ -497,6 +601,13 @@ pub fn parse_with(
     let timeout = std::time::Duration::from_secs(timeout);
     let options = Options { host, port, timeout, log, access, presets, vram, model, given };
     Ok(Command::Run(Box::new(options)))
+}
+
+fn only_with_self_check(flag: &'static str) -> CliError {
+    CliError::Conflict {
+        flags: [flag, "--self-check"],
+        reason: "the first is an option of the self-check and needs the second".into(),
+    }
 }
 
 /// The options of a configuration file: lines `name = value` with the names
@@ -527,7 +638,7 @@ fn read_config(path: &std::path::Path) -> Result<Vec<Given>, CliError> {
             "--config" => {
                 return Err(fail(key.line, "a configuration file does not name another".into()));
             }
-            "--help" | "--version" => {
+            _ if opt.scope == Scope::Command => {
                 let message = format!("'{}' is not an option to keep in a file", opt.key());
                 return Err(fail(key.line, message));
             }
@@ -1262,5 +1373,88 @@ mod tests {
             run(&["--model=m", "--no-reasoning-preserve"]).given,
             vec![("--model", "m".to_owned()), ("--reasoning-preserve", "false".to_owned())]
         );
+    }
+
+    fn self_check(args: &[&str], variables: &[(&str, &str)]) -> SelfCheck {
+        match with(args, variables) {
+            Ok(Command::SelfCheck(check)) => *check,
+            other => panic!("{args:?} {variables:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_self_check_takes_its_options_and_the_facts_of_the_machine() {
+        use ares_server::selfcheck::Mode;
+        let check = self_check(
+            &[
+                "--self-check",
+                "full",
+                "--self-check-models",
+                "/models, /more/m.gguf",
+                "--self-check-out=r.json",
+                "--ram",
+                "8G",
+                "--devices",
+                "0,1",
+                "--log-format",
+                "json",
+            ],
+            &[("ARES_VRAM", "10G")],
+        );
+        assert_eq!(check.check.mode, Mode::Full);
+        assert_eq!(check.check.places, [PathBuf::from("/models"), PathBuf::from("/more/m.gguf")]);
+        assert_eq!(check.check.out, PathBuf::from("r.json"));
+        assert_eq!(check.check.ram, Some(8 << 30));
+        assert_eq!(check.check.devices, Some(vec![0, 1]));
+        assert_eq!(check.check.vram.as_deref(), Some("10G"));
+        assert_eq!(check.vram, Some(VramCap::Every(10 << 30)));
+        assert!(check.log.json);
+        // Without them: the current directory, a report named for the time.
+        let check = self_check(&["--self-check", "quick"], &[]);
+        assert_eq!(check.check.mode, Mode::Quick);
+        assert_eq!(check.check.places, [PathBuf::from(".")]);
+        let out = check.check.out.to_string_lossy().into_owned();
+        assert!(out.starts_with("ares-self-check-") && out.ends_with(".json"), "{out}");
+    }
+
+    #[test]
+    fn the_self_check_refuses_what_would_change_its_settings() {
+        let refused = |args: &[&str], variables: &[(&str, &str)]| {
+            with(args, variables).expect_err("refused").to_string()
+        };
+        assert_eq!(
+            refused(&["--self-check", "slow"], &[]),
+            "option '--self-check': 'slow' is not quick or full"
+        );
+        assert_eq!(
+            refused(&["--self-check", "quick", "--context", "4096"], &[]),
+            "options '--self-check' and '--context': the self-check runs fixed settings and \
+             takes only --ram, --vram, --devices, --log-format, --log-file"
+        );
+        assert!(refused(&["--self-check", "quick", "--model", "m.gguf"], &[]).contains("--model"));
+        // From the environment too, with the variable named.
+        assert!(
+            refused(&["--self-check", "quick"], &[("ARES_KV", "q4")])
+                .starts_with("ARES_KV: options '--self-check' and '--kv'")
+        );
+        assert_eq!(
+            refused(&["--model=m", "--self-check-out", "r.json"], &[]),
+            "options '--self-check-out' and '--self-check': the first is an option of the \
+             self-check and needs the second"
+        );
+        assert_eq!(
+            refused(&["--self-check", "quick", "--self-check", "full"], &[]),
+            "option '--self-check' is given twice"
+        );
+        assert!(
+            refused(&["--self-check", "quick", "--self-check-models", " , "], &[])
+                .contains("is not directories or model files")
+        );
+        // It is an option of the command line: no variable, no key of a file.
+        let check = self_check(&["--self-check", "quick"], &[("ARES_SELF_CHECK", "full")]);
+        assert_eq!(check.check.mode, ares_server::selfcheck::Mode::Quick);
+        let config = file("self-check.conf", "self-check = quick\n");
+        let error = refused(&["--config", config.to_str().unwrap()], &[]);
+        assert!(error.ends_with("'self-check' is not an option to keep in a file"), "{error}");
     }
 }

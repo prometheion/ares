@@ -1,0 +1,80 @@
+//! `ares --self-check` as a user runs it, on a machine without a GPU and
+//! without models: it reports what it found, names the files to download,
+//! and writes its three files. The driver library and Vulkan's drivers are
+//! pointed at nothing, so that no GPU is asked even where there is one.
+//! `docs/user/self-check.md` has the layout the test reads.
+
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::Value;
+
+mod common;
+
+fn self_check(args: &[&str]) -> Output {
+    common::process::ares()
+        .args(args)
+        .env("ARES_LIBCUDA", "/nonexistent/libcuda.so.1")
+        .env("VK_DRIVER_FILES", "/nonexistent/icd.json")
+        .env("VK_ICD_FILENAMES", "/nonexistent/icd.json")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
+    let dir = common::scratch("self-check-empty");
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("notes.gguf"), b"not a model").unwrap();
+    let out = dir.join("report.json");
+    let output = self_check(&[
+        "--self-check",
+        "quick",
+        "--self-check-models",
+        models.to_str().unwrap(),
+        "--self-check-out",
+        out.to_str().unwrap(),
+        "--ram",
+        "4G",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("self-check: Qwen3.5 0.8B: not found"), "{stderr}");
+
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("a JSON report");
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["kind"], "ares-self-check");
+    assert_eq!(report["mode"], "quick");
+    assert_eq!(report["result"], "incomplete");
+    assert_eq!(report["settings"]["ram_bytes"], 4u64 << 30);
+    assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
+    assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
+    assert!(report["machine"]["ram"]["total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["models"].as_array().unwrap().len(), 4);
+    assert_eq!(report["models"][0]["role"], "small");
+    assert_eq!(report["models"][0]["download"], "Qwen3.5-0.8B-Q4_K_M.gguf");
+    assert!(report["passed_over"][0].as_str().unwrap().contains("notes.gguf"));
+    let correctness = report["correctness"].as_array().unwrap();
+    assert!(correctness.iter().all(|c| c["status"] == "skipped"), "{correctness:?}");
+    for run in report["benchmarks"].as_array().unwrap() {
+        assert!(run["skipped"].as_str().unwrap().starts_with("not found: download"), "{run}");
+    }
+
+    // The summary is printed and written beside the report, the log too.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("### Ares self-check (quick): incomplete"), "{stdout}");
+    let summary = std::fs::read_to_string(out.with_extension("md")).unwrap();
+    assert_eq!(summary, stdout);
+    assert!(summary.contains("| CUDA | not available: "), "{summary}");
+    assert!(Path::new(&out.with_extension("log")).is_file());
+}
+
+#[test]
+fn the_self_check_refuses_an_option_that_changes_its_settings() {
+    let output = self_check(&["--self-check", "quick", "--context", "4096"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the self-check runs fixed settings"), "{stderr}");
+}

@@ -734,3 +734,44 @@ only for something that is worth setting: a real choice (KV formats, context
 budget, the prompt share next to generation, expert pruning) or a fact about
 the machine. There are no flags without effect and none that switch on what
 is always on; an unknown flag or preset key is an error that names it.
+
+**The self-check** (#111, `crates/server/src/selfcheck/`; for users
+[`../../user/self-check.md`](../../user/self-check.md)). `ares --self-check
+quick|full` is the one mode of the binary that serves nothing, by the owner's
+decision (2026-11-30): a check anyone can run gives reports from machines that
+were never tested here. `cli.rs` parses it as `Command::SelfCheck`; its three
+options are of the command line only (`Scope::Command`), and of the others it
+takes only the facts of the machine (`--ram`, `--vram`, `--devices`) and the
+log, from any place: any other would change what is measured. `main.rs` sets
+the VRAM cap as for a server, sends the log beside the report and runs
+`selfcheck::run`, which goes in five steps:
+
+- `machine.rs` and `drive.rs` report the machine without opening a device: the
+  CUDA devices and their links as `load/devices.rs` describes them at a load,
+  NVML's display and other processes, `/sys` for the PCIe link and the NVIDIA
+  module, `ares_vulkan::devices` for Vulkan (matched to CUDA by UUID), and two
+  reads of the largest model file with `O_DIRECT`.
+- `kernels.rs` runs the twin tests of the decode kernels (`crates/vulkan/tests/mmvq.rs`)
+  through `ares-gpu` on every CUDA and Vulkan device: the quantized activations bit for
+  bit, and every weight type's product against the CPU's emulation. It needs no model,
+  so a device that serves none yet is checked too; a Vulkan device is never destroyed
+  (the process ends with `_exit`). `ares_vulkan::device_reports` gives the facts of a
+  Vulkan device beyond `DeviceInfo` (its driver by name, subgroup range, f16 and f64,
+  and why the engine cannot use it).
+- `found.rs` tells the models apart by their metadata (`qwen35` with 24 or 64
+  blocks, `qwen4exp`, `qwen4exp-mtp`); the files the user documentation names
+  are tried first.
+- `correct.rs` serves the 0.8B on each device and in both splits, asks
+  `/v1/completions` for a greedy continuation with `n_probs`, and reads the
+  prompt and that continuation through `ares_model::qwen35::Reference` in one
+  window, once the devices are free; a token passes within a near tie and a
+  bound on its log-probability.
+- `bench.rs` serves each model as `ares --model` would, with one sequence and
+  a fixed context, and runs the scenarios over HTTP (`client.rs`, a socket on
+  `127.0.0.1`), reading the `timings` of the replies. The texts are made up
+  (`text.rs`) and cut to their size with `/tokenize` and `/detokenize`.
+
+`serve.rs` is the server of one model: `Models::start` with the
+`DeviceLoader` and `serve_models` on a port the system picks, stopped and
+unloaded with the times taken. Nothing of the check is in the request path of
+a server.

@@ -1,0 +1,72 @@
+name: Hardware report
+description: What Ares does on your machine, from its self-check (ares --self-check).
+title: "Hardware report: "
+labels: ["hardware report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for running the self-check. It tells us what runs on hardware we cannot test
+        ourselves, in numbers that compare with other machines. How to run it:
+        [docs/user/self-check.md](https://github.com/prometheion/ares/blob/main/docs/user/self-check.md).
+
+        ```sh
+        ares --self-check quick --self-check-models ~/models
+        ```
+
+        Ares sends nothing anywhere by itself. The report names your CPU, GPUs, drive and the
+        paths of your model files; look it over before you post it.
+  - type: input
+    id: gpus
+    attributes:
+      label: GPUs
+      description: The cards of the machine, as the summary's table names them.
+      placeholder: "RTX 4070 12 GB + RTX 3060 12 GB"
+    validations:
+      required: true
+  - type: dropdown
+    id: vendor
+    attributes:
+      label: GPU vendor
+      options:
+        - NVIDIA
+        - AMD
+        - Intel
+        - Other, or several
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode of the check
+      options:
+        - quick
+        - full
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Paste the summary the check printed (the .md file beside the report).
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The JSON report
+      description: >-
+        Attach the .json file (drag it into this box; GitHub takes .json files), or paste it.
+        If the check failed or crashed, attach the .log file beside it as well.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: >-
+        What else runs on the machine, settings you changed (--ram, --vram, --devices), and
+        anything that surprised you.
+    validations:
+      required: false

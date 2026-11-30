@@ -72,6 +72,7 @@ mod reasoning;
 mod replay;
 mod responses;
 mod routes;
+pub mod selfcheck;
 mod sorter;
 mod structured;
 mod systemone;
