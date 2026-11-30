@@ -186,6 +186,13 @@ pub struct MemInfo {
 
 /// Locks a mutex whose holder panicked. Everything behind the mutexes of this
 /// crate is left consistent at every point a panic could occur.
+/// Whether a device is opened with f16 arithmetic in shaders (`shaderFloat16`): where it has
+/// cooperative matrices, whose operands are f16 (every such device has the feature; a device
+/// without them, or one whose matrices a test hides, runs no kernel that needs it).
+fn float16_enabled(physical: &Physical) -> bool {
+    !physical.info.cooperative_matrix.is_empty()
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -297,7 +304,7 @@ impl Device {
             .storage_buffer8_bit_access(quantized)
             // Cooperative matrices are used under the Vulkan memory model, with f16 operands.
             .vulkan_memory_model(quantized || cooperative)
-            .shader_float16(cooperative);
+            .shader_float16(float16_enabled(physical));
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -324,20 +331,17 @@ impl Device {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             features = features.push_next(&mut coop_features);
         }
-        // A subgroup width of the engine's own for every pipeline, where the device's default
-        // is not the one the kernels are written for (`Physical::required_subgroup`). The
-        // extension is listed only by a device older than Vulkan 1.3, where it is not core.
+        // A subgroup width of the engine's own, where the device's default is not the one the
+        // kernels are written for (`Physical::required_subgroup`) or the tile kernels need 32
+        // (`Physical::runs_32`). The extension is enabled whenever it is used: the instance is
+        // made for Vulkan 1.2, where it is not core (`Physical` uses it only where it is listed).
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(physical.full_subgroups);
-        if physical.required_subgroup.is_some() {
-            if physical
-                .extensions
-                .iter()
-                .any(|e| e.as_str() == ash::ext::subgroup_size_control::NAME.to_str().unwrap_or(""))
-            {
-                extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
-            }
+        if physical.required_subgroup.is_some()
+            || (physical.runs_32 && physical.info.subgroup_size != 32)
+        {
+            extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
             features = features.push_next(&mut size_features);
         }
         // The compiler's statistics of a pipeline (registers, instructions), when asked
@@ -436,6 +440,13 @@ impl Device {
 
     pub(crate) fn physical(&self) -> &'static Physical {
         self.0.physical
+    }
+
+    /// Whether kernels may compute in f16 (`shaderFloat16`, switched on at open exactly where
+    /// [`float16_enabled`] says): the f16 prefill kernels and the fused kernels that write f16
+    /// activations need it, and are refused by name without it.
+    pub(crate) fn has_float16(&self) -> bool {
+        float16_enabled(self.0.physical)
     }
 
     pub(crate) fn same_device(&self, other: &Device) -> bool {

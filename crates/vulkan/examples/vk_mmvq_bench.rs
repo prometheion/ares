@@ -155,7 +155,12 @@ fn main() -> Result<()> {
     let only: Option<u32> = args.next().and_then(|arg| arg.parse().ok());
     let only_types: Option<Vec<String>> =
         args.next().map(|list| list.split(',').map(str::to_owned).collect());
-    for info in devices()? {
+    // The test binaries' switches (`ares_vulkan::test_devices`: `ARES_TEST_VULKAN_SUBGROUP=<n>`,
+    // `ARES_TEST_VULKAN_PLAIN=1`, `ARES_TEST_VULKAN_DEVICE=<name>`), so that another subgroup
+    // width or the plain paths are timed against the device's own; a device they leave out is
+    // not timed.
+    let wanted = ares_vulkan::test_devices()?;
+    for info in devices()?.into_iter().filter(|i| wanted.contains(&i.ordinal)) {
         if only.is_some_and(|ordinal| ordinal != info.ordinal) {
             continue;
         }

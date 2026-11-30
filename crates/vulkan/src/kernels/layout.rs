@@ -225,12 +225,12 @@ impl Layouts {
                 let shapes = SHAPES
                     .iter()
                     .map(|shape| {
-                        Ok(Lazy::new(device, image(&format!("mml_{}_{suffix}", shape.name))?))
+                        Ok(Lazy::new_32(device, image(&format!("mml_{}_{suffix}", shape.name))?))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TypeKernels {
                     ty: *ty,
-                    repack: Lazy::new(device, image(&format!("mml_repack_{suffix}"))?),
+                    repack: Lazy::new_32(device, image(&format!("mml_repack_{suffix}"))?),
                     shapes: <[Arc<Lazy>; 6]>::try_from(shapes).expect("six shapes"),
                 })
             })
@@ -291,7 +291,7 @@ fn no_layout(ty: GgmlType) -> Error {
 fn check_near_operands(device: &Device) -> Result<bool> {
     let stream = Stream::new(device)?;
     let out = DeviceBuffer::new(device, 256 * 4)?;
-    let function = Module::load(device, image("coop_layout_check8")?)?.function("main")?;
+    let function = Module::load_32(device, image("coop_layout_check8")?)?.function("main")?;
     // SAFETY: `out` holds the 256 floats the kernel writes.
     unsafe { function.launch(&stream, [1, 1, 1], Args::new().ptr(out.ptr()))? };
     stream.synchronize()?;

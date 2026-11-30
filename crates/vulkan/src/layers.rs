@@ -464,6 +464,22 @@ pub struct LayerKernels {
     delta_selected: usize,
 }
 
+/// Refuses a kernel that computes in f16 (`layer_f16.glsl`) on a device opened without f16
+/// arithmetic in shaders: its pipeline would be made with a capability the device lacks.
+fn needs_float16(stream: &Stream, what: &str) -> Result<()> {
+    let device = stream.device();
+    if device.has_float16() {
+        return Ok(());
+    }
+    Err(Error::Unsupported {
+        device: device.info().name.clone(),
+        reason: format!(
+            "{what} computes in f16 (shaderFloat16), which a device is opened with only where \
+             it has cooperative matrices"
+        ),
+    })
+}
+
 fn check_align(what: &'static str, ptr: DevicePtr, align: u64) -> Result<()> {
     crate::weights::check_alignment(what, ptr, align)
 }
@@ -1231,7 +1247,8 @@ impl LayerKernels {
     /// values in the form of `Kernels::prepare_activations` with `ActivationForm::F16`, the
     /// bytes its conversion of the values [`LayerKernels::gated_norm_quant`] keeps would give.
     /// `width` is 64, 128 or 256. (CUDA's keeps a row in registers and takes at most 64 heads;
-    /// this one computes a row twice and takes any number.)
+    /// this one computes a row twice and takes any number.) A device without f16 arithmetic in
+    /// shaders (one without cooperative matrices) is refused by name.
     ///
     /// # Safety
     ///
@@ -1252,6 +1269,7 @@ impl LayerKernels {
         width: u32,
         eps: f32,
     ) -> Result<()> {
+        needs_float16(stream, "the gated norm into f16 activations")?;
         if !matches!(width, 64 | 128 | 256) {
             return Err(invalid("gated norm", format!("width {width} (64, 128 or 256)")));
         }
@@ -1285,7 +1303,8 @@ impl LayerKernels {
     /// values (a multiple of 32), in the form of `Kernels::prepare_activations` with
     /// `ActivationForm::F16`, the bytes its conversion of the values
     /// [`LayerKernels::swiglu_quant`] keeps would give. (CUDA's keeps a row in registers and
-    /// takes at most 24576 values; this one computes a row twice and takes any width.)
+    /// takes at most 24576 values; this one computes a row twice and takes any width.) A
+    /// device without f16 arithmetic in shaders is refused by name, as for the gated norm.
     ///
     /// # Safety
     ///
@@ -1300,6 +1319,7 @@ impl LayerKernels {
         n_rows: u32,
         n_in: u32,
     ) -> Result<()> {
+        needs_float16(stream, "SwiGLU into f16 activations")?;
         if n_in == 0 || !n_in.is_multiple_of(32) {
             return Err(invalid("swiglu", format!("rows of {n_in} values (a multiple of 32)")));
         }

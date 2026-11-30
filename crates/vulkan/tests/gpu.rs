@@ -298,6 +298,87 @@ fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
         assert!(refused.unwrap_err().to_string().contains("page-locked"));
         // SAFETY: the mapping was made above and nothing uses it any more.
         unsafe { libc::munmap(map, len) };
+
+        // A file mapped read-only (what a model file is), locked with CUDA's `read_only`:
+        // refused by name, before the driver is asked (see `HostRegistration::new`).
+        let path = std::env::temp_dir().join(format!(
+            "ares-vulkan-readonly-{}-{}",
+            std::process::id(),
+            device.ordinal()
+        ));
+        std::fs::write(&path, vec![7u8; len]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: a shared read-only mapping of the file's `len` bytes, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // SAFETY: the mapping is page aligned and stays until after the call.
+        let refused = unsafe { HostRegistration::new(device, map.cast::<u8>(), len, true) };
+        assert!(
+            matches!(&refused, Err(Error::Unsupported { reason, .. }) if reason.contains("read-only")),
+            "{}: {refused:?}",
+            device.info().name
+        );
+        // SAFETY: the mapping was made above and nothing uses it any more.
+        unsafe { libc::munmap(map, len) };
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        // The device still allocates and copies after the refusal.
+        let after = DeviceBuffer::new(device, 4096).unwrap();
+        // SAFETY: the ranges are inside the pinned buffer and the device buffer.
+        unsafe { stream.copy_from_host(after.ptr(), pinned.as_ptr(), 4096).unwrap() };
+        stream.synchronize().unwrap();
+        let mut got = vec![0u8; 4096];
+        after.read(0, &mut got).unwrap();
+        let first: Vec<u8> = (0..4096).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(got, first, "{}: after the refusal", device.info().name);
+    }
+}
+
+/// Page-locked memory is portable, as CUDA's: one buffer made with the first device is copied
+/// from and to on the stream of every device (the runtime keeps one for all its cards).
+#[test]
+fn page_locked_host_memory_is_copied_on_every_device() {
+    let Some(gpus) = gpus() else { return };
+    if gpus.len() < 2 {
+        eprintln!("skipped: one device");
+        return;
+    }
+    let len = 4096 * gpus.len();
+    let mut pinned = PinnedBuffer::new(&gpus[0].device, 2 * len).unwrap();
+    for (i, b) in pinned[..len].iter_mut().enumerate() {
+        *b = (i * 11 % 253) as u8;
+    }
+    let streams: Vec<Stream> = gpus.iter().map(|g| Stream::new(&g.device).unwrap()).collect();
+    let buffers: Vec<DeviceBuffer> =
+        gpus.iter().map(|g| DeviceBuffer::new(&g.device, 4096).unwrap()).collect();
+    for (i, (stream, dev)) in streams.iter().zip(&buffers).enumerate() {
+        // SAFETY: the ranges are inside the pinned buffer and the device buffer.
+        unsafe {
+            stream.copy_from_host(dev.ptr(), pinned.as_ptr().add(4096 * i), 4096).unwrap();
+            stream.copy_to_host(pinned.as_mut_ptr().add(len + 4096 * i), dev.ptr(), 4096).unwrap();
+        }
+    }
+    for stream in &streams {
+        stream.synchronize().unwrap();
+    }
+    let (sent, back) = pinned.split_at(len);
+    for (i, gpu) in gpus.iter().enumerate() {
+        let range = 4096 * i..4096 * (i + 1);
+        assert_eq!(
+            &back[range.clone()],
+            &sent[range],
+            "{}: the round trip",
+            gpu.device.info().name
+        );
     }
 }
 

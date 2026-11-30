@@ -271,7 +271,16 @@ fn main() {
     }
 
     let cuda_devices = if with_cuda { ares_cuda::devices().ok() } else { None };
-    for info in ares_vulkan::devices().expect("the Vulkan loader") {
+    // The test binaries' switches (`ares_vulkan::test_devices`: `ARES_TEST_VULKAN_SUBGROUP=<n>`,
+    // `ARES_TEST_VULKAN_PLAIN=1`, `ARES_TEST_VULKAN_DEVICE=<name>`), so that another subgroup
+    // width or the plain paths are timed against the device's own; a device they leave out is
+    // not timed.
+    let wanted = ares_vulkan::test_devices().expect("the Vulkan loader");
+    for info in ares_vulkan::devices()
+        .expect("the Vulkan loader")
+        .into_iter()
+        .filter(|i| wanted.contains(&i.ordinal))
+    {
         if only.is_some_and(|d| d != info.ordinal) {
             continue;
         }

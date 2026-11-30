@@ -1084,7 +1084,45 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
     for device in gpus {
         let gpu = Gpu::new(device);
         if !gpu.kernels.has_prefill_path(PrefillPath::F16) {
-            eprintln!("skipped on {}: no f16 cooperative matrices", device.info().name);
+            if device.info().cooperative_matrix.is_empty() {
+                // Without cooperative matrices the device has no f16 arithmetic in shaders:
+                // both kernels are refused by name, as the conversion is, before any pipeline.
+                let x = gpu.floats(&[0.0; 256]);
+                let act = gpu.empty(4096);
+                let refused = [
+                    unsafe {
+                        gpu.layers.gated_norm_f16(
+                            &gpu.stream,
+                            OutputGate::Silu,
+                            x.ptr(),
+                            x.ptr(),
+                            x.ptr(),
+                            act.ptr(),
+                            1,
+                            1,
+                            128,
+                            1e-6,
+                        )
+                    },
+                    unsafe {
+                        gpu.layers.swiglu_f16(&gpu.stream, x.ptr(), x.ptr(), act.ptr(), 1, 128)
+                    },
+                ];
+                for result in refused {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(error, ares_vulkan::Error::Unsupported { .. }),
+                        "{}: {error}",
+                        device.info().name
+                    );
+                }
+                eprintln!(
+                    "{}: no cooperative matrices, the f16 kernels refused",
+                    device.info().name
+                );
+            } else {
+                eprintln!("skipped on {}: no f16 cooperative matrices", device.info().name);
+            }
             continue;
         }
         let mut rng = Rng(0x5EED_000F);

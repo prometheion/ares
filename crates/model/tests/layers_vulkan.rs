@@ -120,10 +120,11 @@ const ROUNDED_EVERY_ROW: bool = true;
 /// The largest difference of a delta rule's outputs from the reference's with the state in
 /// f16: a value the two compute a few f32 steps apart can round to different neighbours in
 /// f16, and the rows after it go on from there (a neighbour is 1e-3 of one of 128 values).
-/// CUDA's limit. Measured 4.9e-5 to 1.3e-4 over the shapes on both cards (2026-11-30); with the
-/// state rounded by `packHalf2x16`, whose rounding Vulkan leaves open, the first step already
-/// gave 2.7e-4 on the RTX 4070, so the shaders round it on its bits, to nearest even.
-const F16_OUTPUT_LIMIT: f64 = 5e-4;
+/// Measured 4.9e-5 to 1.3e-4 over the shapes on both cards (2026-11-30); with the state rounded
+/// by `packHalf2x16`, whose rounding Vulkan leaves open, the first step already gave 2.7e-4 on
+/// the RTX 4070, so the shaders round it on its bits, to nearest even. The limit stays below
+/// that (CUDA's twin takes 5e-4), so a return of the driver's rounding fails here.
+const F16_OUTPUT_LIMIT: f64 = 2e-4;
 
 /// The layer kernels with each shape of the delta rule the tests run in `format`: every
 /// compiled shape, in both formats.
@@ -178,6 +179,16 @@ enum Mode {
     Exact,
 }
 
+/// How the products of a number of rows run.
+enum Route {
+    /// int8 activations and the decode kernels (up to `MAX_BATCH` rows).
+    Decode,
+    /// The tile kernels of this path.
+    Tiles(PrefillPath),
+    /// The decode kernels in batches of `MAX_BATCH` over f32 rows (no tile kernels).
+    Batches,
+}
+
 /// Prepared activations of `n` rows of `n_in` values for the products that follow.
 struct Prepared {
     /// The prepared form, with the buffer that holds it.
@@ -200,13 +211,24 @@ impl<'a> Chain<'a> {
         Self { gpu, mode }
     }
 
-    /// The tensor-core path of this mode for `n` rows; `None` for the decode kernels.
-    fn path(&self, n: u32) -> Option<PrefillPath> {
-        match self.mode {
-            Mode::Fast if n <= MAX_BATCH => None,
-            Mode::Fast => Some(self.gpu.kernels.prefill_path(Precision::Fast).unwrap()),
-            Mode::Exact => Some(self.gpu.kernels.prefill_path(Precision::Exact).unwrap()),
+    /// How the products of `n` rows run in this mode on this device.
+    fn route(&self, n: u32) -> Route {
+        let precision = match self.mode {
+            Mode::Fast if n <= MAX_BATCH => return Route::Decode,
+            Mode::Fast => Precision::Fast,
+            Mode::Exact => Precision::Exact,
+        };
+        match self.gpu.kernels.prefill_path(precision) {
+            Ok(path) => Route::Tiles(path),
+            // A device without tile kernels (no cooperative matrices) runs the decode kernels
+            // in batches of `MAX_BATCH` over the f32 rows (`Kernels::matmul_decode`).
+            Err(_) => Route::Batches,
         }
+    }
+
+    /// Whether this mode runs on the device: `Exact` needs the tile kernels.
+    fn available(&self) -> bool {
+        matches!(self.mode, Mode::Fast) || self.gpu.kernels.prefill_path(Precision::Exact).is_ok()
     }
 
     fn prepare_from(
@@ -217,21 +239,28 @@ impl<'a> Chain<'a> {
         n: u32,
     ) -> Prepared {
         let kernels = &self.gpu.kernels;
-        let buf = match self.path(n) {
-            None => {
+        let buf = match self.route(n) {
+            Route::Decode => {
                 let buf = self.gpu.empty(Kernels::quantized_activation_bytes(n_in, n));
                 unsafe {
                     kernels.quantize_activations(&self.gpu.stream, x, buf.ptr(), n_in, n).unwrap();
                 }
                 buf
             }
-            Some(path) => {
+            Route::Tiles(path) => {
                 let buf = self.gpu.empty(Kernels::prefill_activation_bytes(path, n_in, n));
                 unsafe {
                     kernels
                         .prepare_prefill_activations(&self.gpu.stream, path, x, buf.ptr(), n_in, n)
                         .unwrap();
                 }
+                buf
+            }
+            Route::Batches => {
+                // The f32 rows themselves, copied so the form owns them as the others do.
+                let bytes = u64::from(n_in) * u64::from(n) * 4;
+                let buf = self.gpu.empty(bytes);
+                unsafe { self.gpu.stream.copy(buf.ptr(), x, bytes as usize).unwrap() };
                 buf
             }
         };
@@ -247,9 +276,9 @@ impl<'a> Chain<'a> {
     fn adopt_fused(&self, fused: DeviceBuffer, n_in: u32, n: u32) -> Prepared {
         let n_values = u64::from(n_in) * u64::from(n);
         let copy = fused.ptr().offset(act::Layout::of(n_values).values_at);
-        match self.path(n) {
-            None => Prepared { act: fused.ptr(), _buf: fused, _x_owner: None, n_in, n },
-            Some(_) => self.prepare_from(copy, Some(fused), n_in, n),
+        match self.route(n) {
+            Route::Decode => Prepared { act: fused.ptr(), _buf: fused, _x_owner: None, n_in, n },
+            Route::Tiles(_) | Route::Batches => self.prepare_from(copy, Some(fused), n_in, n),
         }
     }
 
@@ -259,14 +288,32 @@ impl<'a> Chain<'a> {
         let stream = &self.gpu.stream;
         let kernels = &self.gpu.kernels;
         unsafe {
-            match self.path(act.n) {
-                None => {
+            match self.route(act.n) {
+                Route::Decode => {
                     let rows = act.act;
                     kernels
                         .matvec(stream, m.ty, m.w.ptr(), rows, y.ptr(), m.n_in, m.n_out, act.n)
                         .unwrap()
                 }
-                Some(path) => kernels
+                Route::Batches => {
+                    let scratch =
+                        self.gpu.empty(Kernels::quantized_activation_bytes(m.n_in, MAX_BATCH));
+                    kernels
+                        .matmul_decode(
+                            stream,
+                            m.ty,
+                            m.w.ptr(),
+                            act.act,
+                            scratch.ptr(),
+                            y.ptr(),
+                            m.n_in,
+                            m.n_out,
+                            act.n,
+                        )
+                        .unwrap();
+                    // The scratch is dropped here, which waits for the device.
+                }
+                Route::Tiles(path) => kernels
                     .matmul(stream, m.ty, path, m.w.ptr(), act.act, y.ptr(), m.n_in, m.n_out, act.n)
                     .unwrap(),
             }

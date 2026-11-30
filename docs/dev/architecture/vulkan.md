@@ -15,12 +15,17 @@ GPU that CUDA 13 does not run on.
   and separate devices have no events between them: data between devices goes
   through the host.
 - The kernels are written for subgroups of 32 invocations or a multiple of
-  it (the tile kernels for exactly 32). Where a device's own width is another
-  one and it can run 32 by request (`VK_EXT_subgroup_size_control`, core in
-  Vulkan 1.3: Intel's 8 or 16, AMD's 64 on some drivers), every pipeline
-  requires 32, and the device runs the shapes that are tested on NVIDIA; a
-  device that cannot is refused for the kernels that need 32, by name. The
-  test binaries take switches (`ares_vulkan::test_devices`):
+  it (the tile kernels for exactly 32). A device whose own width is such a
+  one keeps it (NVIDIA's 32, AMD's 64 on some drivers: which of 32 and 64 is
+  faster there is not measured yet); where it is not (Intel's 8 or 16, a CPU
+  device's) and the device can run 32 by request
+  (`VK_EXT_subgroup_size_control`, enabled as an extension since the instance
+  is made for Vulkan 1.2), every pipeline requires 32. The tile kernels
+  require 32 on their own where the others run at another width. A width is
+  requested only where every workgroup of the kernels fits in
+  `maxComputeWorkgroupSubgroups` subgroups of it; a device that cannot run
+  what a kernel needs is refused for that kernel, by name. The test binaries
+  take switches (`ares_vulkan::test_devices`):
   `ARES_TEST_VULKAN_SUBGROUP=<n>` requires another width where the device can
   run it (16 and 64 are skipped on NVIDIA, whose only width is 32),
   `ARES_TEST_VULKAN_PLAIN=1` hides the cooperative matrices so that the paths
@@ -31,7 +36,10 @@ GPU that CUDA 13 does not run on.
   into such memory): a range is imported into every device that is open when
   it is locked (`VK_EXT_external_memory_host`), and a table of the process
   turns a host address into its address on a device, as CUDA's portable
-  memory.
+  memory. A mapping without write access (CUDA's `read_only`, a model file
+  mapped read-only) is refused by name where the driver does not import it,
+  as NVIDIA's does not (it pins the pages for writing); nothing registers
+  such memory today.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row
@@ -64,7 +72,10 @@ GPU that CUDA 13 does not run on.
   activations (int8 and f16; the f16 kernels compute a row twice, with the
   same `precise` arithmetic as the int8 ones, where CUDA's keep it in
   registers, so they take any width, and their bytes equal the conversion of
-  the values the int8 form keeps), `place_rows`, and `add_to_f32`. The int8
+  the values the int8 form keeps; like the conversion they need f16
+  arithmetic in shaders, which a device has here where it has cooperative
+  matrices, and are refused by name elsewhere), `place_rows`, and
+  `add_to_f32`. The int8
   form of activations is CUDA's byte for byte, the f32 copy of the values
   behind the codes and pairs included (`ares_quant::act::Layout`), which the
   decode kernels of the float types read: one form for every product of a

@@ -147,10 +147,10 @@ impl Kernels {
             None
         };
         let prefill = match &quantized {
-            // The prefill kernels take a subgroup for 32 invocations (four to a workgroup).
+            // The prefill kernels take a subgroup for 32 invocations (four to a workgroup);
+            // their pipelines require 32 where the other kernels run at another width.
             Some(q)
-                if !device.info().cooperative_matrix.is_empty()
-                    && device.info().subgroup_size == 32 =>
+                if !device.info().cooperative_matrix.is_empty() && device.physical().runs_32 =>
             {
                 Some(Prefill::load(device, q.tables())?)
             }

@@ -25,6 +25,12 @@ pub(crate) const PUSH_CONSTANT_BYTES: u32 = 128;
 /// then has at most 32 subgroups, which is what their reductions are sized for.
 pub(crate) const MIN_SUBGROUP_SIZE: u32 = 8;
 
+/// The most invocations in a workgroup of any kernel of a fixed size (the attention probe
+/// takes what the device allows, [`Physical::max_workgroup_size`]). A pipeline that requires
+/// a subgroup width must fit `width * maxComputeWorkgroupSubgroups` invocations, so a width is
+/// requested only where this many fit.
+pub(crate) const LARGEST_WORKGROUP: u32 = 256;
+
 /// Whether [`without_cooperative_matrices`] was asked for.
 static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -56,8 +62,9 @@ fn forced_subgroup_size() -> Option<u32> {
 /// A switch for tests: every pipeline of the devices this process describes requires
 /// subgroups of `lanes` invocations, where a device can run them (`VK_EXT_subgroup_size_control`,
 /// the width within its range for compute shaders), so that the kernels run in the shapes of
-/// other vendors' devices (AMD's 64, Intel's 16) on a device whose own width is another. A
-/// device that cannot keeps its width; a test reads `DeviceInfo::subgroup_size` to know.
+/// other vendors' devices (AMD's 64, Intel's 16) on a device whose own width is another. The
+/// tile kernels, which are written for exactly 32, keep requiring 32. A device that cannot
+/// keeps its width; a test reads `DeviceInfo::subgroup_size` to know.
 /// It must be called before the first device is described or opened, and is refused after.
 pub fn require_subgroup_size(lanes: u32) -> Result<()> {
     if INSTANCE.get().is_some() {
@@ -157,16 +164,24 @@ pub(crate) struct Physical {
     /// Bytes of shared memory a workgroup may use (`maxComputeSharedMemorySize`).
     pub(crate) max_shared_memory: u32,
     /// Invocations in the largest workgroup of one dimension the device runs
-    /// (`maxComputeWorkGroupInvocations` and `maxComputeWorkGroupSize[0]`).
+    /// (`maxComputeWorkGroupInvocations` and `maxComputeWorkGroupSize[0]`), and, where the
+    /// pipelines require a subgroup width, no more than that many subgroups of it make
+    /// (`maxComputeWorkgroupSubgroups`).
     pub(crate) max_workgroup_size: u32,
     /// Every device extension the driver lists.
     pub(crate) extensions: Vec<String>,
-    /// The subgroup width every pipeline of the engine requires (`VK_EXT_subgroup_size_control`,
-    /// core in Vulkan 1.3), when it is not the device's own: 32 where the device's default is
-    /// another width and it can run 32 (the kernels are written for subgroups of 32 or a
-    /// multiple of it, and the tile kernels for exactly 32), or the width of
-    /// [`require_subgroup_size`]. `info.subgroup_size` is the width the kernels then see.
+    /// The subgroup width the engine's pipelines require (`VK_EXT_subgroup_size_control`),
+    /// when it is not the device's own. The kernels are written for subgroups of 32 or a
+    /// multiple of it, so a device whose default is such a width (NVIDIA's 32, AMD's 64)
+    /// keeps it, and 32 is required only where the default is not one (Intel's 8 or 16, a CPU
+    /// device's), for correctness; or the width of [`require_subgroup_size`].
+    /// `info.subgroup_size` is the width the kernels then see. The tile kernels, written for
+    /// exactly 32, require 32 on their own where this width is another ([`Self::runs_32`]).
     pub(crate) required_subgroup: Option<u32>,
+    /// Whether the device runs pipelines in subgroups of exactly 32: its kernels' width is 32,
+    /// or it can require 32 for a pipeline (`Module::load_32`), with every workgroup of the
+    /// kernels fitting in `maxComputeWorkgroupSubgroups` subgroups of 32.
+    pub(crate) runs_32: bool,
     /// Whether the device runs every subgroup of a workgroup full (`computeFullSubgroups`), which
     /// pipelines that require a width then ask for.
     pub(crate) full_subgroups: bool,
@@ -298,8 +313,10 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let has_pci = has_extension(ash::ext::pci_bus_info::NAME);
     let memory_budget = has_extension(ash::ext::memory_budget::NAME);
 
-    let has_size_control = props.api_version >= vk::API_VERSION_1_3
-        || has_extension(ash::ext::subgroup_size_control::NAME);
+    // The instance asks for Vulkan 1.2 (`REQUIRED_API`), which is then the version of every
+    // device for this process, also of a 1.3 driver: what 1.3 made core comes only through
+    // its extension, which such drivers list too (both NVIDIA cards here do).
+    let has_size_control = has_extension(ash::ext::subgroup_size_control::NAME);
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let has_dot_product = has_extension(ash::khr::shader_integer_dot_product::NAME);
     let has_coop = has_extension(ash::khr::cooperative_matrix::NAME);
@@ -361,6 +378,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     // device's own.
     let mut lanes = subgroup.subgroup_size;
     let mut required_subgroup = None;
+    let mut runs_32 = lanes == 32;
+    let mut max_workgroup_size = props
+        .limits
+        .max_compute_work_group_invocations
+        .min(props.limits.max_compute_work_group_size[0]);
     let mut shader_float64 = false;
     let mut quantized_unsupported = None;
     let mut no_quantized = |reason: String| {
@@ -396,20 +418,29 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         full_subgroups = size_features.compute_full_subgroups == vk::TRUE;
+        // A width a pipeline may require: in the device's range for compute shaders, with
+        // every workgroup of the kernels in at most `maxComputeWorkgroupSubgroups` subgroups.
         let allowed = |n: u32| {
             size_controlled
                 && size_control.min_subgroup_size <= n
                 && n <= size_control.max_subgroup_size
+                && n.saturating_mul(size_control.max_compute_workgroup_subgroups)
+                    >= LARGEST_WORKGROUP
         };
+        // The device's own width where the kernels are written for it (32 or a multiple):
+        // which of two such widths is faster is not measured, so none is chosen over it.
         let wanted = match forced_subgroup_size() {
             Some(n) => Some(n),
-            None if subgroup.subgroup_size != 32 => Some(32),
+            None if !subgroup.subgroup_size.is_multiple_of(32) => Some(32),
             None => None,
         };
         if let Some(n) = wanted.filter(|&n| allowed(n) && n != subgroup.subgroup_size) {
             lanes = n;
             required_subgroup = Some(n);
+            max_workgroup_size = max_workgroup_size
+                .min(n.saturating_mul(size_control.max_compute_workgroup_subgroups));
         }
+        runs_32 = lanes == 32 || allowed(32);
         if !has_dot_product || dot_features.shader_integer_dot_product != vk::TRUE {
             no_quantized(
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
@@ -556,10 +587,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         sampler_unsupported,
         shader_float64,
         max_shared_memory: props.limits.max_compute_shared_memory_size,
-        max_workgroup_size: props
-            .limits
-            .max_compute_work_group_invocations
-            .min(props.limits.max_compute_work_group_size[0]),
+        max_workgroup_size,
         quantized_unsupported,
         extensions: extensions
             .iter()
@@ -568,6 +596,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             .collect(),
         sharing,
         required_subgroup,
+        runs_32,
         full_subgroups,
     })
 }

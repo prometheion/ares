@@ -183,8 +183,9 @@ impl DerefMut for PinnedBuffer {
 }
 
 /// Existing host memory that was locked in place for the devices, unlocked when dropped
-/// (CUDA's `cuMemHostRegister`): mapped model files and the engine's large chunks become a
-/// source and a target of copies without a second copy in RAM.
+/// (CUDA's `cuMemHostRegister`): the engine's large chunks become a source and a target of
+/// copies without a second copy in RAM. Memory mapped without write access (a model file
+/// mapped read-only, CUDA's `read_only`) is refused by name: Vulkan has no read-only import.
 pub struct HostRegistration {
     _imports: Imports,
 }
@@ -200,8 +201,11 @@ impl std::fmt::Debug for HostRegistration {
 
 impl HostRegistration {
     /// Locks `len` bytes at `ptr` for the open devices, `device` among them. `read_only`
-    /// is CUDA's flag for memory that cannot be written; an import is the same either way,
-    /// and the driver refuses memory it cannot import.
+    /// is CUDA's flag for memory that cannot be written, which Vulkan's import does not have:
+    /// such memory is refused with [`Error::Unsupported`] before anything is tried. (Tried
+    /// on the NVIDIA driver, 615.78 on 2026-11-30, the import of a read-only file mapping
+    /// failed as "out of device memory", and after the mapping was unmapped every later
+    /// allocation of the process on that device failed the same way.)
     ///
     /// # Safety
     ///
@@ -213,7 +217,14 @@ impl HostRegistration {
         len: usize,
         read_only: bool,
     ) -> Result<Self> {
-        let _ = (device, read_only);
+        if read_only {
+            return Err(Error::Unsupported {
+                device: device.info().name.clone(),
+                reason: "memory mapped without write access cannot be locked: \
+                         VK_EXT_external_memory_host has no read-only import"
+                    .into(),
+            });
+        }
         // SAFETY: the caller's guarantee.
         let imports = unsafe { Imports::new(ptr.cast_mut(), len, None)? };
         Ok(Self { _imports: imports })
