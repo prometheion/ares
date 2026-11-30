@@ -107,9 +107,13 @@ pub struct Report {
     /// When the check began, UTC, `2026-11-30T09:15:00Z`.
     pub started: String,
     pub seconds: f64,
-    /// `passed`, `failed` or `incomplete` (nothing failed, but the
-    /// correctness run could not run).
+    /// `passed`, `failed`, `incomplete` (nothing failed, but no placement of the
+    /// correctness run passed: no model ran against the reference) or `running`
+    /// (the check has not finished, or stopped before it did).
     pub result: &'static str,
+    /// What the check was doing when the file was written: the step it stopped in,
+    /// when it did not finish. `null` once it has.
+    pub step: Option<String>,
     /// What failed, in a line each.
     pub problems: Vec<String>,
     pub ares: Build,
@@ -166,7 +170,7 @@ pub struct Check {
     /// `single`, `tensor` or `layer`.
     pub placement: &'static str,
     /// `passed`, `failed` (a wrong answer), `error` (it did not run to an
-    /// answer) or `skipped`.
+    /// answer) or `skipped`; `running` while its answer waits for the reference.
     pub status: &'static str,
     pub reason: Option<String>,
     pub load_seconds: Option<f64>,
@@ -213,6 +217,35 @@ fn say(line: &str) {
     eprintln!("self-check: {line}");
 }
 
+/// The report as the check goes: written after the machine's first facts and again
+/// before each step, so that a check that ends early (a panic, a driver that crashes, the
+/// OOM killer) leaves the facts and the steps it finished, and the step it was in.
+struct Progress<'a> {
+    out: &'a Path,
+    begun: Instant,
+    report: Report,
+}
+
+impl Progress<'_> {
+    /// Writes the report and its summary as they are now.
+    fn save(&mut self) -> Result<(), String> {
+        self.report.seconds = self.begun.elapsed().as_secs_f64();
+        self.report.problems = verdict(&self.report).1;
+        write(self.out, &self.report)
+    }
+
+    /// Says `step`, and writes the report with it as the step the check is in. A file
+    /// that cannot be written now is said and left: the end writes it once more.
+    fn at(&mut self, step: String) {
+        say(&step);
+        self.report.step = Some(step);
+        if let Err(error) = self.save() {
+            say(&error);
+            tracing::warn!("self-check: {error}");
+        }
+    }
+}
+
 /// Runs the check and writes its files. Returns the report.
 pub async fn run(options: &Options) -> Result<Report, String> {
     let begun = Instant::now();
@@ -222,53 +255,17 @@ pub async fn run(options: &Options) -> Result<Report, String> {
 
     say("the machine");
     let ram = options.ram;
-    let machine = tokio::task::spawn_blocking(move || machine::survey(ram))
+    let host = tokio::task::spawn_blocking(move || machine::host(ram))
         .await
         .map_err(|e| format!("the survey of the machine failed: {e}"))?;
-
-    say("the models");
-    let places = options.places.clone();
-    let found = tokio::task::spawn_blocking(move || found::search(&places))
-        .await
-        .map_err(|e| format!("the search for models failed: {e}"))?;
-    let models: Vec<ModelFound> = Role::ALL
-        .iter()
-        .map(|&role| ModelFound {
-            role,
-            name: role.name(),
-            files: found.of(role).into_iter().cloned().collect(),
-            source: role.source(),
-            download: role.known()[0],
-        })
-        .collect();
-    for model in &models {
-        match model.files.first() {
-            Some(file) => say(&format!("{}: {}", model.name, file.path.display())),
-            None => say(&format!(
-                "{}: not found; it is skipped (download {} from {})",
-                model.name, model.download, model.source
-            )),
-        }
-    }
-
-    let drive = drive_test(options, &found).await;
-
-    let kernels = kernel_checks(options, &machine).await;
-
-    let correctness = correctness(options, &machine, &found).await;
-
-    let mut benchmarks = Vec::new();
-    for role in [Role::Small, Role::Dense, Role::FlashNext] {
-        benchmarks.push(benchmark(options, &plan, &found, role).await);
-    }
-
-    let mut report = Report {
+    let report = Report {
         schema: SCHEMA,
         kind: "ares-self-check",
         mode: options.mode,
         started,
         seconds: 0.0,
-        result: "passed",
+        result: "running",
+        step: Some("the machine: the CUDA driver".into()),
         problems: Vec::new(),
         ares: Build {
             info: crate::BUILD_INFO,
@@ -284,31 +281,78 @@ pub async fn run(options: &Options) -> Result<Report, String> {
             generate: plan.generate,
             runs: plan.runs,
         },
-        machine,
-        drive,
-        models,
-        passed_over: found.passed_over.clone(),
-        kernels,
-        correctness,
-        benchmarks,
+        machine: host,
+        drive: None,
+        models: Vec::new(),
+        passed_over: Vec::new(),
+        kernels: Vec::new(),
+        correctness: Vec::new(),
+        benchmarks: Vec::new(),
     };
-    (report.result, report.problems) = verdict(&report);
-    report.seconds = begun.elapsed().as_secs_f64();
-    write(options, &report)?;
-    Ok(report)
+    let mut progress = Progress { out: &options.out, begun, report };
+    // The first write, before any driver: a place that cannot be written fails now,
+    // not after an hour.
+    progress.save()?;
+    progress.report.machine.cuda = tokio::task::spawn_blocking(machine::cuda)
+        .await
+        .map_err(|e| format!("the survey of the CUDA devices failed: {e}"))?;
+    progress.at("the machine: the Vulkan drivers".into());
+    progress.report.machine.vulkan = tokio::task::spawn_blocking(machine::vulkan)
+        .await
+        .map_err(|e| format!("the survey of the Vulkan devices failed: {e}"))?;
+
+    progress.at("the models".into());
+    let places = options.places.clone();
+    let found = tokio::task::spawn_blocking(move || found::search(&places))
+        .await
+        .map_err(|e| format!("the search for models failed: {e}"))?;
+    progress.report.models = Role::ALL
+        .iter()
+        .map(|&role| ModelFound {
+            role,
+            name: role.name(),
+            files: found.of(role).into_iter().cloned().collect(),
+            source: role.source(),
+            download: role.known()[0],
+        })
+        .collect();
+    progress.report.passed_over = found.passed_over.clone();
+    for model in &progress.report.models {
+        match model.files.first() {
+            Some(file) => say(&format!("{}: {}", model.name, file.path.display())),
+            None => say(&format!(
+                "{}: not found; it is skipped (download {} from {})",
+                model.name, model.download, model.source
+            )),
+        }
+    }
+
+    progress.report.drive = drive_test(options, &found, &mut progress).await;
+
+    kernel_checks(options, &mut progress).await;
+
+    correctness(options, &found, &mut progress).await;
+
+    for role in [Role::Small, Role::Dense, Role::FlashNext] {
+        let run = benchmark(options, &plan, &found, role, &mut progress).await;
+        progress.report.benchmarks.push(run);
+    }
+
+    progress.report.step = None;
+    progress.report.result = verdict(&progress.report).0;
+    progress.save()?;
+    print!("{}", report::summary(&progress.report));
+    say(&format!("wrote {} and {}", options.out.display(), summary_path(&options.out).display()));
+    Ok(progress.report)
 }
 
-/// Writes the JSON file and the summary beside it, and prints the summary.
-fn write(options: &Options, report: &Report) -> Result<(), String> {
+/// Writes the JSON file and the summary beside it.
+fn write(out: &Path, report: &Report) -> Result<(), String> {
     let json = serde_json::to_string_pretty(report).map_err(|e| format!("the report: {e}"))?;
-    std::fs::write(&options.out, json + "\n")
-        .map_err(|e| format!("cannot write {}: {e}", options.out.display()))?;
-    let summary = report::summary(report);
-    let md = summary_path(&options.out);
-    std::fs::write(&md, &summary).map_err(|e| format!("cannot write {}: {e}", md.display()))?;
-    print!("{summary}");
-    say(&format!("wrote {} and {}", options.out.display(), md.display()));
-    Ok(())
+    std::fs::write(out, json + "\n").map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let md = summary_path(out);
+    std::fs::write(&md, report::summary(report))
+        .map_err(|e| format!("cannot write {}: {e}", md.display()))
 }
 
 /// The summary's file beside the JSON file.
@@ -366,8 +410,8 @@ fn verdict(report: &Report) -> (&'static str, Vec<String>) {
             }
         }
     }
-    let ran = report.correctness.iter().any(|c| c.status == "passed")
-        || report.kernels.iter().any(|c| c.status == "passed");
+    // The kernels alone do not make a pass: no model ran on the machine then.
+    let ran = report.correctness.iter().any(|c| c.status == "passed");
     let result = if !problems.is_empty() {
         "failed"
     } else if ran {
@@ -379,97 +423,107 @@ fn verdict(report: &Report) -> (&'static str, Vec<String>) {
 }
 
 /// The drive of the first place, read through the largest model file on it.
-async fn drive_test(options: &Options, found: &Found) -> Option<Drive> {
-    let place = options.places.first()?.clone();
-    let dir = if place.is_dir() { place.clone() } else { place.parent()?.to_owned() };
-    let file = found
-        .candidates
-        .iter()
-        .filter(|c| c.path.parent() == Some(dir.as_path()))
-        .max_by_key(|c| c.bytes)
-        .map(|c| c.path.clone());
+async fn drive_test(
+    options: &Options,
+    found: &Found,
+    progress: &mut Progress<'_>,
+) -> Option<Drive> {
+    let (dir, file) = drive_place(options.places.first()?, &found.candidates);
     let amount = match options.mode {
         Mode::Quick => drive::Amount { sequential: 1 << 30, random: 256 << 20 },
         Mode::Full => drive::Amount { sequential: 4 << 30, random: 1 << 30 },
     };
-    say(&format!("the drive of {}", dir.display()));
+    progress.at(format!("the drive of {}", dir.display()));
     tokio::task::spawn_blocking(move || drive::test(&dir, file.as_deref(), amount)).await.ok()
+}
+
+/// The directory of `place` as an absolute path, and the largest model file in it.
+fn drive_place(place: &Path, candidates: &[Candidate]) -> (PathBuf, Option<PathBuf>) {
+    // A file's directory; a bare file name's parent is "", which is the current one.
+    let parent = if place.is_dir() { place } else { place.parent().unwrap_or(Path::new("")) };
+    let file = candidates
+        .iter()
+        .filter(|c| c.path.parent() == Some(parent))
+        .max_by_key(|c| c.bytes)
+        .map(|c| c.path.clone());
+    let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    (std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()), file)
 }
 
 /// The kernel check on every CUDA device this build runs and every Vulkan device, of
 /// those `--devices` leaves (it names CUDA devices; a Vulkan device that is one of them by
-/// UUID follows it).
-async fn kernel_checks(options: &Options, machine: &Machine) -> Vec<KernelCheck> {
+/// UUID follows it), one device at a time, each named as the step before it runs.
+async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
     let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
-    let cuda: Vec<(u32, String, Option<String>)> = machine
+    let machine = &progress.report.machine;
+    let mut devices: Vec<(&'static str, u32, String, Option<String>)> = machine
         .cuda
         .devices
         .iter()
         .filter(|d| wanted(d.ordinal))
-        .map(|d| (d.ordinal, d.name.clone(), d.refused.clone()))
+        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone()))
         .collect();
-    let vulkan: Vec<(u32, String, Option<String>)> = machine
-        .vulkan
-        .devices
-        .iter()
-        .filter(|d| d.cuda_ordinal.is_none_or(wanted))
-        .map(|d| {
+    devices.extend(
+        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).map(|d| {
             let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
-            (d.ordinal, d.name.clone(), why)
-        })
-        .collect();
-    let run = move || {
-        let mut checks = Vec::new();
-        let blank = |backend, device, name: &str| KernelCheck {
+            let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
+            ("vulkan", d.ordinal, d.name.clone(), why)
+        }),
+    );
+    for (backend, ordinal, name, skipped) in devices {
+        let mut check = KernelCheck {
             backend,
-            device,
-            name: name.to_owned(),
+            device: ordinal,
+            name: name.clone(),
             status: "skipped",
-            reason: None,
+            reason: skipped,
             activations_exact: None,
             types: Vec::new(),
         };
-        for (ordinal, name, refused) in cuda {
-            let mut check = blank("cuda", ordinal, &name);
-            if let Some(why) = refused {
-                check.reason = Some(why);
-            } else {
-                say(&format!("kernels: CUDA device {ordinal} ({name})"));
-                match ares_cuda::Device::open(ordinal, ares_cuda::Wait::Block) {
-                    Ok(device) => kernels::check::<ares_gpu::Cuda>(&device, &mut check),
-                    Err(error) => {
-                        check.status = "error";
-                        check.reason = Some(format!("the device does not open: {error}"));
-                    }
-                }
-            }
-            checks.push(check);
+        if check.reason.is_none() {
+            progress.at(format!("kernels: {backend} device {ordinal} ({name})"));
+            let run = move || {
+                kernel_check(&mut check);
+                check
+            };
+            check = match tokio::task::spawn_blocking(run).await {
+                Ok(check) => check,
+                Err(error) => KernelCheck {
+                    backend,
+                    device: ordinal,
+                    name,
+                    status: "error",
+                    reason: Some(format!("the check stopped: {error}")),
+                    activations_exact: None,
+                    types: Vec::new(),
+                },
+            };
         }
-        for (ordinal, name, unusable) in vulkan {
-            let mut check = blank("vulkan", ordinal, &name);
-            if let Some(why) = unusable {
-                check.reason = Some(format!("the engine's kernels do not run here: {why}"));
-            } else {
-                say(&format!("kernels: Vulkan device {ordinal} ({name})"));
-                match ares_vulkan::Device::open(ordinal) {
-                    Ok(device) => {
-                        kernels::check::<ares_gpu::Vulkan>(&device, &mut check);
-                        // A Vulkan device is never destroyed: the NVIDIA driver crashes
-                        // when one is while its compiler threads still work, and the
-                        // process ends with `_exit` (see `main.rs`).
-                        std::mem::forget(device);
-                    }
-                    Err(error) => {
-                        check.status = "error";
-                        check.reason = Some(format!("the device does not open: {error}"));
-                    }
-                }
-            }
-            checks.push(check);
-        }
-        checks
+        progress.report.kernels.push(check);
+    }
+}
+
+/// Opens the device of `check` on its backend and runs the kernel check there.
+fn kernel_check(check: &mut KernelCheck) {
+    let ordinal = check.device;
+    let opened = match check.backend {
+        "cuda" => ares_cuda::Device::open(ordinal, ares_cuda::Wait::Block)
+            .map(|device| kernels::check::<ares_gpu::Cuda>(&device, check))
+            .map_err(|e| e.to_string()),
+        _ => ares_vulkan::Device::open(ordinal)
+            .map(|device| {
+                kernels::check::<ares_gpu::Vulkan>(&device, check);
+                // A Vulkan device is never destroyed: the NVIDIA driver crashes when one
+                // is while its compiler threads still work, and the process ends with
+                // `_exit` (see `main.rs`).
+                std::mem::forget(device);
+            })
+            .map_err(|e| e.to_string()),
     };
-    tokio::task::spawn_blocking(run).await.unwrap_or_default()
+    if let Err(error) = opened {
+        check.status = "error";
+        check.reason = Some(format!("the device does not open: {error}"));
+    }
 }
 
 /// The options of a model as the check loads it.
@@ -523,7 +577,9 @@ fn split_name(split: SplitKind) -> &'static str {
     }
 }
 
-async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec<Check> {
+/// The correctness run, each placement written into the report as it ends.
+async fn correctness(options: &Options, found: &Found, progress: &mut Progress<'_>) {
+    let machine = &progress.report.machine;
     let mut checks = Vec::new();
     let skipped = |backend, devices, reason: String| Check {
         backend,
@@ -559,8 +615,10 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
                 Role::Small.source()
             ),
         ));
-        return checks;
+        progress.report.correctness = checks;
+        return;
     };
+    progress.report.correctness = checks;
 
     // Every placement answers first; the reference reads the answers after,
     // when no model holds the devices.
@@ -582,10 +640,10 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
         if let Err(why) = on_backend(&mut model, backend) {
             check.status = "skipped";
             check.reason = Some(why);
-            checks.push(check);
+            progress.report.correctness.push(check);
             continue;
         }
-        say(&format!(
+        progress.at(format!(
             "correctness: the 0.8B on {backend} devices {devices:?}, {} placement",
             split_name(split)
         ));
@@ -595,13 +653,17 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
                 let reply = correct::ask(&served.client, &served.id).await;
                 served.close().await;
                 match reply {
-                    Ok(reply) => answered.push((checks.len(), reply)),
+                    // Answered: judged below, against the reference.
+                    Ok(reply) => {
+                        check.status = "running";
+                        answered.push((progress.report.correctness.len(), reply));
+                    }
                     Err(error) => check.reason = Some(error),
                 }
             }
             Err(error) => check.reason = Some(format!("the load failed: {error}")),
         }
-        checks.push(check);
+        progress.report.correctness.push(check);
     }
 
     // The reference's rows for each distinct answer: the placements mostly answer alike.
@@ -611,7 +673,7 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
         let rows = match references.iter().find(|(tokens, _)| *tokens == reply.tokens) {
             Some((_, rows)) => rows.clone(),
             None => {
-                say("correctness: the CPU reference reads the answer");
+                progress.at("correctness: the CPU reference reads the answer".into());
                 let (path, given) = (small.clone(), reply.clone());
                 let rows = tokio::task::spawn_blocking(move || correct::reference(&path, &given))
                     .await
@@ -620,7 +682,7 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
                 rows
             }
         };
-        let check = &mut checks[index];
+        let check = &mut progress.report.correctness[index];
         match rows {
             Ok(rows) => {
                 let judged = correct::judge(&rows, &reply);
@@ -628,10 +690,12 @@ async fn correctness(options: &Options, machine: &Machine, found: &Found) -> Vec
                 check.reason = judged.failure.clone();
                 check.judged = Some(judged);
             }
-            Err(error) => check.reason = Some(format!("the CPU reference failed: {error}")),
+            Err(error) => {
+                check.status = "error";
+                check.reason = Some(format!("the CPU reference failed: {error}"));
+            }
         }
     }
-    checks
 }
 
 /// Whether a model file carries an MTP block.
@@ -643,7 +707,13 @@ fn has_mtp(file: &Path) -> bool {
     })
 }
 
-async fn benchmark(options: &Options, plan: &Plan, found: &Found, role: Role) -> ModelRun {
+async fn benchmark(
+    options: &Options,
+    plan: &Plan,
+    found: &Found,
+    role: Role,
+    progress: &mut Progress<'_>,
+) -> ModelRun {
     let mut run = ModelRun {
         role,
         name: role.name(),
@@ -670,7 +740,7 @@ async fn benchmark(options: &Options, plan: &Plan, found: &Found, role: Role) ->
     run.drafter_file = drafter.as_ref().map(|p| p.display().to_string());
     let mut served = None;
     for candidate in candidates {
-        say(&format!("{}: loading {}", role.name(), candidate.path.display()));
+        progress.at(format!("{}: loading {}", role.name(), candidate.path.display()));
         let mut model = model_options(&candidate.path, options, plan.context);
         if let Some(file) = &drafter {
             model.load.drafters = Some(vec![Drafter::File(file.clone())]);
@@ -699,6 +769,10 @@ async fn benchmark(options: &Options, plan: &Plan, found: &Found, role: Role) ->
     run.vram = served.vram.iter().map(|&(ordinal, bytes)| DeviceBytes { ordinal, bytes }).collect();
     let has_drafter = drafter.is_some() || (role == Role::Dense && has_mtp(&file));
     let name = role.name();
+    progress.report.step = Some(format!("{name}: the scenarios"));
+    if let Err(error) = progress.save() {
+        say(&error);
+    }
     run.scenarios = bench::run(&served.client, &served.id, plan, has_drafter, &|what: &str| {
         say(&format!("{name}: {what}"))
     })
@@ -776,5 +850,121 @@ mod tests {
         let mut model = ModelOptions::default();
         assert!(on_backend(&mut model, "cuda").is_ok());
         assert!(on_backend(&mut model, "vulkan").unwrap_err().contains("CUDA only"));
+    }
+
+    fn blank_report() -> Report {
+        Report {
+            schema: SCHEMA,
+            kind: "ares-self-check",
+            mode: Mode::Quick,
+            started: utc(SystemTime::UNIX_EPOCH),
+            seconds: 0.0,
+            result: "running",
+            step: None,
+            problems: Vec::new(),
+            ares: Build {
+                info: "ares 0.1.0 (unknown, 2026-11-30)",
+                version: "0.1.0",
+                commit: None,
+            },
+            settings: Settings {
+                ram_bytes: None,
+                vram: None,
+                devices: None,
+                places: Vec::new(),
+                context: 16384,
+                generate: 128,
+                runs: 1,
+            },
+            machine: machine::host(None),
+            drive: None,
+            models: Vec::new(),
+            passed_over: Vec::new(),
+            kernels: Vec::new(),
+            correctness: Vec::new(),
+            benchmarks: Vec::new(),
+        }
+    }
+
+    fn kernel(status: &'static str) -> KernelCheck {
+        KernelCheck {
+            backend: "vulkan",
+            device: 0,
+            name: "a card".into(),
+            status,
+            reason: None,
+            activations_exact: Some(true),
+            types: Vec::new(),
+        }
+    }
+
+    fn placement(status: &'static str) -> Check {
+        Check {
+            backend: "cuda",
+            devices: vec![0],
+            placement: "single",
+            status,
+            reason: None,
+            load_seconds: None,
+            judged: None,
+        }
+    }
+
+    #[test]
+    fn a_report_passes_only_when_a_model_ran_against_the_reference() {
+        // Nothing ran: incomplete.
+        let mut report = blank_report();
+        assert_eq!(verdict(&report).0, "incomplete");
+        // The kernels alone, as on a machine with Vulkan devices only: still incomplete,
+        // and the summary says what was checked.
+        report.kernels.push(kernel("passed"));
+        report.correctness.push(placement("skipped"));
+        assert_eq!(verdict(&report).0, "incomplete");
+        report.result = "incomplete";
+        let summary = report::summary(&report);
+        assert!(summary.contains("**Incomplete:** no model ran against the CPU reference"));
+        // A placement that passed: passed.
+        report.correctness.push(placement("passed"));
+        assert_eq!(verdict(&report), ("passed", Vec::new()));
+        // Anything failed: failed, whatever passed.
+        report.kernels.push(kernel("failed"));
+        let (result, problems) = verdict(&report);
+        assert_eq!(result, "failed");
+        assert!(problems[0].starts_with("kernels on vulkan device 0 (a card): failed"));
+    }
+
+    #[test]
+    fn a_report_written_on_the_way_names_its_step() {
+        let mut report = blank_report();
+        report.step = Some("kernels: vulkan device 0 (a card)".into());
+        let summary = report::summary(&report);
+        assert!(summary.starts_with("### Ares self-check (quick): running"), "{summary}");
+        assert!(summary.contains("It was at: kernels: vulkan device 0 (a card)."), "{summary}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["result"], "running");
+        assert_eq!(json["machine"]["cuda"]["error"], machine::NOT_ASKED);
+    }
+
+    #[test]
+    fn the_drive_of_a_place_is_its_directory_made_absolute() {
+        let candidate = |path: &str, bytes| Candidate {
+            role: Role::Small,
+            path: PathBuf::from(path),
+            bytes,
+            file_type: None,
+            known: false,
+        };
+        let here = std::fs::canonicalize(".").unwrap();
+        // A file named alone lies in the current directory.
+        let found = [candidate("m.gguf", 5), candidate("/elsewhere/n.gguf", 9)];
+        let (dir, file) = drive_place(Path::new("m.gguf"), &found);
+        assert_eq!((dir, file), (here.clone(), Some(PathBuf::from("m.gguf"))));
+        // A directory: the largest model file in it.
+        let found = [candidate("./a.gguf", 1), candidate("./b.gguf", 3)];
+        let (dir, file) = drive_place(Path::new("."), &found);
+        assert_eq!((dir, file), (here, Some(PathBuf::from("./b.gguf"))));
+        // A place that is not there keeps its name, and has no file to read.
+        let (dir, file) = drive_place(Path::new("/no/such/dir/m.gguf"), &[]);
+        assert_eq!((dir, file), (PathBuf::from("/no/such/dir"), None));
     }
 }

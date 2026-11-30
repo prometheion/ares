@@ -472,11 +472,14 @@ pub fn parse_with(
                 if check_places.is_some() {
                     return Err(CliError::Repeated(flag));
                 }
+                // The shell expands `~` only at the start of the word, so a later
+                // item of the list keeps it: it is expanded here.
+                let home = environment("HOME").map(PathBuf::from);
                 let places: Vec<PathBuf> = value
                     .split(',')
                     .map(str::trim)
                     .filter(|place| !place.is_empty())
-                    .map(PathBuf::from)
+                    .map(|place| home_expanded(place, home.as_deref()))
                     .collect();
                 if places.is_empty() {
                     let expected = "directories or model files separated by commas";
@@ -489,10 +492,15 @@ pub fn parse_with(
                 if check_out.is_some() {
                     return Err(CliError::Repeated(flag));
                 }
-                if value.trim().is_empty() {
-                    return Err(CliError::InvalidValue { flag, value, expected: "a file" });
+                // The summary and the log go beside it with `.md` and `.log`: a name
+                // of another kind would be overwritten by one of them.
+                let out = PathBuf::from(&value);
+                if out.extension().is_none_or(|e| e != "json")
+                    || out.file_stem().is_none_or(|s| s.is_empty())
+                {
+                    return Err(CliError::InvalidValue { flag, value, expected: "a .json file" });
                 }
-                check_out = Some(PathBuf::from(value));
+                check_out = Some(out);
                 continue;
             }
             _ => {}
@@ -587,6 +595,15 @@ pub fn parse_with(
             vram: vram_given,
             devices: model.load.devices,
         };
+        let summary = ares_server::selfcheck::summary_path(&check.out);
+        if let Some(file) = &log.file
+            && (*file == check.out || *file == summary)
+        {
+            return Err(CliError::Conflict {
+                flags: ["--log-file", "--self-check-out"],
+                reason: "the log would overwrite the report or its summary".into(),
+            });
+        }
         return Ok(Command::SelfCheck(Box::new(SelfCheck { check, vram, log })));
     }
     let named = !model.load.model.as_os_str().is_empty();
@@ -601,6 +618,16 @@ pub fn parse_with(
     let timeout = std::time::Duration::from_secs(timeout);
     let options = Options { host, port, timeout, log, access, presets, vram, model, given };
     Ok(Command::Run(Box::new(options)))
+}
+
+/// `place` with a leading `~` (alone or before `/`) as `home`, as a shell would
+/// have written it at the start of a word; the rest as written.
+fn home_expanded(place: &str, home: Option<&std::path::Path>) -> PathBuf {
+    match (place.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_owned(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
+        _ => PathBuf::from(place),
+    }
 }
 
 fn only_with_self_check(flag: &'static str) -> CliError {
@@ -1415,6 +1442,18 @@ mod tests {
         assert_eq!(check.check.places, [PathBuf::from(".")]);
         let out = check.check.out.to_string_lossy().into_owned();
         assert!(out.starts_with("ares-self-check-") && out.ends_with(".json"), "{out}");
+        // `~` in every item of the list, which the shell expands in the first only.
+        let check = self_check(
+            &["--self-check", "quick", "--self-check-models", "/home/u/a,~/b, ~,x~/c,~u/d"],
+            &[("HOME", "/home/u")],
+        );
+        assert_eq!(
+            check.check.places,
+            ["/home/u/a", "/home/u/b", "/home/u", "x~/c", "~u/d"].map(PathBuf::from)
+        );
+        // Without a home it stays as written.
+        let check = self_check(&["--self-check", "quick", "--self-check-models", "~/b"], &[]);
+        assert_eq!(check.check.places, [PathBuf::from("~/b")]);
     }
 
     #[test]
@@ -1450,6 +1489,30 @@ mod tests {
             refused(&["--self-check", "quick", "--self-check-models", " , "], &[])
                 .contains("is not directories or model files")
         );
+        // The report is a .json file: its summary and its log go beside it as .md and .log.
+        for out in ["r.md", "r.log", "r", "dir/", ".json", "  "] {
+            assert!(
+                refused(&["--self-check", "quick", "--self-check-out", out], &[])
+                    .ends_with("is not a .json file"),
+                "{out}"
+            );
+        }
+        assert!(
+            self_check(&["--self-check", "quick", "--self-check-out", "d/r.json"], &[])
+                .check
+                .out
+                .ends_with("r.json")
+        );
+        for log in ["r.json", "r.md"] {
+            assert!(
+                refused(
+                    &["--self-check", "quick", "--self-check-out", "r.json", "--log-file", log],
+                    &[]
+                )
+                .contains("the log would overwrite the report or its summary"),
+                "{log}"
+            );
+        }
         // It is an option of the command line: no variable, no key of a file.
         let check = self_check(&["--self-check", "quick"], &[("ARES_SELF_CHECK", "full")]);
         assert_eq!(check.check.mode, ares_server::selfcheck::Mode::Quick);

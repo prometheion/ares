@@ -2,7 +2,10 @@
 //!
 //! - **decode**: a chat request whose prompt holds a document of about the
 //!   given size and asks for an essay; tokens per second after the first, with
-//!   the model's drafters and without them (`"draft": false`).
+//!   the model's drafters and without them (`"draft": false`). Each run of each
+//!   size asks for an essay on a subject of its own: the n-gram drafter keeps
+//!   every token the engine has read or written, so a reply asked for twice
+//!   would be drafted from the first and timed as a replay.
 //! - **prefill**: a completion of a document of the given size, kept out of
 //!   the prompt cache; prompt tokens per second.
 //! - **agent turn**: the second round of a conversation (#90): a system prompt
@@ -23,9 +26,23 @@ use serde_json::{Value, json};
 use super::client::Client;
 use super::text;
 
-/// What a decode request asks for after its document.
-const ESSAY: &str = "Write a long and detailed essay on how suspension bridges are designed, \
-                     built and maintained.";
+/// What the decode requests ask for after their document, one subject for each
+/// run of each size: no reply is asked for twice in one engine, whose n-gram
+/// drafter would otherwise find it in its text whole. The run with drafts and the
+/// run without of one size and number ask the same, so their tokens compare.
+const ESSAYS: [&str; 6] = [
+    "Write a long and detailed essay on how suspension bridges are designed, built and \
+     maintained.",
+    "Write a long and detailed essay on how lighthouses were built and kept running before \
+     electricity.",
+    "Write a long and detailed essay on how canals and their locks are planned, dug and kept \
+     in repair.",
+    "Write a long and detailed essay on how a city gathers, cleans and delivers its drinking \
+     water.",
+    "Write a long and detailed essay on how railway tunnels are surveyed, bored and lined.",
+    "Write a long and detailed essay on how windmills were used to grind grain and drain \
+     land.",
+];
 /// The first and second question of an agent turn.
 const FIRST_QUESTION: &str = "Summarize the first section of the notes in two sentences.";
 const SECOND_QUESTION: &str = "List three materials the notes mention, one on each line.";
@@ -80,6 +97,18 @@ impl Plan {
 
     fn runs_of(&self, size: u32) -> u32 {
         if size > Self::LONG { 1 } else { self.runs }
+    }
+
+    /// The essay subject of each decode size: the index in [`ESSAYS`] of its first run.
+    fn essays(&self) -> Vec<usize> {
+        self.decode
+            .iter()
+            .scan(0usize, |next, &size| {
+                let first = *next;
+                *next += self.runs_of(size) as usize;
+                Some(first)
+            })
+            .collect()
     }
 
     /// The most tokens of text one scenario takes.
@@ -278,7 +307,7 @@ pub(crate) async fn run(
         return vec![failed];
     }
 
-    for &size in &plan.decode {
+    for (&size, first_essay) in plan.decode.iter().zip(plan.essays()) {
         for drafts in [true, false] {
             let mut scenario = Scenario::new("decode", size, Some(drafts));
             if drafts && !drafter {
@@ -292,11 +321,12 @@ pub(crate) async fn run(
             ));
             let result: Result<(), String> = async {
                 let document = texts.text(1, size.saturating_sub(DECODE_OVERHEAD)).await?;
-                let content = format!("{document}\n\n{ESSAY}");
-                let mut body =
-                    chat(id, json!([{ "role": "user", "content": content }]), plan.generate);
-                body["draft"] = json!(drafts);
-                for _ in 0..plan.runs_of(size) {
+                for run in 0..plan.runs_of(size) as usize {
+                    let essay = ESSAYS[first_essay + run];
+                    let content = format!("{document}\n\n{essay}");
+                    let mut body =
+                        chat(id, json!([{ "role": "user", "content": content }]), plan.generate);
+                    body["draft"] = json!(drafts);
                     let (measure, _) = measure(client, "/v1/chat/completions", &body).await?;
                     scenario.runs.push(measure);
                 }
@@ -417,5 +447,21 @@ mod tests {
         for plan in [Plan::quick(), Plan::full()] {
             assert!(plan.context >= plan.largest() + plan.generate + DECODE_OVERHEAD);
         }
+    }
+
+    #[test]
+    fn no_decode_request_asks_for_an_essay_another_asked_for() {
+        // Full mode: three runs at 1k, one at 32k, each with a subject of its own.
+        assert_eq!(Plan::full().essays(), vec![0, 3]);
+        assert_eq!(Plan::quick().essays(), vec![0]);
+        for plan in [Plan::quick(), Plan::full()] {
+            let asked: usize = plan.decode.iter().map(|&s| plan.runs_of(s) as usize).sum();
+            assert!(asked <= ESSAYS.len(), "{asked} essays asked for");
+        }
+        let distinct: std::collections::HashSet<&str> = ESSAYS.iter().copied().collect();
+        assert_eq!(distinct.len(), ESSAYS.len());
+        // Each fits the room a decode prompt leaves besides its document, at about four
+        // characters a token.
+        assert!(ESSAYS.iter().all(|e| e.len() / 4 + 16 <= DECODE_OVERHEAD as usize));
     }
 }

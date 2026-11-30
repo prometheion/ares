@@ -26,7 +26,7 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> ExitCode {
     // Only the variables of Ares' own options are read (`ARES_CONTEXT`), never
-    // a name without the prefix.
+    // a name without the prefix, but `HOME` for a `~` in `--self-check-models`.
     let environment = |name: &str| std::env::var_os(name);
     let options = match cli::parse_with(std::env::args_os().skip(1), &environment) {
         Ok(cli::Command::Run(options)) => *options,

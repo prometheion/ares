@@ -12,7 +12,9 @@
 //!   activations with outliers, one row and eight: the result must be the exact weights
 //!   (`ares_quant::dequantize`) times the dequantized activations up to the rounding of f32
 //!   sums (5e-5 of the sum of magnitudes), and within 3 % of a sum's size of the product
-//!   with the unquantized activations.
+//!   with the unquantized activations. An output that is not a finite number (NaN or
+//!   infinity, what a broken f16 or integer-dot path of a driver tends to write) fails the
+//!   type whatever the bounds say.
 
 use ares_core::GgmlType;
 use ares_gpu::{DeviceBuffer as _, Gpu, Kernels as _, Stream as _};
@@ -75,7 +77,22 @@ pub struct TypeCheck {
     pub tight: f64,
     /// The worst difference from the unquantized product, relative to a sum's size.
     pub loose: f64,
+    /// Outputs that were NaN or infinite; `tight` and `loose` are of the others.
+    pub non_finite: usize,
     pub passed: bool,
+}
+
+impl TypeCheck {
+    /// Whether outputs that lie `tight` and `loose` from the CPU's, `non_finite` of them
+    /// not numbers, pass. A bound that is itself not a number fails.
+    fn passes(tight: f64, loose: f64, non_finite: usize) -> bool {
+        non_finite == 0 && tight < TIGHT && loose < LOOSE
+    }
+}
+
+/// The larger of two deviations, where NaN is the largest (`f64::max` would drop it).
+pub(super) fn worse(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
 }
 
 /// A small deterministic generator, so that every machine checks the same data.
@@ -126,7 +143,8 @@ fn gpu<T>(result: ares_gpu::Result<T>) -> Result<T, String> {
 }
 
 /// How far `have` (n_batch rows of n_out outputs) lies from the emulation and from the
-/// unquantized product: `(tight, loose)`.
+/// unquantized product: `(tight, loose, non_finite)`, the first two over the outputs that
+/// are finite numbers, the third the count of those that are not.
 fn deviation(
     ty: GgmlType,
     w: &[u8],
@@ -134,11 +152,11 @@ fn deviation(
     n_in: usize,
     n_out: usize,
     have: &[f32],
-) -> Result<(f64, f64), String> {
+) -> Result<(f64, f64, usize), String> {
     let mut weights = vec![0f32; n_in * n_out];
     ares_quant::dequantize(ty, w, &mut weights).map_err(|e| e.to_string())?;
     let n_batch = x.len() / n_in;
-    let (mut tight, mut err2, mut scale2) = (0f64, 0f64, 0f64);
+    let (mut tight, mut err2, mut scale2, mut non_finite) = (0f64, 0f64, 0f64, 0usize);
     for b in 0..n_batch {
         let xb = &x[b * n_in..][..n_in];
         let groups: Vec<act::Group> = act::groups(xb).collect();
@@ -155,20 +173,31 @@ fn deviation(
                 squares += (w * f64::from(xb[k])).powi(2);
             }
             let h = f64::from(have[b * n_out + r]);
-            tight = tight.max((h - emulated).abs() / magnitude.max(1e-30));
+            if !h.is_finite() {
+                non_finite += 1;
+                continue;
+            }
+            tight = worse(tight, (h - emulated).abs() / magnitude.max(1e-30));
             err2 += (h - exact).powi(2);
             scale2 += squares;
         }
     }
-    Ok((tight, (err2 / scale2.max(1e-30)).sqrt()))
+    Ok((tight, (err2 / scale2.max(1e-30)).sqrt(), non_finite))
 }
 
 /// Runs the check on `device`.
 pub fn check<B: Gpu>(device: &B::Device, check: &mut KernelCheck) {
     match run::<B>(device, check) {
         Ok(()) => {
-            let failed: Vec<&str> =
-                check.types.iter().filter(|t| !t.passed).map(|t| t.ty.as_str()).collect();
+            let failed: Vec<String> = check
+                .types
+                .iter()
+                .filter(|t| !t.passed)
+                .map(|t| match t.non_finite {
+                    0 => t.ty.clone(),
+                    n => format!("{} ({n} outputs not a number)", t.ty),
+                })
+                .collect();
             if check.activations_exact == Some(false) {
                 check.status = "failed";
                 check.reason = Some("the quantized activations differ from the CPU's".into());
@@ -232,7 +261,7 @@ fn run<B: Gpu>(device: &B::Device, check: &mut KernelCheck) -> Result<(), String
             continue;
         }
         let block = ty.block_values() as usize;
-        let mut worst = (0f64, 0f64);
+        let (mut worst, mut non_finite) = ((0f64, 0f64), 0usize);
         // One row and eight, over rows that do not fill a thread block.
         for (n_in, n_out, n_batch) in [(block * 16, 67usize, 1usize), (block * 8, 37, 8)] {
             let w = random_blocks(&mut rng, ty, scales, n_in / block * n_out);
@@ -270,14 +299,16 @@ fn run<B: Gpu>(device: &B::Device, check: &mut KernelCheck) -> Result<(), String
             gpu(dy.read(0, &mut out))?;
             let have: Vec<f32> =
                 out.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            let (tight, loose) = deviation(ty, &w, &x, n_in, n_out, &have)?;
-            worst = (worst.0.max(tight), worst.1.max(loose));
+            let (tight, loose, bad) = deviation(ty, &w, &x, n_in, n_out, &have)?;
+            worst = (worse(worst.0, tight), worse(worst.1, loose));
+            non_finite += bad;
         }
         check.types.push(TypeCheck {
             ty: ty.name().to_owned(),
             tight: worst.0,
             loose: worst.1,
-            passed: worst.0 < TIGHT && worst.1 < LOOSE,
+            non_finite,
+            passed: TypeCheck::passes(worst.0, worst.1, non_finite),
         });
     }
     Ok(())
@@ -309,13 +340,30 @@ mod tests {
                 })
             })
             .collect();
-        let (tight, loose) = deviation(ty, &w, &x, n_in, n_out, &have).unwrap();
-        assert!(tight < TIGHT && loose < LOOSE, "{tight} {loose}");
+        let (tight, loose, bad) = deviation(ty, &w, &x, n_in, n_out, &have).unwrap();
+        assert!(TypeCheck::passes(tight, loose, bad), "{tight} {loose} {bad}");
         // One output off by a tenth of its size.
         let mut wrong = have.clone();
         wrong[3] *= 1.1;
-        let (tight, _) = deviation(ty, &w, &x, n_in, n_out, &wrong).unwrap();
-        assert!(tight > TIGHT, "{tight}");
+        let (tight, loose, bad) = deviation(ty, &w, &x, n_in, n_out, &wrong).unwrap();
+        assert!(tight > TIGHT && !TypeCheck::passes(tight, loose, bad), "{tight}");
+        // Outputs that are no numbers fail: one, or all of them, NaN or infinite.
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut one = have.clone();
+            one[5] = value;
+            let (tight, loose, bad) = deviation(ty, &w, &x, n_in, n_out, &one).unwrap();
+            assert_eq!(bad, 1);
+            assert!(!TypeCheck::passes(tight, loose, bad), "{value}");
+            let all = vec![value; have.len()];
+            let (tight, loose, bad) = deviation(ty, &w, &x, n_in, n_out, &all).unwrap();
+            assert_eq!(bad, all.len());
+            assert!(!TypeCheck::passes(tight, loose, bad), "{value}");
+        }
+        // A bound that is not a number fails, and the worst of two keeps it.
+        assert!(!TypeCheck::passes(f64::NAN, 0.0, 0));
+        assert!(!TypeCheck::passes(0.0, f64::NAN, 0));
+        assert!(worse(0.0, f64::NAN).is_nan() && worse(f64::NAN, 1.0).is_nan());
+        assert_eq!(worse(1e-6, 2e-6), 2e-6);
     }
 
     #[test]

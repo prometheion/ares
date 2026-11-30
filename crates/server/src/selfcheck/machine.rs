@@ -159,11 +159,28 @@ pub struct VulkanDevice {
     pub sampler_unsupported: Option<String>,
 }
 
-/// Reads what the machine is. `ram_limit` is `--ram`.
-pub fn survey(ram_limit: Option<u64>) -> Machine {
-    let cuda = cuda();
-    let vulkan = vulkan();
-    Machine { os: os(), cpu: cpu(), ram: ram(ram_limit), cuda, vulkan }
+/// What `machine.cuda.error` and `machine.vulkan.error` say until their drivers are asked.
+pub const NOT_ASKED: &str = "the check had not asked this driver yet";
+
+/// The machine without its GPUs: what no driver is asked for (the OS, the CPU and the
+/// RAM, `ram_limit` being `--ram`), so that a report holds it before a driver is loaded
+/// that may crash the process. [`cuda`] and [`vulkan`] fill in the rest.
+pub fn host(ram_limit: Option<u64>) -> Machine {
+    Machine {
+        os: os(),
+        cpu: cpu(),
+        ram: ram(ram_limit),
+        cuda: Cuda {
+            driver_api: None,
+            kernel_module: None,
+            library: None,
+            error: Some(NOT_ASKED.into()),
+            devices: Vec::new(),
+            links: Vec::new(),
+            built_classes: Vec::new(),
+        },
+        vulkan: Vulkan { error: Some(NOT_ASKED.into()), devices: Vec::new() },
+    }
 }
 
 fn read(path: &str) -> Option<String> {
@@ -262,7 +279,8 @@ fn pcie(pci: &str) -> Option<PcieLink> {
     })
 }
 
-fn cuda() -> Cuda {
+/// The CUDA driver and its devices.
+pub fn cuda() -> Cuda {
     let library = std::env::var_os(ares_cuda::LIBRARY_ENV).map(|p| p.to_string_lossy().into());
     let mut cuda = Cuda {
         driver_api: None,
@@ -347,7 +365,8 @@ fn driver_version(vendor: u32, version: u32) -> String {
     }
 }
 
-fn vulkan() -> Vulkan {
+/// The Vulkan devices, by the loader and their drivers.
+pub fn vulkan() -> Vulkan {
     let devices = match ares_vulkan::devices() {
         Ok(devices) => devices,
         Err(error) => return Vulkan { error: Some(error.to_string()), devices: Vec::new() },

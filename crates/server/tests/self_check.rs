@@ -48,6 +48,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert_eq!(report["kind"], "ares-self-check");
     assert_eq!(report["mode"], "quick");
     assert_eq!(report["result"], "incomplete");
+    assert!(report["step"].is_null(), "{}", report["step"]);
     assert_eq!(report["settings"]["ram_bytes"], 4u64 << 30);
     assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
     assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
@@ -69,6 +70,28 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert_eq!(summary, stdout);
     assert!(summary.contains("| CUDA | not available: "), "{summary}");
     assert!(Path::new(&out.with_extension("log")).is_file());
+}
+
+#[test]
+fn a_report_that_cannot_be_written_fails_before_the_check_runs() {
+    let dir = common::scratch("self-check-unwritable");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("missing").join("report.json");
+    let output = self_check(&[
+        "--self-check",
+        "quick",
+        "--self-check-models",
+        dir.to_str().unwrap(),
+        "--self-check-out",
+        out.to_str().unwrap(),
+        "--log-file",
+        dir.join("check.log").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("error: cannot write {}", out.display())), "{stderr}");
+    // It stopped at its first write, before it asked a driver or looked for models.
+    assert!(!stderr.contains("self-check: the models"), "{stderr}");
 }
 
 #[test]

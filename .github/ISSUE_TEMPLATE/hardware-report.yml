@@ -48,8 +48,9 @@ body:
     id: summary
     attributes:
       label: Summary
-      description: Paste the summary the check printed (the .md file beside the report).
-      render: markdown
+      description: >-
+        Paste the summary the check printed (the .md file beside the report). It is Markdown,
+        and shows as tables once posted.
     validations:
       required: true
   - type: textarea

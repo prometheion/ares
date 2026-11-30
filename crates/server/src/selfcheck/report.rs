@@ -36,6 +36,21 @@ pub(super) fn summary(report: &Report) -> String {
         "`{}` · {} · {:.0} s · report schema {}\n",
         report.ares.info, report.started, report.seconds, report.schema
     );
+    if let Some(step) = &report.step {
+        let _ = writeln!(
+            s,
+            "**The check did not finish.** It was at: {step}. What follows is what it had \
+             found until then.\n"
+        );
+    } else if report.result == "incomplete" {
+        let kernels = report.kernels.iter().filter(|k| k.status == "passed").count();
+        let _ = writeln!(
+            s,
+            "**Incomplete:** no model ran against the CPU reference (see the correctness \
+             table), so only the machine and the kernels were checked ({kernels} devices' \
+             kernels passed).\n"
+        );
+    }
     for problem in &report.problems {
         let _ = writeln!(s, "- **Problem:** {problem}");
     }
@@ -171,10 +186,16 @@ pub(super) fn summary(report: &Report) -> String {
             let types = if k.types.is_empty() {
                 String::new()
             } else {
+                let non_finite: usize = k.types.iter().map(|t| t.non_finite).sum();
                 format!(
-                    "{passed}/{} passed, worst {:.1e} of the emulation",
+                    "{passed}/{} passed, worst {:.1e} of the emulation{}",
                     k.types.len(),
-                    k.types.iter().map(|t| t.tight).fold(0.0, f64::max)
+                    k.types.iter().map(|t| t.tight).fold(0.0, super::kernels::worse),
+                    if non_finite > 0 {
+                        format!(", {non_finite} outputs not a number")
+                    } else {
+                        String::new()
+                    }
                 )
             };
             let _ = writeln!(

@@ -6,8 +6,8 @@
 //! model, and it repeats no passage, so that neither the prompt cache nor the
 //! n-gram drafter finds more in it than in a real document. How fast a step
 //! runs does not depend on what the text says; how often drafts are accepted
-//! does, which is why the scenarios ask for an essay on a fixed subject rather
-//! than a continuation of this text.
+//! does, which is why the scenarios ask for essays on fixed subjects, a new one
+//! for each request, rather than a continuation of this text.
 
 /// A xorshift generator: the same seed gives the same text.
 struct Draw(u64);

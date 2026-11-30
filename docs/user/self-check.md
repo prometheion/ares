@@ -20,8 +20,8 @@ ares --self-check quick --self-check-models ~/models
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--self-check <quick\|full>` | Run the check. `quick` takes a few minutes; `full` adds contexts and prompts of 32k tokens, an agent turn after 16k tokens, and runs each scenario of up to 16k tokens three times. | |
-| `--self-check-models <LIST>` | Directories (their first level) and model files to find the models in, separated by commas. | the current directory |
-| `--self-check-out <FILE>` | The JSON file; the summary goes beside it with `.md`, and the log with `.log` unless `--log-file` names another. | `ares-self-check-<date>-<time>.json` |
+| `--self-check-models <LIST>` | Directories (their first level) and model files to find the models in, separated by commas. A `~` at the start of an item is your home directory, in every item (a shell expands it only in the first). | the current directory |
+| `--self-check-out <FILE>` | The JSON file, a name ending in `.json`; the summary goes beside it with `.md`, and the log with `.log` unless `--log-file` names another (which must not be the report or its summary). | `ares-self-check-<date>-<time>.json` |
 
 The check takes, besides these, only the facts of the machine: `--ram`,
 `--vram`, `--devices`, `--log-format` and `--log-file`, as the server takes
@@ -33,6 +33,13 @@ for the command line only.
 It prints its steps on standard error and the summary on standard output, and
 exits with 0 when nothing failed, 1 when something did, and 2 for a wrong
 option.
+
+The report and its summary are written as the check goes: first when the OS,
+CPU and RAM are known (so a place that cannot be written fails at once), then
+before each step. A check that ends early, by a crash of a GPU driver, of the
+check itself or by the system running out of memory, leaves a report with
+`result` `"running"` that holds what it had found and names in `step` the step
+it was in. Post that one too, with the `.log`: it says where the machine stops.
 
 ## The models
 
@@ -85,14 +92,16 @@ architecture `qwen4exp-mtp` in the same places.
    it (a near tie), and its log-probability must be within 0.5 nats of the
    reference's. A broken driver or kernel shows here as a failure, not as a slow
    number. The loader of this build serves models on CUDA only: the Vulkan
-   devices are listed here as skipped, with that reason.
+   devices are listed here as skipped, with that reason. Without a placement
+   that passed here the result is `incomplete`, whatever the kernels gave: no
+   model ran on the machine.
 5. **The scenarios**, on each model found, loaded as `ares --model` loads it
    (the devices, split and drafters the server chooses), with one sequence and a
    fixed context: 16384 tokens in quick mode, 40960 in full mode.
 
 | Scenario | Quick | Full | What is measured |
 | --- | --- | --- | --- |
-| Decode, with and without drafts | at 1k cells | at 1k and 32k cells | tokens per second after the first of an essay of 128 (quick) or 256 tokens (full), greedy; drafts proposed and accepted |
+| Decode, with and without drafts | at 1k cells | at 1k and 32k cells | tokens per second after the first of an essay of 128 (quick) or 256 tokens (full), greedy, each run on a subject of its own (so that the drafter cannot replay an earlier reply); drafts proposed and accepted |
 | Prefill | 2k, 8k tokens | 2k, 8k, 32k tokens | prompt tokens per second, outside the prompt cache |
 | Agent turn | after 4k tokens | after 4k and 16k tokens | the second round of a conversation: the time to its first token from the prompt cache, and the same for a conversation the server has not seen |
 
@@ -123,8 +132,9 @@ milliseconds as named.
 | --- | --- |
 | `schema`, `kind` | `1`, `"ares-self-check"` |
 | `mode` | `"quick"` or `"full"` |
-| `started`, `seconds` | when the check began (UTC) and how long it took |
-| `result` | `"passed"`; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but neither a kernel nor a correctness check ran (no device the engine runs) |
+| `started`, `seconds` | when the check began (UTC) and how long it took (until the file was written) |
+| `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (the 0.8B is missing, or no device the loader serves it on: in this build every Vulkan device), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
+| `step` | the step the check was in when it wrote the file, as it printed it: in a finished report `null`, in a `"running"` one where it stopped |
 | `problems` | what failed, a line each |
 | `ares` | `info` (as `ares --version`), `version`, `commit` |
 | `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
@@ -133,11 +143,11 @@ milliseconds as named.
 | `machine.ram` | `total_bytes`, `available_bytes` at the start, `limit_bytes` (`--ram`) |
 | `machine.cuda` | `driver_api` (the CUDA version of the driver), `kernel_module` (the NVIDIA driver's version), `library` (`ARES_LIBCUDA`), `error`, `built_classes`; `devices[]`: `ordinal`, `name`, `compute_capability`, `class`, `runs`, `refused`, `vram_bytes`, `multiprocessors`, `memory_bus_bits`, `memory_clock_mhz`, `l2_cache_bytes`, `pci`, `pcie` (`speed`, `width`, `max_speed`, `max_width`), `display`, `others_bytes` (what other programs held); `links[]`: `from`, `to`, `peer_access`, `rank` |
 | `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
-| `drive` | `path`, `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error` |
-| `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` |
+| `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error` |
+| `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` |
 | `passed_over` | files that were no model of the check, or could not be read |
-| `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; `passed`) |
-| `correctness[]` | `backend`, `devices`, `placement` (`single`, `tensor`, `layer`), `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `load_seconds`, `judged` (`tokens`, `agree`, `near_ties`, `worst_gap` and `worst_difference` in nats, `failure`) |
+| `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; both over the outputs that are numbers; `non_finite`: outputs that were NaN or infinite, any of which fails the type; `passed`) |
+| `correctness[]` | `backend`, `devices`, `placement` (`single`, `tensor`, `layer`), `status` (`passed`, `failed`, `error`, `skipped`, and `running` for an answer the reference had not read yet when the check stopped), `reason`, `load_seconds`, `judged` (`tokens`, `agree`, `near_ties`, `worst_gap` and `worst_difference` in nats, `failure`) |
 | `benchmarks[]` | per model: `role`, `name`, `file`, `drafter_file`, `attempts` (files that did not load, with why), `skipped`, `load_seconds`, `unload_seconds`, `vram[]` (`ordinal`, `bytes` the process held once loaded), `drafts_exact[]` (`size`, `same_tokens`: the reply with drafts was the reply without), `scenarios[]` |
 | `scenarios[]` | `kind` (`decode`, `prefill`, `agent-turn`), `size` (tokens), `drafts`, `skipped`, `error`, `runs[]` and, for an agent turn, `cold[]`: each `prompt_tokens` (computed), `cached_tokens`, `prompt_ms` (to the first token), `prompt_per_second`, `generated_tokens`, `generated_ms`, `tokens_per_second`, `drafts_proposed`, `drafts_accepted`, `token_hash`, `wall_ms` (as the client timed it) |
 
