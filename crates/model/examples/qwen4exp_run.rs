@@ -814,6 +814,19 @@ fn run() -> Result<(), AnyError> {
             mib(part.scratch),
             mib(part.reserved),
         );
+        for (shape, choice) in &part.experts {
+            println!(
+                "    experts {} / {}: measured {}, gate and up in the second shape at 1/2/4/8 \
+                 rows {:?} ({:?} us), down in rows {} ({:?} us)",
+                shape.gate_ty,
+                shape.down_ty,
+                choice.measured,
+                choice.gate_up_w4,
+                choice.gate_up_us,
+                choice.down_rows,
+                choice.down_us
+            );
+        }
     }
     println!("  RAM tier: {ram_slots} slots");
     {

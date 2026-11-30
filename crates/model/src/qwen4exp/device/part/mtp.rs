@@ -121,6 +121,7 @@ impl Part {
             saved: DeviceBuffer::new(device, saved)?,
         });
         part.set_inbox_ring(device, INBOX_RING)?;
+        part.measure_experts(&[&w.layer.moe]);
         Ok(part)
     }
 
