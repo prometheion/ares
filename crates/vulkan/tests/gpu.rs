@@ -20,8 +20,9 @@ use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, Kernels,
-    MAX_BATCH, Module, Result, StagingBuffer, Stream, Wait, device_count, devices,
+    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
+    HostRegistration, Kernels, MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream,
+    Wait, device_count, devices,
 };
 
 struct Gpu {
@@ -222,6 +223,73 @@ fn large_transfers_cross_chunk_boundaries() {
             }
             buffer.write(offset as u64, &data[offset..end]).unwrap();
         }
+    }
+}
+
+/// Page-locked host memory as CUDA's: a pinned buffer and a registration of memory the test
+/// mapped, copied from and to at offsets inside them on every device's stream, and memory
+/// that is not locked refused.
+#[test]
+fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
+    let Some(gpus) = gpus() else { return };
+    for Gpu { device, .. } in gpus {
+        let stream = Stream::new(device).unwrap();
+        let mut pinned = PinnedBuffer::new(device, 10_000).unwrap();
+        assert!(pinned.iter().all(|b| *b == 0), "zeroed");
+        for (i, b) in pinned.iter_mut().enumerate() {
+            *b = (i * 7 % 251) as u8;
+        }
+        let dev = DeviceBuffer::new(device, 4096).unwrap();
+        // SAFETY: the ranges are inside the pinned buffer and the device buffer.
+        unsafe {
+            stream.copy_from_host(dev.ptr(), pinned.as_ptr().add(1000), 4096).unwrap();
+            stream.copy_to_host(pinned.as_mut_ptr().add(5000), dev.ptr(), 4096).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let want: Vec<u8> = (1000..5096).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(&pinned[5000..9096], &want[..], "{}: the round trip", device.info().name);
+
+        // Memory of the test's own, locked in place.
+        let len = 3 * 4096;
+        // SAFETY: an anonymous private mapping of `len` bytes, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let ptr = map.cast::<u8>();
+        // SAFETY: the mapping holds `len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len).fill(0x5a) };
+        {
+            // SAFETY: the mapping is page aligned and stays until after the registration.
+            let registration = unsafe { HostRegistration::new(device, ptr, len, false) }.unwrap();
+            // SAFETY: the ranges are inside the mapping and the device buffer.
+            unsafe {
+                stream.copy_to_host(ptr.add(4096 + 8), dev.ptr(), 100).unwrap();
+            }
+            stream.synchronize().unwrap();
+            // SAFETY: the mapping holds `len` bytes and the copy has run.
+            let got = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert_eq!(&got[4096 + 8..4096 + 108], &want[..100], "into registered memory");
+            assert!(got[..4096 + 8].iter().all(|b| *b == 0x5a), "nothing before the copy");
+            drop(registration);
+        }
+        // Not locked (any more): refused, nothing recorded.
+        // SAFETY: refused before anything is recorded.
+        let refused = unsafe { stream.copy_from_host(dev.ptr(), ptr, 64) };
+        assert!(refused.is_err(), "unlocked memory");
+        let plain = vec![0u8; 64];
+        // SAFETY: as above.
+        let refused = unsafe { stream.copy_from_host(dev.ptr(), plain.as_ptr(), 64) };
+        assert!(refused.unwrap_err().to_string().contains("page-locked"));
+        // SAFETY: the mapping was made above and nothing uses it any more.
+        unsafe { libc::munmap(map, len) };
     }
 }
 

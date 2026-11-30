@@ -190,6 +190,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Every device the process opened, while it is open ([`Device::open_devices`]).
+static OPEN: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+
 pub(crate) struct Inner {
     instance: &'static Instance,
     physical: &'static Physical,
@@ -374,7 +377,7 @@ impl Device {
         let semaphore_fd = listed(ash::khr::external_semaphore_fd::NAME)
             .then(|| ash::khr::external_semaphore_fd::Device::new(&instance.raw, &raw));
 
-        Ok(Self(Arc::new(Inner {
+        let device = Self(Arc::new(Inner {
             instance,
             physical,
             raw,
@@ -389,7 +392,18 @@ impl Device {
             memory_fd,
             host_memory,
             semaphore_fd,
-        })))
+        }));
+        let mut open = lock(&OPEN);
+        open.retain(|d| d.strong_count() > 0);
+        open.push(Arc::downgrade(&device.0));
+        Ok(device)
+    }
+
+    /// The devices of the process that are open now: page-locked host memory
+    /// ([`crate::PinnedBuffer`], [`crate::HostRegistration`]) is imported into each, so
+    /// that every one copies from it, as CUDA's portable memory.
+    pub(crate) fn open_devices() -> Vec<Device> {
+        lock(&OPEN).iter().filter_map(Weak::upgrade).map(Device).collect()
     }
 
     pub fn info(&self) -> &DeviceInfo {

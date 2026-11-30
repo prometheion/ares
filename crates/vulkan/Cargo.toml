@@ -17,6 +17,8 @@ ares-sampler.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The test of page-locked memory locks a mapping of its own.
+libc.workspace = true
 # The CUDA kernels that the attention benchmark runs next to these.
 ares-cuda.workspace = true
 ares-gguf = { path = "../gguf" }

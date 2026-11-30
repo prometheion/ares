@@ -234,8 +234,9 @@ enum Source {
     Export(ShareKind),
     /// Video memory of another device, imported.
     ImportFd(SharedMemory),
-    /// Host pages, imported.
-    ImportHost(Arc<HostPages>),
+    /// Host memory, imported: `len` bytes at `ptr`, owned by `pages` when this crate made
+    /// them (otherwise by the caller of [`DeviceBuffer::import_host_range`]).
+    ImportHost { ptr: *mut u8, len: usize, pages: Option<Arc<HostPages>> },
 }
 
 /// An allocation of device memory, freed when dropped.
@@ -310,7 +311,34 @@ impl DeviceBuffer {
                 reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
             });
         }
-        Self::allocate(device, pages.len() as u64, Source::ImportHost(pages.clone()))
+        let source = Source::ImportHost {
+            ptr: pages.as_ptr(),
+            len: pages.len(),
+            pages: Some(pages.clone()),
+        };
+        Self::allocate(device, pages.len() as u64, source)
+    }
+
+    /// A buffer on `device` over `len` bytes of host memory at `ptr` that the caller owns:
+    /// as [`DeviceBuffer::import_host`], for memory this crate did not make (a mapped file,
+    /// a part of a larger allocation).
+    ///
+    /// # Safety
+    ///
+    /// The range must stay mapped until the buffer is dropped; `ptr` and `len` must be
+    /// multiples of the device's alignment for imports (checked by the driver).
+    pub(crate) unsafe fn import_host_range(
+        device: &Device,
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<Self> {
+        if !device.physical().sharing.host_pointer || device.0.host_memory.is_none() {
+            return Err(Error::Unsupported {
+                device: device.info().name.clone(),
+                reason: "it cannot import host memory (VK_EXT_external_memory_host)".into(),
+            });
+        }
+        Self::allocate(device, len as u64, Source::ImportHost { ptr, len, pages: None })
     }
 
     /// Exports the memory of a buffer made with
@@ -343,7 +371,7 @@ impl DeviceBuffer {
             Source::Local => vk::ExternalMemoryHandleTypeFlags::empty(),
             Source::Export(kind) => kind.flag(),
             Source::ImportFd(shared) => shared.kind.flag(),
-            Source::ImportHost(_) => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+            Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
         };
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
         let mut info = vk::BufferCreateInfo::default().size(len).usage(BUFFER_USAGE);
@@ -382,15 +410,16 @@ impl DeviceBuffer {
                 type_bits &= props.memory_type_bits;
                 fd_properties = Some(props.memory_type_bits);
             }
-            Source::ImportHost(pages) => {
+            Source::ImportHost { ptr, .. } => {
                 let loader = device.0.host_memory.as_ref().expect("checked by import_host");
                 let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-                // SAFETY: the pointer is page aligned and the pages live as long as `pages`.
+                // SAFETY: the pointer is page aligned and the memory lives as long as the
+                // buffer (the pages it holds, or the caller's guarantee).
                 let result = unsafe {
                     (loader.fp().get_memory_host_pointer_properties_ext)(
                         raw.handle(),
                         vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
-                        pages.as_ptr().cast(),
+                        ptr.cast_const().cast(),
                         &mut props,
                     )
                 };
@@ -415,7 +444,7 @@ impl DeviceBuffer {
                 ),
             ));
         };
-        let imported = matches!(source, Source::ImportFd(_) | Source::ImportHost(_));
+        let imported = matches!(source, Source::ImportFd(_) | Source::ImportHost { .. });
         if !imported
             && let Err(error) = check_fits_heap(
                 &device.physical().memory,
@@ -444,12 +473,12 @@ impl DeviceBuffer {
                         .fd(std::os::fd::AsRawFd::as_raw_fd(&shared.fd)),
                 );
             }
-            Source::ImportHost(pages) => {
-                allocation_size = (pages.len() as u64).max(requirements.size);
+            Source::ImportHost { ptr, len, .. } => {
+                allocation_size = (*len as u64).max(requirements.size);
                 import_host = Some(
                     vk::ImportMemoryHostPointerInfoEXT::default()
                         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                        .host_pointer(pages.as_ptr().cast()),
+                        .host_pointer(ptr.cast()),
                 );
             }
             _ => {}
@@ -481,7 +510,7 @@ impl DeviceBuffer {
         };
         let (export, pages) = match source {
             Source::Export(kind) => (Some(kind), None),
-            Source::ImportHost(pages) => (None, Some(pages)),
+            Source::ImportHost { pages, .. } => (None, pages),
             Source::ImportFd(shared) => {
                 // The driver owns the descriptor now.
                 let _ = shared.fd.into_raw_fd();

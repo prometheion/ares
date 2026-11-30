@@ -48,10 +48,11 @@
 //! - A stream is a recorder: work is recorded and submitted in batches, and
 //!   `flush` exists to submit early. There are no stream priorities (the
 //!   device has one queue).
-//! - `StagingBuffer` instead of `PinnedBuffer`, and
-//!   `copy_from_staging` / `copy_to_staging` instead of `copy_from_host` /
-//!   `copy_to_host`: a DMA copy names the buffer on the host side, not a raw
-//!   pointer. `fill` works on aligned 32-bit words.
+//! - [`PinnedBuffer`], [`HostRegistration`] and `copy_from_host` / `copy_to_host`
+//!   take CUDA's calls, over imports of the host memory into every open device (the
+//!   `host` module); a pointer outside such memory is refused rather than copied through a
+//!   buffer of the driver. `StagingBuffer` with `copy_from_staging` / `copy_to_staging`
+//!   names the buffer on the host side. `fill` works on aligned 32-bit words.
 //! - `Function::launch` takes no block size or shared memory size (they are
 //!   part of the shader).
 //! - `PciAddress` has a `function`; `DeviceInfo` has the vendor, the device
@@ -86,6 +87,7 @@
 mod attention;
 mod device;
 mod error;
+mod host;
 mod instance;
 mod kernels;
 mod layers;
@@ -109,6 +111,7 @@ pub use device::{
     device_count, devices,
 };
 pub use error::{Error, Result};
+pub use host::{HostRegistration, PinnedBuffer};
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };

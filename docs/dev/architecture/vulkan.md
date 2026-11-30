@@ -14,6 +14,12 @@ GPU that CUDA 13 does not run on.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.
+- Page-locked host memory takes CUDA's calls (`PinnedBuffer`,
+  `HostRegistration`, `copy_from_host` and `copy_to_host` with any pointer
+  into such memory): a range is imported into every device that is open when
+  it is locked (`VK_EXT_external_memory_host`), and a table of the process
+  turns a host address into its address on a device, as CUDA's portable
+  memory.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row

@@ -575,6 +575,41 @@ impl Stream {
         })
     }
 
+    /// Enqueues a copy from page-locked host memory ([`crate::PinnedBuffer`],
+    /// [`crate::HostRegistration`]) to the device, as the CUDA layer's `copy_from_host`: `src`
+    /// may point anywhere into such memory. Memory that is not locked for this stream's device
+    /// is refused.
+    ///
+    /// # Safety
+    ///
+    /// The `len` bytes at `src` must not change until the copy has run, and `dst` must address
+    /// `len` bytes inside one live buffer of this stream's device (checked when the copy is
+    /// recorded).
+    pub unsafe fn copy_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let at = crate::host::address(&self.inner.device, src as usize, len)?;
+        // SAFETY: the caller's guarantee; `at` is the device's view of the locked memory.
+        unsafe { self.copy(dst, at, len) }
+    }
+
+    /// Enqueues a copy from the device to page-locked host memory, as the CUDA layer's
+    /// `copy_to_host` (see [`Stream::copy_from_host`]).
+    ///
+    /// # Safety
+    ///
+    /// The host must not read or write the `len` bytes at `dst` until the copy has run, and
+    /// `src` must address `len` bytes inside one live buffer of this stream's device.
+    pub unsafe fn copy_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let at = crate::host::address(&self.inner.device, dst as usize, len)?;
+        // SAFETY: the caller's guarantee; `at` is the device's view of the locked memory.
+        unsafe { self.copy(at, src, len) }
+    }
+
     /// Enqueues a copy within this stream's device.
     ///
     /// # Safety
