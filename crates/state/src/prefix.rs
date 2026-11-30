@@ -957,8 +957,8 @@ impl PrefixIndex {
 
     /// Marks the checkpoint of the cached page `hash` as one at a root: the
     /// end of a system prompt or a tool list, which every conversation of an
-    /// agent starts from. It is dropped after every other checkpoint. `false`
-    /// when the page is not cached or has no
+    /// agent starts from. It is dropped after every other checkpoint and is
+    /// never left behind. `false` when the page is not cached or has no
     /// checkpoint; a tail's checkpoint is never a root.
     pub fn mark_root(&mut self, hash: ChainHash) -> bool {
         match self.entries.get_mut(&hash) {

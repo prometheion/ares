@@ -540,6 +540,24 @@ fn a_checkpoint_goes_to_the_drive_when_it_leaves_ram_and_not_while_ram_holds_it(
 }
 
 #[test]
+fn the_stop_writes_no_checkpoint_that_later_requests_left_behind() {
+    let mut f = Following::new("stop");
+    let mut devices = Devices::default();
+    // Two turns of a conversation: the second leaves the first one's
+    // checkpoint behind. While the engine serves, it would go to the drive
+    // as the index gives it up; the stop writes only the second's, so that
+    // an unload takes no longer than it did before #90.
+    assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
+    assert!(f.cache.save(1, f.hashes[2], Owner(2), false).taken);
+    written(&mut f.cache);
+    f.cache.drain(&mut f.pool, &mut devices);
+    assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1, "{:?}", devices.asked);
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    assert!(ssd.stored(Kind::State, f.hashes[2]));
+    assert!(!ssd.stored(Kind::State, f.hashes[1]));
+}
+
+#[test]
 fn a_checkpoint_given_up_before_its_save_ran_is_neither_saved_nor_written() {
     let mut f = Following::new("unsaved");
     let mut devices = Devices::default();

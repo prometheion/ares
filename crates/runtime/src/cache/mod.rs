@@ -506,10 +506,11 @@ impl Cache {
     /// drive ([`Cache::push_leaving`]). Whether one went.
     fn evict_far(&mut self, pool: &mut PagePool) -> bool {
         let Some(far) = self.far else { return false };
+        let left_behind = self.left_behind();
         let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first) else {
             return false;
         };
-        self.leave_cards(evicted);
+        self.leave_cards(evicted, &left_behind);
         self.evictions += 1;
         self.far_held = self.far_held.saturating_sub(far.page_bytes);
         if let Some(books) = &self.books {

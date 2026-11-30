@@ -582,7 +582,9 @@ impl Cache {
         let begun = Instant::now();
         let order = self.in_ram.as_ref().map_or_else(Vec::new, |ram| ram.in_order());
         let cards = self.index.cached_pages();
-        // Checkpoints: of RAM, and of the devices' pages. One whose save
+        let left_behind = self.left_behind();
+        // Checkpoints: of RAM, and of the devices' pages, as far as they are
+        // due at the stop ([`Cache::stop_out`]). One whose save
         // waits for a record that will not run (a request's end state, saved
         // with the next record) is not in its place yet: it is not written.
         let saved = |cache: &Self, place: u32| !cache.saves.iter().any(|copy| copy.place == place);
@@ -591,7 +593,7 @@ impl Cache {
                 entry.parts.is_some()
                     && entry
                         .checkpoint
-                        .is_some_and(|h| h.worth && !h.stored && saved(self, h.place))
+                        .is_some_and(|h| h.at_stop && !h.stored && saved(self, h.place))
             });
             if due {
                 self.clean(Item::Checkpoint, *hash);
@@ -600,9 +602,10 @@ impl Cache {
         }
         for page in &cards {
             if let Some(id) = page.checkpoint
+                && !left_behind.contains(&page.hash)
                 && saved(self, id.0 as u32)
                 && let Some(mut out) =
-                    self.state_out(id.0 as u32, page.hash, page.parent, page.depth)
+                    self.stop_out(id.0 as u32, page.hash, page.parent, page.depth)
             {
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, page.hash);
@@ -621,7 +624,7 @@ impl Cache {
                 }
                 continue;
             }
-            if let Some(mut out) = self.state_out(place, tail.hash, tail.prior, tail.depth + 1) {
+            if let Some(mut out) = self.stop_out(place, tail.hash, tail.prior, tail.depth + 1) {
                 out.keep = true;
                 self.ssd.as_mut().expect("checked above").queue(Kind::State, tail.hash);
                 self.states_out.push(out);

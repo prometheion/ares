@@ -58,9 +58,12 @@ pub(super) enum Item {
 pub(super) struct Held {
     /// Its place.
     pub place: u32,
-    /// Written to the drive when it goes, unless the drive has it: it lies at
-    /// a page boundary, deep enough, and no later request has left it behind.
+    /// Written to the drive when it goes, unless the drive has it: its text
+    /// is worth writing ([`Cache::text_worth`]).
     pub worth: bool,
+    /// Written when the engine stops ([`Cache::drain`]): it lies deep enough
+    /// and no later request had left it behind when it left the devices.
+    pub at_stop: bool,
     /// The drive has it.
     pub stored: bool,
     /// It lies at a root: the end of a system prompt or a tool list.
@@ -557,7 +560,7 @@ mod tests {
         let mut level = level(true);
         page(&mut level, 1, |e| {
             e.stored = true;
-            e.checkpoint = Some(Held { place: 7, worth: true, stored: false, root: false });
+            e.checkpoint = Some(Held { place: 7, worth: true, at_stop: true, stored: false, root: false });
         });
         assert_eq!(level.checkpoints(), 1);
         // The page goes for nothing; its checkpoint must be written.

@@ -269,6 +269,17 @@ impl Cache {
         true
     }
 
+    /// The checkpoints of the index at page boundaries that later requests
+    /// have left behind at deeper page boundaries. Only a level on SSD asks:
+    /// such a checkpoint is not written when the engine stops
+    /// ([`Cache::drain`]).
+    pub(super) fn left_behind(&self) -> HashSet<ChainHash> {
+        if self.ssd.is_none() || self.index.checkpoints() == 0 {
+            return HashSet::new();
+        }
+        self.index.left_behind_on_pages(&self.policy).into_iter().collect()
+    }
+
     /// A page at `depth` lies deep enough for its text to be written.
     pub(super) fn deep(&self, depth: u32) -> bool {
         self.ssd
@@ -321,6 +332,24 @@ impl Cache {
         let ssd = self.ssd.as_ref()?;
         let due = !ssd.has_or_queued(Kind::State, hash);
         due.then_some(StateOut { place, hash, parent, depth, keep: false })
+    }
+
+    /// The checkpoint in `place`, at the end of page or tail `hash`, is
+    /// written when the engine stops ([`Cache::drain`]): it lies deep enough
+    /// and the drive does not have it. The stop writes what it wrote before
+    /// #90 and no more: the checkpoints the drive keeps for a turn asked
+    /// again (one of a short text, one that later requests left behind) go
+    /// there only while the engine serves, as the index gives them up. On a
+    /// nearly full QLC drive the 27B's stop took 28 to 58 s with them, against
+    /// 7 to 23 s without (review 1 of #90).
+    pub(super) fn stop_out(
+        &self,
+        place: u32,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+    ) -> Option<StateOut> {
+        self.deep(depth).then(|| self.unless_stored(place, hash, parent, depth))?
     }
 
     /// The checkpoint in `place` that the index gives up from its page or

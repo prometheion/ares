@@ -9,17 +9,18 @@ impl Cache {
     /// (one tail too many) leaves the devices. Returns whether a checkpoint
     /// went with it, which happens only without RAM below the devices.
     pub(crate) fn forget(&mut self, evicted: Evicted) -> bool {
-        self.leave_cards(evicted)
+        self.leave_cards(evicted, &HashSet::new())
     }
 
     /// Gives up `pages` cached pages from the ends of chains. They go to
     /// RAM, with their checkpoints, before the next record.
     pub(crate) fn evict(&mut self, pool: &mut PagePool, pages: u32) -> Evictions {
+        let left_behind = self.left_behind();
         let mut given = Evictions::default();
         for _ in 0..pages {
             let Some(evicted) = self.index.evict(pool) else { break };
             given.pages += 1;
-            given.checkpoints += u32::from(self.leave_cards(evicted));
+            given.checkpoints += u32::from(self.leave_cards(evicted, &left_behind));
         }
         if given.pages > 0 {
             self.evictions += 1;
@@ -29,8 +30,13 @@ impl Cache {
 
     /// What the index gave up leaves the devices: into RAM, where a copy of
     /// it may lie already. Returns whether a checkpoint went with it, which
-    /// happens only without RAM below the devices.
-    pub(super) fn leave_cards(&mut self, evicted: Evicted) -> bool {
+    /// happens only without RAM below the devices. Of `left_behind` (taken
+    /// before the index gave it up) a checkpoint is not written at the stop.
+    pub(super) fn leave_cards(
+        &mut self,
+        evicted: Evicted,
+        left_behind: &HashSet<ChainHash>,
+    ) -> bool {
         let Evicted { page, checkpoint, root, hash, parent, depth, tail, .. } = evicted;
         // A tail is kept on the drive with the state at its end (where a later
         // prompt resumes), and only so; its number there is one more than the
@@ -39,7 +45,10 @@ impl Cache {
         let worth = kept && self.text_worth(hash, parent, depth + u32::from(tail.is_some()));
         self.worth.remove(&hash);
         let stored = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash));
-        let held = checkpoint.map(|id| Held { place: id.0 as u32, worth, stored, root });
+        let at_stop = worth
+            && self.deep(depth + u32::from(tail.is_some()))
+            && !left_behind.contains(&hash);
+        let held = checkpoint.map(|id| Held { place: id.0 as u32, worth, at_stop, stored, root });
         let Some(ram) = &mut self.in_ram else {
             // Nothing below the devices: the checkpoint goes with its page.
             if let Some(held) = held {
@@ -700,7 +709,7 @@ impl Cache {
                                 Priority::NORMAL,
                             );
                             if let Some(evicted) = dropped {
-                                self.leave_cards(evicted);
+                                self.leave_cards(evicted, &HashSet::new());
                             }
                         }
                     }
