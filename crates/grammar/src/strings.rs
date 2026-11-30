@@ -21,7 +21,8 @@ use crate::formats::lookup_format;
 ///
 /// # Errors
 ///
-/// [`Error::Schema`] for a pattern that is not a regular expression, a length
+/// [`Error::Schema`] for a pattern that is not a regular expression or that
+/// has an anchor away from its edges or a word boundary, a length
 /// that is not a whole number of 0 or more, and a `minLength` above the
 /// `maxLength`.
 pub(crate) fn rules(schema: &Json) -> Result<Option<String>, Error> {
@@ -94,7 +95,13 @@ fn searched(pattern: &str) -> Result<String, Error> {
     let hir = regex_syntax::ParserBuilder::new().build().parse(&lark).map_err(|e| {
         Error::Schema(format!("the pattern {pattern:?} is not a regular expression: {e}"))
     })?;
-    let (hir, start, end) = anchored(&hir);
+    let edges = Edges { at_start: true, at_end: true, start: false, end: false };
+    let (hir, start, end) = anchored(&hir, edges).ok_or_else(|| {
+        Error::Schema(format!(
+            "the pattern {pattern:?} has an anchor that is not at its start or its end, or a \
+             word boundary: neither is supported"
+        ))
+    })?;
     let mut sequence = Vec::new();
     if !start {
         sequence.push(any_text());
@@ -108,43 +115,93 @@ fn searched(pattern: &str) -> Result<String, Error> {
     Ok(slashes(&Hir::concat(sequence).to_string()))
 }
 
-/// `hir` without the anchors at its start and its end, and whether it had
-/// them: an alternation is anchored where one of its branches is, and the
-/// branches that are not get any text there, as the engine reads a pattern
-/// to search for.
-fn anchored(hir: &Hir) -> (Hir, bool, bool) {
+/// Where a part of a pattern stands: whether it may meet the start and the
+/// end of the text (nothing but anchors before or after it, through groups
+/// and alternations), and whether an anchor before or after it already holds
+/// it to the start or the end.
+#[derive(Clone, Copy)]
+struct Edges {
+    at_start: bool,
+    at_end: bool,
+    start: bool,
+    end: bool,
+}
+
+/// `hir` without its anchors, and whether it is held to the start and to the
+/// end of the text, read as the engine reads a pattern to search for
+/// (derivre's `mk_from_ast` for a search, which the JSON compiler uses for a
+/// quoted string): a `^` or a `$` counts where nothing but anchors stands
+/// between it and that edge of the pattern, through groups and alternations;
+/// an alternation is anchored where one of its branches is, and the branches
+/// that are not get any text there. `None` for an anchor anywhere else, or a
+/// word boundary, which the engine refuses too.
+fn anchored(hir: &Hir, edges: Edges) -> Option<(Hir, bool, bool)> {
     match hir.kind() {
-        HirKind::Look(Look::Start) => (Hir::empty(), true, false),
-        HirKind::Look(Look::End) => (Hir::empty(), false, true),
-        HirKind::Capture(capture) => anchored(&capture.sub),
+        HirKind::Look(Look::Start) if edges.at_start => Some((Hir::empty(), true, edges.end)),
+        HirKind::Look(Look::End) if edges.at_end => Some((Hir::empty(), edges.start, true)),
+        HirKind::Look(_) => None,
+        HirKind::Capture(capture) => anchored(&capture.sub, edges),
         HirKind::Concat(subs) => {
-            let first = subs.iter().take_while(|s| is_look(s, Look::Start)).count();
-            let rest = &subs[first..];
-            let last = rest.iter().rev().take_while(|s| is_look(s, Look::End)).count();
-            let kept = rest[..rest.len() - last].to_vec();
-            (Hir::concat(kept), first > 0, last > 0)
+            let first = subs.iter().position(|s| !is_look(s, Look::Start));
+            let last = subs.iter().rposition(|s| !is_look(s, Look::End));
+            let mut parts = Vec::with_capacity(subs.len());
+            let (mut start, mut end) = (edges.start, edges.end);
+            for (i, sub) in subs.iter().enumerate() {
+                let at_start = edges.at_start && first.is_none_or(|first| i <= first);
+                let at_end = edges.at_end && last.is_none_or(|last| i >= last);
+                let inner = Edges {
+                    at_start,
+                    at_end,
+                    start: at_start && (edges.start || i > 0),
+                    end: at_end && (edges.end || i + 1 < subs.len()),
+                };
+                let (part, part_start, part_end) = anchored(sub, inner)?;
+                if i == 0 {
+                    start = part_start;
+                }
+                if i + 1 == subs.len() {
+                    end = part_end;
+                }
+                parts.push(part);
+            }
+            Some((Hir::concat(parts), start, end))
         }
         HirKind::Alternation(branches) => {
-            let branches: Vec<(Hir, bool, bool)> = branches.iter().map(anchored).collect();
-            let start = branches.iter().any(|(_, start, _)| *start);
-            let end = branches.iter().any(|(_, _, end)| *end);
+            let branches =
+                branches.iter().map(|b| anchored(b, edges)).collect::<Option<Vec<_>>>()?;
+            let some_start = branches.iter().any(|(_, start, _)| *start);
+            let some_end = branches.iter().any(|(_, _, end)| *end);
+            let edge = edges.at_start || edges.at_end;
+            let (start, end) = if edge && (some_start || some_end) {
+                (some_start, some_end)
+            } else {
+                (edges.start, edges.end)
+            };
             let branches = branches
                 .into_iter()
                 .map(|(hir, at_start, at_end)| {
                     let mut sequence = Vec::new();
-                    if start && !at_start {
+                    if edge && start && !at_start {
                         sequence.push(any_text());
                     }
                     sequence.push(hir);
-                    if end && !at_end {
+                    if edge && end && !at_end {
                         sequence.push(any_text());
                     }
                     Hir::concat(sequence)
                 })
                 .collect();
-            (Hir::alternation(branches), start, end)
+            Some((Hir::alternation(branches), start, end))
         }
-        _ => (hir.clone(), false, false),
+        HirKind::Repetition(repetition) => {
+            let inside = Edges { at_start: false, at_end: false, start: false, end: false };
+            let (sub, _, _) = anchored(&repetition.sub, inside)?;
+            let hir = Hir::repetition(Repetition { sub: Box::new(sub), ..repetition.clone() });
+            Some((hir, edges.start, edges.end))
+        }
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) => {
+            Some((hir.clone(), edges.start, edges.end))
+        }
     }
 }
 

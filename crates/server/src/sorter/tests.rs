@@ -42,7 +42,7 @@ fn calls() -> CallSplitter {
         ("now".to_owned(), ares_api::Json::Object(Vec::new())),
     ]
     .into();
-    CallSplitter::new(format, tools, "call_".into())
+    CallSplitter::new(format, tools, true, "call_".into())
 }
 
 /// The sorter of a reply to a prompt that opened the block, for a request

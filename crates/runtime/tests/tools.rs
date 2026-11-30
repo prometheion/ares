@@ -83,11 +83,13 @@ fn check(calls: &[(String, Vec<(String, String)>)]) {
     }
 }
 
-/// How many rows of a run wanted a pick, and how many of them had no mask.
+/// How many rows of a run wanted a pick, how many of them had no mask, and
+/// how many of those banned the end token.
 #[derive(Default)]
 struct Rows {
     wanted: usize,
     unmasked: usize,
+    unmasked_ending_banned: usize,
 }
 
 fn watch(rows: &Arc<Mutex<Rows>>) -> impl FnMut(&RecordView<'_>) + Send + 'static {
@@ -95,8 +97,16 @@ fn watch(rows: &Arc<Mutex<Rows>>) -> impl FnMut(&RecordView<'_>) + Send + 'stati
     move |record| {
         let mut rows = rows.lock().unwrap();
         for index in 0..record.picked_rows() {
+            let row = record.sampler(index);
             rows.wanted += 1;
-            rows.unmasked += usize::from(record.sampler(index).mask().is_none());
+            if row.mask().is_none() {
+                rows.unmasked += 1;
+                let (first, count) = row.entries();
+                let banned = (first..first + count)
+                    .map(|i| record.correction(i))
+                    .any(|entry| entry.token == u32::from(END) && entry.bias == f32::NEG_INFINITY);
+                rows.unmasked_ending_banned += usize::from(banned);
+            }
         }
     }
 }
@@ -196,13 +206,16 @@ fn a_call_opened_inside_the_reasoning_is_bound_with_drafts_and_without() {
             assert!(!calls.is_empty(), "{}", run.text);
             let rows = rows.lock().unwrap();
             // The rows of the reasoning carry no mask; a reply that has to call
-            // may not end there, and its rows ban the end token instead.
+            // may not end there, and each of them bans the end token instead.
+            // A reply that need not call may end there: no row bans it.
             assert!(
                 rows.unmasked >= at && rows.unmasked < rows.wanted,
                 "the marker is at {at}: {} rows, {} without a mask",
                 rows.wanted,
                 rows.unmasked
             );
+            let want = if must_call { rows.unmasked } else { 0 };
+            assert_eq!(rows.unmasked_ending_banned, want, "rows of the reasoning that ban the end");
             if speculation {
                 let stats = rt.stats().expect("stats");
                 assert!(stats.drafts_proposed > 0, "no drafts were verified: nothing was tested");

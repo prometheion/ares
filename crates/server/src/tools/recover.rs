@@ -110,6 +110,37 @@ impl Drift {
         }
     }
 
+    /// Whether `body`, the start of the text after the tag of the name with
+    /// no end of the call in it yet, may still become arguments of a call of
+    /// a tool with the schema `schema`: each argument opens with its tag, names
+    /// a property of the schema, and after the tag that closes its value comes
+    /// the next one or the end. `false` only where [`arguments`](Self::arguments)
+    /// would refuse the body however it goes on, so the call is decided early
+    /// and the same.
+    pub fn may_be_arguments(&self, schema: &Json, body: &str) -> bool {
+        let properties = schema.get("properties").and_then(Json::as_object).unwrap_or(&[]);
+        // What follows the end of the call is not the call's.
+        let body = body.find(&self.inner_close).map_or(body, |at| &body[..at]);
+        let mut rest = body.trim_start_matches(is_space);
+        loop {
+            let Some(after_open) = rest.strip_prefix(self.param_open.as_str()) else {
+                // The start of the next argument or of the end of the call, or
+                // the start of an argument the end of the reply cuts.
+                let before_end = &rest[..rest.len() - partial_suffix(rest, &self.inner_close)];
+                return self.param_open.starts_with(rest)
+                    || self.inner_close.starts_with(rest)
+                    || self.param_open.starts_with(before_end);
+            };
+            let Some(key_end) = after_open.find(&self.key_close) else { return true };
+            if !properties.iter().any(|(name, _)| *name == after_open[..key_end]) {
+                return false;
+            }
+            let value = &after_open[key_end + self.key_close.len()..];
+            let Some(at) = value.find(&self.param_close) else { return true };
+            rest = value[at + self.param_close.len()..].trim_start_matches(is_space);
+        }
+    }
+
     /// The arguments of a call of a tool with the schema `schema` whose inner
     /// part between the tag of the name and its closing tag is `body`, which
     /// the end of the reply may have `cut`: an object, or `None` when the body

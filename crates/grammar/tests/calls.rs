@@ -622,6 +622,51 @@ fn a_string_follows_the_pattern_the_format_and_the_lengths_of_its_schema() {
 }
 
 #[test]
+fn a_pattern_holds_a_raw_string_as_the_json_compiler_holds_a_quoted_one() {
+    // The same pattern, as the rule of a raw string argument and as the
+    // schema of a reply (a quoted string): the same values pass, and a
+    // pattern one refuses the other refuses too. Anchors inside groups and
+    // alternations count where they stand at an edge of the pattern.
+    let toy = toy();
+    let format = format();
+    let patterns = [
+        "(^a|b)c",
+        "a|^b",
+        "^(a|b)$",
+        "(a$|b)",
+        "((^a))b",
+        "^a|b$",
+        "(^a|b)(c|d$)",
+        "ab",
+        "^ab$",
+        "(a|b)+",
+        "x(^a)",
+        "a\\bc",
+        "(^a)*",
+    ];
+    let values =
+        ["", "a", "b", "c", "ab", "ac", "bc", "xac", "xbc", "acx", "bd", "xbd", "bdx", "aab"];
+    for pattern in patterns {
+        let string = json!({"type": "string", "pattern": pattern});
+        let schema: Json =
+            serde_json::from_value(json!({"type": "object", "properties": {"s": string}})).unwrap();
+        let tools = [Callable { name: "f", parameters: Some(&schema) }];
+        let raw =
+            CallRule { format: &format, tools: &tools, parallel: false, triggered: false }.lark();
+        let quoted = toy.compiler.compile(Source::JsonSchema(&string.to_string()));
+        assert_eq!(raw.is_ok(), quoted.is_ok(), "{pattern:?}: {:?}", raw.as_ref().err());
+        let (Ok(lark), Ok(mut quoted)) = (raw, quoted) else { continue };
+        for value in values {
+            assert_eq!(
+                is_sentence(&toy, &lark, &call("f", &[("s", value)])),
+                accepts(&toy, &mut quoted, &format!("\"{value}\"")),
+                "{pattern:?} on {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn random_strings_are_sentences_exactly_when_they_follow_the_rules() {
     // A property test: strings of an alphabet with the pieces of the closing
     // tag, against what the rules say, checked by hand.

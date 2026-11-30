@@ -320,14 +320,17 @@ several calls are allowed, by another call; then the reply ends. That holds
 whether a tool says `strict` or not. A string is written raw, and a value that
 can only be a string follows the rules of its schema all the same
 (`crates/grammar/src/strings.rs`): its `pattern` as JSON Schema reads one (found
-anywhere in the value unless `^` or `$` anchor it, `\d` and `\w` of ASCII), its
-`format` by the expressions the engine's JSON compiler holds a quoted string to
-(taken over from llguidance), and its `minLength` and `maxLength` in characters;
-a lexeme of those rules that holds no closing tag, so the value still ends at
-the first one. A rule that makes no sense (a `minLength` above the `maxLength`,
-a pattern that is no regular expression) refuses the request with a 400; a
-format the engine does not know is left out, as llama-server's reading of
-schemas leaves it. A value that may be a string or something else is text up to
+anywhere in the value unless `^` or `$` anchor it, also from inside a group or
+an alternation at the pattern's edge, as the engine's JSON compiler reads a
+pattern; `\d` and `\w` of ASCII), its `format` by the expressions the engine's
+JSON compiler holds a quoted string to (taken over from llguidance), and its
+`minLength` and `maxLength` in characters; a lexeme of those rules that holds no
+closing tag, so the value still ends at the first one. A rule that makes no
+sense (a `minLength` above the `maxLength`, a pattern that is no regular
+expression, or one with an anchor away from its edges or a word boundary, which
+the JSON compiler refuses as well) refuses the request with a 400; a format the
+engine does not know is left out, as llama-server's reading of schemas leaves
+it. A value that may be a string or something else is text up to
 the closing tag, without its string's rules.
 
 | `tool_choice` | The reply |
@@ -417,7 +420,10 @@ are repaired (a comma before a closing bracket, strings in single quotes,
 Python's `True`, `False` and `None`, brackets the end left open). Anything else
 stays text, byte for byte. The text of such a call is held back from its opener
 until it is decided and goes out whole, as a call (its arguments in one
-fragment) or as content. The pieces of the drifted form are the format's own
+fragment) or as content; it is decided as soon as the text can be no call (an
+opener in prose followed by words goes out at once), not only at its closing
+tag. With `parallel_tool_calls: false` the first call is the one: a drifted or
+marked call after it is content. The pieces of the drifted form are the format's own
 without their white space (`Drift::of`), not known by the name of a model.
 
 A reply that the limit of tokens cuts inside a call ends with `length` and
@@ -438,8 +444,9 @@ the token that makes the rule bind (the trigger, also when it stands inside the
 thinking; see "Drafts" under [Sampling](sampling.md)). Inside a call it takes the
 n-gram drafter's drafts alone. A request that has to call (`required`, a named
 function) may not end while it thinks: its thinking rows ban the end tokens,
-without a mask, and it takes the model's drafts while it thinks as with `auto`
-(see "The end of a reply that thinks" in
+without a mask. They stay bound as before, so it takes the n-gram drafter's
+drafts alone while it thinks, until an A/B decides whether the model's drafts
+pay there (see "The end of a reply that thinks" in
 [Structured output](structured-output.md)).
 
 On the vocabulary of the 0.8B (248,320 tokens) the grammar of a tool compiles in

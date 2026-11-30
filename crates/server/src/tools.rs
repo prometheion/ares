@@ -294,13 +294,18 @@ pub(crate) fn apply(
         trigger: triggered.then(|| format.trigger().to_owned()),
         interrupt,
     });
-    Ok(Some(splitter(format, &asked.tools, request.id)))
+    Ok(Some(splitter(format, &asked.tools, asked.parallel, request.id)))
 }
 
-fn splitter(format: ToolFormat, tools: &[Tool], id: ares_api::RequestId) -> CallSplitter {
+fn splitter(
+    format: ToolFormat,
+    tools: &[Tool],
+    parallel: bool,
+    id: ares_api::RequestId,
+) -> CallSplitter {
     let schemas: HashMap<String, Json> =
         tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())).collect();
-    CallSplitter::new(format, schemas, call_ids(id))
+    CallSplitter::new(format, schemas, parallel, call_ids(id))
 }
 
 /// What the ids of the calls of the request `id` start with.

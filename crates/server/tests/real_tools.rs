@@ -306,7 +306,7 @@ async fn a_string_argument_follows_the_rules_of_its_schema() {
         "chat_template_kwargs": {"enable_thinking": false},
     });
     let reply = served.ask(&body).await;
-    println!("RES {reply:?}");
+    println!("RES string rules: {reply:?}");
     assert_eq!(reply.finish, "tool_calls", "{reply:?}");
     let arguments: Value = serde_json::from_str(&reply.calls[0].1).unwrap();
     let from = arguments["from"].as_str().expect("a string");

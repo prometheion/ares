@@ -20,6 +20,11 @@ fn format() -> ToolFormat {
 }
 
 fn splitter() -> CallSplitter {
+    splitter_of(true)
+}
+
+/// The splitter of a request that allows more than one call or not.
+fn splitter_of(parallel: bool) -> CallSplitter {
     let weather: Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
@@ -32,7 +37,7 @@ fn splitter() -> CallSplitter {
     .unwrap();
     let tools: HashMap<String, Json> =
         [("get_weather".to_owned(), weather), ("now".to_owned(), Json::Object(Vec::new()))].into();
-    CallSplitter::new(format(), tools, "call_".into())
+    CallSplitter::new(format(), tools, parallel, "call_".into())
 }
 
 /// What a reply comes to: its content, and each call as its id, its name and
@@ -335,6 +340,74 @@ fn a_drifted_call_that_is_not_a_call_of_the_tools_stays_text() {
         let cuts: Vec<usize> = (1..text.len()).collect();
         assert_eq!(sorted_in(text, &cuts), got, "{text:?} in pieces");
     }
+}
+
+#[test]
+fn a_drifted_opener_that_is_followed_by_no_call_goes_out_at_once() {
+    // Prose that names the tag of a call: the stream does not wait for the
+    // end of the reply to tell it is no call.
+    for (text, held) in [
+        (
+            "I will not call <function=get_weather> because",
+            "I will not call <function=get_weather> because",
+        ),
+        ("<function=get_weather>\nwell, ", "<function=get_weather>\nwell,"),
+        ("<function=get_weather>\n<parameter=zip>\n", "<function=get_weather>\n<parameter=zip>"),
+        (
+            "<function=get_weather>\n<parameter=days>\n3\n</parameter>\nso",
+            "<function=get_weather>\n<parameter=days>\n3\n</parameter>\nso",
+        ),
+    ] {
+        let mut splitter = splitter();
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(text));
+        assert_eq!(sorted.content, held, "{text:?}: decided before the end");
+        sorted.take(splitter.push(" more text"));
+        sorted.take(splitter.finish());
+        assert_eq!((sorted.content, sorted.calls.len()), (format!("{text} more text"), 0));
+    }
+    // What may still be a call waits: the start of a tag, or a value not yet closed.
+    for text in [
+        "<function=get_weather>\n",
+        "<function=get_weather>\n<para",
+        "<function=get_weather>\n<parameter=days>\n3",
+        "<function=get_weather>\n<parameter=days>\n3\n</parameter>\n</func",
+    ] {
+        let mut splitter = splitter();
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(text));
+        assert_eq!(sorted.content, "", "{text:?} waits");
+    }
+}
+
+#[test]
+fn a_reply_that_may_call_once_calls_once_and_the_rest_is_content() {
+    let sorted_once = |text: &str| {
+        let mut sorted = Sorted::default();
+        let mut splitter = splitter_of(false);
+        sorted.take(splitter.push(text));
+        sorted.take(splitter.finish());
+        // The same in pieces.
+        let mut pieces = Sorted::default();
+        let mut splitter = splitter_of(false);
+        for (at, c) in text.char_indices() {
+            pieces.take(splitter.push(&text[at..at + c.len_utf8()]));
+        }
+        pieces.take(splitter.finish());
+        assert_eq!(pieces, sorted, "{text:?} in pieces");
+        sorted
+    };
+    let drifted = "<function=now>\n</function>";
+    let marked = "<tool_call>\n<function=now>\n</function>\n</tool_call>";
+    for (first, second) in [(drifted, drifted), (drifted, marked), (marked, drifted)] {
+        let text = format!("{first}\n{second}\n");
+        let got = sorted_once(&text);
+        assert_eq!(calls(&got), [call("now", "{}")], "{text:?}");
+        assert_eq!(got.content, format!("\n{second}"), "{text:?}");
+    }
+    // Allowed more, the same text has two calls.
+    let got = sorted(&format!("{drifted}\n{drifted}"));
+    assert_eq!(got.calls.len(), 2);
 }
 
 /// A small generator of pseudo-random numbers for the property tests.

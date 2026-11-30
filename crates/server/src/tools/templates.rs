@@ -71,7 +71,7 @@ impl Rig {
             parameters: serde_json::from_str(SCHEMA).unwrap(),
             ..Tool::new("get_weather")
         }];
-        let calls = splitter(format.tools.clone().unwrap(), &tools, ares_api::RequestId(1));
+        let calls = splitter(format.tools.clone().unwrap(), &tools, true, ares_api::RequestId(1));
         let mut sorter =
             Sorter::new(Splitter::extracting(thinking, &thinking.prompt_on), Some(calls));
         let mut pieces = Vec::new();

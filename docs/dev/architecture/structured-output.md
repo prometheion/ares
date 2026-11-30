@@ -69,10 +69,14 @@ interrupt's (below). Such a reply may not end while it thinks, with no answer
 after it: the guide's mask of a row of its reasoning is every token but the ones
 that end a reply, and a draft that would end it there is cut. The sampler writes
 that mask as bans on the end tokens (`RequestSampler::row`), which the device
-draws the same with, so those rows carry no mask, cost a few entries where a
-mask costs a word for every 32 tokens, and count as free for the model's drafts
-(`Guide::free_rows`): the chain is asked for while the reply thinks, as without
-a rule. With a trigger (`auto` tools) a reply need not reach the rule, and may
+draws the same with, so those rows carry no mask and cost a few entries where a
+mask costs a word for every 32 tokens. Without an interrupt (a schema or a
+grammar) those rows count as free for the model's drafts (`Guide::free_rows`),
+as they did before the end was kept out: the chain is asked for while the reply
+thinks, as without a rule. With an interrupt and no trigger (`required`, a named
+function) they stay bound as before, and the reply takes the n-gram drafter's
+drafts alone while it thinks, until an A/B decides whether the chain pays there.
+With a trigger (`auto` tools) a reply need not reach the rule, and may
 end in its reasoning. llama-server reaches the same for a schema by a grammar
 over the whole reply, reasoning and answer. A reasoning that runs into the
 limit of tokens still ends with `length`.

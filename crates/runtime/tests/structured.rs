@@ -8,7 +8,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use ares_api::{Engine, EngineError, Shape, Start, Structure};
+use ares_api::{Engine, EngineError, Interrupt, Shape, Start, Structure};
 use ares_runtime::{RecordView, Split, SyntheticConfig, SyntheticModel};
 use common::*;
 
@@ -142,6 +142,50 @@ fn the_reasoning_is_free_and_the_answer_after_its_closing_tag_is_bound() {
         texts.push(run.text);
     }
     assert_eq!(texts[0], texts[1]);
+}
+
+#[test]
+fn a_reply_that_has_to_reach_its_rule_does_not_end_while_it_thinks() {
+    // Without a rule the model ends its reply after a few hundred tokens:
+    // its pick there is the end token. Under a rule without a trigger whose
+    // reasoning it never closes, that position is inside the thinking, and
+    // the reply goes on to its limit instead, with the same text up to there.
+    let model = looping_model(1024, Some(u32::from(END)));
+    let free = run_one(&observed_runtime(&model, false, |_| {}), request("a prompt", Some(600)));
+    assert_eq!(free.finish, ares_api::FinishReason::Stop, "the model ends: {}", free.text);
+    let grammar = Shape::Gbnf("root ::= [x-z]{5}".into());
+    let think = Start::AfterReasoning { open: None, close: "</think>".into() };
+    // A schema or a grammar (no interrupt), and required calls (an interrupt
+    // the model never writes, and no trigger).
+    let schema =
+        Structure { shape: grammar.clone(), start: think.clone(), trigger: None, interrupt: None };
+    let required = Structure {
+        interrupt: Some(Interrupt { text: "<call>".into(), shape: grammar.clone() }),
+        ..schema.clone()
+    };
+    for (structure, model_drafts) in [(schema, true), (required, false)] {
+        let mut texts = Vec::new();
+        for speculation in [false, true] {
+            let own = Arc::new(Mutex::new(0usize));
+            let seen = own.clone();
+            let rt = observed_runtime(&model, speculation, move |record| {
+                let segments = (0..record.segments()).filter(|&i| record.model_drafts(i));
+                *seen.lock().unwrap() += segments.count();
+            });
+            let limit = free.usage.completion_tokens + 50;
+            let run = run_one(&rt, structured(structure.clone(), limit));
+            assert_eq!(run.finish, ares_api::FinishReason::Length, "{:?}: {}", structure, run.text);
+            assert!(run.text.starts_with(&free.text) && run.text.len() > free.text.len());
+            assert!(!run.text.contains(char::from(END)), "{}", run.text);
+            // The thinking of a schema asks for the model's drafts, as without
+            // a rule; the thinking of required calls takes the n-gram
+            // drafter's alone until an A/B decides (`Guide`).
+            let own = *own.lock().unwrap();
+            assert_eq!(own > 0, speculation && model_drafts, "{own} windows of the model's drafts");
+            texts.push(run.text);
+        }
+        assert_eq!(texts[0], texts[1], "the text with drafts is the text without");
+    }
 }
 
 #[test]

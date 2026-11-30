@@ -217,6 +217,25 @@ fn dump(json: &Json) -> String {
     serde_json::to_string(json).unwrap()
 }
 
+/// llama.cpp's prompt as Ares renders it: the one intended difference is an integer above
+/// `i64::MAX`, which llama.cpp's templates see wrapped to a negative `i64` and Ares's see
+/// exactly (the `i64::MAX` rule of `ares_api::Json`, `crates/api/src/json.rs`). Each such
+/// integer of the request has its wrapped text in `want` replaced by its exact text.
+fn exact_big_integers(want: &str, body: &Json) -> String {
+    fn walk(json: &Json, found: &mut Vec<u64>) {
+        match json {
+            Json::Uint(u) => found.push(*u),
+            Json::Array(items) => items.iter().for_each(|item| walk(item, found)),
+            Json::Object(members) => members.iter().for_each(|(_, value)| walk(value, found)),
+            _ => {}
+        }
+    }
+    let mut big = Vec::new();
+    walk(body, &mut big);
+    big.iter()
+        .fold(want.to_owned(), |want, &u| want.replace(&(u as i64).to_string(), &u.to_string()))
+}
+
 /// FNV-1a over the bytes, which names the fixture of a template.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes
@@ -245,7 +264,8 @@ fn renders_the_prompts_of_llama_cpp() {
         });
         match (get(&case, "prompt"), &ours) {
             (Some(Json::String(want)), Some(Ok(got))) => {
-                assert_eq!(got, want, "request {n}: {}", dump(body));
+                let want = exact_big_integers(want, body);
+                assert_eq!(got, &want, "request {n}: {}", dump(body));
                 rendered += 1;
             }
             (None, Some(Err(_))) => refused += 1,
