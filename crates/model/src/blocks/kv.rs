@@ -33,10 +33,14 @@
 use std::ops::Range;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    DevicePtr, ENTRY_CELLS, Event, PinnedBuffer, Plan, PlanBuffers, PlanConfig, Planner, Segment,
-    Stream,
+use ares_cuda::Segment;
+use ares_gpu::{
+    AttendBuffers, AttnRow, CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, Gpu,
+    GpuDevice,
+};
+use ares_gpu::{
+    AttentionKernels as _, DeviceBuffer as _, Event as _, PinnedBuffer as _, Plan as _,
+    Planner as _, Stream as _,
 };
 use ares_runtime::ModelError;
 
@@ -161,9 +165,9 @@ pub(crate) fn writing_rows(
 /// The pairs of a conversion job on the device: the exact slot, then the page
 /// whose converted entry receives it.
 #[derive(Debug)]
-struct Jobs {
-    host: PinnedBuffer,
-    device: DeviceBuffer,
+struct Jobs<B: Gpu> {
+    host: B::PinnedBuffer,
+    device: B::DeviceBuffer,
     /// Jobs one region holds; a record has two flushes, each with a region of
     /// its own so that the second does not overwrite what the first copy reads.
     room: usize,
@@ -171,25 +175,25 @@ struct Jobs {
 
 /// One K/V group: its layers, their exact pool and the group's table.
 #[derive(Debug)]
-pub(crate) struct Group {
+pub(crate) struct Group<B: Gpu = Cuda> {
     layers: Vec<Layer>,
     forms: Option<Forms>,
-    exact: Option<DeviceBuffer>,
+    exact: Option<B::DeviceBuffer>,
     /// The table of the group on the device, when it is not the step's.
-    own: Option<DeviceBuffer>,
+    own: Option<B::DeviceBuffer>,
     /// Page-table entries per sequence.
     stride: u32,
     /// What the group's table holds on the device, entry by entry; empty when
     /// the group reads the step's table as the conductor wrote it.
     mirror: Vec<u32>,
-    stage: Option<PinnedBuffer>,
-    jobs: Option<Jobs>,
+    stage: Option<B::PinnedBuffer>,
+    jobs: Option<Jobs<B>>,
     /// Recorded behind the last copy from `stage` and from each region of the
     /// jobs, and whether it is on its way: a part that prepares several steps
     /// of its own within one step of the model (an MTP block's links), or a
     /// record with several page copies, writes a pinned buffer again only when
     /// the device has read it.
-    sent: [Event; 3],
+    sent: [B::Event; 3],
     sending: [bool; 3],
     /// The draft windows of the step last prepared: the slot and the position
     /// of the first row.
@@ -199,15 +203,15 @@ pub(crate) struct Group {
     far: Option<FarLayers>,
 }
 
-impl Group {
+impl<B: Gpu> Group<B> {
     /// The group of `layers`, whose K and V are in `formats`, with `slots`
     /// exact slots (none for a group without exact entries). `own_table` gives
     /// the group a table of its own; a group with exact entries has one when
     /// it is not the step's (`step_table`: its entries are written into the
     /// table the runtime keeps).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        device: &Device,
+    pub(crate) fn new<D: GpuDevice<Gpu = B>>(
+        device: &D,
         ledger: &mut Ledger,
         what: &str,
         layers: Vec<Layer>,
@@ -218,6 +222,7 @@ impl Group {
         stride: u32,
         own_table: bool,
     ) -> Result<Self, ModelError> {
+        let device = ares_gpu::device_of(device);
         let newest = newest_cells(formats.0, formats.1);
         let geos: Vec<CacheGeometry> = layers.iter().map(|layer| layer.geo).collect();
         let entries = max_slots as usize * stride as usize;
@@ -228,7 +233,7 @@ impl Group {
         let own = if own_table {
             let bytes = (entries as u64 * 4).max(16);
             ledger.reserve(format!("{what}: page table"), bytes)?;
-            let table = DeviceBuffer::new(device, bytes)?;
+            let table = B::DeviceBuffer::new(device, bytes)?;
             // The mirror of the table starts as zeros, and so must the table: a
             // step writes only the entries that differ from the mirror.
             table.write(0, &vec![0u8; bytes as usize])?;
@@ -238,7 +243,7 @@ impl Group {
         };
         let synced = slots > 0 || own_table;
         let stage = synced
-            .then(|| PinnedBuffer::new(device, (entries * 4).max(16)))
+            .then(|| B::PinnedBuffer::new(device, (entries * 4).max(16)))
             .transpose()
             .map_err(ModelError::from)?;
         let jobs = if slots > 0 {
@@ -246,8 +251,8 @@ impl Group {
             let bytes = 2 * room * 8;
             ledger.reserve(format!("{what}: conversion jobs"), bytes as u64)?;
             Some(Jobs {
-                host: PinnedBuffer::new(device, bytes)?,
-                device: DeviceBuffer::new(device, bytes as u64)?,
+                host: B::PinnedBuffer::new(device, bytes)?,
+                device: B::DeviceBuffer::new(device, bytes as u64)?,
                 room,
             })
         } else {
@@ -256,13 +261,13 @@ impl Group {
         Ok(Self {
             layers,
             forms: (slots > 0).then(|| Forms::new(slots, pages, newest)),
-            exact: (slots > 0).then(|| DeviceBuffer::new(device, exact_bytes)).transpose()?,
+            exact: (slots > 0).then(|| B::DeviceBuffer::new(device, exact_bytes)).transpose()?,
             own,
             stride,
             mirror: if synced { vec![0; entries] } else { Vec::new() },
             stage,
             jobs,
-            sent: [Event::new(device)?, Event::new(device)?, Event::new(device)?],
+            sent: [B::Event::new(device)?, B::Event::new(device)?, B::Event::new(device)?],
             sending: [false; 3],
             windows: Vec::new(),
             far: None,
@@ -295,7 +300,7 @@ impl Group {
     /// range to the next).
     pub(crate) fn copy_far(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         layer: &Layer,
         slots: Range<u32>,
         to: DevicePtr,
@@ -359,18 +364,18 @@ impl Group {
 
     /// Bytes the pool and the table take on the device.
     pub(crate) fn bytes(&self) -> u64 {
-        self.exact.as_ref().map_or(0, DeviceBuffer::len)
-            + self.own.as_ref().map_or(0, DeviceBuffer::len)
+        self.exact.as_ref().map_or(0, |buffer| buffer.len())
+            + self.own.as_ref().map_or(0, |buffer| buffer.len())
     }
 
     /// The exact pool, for tests that read it.
-    pub(crate) fn exact_buffer(&self) -> Option<&DeviceBuffer> {
+    pub(crate) fn exact_buffer(&self) -> Option<&B::DeviceBuffer> {
         self.exact.as_ref()
     }
 
     /// The group's own page table, for tests that read it.
     #[cfg(test)]
-    pub(crate) fn own_table(&self) -> Option<&DeviceBuffer> {
+    pub(crate) fn own_table(&self) -> Option<&B::DeviceBuffer> {
         self.own.as_ref()
     }
 
@@ -381,7 +386,7 @@ impl Group {
 
     /// The exact pool on the device (null without one).
     pub(crate) fn exact(&self) -> DevicePtr {
-        self.exact.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr)
+        self.exact.as_ref().map_or(DevicePtr::NULL, |buffer| buffer.ptr())
     }
 
     /// Where the exact entries of `layer` are: null when the formats have no
@@ -392,7 +397,7 @@ impl Group {
 
     /// The table the group's kernels read: its own, or the step's.
     pub(crate) fn table(&self, step: DevicePtr) -> DevicePtr {
-        self.own.as_ref().map_or(step, DeviceBuffer::ptr)
+        self.own.as_ref().map_or(step, |buffer| buffer.ptr())
     }
 
     /// The group's page-table entries, which the plans of its attention are
@@ -478,12 +483,6 @@ impl Group {
         self.forms.as_ref().and_then(|forms| forms.ahead(slot))
     }
 
-    /// The most rows of a draft window of the group, when its formats bound
-    /// them (`forms::window_limit`).
-    pub(crate) fn window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
-        has_exact(k, v).then(|| window_limit(newest_cells(k, v)))
-    }
-
     /// Prepares a step: converts what left its window, gives the pages the rows
     /// write exact slots, writes the group's table where it differs from the
     /// entries those imply, and queues the conversions in front of the step's
@@ -495,8 +494,8 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
-        kernels: Option<&AttentionKernels>,
-        stream: &Stream,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
         reaches: &[Reach],
         conductor: &[u32],
         step_table: DevicePtr,
@@ -525,7 +524,7 @@ impl Group {
     /// the conversions to run.
     fn prepare_table(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         reaches: &[Reach],
         conductor: &[u32],
         step_table: DevicePtr,
@@ -546,7 +545,7 @@ impl Group {
         }
         self.wait_sent(0)?;
         let Some(stage) = &mut self.stage else { return Ok(Vec::new()) };
-        let table = self.own.as_ref().map_or(step_table, DeviceBuffer::ptr);
+        let table = self.own.as_ref().map_or(step_table, |buffer| buffer.ptr());
         let mut used = 0usize;
         for r in reaches {
             let base = r.slot as usize * stride;
@@ -601,8 +600,8 @@ impl Group {
     /// the jobs lie on the device: a step's two flushes have one each.
     pub(crate) fn convert(
         &mut self,
-        kernels: Option<&AttentionKernels>,
-        stream: &Stream,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
         pages: DevicePtr,
         status: DevicePtr,
         jobs: &[Convert],
@@ -639,8 +638,8 @@ impl Group {
     /// own, and a page that is converted to make room for it is converted first).
     pub(crate) fn copy_page(
         &mut self,
-        kernels: &AttentionKernels,
-        stream: &Stream,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
         pages: DevicePtr,
         status: DevicePtr,
         from: u32,
@@ -692,7 +691,7 @@ impl Group {
     /// window, the rows from there on read it converted ([`Group::ahead`]).
     pub(crate) fn plan_rows(
         &self,
-        planner: &mut Planner,
+        planner: &mut B::Planner,
         segments: &[Segment],
         conductor: &[u32],
         stride: u32,
@@ -734,19 +733,19 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plans(
         &self,
-        config: PlanConfig,
+        config: B::PlanConfig,
         n_rows: u32,
         segments: &[Segment],
         conductor: &[u32],
         stride: u32,
         state_bytes: u64,
-    ) -> Result<Vec<(u32, Plan)>, ModelError> {
-        let mut plans: Vec<(u32, Plan)> = Vec::new();
+    ) -> Result<Vec<(u32, B::Plan)>, ModelError> {
+        let mut plans: Vec<(u32, B::Plan)> = Vec::new();
         for layer in &self.layers {
             if plans.iter().any(|(heads, _)| *heads == layer.geo.kv_heads) {
                 continue;
             }
-            let mut planner = Planner::new(layer.geo, config, n_rows);
+            let mut planner = B::Planner::new(layer.geo, config, n_rows);
             self.plan_rows(&mut planner, segments, conductor, stride);
             let plan = planner.finish();
             let state = plan.state_bytes(&layer.geo);
@@ -756,7 +755,7 @@ impl Group {
                      reserved (a step of {n_rows} rows, {} KV heads, {} slots; segments (rows at \
                      cell, direct): {:?}; kinds {:?})",
                     layer.geo.kv_heads,
-                    plan.state_slots,
+                    plan.state_slots(),
                     segments.iter().map(|s| (s.n_rows, s.pos0, s.direct)).collect::<Vec<_>>(),
                     segments
                         .iter()
@@ -790,8 +789,8 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn append(
         &self,
-        kernels: &AttentionKernels,
-        stream: &Stream,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
         layer: &Layer,
         rows: DevicePtr,
         k: DevicePtr,
@@ -844,10 +843,10 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn attend(
         &self,
-        kernels: &AttentionKernels,
-        stream: &Stream,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
         layer: &Layer,
-        plan: &PlanBuffers,
+        plan: &B::PlanBuffers,
         step_table: DevicePtr,
         pages: DevicePtr,
         q: DevicePtr,
@@ -882,7 +881,7 @@ impl Group {
     /// waited for the stream.
     pub(crate) unsafe fn page_out(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         page: u32,
         dst: *mut u8,
@@ -939,8 +938,8 @@ impl Group {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn page_in(
         &mut self,
-        kernels: Option<&AttentionKernels>,
-        stream: &Stream,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
         pages: DevicePtr,
         status: DevicePtr,
         page: u32,
@@ -1004,8 +1003,8 @@ impl Group {
     /// step otherwise, and a transfer is no step.
     fn convert_now(
         &mut self,
-        kernels: Option<&AttentionKernels>,
-        stream: &Stream,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
         pages: DevicePtr,
         status: DevicePtr,
         jobs: &[Convert],
@@ -1021,7 +1020,7 @@ impl Group {
     /// where. The stream orders the copy in front of its kernels.
     fn upload(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         jobs: &[Convert],
         region: usize,
     ) -> Result<DevicePtr, ModelError> {
@@ -1065,6 +1064,20 @@ impl Group {
         }
         Ok(())
     }
+}
+
+impl Group {
+    /// The most rows of a draft window of a group, when its formats bound
+    /// them ([`draft_window_limit`]), for the code that names the group of CUDA.
+    pub(crate) fn window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
+        draft_window_limit(k, v)
+    }
+}
+
+/// The most rows of a draft window of a group whose K and V are in these
+/// formats, when the formats bound them (`forms::window_limit`).
+pub(crate) fn draft_window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
+    has_exact(k, v).then(|| window_limit(newest_cells(k, v)))
 }
 
 fn exhausted(e: Exhausted) -> ModelError {

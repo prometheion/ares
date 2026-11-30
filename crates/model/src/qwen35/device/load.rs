@@ -28,10 +28,11 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, Precision,
-    RecurrentShape, Stream, WeightLayout, WeightRange,
+use ares_cuda::{Kernels, WeightRange};
+use ares_gpu::{
+    Cuda, DevicePtr, EmbedRows, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
 };
+use ares_gpu::{DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::ModelError;
 
 use super::choose::{Balance, Chooser, LayoutReport, Layouts, Prep, Shape, Usage};
@@ -60,6 +61,7 @@ pub(crate) struct Mat {
 impl Mat {
     /// The bytes of the matrix in the arena.
     pub fn bytes(&self) -> u64 {
+        // The bytes of a layout are the same on every backend (`ares_quant::layout`).
         Kernels::layout_bytes(self.ty, self.layout, self.n_out, self.n_in).unwrap_or(0)
     }
 }
@@ -152,10 +154,10 @@ struct Item<'g> {
 }
 
 /// The arena being laid out.
-struct Layout<'g, 'c> {
+struct Layout<'g, 'c, B: Gpu> {
     items: Vec<Item<'g>>,
     len: u64,
-    chooser: Chooser<'c>,
+    chooser: Chooser<'c, B>,
     /// What the matrices of the model's blocks are used for.
     model: Usage,
     /// How the norm in front of a half block is prepared for its products.
@@ -163,7 +165,7 @@ struct Layout<'g, 'c> {
     ranges: Ranges,
 }
 
-impl<'g> Layout<'g, '_> {
+impl<'g, B: Gpu> Layout<'g, '_, B> {
     fn push(&mut self, source: Source<'g>) -> u64 {
         let at = self.len.next_multiple_of(ALIGN);
         self.len = at + source.len();
@@ -347,8 +349,8 @@ struct Tables {
 
 /// The weights of one device.
 #[derive(Debug)]
-pub(crate) struct DeviceWeights {
-    arena: DeviceBuffer,
+pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
+    arena: B::DeviceBuffer,
     pub blocks: Vec<BlockW>,
     /// The token embedding, on the device that embeds the step's tokens.
     pub embedding: Option<EmbedW>,
@@ -370,7 +372,7 @@ pub(crate) struct DeviceWeights {
     pub layouts: LayoutReport,
 }
 
-impl DeviceWeights {
+impl<B: Gpu> DeviceWeights<B> {
     /// The device address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
         self.arena.ptr().offset(at)
@@ -404,9 +406,9 @@ impl DeviceWeights {
     /// head's rows every device follows.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
-        device: &Device,
-        kernels: &Kernels,
-        layers: &LayerKernels,
+        device: &B::Device,
+        kernels: &B::Kernels,
+        layers: &B::LayerKernels,
         ledger: &mut Ledger,
         c: &Config,
         w: &Weights<'_>,
@@ -416,8 +418,14 @@ impl DeviceWeights {
         opts: LoadOptions,
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
-        let chooser =
-            Chooser::new(device, kernels, layers, opts.layouts, opts.precision, opts.prompt_rows);
+        let chooser = Chooser::<B>::new(
+            device,
+            kernels,
+            layers,
+            opts.layouts,
+            opts.precision,
+            opts.prompt_rows,
+        );
         let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
         let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
         // The tensors are laid out twice: once for the chooser to see every
@@ -436,7 +444,7 @@ impl DeviceWeights {
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
         ledger.reserve("qwen35 weights", bytes)?;
-        let arena = DeviceBuffer::new(device, bytes)?;
+        let arena = B::DeviceBuffer::new(device, bytes)?;
         let begun = Instant::now();
         // A matrix in its device layout is uploaded in the file's and
         // rearranged by a kernel, so its file form needs a place for a
@@ -446,7 +454,7 @@ impl DeviceWeights {
         let tail_of = |item: &Item<'_>| {
             let at = bytes.checked_sub(item.source.len())? / ALIGN * ALIGN;
             let end = item.at
-                + Kernels::layout_bytes(
+                + B::Kernels::layout_bytes(
                     item.rearrange?.0,
                     WeightLayout::Device,
                     item.rearrange?.1,
@@ -459,8 +467,9 @@ impl DeviceWeights {
             .filter(|item| item.rearrange.is_some() && tail_of(item).is_none())
             .map(|item| item.source.len())
             .max();
-        let scratch = scratch_bytes.map(|b| DeviceBuffer::new(device, b.max(ALIGN))).transpose()?;
-        let stream = Stream::new(device, 0)?;
+        let scratch =
+            scratch_bytes.map(|b| B::DeviceBuffer::new(device, b.max(ALIGN))).transpose()?;
+        let stream = B::Stream::new(device)?;
         let mut reader = Reader::new();
         for item in &items {
             let Some((ty, n_out, n_in)) = item.rearrange else {
@@ -507,8 +516,8 @@ impl DeviceWeights {
 /// the draft chain picks and the head first (the largest matrices find room
 /// behind them in the arena to be rearranged from), then the blocks, then
 /// the MTP block.
-fn tables<'g>(
-    layout: &mut Layout<'g, '_>,
+fn tables<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
     c: &Config,
     w: &Weights<'g>,
     plan: &DevicePlan,
@@ -613,8 +622,8 @@ fn tables<'g>(
 
 /// Lays out the rows of the output head `m` that a device holds ([`head_parts`]),
 /// or, with `in_file`, as one matrix in the file's layout whatever is faster.
-fn head_rows<'g>(
-    layout: &mut Layout<'g, '_>,
+fn head_rows<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
     m: &Matrix<'g>,
     parts: Vec<Vec<Range<usize>>>,
     usage: Usage,
@@ -635,8 +644,8 @@ fn head_rows<'g>(
 /// the layout that is faster for its product; the parts read one input, which
 /// a launch of its own prepares. Two parts that both keep the file's layout
 /// are laid out as one matrix, of which the first rows can be read alone.
-fn head_parts<'g>(
-    layout: &mut Layout<'g, '_>,
+fn head_parts<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
     m: &Matrix<'g>,
     parts: Vec<Vec<Range<usize>>>,
     usage: Usage,
@@ -681,8 +690,8 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
 
 /// Lays out the MTP block: the model's next-token-prediction block with all
 /// its heads, and the draft head as the first rows of `head`.
-fn mtp<'g>(
-    layout: &mut Layout<'g, '_>,
+fn mtp<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
     c: &Config,
     w: &Weights<'g>,
     plan: &DraftPlan,
@@ -767,8 +776,8 @@ fn mtp<'g>(
     })
 }
 
-fn block<'g>(
-    layout: &mut Layout<'g, '_>,
+fn block<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
     c: &Config,
     w: &Weights<'g>,
     layer: usize,

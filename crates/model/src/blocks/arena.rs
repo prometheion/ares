@@ -10,7 +10,8 @@
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_cuda::{DeviceBuffer, WeightRange};
+use ares_cuda::WeightRange;
+use ares_gpu::{DeviceBuffer as _, Gpu, GpuBuffer};
 use ares_runtime::ModelError;
 
 use crate::files::Matrix;
@@ -54,9 +55,9 @@ impl Source<'_> {
 
     /// Writes the bytes at offset `at` of `arena`. The upload has reached
     /// the device when this returns.
-    pub(crate) fn write(
+    pub(crate) fn write<T: GpuBuffer>(
         &self,
-        arena: &DeviceBuffer,
+        arena: &T,
         at: u64,
         reader: &mut Reader,
     ) -> Result<(), ModelError> {
@@ -87,23 +88,28 @@ impl Source<'_> {
                         }
                     }
                 }
-                arena.write(at, gathered)?;
+                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, gathered)?;
             }
             Source::Floats(f) => {
                 let bytes = &mut reader.gathered;
                 bytes.clear();
                 bytes.extend(f.iter().flat_map(|v| v.to_le_bytes()));
-                arena.write(at, bytes)?;
+                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)?;
             }
             Source::Words(w) => {
                 let bytes = &mut reader.gathered;
                 bytes.clear();
                 bytes.extend(w.iter().flat_map(|v| v.to_le_bytes()));
-                arena.write(at, bytes)?;
+                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)?;
             }
         }
         Ok(())
     }
+}
+
+/// A synchronous write of `bytes` at offset `at` of `arena`.
+fn write_at<B: Gpu>(arena: &B::DeviceBuffer, at: u64, bytes: &[u8]) -> Result<(), ModelError> {
+    Ok(arena.write(at, bytes)?)
 }
 
 /// The bytes read from a file at a time.
@@ -252,9 +258,18 @@ impl Reader {
 
     /// Uploads `bytes` to offset `at` of `arena`: at once from where they are
     /// when their pages are in memory, otherwise a piece at a time.
-    pub(crate) fn upload(
+    pub(crate) fn upload<T: GpuBuffer>(
         &mut self,
-        arena: &DeviceBuffer,
+        arena: &T,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<(), ModelError> {
+        self.upload_on::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)
+    }
+
+    fn upload_on<B: Gpu>(
+        &mut self,
+        arena: &B::DeviceBuffer,
         at: u64,
         bytes: &[u8],
     ) -> Result<(), ModelError> {

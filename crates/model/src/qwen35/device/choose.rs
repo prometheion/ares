@@ -91,9 +91,13 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
-use ares_cuda::{
-    ActivationForm, Device, DeviceBuffer, DevicePtr, Event, Kernels, LayerKernels, LayoutTable,
-    MAX_BATCH, OutputGate, Precision, PrefillChoice, PrefillPath, Stream, WeightLayout,
+use ares_cuda::MAX_BATCH;
+use ares_gpu::{
+    ActivationForm, Cuda, DevicePtr, Gpu, LayoutSummary, OutputGate, Precision, PrefillChoice,
+    PrefillPath, WeightLayout,
+};
+use ares_gpu::{
+    Device as _, DeviceBuffer as _, Event as _, Kernels as _, LayerKernels as _, Stream as _,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -152,8 +156,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// How a matrix in the file's layout is multiplied with `n` rows: `None` for
 /// the decode kernels, or the path of the tile kernels.
-pub(crate) fn file_path(
-    kernels: &Kernels,
+pub(crate) fn file_path<B: Gpu>(
+    kernels: &B::Kernels,
     precision: Precision,
     ty: GgmlType,
     n: u32,
@@ -161,8 +165,8 @@ pub(crate) fn file_path(
     match precision {
         Precision::Exact => Ok(Some(PrefillPath::F16)),
         Precision::Fast => {
-            let decode = Kernels::decode_kernel_rows(ty)
-                .or_else(|| Kernels::has_fast_matvec(ty).then_some(MAX_BATCH));
+            let decode = B::Kernels::decode_kernel_rows(ty)
+                .or_else(|| B::Kernels::has_fast_matvec(ty).then_some(MAX_BATCH));
             match decode {
                 Some(limit) if n <= limit.min(MAX_BATCH) => Ok(None),
                 _ => Ok(Some(kernels.prefill_path_for(ty, Precision::Fast)?)),
@@ -178,14 +182,14 @@ pub(crate) fn file_path(
 /// from there on the tile kernels multiply the file's layout, whatever the
 /// type. (`Precision::Exact` multiplies with the tile kernels' f16 path and
 /// has no such window.)
-pub(crate) fn decode_in_batches(
+pub(crate) fn decode_in_batches<B: Gpu>(
     precision: Precision,
     mut types: impl Iterator<Item = GgmlType>,
     n: u32,
 ) -> bool {
     matches!(precision, Precision::Fast)
         && n > MAX_BATCH
-        && types.all(|ty| Kernels::decode_kernel_rows(ty).is_some_and(|limit| n <= limit))
+        && types.all(|ty| B::Kernels::decode_kernel_rows(ty).is_some_and(|limit| n <= limit))
 }
 
 /// What a matrix is used for, as far as its layout depends on it.
@@ -262,7 +266,7 @@ pub struct LayoutReport {
     /// Which kernel of the device layout serves which number of rows above
     /// those of a decode step, per type that has matrices in it
     /// (`Kernels::measure_layout`).
-    pub layout_tables: Vec<LayoutTable>,
+    pub layout_tables: Vec<LayoutSummary>,
     /// How long the tables of the kernels and the probes took.
     pub tables: Duration,
     pub probes_time: Duration,
@@ -351,40 +355,45 @@ impl Balance {
 }
 
 /// A buffer of the probe that grows to what a shape needs.
-#[derive(Default)]
-struct Grown(Option<DeviceBuffer>);
+struct Grown<B: Gpu>(Option<B::DeviceBuffer>);
 
-impl Grown {
-    fn ensure(&mut self, device: &Device, bytes: u64) -> Result<DevicePtr, ModelError> {
+impl<B: Gpu> Default for Grown<B> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<B: Gpu> Grown<B> {
+    fn ensure(&mut self, device: &B::Device, bytes: u64) -> Result<DevicePtr, ModelError> {
         if self.0.as_ref().is_none_or(|b| b.len() < bytes) {
             // Free the old one first: the probe must not hold both.
             self.0 = None;
-            self.0 = Some(DeviceBuffer::new(device, bytes.max(64))?);
+            self.0 = Some(B::DeviceBuffer::new(device, bytes.max(64))?);
         }
         Ok(self.0.as_ref().expect("allocated above").ptr())
     }
 
     fn len(&self) -> u64 {
-        self.0.as_ref().map_or(0, DeviceBuffer::len)
+        self.0.as_ref().map_or(0, |buffer| buffer.len())
     }
 }
 
 /// The device memory and the clock of the probes.
-struct Probe {
-    stream: Stream,
-    start: Event,
-    end: Event,
+struct Probe<B: Gpu> {
+    stream: B::Stream,
+    start: B::Event,
+    end: B::Event,
     /// The weights: as many bytes as the device's weights will be.
-    w: DeviceBuffer,
+    w: B::DeviceBuffer,
     /// Where in the weights the next launch reads.
     cursor: u64,
-    x: Grown,
-    act_q: Grown,
-    act_h: Grown,
-    y: Grown,
+    x: Grown<B>,
+    act_q: Grown<B>,
+    act_h: Grown<B>,
+    y: Grown<B>,
 }
 
-impl Probe {
+impl<B: Gpu> Probe<B> {
     /// The place of a matrix of `bytes` bytes for the next launch: behind the
     /// one before, from the start again at the end of the buffer.
     fn place(&mut self, bytes: u64) -> DevicePtr {
@@ -453,10 +462,10 @@ struct Costed {
 /// notes the groups it is asked about ([`Chooser::group`] answers with the
 /// file's layout); [`Chooser::decide`] then probes and decides, and the
 /// second time the answers are the decisions, in the same order.
-pub(crate) struct Chooser<'a> {
-    device: &'a Device,
-    kernels: &'a Kernels,
-    layers: &'a LayerKernels,
+pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
+    device: &'a B::Device,
+    kernels: &'a B::Kernels,
+    layers: &'a B::LayerKernels,
     policy: Layouts,
     precision: Precision,
     /// The rows of a group of prompt rows.
@@ -465,7 +474,7 @@ pub(crate) struct Chooser<'a> {
     decided: Option<Vec<Vec<WeightLayout>>>,
     /// The next group of the second pass.
     next: usize,
-    probe: Option<Probe>,
+    probe: Option<Probe<B>>,
     /// The types of matrices that products read in the file's layout without
     /// a group (a head that keeps the file's layout): their paths are
     /// measured with the groups'.
@@ -478,14 +487,14 @@ pub(crate) struct Chooser<'a> {
     report: LayoutReport,
 }
 
-impl<'a> Chooser<'a> {
+impl<'a, B: Gpu> Chooser<'a, B> {
     /// A chooser for matrices on `device`, whose products run with
     /// `precision`; `prompt_rows` is the number of rows prompts are read in
     /// at a time.
     pub fn new(
-        device: &'a Device,
-        kernels: &'a Kernels,
-        layers: &'a LayerKernels,
+        device: &'a B::Device,
+        kernels: &'a B::Kernels,
+        layers: &'a B::LayerKernels,
         policy: Layouts,
         precision: Precision,
         prompt_rows: u32,
@@ -525,7 +534,7 @@ impl<'a> Chooser<'a> {
         if self.decided.is_none() {
             return;
         }
-        let bytes = |l| Kernels::layout_bytes(ty, l, n_out, n_in).unwrap_or(0);
+        let bytes = |l| B::Kernels::layout_bytes(ty, l, n_out, n_in).unwrap_or(0);
         let i = usize::from(layout == WeightLayout::Device);
         self.report.matrices[i] += 1;
         self.report.bytes[i] += bytes(layout);
@@ -612,7 +621,7 @@ impl<'a> Chooser<'a> {
 
         // The probes of every group, on weights as large as the device's.
         let free = self.device.room()?;
-        let l2 = u64::from(self.device.info().l2_cache_bytes);
+        let l2 = u64::from(self.device.l2_cache_bytes());
         let least = PROBE_WEIGHT_BYTES.max(2 * l2);
         let room = weight_bytes.min(free.saturating_sub(PROBE_HEADROOM_BYTES)).max(least);
         let groups = self.groups.clone();
@@ -843,9 +852,9 @@ impl<'a> Chooser<'a> {
             // Which kernel of the device layout serves which number of rows
             // on this device: the products below are launched by that table.
             let begun = Instant::now();
-            let table = match self.kernels.layout_table(ty)? {
-                table if table.measured => table,
-                _ => self.kernels.measure_layout(ty)?,
+            let table: LayoutSummary = match self.kernels.layout_table(ty)?.into() {
+                table @ LayoutSummary { measured: true, .. } => table,
+                _ => self.kernels.measure_layout(ty)?.into(),
             };
             self.report.layout_tables.push(table);
             self.measured_types.push(ty);
@@ -856,11 +865,11 @@ impl<'a> Chooser<'a> {
         self.report.probes_time += begun.elapsed();
         let mut file_f16 = [false; 2];
         for (f16, n) in file_f16.iter_mut().zip(rows) {
-            let batched = decode_in_batches(self.precision, std::iter::once(ty), n);
+            let batched = decode_in_batches::<B>(self.precision, std::iter::once(ty), n);
             *f16 = n > 0
                 && !batched
                 && matches!(
-                    file_path(self.kernels, self.precision, ty, n)?,
+                    file_path::<B>(self.kernels, self.precision, ty, n)?,
                     Some(PrefillPath::F16 | PrefillPath::F16Flush)
                 );
         }
@@ -882,14 +891,14 @@ impl<'a> Chooser<'a> {
     /// The probe's stream, clock and buffers, made when first needed, with
     /// `room` bytes of weights.
     fn probe<'p>(
-        probe: &'p mut Option<Probe>,
-        device: &Device,
+        probe: &'p mut Option<Probe<B>>,
+        device: &B::Device,
         room: u64,
         report: &mut LayoutReport,
-    ) -> Result<&'p mut Probe, ModelError> {
+    ) -> Result<&'p mut Probe<B>, ModelError> {
         if probe.is_none() {
-            let stream = Stream::new(device, 0)?;
-            let w = DeviceBuffer::new(device, room)?;
+            let stream = B::Stream::new(device)?;
+            let w = B::DeviceBuffer::new(device, room)?;
             // What the buffers hold does not matter to the time of a product
             // (no kernel of these types branches on or addresses by a value)
             // as long as it is numbers: small codes and scales here,
@@ -899,8 +908,8 @@ impl<'a> Chooser<'a> {
             report.probe_bytes = room;
             *probe = Some(Probe {
                 stream,
-                start: Event::timed(device)?,
-                end: Event::timed(device)?,
+                start: B::Event::timed(device)?,
+                end: B::Event::timed(device)?,
                 w,
                 cursor: 0,
                 x: Grown::default(),
@@ -929,9 +938,10 @@ impl<'a> Chooser<'a> {
         let fresh = probe.x.len() < x_bytes;
         let x = probe.x.ensure(device, x_bytes)?;
         let values = u64::from(n) * u64::from(n_in);
-        let act_q = probe.act_q.ensure(device, Kernels::quantized_activation_bytes(n_in, n))?;
-        let act_h =
-            probe.act_h.ensure(device, Kernels::activation_bytes(ActivationForm::F16, n_in, n))?;
+        let act_q = probe.act_q.ensure(device, B::Kernels::quantized_activation_bytes(n_in, n))?;
+        let act_h = probe
+            .act_h
+            .ensure(device, B::Kernels::activation_bytes(ActivationForm::F16, n_in, n))?;
         if fresh {
             // SAFETY: the whole buffer.
             unsafe { probe.stream.fill(x, 0x3c, probe.x.len() as usize)? };
@@ -941,7 +951,7 @@ impl<'a> Chooser<'a> {
         let copy = act_q.offset(act::Layout::of(values).values_at);
         let (int8, f16) = (ActivationForm::Int8, ActivationForm::F16);
         let gate = OutputGate::Silu;
-        let launch = |stream: &Stream, as_f16: bool| -> Result<(), ModelError> {
+        let launch = |stream: &B::Stream, as_f16: bool| -> Result<(), ModelError> {
             // SAFETY: the probe's buffers hold `n` rows of `n_in` values and
             // either form of them; the inputs of the fused kernels are the
             // same rows, read only.
@@ -955,7 +965,7 @@ impl<'a> Chooser<'a> {
                         kernels.prepare_activations(stream, f16, x, act_h, n_in, n)?;
                     }
                     (Prep::GatedNorm { heads, width }, as_f16) => {
-                        let fused = heads <= LayerKernels::GATED_NORM_F16_MAX_HEADS;
+                        let fused = heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS;
                         if as_f16 && fused {
                             layers.gated_norm_f16(
                                 stream, gate, x, x, x, act_h, n, heads, width, 1e-6,
@@ -971,7 +981,7 @@ impl<'a> Chooser<'a> {
                         }
                     }
                     (Prep::Swiglu, as_f16) => {
-                        let fused = n_in <= LayerKernels::SWIGLU_F16_MAX_WIDTH;
+                        let fused = n_in <= B::LayerKernels::SWIGLU_F16_MAX_WIDTH;
                         if as_f16 && fused {
                             layers.swiglu_f16(stream, x, x, act_h, n, n_in)?;
                         } else {
@@ -1017,10 +1027,10 @@ impl<'a> Chooser<'a> {
         let (device, kernels, precision) = (self.device, self.kernels, self.precision);
         let invalid = || ModelError::Invalid(format!("{ty} has no rows of {n_in} values"));
         let row_bytes =
-            Kernels::layout_bytes(ty, WeightLayout::File, 1, n_in).ok_or_else(invalid)?;
+            B::Kernels::layout_bytes(ty, WeightLayout::File, 1, n_in).ok_or_else(invalid)?;
         let most_rows = rows[0].max(rows[1]);
         let full_rows = n_out;
-        let l2 = u64::from(device.info().l2_cache_bytes);
+        let l2 = u64::from(device.l2_cache_bytes());
         // The rows of the probe matrix: the matrix's, as far as the bounds allow.
         let n_out = n_out
             .min((PROBE_WEIGHT_BYTES.max(l2 * 5 / 4) / row_bytes.max(1)) as u32)
@@ -1043,11 +1053,11 @@ impl<'a> Chooser<'a> {
         let batches = u64::from(most_rows.div_ceil(MAX_BATCH));
         let act_q = probe.act_q.ensure(
             device,
-            Kernels::quantized_activation_bytes(n_in, most_rows) + 64 * batches + 256,
+            B::Kernels::quantized_activation_bytes(n_in, most_rows) + 64 * batches + 256,
         )?;
         let act_h = probe
             .act_h
-            .ensure(device, Kernels::activation_bytes(ActivationForm::F16, n_in, most_rows))?;
+            .ensure(device, B::Kernels::activation_bytes(ActivationForm::F16, n_in, most_rows))?;
         let y = probe.y.ensure(device, u64::from(most_rows) * u64::from(n_out) * 4)?;
         if fresh_x {
             // SAFETY: the whole buffer.
@@ -1062,16 +1072,16 @@ impl<'a> Chooser<'a> {
             let burst = if n <= 2 * MAX_BATCH { BURST_FEW } else { BURST_MANY };
             // The file's layout: the decode kernels in one launch or several,
             // or the tile kernels, as a step multiplies it.
-            let batched = decode_in_batches(precision, std::iter::once(ty), n);
-            let path = file_path(kernels, precision, ty, n)?;
+            let batched = decode_in_batches::<B>(precision, std::iter::once(ty), n);
+            let path = file_path::<B>(kernels, precision, ty, n)?;
             let per = if batched { MAX_BATCH } else { n };
-            let stride = Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);
+            let stride = B::Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);
             let ranges = move || {
                 (0..n.div_ceil(per)).map(move |b| {
                     (b * per, per.min(n - b * per), act_q.offset(u64::from(b) * stride))
                 })
             };
-            let file_runs = (path.is_some() && !batched) || Kernels::has_fast_matvec(ty);
+            let file_runs = (path.is_some() && !batched) || B::Kernels::has_fast_matvec(ty);
             // SAFETY: the probe's buffers hold `most_rows` rows of `n_in`
             // values in every form and their products with `n_out` rows.
             unsafe {
@@ -1098,7 +1108,7 @@ impl<'a> Chooser<'a> {
                 }
                 kernels.prepare_activations(stream, ActivationForm::F16, x, act_h, n_in, n)?;
             }
-            let file = |stream: &Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let file = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
                 // SAFETY: as above; the activations were prepared for the path.
                 unsafe {
                     match path {
@@ -1120,7 +1130,7 @@ impl<'a> Chooser<'a> {
                 }
                 Ok(())
             };
-            let rearranged = |stream: &Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let rearranged = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
                 // SAFETY: as above.
                 unsafe {
                     kernels.product(
@@ -1273,13 +1283,15 @@ mod tests {
 
     #[test]
     fn matrices_take_the_decode_kernels_in_launches_only_where_those_are_faster() {
-        let fast =
-            |types: &[GgmlType], n| decode_in_batches(Precision::Fast, types.iter().copied(), n);
+        let fast = |types: &[GgmlType], n| {
+            decode_in_batches::<Cuda>(Precision::Fast, types.iter().copied(), n)
+        };
         for ty in ares_core::ggml_type::ALL_TYPES.into_iter().filter(|t| t.is_weight()) {
             // One launch takes up to eight rows, so there is nothing to split.
             assert!(!fast(&[ty], 1) && !fast(&[ty], MAX_BATCH), "{ty}");
             for n in [MAX_BATCH + 1, 16, 17, 100, 512] {
-                let expected = Kernels::decode_kernel_rows(ty).is_some_and(|limit| n <= limit);
+                let expected =
+                    ares_cuda::Kernels::decode_kernel_rows(ty).is_some_and(|limit| n <= limit);
                 assert_eq!(fast(&[ty], n), expected, "{ty} with {n} rows");
             }
             // Every weight type has a tile kernel, so none is split for lack of one.
@@ -1297,7 +1309,7 @@ mod tests {
         assert!(fast(&[GgmlType::Q4_K, GgmlType::IQ4_XS], 12));
         assert!(!fast(&[GgmlType::Q4_K, GgmlType::Q8_0], 12));
         // The exact products are the tile kernels' f16 path: no launches of decode kernels.
-        assert!(!decode_in_batches(Precision::Exact, [GgmlType::IQ2_XXS].into_iter(), 100));
+        assert!(!decode_in_batches::<Cuda>(Precision::Exact, [GgmlType::IQ2_XXS].into_iter(), 100));
     }
 
     #[test]

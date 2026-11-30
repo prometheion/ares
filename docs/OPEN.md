@@ -423,22 +423,12 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       Flash-Next file that carries the block, and this machine has none (the swift IQ2_XS has no
       `mtp.*` tensor); on the test machine, check the unsloth files for `mtp.fc_embedding.weight`
       and measure with and without it at the owner's budget before it becomes the default.
-- [ ] Larger. The roots and left-behind checkpoints with one place in RAM (Flash-Next at
-      `--ram 8G`): a root that comes back from the drive is a plain checkpoint again (the store
-      keeps no mark); message checkpoints that later requests left behind are not written to the
-      drive, and a checkpoint left behind at deeper page boundaries is not written when it leaves
-      the index (one that leaves with its page, after the deeper ones of its text left, is); so an
-      edit far back resumes from the root or from the drive's deepest checkpoint before it. With
-      one place (measured 2026-11-22, Flash-Next `--ram 8G --cache`) the roots do not pay yet: the
-      root leaves the place for later checkpoints and goes to the drive, but a prompt asks the
-      drive only for pages the index does not hold, so a new conversation with the same 12k-token
-      system prompt still replayed 18 304 rows (221 s), and a new Claude Code session reads all its
-      16 thousand tokens again. Wanted: a checkpoint brought back from the drive for a page the
-      index holds (the SSD level imports runs of pages with their deepest state only), or more
-      places (int8 checkpoints, "Store of levers", "Checkpoints"). Files: `crates/runtime/src/cache/ssd/mod.rs`
-      (`Cache::probe`), `cache/ssd/pump.rs` (`drain`), `cache/places.rs`, `crates/state/src/checkpoint.rs`
-      (`left_behind_on_pages`), `crates/store/src/lib.rs`. Left by `fix/server-sweep` (2026-11-25) as
-      larger than a fix.
+- [ ] A root that comes back from the drive is a plain checkpoint again (the store keeps no
+      mark), so with one place in RAM (Flash-Next at `--ram 8G` or `--ram 40G`) a later
+      checkpoint pushes it out before other conversations start from it. The rest of this item
+      (left-behind checkpoints not written, a checkpoint never brought back for a page the index
+      holds) was done 2026-11-29 for #90. Files: `crates/store/src/lib.rs`,
+      `crates/runtime/src/cache/ssd/pump.rs`.
 
 ### Model, runtime, kernels
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are

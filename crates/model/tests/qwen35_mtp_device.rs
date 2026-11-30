@@ -1,6 +1,6 @@
 //! The MTP block on a device against its CPU reference, on the real 27B.
 //!
-//! Needs a GPU (`ARES_TEST_CUDA=1`), the model (`ARES_TEST_QWEN38_27B`) and a
+//! Needs a GPU (`ARES_TEST_CUDA=1`, or `ARES_TEST_VULKAN=1` for the Vulkan device), the model (`ARES_TEST_QWEN38_27B`) and a
 //! capture of it made by `tools/capture` (`ARES_TEST_QWEN35_CAPTURE27`, with
 //! `german/base` and `english/base`): the tokens of a prompt and of what
 //! follows it, and the model's final hidden state of every position. Only the
@@ -26,10 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, ENTRY_CELLS, Kernels, Precision, Segment, StepRecord, Stream, Wait,
-};
+use ares_cuda::{ENTRY_CELLS, Precision, Segment, StepRecord};
 use ares_gguf::Gguf;
+use ares_gpu::{Device as _, DeviceBuffer as _, Gpu, Kernels as _, Stream as _};
 use ares_model::qwen35::device::{
     MtpChain, MtpStep, Options, PAGE_ENTRY, Part, PartSetup, Placement, Profile, StepEnv,
     page_bytes,
@@ -37,6 +36,7 @@ use ares_model::qwen35::device::{
 use ares_model::qwen35::{Config, MtpState, Reference, Weights};
 use ares_runtime::{DraftChances, PinnedRam};
 use ares_sampler::{SAMPLE_CANDIDATES, SampleParams, SamplePick, SampleRow, sample_reference};
+use common::gpu::{TestDevice, vulkan_enabled};
 use common::helpers::{env_path, floats, read_f32};
 
 mod common;
@@ -70,18 +70,18 @@ fn bits(x: &[f32]) -> Vec<u32> {
 }
 
 /// The MTP block on a device, with the buffers the runtime would own.
-struct Rig {
-    stream: Stream,
-    part: Part,
-    record: DeviceBuffer,
-    tables: DeviceBuffer,
-    pages: DeviceBuffer,
+struct Rig<B: Gpu> {
+    stream: B::Stream,
+    part: Part<B>,
+    record: B::DeviceBuffer,
+    tables: B::DeviceBuffer,
+    pages: B::DeviceBuffer,
     d: usize,
 }
 
-impl Rig {
+impl<B: Gpu> Rig<B> {
     fn open(
-        device: &Device,
+        device: &B::Device,
         c: &Config,
         w: &Weights<'_>,
         placement: &Placement,
@@ -89,9 +89,9 @@ impl Rig {
     ) -> Self {
         let cells = 1024u32;
         let table_stride = cells.div_ceil(ENTRY_CELLS);
-        let kernels = Kernels::load(device).unwrap();
+        let kernels = B::Kernels::load(device).unwrap();
         let mut ledger =
-            Ledger::new(format!("CUDA{}", device.ordinal()), device.mem_info().unwrap().free);
+            Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info().unwrap().0);
         let pool = u64::from(table_stride) * page_bytes(c, placement, 0, opts);
         let ram = PinnedRam::new(0);
         let part = Part::open(
@@ -114,11 +114,11 @@ impl Rig {
         )
         .unwrap();
         let mut rig = Self {
-            stream: Stream::new(device, 0).unwrap(),
+            stream: B::Stream::new(device).unwrap(),
             part,
-            record: DeviceBuffer::new(device, 64 * 1024).unwrap(),
-            tables: DeviceBuffer::new(device, u64::from(table_stride) * 4).unwrap(),
-            pages: DeviceBuffer::new(device, pool).unwrap(),
+            record: B::DeviceBuffer::new(device, 64 * 1024).unwrap(),
+            tables: B::DeviceBuffer::new(device, u64::from(table_stride) * 4).unwrap(),
+            pages: B::DeviceBuffer::new(device, pool).unwrap(),
             d: c.n_embd,
         };
         let entries: Vec<u32> = (0..table_stride).map(|p| p | PAGE_ENTRY).collect();
@@ -251,6 +251,11 @@ impl Rig {
     }
 }
 
+/// The name of a device, generic over its backend.
+fn name_of<B: Gpu>(device: &B::Device) -> String {
+    device.name().to_owned()
+}
+
 struct Chain {
     drafts: Vec<u32>,
     outputs: Vec<Vec<f32>>,
@@ -261,9 +266,15 @@ struct Chain {
 
 #[test]
 fn the_mtp_block_on_the_device_drafts_what_the_reference_drafts() {
-    if !common::gpu::enabled() {
-        return;
+    if common::gpu::enabled() {
+        mtp_block_on::<ares_cuda::Device>();
     }
+    if vulkan_enabled() {
+        mtp_block_on::<ares_vulkan::Device>();
+    }
+}
+
+fn mtp_block_on<D: TestDevice>() {
     let Some(model) = env_path("ARES_TEST_QWEN38_27B") else { return };
     let Some(capture) = env_path("ARES_TEST_QWEN35_CAPTURE27") else { return };
     let fork = std::env::var_os("ARES_TEST_QWEN35_MTP_CAPTURE").map(PathBuf::from);
@@ -320,10 +331,12 @@ fn the_mtp_block_on_the_device_drafts_what_the_reference_drafts() {
         wanted.push([first, second]);
     }
 
-    let device = Device::open(ordinal, Wait::Block).unwrap();
+    let device = D::open(ordinal);
+    let device = ares_gpu::device_of(&device);
     println!(
-        "{}: draft head of {} rows{}",
-        device.info().name,
+        "{} on {}: draft head of {} rows{}",
+        name_of::<D::Gpu>(device),
+        <D::Gpu as Gpu>::NAME,
         draft.head_rows,
         if vocabulary.is_some() { " (draft vocabulary)" } else { "" }
     );
@@ -337,7 +350,7 @@ fn the_mtp_block_on_the_device_drafts_what_the_reference_drafts() {
             profile: Some(profile.clone()),
             ..Options::default()
         };
-        let mut rig = Rig::open(&device, &config, &weights, &placement, &opts);
+        let mut rig = Rig::<D::Gpu>::open(device, &config, &weights, &placement, &opts);
         let bytes = rig.part.mtp_bytes().unwrap();
         println!(
             "{precision:?}: the part holds {:.1} MiB of weights (kept embedding rows, head, MTP block); the \

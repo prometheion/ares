@@ -12,7 +12,7 @@ use ares_api::Json;
 
 use crate::ReasoningFormat;
 use crate::defaults::{self, Conflict, Defaults, Setting, field};
-use crate::plan::{self, Drafter, ExpertPrune, LoadOptions, SplitKind};
+use crate::plan::{self, Backend, Drafter, ExpertPrune, LoadOptions, SplitKind};
 
 /// What is set for one model.
 #[derive(Debug, Clone, PartialEq)]
@@ -266,12 +266,21 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--devices",
         "<LIST>",
-        "CUDA devices to use, by the driver's index: 0,1; a GPU of a class this build does \
-         not run is skipped [default: all]",
+        "Devices to use, by the driver's index: 0,1 (CUDA's, or the Vulkan loader's on \
+         Vulkan); a CUDA device of a class this build does not run is skipped [default: all]",
     )
     .heading(
         "Where the model goes. What is left out is decided from the devices and the model, \
          and the log says how.",
+    ),
+    Opt::model(
+        "--backend",
+        "<NAME>",
+        "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
+         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; \
+         one device, the 27B and smaller qwen35 models so far)\n\
+         [default: cuda where the CUDA driver reports a device of a class this build runs, \
+         else vulkan]",
     ),
     Opt::model(
         "--split",
@@ -1056,6 +1065,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         "--model" => load.model = PathBuf::from(value),
         "--devices" => {
             load.devices = Some(list("--devices", value, "a list of device numbers (0,1)")?);
+        }
+        "--backend" => {
+            load.backend = Some(match value {
+                "cuda" => Backend::Cuda,
+                "vulkan" => Backend::Vulkan,
+                _ => return Err(invalid("--backend", value, "cuda or vulkan")),
+            });
         }
         "--split" => {
             load.split = Some(match value {

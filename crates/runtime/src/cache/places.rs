@@ -167,9 +167,9 @@ impl Cache {
     /// Gives one thing up that is worth little: a buffer that holds nothing,
     /// a page or checkpoint in RAM that the devices or the drive hold too or
     /// that is not worth writing, or a checkpoint of the index that later
-    /// requests have left behind (written all the same when the drive keeps
-    /// nothing deeper of its text). `false` when there is nothing of the
-    /// kind. `dropped` counts the checkpoints.
+    /// requests have left behind (written first when it is due on the drive).
+    /// `false` when there is nothing of the kind. `dropped` counts the
+    /// checkpoints.
     pub(super) fn give_up_free(&mut self, dropped: &mut u32) -> bool {
         if let Some(ram) = &mut self.in_ram {
             if ram.free_bytes() > 0 {
@@ -231,8 +231,8 @@ impl Cache {
 
     /// Gives up the checkpoint of the index that its ranking drops first, or,
     /// with `left_behind`, only one that later requests have left behind. It
-    /// goes to the drive unless later requests left it behind at deeper page
-    /// boundaries ([`Cache::left_behind`]). `false` when there is none.
+    /// goes to the drive when it is due there ([`Cache::index_state_out`]).
+    /// `false` when there is none.
     pub(super) fn give_up_index_checkpoint(&mut self, left_behind: bool) -> bool {
         self.give_up_ranked(left_behind, false)
     }
@@ -263,22 +263,16 @@ impl Cache {
         if left_behind && !first.aged {
             return false;
         }
-        let behind = self.left_behind().contains(&first.hash);
+        let out = self.index_state_out(first.checkpoint.0 as u32, first.hash);
         let Ok(Some(id)) = self.index.set_checkpoint(first.hash, None) else { return false };
-        let out = match self.index.page(first.hash) {
-            Some((_, parent, depth)) if !behind => {
-                self.state_out(id.0 as u32, first.hash, parent, depth)
-            }
-            _ => None,
-        };
         self.give_up(id.0 as u32, out);
         true
     }
 
     /// The checkpoints of the index at page boundaries that later requests
     /// have left behind at deeper page boundaries. Only a level on SSD asks:
-    /// such a checkpoint is not written, since the drive keeps no tails and a
-    /// prompt resumes there from the deepest checkpoint at a page boundary.
+    /// such a checkpoint is not written when the engine stops
+    /// ([`Cache::drain`]).
     pub(super) fn left_behind(&self) -> HashSet<ChainHash> {
         if self.ssd.is_none() || self.index.checkpoints() == 0 {
             return HashSet::new();
@@ -293,10 +287,22 @@ impl Cache {
             .is_some_and(|ssd| u64::from(depth) * u64::from(self.cells_per_page) >= ssd.min_cells())
     }
 
-    /// The checkpoint in `place`, at the end of page `hash`, goes to the
-    /// drive when it leaves its place: there is a level on SSD, it lies deep
-    /// enough, and the drive does not have it.
-    pub(super) fn state_out(
+    /// The text of the page or tail `hash` at `depth` (a tail's number is one
+    /// more than its page's), which goes on from `parent`, is worth writing:
+    /// it lies deep enough, or a sequence that held enough cells went
+    /// through it ([`Cache::note`]) or a prompt that long shares it
+    /// ([`Cache::probe`]), so that the drive keeps its pages from the first
+    /// on.
+    pub(super) fn text_worth(&self, hash: ChainHash, parent: ChainHash, depth: u32) -> bool {
+        let in_ram = |hash: ChainHash| {
+            self.in_ram.as_ref().and_then(|ram| ram.get(hash)).is_some_and(|entry| entry.worth)
+        };
+        self.deep(depth)
+            || [hash, parent].into_iter().any(|hash| self.worth.contains(&hash) || in_ram(hash))
+    }
+
+    /// The checkpoint in `place` goes to the drive unless the drive has it.
+    fn unless_stored(
         &self,
         place: u32,
         hash: ChainHash,
@@ -304,8 +310,89 @@ impl Cache {
         depth: u32,
     ) -> Option<StateOut> {
         let ssd = self.ssd.as_ref()?;
-        let due = self.deep(depth) && !ssd.has_or_queued(Kind::State, hash);
-        due.then_some(StateOut { place, hash, parent, depth, keep: false })
+        let due = !ssd.has_or_queued(Kind::State, hash);
+        due.then_some(StateOut { place, hash, parent, depth, keep: false, park: false })
+    }
+
+    /// The checkpoint in `place`, at the end of page or tail `hash`, is
+    /// written when the engine stops ([`Cache::drain`]): it lies deep enough
+    /// and the drive does not have it. The stop writes what it wrote before
+    /// #90 and no more: the checkpoints the drive keeps for a turn asked
+    /// again (one of a short text, one that later requests left behind) go
+    /// there only while the engine serves, as the index gives them up. On a
+    /// nearly full QLC drive the 27B's stop took 28 to 58 s with them, against
+    /// 7 to 23 s without (review 1 of #90).
+    pub(super) fn stop_out(
+        &self,
+        place: u32,
+        hash: ChainHash,
+        parent: ChainHash,
+        depth: u32,
+    ) -> Option<StateOut> {
+        self.deep(depth).then(|| self.unless_stored(place, hash, parent, depth))?
+    }
+
+    /// The checkpoint in `place` that the index gives up from its page or
+    /// tail `hash` goes to the drive unless the drive has it, when its text
+    /// is worth writing ([`Cache::text_worth`]): the devices still hold the
+    /// pages, and while they do the checkpoint alone saves replaying every
+    /// row before it ([`Cache::want_state`]). One whose text is not worth
+    /// writing yet waits unwritten in a buffer that is spare (`park`): the
+    /// first turn of an agent's conversation is shorter than the drive's
+    /// least text, the index gives its anchor up between the turns, and the
+    /// next turn's prompt, which shares it, makes the text long
+    /// ([`Cache::probe`], [`Cache::write_parked`]); the first turn asked
+    /// again resumes there. Until review 2 of #90 every such checkpoint was
+    /// written however short its text, the one of the warm-up at load too: a
+    /// write of 112.6 MiB that main did not make for every short conversation
+    /// on Flash-Next. A tail's state is
+    /// stored one deeper than its page, under the tail's name, as the drain
+    /// writes it. When the pages leave the devices too, they go with the text's
+    /// worth; the store counts a state it keeps without them as reached while
+    /// this process runs (it cannot see the devices), and as reached by
+    /// nothing, the first to go when it is full, once it is opened again.
+    ///
+    /// A request's end state is the exception: it is not written. The next
+    /// turn of its conversation that keeps the reply resumes there while it
+    /// is in its place, and the index gives it up for that turn's own anchor,
+    /// deeper on the same text; a turn that parts inside the reply never
+    /// reaches it. Until 2026-11-30 it was written all the same, one write of
+    /// 112.6 MiB per request on Flash-Next, half of what the drive got
+    /// (review 1 of #90). On the RTX 3060 alone (the model and `--cache` on
+    /// one nearly full QLC drive) a burst of such writes put the drive into
+    /// phases of 50 to 70 s in which it read the experts at a fifth to two
+    /// fifths of its rate, and cold prompts late in a session took 30 to 42 s
+    /// against main's 22.
+    pub(super) fn index_state_out(&mut self, place: u32, hash: ChainHash) -> Option<StateOut> {
+        if self.ends.remove(&hash) {
+            return None;
+        }
+        let (parent, depth) = match self.index.page(hash) {
+            Some((_, parent, depth)) => (parent, depth),
+            None => self.index.tail(hash).map(|(prior, depth, _)| (prior, depth + 1))?,
+        };
+        let mut out = self.unless_stored(place, hash, parent, depth)?;
+        out.park = !self.text_worth(hash, parent, depth);
+        Some(out)
+    }
+
+    /// The checkpoint that waits in a buffer unwritten ([`ssd::Ssd::park`]) goes
+    /// to the drive once its text is worth writing: a prompt long enough
+    /// shares it ([`Cache::probe`]).
+    pub(super) fn write_parked(&mut self) {
+        let Some((hash, parent, depth)) = self.ssd.as_ref().and_then(|ssd| ssd.parked()) else {
+            return;
+        };
+        if !self.text_worth(hash, parent, depth) {
+            return;
+        }
+        let ssd = self.ssd.as_mut().expect("checked above");
+        let Some(parts) = ssd.take_parked() else { return };
+        if ssd.has_or_queued(Kind::State, hash) {
+            ssd.free_states.push(parts);
+            return;
+        }
+        ssd.write(Kind::State, hash, parent, depth, parts);
     }
 
     pub(super) fn state_out_of(
@@ -315,7 +402,7 @@ impl Cache {
         parent: ChainHash,
         depth: u32,
     ) -> Option<StateOut> {
-        (held.worth && !held.stored).then(|| self.state_out(held.place, hash, parent, depth))?
+        (held.worth && !held.stored).then(|| self.unless_stored(held.place, hash, parent, depth))?
     }
 
     /// The checkpoint in `place` is given up: `out` says it goes to the
@@ -334,7 +421,12 @@ impl Cache {
             self.saves.retain(|copy| copy.place != place);
         }
         if let (Some(ssd), Some(out)) = (&mut self.ssd, out) {
-            if unsaved {
+            if out.park {
+                // Not due: nothing to count, nothing on its way.
+                if !unsaved {
+                    self.states_out.push(out);
+                }
+            } else if unsaved {
                 ssd.counters.states_skipped += 1;
             } else {
                 ssd.queue(Kind::State, out.hash);
@@ -352,11 +444,8 @@ impl Cache {
     /// checkpoint to the drive first when it is due there.
     pub(crate) fn release(&mut self, id: CheckpointId) {
         let place = id.0 as u32;
-        let out = self
-            .placed
-            .get(&place)
-            .and_then(|hash| Some((*hash, self.index.page(*hash)?)))
-            .and_then(|(hash, (_, parent, depth))| self.state_out(place, hash, parent, depth));
+        let out =
+            self.placed.get(&place).copied().and_then(|hash| self.index_state_out(place, hash));
         self.give_up(place, out);
     }
 
@@ -372,11 +461,31 @@ impl Cache {
     /// ([`crate::InnerSave`]), before the step: what it holds is named at the
     /// commit ([`Cache::attach`]), or the place goes back ([`Cache::unreserve`]).
     /// `None` without a model that keeps recurrent state or without room.
+    ///
+    /// With a level on SSD and no free place it takes one whose checkpoint
+    /// went and that a restore of the next record reads: the record's copies
+    /// run before the step's rows, so the save inside them writes the place
+    /// after it was read. With the one place of the floor (Flash-Next when the
+    /// tier of experts takes the limit) a prompt that resumed from the place
+    /// found none for the anchor inside its rows until 2026-11-29: the same
+    /// turn of an agent asked again replayed every row from the turn before's
+    /// end (#90, 6135 rows of 6833). Without a drive the place stays the end
+    /// state's, as before: an anchor in the one place keeps the request's end
+    /// state out ([`Cache::save_end`]) with nowhere to keep it, and the
+    /// agent's next turn, which sends the reply back whole after a tool call,
+    /// replays the reply from the anchor (measured once on the test machine:
+    /// 234 rows, 10.2 s to the first token, against 180 rows and 5.4 s).
     pub(crate) fn reserve(&mut self) -> (Option<u32>, u32) {
         if !self.recurrent || self.capacity == 0 {
             return (None, 0);
         }
-        let (place, dropped) = self.new_place();
+        let (mut place, dropped) = self.new_place();
+        if place.is_none() && self.ssd.is_some() && self.policy_now().capacity() > 0 {
+            place = self.deferred.pop();
+            if let Some(place) = place {
+                self.mark(place, true);
+            }
+        }
         self.reserved.extend(place);
         (place, dropped)
     }
@@ -455,21 +564,80 @@ impl Cache {
     /// The roots count: they go after every other checkpoint, so once they
     /// hold all places but one, the conversations have that one place, as
     /// with a budget of one.
+    ///
+    /// With a level on SSD the end state takes the place all the same from an
+    /// anchor at a page boundary (Flash-Next's, and a prompt's whose last
+    /// message ends where a step does not) that the drive has: it was written
+    /// ahead while the reply was computed ([`Cache::write_anchor_ahead`]) and
+    /// comes back alone for a turn that parts inside the reply
+    /// ([`Cache::want_state`]), and a turn that keeps the reply, as an agent's
+    /// next turn after a tool call does, resumes at the end. Until 2026-11-29
+    /// the end state stayed out there too: once the anchor of the agent's
+    /// second turn was taken (#90), the third turn replayed the 245 rows of the
+    /// second's reply and its last page. For a few hours it took the place
+    /// from an anchor that went to the drive only as it left: a chat's next
+    /// question, which comes at once, looked before the write was done and
+    /// replayed every row from the root (review 1 of #90: 6272 rows, 26 to
+    /// 35 s to the first token against main's 7 to 12).
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
-        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
-        if in_ram == 0 && self.index.checkpoints() > 0 {
-            let ranks = self.index.checkpoint_ranks(&self.policy);
-            let roots = ranks.iter().filter(|rank| rank.root).count();
-            let mut others = ranks.iter().filter(|rank| !rank.root);
-            let one = self.policy_now().capacity() <= roots + 1;
-            if let (true, Some(only), None) = (one, others.next(), others.next())
-                && only.by == Some(owner)
-                && !only.aged
-            {
-                return Saved::default();
-            }
+        if let Some(only) = self.anchor()
+            && only.by == Some(owner)
+            && !only.aged
+            && !self.ssd.as_ref().is_some_and(|ssd| ssd.stored(Kind::State, only.hash))
+        {
+            return Saved::default();
         }
-        self.save(slot, hash, owner, false)
+        let saved = self.save(slot, hash, owner, false);
+        if saved.taken {
+            let index = &self.index;
+            self.ends.retain(|end| index.checkpoint(*end).is_some());
+            self.ends.insert(hash);
+        }
+        saved
+    }
+
+    /// The one checkpoint of the conversations when the budget holds one
+    /// besides the roots and nothing is in RAM: the anchor that
+    /// [`Cache::save_end`] keeps.
+    pub(super) fn anchor(&self) -> Option<CheckpointRank> {
+        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
+        if in_ram > 0 || self.index.checkpoints() == 0 {
+            return None;
+        }
+        let ranks = self.index.checkpoint_ranks(&self.policy);
+        let roots = ranks.iter().filter(|rank| rank.root).count();
+        let mut others = ranks.iter().filter(|rank| !rank.root);
+        let one = self.policy_now().capacity() <= roots + 1;
+        match (one, others.next(), others.next()) {
+            (true, Some(only), None) => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// With a level on SSD, the anchor of [`Cache::anchor`] at a page
+    /// boundary whose text is worth writing ([`Cache::text_worth`]) goes to
+    /// the drive ahead, staying in its place, once its copy has run and a
+    /// buffer is spare beside the checkpoints that leave: the
+    /// request's end state takes the place from it when the drive has it
+    /// ([`Cache::save_end`]). A tail's state is written with its page only
+    /// while the index holds both ([`Cache::leave_cards`]).
+    pub(super) fn write_anchor_ahead(&mut self) {
+        let Some(only) = self.anchor() else { return };
+        let place = only.checkpoint.0 as u32;
+        let Some(ssd) = &self.ssd else { return };
+        if ssd.has_or_queued(Kind::State, only.hash)
+            || ssd.spare_state_buffers() <= self.states_out.len()
+            || self.saves.iter().any(|copy| copy.place == place)
+        {
+            return;
+        }
+        let Some((_, parent, depth)) = self.index.page(only.hash) else { return };
+        if !self.text_worth(only.hash, parent, depth) {
+            return;
+        }
+        let out = StateOut { place, hash: only.hash, parent, depth, keep: true, park: false };
+        self.ssd.as_mut().expect("checked above").queue(Kind::State, only.hash);
+        self.states_out.push(out);
     }
 
     /// Queues the restore of `id` into `slot` for the next record.

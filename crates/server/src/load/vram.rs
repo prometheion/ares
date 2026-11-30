@@ -48,6 +48,11 @@ pub fn set_vram_cap(cap: Option<VramCap>, used: Option<&[u32]>) -> Result<(), St
     Ok(())
 }
 
+/// Whether the server was started with a cap (`--vram`).
+pub(crate) fn capped() -> bool {
+    CAP.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// The cap of device `ordinal`.
 fn cap_of(ordinal: u32) -> Option<u64> {
     CAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|cap| cap.of(ordinal))

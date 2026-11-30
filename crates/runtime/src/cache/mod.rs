@@ -63,8 +63,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use ares_state::{
-    Boundary, Chain, ChainHash, CheckpointId, CheckpointPolicy, Evicted, Owner, PageId, PagePool,
-    PageState, PrefixIndex, PrefixMatch, Priority, Resume, Sequence, best_tail,
+    Boundary, Chain, ChainHash, CheckpointId, CheckpointPolicy, CheckpointRank, Evicted, Owner,
+    PageId, PagePool, PageState, PrefixIndex, PrefixMatch, Priority, Resume, Sequence, best_tail,
 };
 use ares_store::Kind;
 
@@ -150,6 +150,9 @@ struct StateOut {
     depth: u32,
     /// It stays in its place and is written ahead; otherwise it has left.
     keep: bool,
+    /// Its text is not worth writing yet: it waits in a spare buffer,
+    /// unwritten, for a prompt that makes it so ([`Cache::index_state_out`]).
+    park: bool,
 }
 
 /// What one transfer of a batch is for.
@@ -178,6 +181,11 @@ enum Note {
         index: usize,
     },
     StateIn {
+        job: u64,
+    },
+    /// The checkpoint of a run that brings it back alone, for a page or tail
+    /// of the index, into the transfer's place.
+    StateAlone {
         job: u64,
     },
 }
@@ -274,6 +282,9 @@ pub(crate) struct Cache {
     /// Pages in the index whose text was long enough to be written, and how
     /// far each running sequence has been looked at for that.
     worth: HashSet<ChainHash>,
+    /// The checkpoints of the index that are requests' end states
+    /// ([`Cache::save_end`]): not written when the index gives them up.
+    ends: HashSet<ChainHash>,
     cursors: HashMap<Owner, usize>,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
@@ -296,6 +307,10 @@ pub(crate) struct Cache {
     /// The cache gives way to running sequences ([`Cache::give_way`]): what
     /// leaves the devices finds no buffer in RAM.
     giving_way: bool,
+    /// The checkpoints the cache gives up for running sequences
+    /// ([`Cache::give_way`]) go at once: one that finds no buffer for the
+    /// drive is not written, instead of waiting for the writer.
+    yielding: bool,
 }
 
 impl Cache {
@@ -365,6 +380,7 @@ impl Cache {
             leaving: Vec::new(),
             states_out: Vec::new(),
             worth: HashSet::new(),
+            ends: HashSet::new(),
             cursors: HashMap::new(),
             next_import: 0,
             draining: false,
@@ -390,6 +406,7 @@ impl Cache {
             far_held: 0,
             far_keep: 0,
             giving_way: false,
+            yielding: false,
         }
     }
 
@@ -578,9 +595,31 @@ impl Cache {
         chain: &Chain,
         tokens: &[u64],
     ) -> Probe {
+        let mut exec = exec;
         let looked = &tokens[..tokens.len() - 1];
         let mut found = self.index.lookup_chain(chain, looked);
         let mut brought = 0;
+        // A prompt long enough for the drive makes the pages it shares worth
+        // writing, as its sequence would once it holds that many cells
+        // ([`Cache::note`]): a checkpoint of them that the index gives up
+        // while it is computed goes to the drive ([`Cache::index_state_out`]).
+        if exec.is_some()
+            && self.ssd.as_ref().is_some_and(|ssd| tokens.len() as u64 >= ssd.min_cells())
+        {
+            self.worth.extend(found.hashes.iter().copied());
+        }
+        // A checkpoint that left its place for the drive goes to the writer
+        // now, where the look below waits for it ([`Cache::want_state`]);
+        // the pages that leave the devices go at the next pump, as before.
+        if let Some(exec) = exec.as_deref_mut()
+            && self.ssd.is_some()
+            && !self.states_out.is_empty()
+        {
+            let mut pages = std::mem::take(&mut self.leaving);
+            self.settle_leaving(pool, exec);
+            pages.append(&mut self.leaving);
+            self.leaving = pages;
+        }
         if exec.is_some() && found.computing.is_none() && self.ssd.is_some() {
             // Pages of the prompt on their way from RAM to the drive come back
             // to RAM first, so that the run below finds them.
@@ -611,6 +650,10 @@ impl Cache {
             let ssd = self.ssd.as_mut().expect("checked above");
             found.computing =
                 ssd.want(&mut self.index, chain, looked, cells, have, total, beyond, owner);
+        }
+        // A checkpoint the index lost on a page it holds may be on the drive.
+        if self.recurrent && self.ssd.is_some() && found.computing.is_none() {
+            found.computing = self.want_state(&found, tokens.len() as u64);
         }
         let cached = found.cells(self.cells_per_page).min(tokens.len() as u64);
         let resume = if self.recurrent {

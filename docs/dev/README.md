@@ -92,7 +92,11 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 
 The CUDA tests of `ares-model`'s test binaries take the cards one test at a time
 (`crates/model/tests/common/gpu.rs`), so they run with the default test threads
-as well; the other crates' GPU tests still need `--test-threads=1`.
+as well; the other crates' GPU tests still need `--test-threads=1`. With
+`ARES_TEST_VULKAN=1` the `qwen35` device tests of `ares-model` (`qwen35_device`,
+`qwen35_device_runtime`) run on the Vulkan device the switches of
+`ares_vulkan::test_devices` leave (`ARES_TEST_DEVICE` picks among them), one device: the
+splits and the CUDA graphs are CUDA's.
 
 Tests against real models skip with a message unless their model files are
 named, one variable for each file, the same in every crate:

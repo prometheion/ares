@@ -30,7 +30,8 @@ impl Cache {
 
     /// What the index gave up leaves the devices: into RAM, where a copy of
     /// it may lie already. Returns whether a checkpoint went with it, which
-    /// happens only without RAM below the devices.
+    /// happens only without RAM below the devices. Of `left_behind` (taken
+    /// before the index gave it up) a checkpoint is not written at the stop.
     pub(super) fn leave_cards(
         &mut self,
         evicted: Evicted,
@@ -41,15 +42,12 @@ impl Cache {
         // prompt resumes), and only so; its number there is one more than the
         // page it hangs under.
         let kept = tail.is_none() || checkpoint.is_some();
-        let deep = kept && self.deep(depth + u32::from(tail.is_some()));
-        let worth = kept && (self.worth.remove(&hash) || deep);
+        let worth = kept && self.text_worth(hash, parent, depth + u32::from(tail.is_some()));
+        self.worth.remove(&hash);
         let stored = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash));
-        let held = checkpoint.map(|id| Held {
-            place: id.0 as u32,
-            worth: deep && !left_behind.contains(&hash),
-            stored,
-            root,
-        });
+        let at_stop =
+            worth && self.deep(depth + u32::from(tail.is_some())) && !left_behind.contains(&hash);
+        let held = checkpoint.map(|id| Held { place: id.0 as u32, worth, at_stop, stored, root });
         let Some(ram) = &mut self.in_ram else {
             // Nothing below the devices: the checkpoint goes with its page.
             if let Some(held) = held {
@@ -163,7 +161,12 @@ impl Cache {
         // Checkpoints out of their places, for the drive. Making room for
         // the pages above may have added some.
         for out in std::mem::take(&mut self.states_out) {
-            match self.state_room(pool, exec, batch, notes) {
+            // One that is not due waits in a buffer that is spare now, or goes.
+            let room = match out.park {
+                true => self.ssd.as_mut().and_then(|ssd| ssd.park_buffer()),
+                false => self.state_room(pool, exec, batch, notes),
+            };
+            match room {
                 Some(parts) => {
                     batch.push(Transfer {
                         kind: TransferKind::StateOut,
@@ -175,6 +178,7 @@ impl Cache {
                     });
                     notes.push(Note::StateOut(out));
                 }
+                None if out.park => {}
                 None => self.state_not_written(out),
             }
         }
@@ -329,7 +333,8 @@ impl Cache {
                         held.stored = true;
                     }
                 });
-                let out = StateOut { place: held.place, hash, parent, depth, keep: true };
+                let out =
+                    StateOut { place: held.place, hash, parent, depth, keep: true, park: false };
                 self.states_out.push(out);
             }
         }
@@ -407,7 +412,8 @@ impl Cache {
     /// sequences, which outrank all the prompt cache holds: the far pages only
     /// the index holds leave the devices for nothing (the cache's floor keeps
     /// them from the tier of experts, not from these), and the pages in RAM and
-    /// the checkpoints go at once, without a write, down to the one place of
+    /// the checkpoints go at once, without waiting for the drive (one due
+    /// there is written only when a buffer is free), down to the one place of
     /// the floor and the pages the level on SSD moves state through (a running
     /// request waits for the memory). Returns the checkpoints that went and
     /// whether anything went at all. Between steps.
@@ -419,6 +425,10 @@ impl Cache {
         self.settle();
         let mut gone = false;
         let mut dropped = 0;
+        // What goes from here waits for no buffer of the drive: a checkpoint
+        // that finds none is not written (review 2 of #90: the checkpoints #90
+        // writes keep the writer busy more often than main's).
+        self.yielding = true;
         // The far pages leave first, and find no buffer in RAM: what they free is
         // what the running sequences need.
         self.giving_way = true;
@@ -449,6 +459,7 @@ impl Cache {
             gone = true;
         }
         self.release_places(pool, exec);
+        self.yielding = false;
         (dropped, gone)
     }
 
@@ -734,9 +745,13 @@ impl Cache {
                 }
                 Note::StateOut(out) => {
                     let ssd = self.ssd.as_mut().expect("only with a level on SSD");
-                    match ok {
-                        true => ssd.write(Kind::State, out.hash, out.parent, out.depth, parts),
-                        false => {
+                    match (ok, out.park) {
+                        (true, true) => ssd.park(out.hash, out.parent, out.depth, parts),
+                        (false, true) => ssd.free_states.push(parts),
+                        (true, false) => {
+                            ssd.write(Kind::State, out.hash, out.parent, out.depth, parts)
+                        }
+                        (false, false) => {
                             ssd.unqueue(Kind::State, out.hash);
                             ssd.free_states.push(parts);
                             ssd.counters.states_skipped += 1;
@@ -749,6 +764,7 @@ impl Cache {
                         ssd.free_states.push(parts);
                     }
                 }
+                Note::StateAlone { job } => self.state_alone(job, object, parts, ok),
                 Note::PageIn { job, index } => {
                     let state = state_in.take_if(|(of, ..)| *of == job);
                     self.page_in(pool, job, index, object, parts, ok, state);

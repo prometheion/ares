@@ -982,6 +982,16 @@ impl PrefixIndex {
         self.entries.get(&hash).map(|entry| (entry.page, entry.parent, entry.depth))
     }
 
+    /// The tail named `hash`: the page it goes on from (or the root), that
+    /// page's number in its chain (0 for the root) and the tail's cells.
+    /// `None` for a full page and for a tail the index does not hold.
+    pub fn tail(&self, hash: ChainHash) -> Option<(ChainHash, u32, usize)> {
+        let prior = *self.tail_prior.get(&hash)?;
+        let tail = self.tails.get(&prior)?.iter().find(|tail| tail.hash == hash)?;
+        let depth = self.entries.get(&prior).map_or(0, |entry| entry.depth);
+        Some((prior, depth, tail.tokens.len()))
+    }
+
     /// The checkpoint attached to the entry or tail `hash`.
     pub fn checkpoint(&self, hash: ChainHash) -> Option<CheckpointId> {
         if let Some(entry) = self.entries.get(&hash) {

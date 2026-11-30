@@ -8,6 +8,8 @@ use crate::{DevicePtr, Gpu, Result, SampleBatch};
 /// Which kernels the picks of a batch run (`ares_cuda::SamplePlan`): made from the rows' settings.
 pub trait SamplePlan: Copy + Send + Sync + std::fmt::Debug {
     fn of<'a>(rows: impl IntoIterator<Item = &'a SampleRow>) -> Self;
+    /// Whether a row of the batch reports probabilities.
+    fn logprobs(&self) -> bool;
 }
 
 /// The sampler's kernels on a device, with `ares_cuda::SamplerKernels`'s methods.
