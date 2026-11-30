@@ -17,6 +17,8 @@ use std::fmt;
 
 use ares_api::RequestId;
 
+use crate::model::GraphCounts;
+
 /// The most recent samples kept per series for percentiles.
 pub const DEFAULT_WINDOW: usize = 8192;
 
@@ -219,6 +221,8 @@ pub struct DeviceTimes {
     /// `None` for the first step after the engine was idle, which waited for a
     /// request and not for the host.
     pub gap_ns: Option<u64>,
+    /// How the part has run pieces of its steps as CUDA graphs since it was made.
+    pub graphs: GraphCounts,
     /// When the device thread finished, on the engine's clock.
     pub finished_at_ns: u64,
 }
@@ -288,6 +292,10 @@ pub struct Counters {
     pub model_accepted_by_p: [u64; ares_sched::CONFIDENCE_BINS],
     /// Steps that carried prompt rows and generating rows together.
     pub mixed_steps: u64,
+    /// Pieces of steps the devices ran as CUDA graphs, summed over the devices: how many,
+    /// how many of them were instantiated (the rest updated an instance they had), and the
+    /// instantiations that failed at the first try.
+    pub graphs: GraphCounts,
     /// Tokens delivered to requests (accepted picks).
     pub tokens: u64,
     pub requests_finished: u64,
@@ -378,6 +386,8 @@ pub struct RequestReport {
 pub struct Stats {
     pub(crate) phases: Vec<Series>,
     pub(crate) devices: Vec<Vec<Series>>,
+    /// Each device's graph counts at its last step, to add what a step adds.
+    graphs_seen: Vec<GraphCounts>,
     pub counters: Counters,
     /// The last [`REPORTED_REQUESTS`] requests that ended, the oldest first.
     pub(crate) requests: VecDeque<RequestReport>,
@@ -390,6 +400,7 @@ impl Stats {
             devices: (0..devices)
                 .map(|_| DevicePhase::ALL.iter().map(|_| Series::new(window)).collect())
                 .collect(),
+            graphs_seen: vec![GraphCounts::default(); devices],
             counters: Counters::default(),
             requests: VecDeque::with_capacity(REPORTED_REQUESTS),
         }
@@ -419,6 +430,13 @@ impl Stats {
             series[DevicePhase::Gap as usize].push(gap);
         }
         series[DevicePhase::Notice as usize].push(notice_ns);
+        if let Some(seen) = self.graphs_seen.get_mut(device) {
+            let (now, total) = (times.graphs, &mut self.counters.graphs);
+            total.pieces += now.pieces.saturating_sub(seen.pieces);
+            total.instantiated += now.instantiated.saturating_sub(seen.instantiated);
+            total.failed += now.failed.saturating_sub(seen.failed);
+            *seen = now;
+        }
     }
 
     /// Forgets everything recorded, to measure a run on its own.
@@ -622,6 +640,14 @@ impl fmt::Display for Snapshot {
             c.checkpoints_restored,
             c.checkpoints_dropped
         )?;
+        if c.graphs.pieces > 0 || c.graphs.failed > 0 {
+            writeln!(
+                f,
+                "CUDA graphs: {} pieces of steps, {} of them instantiated, {} instantiations \
+                 failed at the first try",
+                c.graphs.pieces, c.graphs.instantiated, c.graphs.failed
+            )?;
+        }
         if c.tower_units > 0 {
             writeln!(
                 f,
@@ -793,6 +819,25 @@ mod tests {
         assert!((snapshot.gpu_wait_share(0) - 0.1).abs() < 1e-9, "{}", snapshot.gpu_wait_share(0));
         stats.reset();
         assert_eq!(Snapshot::new(&stats, 0, 0, 0, 0, 0, 0).gpu_wait_share(0), 0.0);
+    }
+
+    #[test]
+    fn the_graph_counts_add_what_each_device_ran_since_its_last_step() {
+        let mut stats = Stats::new(2, 8);
+        let counts = |pieces, instantiated, failed| DeviceTimes {
+            graphs: GraphCounts { pieces, instantiated, failed },
+            ..Default::default()
+        };
+        stats.record_device(0, &counts(11, 11, 0), 0);
+        stats.record_device(1, &counts(11, 9, 0), 0);
+        stats.record_device(0, &counts(22, 12, 1), 0);
+        assert_eq!(stats.counters.graphs, GraphCounts { pieces: 33, instantiated: 23, failed: 1 });
+        // A reset forgets what was counted, not what the devices had already run.
+        stats.reset();
+        stats.record_device(1, &counts(22, 9, 0), 0);
+        assert_eq!(stats.counters.graphs, GraphCounts { pieces: 11, instantiated: 0, failed: 0 });
+        let text = Snapshot::new(&stats, 0, 0, 0, 0, 0, 0).to_string();
+        assert!(text.contains("CUDA graphs: 11 pieces of steps, 0 of them instantiated"), "{text}");
     }
 
     #[test]

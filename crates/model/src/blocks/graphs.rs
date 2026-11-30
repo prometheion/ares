@@ -21,7 +21,7 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use ares_cuda::{GraphExec, Stream};
-use ares_runtime::ModelError;
+use ares_runtime::{GraphCounts, ModelError};
 
 /// The instances a key keeps. An instance takes the arguments, the grids and even the kernels
 /// of another recording of its piece as long as the nodes are as many and ordered alike, so a
@@ -37,20 +37,14 @@ const PER_KEY: usize = 4;
 pub(crate) struct StepGraphs<K> {
     execs: HashMap<K, Vec<GraphExec>>,
     pub(crate) counts: GraphCounts,
-}
-
-/// How often pieces were recorded, and how they were launched.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GraphCounts {
-    /// Pieces recorded and launched.
-    pub pieces: u64,
-    /// Of those, the ones that needed an instance of their own.
-    pub instantiated: u64,
+    /// An instance could not be made even with every other instance gone: the part's steps
+    /// launch kernel by kernel from then on.
+    pub(crate) failed: bool,
 }
 
 impl<K> Default for StepGraphs<K> {
     fn default() -> Self {
-        Self { execs: HashMap::new(), counts: GraphCounts::default() }
+        Self { execs: HashMap::new(), counts: GraphCounts::default(), failed: false }
     }
 }
 
@@ -83,11 +77,33 @@ impl<K: Hash + Eq + Copy> StepGraphs<K> {
                 if execs.len() == PER_KEY {
                     execs.pop();
                 }
-                execs.push(graph.instantiate()?);
+                let exec = match graph.instantiate() {
+                    Ok(exec) => exec,
+                    // An instance takes memory of the driver's own, outside the plan's
+                    // buffers. The instances of the other pieces give theirs back first;
+                    // when that is not enough, the step ends with the error and the part
+                    // launches kernel by kernel from then on (`StepGraphs::failed`): the
+                    // recorded piece cannot be enqueued again, as the exchanges' tokens of
+                    // the tensor split have moved on with its recording.
+                    Err(_) => {
+                        self.counts.failed += 1;
+                        self.execs.clear();
+                        match graph.instantiate() {
+                            Ok(exec) => exec,
+                            Err(e) => {
+                                self.failed = true;
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                };
+                let execs = self.execs.entry(key).or_default();
+                execs.push(exec);
                 self.counts.instantiated += 1;
                 execs.len() - 1
             }
         };
+        let execs = self.execs.entry(key).or_default();
         // The instance that served goes first: the next step most likely has its shape.
         execs[..=at].rotate_right(1);
         execs[0].launch(stream)?;

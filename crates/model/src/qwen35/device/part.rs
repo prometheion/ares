@@ -21,7 +21,7 @@ use ares_cuda::{
 };
 use ares_cuda::{PUSH_MAX_ROWS, PushSlot, Wire};
 use ares_quant::act;
-use ares_runtime::{Links, Logits, ModelError, PinnedRam, Split};
+use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
 use super::choose::{Balance, LayoutReport, Layouts, decode_in_batches, file_path};
 use super::load::{
@@ -39,7 +39,7 @@ mod resume;
 mod tensor;
 
 use crate::blocks::forms::Reach;
-use crate::blocks::graphs::{self, GraphCounts, StepGraphs};
+use crate::blocks::graphs::{self, StepGraphs};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -2335,7 +2335,7 @@ impl Part {
     ) -> Result<(), ModelError> {
         let n_blocks = self.w.blocks.len();
         let rows = env.dims.n_rows;
-        if !self.use_graphs || self.marks.is_some() || rows > GRAPH_ROWS {
+        if !self.use_graphs || self.graphs.failed || self.marks.is_some() || rows > GRAPH_ROWS {
             return (0..n_blocks).try_for_each(|i| block(self, i));
         }
         let mut step_graphs = std::mem::take(&mut self.graphs);

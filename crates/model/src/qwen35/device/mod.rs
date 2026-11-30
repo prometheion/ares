@@ -29,8 +29,8 @@ mod plan;
 mod runtime;
 mod session;
 
-pub use crate::blocks::graphs::GraphCounts;
 pub use crate::blocks::rows::EmbeddingReport;
+pub use ares_runtime::GraphCounts;
 pub use choose::{Balance, LayoutProbe, LayoutReport, Layouts};
 pub use harness::{GraphProbe, Harness};
 pub use part::{

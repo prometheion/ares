@@ -9,9 +9,9 @@ use ares_api::{ChatFormat, EngineError, ModelCard, Prompt};
 use ares_cuda::{DevicePtr, ENTRY_CELLS, Stream};
 use ares_gguf::Gguf;
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, LinkSpec, Logits,
-    Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext,
-    Vision,
+    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, GraphCounts,
+    LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob,
+    TransferContext, Vision,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -680,5 +680,9 @@ impl DeviceModel for Qwen35Device {
 
     fn model_draft_ms(&mut self) -> f64 {
         self.part.draft_ms()
+    }
+
+    fn graph_counts(&self) -> GraphCounts {
+        self.part.graph_counts()
     }
 }
