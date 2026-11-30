@@ -298,7 +298,7 @@ Found:
   main's none or one, and in the slow windows the expert reads waited 150 to 590 ms at the
   median against 2 to 3 ms otherwise. Main had such windows too (140 to 222 ms), and outliers of
   its own (a turn asked again 51.8 s against 27.3, a next question 25.8 s against 8), so the
-  writes are a suspect, not a finding. In `OPEN.md`.
+  writes are a suspect, not a finding (found below, "Continuation 2").
 - *The 27B* at the production settings (UD-Q4_K_S, two cards, `--ram 16G --cache --cache-size
   48G`), fix7, main, main, fix7, then one session of fix8, load 1.02 to 1.49 at the starts:
   every first token and decode is main's (agent turns 0.14 to 5.27 s, the chat's next question
@@ -308,3 +308,63 @@ Found:
   27.6, 32.6 and 58.1 s against main's 6.6 and 23.1: the drain wrote 3 to 5 more checkpoints
   (2.8 to 3.1 GB against 2.4), the ones later requests left behind, which the drive keeps since
   06806221, on a drive that writes them at about 75 MB/s.
+
+### Continuation 2 (2026-11-30): the drive's writes, the end states, the stop
+
+Local machine, the model and `--cache` on one Crucial P3 Plus (QLC, btrfs with `discard=async`,
+97 % full until 07:25, then 93 % after the review's session caches were removed). Every timed
+run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.45.
+
+- *What the writes do to this drive.* `drivebench.py` reads the model file as the expert tier
+  does (O_DIRECT, 448 KiB at random offsets, 16 threads) and writes checkpoint-sized records
+  (118 MiB, O_DIRECT, then a sync) into a file beside the cache:
+
+  | Run | Reads, MB/s in 5 s bins |
+  | --- | --- |
+  | no writes, 150 s | 1031 to 1084 throughout |
+  | 236 MB at once at 20 s (0.24 s), 236 MB more at 40 MB/s from 80 s | 963 to 1013, then 174 to 234 from 26 to 93 s, then 1032 to 1063 |
+  | 708 MB at once at 20 s (3.5 s) | 1065 to 1076, then 295 to 519 from 20 to 65 s, then 1014 to 1083 |
+  | 708 MB in 8 MiB pieces at 40 MB/s from 90 s (after the dip above) | 1007 to 1083 |
+  | second series: 236 MB at 40 MB/s, at 100 MB/s, in pieces unpaced, at once | the drive read at 96 to 213 for the first 45 s, before any write (others' writes before the run); after that no dip in any of the four |
+
+  So a write on this drive can put it into a phase of 50 to 70 s in which it reads at a fifth
+  to two fifths of its rate, not every time, and whoever wrote: main writes too. The slow
+  requests of review 1 lay in such phases: their checkpoint writes took 1.5 to 7.6 s for 118 to
+  236 MB, and the expert reads moved 0.5 to 0.7 GB/s against about 1.5.
+- *What the branch wrote.* Per full session (19 requests): main 0.71 to 0.83 GB (6 or 7
+  checkpoints), fix8 1.77 to 2.13 GB (15 to 18). Half of fix8's were requests' end states,
+  given up for the next turn's anchor or for an anchor brought back from the drive, and never
+  read again. fix9 (75246ee3) does not write an end state the index gives up: 0.83 to 0.94 GB
+  (7 or 8), main's volume.
+- *RTX 3060 alone, Flash-Next swift IQ2_XS, `--ram 8G --cache`, main and fix9 alternating*
+  (main, fix9, fix9, main): the slow phases now hit both builds.
+
+  | | main (2) | fix9 (2) |
+  | --- | --- | --- |
+  | Turn 1 / 2 / 3, first round | 16.4-43.4 / 20.1-20.4 / 4.0-14.1 s | 16.4-18.2 / 20.2-21.1 / 3.9-4.1 s |
+  | Turn 1 / 2 / 3 asked again | 24.9 / 23.3 / 11.1 s (512 / 6133 / 133 rows) | 6.0-6.3 / 6.2-6.8 / 3.0-3.1 s (0 rows) |
+  | Chat, cold prompts 1 / 2 / 3 | 17.9 / 17.4-17.5 / 22.1-51.3 s | 17.9-26.8 / 18.3-24.2 / 22.3-22.5 s |
+  | Chat, next question 1 / 2 / 3 | 9.4-34.6 / 8.5-11.3 / 9.0-9.9 s | 11.3-46.1 / 8.1 / 8.4-12.3 s |
+  | Decode, first / second ask (tokens/s) | 4.9-12.7 / 8.3-16.5 | 8.9-12.5 / 14.9-16.6 |
+  | Written to the drive | 0.83 GB, 7 checkpoints | 0.83-0.94 GB, 7-8 |
+  | Ready after / stop | 39.2-43.3 s / 4.0-8.5 s | 39.7-65.0 s / 1.0 s |
+  | VRAM | 11703 MiB | the same |
+
+  The third conversation's next question is main's again (8.4 to 12.3 s against 9.0 to 9.9;
+  fix7 and fix8 took 18 to 23 s). The slowest requests of either build (main 43.4 s for turn 1
+  and 51.3 s for a cold prompt; fix9 46.1 s for a next question) lay in the drive's slow
+  phases, whose writes took 1.3 to 13 s for 118 MB in main's sessions too.
+- *The 27B's stop* at the production settings (fix9 = 62403c4f with 75246ee3: the drain writes
+  what main's wrote), alternating, warm-up, decode, agent and chat suites:
+
+  | | main (5) | fix9 (5) |
+  | --- | --- | --- |
+  | Stop | 5.0, 16.6, 37.6, 19.6, 45.1 s (median 19.6) | 15.0, 33.6, 13.0, 25.1, 52.1 s (median 25.1) |
+  | Store after the stop | 2.50 to 2.84 GB, 11 to 13 state segments | 2.52 to 2.86 GB, 11 to 13 |
+
+  | Ready after | 13.4 to 21.3 s | 9.7 to 19.5 s |
+  | First tokens, decode | agent turns 0.1 to 5.3 s, chat 0.1 to 5.4 s, decode 72 to 251 tokens/s | the same (german first ask 61.0 to 74.3) |
+  | VRAM | 11455 + 10093 MiB | the same |
+
+  The drain writes the same records as main's; how long that takes is the drive's, and it
+  varied from 5 to 52 s for the same 2.5 to 2.9 GB in both builds.
