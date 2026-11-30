@@ -1069,11 +1069,15 @@ Writing is bit-exact against the golden files of the formats and against
 `KvHead` for appends, drafts and conversions. Reading is within about 1e-3
 of the largest output element of `KvHead::attend` on the same stored bytes
 (6e-3 at worst in cases of 16 rows; checked on every row of windows and prompt
-steps of every pair of formats, 2026-11-30, the tail reaches 6.6e-3 at a head
-size of 256 and 1.2e-2 at 128, and the same data has the same error whatever
-the cut into pieces), which is the `f16` operands of the tensor cores; it does
-not depend on the format, and `q4` / `q4` on captured rows of Qwen3.8-27B
-is as close as `f16` / `f16`.
+steps of every pair of formats, 2026-11-30, the tail reaches 1.49e-2 at a head
+size of 256, in a window of 16 rows of the 27B's 6 query heads per KV head in
+`q7` / `q6`, and 1.2e-2 at 128; on the same data a wide window has the narrow
+shapes' bits and a prompt step cut for seven waves is within 1.9e-3 of main's
+cut with main's error, so the tail is not the cut's; the every-row tests' bound,
+1.5e-2, which the tail reaches, cannot see one missing cell, which the planner's
+host tests rule out), which is the `f16` operands of the tensor cores; it does
+not depend on the format, and `q4` / `q4` on captured rows of Qwen3.8-27B is as
+close as `f16` / `f16`.
 
 *Generated rows* (`Planner::window`). The row of a decode step and the rows of
 a draft window must give the same bits alone and together, or a reply would
@@ -1122,20 +1126,23 @@ With an `f16` side (chunks of 16 cells) group 1 has no cells, and its block leav
 vector has the bits it has in the other decode shapes, so a row of a wide window has the bits
 it has alone (`a_row_of_a_window_has_the_bits_it_has_alone`, and
 `a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit` for every pair of
-formats at both head sizes). A block has 92 KB of shared memory at a head size of 256 (the
+formats at both head sizes, and with Flash-Next's 12 query heads per KV head, where a window of
+5 to 8 rows is one paired item and one of 16 two). A block has 92 KB of shared memory at a head size of 256 (the
 queries, tiles of 16 cells, one raw stage a side, so its helpers issue the next chunk once the
 decode is done) and the registers of the 48 shape (254 a thread, no spills). Its warps whose
 vectors are all past the item's skip the products (9 rows of 6 heads leave two of six idle).
-Only rows alone take it; the rows of a prompt keep the prompt kernel. It is off until its A/B
-against two items of the 48 shape (`attention_bench --windows`). Its records are 772 bytes an
+Only rows alone take it, and only with wide windows (without, a row alone of more than 48
+query heads keeps the prompt kernel, as before); the rows of a prompt keep the prompt kernel. It
+is off until its A/B against two items of the 48 shape (`attention_bench --windows`, with
+`--kv 2 --g 12` for Flash-Next's windows of 5 to 8 rows), for both models. Its records are 772 bytes an
 item, about 0.1 MB of a step's state slots on a device of the 27B.
 
 *Rows of a prompt* (`AttnShape::Prompt128`, `kernels/attn_prompt.cuh`, 2026-11-23). A prompt's
 rows are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per KV head,
 the tiles of a step as equal as they can be), and each tile into the same number of pieces: the
 count that fills the waves of the prompt kernel best (one block per multiprocessor, its
-registers fill one; `PlanConfig::prompt_blocks`, checked against the device's registers and
-shared memory when the kernels load), within the tiles' share of the prompt budget: pieces for
+registers fill one; `PlanConfig::prompt_blocks`; `AttentionKernels::plan_config` has the count
+measured on the device from its registers and shared memory when the kernels load), within the tiles' share of the prompt budget: pieces for
 seven waves of those blocks over the KV heads, or the budget of pieces of the decode kernels
 (three blocks per multiprocessor over the heads) where that is more (`PlanConfig::prompt_budget`,
 2026-11-30, issue #15). The budget alone gave a device with several KV heads few waves: the RTX

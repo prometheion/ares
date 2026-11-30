@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    PlanConfig, Planner, Stream,
+    PROMPT_BLOCKS_PER_MULTIPROCESSOR, PlanConfig, Planner, Stream,
 };
 use ares_quant::{KvFormat, KvHead, KvPolicy, encode_row, encode_tile};
 use common::{Rng, download, f32_bytes, gpus, u32_bytes, upload};
@@ -1285,12 +1285,45 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
 
 /// The bound of the tests that compare every row of windows and prompt steps of every pair of
 /// formats with the reference (relative to the largest output element of a row and head):
-/// there the tensor-core kernels' error, from their f16 operands, has a tail up to 1.2e-2 at a
-/// head size of 128 and 6.6e-3 at 256 (2026-11-30, both cards the same), where the tests of 16
-/// rows a case stay below 8e-3. It does not depend on the cut into pieces: a step cut for 4, 12
-/// or 46 multiprocessors and a window planned alone, wide or dense have the same error on the
-/// same data (`one_planned_case_from_the_environment`). A missing or doubled cell is far above.
+/// there the tensor-core kernels' error, from their f16 operands, has a tail up to 1.49e-2 at a
+/// head size of 256 (q7/q6, 6 query heads per KV head, a window of 16 rows across the entry at
+/// 1 536 cells, in the wide test's data on the RTX 4070) and 1.2e-2 at 128 (2026-11-30; the
+/// same data gives the same bits on both cards), where the tests of 16 rows a case stay below
+/// 8e-3. The tail reaches this bound: a larger one needs the tail's source found first. That the tail is the data's and not the cut's rests on two
+/// things: the wide windows' rows have the narrow shapes' bits, and a prompt step cut for
+/// seven waves is, on the same data, within [`CUT_BOUND`] of main's cut and has its error
+/// (`a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair`); a diagnosis on
+/// other data (`one_planned_case_from_the_environment`: cuts for 4, 12 and 46 multiprocessors,
+/// windows alone, wide and dense) gave the same error under every plan. This bound does not
+/// catch a missing or doubled cell: one cell of a few thousand moves a row by far less.
 const EVERY_ROW_BOUND: f64 = 1.5e-2;
+
+/// The most two cuts of the same prompt step into pieces may differ (relative to the largest
+/// output element of a row and head of the one): the pieces round their probabilities to f16
+/// against their own running maximum, which moved main's cut and the cut for seven waves up to
+/// 1.9e-3 apart (2026-11-30, both cards); this is twice that. A cut that loses or doubles
+/// cells shows only where that moves a row by more: a whole piece does, one cell of thousands
+/// does not (nor, in most rows, a chunk of 32), which only the planner's host tests (`check`
+/// of the ranges every row reads) rule out.
+const CUT_BOUND: f64 = 4e-3;
+
+/// The largest difference of the own heads' outputs of `n` rows of two runs of the same step
+/// (`[row][q_heads][D]`), relative to the largest element of each row and head of `b`.
+fn cut_difference(geo: &CacheGeometry, a: &[f32], b: &[f32], n: usize) -> f64 {
+    let (g, d) = (geo.q_per_kv as usize, geo.head_dim as usize);
+    let per_row = geo.kv_total as usize * g * d;
+    let mut worst = 0.0f64;
+    for r in 0..n {
+        for h in 0..geo.kv_heads as usize * g {
+            let at = r * per_row + (geo.first_kv_head as usize * g + h) * d;
+            let (x, y) = (&a[at..at + d], &b[at..at + d]);
+            let big = y.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs()))).max(1e-30);
+            let diff = x.iter().zip(y).fold(0.0f64, |m, (p, q)| m.max(f64::from((p - q).abs())));
+            worst = worst.max(diff / big);
+        }
+    }
+    worst
+}
 
 /// The error of the rows `pos0..pos0 + rows` of one sequence (`got`, `[row][q_heads][D]`)
 /// against `KvHead::attend` with the gate, as `attend_many_q` measures it: every `stride`-th
@@ -1341,9 +1374,11 @@ fn window_error(
 /// A window of more than 48 vectors with wide windows ([`PlanConfig::wide_windows`]) runs on
 /// the paired shape, two blocks per item that each read one cell group: its rows equal the
 /// reference, and have bit for bit the outputs of the same window cut into items of up to 48
-/// vectors (whose rows have the bits they have alone, the test above). For every pair of
-/// formats at a head size of 256 with 6 query heads per KV head (9 to 16 rows) and at 128
-/// with 4 (13 to 24 rows): in the entry that is still filling, across the entry that
+/// vectors (whose rows have the bits they have alone, the test above); the twin plan of each
+/// window shows that it has items of the paired shape, and the narrow one none. For every
+/// pair of formats at a head size of 256 with 6 query heads per KV head (the 27B: 9 to 16
+/// rows) and with 12 (Flash-Next: 5 to 16 rows, two paired items at 16), and at 128 with 4
+/// (13 to 24 rows): in the entry that is still filling, across the entry that
 /// begins at 1536 (a tile of the paired shape next to one of the narrow ones), and with as
 /// few pieces as make a piece span several entries. Pairs with an `f16` side read chunks of
 /// 16 cells, so the second cell group has none and its block leaves the merge to the first.
@@ -1356,23 +1391,22 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
         let stream = Stream::new(device, 0).unwrap();
         let sm = device.info().multiprocessors;
         let (mut worst, mut bad, mut compared) = (Error::default(), Vec::new(), 0usize);
+        let mut worst_at = String::new();
         for k in KvFormat::ALL {
             for v in KvFormat::ALL {
-                for d in [256usize, 128] {
+                for (d, g) in [(256usize, 6u32), (256, 12), (128, 4)] {
                     let mut geo = test_geometry(k, v, d);
-                    if d == 128 {
-                        geo.q_per_kv = 4;
-                    }
+                    geo.q_per_kv = g;
                     // 1580 cells: with a tile mean the first tile and the newest are exact.
                     let case = Case { k, v, d, hist: 1500, rows: 80 };
                     let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
                     let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
                     // (first position, rows): more than 48 vectors inside the entry that
                     // begins at 1536, and a window across it.
-                    let windows: &[(usize, usize)] = if geo.q_per_kv == 6 {
-                        &[(1540, 9), (1541, 12), (1542, 16), (1530, 16)]
-                    } else {
-                        &[(1540, 13), (1536, 24), (1525, 24)]
+                    let windows: &[(usize, usize)] = match g {
+                        6 => &[(1540, 9), (1541, 12), (1542, 16), (1530, 16)],
+                        12 => &[(1540, 5), (1541, 8), (1542, 16), (1530, 16)],
+                        _ => &[(1540, 13), (1536, 24), (1525, 24)],
                     };
                     for &(pos0, rows) in windows {
                         for (c, cfg) in [
@@ -1400,13 +1434,29 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
                                     |p| p.window(0, &seq.table, 0, rows as u32, pos0 as u32, None),
                                 )
                             };
-                            let wide = run(PlanConfig { wide_windows: true, ..cfg });
+                            // The twin plans: the wide one has paired items, the narrow none.
+                            let paired = |cfg: PlanConfig| {
+                                let mut twin = Planner::new(geo, cfg, rows as u32);
+                                twin.window(0, &seq.table, 0, rows as u32, pos0 as u32, None);
+                                let plan = twin.finish();
+                                let groups = plan.groups.iter().filter(|(s, _)| s.paired());
+                                groups.map(|(_, r)| r.len()).sum::<usize>()
+                            };
+                            let wide_cfg = PlanConfig { wide_windows: true, ..cfg };
+                            assert!(
+                                paired(wide_cfg) > 0 && paired(cfg) == 0,
+                                "{k}/{v} d {d} g {g}: {rows} rows at {pos0}: paired items {} \
+                                 wide, {} narrow",
+                                paired(wide_cfg),
+                                paired(cfg)
+                            );
+                            let wide = run(wide_cfg);
                             let narrow = run(cfg);
                             assert!(own_heads(&geo, &wide, rows).iter().any(|x| *x != 0));
                             assert_eq!(
                                 own_heads(&geo, &wide, rows),
                                 own_heads(&geo, &narrow, rows),
-                                "{} {k}/{v} d {d}: {rows} rows at {pos0}, {} blocks",
+                                "{} {k}/{v} d {d} g {g}: {rows} rows at {pos0}, {} blocks",
                                 device.info().name,
                                 cfg.target_blocks
                             );
@@ -1414,11 +1464,12 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
                             // The reference once per window (the pieces do not change it).
                             if c == 0 {
                                 let err = window_error(&geo, &seq, &q, &gate, &wide, pos0, rows, 1);
+                                let at = format!("{k}/{v} d {d} g {g} {rows} rows at {pos0}");
                                 if err.max_rel >= EVERY_ROW_BOUND {
-                                    bad.push(format!(
-                                        "{k}/{v} d {d} {rows} rows at {pos0}: {:.2e}",
-                                        err.max_rel
-                                    ));
+                                    bad.push(format!("{at}: {:.2e}", err.max_rel));
+                                }
+                                if err.max_rel > worst.max_rel {
+                                    worst_at = at;
                                 }
                                 worst = worst.worse(err);
                             }
@@ -1429,7 +1480,7 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
         }
         println!(
             "{}: {compared} rows of wide windows equal the narrow shapes; against the reference \
-             max {:.2e}, rms {:.2e}",
+             max {:.2e} ({worst_at}), rms {:.2e}",
             device.info().name,
             worst.max_rel,
             worst.rms_rel
@@ -1442,16 +1493,24 @@ fn a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit() {
 /// (`PlanConfig::prompt_budget`, issue #15) equals the reference, for every pair of formats
 /// at both head sizes: 256 rows (13 tiles of the prompt kernel) at the end of 6 000 cells,
 /// planned as for 12 multiprocessors, where the rule cuts every tile into 3 pieces and the
-/// budget of pieces alone cut it into 1.
+/// budget of pieces alone (main's cut) into 1. On the same queries main's cut is run too: the
+/// two differ by less than [`CUT_BOUND`], so the error against the reference is the data's,
+/// not the new cut's. The device holds the blocks of the prompt kernel the planner counts for
+/// the classes built (`AttentionKernels::plan_config`).
 #[test]
 fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x15);
     let cfg = PlanConfig::for_multiprocessors(12);
+    // Main's cut: without prompt blocks the prompt budget is the budget of pieces.
+    let main_cfg = PlanConfig { prompt_blocks: 0, ..cfg };
     for device in devices {
         let kernels = AttentionKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
-        let (mut worst, mut bad) = (Error::default(), Vec::new());
+        let sm = device.info().multiprocessors;
+        assert_eq!(kernels.plan_config().prompt_blocks, sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR);
+        let (mut worst, mut worst_main, mut bad) = (Error::default(), Error::default(), Vec::new());
+        let mut diff = 0.0f64;
         for k in KvFormat::ALL {
             for v in KvFormat::ALL {
                 for d in [256usize, 128] {
@@ -1464,40 +1523,59 @@ fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
                     let gate: Vec<f32> =
                         (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
                     let mut cut = Vec::new();
-                    let got = attend_planned(
-                        &kernels,
-                        &stream,
-                        &geo,
-                        &pools,
-                        &seq.table,
-                        cfg,
-                        rows,
-                        &q,
-                        &gate,
-                        |p| {
-                            p.dense(0, &seq.table, 0, rows as u32, hist as u32);
-                            // the same plan, to count the pieces of a tile
-                            let mut twin = Planner::new(geo, cfg, rows as u32);
-                            twin.dense(0, &seq.table, 0, rows as u32, hist as u32);
-                            let plan = twin.finish();
-                            let first = plan.items.iter().filter(|i| i.kv_head == 0 && i.row0 == 0);
-                            cut.push(first.filter(|i| i.flags & 1 != 0).count());
-                        },
-                    );
+                    let mut run = |cfg: PlanConfig| {
+                        attend_planned(
+                            &kernels,
+                            &stream,
+                            &geo,
+                            &pools,
+                            &seq.table,
+                            cfg,
+                            rows,
+                            &q,
+                            &gate,
+                            |p| {
+                                p.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                                // the same plan, to count the pieces of a tile
+                                let mut twin = Planner::new(geo, cfg, rows as u32);
+                                twin.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                                let plan = twin.finish();
+                                let first =
+                                    plan.items.iter().filter(|i| i.kv_head == 0 && i.row0 == 0);
+                                cut.push(first.filter(|i| i.flags & 1 != 0).count());
+                            },
+                        )
+                    };
+                    let got = run(cfg);
+                    let main_got = run(main_cfg);
                     let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
-                    if err.max_rel >= EVERY_ROW_BOUND {
-                        bad.push(format!("{k}/{v} d {d}: {:.2e}", err.max_rel));
+                    let err_main = window_error(&geo, &seq, &q, &gate, &main_got, hist, rows, 16);
+                    let apart = cut_difference(&geo, &got, &main_got, rows);
+                    if err.max_rel >= EVERY_ROW_BOUND || apart >= CUT_BOUND {
+                        bad.push(format!(
+                            "{k}/{v} d {d}: {:.2e} (main's cut {:.2e}), the cuts {apart:.2e} apart",
+                            err.max_rel, err_main.max_rel
+                        ));
                     }
-                    assert_eq!(cut, [3], "{k}/{v} d {d}: the converted pieces of the first tile");
+                    assert_eq!(
+                        cut,
+                        [3, 1],
+                        "{k}/{v} d {d}: the converted pieces of the first tile, new and main's"
+                    );
                     worst = worst.worse(err);
+                    worst_main = worst_main.worse(err_main);
+                    diff = diff.max(apart);
                 }
             }
         }
         println!(
-            "{}: prompt steps in pieces for seven waves, every pair: max {:.2e}, rms {:.2e}",
+            "{}: prompt steps in pieces for seven waves, every pair: max {:.2e}, rms {:.2e}; \
+             main's cut max {:.2e}, rms {:.2e}; the cuts at most {diff:.2e} apart",
             device.info().name,
             worst.max_rel,
-            worst.rms_rel
+            worst.rms_rel,
+            worst_main.max_rel,
+            worst_main.rms_rel
         );
         assert!(bad.is_empty(), "{bad:#?}");
     }

@@ -1,5 +1,6 @@
 //! Times the attention kernels (`AttentionKernels::attend`) on each device, with
-//! the shape of Qwen3.8-27B: head size 256, 4 KV heads, 6 query heads per KV head.
+//! the shape of Qwen3.8-27B: head size 256, 4 KV heads, 6 query heads per KV head
+//! (`--kv 2 --g 12`: Flash-Next's, 2 KV heads of 12).
 //!
 //! Decode steps: 1, 4 and 8 query rows of 1 and 4 sequences against histories of
 //! 4k, 32k and 262k cells, per pair of K and V formats. Prompt steps: 1024 and
@@ -17,7 +18,8 @@
 //! ```sh
 //! cargo run --release -p ares-cuda --example attention_bench -- \
 //!     [--pairs q8/q8,f16/f16] [--hist 4096,32768,262144] [--rows 1,4,8] [--seqs 1,4] \
-//!     [--prompt 1024,2048] [--windows 9,12,16 [--rounds 3]] [--device N] [--iters N]
+//!     [--prompt 1024,2048] [--windows 9,12,16 [--rounds 3]] [--device N] [--iters N] \
+//!     [--kv 4] [--g 6] [--heads N]
 //! ```
 //!
 //! Run it under `flock` when other work shares the GPUs.
@@ -36,8 +38,6 @@ use common::{Rng, f32_bytes};
 const TILE: usize = 128;
 const CONVERTED: u32 = 0x8000_0000;
 const D: usize = 256;
-const KV: usize = 4;
-const G: usize = 6;
 
 fn u32_bytes(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -174,8 +174,9 @@ fn build(
 
     let mut rng = Rng(99);
     let step = 4096usize.min(len);
-    let k_host: Vec<f32> = (0..step * KV * D).map(|_| rng.normal()).collect();
-    let v_host: Vec<f32> = (0..step * KV * D).map(|_| rng.normal()).collect();
+    let kv = geo.kv_total as usize;
+    let k_host: Vec<f32> = (0..step * kv * D).map(|_| rng.normal()).collect();
+    let v_host: Vec<f32> = (0..step * kv * D).map(|_| rng.normal()).collect();
     let k_dev = upload(device, &f32_bytes(&k_host))?;
     let v_dev = upload(device, &f32_bytes(&v_host))?;
     let status = upload(device, &[0u8; 4])?;
@@ -264,14 +265,14 @@ fn time_step(
     // `views` > 1: the first sequence seen at that many lengths, 200 cells apart, as so many
     // sequences with a common prefix would be.
     let n_rows = rows * setup.seqs.len().max(views);
-    let q_total = KV * G;
+    let q_total = (geo.kv_total * geo.q_per_kv) as usize;
     let mut rng = Rng(7);
     let q: Vec<f32> = (0..n_rows * q_total * D).map(|_| rng.normal()).collect();
     let q_dev = upload(device, &f32_bytes(&q))?;
     let out = DeviceBuffer::new(device, (n_rows * q_total * D * 4) as u64)?;
     let config = PlanConfig {
         wide_windows: matches!(how, Rows::Window { wide: true }),
-        ..PlanConfig::for_multiprocessors(device.info().multiprocessors)
+        ..kernels.plan_config()
     };
     let mut planner = Planner::new(*geo, config, n_rows as u32);
     if let Rows::Window { .. } = how {
@@ -368,8 +369,12 @@ fn main() -> Result<()> {
         .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_default();
     let rounds: usize = arg("--rounds").map_or(3, |x| x.parse().unwrap());
-    // `--heads N`: the KV heads this device holds (of 4), as a placement gives them.
-    let heads: usize = arg("--heads").map_or(KV, |x| x.parse().unwrap());
+    // `--kv N --g M`: the model's KV heads (4) and query heads per KV head (6), the 27B's;
+    // Flash-Next has 2 of 12.
+    let kv_total: usize = arg("--kv").map_or(4, |x| x.parse().unwrap());
+    let g: usize = arg("--g").map_or(6, |x| x.parse().unwrap());
+    // `--heads N`: the KV heads this device holds (of `--kv`), as a placement gives them.
+    let heads: usize = arg("--heads").map_or(kv_total, |x| x.parse().unwrap());
     // With `--long` only those steps run.
     let (hist, prompts) = if long.is_empty() { (hist, prompts) } else { (Vec::new(), Vec::new()) };
 
@@ -398,9 +403,9 @@ fn main() -> Result<()> {
                 v,
                 head_dim: D as u32,
                 kv_heads: heads as u32,
-                kv_total: KV as u32,
+                kv_total: kv_total as u32,
                 first_kv_head: 0,
-                q_per_kv: G as u32,
+                q_per_kv: g as u32,
             };
             for &n_seqs in &seqs {
                 for &h in &hist {
@@ -528,7 +533,7 @@ fn main() -> Result<()> {
                 let flops = (0..step).map(|i| (h + i + 1) as f64).sum::<f64>()
                     * 4.0
                     * D as f64
-                    * (G * heads) as f64;
+                    * (g * heads) as f64;
                 println!(
                     "| long | {}/{} | {step} | {heads} heads | {h} | {} | {:.0} | {:.2} | {:.0} | {:.1} TFLOPS |",
                     name(k),

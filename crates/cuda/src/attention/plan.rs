@@ -270,7 +270,8 @@ pub struct PlanConfig {
     /// read it together as one item.
     pub min_shared_cells: u32,
     /// Blocks of the prompt kernel ([`AttnShape::Prompt128`]) that run at once:
-    /// [`PROMPT_BLOCKS_PER_MULTIPROCESSOR`] on each multiprocessor. The tiles of a prompt's
+    /// [`PROMPT_BLOCKS_PER_MULTIPROCESSOR`] on each multiprocessor, or as many as the device
+    /// holds, measured at load (`AttentionKernels::plan_config`). The tiles of a prompt's
     /// rows may take pieces for [`PROMPT_WAVES`] waves of such blocks
     /// ([`PlanConfig::prompt_budget`]), and their converted cells are cut into as many pieces
     /// as make the fewest, fullest waves.
@@ -756,6 +757,7 @@ impl Planner {
         let mut b = Builder {
             g,
             h,
+            wide: self.cfg.wide_windows,
             plan: Plan {
                 rows: vec![AttnRow::default(); self.n_rows as usize],
                 row_ids: (0..self.n_rows).collect(),
@@ -958,6 +960,8 @@ impl Planner {
 struct Builder {
     g: u32,
     h: u32,
+    /// [`PlanConfig::wide_windows`]: rows alone of more than 48 vectors take the paired shape.
+    wide: bool,
     plan: Plan,
     groups: [Vec<AttnItem>; 6],
     next_slot: u32,
@@ -1023,12 +1027,14 @@ impl Builder {
         let position = |s: AttnShape| AttnShape::ALL.iter().position(|a| *a == s).unwrap();
         for (slot, piece) in pieces.iter().enumerate() {
             // More vectors than the decode shapes hold: rows alone (a wide window) take the
-            // paired decode shape; otherwise the prompt kernel takes an item of one range that
-            // starts at a multiple of its chunk, the wide kernel any other.
+            // paired decode shape with wide windows; otherwise the prompt kernel takes an item
+            // of one range that starts at a multiple of its chunk, the wide kernel any other.
+            // (Without wide windows a row alone has more than 48 vectors only with more than
+            // 48 query heads per KV head, and keeps the shapes it had before the paired one.)
             let prompt = piece.ranges.len() == 1 && piece.ranges[0].start.is_multiple_of(32);
             let shape = if vecs <= AttnShape::Decode48.max_vecs() {
                 shape
-            } else if alone.is_some() && vecs <= AttnShape::Decode96.max_vecs() {
+            } else if self.wide && alone.is_some() && vecs <= AttnShape::Decode96.max_vecs() {
                 position(AttnShape::Decode96)
             } else if prompt {
                 4
@@ -1073,8 +1079,9 @@ impl Builder {
 const PIECE_OVERHEAD_CELLS: u64 = 64;
 
 /// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
-/// thread take the 64 Ki registers of a multiprocessor of every class built
-/// (`AttentionKernels::load` checks it on the device, from its registers and shared memory).
+/// thread take the 64 Ki registers of a multiprocessor of every class built. The count of
+/// [`PlanConfig::for_multiprocessors`]; `AttentionKernels::plan_config` has the device's own,
+/// measured at load from its registers and shared memory.
 pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
 
 /// The waves of the prompt kernel's blocks the tiles of a step's prompt may take
@@ -1372,6 +1379,30 @@ mod tests {
         assert_eq!(plan.pair_slot, 0);
     }
 
+    /// A row alone of more than 48 vectors (more than 48 query heads per KV head) takes the
+    /// paired shape only with wide windows; without, it keeps the prompt kernel, and its plan
+    /// has no records (which `state_slots_bound` then does not count).
+    #[test]
+    fn a_row_alone_of_many_heads_takes_the_paired_shape_only_with_wide_windows() {
+        let geo = CacheGeometry { q_per_kv: 64, kv_heads: 1, kv_total: 1, ..geometry() };
+        let entries: Vec<u32> = (0..40u32).map(|e| e | CONVERTED_BIT).collect();
+        for wide in [false, true] {
+            let cfg = PlanConfig { wide_windows: wide, ..PlanConfig::for_multiprocessors(28) };
+            let mut planner = Planner::new(geo, cfg, 3);
+            planner.window(0, &entries, 0, 3, 4000, None);
+            let plan = planner.finish();
+            check(&plan, &geo, &entries, &(0..3).map(|i| window(0, 4000 + i)).collect::<Vec<_>>());
+            let paired = plan.groups.iter().any(|(s, _)| s.paired());
+            assert_eq!(paired, wide);
+            assert_eq!(plan.pair_slot != 0, wide);
+            if !wide {
+                assert!(plan.groups.iter().all(|(s, _)| *s == AttnShape::Prompt128));
+            }
+            let bound = cfg.state_slots_bound(1, 64, 3, 3, 1, false);
+            assert!(u64::from(plan.state_slots) <= bound, "{} > {bound}", plan.state_slots);
+        }
+    }
+
     /// The tiles of a prompt step may take pieces for seven waves of the prompt kernel's
     /// blocks where the budget of pieces gave fewer (issue #15): on 28 multiprocessors with
     /// three KV heads (the RTX 3060's share of the 27B at the owner's settings), a group of
@@ -1519,7 +1550,9 @@ mod bound_tests {
 
     /// Random steps of prompts of one or two sequences (apart or reading a common
     /// prefix), with and without rows alone next to them, and of rows alone only, for
-    /// devices of several sizes and head counts, with and without a tile mean: no plan
+    /// devices of several sizes and head counts (Flash-Next's 12 query heads per KV head, and
+    /// 64, where a row alone has more vectors than the 48 shape holds), with and without a
+    /// tile mean and wide windows: no plan
     /// takes more state slots than [`PlanConfig::state_slots_bound`], and no row more than
     /// [`PlanConfig::row_slots_bound`] of the step's longest sequence, for sequences of up
     /// to 60 000 cells and of up to a thousand. (The bound of before, twenty tiles of the
@@ -1539,9 +1572,15 @@ mod bound_tests {
         // The entries of a shared prefix, the cells a sequence starts at, and those a
         // sequence that reads a shared prefix starts at after it.
         for (prefixes, apart, after) in [(40, 60_000, 4000), (3, 900, 400)] {
-            for (kv_heads, q_per_kv, sms) in
-                [(1, 6, 28), (3, 6, 28), (4, 6, 46), (2, 8, 34), (1, 4, 46)]
-            {
+            for (kv_heads, q_per_kv, sms) in [
+                (1, 6, 28),
+                (3, 6, 28),
+                (4, 6, 46),
+                (2, 8, 34),
+                (1, 4, 46),
+                (2, 12, 46),
+                (1, 64, 28),
+            ] {
                 for (mean, wide) in [(false, false), (true, false), (false, true), (true, true)] {
                     let format = if mean { CacheFormat::Q5 } else { CacheFormat::Q8 };
                     let geo = CacheGeometry {
