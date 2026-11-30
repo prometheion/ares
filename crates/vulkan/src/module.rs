@@ -275,22 +275,21 @@ impl Module {
         // kernel's is a multiple of 32, `tests::every_kernel_has_a_workgroup_of_whole_warps`):
         // a device that picks widths would otherwise be free to leave lanes of a subgroup out.
         let physical = device.physical();
-        let required =
-            if self.0.exactly_32 && !(physical.info.subgroup_size == 32 && physical.width_fixed) {
-                if !physical.runs_32 {
-                    return Err(Error::Unsupported {
-                        device: physical.info.name.clone(),
-                        reason: format!(
-                            "{name} needs subgroups of exactly 32 invocations, which it cannot \
+        let required = if self.0.exactly_32 && physical.tiles_require_32() {
+            if !physical.runs_32 {
+                return Err(Error::Unsupported {
+                    device: physical.info.name.clone(),
+                    reason: format!(
+                        "{name} needs subgroups of exactly 32 invocations, which it cannot \
                          require (its width: {})",
-                            physical.info.subgroup_size
-                        ),
-                    });
-                }
-                Some(32)
-            } else {
-                physical.required_subgroup
-            };
+                        physical.info.subgroup_size
+                    ),
+                });
+            }
+            Some(32)
+        } else {
+            physical.required_subgroup
+        };
         let mut width = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(required.unwrap_or(0));
         if let Some(lanes) = required {

@@ -6,11 +6,14 @@
 //!   devices are listed too ([`crate::with_processor_devices`]), which the engine never uses.
 //!   Lavapipe runs one subgroup width, a quarter of the bits of its vectors: 8 by default (256
 //!   bits), 4 or 16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs the
-//!   kernels that take any width (the sampler, the first kernels) and refuses the others by
-//!   name, which the tests then skip.
+//!   first kernels, which take any width, and refuses the others by name, which the tests then
+//!   skip. It refuses the sampler too: its workgroups have 32768 bytes of shared memory, less
+//!   than the histograms need.
 //! - `ARES_TEST_VULKAN_SUBGROUP=<n>`: every pipeline requires subgroups of `n` invocations
-//!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline;
-//!   a device that cannot run them in every pipeline is skipped by name.
+//!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline
+//!   and on one whose only width is `n` (32 on NVIDIA: the path of a required width and full
+//!   subgroups then runs there); a device that cannot run them in every pipeline is skipped by
+//!   name.
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
 
 use crate::error::{Error, Result};

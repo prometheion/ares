@@ -151,7 +151,8 @@ pub(crate) struct Width {
 ///   32 or a multiple (which of two such widths is faster is not measured, so none is chosen
 ///   over the device's), else 32, else its own (for the kernels that take any width).
 /// - A device whose own width is not a multiple of 32 requires 32 where it can.
-/// - [`require_subgroup_size`] replaces all of these with the width it asks for.
+/// - [`require_subgroup_size`] replaces all of these with the width it asks for, which is then
+///   required wherever the device allows it, also where it is a device's only width.
 ///
 /// A width is required only where the device allows it: in its range, for compute shaders,
 /// with every workgroup of the kernels ([`LARGEST_WORKGROUP`]) in at most
@@ -174,8 +175,12 @@ pub(crate) fn choose_width(facts: WidthFacts, forced: Option<u32>) -> Width {
         None => vec![],
     };
     // On a device of one width, requiring that width changes nothing: it is left out, so that
-    // such a device's pipelines stay exactly what they were.
-    let required = candidates.into_iter().find(|&n| allowed(n) && (picks || n != facts.own));
+    // such a device's pipelines stay exactly what they were. The test switch requires it all
+    // the same (legal, and the same width), so that the path of a required width and full
+    // subgroups runs on such a device too.
+    let required = candidates
+        .into_iter()
+        .find(|&n| allowed(n) && (picks || forced.is_some() || n != facts.own));
     let lanes = required.unwrap_or(facts.own);
     let fixed = required.is_some() || !picks;
     Width {
@@ -295,6 +300,15 @@ pub(crate) struct Physical {
     pub(crate) full_subgroups: bool,
     /// What the device can share with other devices and with host memory.
     pub(crate) sharing: Sharing,
+}
+
+impl Physical {
+    /// Whether the tile kernels (exactly 32) must require 32: wherever the kernels do not run at
+    /// a fixed 32. `Module::function_with` requires it then, and `Device::open` enables the
+    /// extension for it; one condition, so the two cannot disagree.
+    pub(crate) fn tiles_require_32(&self) -> bool {
+        !(self.info.subgroup_size == 32 && self.width_fixed)
+    }
 }
 
 /// What a device can export and import, as the loader reports it (reading it
@@ -876,9 +890,14 @@ mod tests {
         );
         let width = choose_width(facts(32, Some((8, 32))), Some(64));
         assert_eq!((width.lanes, width.required, width.fixed), (32, None, false));
-        // On NVIDIA only 32 can be asked for, and asking changes nothing.
+        // On NVIDIA only 32 can be asked for: it is then required (the path of a required width
+        // runs there), and nothing else changes.
         let width = choose_width(facts(32, Some((32, 32))), Some(32));
-        assert_eq!((width.lanes, width.required, width.fixed), (32, None, true));
+        assert_eq!(
+            width,
+            Width { lanes: 32, required: Some(32), fixed: true, runs_32: true, narrowest: 32 }
+        );
+        assert_eq!(choose_width(facts(32, Some((32, 32))), None).required, None);
         let width = choose_width(facts(32, Some((32, 32))), Some(16));
         assert_eq!((width.lanes, width.required, width.fixed), (32, None, true));
     }

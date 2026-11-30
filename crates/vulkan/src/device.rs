@@ -338,8 +338,7 @@ impl Device {
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(physical.full_subgroups);
-        if physical.required_subgroup.is_some()
-            || (physical.runs_32 && !(physical.info.subgroup_size == 32 && physical.width_fixed))
+        if physical.required_subgroup.is_some() || (physical.runs_32 && physical.tiles_require_32())
         {
             extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
             features = features.push_next(&mut size_features);
