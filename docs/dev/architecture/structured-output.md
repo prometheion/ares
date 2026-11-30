@@ -194,4 +194,6 @@ and the problem; both `grammar` and `json_schema` (or `response_format`) in one
 request is a 400, where llama-server takes one of them silently. If the engine
 fails in the middle of a reply (it ran out of the fuel it gives a grammar, or
 the grammar allows no token and the model has no end token) the request ends
-with an error and the text is not sent.
+with an error and the text is not sent. `ignore_eos` does not make a whole
+reply an error: where the rule allows nothing but the end, the row is sampled
+without its ban (`RequestSampler::row`), and the reply ends with `stop`.

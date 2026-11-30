@@ -105,6 +105,11 @@ pub trait TokenFilter: Send {
     }
 }
 
+/// Whether the mask `words` allows some token and none of the mask `others`.
+fn only_ends(words: &[u32], others: &[u32]) -> bool {
+    words.iter().any(|&w| w != 0) && words.iter().zip(others).all(|(&w, &o)| w & o == 0)
+}
+
 /// What the conductor keeps for all requests: the tokens that end a
 /// generation and the DRY breakers made of a list of strings, both of which
 /// take a pass over the vocabulary to find.
@@ -178,6 +183,10 @@ pub(crate) struct RequestSampler {
     /// With a rule: the tokens that end a reply, and the mask of every other
     /// token, which a row of a reply that may not end yet gets as bans.
     ends: Option<(Arc<Vec<u32>>, TokenMask)>,
+    /// With `ignore_eos` and a rule: the corrections without the ban of the
+    /// end tokens, for a row whose rule allows nothing but the end, so that a
+    /// reply that is whole ends there and not in an error.
+    unbanned: Option<Corrections>,
     mirostat_tau: f32,
     mirostat_eta: f32,
     /// The tokens of a row's path the corrections read, made fresh for every row.
@@ -309,6 +318,7 @@ impl RequestSampler {
                 }
             }
         }
+        let unbanned = (sampling.ignore_eos && filter.is_some()).then(|| corrections.clone());
         if sampling.ignore_eos {
             corrections.bias.extend(context.ends(model).iter().map(|t| (*t, f32::NEG_INFINITY)));
         }
@@ -335,6 +345,7 @@ impl RequestSampler {
             filter,
             mask: TokenMask::all(vocab),
             ends,
+            unbanned,
             mirostat_tau: tau,
             mirostat_eta: eta,
             path: Vec::new(),
@@ -436,7 +447,16 @@ impl RequestSampler {
             masked = false;
             banned = ends;
         }
-        let corrections = &self.corrections;
+        // `ignore_eos` bans the end tokens; a rule that allows nothing else
+        // ends the reply there.
+        let corrections = match (&self.unbanned, &self.ends) {
+            (Some(unbanned), Some((_, others)))
+                if masked && only_ends(self.mask.words(), others.words()) =>
+            {
+                unbanned
+            }
+            _ => &self.corrections,
+        };
         if corrections.is_on() || !banned.is_empty() {
             let mut entries = if corrections.is_on() {
                 self.path.clear();
@@ -679,6 +699,52 @@ mod tests {
         assert!(rows.masks.is_empty());
         let ban: Vec<(u32, f32)> = rows.entries.iter().map(|e| (e.token, e.bias)).collect();
         assert_eq!(ban, [(256, f32::NEG_INFINITY)]);
+    }
+
+    #[test]
+    fn ignore_eos_lets_a_rule_that_can_only_end_end_the_reply() {
+        let mut config = SyntheticConfig::small(Split::Single, 1);
+        config.eos = Some(256);
+        let model = SyntheticModel::new(config).unwrap();
+        let sampling = Sampling {
+            ignore_eos: true,
+            logit_bias: vec![LogitBias { key: BiasKey::Token(65), bias: Some(2.5) }],
+            ..Sampling::default()
+        };
+        // The rule allows the end alone after two tokens, and a letter or the
+        // end before.
+        struct Ending;
+        impl TokenFilter for Ending {
+            fn mask(&mut self, reply: &[u32], drafts: &[u32], mask: &mut TokenMask) -> bool {
+                mask.fill(false);
+                mask.set(256, true);
+                if reply.len() + drafts.len() < 2 {
+                    mask.set(65, true);
+                }
+                true
+            }
+        }
+        let mut s = RequestSampler::new(
+            &sampling,
+            &model,
+            &mut Context::default(),
+            1,
+            Some(Box::new(Ending)),
+        )
+        .unwrap();
+        let bias =
+            |rows: &StepRows, t: u32| rows.entries.iter().find(|e| e.token == t).map(|e| e.bias);
+        let mut rows = StepRows::default();
+        s.row(0, &[1, 2], 1, &[], 0, &mut rows);
+        assert_eq!(bias(&rows, 256), Some(f32::NEG_INFINITY), "a letter may come: no end");
+        let mut rows = StepRows::default();
+        s.row(0, &[1, 2, 3], 1, &[], 0, &mut rows);
+        assert_eq!(bias(&rows, 256), None, "only the end may come: it is not banned");
+        assert_eq!(bias(&rows, 65), Some(2.5), "the request's own bias stays");
+        // The same row as the draft of a window.
+        let mut rows = StepRows::default();
+        s.row(0, &[1, 2], 1, &[7], 1, &mut rows);
+        assert_eq!(bias(&rows, 256), None);
     }
 
     struct Only(Vec<u32>);

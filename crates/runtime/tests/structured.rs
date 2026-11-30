@@ -177,3 +177,23 @@ fn a_reply_the_grammar_cannot_end_ends_in_an_error_and_not_in_free_text() {
     let error = start(&rt, structured(gbnf("root ::= \"ab\""), 50)).unwrap().failure();
     assert!(error.to_string().contains("no token"), "{error}");
 }
+
+#[test]
+fn ignore_eos_ends_a_reply_whose_grammar_is_whole() {
+    // `ignore_eos` bans the end token; where the grammar allows nothing but
+    // the end, the ban is lifted for the row, and the reply ends there with
+    // its whole text instead of an error. With drafts and without.
+    let model = looping_model(1024, Some(u32::from(END)));
+    for speculation in [false, true] {
+        let rt = observed_runtime(&model, speculation, |_| {});
+        let mut whole = structured(gbnf("root ::= [x-z]{5}"), 100);
+        whole.sampling.ignore_eos = true;
+        let run = run_one(&rt, whole);
+        assert_eq!(run.finish, ares_api::FinishReason::Stop, "{}", run.text);
+        assert!(run.text.len() == 5 && run.text.chars().all(|c| ('x'..='z').contains(&c)));
+        // Without a rule the ban holds: the reply runs to its limit.
+        let mut free = request("a prompt", Some(40));
+        free.sampling.ignore_eos = true;
+        assert_eq!(run_one(&rt, free).finish, ares_api::FinishReason::Length);
+    }
+}
