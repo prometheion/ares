@@ -227,7 +227,7 @@ pub(super) fn load(
     // again from the first steps on, on the filled tiers.
     runtime.age_prices();
     log_expert_costs(&model);
-    log_taken(&model, &config, &held)?;
+    log_taken(&model, &config, &held, options.ram)?;
     match near {
         Some(near) => tracing::info!(
             "context: {} tokens of sequence state; K and V of {} tokens in VRAM, of the rest in \
@@ -805,7 +805,12 @@ fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u3
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
-fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<(), LoadError> {
+fn log_taken(
+    model: &Arc<Qwen4Exp>,
+    config: &Config,
+    held: &[Held],
+    asked_ram: Option<u64>,
+) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
         tracing::info!(
@@ -844,6 +849,7 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
             Bytes(ram_bytes),
             100.0 * ram_slots as f64 / all as f64,
         );
+        log_on_the_drive(all.saturating_sub(vram + ram_slots), ram_slots, ram_bytes, asked_ram);
     }
     watch_reads(Arc::downgrade(model));
     if let Some(report) = model.mtp_report() {
@@ -860,6 +866,38 @@ fn log_taken(model: &Arc<Qwen4Exp>, config: &Config, held: &[Held]) -> Result<()
         );
     }
     Ok(())
+}
+
+/// Says what of the experts no tier holds, so that a step reads it from the
+/// drive whenever it picks it (`outside` experts, at least: the RAM tier may
+/// hold copies of experts VRAM holds), and, when `--ram` keeps the tier from
+/// the memory the machine has available, what a larger limit would hold.
+/// `--ram` stays the upper limit; this only says what it costs.
+fn log_on_the_drive(outside: usize, ram_slots: usize, ram_bytes: u64, asked_ram: Option<u64>) {
+    use ares_runtime::MemorySource;
+    if outside == 0 || ram_slots == 0 {
+        return;
+    }
+    let more = outside as u64 * (ram_bytes / ram_slots as u64);
+    let available = ares_runtime::Meminfo.available().unwrap_or(0);
+    match asked_ram {
+        Some(limit) if available > more => tracing::warn!(
+            "experts: {outside} ({}) are in no tier and are read from the drive whenever a step \
+             picks them; --ram {} leaves them there while the machine has {} available beside \
+             the engine: --ram {}G would hold every expert in RAM (the tier still gives memory \
+             back when other programs need it)",
+            Bytes(more),
+            Bytes(limit),
+            Bytes(available),
+            (limit + more).div_ceil(1 << 30),
+        ),
+        _ => tracing::info!(
+            "experts: {outside} ({}) are in no tier and are read from the drive whenever a step \
+             picks them; the machine has {} available beside the engine",
+            Bytes(more),
+            Bytes(available),
+        ),
+    }
 }
 
 /// What `--expert-prune` asks of the routers, with the table of similar

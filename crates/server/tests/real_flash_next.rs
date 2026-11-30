@@ -98,6 +98,9 @@ fn flash_next_answers_in_both_placements() {
         let log = server.logged().join("\n");
         assert!(log.contains(placement), "{split}: the plan says where the layers are: {log}");
         assert!(log.contains("plan: RAM"), "{split}: the plan says where the RAM goes: {log}");
+        // The test's RAM limit leaves experts of the IQ2_XS file in no tier: the load says
+        // so, and what a larger limit would hold when the machine has the memory.
+        assert!(log.contains("are in no tier"), "{split}: the load says what stays on the drive");
         let client: &Client = &server;
         assert_eq!(client.get("/health").body, r#"{"status":"ok"}"#);
 
