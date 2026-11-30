@@ -1,0 +1,24 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    FloatRef out_;
+    FloatRefRO a;
+    FloatRefRO b;
+    uint n;
+} pc;
+
+// out[i] = a[i] + b[i] for i < n. One invocation per value; `out` may be `a` or `b`.
+//
+// The residual of a block whose output goes to a new place (CUDA's `ares_add_to_f32`).
+void main() {
+    // Computed in 64 bits so that a launch near the end of the u32 range
+    // cannot wrap around into the guard.
+    const uint64_t g = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (g < pc.n) {
+        const uint i = uint(g);
+        pc.out_.v[i] = pc.a.v[i] + pc.b.v[i];
+    }
+}

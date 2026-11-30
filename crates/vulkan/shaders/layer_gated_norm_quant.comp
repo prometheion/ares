@@ -29,25 +29,11 @@ void main() {
     }
     const uint chunks = pc.w >> 2;
     const uint64_t n_values = uint64_t(pc.items) * pc.w;
-    const uint64_t orow = pc.o + 4 * item * pc.w;
-    const uint64_t zrow = pc.z + 4 * item * pc.w;
-    vec4 v[2];
-    float ssq = 0.0;
+    vec4 y[2];
+    gated_item(pc.o + 4 * item * pc.w, pc.z + 4 * item * pc.w, pc.weight, lane, pc.w, pc.eps,
+               pc.gate_kind, y);
     [[unroll]] for (uint k = 0; k < 2; k++) {
         const uint c = lane + 32 * k;
-        v[k] = c < chunks ? ldv4(orow + 16 * c) : vec4(0.0);
-        ssq += dot(v[k], v[k]);
-    }
-    ssq = subgroupClusteredAdd(ssq, 32);
-    const float scale = inversesqrt(ssq / float(pc.w) + pc.eps);
-    [[unroll]] for (uint k = 0; k < 2; k++) {
-        const uint c = lane + 32 * k;
-        vec4 y = vec4(0.0);
-        if (c < chunks) {
-            const vec4 zz = ldv4(zrow + 16 * c);
-            const vec4 wt = ldv4(pc.weight + 16 * c);
-            y = v[k] * scale * wt * (pc.gate_kind == 0u ? l_silu(zz) : l_sigmoid(zz));
-        }
-        quant_chunk(y, c < chunks, item * chunks + c, pc.q, n_values);
+        quant_chunk(y[k], c < chunks, item * chunks + c, pc.q, n_values);
     }
 }

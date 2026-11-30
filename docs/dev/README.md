@@ -119,6 +119,7 @@ ports, limits).
 | `crates/quant` | CPU reference for every quantization type; the K/V formats |
 | `crates/cuda` | CUDA device layer and kernels |
 | `crates/vulkan` | Vulkan device layer and shaders |
+| `crates/gpu` | One surface over both device layers (`Gpu`: the backends' types and traits), for the code above them; the benchmarks that run both |
 | `crates/state` | Sequence state: pages, prefix sharing, checkpoints |
 | `crates/store` | Sequence state on disk (the prompt cache that survives restarts) |
 | `crates/io` | Reads of weights straight from the model file (io_uring, direct I/O) |

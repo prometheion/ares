@@ -1,0 +1,21 @@
+[package]
+name = "ares-gpu"
+description = "One surface over the device layers: what the model layer and the runtime need of a GPU, for CUDA and for Vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ares-core.workspace = true
+ares-cuda.workspace = true
+ares-vulkan = { path = "../vulkan" }
+# The settings of a row, which a plan of the sampler's kernels is made from (and the benchmarks
+# in `examples/`, which run the Vulkan kernels next to CUDA's and live here so that
+# `ares-vulkan` builds and tests without the CUDA toolkit).
+ares-sampler.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

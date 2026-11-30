@@ -384,6 +384,7 @@ struct Set {
     scatter: Arc<Lazy>,
     mask: Arc<Lazy>,
     invert: Arc<Lazy>,
+    scores: Arc<Lazy>,
     hist: Arc<Lazy>,
     export: Arc<Lazy>,
     decide: Arc<Lazy>,
@@ -399,14 +400,11 @@ struct Set {
     report: Arc<Lazy>,
     draft_put: Arc<Lazy>,
     draft_rows: Arc<Lazy>,
-    draft_shift: Arc<Lazy>,
-    draft_keep: Arc<Lazy>,
-    draft_commit: Arc<Lazy>,
 }
 
 impl Set {
     /// The kernels of the picks.
-    fn picks(&self) -> [&Arc<Lazy>; 23] {
+    fn picks(&self) -> [&Arc<Lazy>; 24] {
         [
             &self.top,
             &self.top_merge,
@@ -418,6 +416,7 @@ impl Set {
             &self.scatter,
             &self.mask,
             &self.invert,
+            &self.scores,
             &self.hist,
             &self.export,
             &self.decide,
@@ -434,9 +433,9 @@ impl Set {
         ]
     }
 
-    /// The kernels of the drafts, which read the layer kernels' step record.
-    fn drafts(&self) -> [&Arc<Lazy>; 5] {
-        [&self.draft_put, &self.draft_rows, &self.draft_shift, &self.draft_keep, &self.draft_commit]
+    /// The kernels of the drafts.
+    fn drafts(&self) -> [&Arc<Lazy>; 2] {
+        [&self.draft_put, &self.draft_rows]
     }
 }
 
@@ -477,6 +476,7 @@ impl SamplerKernels {
             scatter: lazy("sample_scatter")?,
             mask: lazy("sample_mask")?,
             invert: lazy("sample_invert")?,
+            scores: lazy("sample_scores")?,
             hist: lazy("sample_hist")?,
             export: lazy("sample_export")?,
             decide: lazy("sample_decide")?,
@@ -492,9 +492,6 @@ impl SamplerKernels {
             report: lazy("lp_finish")?,
             draft_put: lazy("draft_put")?,
             draft_rows: lazy("draft_rows")?,
-            draft_shift: lazy("draft_shift")?,
-            draft_keep: lazy("draft_keep")?,
-            draft_commit: lazy("draft_commit")?,
         })))
     }
 
@@ -571,6 +568,42 @@ impl SamplerKernels {
                 Args::new().ptr(tokens).ptr(inverse).u32(n_local).u32(vocab),
             )
         }
+    }
+
+    /// Enqueues reading the logits of chosen tokens at the wanted rows of `batch`, before the
+    /// picks change them: `pairs` holds `n` pairs of u32 (the wanted row, the token), and
+    /// `out[k]` becomes the logit of pair `k`, or NaN when the token is not among this
+    /// device's columns.
+    ///
+    /// # Safety
+    ///
+    /// `batch.logits` must hold `batch.n_rows` rows of `batch.stride` values (and
+    /// `batch.inverse`, when it is not null, `batch.vocab` u32), `pairs` `2 * n` u32 with every
+    /// row below `batch.n_rows`, and `out` `n` f32, all live memory of the stream's device.
+    pub unsafe fn scores(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        pairs: DevicePtr,
+        n: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let first = if batch.inverse == DevicePtr::NULL { batch.first } else { 0 };
+        let args = Args::new()
+            .ptr(batch.logits)
+            .ptr(batch.inverse)
+            .ptr(pairs)
+            .ptr(out)
+            .u32(batch.stride)
+            .u32(first)
+            .u32(batch.n_local)
+            .u32(batch.vocab)
+            .u32(n);
+        // SAFETY: the arguments match sample_scores.comp; the memory is the caller's guarantee.
+        unsafe { self.0.scores.get()?.launch(stream, [n.div_ceil(THREADS), 1, 1], args) }
     }
 
     /// Enqueues one part of the picks of `batch` and returns the number of f32 values at
@@ -1002,13 +1035,6 @@ impl SamplerKernels {
 
 /// What drafts that stay on the device need besides the block that computes them
 /// (`shaders/draft_*.comp`).
-///
-/// The *carry* of a sequence is `carry_rows` rows of `d` f32 values per sequence slot. After a
-/// step it holds the final hidden state of the sequence's rows of that step: of the last row in
-/// row 0 when all rows were certain, of every row of a window that verified drafts otherwise; the
-/// commit of the window then moves the row of the last accepted token to row 0. So before a
-/// step's kernels, row 0 is the hidden state the sequence's newest token was picked from, which
-/// is what a draft chain starts from.
 impl SamplerKernels {
     /// The tokens of `n` picks at `picks` (`ares_sampler::SamplePick` records) go where the next
     /// kernels read them: pick `c` to `next_tokens[c]` for `c < n_next` (the token array of the
@@ -1069,86 +1095,5 @@ impl SamplerKernels {
         let args = Args::new().ptr(dst).ptr(src).ptr(index).u32(d);
         // SAFETY: the arguments match draft_rows.comp; the memory is the caller's guarantee.
         unsafe { self.0.draft_rows.get()?.launch(stream, [n, 1, 1], args) }
-    }
-
-    /// For every row of the step at `step` (a record in the layout of the layer kernels, with
-    /// `segments` segments of at most `max_seg_rows` rows), the final hidden state of the
-    /// position before it: `out[r]` is `hidden[r - 1]` inside a segment and the sequence's carry
-    /// (zeros at position 0) for a segment's first row.
-    ///
-    /// # Safety
-    ///
-    /// `step` must address the uploaded record, `hidden` and `out` a row of `d` f32 per row of
-    /// the step, `carry` `carry_rows * d` f32 per slot the record names, on the stream's device.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn shift_hidden(
-        &self,
-        stream: &Stream,
-        step: DevicePtr,
-        segments: u32,
-        max_seg_rows: u32,
-        hidden: DevicePtr,
-        carry: DevicePtr,
-        carry_rows: u32,
-        out: DevicePtr,
-        d: u32,
-    ) -> Result<()> {
-        if segments == 0 || max_seg_rows == 0 {
-            return Ok(());
-        }
-        let args = Args::new().ptr(step).ptr(hidden).ptr(carry).ptr(out).u32(carry_rows).u32(d);
-        // SAFETY: the arguments match draft_shift.comp; the memory is the caller's guarantee.
-        unsafe { self.0.draft_shift.get()?.launch(stream, [max_seg_rows, segments, 1], args) }
-    }
-
-    /// Keeps the final hidden state of the step's rows in the carries of their sequences.
-    ///
-    /// # Safety
-    ///
-    /// As [`SamplerKernels::shift_hidden`]; a segment that is not direct has at most
-    /// `carry_rows` rows.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn keep_hidden(
-        &self,
-        stream: &Stream,
-        step: DevicePtr,
-        segments: u32,
-        max_seg_rows: u32,
-        hidden: DevicePtr,
-        carry: DevicePtr,
-        carry_rows: u32,
-        d: u32,
-    ) -> Result<()> {
-        if segments == 0 || max_seg_rows == 0 {
-            return Ok(());
-        }
-        let args = Args::new().ptr(step).ptr(hidden).ptr(carry).u32(carry_rows).u32(d);
-        // SAFETY: the arguments match draft_keep.comp; the memory is the caller's guarantee.
-        unsafe { self.0.draft_keep.get()?.launch(stream, [max_seg_rows, segments, 1], args) }
-    }
-
-    /// The commit of the windows of the last step, whose record with the accepted rows is at
-    /// `commit` (`segments` segments): row 0 of each sequence's carry becomes the hidden state
-    /// of its last accepted row.
-    ///
-    /// # Safety
-    ///
-    /// `commit` must address the uploaded commit record and `carry` the carries of every slot it
-    /// names, on the stream's device.
-    pub unsafe fn commit_hidden(
-        &self,
-        stream: &Stream,
-        commit: DevicePtr,
-        segments: u32,
-        carry: DevicePtr,
-        carry_rows: u32,
-        d: u32,
-    ) -> Result<()> {
-        if segments == 0 {
-            return Ok(());
-        }
-        let args = Args::new().ptr(commit).ptr(carry).u32(carry_rows).u32(d);
-        // SAFETY: the arguments match draft_commit.comp; the memory is the caller's guarantee.
-        unsafe { self.0.draft_commit.get()?.launch(stream, [segments, 1, 1], args) }
     }
 }

@@ -1,0 +1,1847 @@
+//! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the plain data
+//! converted from `ares-cuda`'s types.
+
+use ares_core::GgmlType;
+use ares_vulkan::Stream;
+
+use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
+    NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
+    WeightLayout, Wire,
+};
+
+/// The Vulkan backend (`ares-vulkan`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vulkan;
+
+impl Gpu for Vulkan {
+    const NAME: &'static str = "Vulkan";
+    type Device = ares_vulkan::Device;
+    type Stream = ares_vulkan::Stream;
+    type Event = ares_vulkan::Event;
+    type DeviceBuffer = ares_vulkan::DeviceBuffer;
+    type PinnedBuffer = ares_vulkan::PinnedBuffer;
+    type Kernels = ares_vulkan::Kernels;
+    type LayerKernels = ares_vulkan::LayerKernels;
+    type AttentionKernels = ares_vulkan::AttentionKernels;
+    type PlanConfig = ares_vulkan::PlanConfig;
+    type Planner = ares_vulkan::Planner;
+    type Plan = ares_vulkan::Plan;
+    type PlanBuffers = ares_vulkan::PlanBuffers;
+    type SamplerKernels = ares_vulkan::SamplerKernels;
+    type SamplePlan = ares_vulkan::SamplePlan;
+    type LayoutTable = ares_vulkan::LayoutTable;
+}
+
+/// An address of the Vulkan layer for one of the facade.
+pub(crate) fn vk(ptr: DevicePtr) -> ares_vulkan::DevicePtr {
+    ares_vulkan::DevicePtr::from_raw(ptr.as_raw())
+}
+
+/// An address of the facade for one of the Vulkan layer.
+pub(crate) fn ptr(vk: ares_vulkan::DevicePtr) -> DevicePtr {
+    DevicePtr::NULL.offset(vk.as_raw())
+}
+
+impl crate::Device<Vulkan> for ares_vulkan::Device {
+    fn ordinal(&self) -> u32 {
+        ares_vulkan::Device::ordinal(self)
+    }
+
+    fn name(&self) -> &str {
+        &self.info().name
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_vulkan::Device::synchronize(self)?)
+    }
+
+    fn mem_info(&self) -> Result<(u64, u64)> {
+        let info = ares_vulkan::Device::mem_info(self)?;
+        Ok((info.free, info.total))
+    }
+}
+
+impl crate::Stream<Vulkan> for ares_vulkan::Stream {
+    fn new(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Stream::new(device)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::Stream::device(self)
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_vulkan::Stream::synchronize(self)?)
+    }
+
+    fn is_idle(&self) -> Result<bool> {
+        Ok(ares_vulkan::Stream::is_idle(self)?)
+    }
+
+    fn wait_event(&self, event: &ares_vulkan::Event) -> Result<()> {
+        Ok(ares_vulkan::Stream::wait_event(self, event)?)
+    }
+
+    unsafe fn copy_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe { ares_vulkan::Stream::copy_from_host(self, vk(dst), src, len) }?)
+    }
+
+    unsafe fn copy_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy_to_host(self, dst, vk(src), len) }?)
+    }
+
+    unsafe fn copy(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::copy(self, vk(dst), vk(src), len) }?)
+    }
+
+    unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Stream::fill(self, vk(dst), value, len) }?)
+    }
+}
+
+impl crate::Event<Vulkan> for ares_vulkan::Event {
+    fn new(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Event::new(device)?)
+    }
+
+    fn timed(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Event::timed(device)?)
+    }
+
+    fn record(&self, stream: &ares_vulkan::Stream) -> Result<()> {
+        Ok(ares_vulkan::Event::record(self, stream)?)
+    }
+
+    fn is_done(&self) -> Result<bool> {
+        Ok(ares_vulkan::Event::is_done(self)?)
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(ares_vulkan::Event::synchronize(self)?)
+    }
+
+    fn elapsed_ms_since(&self, start: &Self) -> Result<f32> {
+        Ok(ares_vulkan::Event::elapsed_ms_since(self, start)?)
+    }
+}
+
+impl crate::DeviceBuffer<Vulkan> for ares_vulkan::DeviceBuffer {
+    fn new(device: &ares_vulkan::Device, len: u64) -> Result<Self> {
+        Ok(ares_vulkan::DeviceBuffer::new(device, len)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::DeviceBuffer::device(self)
+    }
+
+    fn ptr(&self) -> DevicePtr {
+        ptr(ares_vulkan::DeviceBuffer::ptr(self))
+    }
+
+    fn len(&self) -> u64 {
+        ares_vulkan::DeviceBuffer::len(self)
+    }
+
+    fn slice(&self, offset: u64, len: u64) -> Result<DevicePtr> {
+        Ok(ptr(ares_vulkan::DeviceBuffer::slice(self, offset, len)?))
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        Ok(ares_vulkan::DeviceBuffer::write(self, offset, data)?)
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        Ok(ares_vulkan::DeviceBuffer::read(self, offset, out)?)
+    }
+}
+
+impl crate::PinnedBuffer<Vulkan> for ares_vulkan::PinnedBuffer {
+    fn new(device: &ares_vulkan::Device, len: usize) -> Result<Self> {
+        Ok(ares_vulkan::PinnedBuffer::new(device, len)?)
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        ares_vulkan::PinnedBuffer::as_ptr(self)
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        ares_vulkan::PinnedBuffer::as_mut_ptr(self)
+    }
+}
+
+fn layout(layout: WeightLayout) -> ares_vulkan::Layout {
+    match layout {
+        WeightLayout::File => ares_vulkan::Layout::File,
+        WeightLayout::Device => ares_vulkan::Layout::Device,
+    }
+}
+
+fn path(path: PrefillPath) -> ares_vulkan::PrefillPath {
+    match path {
+        PrefillPath::Int8 => ares_vulkan::PrefillPath::Int8,
+        PrefillPath::F16 => ares_vulkan::PrefillPath::F16,
+        PrefillPath::F16Flush => ares_vulkan::PrefillPath::F16Flush,
+    }
+}
+
+fn path_back(path: ares_vulkan::PrefillPath) -> PrefillPath {
+    match path {
+        ares_vulkan::PrefillPath::Int8 => PrefillPath::Int8,
+        ares_vulkan::PrefillPath::F16 => PrefillPath::F16,
+        ares_vulkan::PrefillPath::F16Flush => PrefillPath::F16Flush,
+    }
+}
+
+fn precision(precision: Precision) -> ares_vulkan::Precision {
+    match precision {
+        Precision::Fast => ares_vulkan::Precision::Fast,
+        Precision::Exact => ares_vulkan::Precision::Exact,
+    }
+}
+
+fn form(form: ActivationForm) -> ares_vulkan::ActivationForm {
+    match form {
+        ActivationForm::Int8 => ares_vulkan::ActivationForm::Int8,
+        ActivationForm::F16 => ares_vulkan::ActivationForm::F16,
+    }
+}
+
+fn form_back(form: ares_vulkan::ActivationForm) -> ActivationForm {
+    match form {
+        ares_vulkan::ActivationForm::Int8 => ActivationForm::Int8,
+        ares_vulkan::ActivationForm::F16 => ActivationForm::F16,
+    }
+}
+
+impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Kernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::Kernels::device(self)
+    }
+
+    unsafe fn add_f32(&self, stream: &Stream, y: DevicePtr, x: DevicePtr, n: u32) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_vulkan::Kernels::add_f32(self, stream, vk(y), vk(x), n) }?)
+    }
+
+    unsafe fn add_to_f32(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_vulkan::Kernels::add_to_f32(self, stream, vk(out), vk(a), vk(b), n) }?)
+    }
+
+    unsafe fn rms_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::rms_norm_f32(self, stream, vk(x), vk(weight), vk(y), n, rows, eps)
+        }?)
+    }
+
+    fn quantized_activation_bytes(n_in: u32, n_batch: u32) -> u64 {
+        ares_vulkan::Kernels::quantized_activation_bytes(n_in, n_batch)
+    }
+
+    fn has_fast_matvec(ty: GgmlType) -> bool {
+        ares_vulkan::Kernels::has_fast_matvec(ty)
+    }
+
+    unsafe fn quantize_activations(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::quantize_activations(self, stream, vk(x), vk(q), n_in, n_batch)
+        }?)
+    }
+
+    unsafe fn matvec(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::matvec(
+                self,
+                stream,
+                ty,
+                vk(w),
+                vk(q),
+                vk(y),
+                n_in,
+                n_out,
+                n_batch,
+            )
+        }?)
+    }
+
+    fn tensor_cores_full_rate(&self) -> bool {
+        ares_vulkan::Kernels::tensor_cores_full_rate(self)
+    }
+
+    /// The decode kernels serve every step of up to `MAX_BATCH` rows: the file's layout takes
+    /// them there and the tile kernels above (`Kernels::activation_form`).
+    fn decode_kernel_rows(ty: GgmlType) -> Option<u32> {
+        ares_vulkan::Kernels::has_fast_matvec(ty).then_some(ares_vulkan::MAX_BATCH)
+    }
+
+    fn has_prefill_path(&self, ty: GgmlType, p: PrefillPath) -> bool {
+        ares_vulkan::Kernels::has_matmul(self, ty, path(p))
+    }
+
+    /// The device's path for `precision` (chosen at load by its rates), where `ty` has a tile
+    /// kernel of it, and the f16 path where it has none (the int8 tile kernel is Q4_K's only).
+    fn prefill_path_for(&self, ty: GgmlType, p: Precision) -> Result<PrefillPath> {
+        let chosen = ares_vulkan::Kernels::prefill_path(self, precision(p))?;
+        if ares_vulkan::Kernels::has_matmul(self, ty, chosen) {
+            return Ok(path_back(chosen));
+        }
+        if ares_vulkan::Kernels::has_matmul(self, ty, ares_vulkan::PrefillPath::F16) {
+            return Ok(PrefillPath::F16);
+        }
+        Err(ares_vulkan::Error::Unsupported {
+            device: self.device().info().name.clone(),
+            reason: format!("{ty} has no tile kernel on this device"),
+        }
+        .into())
+    }
+
+    fn prefill_activation_bytes(p: PrefillPath, n_in: u32, n_rows: u32) -> u64 {
+        ares_vulkan::Kernels::prefill_activation_bytes(path(p), n_in, n_rows)
+    }
+
+    unsafe fn prepare_prefill_activations(
+        &self,
+        stream: &Stream,
+        p: PrefillPath,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::prepare_prefill_activations(
+                self,
+                stream,
+                path(p),
+                vk(x),
+                vk(out),
+                n_in,
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn matmul(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        p: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::matmul(
+                self,
+                stream,
+                ty,
+                path(p),
+                vk(w),
+                vk(act),
+                vk(y),
+                n_in,
+                n_out,
+                n_rows,
+            )
+        }?)
+    }
+
+    fn has_device_layout(ty: GgmlType, n_in: u32) -> bool {
+        ares_vulkan::Kernels::has_device_layout(ty, n_in)
+    }
+
+    fn layout_for(&self, ty: GgmlType, n_in: u32) -> WeightLayout {
+        match ares_vulkan::Kernels::layout_for(self, ty, n_in) {
+            ares_vulkan::Layout::File => WeightLayout::File,
+            ares_vulkan::Layout::Device => WeightLayout::Device,
+        }
+    }
+
+    fn layout_bytes(ty: GgmlType, l: WeightLayout, n_out: u32, n_in: u32) -> Option<u64> {
+        ares_vulkan::Kernels::layout_bytes(ty, layout(l), n_out, n_in)
+    }
+
+    fn layout_alignment(ty: GgmlType, l: WeightLayout) -> u64 {
+        ares_vulkan::Kernels::layout_alignment(ty, layout(l))
+    }
+
+    unsafe fn rearrange(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_out: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::rearrange(self, stream, ty, vk(src), vk(dst), n_out, n_in)
+        }?)
+    }
+
+    fn layout_table(&self, ty: GgmlType) -> Result<ares_vulkan::LayoutTable> {
+        Ok(ares_vulkan::Kernels::layout_table(self, ty)?)
+    }
+
+    fn measure_layout(&self, ty: GgmlType) -> Result<ares_vulkan::LayoutTable> {
+        Ok(ares_vulkan::Kernels::measure_layout(self, ty)?)
+    }
+
+    fn activation_form(
+        &self,
+        ty: GgmlType,
+        l: WeightLayout,
+        p: Precision,
+        n_rows: u32,
+    ) -> Result<ActivationForm> {
+        Ok(form_back(ares_vulkan::Kernels::activation_form(
+            self,
+            ty,
+            layout(l),
+            precision(p),
+            n_rows,
+        )?))
+    }
+
+    fn activation_bytes(f: ActivationForm, n_in: u32, n_rows: u32) -> u64 {
+        ares_vulkan::Kernels::activation_bytes(form(f), n_in, n_rows)
+    }
+
+    unsafe fn prepare_activations(
+        &self,
+        stream: &Stream,
+        f: ActivationForm,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::prepare_activations(
+                self,
+                stream,
+                form(f),
+                vk(x),
+                vk(out),
+                n_in,
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn product(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        l: WeightLayout,
+        p: Precision,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::product(
+                self,
+                stream,
+                ty,
+                layout(l),
+                precision(p),
+                vk(w),
+                vk(act),
+                vk(y),
+                n_in,
+                n_out,
+                n_rows,
+            )
+        }?)
+    }
+
+    /// Vulkan has no kernels of a few rows to tune: its device layout runs one family at
+    /// every number of rows, by the table of `Kernels::measure_layout`.
+    fn tune_layout(&self, _ty: GgmlType, _n_out: u32, _n_in: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn tune_layout_over(
+        &self,
+        _ty: GgmlType,
+        _n_out: u32,
+        _n_in: u32,
+        _region: &ares_vulkan::DeviceBuffer,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Not measured: the device chose its path at load (`Kernels::prefill_path`).
+    fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        let path = crate::Kernels::prefill_path_for(self, ty, Precision::Fast)?;
+        Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
+    }
+}
+
+fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
+    ares_vulkan::StepDims {
+        n_rows: d.n_rows,
+        n_segs: d.n_segs,
+        max_seg_rows: d.max_seg_rows,
+        n_out: d.n_out,
+    }
+}
+
+fn vk_embed_rows(r: &EmbedRows) -> ares_vulkan::EmbedRows {
+    ares_vulkan::EmbedRows {
+        ty: r.ty,
+        n_vocab: r.n_vocab,
+        n_embd: r.n_embd,
+        kept: ares_vulkan::KeptRows {
+            rows: vk(r.kept.rows),
+            tokens: vk(r.kept.tokens),
+            count: r.kept.count,
+        },
+        staged: vk(r.staged),
+    }
+}
+
+fn vk_norm_kind(k: NormKind) -> ares_vulkan::NormKind {
+    match k {
+        NormKind::Rms => ares_vulkan::NormKind::Rms,
+        NormKind::L2 => ares_vulkan::NormKind::L2,
+    }
+}
+
+fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
+    ares_vulkan::RopeParams { dim: r.dim, freq_base: r.freq_base, sections: r.sections }
+}
+
+fn vk_attention_shape(s: AttentionShape) -> ares_vulkan::AttentionShape {
+    ares_vulkan::AttentionShape { n_head: s.n_head, n_kv_head: s.n_kv_head, head_dim: s.head_dim }
+}
+
+fn vk_recurrent_shape(s: RecurrentShape) -> ares_vulkan::RecurrentShape {
+    ares_vulkan::RecurrentShape {
+        n_k_heads: s.n_k_heads,
+        n_v_heads: s.n_v_heads,
+        head_dim: s.head_dim,
+        conv_kernel: s.conv_kernel,
+    }
+}
+
+fn vk_state_format(f: StateFormat) -> ares_vulkan::StateFormat {
+    match f {
+        StateFormat::F32 => ares_vulkan::StateFormat::F32,
+        StateFormat::F16 => ares_vulkan::StateFormat::F16,
+    }
+}
+
+fn vk_commit_set(c: CommitSet) -> ares_vulkan::CommitSet {
+    match c {
+        CommitSet::Deferred => ares_vulkan::CommitSet::Deferred,
+        CommitSet::Direct => ares_vulkan::CommitSet::Direct,
+        CommitSet::All => ares_vulkan::CommitSet::All,
+    }
+}
+
+fn vk_output_gate(g: OutputGate) -> ares_vulkan::OutputGate {
+    match g {
+        OutputGate::Silu => ares_vulkan::OutputGate::Silu,
+        OutputGate::Sigmoid => ares_vulkan::OutputGate::Sigmoid,
+    }
+}
+
+fn vk_wire(w: Wire) -> ares_vulkan::Wire {
+    match w {
+        Wire::F16 => ares_vulkan::Wire::F16,
+        Wire::F32 => ares_vulkan::Wire::F32,
+    }
+}
+
+/// A merge's norm on Vulkan, which has no merge that writes f16 activations yet.
+fn vk_merge_norm(n: MergeNorm) -> Result<ares_vulkan::MergeNorm> {
+    Ok(match n {
+        MergeNorm::None => ares_vulkan::MergeNorm::None,
+        MergeNorm::Rows { weight, out } => {
+            ares_vulkan::MergeNorm::Rows { weight: vk(weight), out: vk(out) }
+        }
+        MergeNorm::Quantized { weight, act } => {
+            ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(act) }
+        }
+        MergeNorm::F16 { .. } | MergeNorm::Both { .. } => {
+            return Err(ares_vulkan::Error::Invalid {
+                what: "merge",
+                detail: "the merges that write f16 activations are not built on Vulkan".into(),
+            }
+            .into());
+        }
+    })
+}
+
+impl crate::LayerKernels<Vulkan> for ares_vulkan::LayerKernels {
+    fn load(kernels: &ares_vulkan::Kernels) -> Result<Self> {
+        Ok(ares_vulkan::LayerKernels::load(kernels)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::LayerKernels::device(self)
+    }
+
+    unsafe fn embed_gather(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        source: &EmbedRows,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::embed_gather(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                &vk_embed_rows(source),
+                vk(out),
+            )
+        }?)
+    }
+
+    unsafe fn head_norm(
+        &self,
+        stream: &Stream,
+        kind: NormKind,
+        x: DevicePtr,
+        weight: Option<DevicePtr>,
+        y: DevicePtr,
+        rows: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::head_norm(
+                self,
+                stream,
+                vk_norm_kind(kind),
+                vk(x),
+                weight.map(vk),
+                vk(y),
+                rows,
+                width,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn gather_rows(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        x: DevicePtr,
+        weight: Option<DevicePtr>,
+        y: DevicePtr,
+        d: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::gather_rows(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk(x),
+                weight.map(vk),
+                vk(y),
+                d,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn rope_table(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        table: DevicePtr,
+        rope: RopeParams,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::rope_table(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk(table),
+                vk_rope(rope),
+            )
+        }?)
+    }
+
+    unsafe fn attn_prep(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: AttentionShape,
+        rope_dim: u32,
+        eps: f32,
+        qg: DevicePtr,
+        k: DevicePtr,
+        q_norm: DevicePtr,
+        k_norm: DevicePtr,
+        table: DevicePtr,
+        q_out: DevicePtr,
+        gate_out: Option<DevicePtr>,
+        k_out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::attn_prep(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_attention_shape(shape),
+                rope_dim,
+                eps,
+                vk(qg),
+                vk(k),
+                vk(q_norm),
+                vk(k_norm),
+                vk(table),
+                vk(q_out),
+                gate_out.map(vk),
+                vk(k_out),
+            )
+        }?)
+    }
+
+    unsafe fn conv_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        l2_eps: Option<f32>,
+        qkv: DevicePtr,
+        taps: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+        q_out: DevicePtr,
+        kv_out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::conv_window(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_recurrent_shape(shape),
+                l2_eps,
+                vk(qkv),
+                vk(taps),
+                vk(conv_state),
+                conv_slot_stride,
+                vk(q_out),
+                vk(kv_out),
+            )
+        }?)
+    }
+
+    unsafe fn delta_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        q: DevicePtr,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        state: DevicePtr,
+        state_slot_stride: u64,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::delta_window(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_recurrent_shape(shape),
+                vk_state_format(format),
+                vk(q),
+                vk(kv),
+                vk(alpha),
+                vk(beta_in),
+                vk(dt_bias),
+                vk(ssm_a),
+                vk(state),
+                state_slot_stride,
+                vk(out),
+            )
+        }?)
+    }
+
+    unsafe fn delta_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        state: DevicePtr,
+        state_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::delta_commit(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_recurrent_shape(shape),
+                vk_state_format(format),
+                vk(kv),
+                vk(alpha),
+                vk(beta_in),
+                vk(dt_bias),
+                vk(ssm_a),
+                vk(state),
+                state_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn conv_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        which: CommitSet,
+        qkv: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::conv_commit(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_recurrent_shape(shape),
+                vk_commit_set(which),
+                vk(qkv),
+                vk(conv_state),
+                conv_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        qkv: DevicePtr,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        conv_state: DevicePtr,
+        conv_slot_stride: u64,
+        state: DevicePtr,
+        state_slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::commit(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_recurrent_shape(shape),
+                vk_state_format(format),
+                vk(qkv),
+                vk(kv),
+                vk(alpha),
+                vk(beta_in),
+                vk(dt_bias),
+                vk(ssm_a),
+                vk(conv_state),
+                conv_slot_stride,
+                vk(state),
+                state_slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn gated_norm_quant(
+        &self,
+        stream: &Stream,
+        gate: OutputGate,
+        o: DevicePtr,
+        z: DevicePtr,
+        weight: DevicePtr,
+        act: DevicePtr,
+        items: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::gated_norm_quant(
+                self,
+                stream,
+                vk_output_gate(gate),
+                vk(o),
+                vk(z),
+                vk(weight),
+                vk(act),
+                items,
+                width,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_quant(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        act: DevicePtr,
+        n_values: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::swiglu_quant(
+                self,
+                stream,
+                vk(gate),
+                vk(up),
+                vk(act),
+                n_values,
+            )
+        }?)
+    }
+
+    unsafe fn gated_norm_f16(
+        &self,
+        stream: &Stream,
+        gate: OutputGate,
+        o: DevicePtr,
+        z: DevicePtr,
+        weight: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_heads: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::gated_norm_f16(
+                self,
+                stream,
+                vk_output_gate(gate),
+                vk(o),
+                vk(z),
+                vk(weight),
+                vk(act),
+                n_rows,
+                n_heads,
+                width,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        act: DevicePtr,
+        n_rows: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::swiglu_f16(
+                self,
+                stream,
+                vk(gate),
+                vk(up),
+                vk(act),
+                n_rows,
+                n_in,
+            )
+        }?)
+    }
+
+    unsafe fn place_rows(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        dst: DevicePtr,
+        n_rows: u32,
+        width: u32,
+        dst_width: u32,
+        at: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::place_rows(
+                self,
+                stream,
+                vk(src),
+                vk(dst),
+                n_rows,
+                width,
+                dst_width,
+                at,
+            )
+        }?)
+    }
+
+    unsafe fn partial_to_wire(
+        &self,
+        stream: &Stream,
+        form: Wire,
+        p: DevicePtr,
+        wire: DevicePtr,
+        n_rows: u32,
+        d: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::partial_to_wire(
+                self,
+                stream,
+                vk_wire(form),
+                vk(p),
+                vk(wire),
+                n_rows,
+                d,
+            )
+        }?)
+    }
+
+    unsafe fn merge_wire(
+        &self,
+        stream: &Stream,
+        form: Wire,
+        x: DevicePtr,
+        own: DevicePtr,
+        peers: DevicePtr,
+        peer_stride: u64,
+        n_peers: u32,
+        own_rank: u32,
+        n_rows: u32,
+        d: u32,
+        norm: MergeNorm,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_vulkan::LayerKernels::merge_wire(
+                self,
+                stream,
+                vk_wire(form),
+                vk(x),
+                vk(own),
+                vk(peers),
+                peer_stride,
+                n_peers,
+                own_rank,
+                n_rows,
+                d,
+                vk_merge_norm(norm)?,
+                eps,
+            )
+        }?)
+    }
+
+    unsafe fn merge_push(
+        &self,
+        _stream: &Stream,
+        _form: Wire,
+        _p: DevicePtr,
+        _x: DevicePtr,
+        _slot: PushSlot,
+        _own_first: bool,
+        _n_rows: u32,
+        _d: u32,
+        _norm: MergeNorm,
+        _eps: f32,
+    ) -> Result<()> {
+        Err(ares_vulkan::Error::Unsupported {
+            device: self.device().info().name.clone(),
+            reason: "the merge through push slots (CUDA's peer route) is not built on Vulkan"
+                .into(),
+        }
+        .into())
+    }
+}
+
+fn cache_format(f: CacheFormat) -> ares_vulkan::CacheFormat {
+    match f {
+        CacheFormat::F16 => ares_vulkan::CacheFormat::F16,
+        CacheFormat::Q8 => ares_vulkan::CacheFormat::Q8,
+        CacheFormat::Q7 => ares_vulkan::CacheFormat::Q7,
+        CacheFormat::Q6 => ares_vulkan::CacheFormat::Q6,
+        CacheFormat::Q5 => ares_vulkan::CacheFormat::Q5,
+        CacheFormat::Q4 => ares_vulkan::CacheFormat::Q4,
+    }
+}
+
+fn geometry(g: &CacheGeometry) -> ares_vulkan::CacheGeometry {
+    ares_vulkan::CacheGeometry {
+        k: cache_format(g.k),
+        v: cache_format(g.v),
+        head_dim: g.head_dim,
+        kv_heads: g.kv_heads,
+        kv_total: g.kv_total,
+        first_kv_head: g.first_kv_head,
+        q_per_kv: g.q_per_kv,
+    }
+}
+
+/// Refuses a far pool, which this backend does not have.
+fn no_far_pool(far_pool: DevicePtr) -> Result<()> {
+    if far_pool != DevicePtr::NULL {
+        return Err(ares_vulkan::Error::Invalid {
+            what: "attention",
+            detail: "the far pool of K and V beyond VRAM is not built on Vulkan".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+impl crate::AttentionKernels<Vulkan> for ares_vulkan::AttentionKernels {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::AttentionKernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::AttentionKernels::device(self)
+    }
+
+    fn plan_config(&self) -> ares_vulkan::PlanConfig {
+        ares_vulkan::AttentionKernels::plan_config(self)
+    }
+
+    unsafe fn attend(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        plan: &ares_vulkan::PlanBuffers,
+        buffers: &AttendBuffers,
+        scale: f32,
+    ) -> Result<()> {
+        no_far_pool(buffers.far_pool)?;
+        let buffers = ares_vulkan::AttendBuffers {
+            tables: vk(buffers.tables),
+            exact_pool: vk(buffers.exact_pool),
+            converted_pool: vk(buffers.converted_pool),
+            q: vk(buffers.q),
+            gate: buffers.gate.map(vk),
+            out: vk(buffers.out),
+            scratch: vk(buffers.scratch),
+        };
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe {
+            ares_vulkan::AttentionKernels::attend(
+                self,
+                stream,
+                &geometry(geo),
+                plan,
+                &buffers,
+                scale,
+            )
+        }?)
+    }
+
+    unsafe fn append(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        rows: DevicePtr,
+        n_rows: u32,
+        k: DevicePtr,
+        v: DevicePtr,
+        tables: DevicePtr,
+        exact_pool: DevicePtr,
+        converted_pool: DevicePtr,
+        far_pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        no_far_pool(far_pool)?;
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::AttentionKernels::append(
+                self,
+                stream,
+                &geometry(geo),
+                vk(rows),
+                n_rows,
+                vk(k),
+                vk(v),
+                vk(tables),
+                vk(exact_pool),
+                vk(converted_pool),
+                vk(status),
+            )
+        }?)
+    }
+
+    unsafe fn convert(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        jobs: DevicePtr,
+        n_jobs: u32,
+        exact_pool: DevicePtr,
+        converted_pool: DevicePtr,
+        far_pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        no_far_pool(far_pool)?;
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::AttentionKernels::convert(
+                self,
+                stream,
+                &geometry(geo),
+                vk(jobs),
+                n_jobs,
+                vk(exact_pool),
+                vk(converted_pool),
+                vk(status),
+            )
+        }?)
+    }
+
+    unsafe fn encode_tile_f32(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        rows: u32,
+        head_dim: u32,
+        format: CacheFormat,
+        use_mean: bool,
+        mean_out: DevicePtr,
+        rows_out: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::AttentionKernels::encode_tile_f32(
+                self,
+                stream,
+                vk(src),
+                rows,
+                head_dim,
+                cache_format(format),
+                use_mean,
+                vk(mean_out),
+                vk(rows_out),
+                vk(status),
+            )
+        }?)
+    }
+}
+
+impl crate::PlanConfig for ares_vulkan::PlanConfig {
+    fn state_slots_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        ares_vulkan::PlanConfig::state_slots_bound(
+            self, kv_heads, q_per_kv, rows, alone, sequences, mean,
+        )
+    }
+
+    fn row_slots_bound(cells: u32) -> u64 {
+        ares_vulkan::PlanConfig::row_slots_bound(cells)
+    }
+
+    fn plan_bytes_bound(
+        &self,
+        kv_heads: u32,
+        q_per_kv: u32,
+        rows: u32,
+        alone: u32,
+        sequences: u32,
+        mean: bool,
+    ) -> u64 {
+        ares_vulkan::PlanConfig::plan_bytes_bound(
+            self, kv_heads, q_per_kv, rows, alone, sequences, mean,
+        )
+    }
+}
+
+impl crate::Planner<Vulkan> for ares_vulkan::Planner {
+    fn new(geo: CacheGeometry, cfg: ares_vulkan::PlanConfig, n_rows: u32) -> Self {
+        ares_vulkan::Planner::new(geometry(&geo), cfg, n_rows)
+    }
+
+    fn dense(&mut self, table: u32, entries: &[u32], first_row: u32, n_rows: u32, pos0: u32) {
+        ares_vulkan::Planner::dense(self, table, entries, first_row, n_rows, pos0)
+    }
+
+    fn window(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        first_row: u32,
+        n_rows: u32,
+        pos0: u32,
+        swap: Option<(u32, u32)>,
+    ) {
+        ares_vulkan::Planner::window(self, table, entries, first_row, n_rows, pos0, swap)
+    }
+
+    fn sparse(
+        &mut self,
+        table: u32,
+        entries: &[u32],
+        row: u32,
+        pos: u32,
+        ranges: &[std::ops::Range<u32>],
+    ) {
+        ares_vulkan::Planner::sparse(self, table, entries, row, pos, ranges)
+    }
+
+    fn finish(self) -> ares_vulkan::Plan {
+        ares_vulkan::Planner::finish(self)
+    }
+}
+
+impl crate::Plan<Vulkan> for ares_vulkan::Plan {
+    fn state_bytes(&self, geo: &CacheGeometry) -> u64 {
+        ares_vulkan::Plan::state_bytes(self, &geometry(geo))
+    }
+
+    fn state_slots(&self) -> u32 {
+        self.state_slots
+    }
+
+    fn bytes(&self) -> u64 {
+        self.layout().bytes
+    }
+
+    fn write(&self, dst: &mut [u8]) {
+        ares_vulkan::Plan::write(self, dst)
+    }
+
+    fn upload(&self, device: &ares_vulkan::Device) -> Result<ares_vulkan::PlanBuffers> {
+        Ok(ares_vulkan::Plan::upload(self, device)?)
+    }
+
+    unsafe fn on_device(&self, base: DevicePtr) -> ares_vulkan::PlanBuffers {
+        // SAFETY: the caller's guarantee.
+        unsafe { ares_vulkan::Plan::on_device(self, vk(base)) }
+    }
+}
+
+impl crate::PlanBuffers for ares_vulkan::PlanBuffers {
+    fn rows(&self) -> DevicePtr {
+        ptr(ares_vulkan::PlanBuffers::rows(self))
+    }
+}
+
+fn sample_batch(b: &SampleBatch) -> ares_vulkan::SampleBatch {
+    ares_vulkan::SampleBatch {
+        logits: vk(b.logits),
+        stride: b.stride,
+        n_rows: b.n_rows,
+        capacity: b.capacity,
+        n_local: b.n_local,
+        tokens: vk(b.tokens),
+        first: b.first,
+        inverse: vk(b.inverse),
+        vocab: b.vocab,
+        params: vk(b.params),
+        entries: vk(b.entries),
+        masks: vk(b.masks),
+        mask_words: b.mask_words,
+        out: vk(b.out),
+        logprobs: vk(b.logprobs),
+        scratch: vk(b.scratch),
+        exchange: vk(b.exchange),
+        devices: b.devices,
+        rank: b.rank,
+    }
+}
+
+impl crate::SamplePlan for ares_vulkan::SamplePlan {
+    fn of<'a>(rows: impl IntoIterator<Item = &'a ares_sampler::SampleRow>) -> Self {
+        ares_vulkan::SamplePlan::of(rows)
+    }
+}
+
+impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::SamplerKernels::load(device)?)
+    }
+
+    fn device(&self) -> &ares_vulkan::Device {
+        ares_vulkan::SamplerKernels::device(self)
+    }
+
+    fn scratch_bytes(rows: u32) -> u64 {
+        ares_vulkan::SamplerKernels::scratch_bytes(rows)
+    }
+
+    fn exchange_values(rows: u32, devices: u32) -> u32 {
+        ares_vulkan::SamplerKernels::exchange_values(rows, devices)
+    }
+
+    unsafe fn clear(&self, stream: &Stream, scratch: DevicePtr, rows: u32) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to (so below).
+        Ok(unsafe { ares_vulkan::SamplerKernels::clear(self, stream, vk(scratch), rows) }?)
+    }
+
+    unsafe fn invert(
+        &self,
+        stream: &Stream,
+        tokens: DevicePtr,
+        n_local: u32,
+        inverse: DevicePtr,
+        vocab: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::SamplerKernels::invert(
+                self,
+                stream,
+                vk(tokens),
+                n_local,
+                vk(inverse),
+                vocab,
+            )
+        }?)
+    }
+
+    unsafe fn scores(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        pairs: DevicePtr,
+        n: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::SamplerKernels::scores(
+                self,
+                stream,
+                &sample_batch(batch),
+                vk(pairs),
+                n,
+                vk(out),
+            )
+        }?)
+    }
+
+    unsafe fn sample<E: From<crate::Error>>(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        plan: ares_vulkan::SamplePlan,
+        mut exchange: impl FnMut(DevicePtr, u32) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        /// The error of either the kernels or the exchange, for `ares_cuda`'s `sample`.
+        enum Either<E> {
+            Kernels(ares_vulkan::Error),
+            Exchange(E),
+        }
+        impl<E> From<ares_vulkan::Error> for Either<E> {
+            fn from(e: ares_vulkan::Error) -> Self {
+                Either::Kernels(e)
+            }
+        }
+        // SAFETY: as above.
+        let result = unsafe {
+            ares_vulkan::SamplerKernels::sample(
+                self,
+                stream,
+                &sample_batch(batch),
+                plan,
+                |at, n| exchange(ptr(at), n).map_err(Either::Exchange),
+            )
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(Either::Kernels(e)) => Err(E::from(e.into())),
+            Err(Either::Exchange(e)) => Err(e),
+        }
+    }
+
+    unsafe fn draft_put(
+        &self,
+        stream: &Stream,
+        picks: DevicePtr,
+        n: u32,
+        next_tokens: DevicePtr,
+        n_next: u32,
+        record_tokens: DevicePtr,
+        record_rows: DevicePtr,
+        drafts: DevicePtr,
+        draft_at: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::SamplerKernels::draft_put(
+                self,
+                stream,
+                vk(picks),
+                n,
+                vk(next_tokens),
+                n_next,
+                vk(record_tokens),
+                vk(record_rows),
+                vk(drafts),
+                vk(draft_at),
+            )
+        }?)
+    }
+
+    unsafe fn gather_hidden(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        src: DevicePtr,
+        index: DevicePtr,
+        n: u32,
+        d: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::SamplerKernels::gather_hidden(
+                self,
+                stream,
+                vk(dst),
+                vk(src),
+                vk(index),
+                n,
+                d,
+            )
+        }?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The conversions of the plain data: every value reaches `ares-vulkan`'s twin as it was,
+    //! field by field and variant by variant, and what Vulkan does not have is refused.
+
+    use super::*;
+
+    fn at(n: u64) -> DevicePtr {
+        DevicePtr::NULL.offset(n)
+    }
+
+    #[test]
+    fn addresses_cross_both_ways_unchanged() {
+        for raw in [0u64, 16, 0x7f12_3456_7890, u64::MAX] {
+            assert_eq!(vk(at(raw)).as_raw(), raw);
+            assert_eq!(ptr(vk(at(raw))), at(raw));
+        }
+    }
+
+    #[test]
+    fn the_enums_map_variant_by_variant() {
+        for (from, to) in [
+            (WeightLayout::File, ares_vulkan::Layout::File),
+            (WeightLayout::Device, ares_vulkan::Layout::Device),
+        ] {
+            assert_eq!(layout(from), to);
+        }
+        for (from, to) in [
+            (PrefillPath::Int8, ares_vulkan::PrefillPath::Int8),
+            (PrefillPath::F16, ares_vulkan::PrefillPath::F16),
+            (PrefillPath::F16Flush, ares_vulkan::PrefillPath::F16Flush),
+        ] {
+            assert_eq!(path(from), to);
+            assert_eq!(path_back(to), from);
+        }
+        for (from, to) in [
+            (Precision::Fast, ares_vulkan::Precision::Fast),
+            (Precision::Exact, ares_vulkan::Precision::Exact),
+        ] {
+            assert_eq!(precision(from), to);
+        }
+        for (from, to) in [
+            (ActivationForm::Int8, ares_vulkan::ActivationForm::Int8),
+            (ActivationForm::F16, ares_vulkan::ActivationForm::F16),
+        ] {
+            assert_eq!(form(from), to);
+            assert_eq!(form_back(to), from);
+        }
+        for (from, to) in
+            [(NormKind::Rms, ares_vulkan::NormKind::Rms), (NormKind::L2, ares_vulkan::NormKind::L2)]
+        {
+            assert_eq!(vk_norm_kind(from), to);
+        }
+        for (from, to) in [
+            (StateFormat::F32, ares_vulkan::StateFormat::F32),
+            (StateFormat::F16, ares_vulkan::StateFormat::F16),
+        ] {
+            assert_eq!(vk_state_format(from), to);
+        }
+        for (from, to) in [
+            (CommitSet::Deferred, ares_vulkan::CommitSet::Deferred),
+            (CommitSet::Direct, ares_vulkan::CommitSet::Direct),
+            (CommitSet::All, ares_vulkan::CommitSet::All),
+        ] {
+            assert_eq!(vk_commit_set(from), to);
+        }
+        for (from, to) in [
+            (OutputGate::Silu, ares_vulkan::OutputGate::Silu),
+            (OutputGate::Sigmoid, ares_vulkan::OutputGate::Sigmoid),
+        ] {
+            assert_eq!(vk_output_gate(from), to);
+        }
+        for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
+        {
+            assert_eq!(vk_wire(from), to);
+        }
+        for (from, to) in [
+            (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
+            (CacheFormat::Q8, ares_vulkan::CacheFormat::Q8),
+            (CacheFormat::Q7, ares_vulkan::CacheFormat::Q7),
+            (CacheFormat::Q6, ares_vulkan::CacheFormat::Q6),
+            (CacheFormat::Q5, ares_vulkan::CacheFormat::Q5),
+            (CacheFormat::Q4, ares_vulkan::CacheFormat::Q4),
+        ] {
+            assert_eq!(cache_format(from), to);
+        }
+    }
+
+    #[test]
+    fn the_structures_keep_every_field() {
+        assert_eq!(
+            vk_dims(StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }),
+            ares_vulkan::StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }
+        );
+        let rows = EmbedRows {
+            ty: GgmlType::Q3_K,
+            n_vocab: 248_320,
+            n_embd: 5120,
+            kept: crate::KeptRows { rows: at(0x1000), tokens: at(0x2000), count: 7 },
+            staged: at(0x3000),
+        };
+        assert_eq!(
+            vk_embed_rows(&rows),
+            ares_vulkan::EmbedRows {
+                ty: GgmlType::Q3_K,
+                n_vocab: 248_320,
+                n_embd: 5120,
+                kept: ares_vulkan::KeptRows {
+                    rows: ares_vulkan::DevicePtr::from_raw(0x1000),
+                    tokens: ares_vulkan::DevicePtr::from_raw(0x2000),
+                    count: 7,
+                },
+                staged: ares_vulkan::DevicePtr::from_raw(0x3000),
+            }
+        );
+        assert_eq!(
+            vk_rope(RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }),
+            ares_vulkan::RopeParams { dim: 64, freq_base: 1e7, sections: [11, 11, 10, 0] }
+        );
+        assert_eq!(
+            vk_attention_shape(AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }),
+            ares_vulkan::AttentionShape { n_head: 24, n_kv_head: 4, head_dim: 256 }
+        );
+        assert_eq!(
+            vk_recurrent_shape(RecurrentShape {
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_dim: 128,
+                conv_kernel: 4
+            }),
+            ares_vulkan::RecurrentShape {
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_dim: 128,
+                conv_kernel: 4
+            }
+        );
+        let geo = CacheGeometry {
+            k: CacheFormat::Q8,
+            v: CacheFormat::Q5,
+            head_dim: 256,
+            kv_heads: 4,
+            kv_total: 8,
+            first_kv_head: 2,
+            q_per_kv: 6,
+        };
+        assert_eq!(
+            geometry(&geo),
+            ares_vulkan::CacheGeometry {
+                k: ares_vulkan::CacheFormat::Q8,
+                v: ares_vulkan::CacheFormat::Q5,
+                head_dim: 256,
+                kv_heads: 4,
+                kv_total: 8,
+                first_kv_head: 2,
+                q_per_kv: 6,
+            }
+        );
+        let batch = SampleBatch {
+            logits: at(0x10),
+            stride: 1,
+            n_rows: 2,
+            capacity: 3,
+            n_local: 4,
+            tokens: at(0x20),
+            first: 5,
+            inverse: at(0x30),
+            vocab: 6,
+            params: at(0x40),
+            entries: at(0x50),
+            masks: at(0x60),
+            mask_words: 7,
+            out: at(0x70),
+            logprobs: at(0x80),
+            scratch: at(0x90),
+            exchange: at(0xa0),
+            devices: 8,
+            rank: 9,
+        };
+        let got = sample_batch(&batch);
+        let addresses = [
+            got.logits,
+            got.tokens,
+            got.inverse,
+            got.params,
+            got.entries,
+            got.masks,
+            got.out,
+            got.logprobs,
+            got.scratch,
+            got.exchange,
+        ]
+        .map(ares_vulkan::DevicePtr::as_raw);
+        assert_eq!(addresses, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0]);
+        let numbers = [
+            got.stride,
+            got.n_rows,
+            got.capacity,
+            got.n_local,
+            got.first,
+            got.vocab,
+            got.mask_words,
+            got.devices,
+            got.rank,
+        ];
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn what_vulkan_lacks_is_refused_and_the_rest_converted() {
+        let (weight, out) = (at(0x100), at(0x200));
+        assert_eq!(vk_merge_norm(MergeNorm::None).unwrap(), ares_vulkan::MergeNorm::None);
+        assert_eq!(
+            vk_merge_norm(MergeNorm::Rows { weight, out }).unwrap(),
+            ares_vulkan::MergeNorm::Rows { weight: vk(weight), out: vk(out) }
+        );
+        assert_eq!(
+            vk_merge_norm(MergeNorm::Quantized { weight, act: out }).unwrap(),
+            ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(out) }
+        );
+        for f16 in [
+            MergeNorm::F16 { weight, act: out },
+            MergeNorm::Both { weight, quantized: out, f16: out },
+        ] {
+            let error = vk_merge_norm(f16).unwrap_err();
+            assert!(error.to_string().contains("f16"), "{error}");
+        }
+        assert!(no_far_pool(DevicePtr::NULL).is_ok());
+        assert!(no_far_pool(at(0x1000)).unwrap_err().to_string().contains("far pool"));
+    }
+}
