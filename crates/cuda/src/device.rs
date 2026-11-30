@@ -452,7 +452,11 @@ mod tests {
 
     #[test]
     fn this_build_runs_what_it_built() {
-        assert!(!BUILT_CLASSES.is_empty());
+        // A build without the CUDA toolkit (`build.rs`) built no class and refuses them all.
+        if BUILT_CLASSES.is_empty() {
+            assert!(card((8, 6)).check_class().is_err() && card((8, 9)).check_class().is_err());
+            return;
+        }
         for class in BUILT_CLASSES {
             assert!(card(*class).check_class().is_ok(), "{class:?}");
         }
