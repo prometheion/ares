@@ -69,6 +69,20 @@ fn answer(reply: &Reply) -> String {
     reply.json()["choices"][0]["message"]["content"].as_str().expect("a text").to_owned()
 }
 
+/// The experts of the file and those in a tier, by the load's line "experts: N in the file;
+/// V slots in VRAM (..), R in the RAM tier ..".
+fn tiers_of(log: &str) -> Option<(u64, u64)> {
+    let line = log.lines().find(|l| l.contains(" in the file; "))?;
+    let after = |text: &str, key: &str| -> Option<u64> {
+        let head = &text[..text.find(key)?];
+        head.rsplit(|c: char| !c.is_ascii_digit()).find(|w| !w.is_empty())?.parse().ok()
+    };
+    let all = after(line, " in the file; ")?;
+    let vram = after(line, " slots in VRAM")?;
+    let ram = after(line, " in the RAM tier")?;
+    Some((all, vram + ram))
+}
+
 /// Whether `text` says one of `words`, in any case.
 fn mentions(text: &str, words: &[&str]) -> bool {
     let text = text.to_lowercase();
@@ -98,9 +112,14 @@ fn flash_next_answers_in_both_placements() {
         let log = server.logged().join("\n");
         assert!(log.contains(placement), "{split}: the plan says where the layers are: {log}");
         assert!(log.contains("plan: RAM"), "{split}: the plan says where the RAM goes: {log}");
-        // The test's RAM limit leaves experts of the IQ2_XS file in no tier: the load says
+        // Where the RAM limit (`ARES_TEST_FLASH_RAM`) leaves experts in no tier, the load says
         // so, and what a larger limit would hold when the machine has the memory.
-        assert!(log.contains("are in no tier"), "{split}: the load says what stays on the drive");
+        let (all, tiers) = tiers_of(&log).expect("the load counts the experts in the tiers");
+        assert_eq!(
+            log.contains("are in no tier"),
+            tiers < all,
+            "{split}: the load says what stays on the drive ({tiers} of {all} in a tier)"
+        );
         let client: &Client = &server;
         assert_eq!(client.get("/health").body, r#"{"status":"ok"}"#);
 

@@ -386,7 +386,9 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
         n_v_heads: 4,
         n_expert: 48,
         n_expert_used: 3,
-        expert_ff: 64,
+        // Experts that weigh more than a layer's dense weights, as Flash-Next's do: a layer
+        // that moves changes the shares of the experts in VRAM more than its dense weights.
+        expert_ff: 1024,
         shared_ff: 64,
         ngram: None,
         ..Shape::small()
@@ -417,15 +419,48 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     };
     assert_eq!(one(&plain), room);
     assert_eq!(one(&with), room - drafters, "the head's device has the drafters' bytes less room");
-    // Two such devices: the head's device takes no more layers with the drafters than without.
+    // Two devices on which each holds about half of its layers' experts in slots, with
+    // drafters of an eighth of all experts' bytes: without them the layers part evenly; with
+    // them the head's device gives up layers, and the shares of the experts in VRAM stay closer
+    // than with the even split and the drafters on the head's device.
+    let all_experts = alone.devices[0].experts;
+    // The least budget on which two devices hold half of their layers' experts each.
+    let worst = |opts: &Options, budget: u64| {
+        Placement::plan(&config, &weights, opts, &[memory(budget); 2])
+            .map_or(0.0, |p| p.devices.iter().map(|d| d.slot_share()).fold(f64::INFINITY, f64::min))
+    };
+    let (mut lo, mut hi) = (0u64, budget);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if worst(&plain, mid) >= 0.5 { hi = mid } else { lo = mid }
+    }
+    let budget = hi;
+    let with = Options { drafter_bytes: all_experts / 8, ..Options::default() };
     let two =
         |opts: &Options| Placement::plan(&config, &weights, opts, &[memory(budget); 2]).unwrap();
     let (a, b) = (two(&plain), two(&with));
     assert!(a.devices[1].head && b.devices[1].head, "the last device takes the head");
     assert!(
-        b.devices[1].layers.len() <= a.devices[1].layers.len(),
-        "{:?} against {:?}",
+        b.devices[1].layers.len() < a.devices[1].layers.len(),
+        "the head's device gives up layers: {:?} against {:?}",
         b.devices,
         a.devices
+    );
+    let gap = |p: &Placement| (p.devices[0].slot_share() - p.devices[1].slot_share()).abs();
+    let kept = Placement::at(
+        &config,
+        &weights,
+        &with,
+        &[memory(budget); 2],
+        &[0, a.devices[0].layers.end, n],
+    )
+    .expect("the split without the drafters");
+    assert!(
+        gap(&b) < gap(&kept),
+        "shares {:.3} | {:.3} against {:.3} | {:.3} where the layers stay",
+        b.devices[0].slot_share(),
+        b.devices[1].slot_share(),
+        kept.devices[0].slot_share(),
+        kept.devices[1].slot_share()
     );
 }
