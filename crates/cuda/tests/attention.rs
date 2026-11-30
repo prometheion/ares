@@ -1360,27 +1360,27 @@ fn window_error(
     worst
 }
 
-/// A step of a prompt cut into pieces for seven waves of the prompt kernel's blocks
+/// A step of a prompt cut into pieces for several waves of the prompt kernel's blocks
 /// (`PlanConfig::prompt_budget`, issue #15) equals the reference, for every pair of formats
 /// at both head sizes: 256 rows (13 tiles of the prompt kernel) at the end of 6 000 cells,
-/// planned as for 12 multiprocessors, where the rule cuts every tile into 3 pieces and the
-/// budget of pieces alone (main's cut) into 1. On the same queries main's cut is run too: the
-/// two differ by less than [`CUT_BOUND`], so the error against the reference is the data's,
-/// not the new cut's. The device holds the blocks of the prompt kernel the planner counts for
-/// the classes built (`AttentionKernels::plan_config`).
+/// planned as for 16 multiprocessors, where every tile takes 3 pieces; the budget of the decode
+/// kernels alone gives 1. On the same queries that cut is run too: the two differ by less than
+/// [`CUT_BOUND`], so the error against the reference is the data's, not the cut's. The device
+/// holds the blocks of the prompt kernel the planner counts for the classes built
+/// (`AttentionKernels::plan_config`).
 #[test]
-fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
+fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x15);
-    let cfg = PlanConfig::for_multiprocessors(12);
-    // Main's cut: without prompt blocks the prompt budget is the budget of pieces.
-    let main_cfg = PlanConfig { prompt_blocks: 0, ..cfg };
+    let cfg = PlanConfig::for_multiprocessors(16);
+    // Without prompt blocks the prompt budget is the budget of the decode kernels' pieces.
+    let one_cfg = PlanConfig { prompt_blocks: 0, ..cfg };
     for device in devices {
         let kernels = AttentionKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
         let sm = device.info().multiprocessors;
         assert_eq!(kernels.plan_config().prompt_blocks, sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR);
-        let (mut worst, mut worst_main, mut bad) = (Error::default(), Error::default(), Vec::new());
+        let (mut worst, mut worst_one, mut bad) = (Error::default(), Error::default(), Vec::new());
         let mut diff = 0.0f64;
         for k in KvFormat::ALL {
             for v in KvFormat::ALL {
@@ -1418,35 +1418,35 @@ fn a_prompt_step_cut_for_seven_waves_equals_the_reference_for_every_pair() {
                         )
                     };
                     let got = run(cfg);
-                    let main_got = run(main_cfg);
+                    let one_got = run(one_cfg);
                     let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
-                    let err_main = window_error(&geo, &seq, &q, &gate, &main_got, hist, rows, 16);
-                    let apart = cut_difference(&geo, &got, &main_got, rows);
+                    let err_one = window_error(&geo, &seq, &q, &gate, &one_got, hist, rows, 16);
+                    let apart = cut_difference(&geo, &got, &one_got, rows);
                     if err.max_rel >= EVERY_ROW_BOUND || apart >= CUT_BOUND {
                         bad.push(format!(
-                            "{k}/{v} d {d}: {:.2e} (main's cut {:.2e}), the cuts {apart:.2e} apart",
-                            err.max_rel, err_main.max_rel
+                            "{k}/{v} d {d}: {:.2e} (one piece {:.2e}), the cuts {apart:.2e} apart",
+                            err.max_rel, err_one.max_rel
                         ));
                     }
                     assert_eq!(
                         cut,
                         [3, 1],
-                        "{k}/{v} d {d}: the converted pieces of the first tile, new and main's"
+                        "{k}/{v} d {d}: the converted pieces of the first tile, of the two cuts"
                     );
                     worst = worst.worse(err);
-                    worst_main = worst_main.worse(err_main);
+                    worst_one = worst_one.worse(err_one);
                     diff = diff.max(apart);
                 }
             }
         }
         println!(
-            "{}: prompt steps in pieces for seven waves, every pair: max {:.2e}, rms {:.2e}; \
-             main's cut max {:.2e}, rms {:.2e}; the cuts at most {diff:.2e} apart",
+            "{}: prompt steps in three pieces a tile, every pair: max {:.2e}, rms {:.2e}; in one \
+             max {:.2e}, rms {:.2e}; the cuts at most {diff:.2e} apart",
             device.info().name,
             worst.max_rel,
             worst.rms_rel,
-            worst_main.max_rel,
-            worst_main.rms_rel
+            worst_one.max_rel,
+            worst_one.rms_rel
         );
         assert!(bad.is_empty(), "{bad:#?}");
     }

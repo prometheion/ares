@@ -969,8 +969,18 @@ impl Builder {
 }
 
 /// Cells a piece of the prompt kernel costs besides its cells: loading the queries, writing
-/// a partial state and merging it (a guess of the order: about two chunks).
-const PIECE_OVERHEAD_CELLS: u64 = 64;
+/// a partial state and merging it, 14 chunks of 32. Measured 2026-11-30 with every number of
+/// pieces forced (`docs/dev/experiments/kernel-profile.md`, "Lever 5"): it is a property of the
+/// kernel more than of the card (the ratio of two kinds of the block's own work); 416 to 480
+/// cells pick as well on an RTX 4070 as on an RTX 3060.
+const PIECE_OVERHEAD_CELLS: u64 = 448;
+
+/// What more pieces must be worth, as the share of the cheapest cut's cost (one part in this
+/// many) a cut of fewer pieces may cost more and still be taken: the waves are a model, and it
+/// does not know that blocks of a launch of several waves drift apart and so read less of
+/// their cells from the L2 cache. Cuts that differ by less were as often slower as faster, up
+/// to 10 %, and more pieces take more state slots.
+const PIECE_MARGIN: u64 = 20;
 
 /// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
 /// thread take the 64 Ki registers of a multiprocessor of every class built. The count of
@@ -980,14 +990,15 @@ pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
 
 /// The waves of the prompt kernel's blocks the tiles of a step's prompt may take
 /// ([`PlanConfig::prompt_budget`]): with seven, the blocks a last wave leaves idle cost at
-/// most a seventh of the launch, and the cut that fills the waves best is chosen within that
-/// (`prompt_pieces`).
+/// most a seventh of the launch. Whether a step's cut takes that many is `prompt_pieces`'
+/// choice.
 pub const PROMPT_WAVES: u32 = 7;
 
 /// Pieces per tile for `tiles` tiles of the prompt kernel over `cells` cells in all, each
-/// read for `heads` KV heads by blocks of which `blocks` run at once: the count of at most
-/// `most` that takes the fewest waves times the cells of a piece (and its overhead), the
-/// smallest of equals.
+/// read for `heads` KV heads by blocks of which `blocks` run at once: a cut costs the waves it
+/// takes times the cells of a piece (and its overhead), and of the cuts of at most `most`
+/// pieces the fewest pieces are taken that cost at most one part in [`PIECE_MARGIN`] more than
+/// the cheapest.
 fn prompt_pieces(tiles: u32, cells: u64, heads: u32, blocks: u32, most: u32) -> u32 {
     if tiles == 0 {
         return 1;
@@ -998,7 +1009,9 @@ fn prompt_pieces(tiles: u32, cells: u64, heads: u32, blocks: u32, most: u32) -> 
         let waves = (units * u64::from(p)).div_ceil(u64::from(blocks.max(1)));
         waves * (avg.div_ceil(u64::from(p)) + PIECE_OVERHEAD_CELLS)
     };
-    (1..=most.max(1)).min_by_key(|&p| (cost(p), p)).unwrap_or(1)
+    let cheapest = (1..=most.max(1)).map(cost).min().unwrap_or(0);
+    let enough = cheapest + cheapest / PIECE_MARGIN;
+    (1..=most.max(1)).find(|&p| cost(p) <= enough).unwrap_or(1)
 }
 
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
@@ -1203,15 +1216,27 @@ mod tests {
     }
 
     /// The tiles of a prompt step may take pieces for seven waves of the prompt kernel's
-    /// blocks where the budget of pieces gave fewer (issue #15): on 28 multiprocessors with
-    /// three KV heads (the RTX 3060's share of the 27B at the owner's settings), a group of
-    /// 256 rows at the end of 98 304 cells in `q5` cuts the converted cells of every tile into
-    /// 5 pieces (the budget alone gave 2: 2.8 waves); on 46 with one head (the RTX 4070's),
-    /// into 7, as the budget gave; and on 46 with all four heads (one card), a step of 512
-    /// rows into 3 (the budget gave 1: 2.2 waves).
+    /// blocks (issue #15), and take them where they are worth it: at the end of a long history.
+    /// On 28 multiprocessors with three KV heads (the RTX 3060's share of the 27B at the owner's
+    /// settings), a group of 256 rows at the end of 98 304 cells in `q5` cuts the converted cells
+    /// of every tile into 5 pieces (the budget of the decode kernels alone gave 2), at the end of
+    /// 8192 and 32 768 into the same 2; on 46 with one head (the RTX 4070's) into 7, 7 and 3 of
+    /// the 10 the budget gives; on 46 with all four heads (one card) a step of 512 rows into 3 at
+    /// the end of 98 304 cells and of 32 768, into 2 at 8192 and 1 at 1024, where the budget gave 1.
     #[test]
-    fn a_prompt_step_takes_pieces_for_seven_waves_of_the_prompt_kernel() {
-        for (sms, kv_heads, rows, want) in [(28, 3, 256, 5), (46, 1, 256, 7), (46, 4, 512, 3)] {
+    fn a_prompt_step_takes_the_pieces_that_are_worth_their_waves() {
+        for (sms, kv_heads, rows, hist, want) in [
+            (28, 3, 256, 98_304, 5),
+            (28, 3, 256, 32_768, 2),
+            (28, 3, 256, 8192, 2),
+            (46, 1, 256, 98_304, 7),
+            (46, 1, 256, 32_768, 7),
+            (46, 1, 256, 8192, 3),
+            (46, 4, 512, 98_304, 3),
+            (46, 4, 512, 32_768, 3),
+            (46, 4, 512, 8192, 2),
+            (46, 4, 512, 1024, 1),
+        ] {
             let geo = CacheGeometry {
                 k: CacheFormat::Q5,
                 v: CacheFormat::Q5,
@@ -1219,7 +1244,6 @@ mod tests {
                 first_kv_head: 0,
                 ..geometry()
             };
-            let hist = 98_304u32;
             let n_entries = (hist + rows).div_ceil(ENTRY_CELLS);
             // the first tile and the newest 256 cells exact, the others converted
             let entries: Vec<u32> = (0..n_entries)
@@ -1250,7 +1274,10 @@ mod tests {
                 .filter(|r| per.min(rows - r) * geo.q_per_kv > AttnShape::Decode48.max_vecs())
                 .count();
             assert_eq!(tiles.len(), prompt_tiles);
-            assert!(tiles.values().all(|&n| n == want), "{sms} SMs, {kv_heads} heads: {tiles:?}");
+            assert!(
+                tiles.values().all(|&n| n == want),
+                "{sms} SMs, {kv_heads} heads, {hist} cells: {tiles:?}"
+            );
         }
     }
 
