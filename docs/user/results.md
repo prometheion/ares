@@ -18,7 +18,7 @@ How to read it:
 
 | Id | GPUs (link, peer access) | CPU | RAM | Drive |
 | --- | --- | --- | --- | --- |
-| A | RTX 4080 16 GB | – | – | – |
+| A | RTX 4080 16 GB (PCIe 4.0 x16; drives the display) | Core i9-11900, 8 cores, AVX-512 | 62.6 GiB | Samsung 980 1 TB, a used drive: 2.4 GB/s in order, 1.6 GB/s at random (the self-check's read test) |
 | B | 2x RTX 3060 12 GB (PCIe 3.0 x4 + x16, no peer access; the x16 card drives a display) | Ryzen 5 3500X, 6 cores | 62 GiB | Kingston NV3 (QLC NVMe) |
 | C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4; peer access through the patched driver) | 16 cores | 31 GiB | NVMe |
 | D | RTX 4060 Ti 16 GB (PCIe 4.0 x4) | Core Ultra 5 235HX | 62 GiB | Samsung 990 |
