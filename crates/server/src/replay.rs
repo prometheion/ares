@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ares_api::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -51,7 +52,7 @@ use futures_util::StreamExt;
 use tokio::sync::Notify;
 
 use crate::error::ApiError;
-use crate::routes::{App, json_response, query_value, read_body};
+use crate::routes::{App, json_body, query_value, read_body};
 
 /// The header that asks for a stream that survives its connection, and names
 /// the conversation it belongs to.
@@ -260,15 +261,15 @@ impl Session {
     }
 
     /// The session as the lookup of llama.cpp says it.
-    fn status(&self) -> serde_json::Value {
+    fn status(&self) -> Json {
         let ended = self.ended_at();
-        serde_json::json!({
-            "conversation_id": self.id,
-            "is_done": ended.is_some(),
-            "total_bytes": self.total(),
-            "started_at": self.started_at,
-            "completed_at": ended.map_or(0, |(_, at)| at),
-        })
+        Json::object([
+            ("conversation_id", self.id.as_str().into()),
+            ("is_done", ended.is_some().into()),
+            ("total_bytes", self.total().into()),
+            ("started_at", self.started_at.into()),
+            ("completed_at", ended.map_or(0, |(_, at)| at).into()),
+        ])
     }
 }
 
@@ -602,18 +603,18 @@ pub(crate) async fn lookup(State(app): State<App>, request: Request) -> Response
 
 async fn try_lookup(app: &App, request: Request) -> Result<Response, ApiError> {
     let body = read_body(request, &app.config).await?;
-    let json: serde_json::Value = serde_json::from_slice(&body)
+    let json: Json = serde_json::from_slice(&body)
         .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))?;
     let ids: Vec<String> = json
         .get("conversation_ids")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Json::as_array)
         .into_iter()
         .flatten()
         .filter_map(|id| id.as_str().filter(|id| !id.is_empty()).map(str::to_owned))
         .collect();
     let sessions: Vec<_> =
         app.streams.lookup(&ids).iter().map(|session| session.status()).collect();
-    Ok(json_response(serde_json::Value::Array(sessions).to_string()))
+    Ok(json_body(&Json::Array(sessions)))
 }
 
 /// `DELETE /v1/stream?conv_id=<id>`: the client's stop. The generation ends and

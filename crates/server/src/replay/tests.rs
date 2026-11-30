@@ -36,8 +36,8 @@ fn a_session_holds_the_newest_bytes_and_says_which_are_gone() {
     session.finish();
     assert!(!session.append(b"more"));
     assert_eq!(session.read(28), Read::End);
-    assert_eq!(session.status()["is_done"], true);
-    assert_eq!(session.status()["total_bytes"], 28);
+    assert_eq!(session.status().get("is_done"), Some(&Json::Bool(true)));
+    assert_eq!(session.status().get("total_bytes"), Some(&Json::Int(28)));
 }
 
 #[tokio::test]
@@ -104,11 +104,11 @@ fn the_lookup_answers_for_the_names_it_is_given_and_for_their_models() {
     assert!(names(&[]).is_empty());
     let all = streams.lookup(&["a".to_owned()]);
     let held = all.iter().find(|session| session.id == "a").unwrap().status();
-    assert_eq!(held["conversation_id"], "a");
-    assert_eq!(held["is_done"], false);
-    assert_eq!(held["total_bytes"], 1);
-    assert_eq!(held["completed_at"], 0);
-    assert!(held["started_at"].as_u64().unwrap() > 0);
+    assert_eq!(held.get("conversation_id"), Some(&Json::from("a")));
+    assert_eq!(held.get("is_done"), Some(&Json::Bool(false)));
+    assert_eq!(held.get("total_bytes"), Some(&Json::Int(1)));
+    assert_eq!(held.get("completed_at"), Some(&Json::Int(0)));
+    assert!(matches!(held.get("started_at"), Some(Json::Int(at)) if *at > 0));
 }
 
 #[test]
@@ -188,7 +188,7 @@ async fn a_kept_stream_reaches_its_client_and_can_be_read_again_from_a_byte() {
     assert_eq!(again, whole);
     let rest = text_of(Response::new(reading(session.clone(), 14))).await;
     assert_eq!(rest, &whole[14..]);
-    assert_eq!(session.status()["is_done"], true);
+    assert_eq!(session.status().get("is_done"), Some(&Json::Bool(true)));
 }
 
 #[tokio::test]
@@ -205,7 +205,7 @@ async fn a_stream_goes_on_when_its_client_is_gone_and_a_stop_ends_it() {
     drop(body);
     // The stream is written to its end all the same.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(session.status()["is_done"], true);
+    assert_eq!(session.status().get("is_done"), Some(&Json::Bool(true)));
     let from = first.len();
     let rest = text_of(Response::new(reading(session.clone(), from))).await;
     assert_eq!(rest, "data: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\ndata: 5\n\n");

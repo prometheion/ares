@@ -17,13 +17,14 @@
 //!   Hugging Face in llama.cpp's router; Ares serves the models its files and
 //!   presets name, and downloads none.
 
+use ares_api::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::ApiError;
 use crate::plan::DEFAULT_PARALLEL;
-use crate::routes::{App, json_response, model_in_query, wanted};
+use crate::routes::{App, json_body, json_response, model_in_query, wanted};
 
 /// `GET /slots[?model=<id>]`.
 pub(crate) async fn slots(State(app): State<App>, request: Request) -> Response {
@@ -49,16 +50,16 @@ async fn try_slots(app: &App, asked: Option<String>) -> Result<Response, ApiErro
         .find(|card| card.id == lease.id())
         .map_or(0, |card| card.context_length);
     let running = engine.stats().map_or(0, |stats| stats.sequences);
-    let slots: Vec<serde_json::Value> = (0..total)
+    let slots: Vec<Json> = (0..total)
         .map(|id| {
-            serde_json::json!({
-                "id": id,
-                "n_ctx": context,
-                "is_processing": id < running,
-            })
+            Json::object([
+                ("id", id.into()),
+                ("n_ctx", context.into()),
+                ("is_processing", (id < running).into()),
+            ])
         })
         .collect();
-    Ok(json_response(serde_json::Value::Array(slots).to_string()))
+    Ok(json_body(&Json::Array(slots)))
 }
 
 /// `GET /tools`: the tools the server runs itself, none.
