@@ -587,6 +587,14 @@ The fork is archived since 2026-11-25: comparisons use a build from a clone unde
       VRAM, quality.
 
 ## Questions to the owner
+- The model's own MTP files keep their experts in Q8_0 (Unsloth's recommended `shared-Q8_0`:
+  2.49 GiB of VRAM on the card with the head), which on the CPU reference guess no better than
+  Q4_K or Q2_0 ones (65, 65 and 63 of 80; `two-small-cards.md`). Converting the block's experts
+  at load to Q4_0 would halve that at the cost of load time and maybe a draft now and then:
+  a trade-off, so an option or not at all? (2026-11-30)
+- `--ram`: Ares already takes what the machine has when no limit is named; a named limit that
+  leaves experts on the drive while the machine has the memory is now warned about at load and
+  stays the operator's (2026-11-30, `perf/two-small-cards`). No default change is proposed.
 - The far pages a finished request leaves (`fix/flash-crashes`, 2026-11-25): the prompt cache's
   floor now keeps as many as one request can hold beyond VRAM from the tier of experts, so that
   the same long prompt sent again comes from the cache (asked by the coordinator after the
@@ -659,6 +667,13 @@ Pieces of real work, days each, in the order of work where the owner placed them
       tokens/s against the fork's 563 (`dev/architecture/kernels.md`).
 
 ### Flash-Next
+- [ ] From a colleague's two RTX 3060 (2026-11-30, `perf/two-small-cards`, ranked in
+      [`two-small-cards.md`](dev/experiments/two-small-cards.md), "Proposals"): passes layer by
+      layer with K and V in `q7` to `q4` (`q5` read a 13.5k prompt at 631 tokens/s against 916
+      with `q8`); an upload's time from device events (the cost model's times on a split by
+      layers came out the wrong way round); a split by layers that weighs the cards' speed; a lent
+      step cut at a checkpoint that leaves a step of 2048 rows; a pipeline of the split's stages
+      for one long prompt.
 - [ ] Gate and up of a layer's routed experts in two types are refused (the expert kernels read
       both with one decoder): the owner wants it (2026-11-17): two launches where the types
       differ, the fused kernel where they agree.

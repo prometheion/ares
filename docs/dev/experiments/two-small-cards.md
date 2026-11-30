@@ -33,15 +33,17 @@ Ares could not draft: Unsloth's own MTP file was refused.
 
 - **Decode: Ares did not draft, Strata did.** Ares refused Unsloth's own MTP file (architecture
   `qwen4exp`, the block under llama.cpp's names); it takes it since 9790b5ce. On the test
-  machine the block adds 10 to 18 % at the colleague's settings and 15 to 26 % with `kv = q8`
-  (below); on the local x4 + x16 pair 6 to 16 %. Strata's 31.3 includes its own drafts.
+  machine the block adds 13 to 23 % to the second decode (greedy, `kv = q8`; sampled with the
+  colleague's `q5`, 18 to 38 %); on the local x4 + x16 pair 6 to 16 %. Strata's 31.3 includes
+  its own drafts.
 - **Prefill: `kv = q5` turns off the passes layer by layer.** A long prompt then runs in lent
   steps that each read the experts VRAM lacks again; with `kv = q8` one pass reads them once:
   +45 % on the test machine (630 to 916 tokens/s at 13 560 tokens, above Strata's 622 on the
   colleague's machine). The load now says why a prompt is not read layer by layer.
 - **RAM: not the gap.** A tier that holds every expert changes decode by nothing and the prompt
   by 2 % (test machine), 2 to 4 % on the colleague's QLC drive (`ram = 34G`). With the MTP block,
-  whose experts halve the VRAM tier, it matters again (+20 % decode from 30G to 48G). The load
+  whose experts halve the VRAM tier, it matters again (+20 % decode from 30G to 48G with `q5`,
+  sampled). The load
   now warns when `--ram` leaves experts on the drive while the machine has the memory.
 - **The MTP block's VRAM.** Its experts stay resident: 2.49 GiB for Unsloth's recommended
   shared-Q8_0, which on the CPU reference guesses no better than Strata's Q2_0 block (0.66 GiB).
@@ -168,11 +170,46 @@ the server's per request (accepted of proposed), first and second decode:
 A link of the block takes 2.75 to 2.93 ms on the RTX 4060 Ti; the first link of a window was
 accepted 70 to 74 % of the times it was verified, the second 63 %.
 
-*Checked against the CPU reference* (`qwen4exp_real` `the_mtp_block_guesses_what_the_trunk_writes`,
-the UD-IQ3_XXS trunk on the test's English text, written by the IQ2_XS trunk): Unsloth's
-shared-Q8_0 guesses 58 of 80 single links right, chains of three are accepted [7, 6, 4] of
-[10, 7, 6]; Strata's mtp-q2_0 on the same trunk 58 of 80 and [8, 6, 4] of [10, 8, 6]. On this
-text the Q8_0 experts guess no better than the Q2_0 ones, at 3.8 times their VRAM.
+The same greedy (temperature 0), `--kv q8`, `--ram 30G`, so that the blocks guess the same text:
+
+| Drafter | VRAM slots | Decode 1st / 2nd | Acceptance | Link | Prefill 13 560 |
+| --- | --- | --- | --- | --- | --- |
+| none | 4560 (18.6 %) | 24.8 / 29.2 | | | 917.8 |
+| Unsloth shared-Q8_0 | 2496 (10.2 %) | 25.6 / 34.1 | 0.71 / 0.81 | 2.93 ms | 802.2 |
+| Unsloth shared-Q4_K_M | 3120 (12.7 %) | 27.5 / 33.1 | 0.64 / 0.72 | 2.75 ms | 806.9 |
+| Strata's mtp-q2_0 | 3744 (15.2 %) | 29.4 / 36.0 | 0.68 / 0.64 | 2.88 ms | 835.3 |
+
+Every block adds 13 to 23 % to the second decode and costs the prompt 9 to 13 %; the smaller its
+experts, the more slots the tier keeps, and Strata's Q2_0 block is ahead on both here.
+
+With `--ram 48G` (every expert in a tier), greedy, `q8`:
+
+| Drafter | RAM tier | Decode 1st / 2nd | Acceptance | Prefill 13 560 |
+| --- | --- | --- | --- | --- |
+| none | 21 024 (39.17 GiB) | 26.2 / 30.3 | | 852.8 |
+| Unsloth shared-Q8_0 | 22 800 (42.57 GiB) | 33.8 / 40.0 | 0.68 / 0.81 | 774.7 |
+| Unsloth shared-Q4_K_M | 22 368 (41.72 GiB) | 32.0 / 39.1 | 0.61 / 0.72 | 775.3 |
+
+With the block, the RAM tier that holds every expert adds 15 to 32 % to decode (34.1 to 40.0 for
+Q8_0); without the block 4 to 6 %. The best of these, `q8`, a block and 48 GiB, decodes the
+tester's essay at 40 tokens/s and reads his prompt at 775 tokens/s on one 16 GB card, against 26.9
+and 630 with his settings.
+
+*Checked against the CPU reference* (`qwen4exp_real` `the_mtp_block_guesses_what_the_trunk_writes`:
+fed the trunk's residual, how often the block's largest logit is the token one further, on the
+test's English text, which the IQ2_XS trunk wrote; chains of three links from every eighth cell):
+
+| Trunk | Block | Single links right | Chains accepted per link |
+| --- | --- | --- | --- |
+| IQ2_XS | Unsloth shared-Q8_0 | 65 of 80 | [8, 7, 4] of [10, 8, 7] |
+| IQ2_XS | Unsloth shared-Q4_K_M | 65 of 80 | [9, 7, 4] of [10, 9, 7] |
+| IQ2_XS | Strata's mtp-q2_0 | 63 of 80 | [9, 6, 3] of [10, 9, 6] |
+| UD-IQ3_XXS | Unsloth shared-Q8_0 | 58 of 80 | [7, 6, 4] of [10, 7, 6] |
+| UD-IQ3_XXS | Strata's mtp-q2_0 | 58 of 80 | [8, 6, 4] of [10, 8, 6] |
+
+The model's own block is right: it guesses the trunk's text as well as Strata's packing of the
+same checkpoint, and its Q8_0 experts guess no better than Q4_K or Q2_0 ones, at 1.5 and 3.8
+times their VRAM.
 
 - *The block's experts cost the prompt.* They stay in VRAM (2.49 GiB for Q8_0), so the tier's
   slots fall by half and, with `q5`, the lent steps shrink (6144 rows with Q8_0: the prompt ran
@@ -200,6 +237,79 @@ last with the head (and the MTP block). No `ARES_LIBCUDA`: no peer access, the h
 through page-locked host memory. Swift IQ2_XS (63.5 GiB, experts 33 GiB), `--ram 16G`, the
 colleague's preset otherwise, sampled, the tester's prompts (load at the start of each session):
 
+| Cards (`--devices`) | Layers | VRAM slots | Decode 1st / 2nd | Prefill 13 560 |
+| --- | --- | --- | --- | --- |
+| x4 first (`1,0`; 1.47) | 3060 0..25, 4070 25..48 | 6225 + 5451 (47.5 %) | 30.5 / 44.8 | 467.8 |
+| x4 first, Unsloth's shared-Q8_0 (3.97) | the same | 6250 + 2967 (37.5 %) | 32.2 / 52.0 | 283.4 |
+| x16 first (`0,1`; 4.17) | 4070 0..25, 3060 25..48 | 6175 + 5497 (47.5 %) | 36.8 / 49.1 | 491.7 |
+| the 3060 alone (`1`; 3.98) | all | 4464 (18.2 %) | 17.7 / 27.5 | 337.9 |
+
+Two cards against the x4 card alone: decode +63 %, the prompt +38 % (the colleague: +39 % and
++37 %). The faster card first decodes 10 to 20 % faster and reads the prompt 5 % faster: the
+split balances the share of each card's experts in VRAM, not the cards' speed, and with the
+order the 4070 takes 25 layers instead of 23. The MTP block raises decode by 6 and 16 % here and
+costs the prompt 39 % with `kv = q5` (the block's experts on the 4070 leave its 23 layers 25 % of
+their experts in VRAM).
+
+### Where a decode step goes on the split
+
+`qwen4exp_run --spread layers --ram-gib 16 --cells 8192 --rows 512 --decode-at 4000
+--decode-steps 256 --breakdown` (a context of 4000 tokens of German, English and code read in
+steps of 512 rows, then 256 decode steps untimed and 256 with timed events; b1; load 1.5 to 6.7):
+
+| | x4 first | x16 first | x4 first, 5 CPU workers | the 3060 alone |
+| --- | --- | --- | --- | --- |
+| Step, median | 23.24 ms (41.5 tokens/s) | 21.84 ms (44.6) | 23.12 ms (42.8) | 42.33 ms (22.9) |
+| Picks in a VRAM slot | 94.4 % | 96.3 % | 96.5 % | 77.6 % |
+| Misses a step (on the CPU) | 26.9 (26.5) | 17.6 (17.1) | 16.8 (16.4) | 107.4 (107.4) |
+| Waits a step: CPU / file | 1.71 / 0.25 ms | 1.26 / 0.59 ms | 1.38 / 0.46 ms | 4.68 / 11.42 ms |
+| Device time, RTX 3060 | 15.09 ms (exchange 1.62) | 14.58 ms (exchange 1.53) | 14.96 ms (exchange 1.58) | |
+| Device time, RTX 4070 | 9.05 ms (exchange 0.22) | 8.95 ms (exchange 0.23) | 9.07 ms (exchange 0.22) | |
+
+- *The cards take turns*: the two devices' times add up to the step (24.1 against 23.2 to 27.0
+  ms timed), and a step of one row cannot overlap them.
+- *The hand-offs through host memory* cost the x4 card 1.5 to 1.6 ms a step ("exchange": its
+  copies of the residual and its waits at the lane), the x16 card 0.2 ms: 7 % of a step on the
+  x4 card, whichever comes first.
+- *With peer access* (the patched driver, `--spread tensor`; the roles' trial put the experts
+  only on the 3060) a step takes 17.12 ms (56.6 tokens/s), 22 to 26 % less than either order of
+  the split by layers: what peer access is worth on these cards. The colleague's cards have none
+  (`PHB`); whether the patched driver gives it to two RTX 3060 behind a host bridge is untested.
+- *The CPU* serves the misses at 0.10 to 0.12 ms a layer; five workers do it as fast as fifteen
+  while VRAM holds 95 % of the picks. With the colleague's file (1.88 MiB experts, about a third
+  of them in VRAM) the misses are several times as many, and his six cores are what serves them.
+
+## Proposals (not built)
+
+Ranked by what they would give the colleague's setup:
+
+1. **Passes layer by layer with the tile formats of K and V** (`q7` to `q4`). They are off
+   because the exact tiles convert per step for every layer at once; a pass would have to
+   convert per micro-batch and layer. With them, `kv = q5` would read a long prompt as `q8`
+   does (+45 % on the test machine) and keep its smaller K and V. Until then the server says
+   why it does not.
+2. **The MTP block's experts in fewer bits.** Unsloth's shared-Q8_0 takes 2.49 GiB of VRAM for
+   experts that guess no better on the CPU reference than Strata's Q2_0 (0.66 GiB): converting
+   them at load (to Q4_0, which `ares_quant` writes) would halve that at the cost of load time.
+   A trade-off for the owner; until then shared-Q4_K_M (1.71 GiB) is the file to recommend on
+   12 GiB cards with `q5`, and Q8_0 is fine with `q8`.
+3. **An upload's time from the device.** The cost model divides a layer's misses between the CPU
+   and the link by the measured time of an upload, which the store takes from the enqueue to the
+   moment a thread serving it sees the copy done. On the split by layers the local x4 card
+   measured 73 and 227 us and the x16 card 414 and 753 us, the wrong way round (with peer access
+   on 11-23: 950 and 240 us). Events on the upload stream would time the link itself.
+4. **A split by the cards' speed.** The split balances the share of each card's experts in VRAM;
+   with unequal cards the faster one first decoded 10 to 20 % faster locally. Timing a decode
+   step of each card at load, as the roles' trial does for the tensor split, would let the split
+   weigh it.
+5. **A lent step cut at a checkpoint.** With `q5` and the Q8_0 block on the 16 GB card, a lent
+   step of 6144 rows was followed by one of 2048 rows to reach the checkpoint at 8192, which took
+   16.7 s alone (the CPU path of steps of up to 2048 rows); two steps of 4096 would reach the same
+   checkpoint.
+6. **A pipeline of the split's stages for a long prompt** (Strata's `--prefill-pipe`, off by
+   default there too): sub-passes would let the cards overlap, at the cost of reading every
+   layer's missing experts once per sub-pass.
+
 ## The retest list for the tester (2026-11-30)
 
 Build the branch `perf/two-small-cards` (at the commit the coordinator names once it is pushed)
@@ -223,7 +333,7 @@ All tests change only `[qwen3.8-flash-next]` (the 27B stays unloaded):
 
 | Test | Change against test 1 of the debrief | What it shows |
 | --- | --- | --- |
-| A | `kv = q8` | a long prompt read in one pass layer by layer instead of four lent steps |
+| A | `kv = q8` | a long prompt read in one pass layer by layer instead of lent steps of up to 8192 rows |
 | B | `kv = q8`, `drafters = /models/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | the model's own MTP file |
 | C | as B with `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` | the smaller block: 1.71 GiB of VRAM on GPU1 instead of 2.49 |
 | D | as B, and delete `ram = 30G` here and `ram = 44G` in `[*]` (or set `ram = 52G`) | the RAM tier with the block |
