@@ -25,7 +25,8 @@ use ares_model::qwen35::device::{
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    Held, bandwidth, describe_links, hold_devices, multiprocessors_of, ordinals, room_of, tower_of,
+    Devices, Held, bandwidth, describe_links, hold_devices, multiprocessors_of, ordinals, room_of,
+    tower_of,
 };
 use super::files::{chat_options, drafter_files, mtp_takes_part, open_projector, read_vocabulary};
 use super::products::products_line;
@@ -78,6 +79,22 @@ pub(super) fn load(
 
     // Which devices, and how the model is spread over them.
     let (split, why_split) = plan.split(options, &held, ordinals.len())?;
+    if held.iter().any(|h| h.device.cuda().is_none()) {
+        // The merges of a tensor split and the hand-over of a layer split are not built on
+        // Vulkan (its mesh has no slots, and the model's parts are tested on one device).
+        if split != SplitKind::Single {
+            return Err(refuse(format!(
+                "a split over several devices is not built on Vulkan yet; name one device \
+                 with --devices ({})",
+                super::devices::ordinals(&held)
+            )));
+        }
+        if asked.projector.is_some() {
+            return Err(refuse(
+                "the image tower is not built on Vulkan yet: load the model without --mmproj",
+            ));
+        }
+    }
     if split == SplitKind::Single {
         if options.shares.is_some() {
             return Err(refuse("--shares is for a split over several devices, and there is one"));
@@ -172,8 +189,14 @@ pub(super) fn load(
         max_rows: options.batch.unwrap_or(0),
         context,
     };
-    let devices = held.iter().map(|h| h.device.clone()).collect();
-    let runtime = start::start(&model, devices, options, site, &budget, engine, template, begun)?;
+    let runtime = match Devices::of(&held) {
+        Devices::Cuda(devices) => {
+            start::start(&model, devices, options, site, &budget, engine, template, begun)?
+        }
+        Devices::Vulkan(devices) => {
+            start::start(&model, devices, options, site, &budget, engine, template, begun)?
+        }
+    };
     log_started(&runtime, budget.ssd.as_ref(), &ares_runtime::Model::drafters(&*model));
     log_taken(&model, &held, &footprint, parallel, pages)?;
     tracing::info!(

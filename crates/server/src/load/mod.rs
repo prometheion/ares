@@ -83,6 +83,8 @@ pub enum LoadError {
     Options(String),
     #[error("devices: {0}")]
     Cuda(#[from] ares_cuda::Error),
+    #[error("devices: {0}")]
+    Gpu(#[from] ares_gpu::Error),
     #[error("the model cannot be set up: {0}")]
     Model(String),
     #[error("the model could not be loaded onto the devices: {0}")]
@@ -167,7 +169,8 @@ impl Loaded {
         // the memory, and the log says when nothing can.
         let watch = ares_runtime::vram::VramWatch::system();
         watch.on_log(Arc::new(|line| tracing::warn!("{line}")));
-        for h in &held {
+        // The watch reads NVML, which knows the CUDA devices.
+        for h in held.iter().filter(|h| h.device.cuda().is_some()) {
             watch.hold(h.device.info());
         }
         Self { runtime: Arc::new(runtime), name, held, ram, free_loaded }

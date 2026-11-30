@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
 use ares_core::units::MIB;
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, Kernels, PinnedBuffer, SampleBatch, SamplePlan,
-    SamplerKernels, Stream,
+use ares_gpu::{Cuda, DevicePtr, Gpu, GpuDevice, HostPinned, SampleBatch};
+use ares_gpu::{
+    Device as _, DeviceBuffer as _, Event as _, Kernels as _, PinnedBuffer as _, SamplePlan as _,
+    SamplerKernels as _, Stream as _,
 };
 use ares_sampler::{LogprobOut, SamplePick, SampleRow};
 
@@ -40,8 +41,8 @@ use crate::exec::{Clock, ExecError, Executor, Pick, StepMeta, StepOutput};
 use crate::exec::{Transfer, TransferKind};
 use crate::links::Links;
 use crate::model::{
-    DeviceContext, DeviceModel, DeviceTransfer, Model, ModelError, Split, StepContext, TowerJob,
-    TransferContext,
+    Backend, DeviceContext, DeviceModel, DeviceTransfer, Model, ModelError, Split, StepContext,
+    TowerJob, TransferContext,
 };
 use crate::ram::{Machine, PinnedRam};
 use crate::record::{self, RecordView};
@@ -134,7 +135,7 @@ impl GpuConfig {
 /// The step record in page-locked memory, written by the conductor and read
 /// by the device threads.
 struct PinnedRecord {
-    _owner: PinnedBuffer,
+    _owner: HostPinned,
     ptr: *mut u8,
     len: usize,
 }
@@ -147,8 +148,8 @@ unsafe impl Send for PinnedRecord {}
 unsafe impl Sync for PinnedRecord {}
 
 impl PinnedRecord {
-    fn new(device: &Device, len: usize) -> Result<Self, ares_cuda::Error> {
-        let mut owner = PinnedBuffer::new(device, len.max(16))?;
+    fn new<B: Gpu>(device: &B::Device, len: usize) -> Result<Self, ares_gpu::Error> {
+        let mut owner = device.host().pinned(len.max(16))?;
         let ptr = owner.as_mut_ptr();
         Ok(Self { _owner: owner, ptr, len })
     }
@@ -221,8 +222,8 @@ struct Handle {
     thread: Option<JoinHandle<()>>,
 }
 
-/// An executor with a thread per device.
-pub struct GpuExecutor {
+/// An executor with a thread per device, on the devices of backend `B`.
+pub struct GpuExecutor<B: Backend = Cuda> {
     handles: Vec<Handle>,
     shared: Arc<Shared>,
     record: Arc<PinnedRecord>,
@@ -231,7 +232,7 @@ pub struct GpuExecutor {
     stage_values: usize,
     /// The device part that runs the image tower, for a model with one.
     tower_device: Option<usize>,
-    links: Arc<Links>,
+    links: Arc<Links<B>>,
     seen: u64,
     in_flight: bool,
     /// The books of the page-locked memory, which the device parts lock their
@@ -242,23 +243,26 @@ pub struct GpuExecutor {
     model: Arc<dyn Model>,
     /// Held while the devices run a job: page-locked memory does not change
     /// meanwhile ([`ares_cuda::gate`]).
-    steps: Option<ares_cuda::gate::Steps>,
+    steps: Option<ares_gpu::gate::Steps>,
 }
 
-impl std::fmt::Debug for GpuExecutor {
+impl<B: Backend> std::fmt::Debug for GpuExecutor<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuExecutor").field("devices", &self.handles.len()).finish_non_exhaustive()
+        f.debug_struct("GpuExecutor")
+            .field("backend", &B::NAME)
+            .field("devices", &self.handles.len())
+            .finish_non_exhaustive()
     }
 }
 
 /// What a device thread is built from.
-struct Init {
+struct Init<B: Backend> {
     index: usize,
     model: Arc<dyn Model>,
-    device: Device,
-    stream: Arc<Stream>,
-    kernels: Kernels,
-    links: Arc<Links>,
+    device: B::Device,
+    stream: Arc<B::Stream>,
+    kernels: B::Kernels,
+    links: Arc<Links<B>>,
     record: Arc<PinnedRecord>,
     stage: Arc<PinnedRecord>,
     mailbox: Arc<Mailbox>,
@@ -268,13 +272,14 @@ struct Init {
     max_rows: u32,
 }
 
-impl GpuExecutor {
+impl<B: Backend> GpuExecutor<B> {
     /// Opens the model on `devices` (one part per device) and starts a thread
     /// for each. Returns when every part is built, or with the first error.
-    /// The engine holds whatever its RAM limit allows.
-    pub fn start(
+    /// The engine holds whatever its RAM limit allows. The backend is the
+    /// devices' ([`GpuDevice`]).
+    pub fn start<D: GpuDevice<Gpu = B>>(
         model: Arc<dyn Model>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
         config: GpuConfig,
     ) -> Result<Self, RuntimeError> {
         Self::start_following(model, devices, config, None)
@@ -284,9 +289,34 @@ impl GpuExecutor {
     /// `machine` below its RAM limit: the tier of experts and the
     /// checkpoints hold what the machine has and give it back when it gets
     /// short.
-    pub fn start_following(
+    pub fn start_following<D: GpuDevice<Gpu = B>>(
         model: Arc<dyn Model>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
+        config: GpuConfig,
+        machine: Option<Arc<Machine>>,
+    ) -> Result<Self, RuntimeError> {
+        start_on::<D>(model, devices, config, machine)
+    }
+}
+
+/// [`GpuExecutor::start_following`] on the backend of the devices: generic over the device
+/// alone, so that the devices' type is the backend's (`Vec<D>` is `Vec<<D::Gpu as Gpu>::Device>`).
+fn start_on<D: GpuDevice>(
+    model: Arc<dyn Model>,
+    devices: Vec<D>,
+    config: GpuConfig,
+    machine: Option<Arc<Machine>>,
+) -> Result<GpuExecutor<D::Gpu>, RuntimeError>
+where
+    D::Gpu: Backend,
+{
+    GpuExecutor::<D::Gpu>::open(model, devices, config, machine)
+}
+
+impl<B: Backend> GpuExecutor<B> {
+    fn open(
+        model: Arc<dyn Model>,
+        devices: Vec<B::Device>,
         config: GpuConfig,
         machine: Option<Arc<Machine>>,
     ) -> Result<Self, RuntimeError> {
@@ -318,11 +348,11 @@ impl GpuExecutor {
         ram.require(required_ram(&*model, config.max_slots))?;
         // The pages of the prompt cache in RAM are locked for the device that
         // copies each share of them.
-        ram.lock_for(devices.clone());
+        ram.lock_for(devices.iter().map(|device| device.host()).collect());
 
         let streams = devices
             .iter()
-            .map(|d| Stream::new(d, 0).map(Arc::new))
+            .map(|d| B::Stream::new(d).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         // The devices of a tensor split also add up the sampler's partial
         // results (each holds the logits of a slice of the vocabulary).
@@ -330,12 +360,12 @@ impl GpuExecutor {
         if model.split() == Split::Tensor {
             link_spec.sum_values = link_spec
                 .sum_values
-                .max(SamplerKernels::exchange_values(model.logit_rows(), devices.len() as u32));
+                .max(B::SamplerKernels::exchange_values(model.logit_rows(), devices.len() as u32));
         }
         let links = Arc::new(Links::new(model.split(), &devices, &streams, link_spec)?);
-        let record = Arc::new(PinnedRecord::new(&devices[0], record_bytes)?);
+        let record = Arc::new(PinnedRecord::new::<B>(&devices[0], record_bytes)?);
         let stage_values = image_stage_values(&*model);
-        let stage = Arc::new(PinnedRecord::new(&devices[0], stage_values * 4)?);
+        let stage = Arc::new(PinnedRecord::new::<B>(&devices[0], stage_values * 4)?);
         let tower_device = model.vision().map(|vision| vision.device);
         let shared = Arc::new(Shared {
             done: Bell::new(),
@@ -358,7 +388,7 @@ impl GpuExecutor {
                 spun: AtomicU64::new(0),
                 parked: AtomicU64::new(0),
             });
-            let kernels = Kernels::load(&device)?;
+            let kernels = B::Kernels::load(&device)?;
             let init = Init {
                 index,
                 model: model.clone(),
@@ -377,7 +407,7 @@ impl GpuExecutor {
             let ready = ready_tx.clone();
             let thread = thread::Builder::new()
                 .name(format!("ares-device-{index}"))
-                .spawn(move || worker_main(init, ready))
+                .spawn(move || worker_main::<B>(init, ready))
                 .map_err(|e| RuntimeError::Thread(format!("cannot start a device thread: {e}")))?;
             handles.push(Handle { mailbox, thread: Some(thread) });
         }
@@ -419,7 +449,7 @@ impl GpuExecutor {
     }
 }
 
-impl Executor for GpuExecutor {
+impl<B: Backend> Executor for GpuExecutor<B> {
     fn devices(&self) -> usize {
         self.handles.len()
     }
@@ -452,7 +482,7 @@ impl Executor for GpuExecutor {
             });
         };
         let handle = &self.handles[device];
-        let _steps = ares_cuda::gate::Steps::begin();
+        let _steps = ares_gpu::gate::Steps::begin();
         let taken = TowerJob {
             image: job.image.clone(),
             units: job.units.clone(),
@@ -501,7 +531,7 @@ impl Executor for GpuExecutor {
                 .map_err(|e| failed(format!("the checkpoint places of the step: {e}")))?;
             self.model.before_step(&view).map_err(|e| failed(e.to_string()))?;
         }
-        self.steps = Some(ares_cuda::gate::Steps::begin());
+        self.steps = Some(ares_gpu::gate::Steps::begin());
         self.shared.remaining.store(self.handles.len(), Ordering::SeqCst);
         self.shared.share.store(0, Ordering::Relaxed);
         let dispatched_ns = self.shared.clock.now_ns();
@@ -622,7 +652,7 @@ impl Executor for GpuExecutor {
             .map(|transfer| transfer.object)
             .collect();
         let _ = self.ram.hold_places(&places);
-        let steps = ares_cuda::gate::Steps::begin();
+        let steps = ares_gpu::gate::Steps::begin();
         self.shared.remaining.store(self.handles.len(), Ordering::SeqCst);
         for (device, handle) in self.handles.iter().enumerate() {
             let shares = batch.iter_mut().map(|transfer| {
@@ -701,7 +731,7 @@ impl Executor for GpuExecutor {
     }
 }
 
-impl Drop for GpuExecutor {
+impl<B: Backend> Drop for GpuExecutor<B> {
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -731,39 +761,39 @@ fn score_values(logit_rows: u32) -> usize {
 
 // --- the device thread ---------------------------------------------------
 
-struct Worker {
+struct Worker<B: Backend> {
     index: usize,
     devices: usize,
     shared: Arc<Shared>,
-    device: Device,
-    stream: Arc<Stream>,
-    kernels: Kernels,
-    links: Arc<Links>,
-    model: Box<dyn DeviceModel>,
+    device: B::Device,
+    stream: Arc<B::Stream>,
+    kernels: B::Kernels,
+    links: Arc<Links<B>>,
+    model: Box<dyn DeviceModel<B>>,
     record: Arc<PinnedRecord>,
     stage: Arc<PinnedRecord>,
-    record_device: DeviceBuffer,
-    tables: DeviceBuffer,
+    record_device: B::DeviceBuffer,
+    tables: B::DeviceBuffer,
     table_stride: u32,
     max_slots: u32,
     /// The state pages, if the model keeps any.
-    pages: Option<DeviceBuffer>,
+    pages: Option<B::DeviceBuffer>,
     bytes_per_page: u64,
     /// The sampler: the picks are made on the device, from the logits the
     /// model's part left there.
-    sampler: SamplerKernels,
+    sampler: B::SamplerKernels,
     /// Its scratch, the partial results the devices of a tensor split add
     /// up, and the picks.
-    sample_scratch: DeviceBuffer,
-    sample_exchange: DeviceBuffer,
-    sample_out: DeviceBuffer,
+    sample_scratch: B::DeviceBuffer,
+    sample_exchange: B::DeviceBuffer,
+    sample_out: B::DeviceBuffer,
     /// The probabilities the rows report.
-    logprob_out: DeviceBuffer,
+    logprob_out: B::DeviceBuffer,
     /// The logits the record's scores name.
-    score_out: DeviceBuffer,
+    score_out: B::DeviceBuffer,
     /// For a part whose logit columns are not in the order of the tokens:
     /// the column of every token.
-    inverse: Option<DeviceBuffer>,
+    inverse: Option<B::DeviceBuffer>,
     vocab: u32,
     /// The devices that each hold a slice of the vocabulary, and which of
     /// them this is.
@@ -771,14 +801,14 @@ struct Worker {
     sample_rank: u32,
     sample_rows: Vec<SampleRow>,
     /// What comes back: the picks, then the model's own drafts.
-    back: PinnedBuffer,
+    back: B::PinnedBuffer,
     /// The most rows of a step whose logits are wanted.
     logit_rows: u32,
     max_rows: u32,
-    start: Event,
+    start: B::Event,
     /// In front of the sampler's kernels.
-    sample_start: Event,
-    ends: [Event; 2],
+    sample_start: B::Event,
+    ends: [B::Event; 2],
     /// Which of `ends` the next step records.
     next_end: usize,
     have_previous: bool,
@@ -793,8 +823,8 @@ struct Worker {
 }
 
 /// A device in an error message: its name and the driver's number for it.
-fn device_text(device: &Device) -> String {
-    format!("{} (CUDA {})", device.info().name, device.ordinal())
+fn device_text<B: Gpu>(device: &B::Device) -> String {
+    format!("{} ({} {})", device.name(), B::NAME, device.ordinal())
 }
 
 /// What a panic carried, as text.
@@ -806,11 +836,11 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "without a message".to_owned())
 }
 
-fn worker_main(init: Init, ready: mpsc::Sender<Result<(), RuntimeError>>) {
+fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), RuntimeError>>) {
     init.mailbox.bell.bind();
     let mailbox = init.mailbox.clone();
     let spin = init.config.spin;
-    let (index, name, model) = (init.index, device_text(&init.device), init.model.clone());
+    let (index, name, model) = (init.index, device_text::<B>(&init.device), init.model.clone());
     // Whatever goes wrong in this thread reaches the caller as an error that
     // names the device: a failure in the usual way, and a panic where panics
     // unwind (the release profile aborts instead, and the process says where).
@@ -854,7 +884,7 @@ fn worker_main(init: Init, ready: mpsc::Sender<Result<(), RuntimeError>>) {
         let job = mailbox.job.lock().expect("job slot").take();
         // Inside a job of the devices: what this thread gives back of page-locked
         // memory waits for its end, and it locks none.
-        let _inside = ares_cuda::gate::InStep::mark();
+        let _inside = ares_gpu::gate::InStep::mark();
         match job {
             Some(Job::Step { meta, dispatched_ns }) => {
                 let outcome =
@@ -915,8 +945,8 @@ fn worker_main(init: Init, ready: mpsc::Sender<Result<(), RuntimeError>>) {
                 // has passed every copy before the conductor reads a byte.
                 let done = panic::catch_unwind(AssertUnwindSafe(|| {
                     let cx = TransferContext {
-                        stream: &worker.stream,
-                        pages: worker.pages.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr),
+                        stream: &*worker.stream,
+                        pages: worker.pages.as_ref().map_or(DevicePtr::NULL, |pages| pages.ptr()),
                     };
                     let mut done = Vec::with_capacity(shares.len());
                     for share in &mut shares {
@@ -959,8 +989,8 @@ fn worker_main(init: Init, ready: mpsc::Sender<Result<(), RuntimeError>>) {
     let _ = worker.stream.synchronize();
 }
 
-impl Worker {
-    fn new(init: Init) -> Result<Self, RuntimeError> {
+impl<B: Backend> Worker<B> {
+    fn new(init: Init<B>) -> Result<Self, RuntimeError> {
         let Init {
             index,
             model,
@@ -981,7 +1011,7 @@ impl Worker {
         // reserve or under a cap (`ares_cuda::vram`).
         let free = device.room()?;
         let mut ledger = Ledger::new(
-            format!("CUDA{}", device.ordinal()),
+            format!("{}{}", B::NAME, device.ordinal()),
             free.saturating_sub(config.vram_headroom),
         );
         let vocab = model.vocab();
@@ -994,8 +1024,9 @@ impl Worker {
         if page_bytes > 0 {
             ledger.reserve("state pages", page_bytes)?;
         }
-        let part = model
-            .open(DeviceContext {
+        let part = B::open_part(
+            &*model,
+            DeviceContext {
                 index,
                 devices,
                 device: &device,
@@ -1009,11 +1040,12 @@ impl Worker {
                 table_stride: config.table_stride,
                 checkpoints: config.checkpoints,
                 ram: &ram,
-            })
-            .map_err(|e| match e {
-                ModelError::Memory(e) => RuntimeError::Memory(e),
-                other => RuntimeError::Model(other),
-            })?;
+            },
+        )
+        .map_err(|e| match e {
+            ModelError::Memory(e) => RuntimeError::Memory(e),
+            other => RuntimeError::Model(other),
+        })?;
         let logit_rows = model.logit_rows();
         let tensor = model.split() == Split::Tensor;
         if tensor && part.logits_per_row() == 0 {
@@ -1022,9 +1054,9 @@ impl Worker {
             )));
         }
         let sample_devices = if tensor { devices as u32 } else { 1 };
-        let scratch_bytes = SamplerKernels::scratch_bytes(logit_rows);
+        let scratch_bytes = B::SamplerKernels::scratch_bytes(logit_rows);
         let exchange_bytes =
-            u64::from(SamplerKernels::exchange_values(logit_rows, sample_devices)) * 4;
+            u64::from(B::SamplerKernels::exchange_values(logit_rows, sample_devices)) * 4;
         let out_bytes = u64::from(logit_rows) * SamplePick::BYTES as u64;
         let logprob_bytes = u64::from(logit_rows) * LogprobOut::BYTES as u64;
         let score_bytes = score_values(logit_rows) as u64 * 4;
@@ -1040,14 +1072,14 @@ impl Worker {
                 + score_bytes
                 + inverse_bytes,
         )?;
-        let sampler = SamplerKernels::load(&device)?;
-        let sample_scratch = DeviceBuffer::new(&device, scratch_bytes)?;
+        let sampler = B::SamplerKernels::load(&device)?;
+        let sample_scratch = B::DeviceBuffer::new(&device, scratch_bytes)?;
         // SAFETY: the buffer has the size the sampler asks for.
         unsafe { sampler.clear(&stream, sample_scratch.ptr(), logit_rows)? };
         let inverse = if columns == DevicePtr::NULL {
             None
         } else {
-            let inverse = DeviceBuffer::new(&device, inverse_bytes)?;
+            let inverse = B::DeviceBuffer::new(&device, inverse_bytes)?;
             // SAFETY: the part's list holds a token per column and the table
             // a column per token.
             unsafe {
@@ -1060,29 +1092,31 @@ impl Worker {
             devices,
             clock: shared.clock,
             shared,
-            record_device: DeviceBuffer::new(&device, record_len)?,
-            tables: DeviceBuffer::new(&device, tables_len.max(16))?,
+            record_device: B::DeviceBuffer::new(&device, record_len)?,
+            tables: B::DeviceBuffer::new(&device, tables_len.max(16))?,
             table_stride: config.table_stride,
             max_slots: config.max_slots,
-            pages: (page_bytes > 0).then(|| DeviceBuffer::new(&device, page_bytes)).transpose()?,
+            pages: (page_bytes > 0)
+                .then(|| B::DeviceBuffer::new(&device, page_bytes))
+                .transpose()?,
             bytes_per_page: page_bytes / u64::from(config.pages.max(1)),
             sampler,
             sample_scratch,
-            sample_exchange: DeviceBuffer::new(&device, exchange_bytes)?,
-            sample_out: DeviceBuffer::new(&device, out_bytes)?,
-            logprob_out: DeviceBuffer::new(&device, logprob_bytes)?,
-            score_out: DeviceBuffer::new(&device, score_bytes)?,
+            sample_exchange: B::DeviceBuffer::new(&device, exchange_bytes)?,
+            sample_out: B::DeviceBuffer::new(&device, out_bytes)?,
+            logprob_out: B::DeviceBuffer::new(&device, logprob_bytes)?,
+            score_out: B::DeviceBuffer::new(&device, score_bytes)?,
             inverse,
             vocab,
             sample_devices,
             sample_rank: if tensor { index as u32 } else { 0 },
             sample_rows: Vec::with_capacity(logit_rows as usize),
-            back: PinnedBuffer::new(&device, read_back_bytes(logit_rows, max_rows))?,
+            back: B::PinnedBuffer::new(&device, read_back_bytes(logit_rows, max_rows))?,
             logit_rows,
             max_rows,
-            start: Event::timed(&device)?,
-            sample_start: Event::timed(&device)?,
-            ends: [Event::timed(&device)?, Event::timed(&device)?],
+            start: B::Event::timed(&device)?,
+            sample_start: B::Event::timed(&device)?,
+            ends: [B::Event::timed(&device)?, B::Event::timed(&device)?],
             next_end: 0,
             have_previous: false,
             picks: Vec::with_capacity(max_rows as usize),
@@ -1184,7 +1218,7 @@ impl Worker {
             record_on_device: self.record_device.ptr(),
             tables: self.tables.ptr(),
             table_stride: self.table_stride,
-            pages: self.pages.as_ref().map_or(ares_cuda::DevicePtr::NULL, DeviceBuffer::ptr),
+            pages: self.pages.as_ref().map_or(DevicePtr::NULL, |pages| pages.ptr()),
             bytes_per_page: self.bytes_per_page,
             links: &self.links,
             image_stage: if self.stage.len > 0 {
@@ -1218,7 +1252,7 @@ impl Worker {
         if let (Some(logits), true) = (logits, picked > 0) {
             self.sample_rows.clear();
             self.sample_rows.extend((0..picked).map(|i| view.sampler(i)));
-            let plan = SamplePlan::of(&self.sample_rows);
+            let plan = B::SamplePlan::of(&self.sample_rows);
             wants_logprobs = plan.logprobs();
             let tokens = self.model.logit_tokens();
             let record = self.record_device.ptr();
@@ -1231,7 +1265,7 @@ impl Worker {
                 n_local: logits.stride,
                 tokens,
                 first: if tokens == DevicePtr::NULL { logits.first_token } else { 0 },
-                inverse: self.inverse.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr),
+                inverse: self.inverse.as_ref().map_or(DevicePtr::NULL, |inverse| inverse.ptr()),
                 vocab: self.vocab,
                 params: record.offset(view.samplers_offset()),
                 entries: if view.corrections() > 0 {

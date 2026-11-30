@@ -27,7 +27,9 @@
 //! pass a half in row order, which is the order the recurrent state and the
 //! K/V rows of a sequence need.
 
-use ares_cuda::{DevicePtr, MergeNorm, Precision, Wire, partial_wire_bytes};
+use ares_cuda::partial_wire_bytes;
+use ares_gpu::Stream as _;
+use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, LayerKernels as _, MergeNorm, Precision, Wire};
 use ares_runtime::ModelError;
 
 use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, invalid};
@@ -59,14 +61,14 @@ impl Options {
     }
 }
 
-fn paths<'a>(env: &StepEnv<'a>) -> Result<&'a Exchange<'a>, ModelError> {
+fn paths<'a, B: Gpu>(env: &StepEnv<'a, B>) -> Result<&'a Exchange<'a, B>, ModelError> {
     env.exchange.ok_or_else(|| invalid("a tensor split needs the paths between devices"))
 }
 
-impl Part {
+impl<B: Gpu> Part<B> {
     /// Enqueues the blocks of a step under a tensor split, from the
     /// embedding to the residual stream the head reads.
-    pub(super) fn enqueue_tensor(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub(super) fn enqueue_tensor(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let groups = std::mem::take(&mut self.groups);
         let result = self.tensor_step(env, &groups);
         (self.group, self.row_base, self.normed) = (0, 0, Normed::No);
@@ -76,7 +78,12 @@ impl Part {
 
     /// The step as group `g` of `groups` sees it (the whole step when it is
     /// not cut), and that group made the one being enqueued.
-    fn enter<'a>(&mut self, env: &'a StepEnv<'a>, groups: &'a [Group], g: usize) -> StepEnv<'a> {
+    fn enter<'a>(
+        &mut self,
+        env: &'a StepEnv<'a, B>,
+        groups: &'a [Group],
+        g: usize,
+    ) -> StepEnv<'a, B> {
         let Some(group) = groups.get(g) else {
             (self.group, self.row_base) = (0, 0);
             return StepEnv {
@@ -105,7 +112,7 @@ impl Part {
         }
     }
 
-    fn tensor_step(&mut self, env: &StepEnv<'_>, groups: &[Group]) -> Result<(), ModelError> {
+    fn tensor_step(&mut self, env: &StepEnv<'_, B>, groups: &[Group]) -> Result<(), ModelError> {
         let (stream, dims) = (env.stream, env.dims);
         let bytes = dims.n_rows as usize * self.d as usize * 4;
         let (x, p) = (self.at(self.s.x), self.at(self.s.p));
@@ -185,7 +192,7 @@ impl Part {
     /// the group, into `p`.
     fn half(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         block: &BlockW,
         half: Half,
@@ -210,14 +217,14 @@ impl Part {
     }
 
     /// Whether a sum of `n` rows is pushed by its merge kernel.
-    fn pushes(&self, exchange: &Exchange<'_>, n: u32) -> bool {
+    fn pushes(&self, exchange: &Exchange<'_, B>, n: u32) -> bool {
         n <= self.push_rows
             && partial_wire_bytes(self.opts.wire(), n, self.d) <= exchange.push_bytes()
     }
 
     /// Sends the partial result `p` of the group's rows on its way to the
     /// other devices. The stream does not wait for it.
-    fn post(&mut self, env: &StepEnv<'_>, slot: u32) -> Result<(), ModelError> {
+    fn post(&mut self, env: &StepEnv<'_, B>, slot: u32) -> Result<(), ModelError> {
         let n = env.dims.n_rows;
         let exchange = paths(env)?;
         if self.pushes(exchange, n) {
@@ -251,7 +258,7 @@ impl Part {
     /// f16 or both), or as rows where they are prepared launch by launch.
     fn collect(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         slot: u32,
         readers: Option<Readers<'_>>,
     ) -> Result<(), ModelError> {

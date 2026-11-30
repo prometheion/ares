@@ -16,7 +16,7 @@
 //! **A replay** appends nothing: its rows read the cells that are cached
 //! already and only advance the recurrent state.
 
-use ares_cuda::{DevicePtr, StateFormat, Stream};
+use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
 use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
 
 use super::{MTP_KV, Options, Part, Profile, geometry, invalid};
@@ -100,7 +100,7 @@ pub(crate) fn declared(
     Declared { checkpoint: checkpoint_bytes(c, placement, index, opts.state), groups, arrays: 0 }
 }
 
-impl Part {
+impl<B: Gpu> Part<B> {
     /// The bytes of one checkpoint of this part.
     pub fn checkpoint_bytes(&self) -> u64 {
         self.places.bytes()
@@ -114,7 +114,12 @@ impl Part {
     /// Copies the checkpoint state of `slot` into `place` on the host: the
     /// slot's recurrent state and the MTP block's carry row of the slot.
     /// Queued on `stream`; the place is not read before the stream has passed.
-    pub fn save_state(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError> {
+    pub fn save_state(
+        &mut self,
+        stream: &B::Stream,
+        slot: u32,
+        place: u32,
+    ) -> Result<(), ModelError> {
         self.state.check(slot)?;
         self.places.save(stream, &self.checkpoint, slot, place, &[])
     }
@@ -122,7 +127,7 @@ impl Part {
     /// Copies `place` into the slot: the opposite of [`Part::save_state`].
     pub fn restore_state(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         slot: u32,
         place: u32,
     ) -> Result<(), ModelError> {
@@ -132,7 +137,7 @@ impl Part {
 
     /// Everything the part keeps per page: the K/V group of the attention
     /// blocks and the MTP block's, both in the engine's pool of pages.
-    fn pages(&mut self, pages: DevicePtr) -> Result<Pages<'_>, ModelError> {
+    fn pages(&mut self, pages: DevicePtr) -> Result<Pages<'_, B>, ModelError> {
         let kernels = self.attention.as_ref().ok_or_else(|| invalid("attention kernels"))?;
         let status = self.scratch.ptr().offset(self.s.status);
         let mut groups =
@@ -150,7 +155,7 @@ impl Part {
     /// stream.
     pub fn transfer(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
@@ -173,7 +178,7 @@ impl Part {
     /// mean, the exact entry (`Group::copy_page` of `blocks/kv.rs`).
     pub fn copy_page(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         from: u32,
         to: u32,
@@ -193,7 +198,7 @@ impl Part {
     /// the step that ran last.
     pub fn enqueue_copies(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         record: &RecordView<'_>,
     ) -> Result<(), ModelError> {
@@ -201,22 +206,22 @@ impl Part {
     }
 }
 
-impl slots::Copies for Part {
-    fn places(&mut self) -> &mut Places {
+impl<B: Gpu> slots::Copies<B> for Part<B> {
+    fn places(&mut self) -> &mut Places<B> {
         &mut self.places
     }
 
-    fn save(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError> {
+    fn save(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError> {
         self.save_state(stream, slot, place)
     }
 
-    fn restore(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError> {
+    fn restore(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError> {
         self.restore_state(stream, slot, place)
     }
 
     fn copy(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pages: DevicePtr,
         from: u32,
         to: u32,

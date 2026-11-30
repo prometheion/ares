@@ -57,9 +57,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, EmbedRows, Event, KeptRows, LayerKernels,
-    MAX_BATCH, PinnedBuffer, SampleBatch, SamplePlan, SamplerKernels, Segment, StepRecord, Stream,
+use ares_cuda::{MAX_BATCH, Segment, StepRecord};
+use ares_gpu::{Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, GpuDevice, KeptRows, SampleBatch};
+use ares_gpu::{
+    DeviceBuffer as _, Event as _, LayerKernels as _, PinnedBuffer as _, SamplePlan as _,
+    SamplerKernels as _, Stream as _,
 };
 use ares_runtime::{DraftChances, ModelError, draft_chance};
 use ares_sampler::{SamplePick, SampleRow};
@@ -133,8 +135,8 @@ pub struct MtpTimes {
 /// A launch of the layer: rows of the block, each a pair of a token and the
 /// hidden state before it, as one step.
 #[derive(Debug)]
-pub(crate) struct Rows<'a> {
-    pub stream: &'a Stream,
+pub(crate) struct Rows<'a, B: Gpu = Cuda> {
+    pub stream: &'a B::Stream,
     /// The rows' segments: a sequence's rows are consecutive cells.
     pub segments: &'a [Segment],
     /// The record of the rows (positions are the cells), on the host and on
@@ -164,7 +166,7 @@ pub(crate) struct LinkLogits {
 }
 
 /// What a model gives the driver: its MTP layer.
-pub(crate) trait MtpLayer {
+pub(crate) trait MtpLayer<B: Gpu = Cuda> {
     /// Positions between a pair's token and the block's cell of the pair.
     fn lag(&self) -> u32;
     /// Where the embeddings and the hidden states of rows that only write
@@ -183,14 +185,14 @@ pub(crate) trait MtpLayer {
     ) -> Result<usize, ModelError>;
     /// The keys and values of the rows' cells (and any state the layer keeps
     /// per cell): the layer up to its write, nothing read.
-    fn keys(&mut self, rows: &Rows<'_>) -> Result<(), ModelError>;
+    fn keys(&mut self, rows: &Rows<'_, B>) -> Result<(), ModelError>;
     /// A link: the whole layer on the rows, its final norm and the draft
     /// head. Writes each row's output, the next link's hidden state, to `out`
     /// (`width` f32 a row) and leaves the logits where it says; `logits` has
     /// room for them in the driver's scratch.
     fn link(
         &mut self,
-        rows: &Rows<'_>,
+        rows: &Rows<'_, B>,
         out: DevicePtr,
         logits: DevicePtr,
     ) -> Result<LinkLogits, ModelError>;
@@ -200,8 +202,8 @@ pub(crate) trait MtpLayer {
     fn forget_links(&mut self);
     /// Keeps the per-sequence state of `slots` that links change, behind the
     /// first link; [`MtpLayer::restore`] puts it back behind the last.
-    fn save(&mut self, stream: &Stream, slots: &[u32]) -> Result<(), ModelError>;
-    fn restore(&mut self, stream: &Stream, slots: &[u32]) -> Result<(), ModelError>;
+    fn save(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError>;
+    fn restore(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError>;
     /// Whether a row of `slot` that writes cell `cell` would write into a tile
     /// the block's K/V group holds converted (a cached page another sequence
     /// went past): such a row reads and writes nothing, as a replay.
@@ -283,7 +285,7 @@ struct KeyLaunch {
 
 /// A link of a step's chains, as its kernels need it.
 #[derive(Debug)]
-struct Link {
+struct Link<B: Gpu> {
     /// Rows: the chains that are at least this long.
     n: u32,
     /// The rows of the next link.
@@ -299,13 +301,13 @@ struct Link {
     at_record_rows: u64,
     at_draft_at: u64,
     at_bytes: u64,
-    sample: SamplePlan,
+    sample: B::SamplePlan,
 }
 
 /// The events around one step's chains.
 #[derive(Debug)]
-struct Clock {
-    chain: [Event; 2],
+struct Clock<B: Gpu> {
+    chain: [B::Event; 2],
     pending: bool,
     links: u64,
     last_chain_ms: f64,
@@ -333,18 +335,18 @@ struct Scratch {
 
 /// The MTP driver of a device part.
 #[derive(Debug)]
-pub(crate) struct Driver {
-    sampler: SamplerKernels,
+pub(crate) struct Driver<B: Gpu = Cuda> {
+    sampler: B::SamplerKernels,
     setup: DriverSetup,
     /// Per slot the hidden state its next pair starts from, and a row of
     /// zeros behind them.
-    carry: DeviceBuffer,
-    scratch: DeviceBuffer,
+    carry: B::DeviceBuffer,
+    scratch: B::DeviceBuffer,
     s: Scratch,
     /// What a step uploads, in two halves: following (`0..half`) and the
     /// step's own rows (`half..`).
-    host: PinnedBuffer,
-    records: DeviceBuffer,
+    host: B::PinnedBuffer,
+    records: B::DeviceBuffer,
     half: u64,
     keys_rows: u32,
     max_links: u32,
@@ -360,8 +362,8 @@ pub(crate) struct Driver {
     drafted: u32,
     /// The picks of every link of the step, as the device copies them out,
     /// and the event behind the newest copy.
-    picks_host: PinnedBuffer,
-    picked: Event,
+    picks_host: B::PinnedBuffer,
+    picked: B::Event,
     /// The links the chains of the step made, and where the list has the
     /// draft of each row of each link: `(link, row, place)`.
     made: u32,
@@ -369,7 +371,7 @@ pub(crate) struct Driver {
     /// The links each sequence's chain made, by its slot, until the model's
     /// step that verifies them is kept.
     chain_links: Vec<(u32, u32)>,
-    clock: Clock,
+    clock: Clock<B>,
     times: MtpTimes,
 }
 
@@ -387,18 +389,19 @@ fn record_bytes(rows: u64, segments: u64) -> u64 {
     (64 + 32 * segments + 28 * rows).next_multiple_of(64)
 }
 
-impl Driver {
+impl<B: Gpu> Driver<B> {
     /// Reserves and allocates what the driver needs on `device`. `layer`
     /// says the rows of a launch that only writes keys and how many bytes of
     /// its own a launch of `rows` rows may need (`layer_bytes`).
-    pub fn open(
-        device: &Device,
+    pub fn open<D: GpuDevice<Gpu = B>>(
+        device: &D,
         ledger: &mut Ledger,
         setup: DriverSetup,
         keys_rows: u32,
         keys_inputs: bool,
         layer_bytes: impl Fn(u32, bool) -> u64,
     ) -> Result<Self, ModelError> {
+        let device = ares_gpu::device_of(device);
         let chains = u64::from(setup.max_slots);
         let links = u64::from(setup.window_rows.saturating_sub(1).max(1));
         let (width, n_embd) = (u64::from(setup.width), u64::from(setup.table.n_embd));
@@ -420,8 +423,8 @@ impl Driver {
         s.logits = take(chains * u64::from(setup.head_rows) * 4);
         s.picks = take(links * chains * SamplePick::BYTES as u64);
         s.drafts = take(links * chains * 4);
-        s.sampler = take(SamplerKernels::scratch_bytes(setup.max_slots));
-        s.exchange = take(u64::from(SamplerKernels::exchange_values(setup.max_slots, 1)) * 4);
+        s.sampler = take(B::SamplerKernels::scratch_bytes(setup.max_slots));
+        s.exchange = take(u64::from(B::SamplerKernels::exchange_values(setup.max_slots, 1)) * 4);
         s.len = len;
         let carry_bytes = (chains + 1) * width * 4;
 
@@ -454,20 +457,20 @@ impl Driver {
         ledger.reserve(format!("{label}: hidden states kept"), carry_bytes)?;
         ledger.reserve(format!("{label}: chain scratch"), s.len)?;
         ledger.reserve(format!("{label}: step records"), upload)?;
-        let carry = DeviceBuffer::new(device, carry_bytes)?;
+        let carry = B::DeviceBuffer::new(device, carry_bytes)?;
         carry.write(0, &vec![0u8; carry_bytes as usize])?;
-        let scratch = DeviceBuffer::new(device, s.len)?;
+        let scratch = B::DeviceBuffer::new(device, s.len)?;
         scratch.write(
             s.sampler,
-            &vec![0u8; SamplerKernels::scratch_bytes(setup.max_slots) as usize],
+            &vec![0u8; B::SamplerKernels::scratch_bytes(setup.max_slots) as usize],
         )?;
         Ok(Self {
-            sampler: SamplerKernels::load(device)?,
+            sampler: B::SamplerKernels::load(device)?,
             carry,
             scratch,
             s,
-            host: PinnedBuffer::new(device, upload as usize)?,
-            records: DeviceBuffer::new(device, upload)?,
+            host: B::PinnedBuffer::new(device, upload as usize)?,
+            records: B::DeviceBuffer::new(device, upload)?,
             half,
             keys_rows: keys_rows.max(1),
             max_links: links as u32,
@@ -476,13 +479,16 @@ impl Driver {
             rotary: Vec::new(),
             newest_done: Vec::new(),
             drafted: 0,
-            picks_host: PinnedBuffer::new(device, (links * chains) as usize * SamplePick::BYTES)?,
-            picked: Event::new(device)?,
+            picks_host: B::PinnedBuffer::new(
+                device,
+                (links * chains) as usize * SamplePick::BYTES,
+            )?,
+            picked: B::Event::new(device)?,
             made: 0,
             layout: Vec::new(),
             chain_links: Vec::new(),
             clock: Clock {
-                chain: [Event::timed(device)?, Event::timed(device)?],
+                chain: [B::Event::timed(device)?, B::Event::timed(device)?],
                 pending: false,
                 links: 0,
                 last_chain_ms: 0.0,
@@ -512,7 +518,7 @@ impl Driver {
 
     /// The hidden states kept per sequence slot (`width` f32 each), which a
     /// checkpoint keeps of the block.
-    pub fn carry(&self) -> &DeviceBuffer {
+    pub fn carry(&self) -> &B::DeviceBuffer {
         &self.carry
     }
 
@@ -542,7 +548,7 @@ impl Driver {
     /// `link` (a row of `width` values per chain), of the logits of the last
     /// link that ran (a row of the draft head per chain) and of the picks of
     /// link `link` ([`SamplePick`] records): for tests.
-    pub fn scratch(&self, link: u32) -> (&DeviceBuffer, [u64; 3]) {
+    pub fn scratch(&self, link: u32) -> (&B::DeviceBuffer, [u64; 3]) {
         let rows = u64::from(self.setup.max_slots);
         let width = u64::from(self.setup.width);
         (
@@ -639,7 +645,7 @@ impl Driver {
     /// writes too, since the launch gives its tiles exact slots; the rows of a
     /// sequence that write behind rows that do not begin a launch of their
     /// own, so that each segment is a replay as a whole.
-    fn key_launch(&self, layer: &dyn MtpLayer, rows: &[KeyRow]) -> Vec<bool> {
+    fn key_launch(&self, layer: &dyn MtpLayer<B>, rows: &[KeyRow]) -> Vec<bool> {
         let lag = layer.lag();
         let mut replay: Vec<bool> = Vec::with_capacity(self.keys_rows as usize);
         for (i, row) in rows.iter().take(self.keys_rows as usize).enumerate() {
@@ -667,7 +673,7 @@ impl Driver {
     /// its bytes end.
     fn lay_out_keys(
         &mut self,
-        layer: &mut dyn MtpLayer,
+        layer: &mut dyn MtpLayer<B>,
         rows: &[KeyRow],
         replay: &[bool],
         end: u64,
@@ -747,9 +753,9 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn write_keys(
         &mut self,
-        layer: &mut dyn MtpLayer,
-        layers: &LayerKernels,
-        stream: &Stream,
+        layer: &mut dyn MtpLayer<B>,
+        layers: &B::LayerKernels,
+        stream: &B::Stream,
         rows: &[KeyRow],
         hidden: DevicePtr,
         tables: DevicePtr,
@@ -786,9 +792,9 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn enqueue_keys(
         &self,
-        layer: &mut dyn MtpLayer,
-        layers: &LayerKernels,
-        stream: &Stream,
+        layer: &mut dyn MtpLayer<B>,
+        layers: &B::LayerKernels,
+        stream: &B::Stream,
         launch: &KeyLaunch,
         hidden: DevicePtr,
         tables: DevicePtr,
@@ -838,9 +844,9 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     pub fn follow(
         &mut self,
-        layer: &mut dyn MtpLayer,
-        layers: &LayerKernels,
-        stream: &Stream,
+        layer: &mut dyn MtpLayer<B>,
+        layers: &B::LayerKernels,
+        stream: &B::Stream,
         accepted: &dyn Fn(u32, u32) -> Option<u32>,
         tap: DevicePtr,
         tables: DevicePtr,
@@ -937,9 +943,9 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        layer: &mut dyn MtpLayer,
-        layers: &LayerKernels,
-        stream: &Stream,
+        layer: &mut dyn MtpLayer<B>,
+        layers: &B::LayerKernels,
+        stream: &B::Stream,
         segments: &[Segment],
         tokens: &[u32],
         replay: &[Range<u32>],
@@ -1066,12 +1072,12 @@ impl Driver {
     #[allow(clippy::type_complexity)]
     fn lay_out_chains(
         &mut self,
-        layer: &mut dyn MtpLayer,
+        layer: &mut dyn MtpLayer<B>,
         segments: &[Segment],
         step: &MtpStep,
         end: &mut u64,
         limit: u64,
-    ) -> Result<Option<(Vec<Link>, u64, DevicePtr)>, ModelError> {
+    ) -> Result<Option<(Vec<Link<B>>, u64, DevicePtr)>, ModelError> {
         self.drafted = 0;
         self.made = 0;
         self.layout.clear();
@@ -1180,7 +1186,7 @@ impl Driver {
                 at_record_rows,
                 at_draft_at,
                 at_bytes,
-                sample: SamplePlan::of(chains.iter().map(|c| &c.rows[j])),
+                sample: B::SamplePlan::of(chains.iter().map(|c| &c.rows[j])),
                 record,
             });
         }
@@ -1222,11 +1228,11 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn chains(
         &mut self,
-        layer: &mut dyn MtpLayer,
-        layers: &LayerKernels,
-        stream: &Stream,
+        layer: &mut dyn MtpLayer<B>,
+        layers: &B::LayerKernels,
+        stream: &B::Stream,
         step: &MtpStep,
-        links: &[Link],
+        links: &[Link<B>],
         carry_index: u64,
         newest: DevicePtr,
         tables: DevicePtr,
@@ -1325,7 +1331,7 @@ impl Driver {
             // sampler wrote, into a buffer with room for every link.
             unsafe {
                 self.sampler
-                    .sample(stream, &batch, link.sample, |_, _| Ok::<(), ares_cuda::Error>(()))?;
+                    .sample(stream, &batch, link.sample, |_, _| Ok::<(), ares_gpu::Error>(()))?;
                 self.sampler.draft_put(
                     stream,
                     picks,

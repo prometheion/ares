@@ -3,16 +3,97 @@
 //! the image tower. Facts the devices and Linux report; nothing is measured.
 
 use ares_core::units::Bytes;
-use ares_cuda::{Device, DeviceInfo, Wait};
+use ares_cuda::{Device, DeviceInfo, MemInfo, Wait};
 use ares_model::qwen3vl;
 
 use super::{LoadError, join, refuse};
-use crate::plan::LoadOptions;
+use crate::plan::{Backend, LoadOptions};
+
+/// A device the server opened, of either backend, with its facts in the words of the CUDA
+/// layer, which the plan reads ([`DeviceInfo`]): on Vulkan what the loader reports, the
+/// multiprocessors as many as the attention kernels measured to run at once, and no compute
+/// capability, memory interface or caches (unknown there).
+#[derive(Clone, Debug)]
+pub(crate) enum Opened {
+    Cuda(Device),
+    Vulkan(ares_vulkan::Device, Box<DeviceInfo>),
+}
+
+impl Opened {
+    pub(crate) fn ordinal(&self) -> u32 {
+        self.info().ordinal
+    }
+
+    pub(crate) fn info(&self) -> &DeviceInfo {
+        match self {
+            Opened::Cuda(device) => device.info(),
+            Opened::Vulkan(_, info) => info,
+        }
+    }
+
+    /// The backend the device runs, for the log.
+    pub(crate) fn backend(&self) -> &'static str {
+        match self {
+            Opened::Cuda(_) => "CUDA",
+            Opened::Vulkan(..) => "Vulkan",
+        }
+    }
+
+    /// Its memory free and in total now.
+    pub(crate) fn mem_info(&self) -> Result<MemInfo, ares_gpu::Error> {
+        Ok(match self {
+            Opened::Cuda(device) => device.mem_info()?,
+            Opened::Vulkan(device, _) => {
+                let memory = device.mem_info()?;
+                MemInfo { free: memory.free, total: memory.total }
+            }
+        })
+    }
+
+    /// What a plan may take of it now (`ares_gpu::Device::room`).
+    pub(crate) fn room(&self) -> Result<u64, ares_gpu::Error> {
+        match self {
+            Opened::Cuda(device) => ares_gpu::Device::room(device),
+            Opened::Vulkan(device, _) => ares_gpu::Device::room(device),
+        }
+    }
+
+    /// The CUDA device, for what runs on CUDA only; `None` on Vulkan.
+    pub(crate) fn cuda(&self) -> Option<&Device> {
+        match self {
+            Opened::Cuda(device) => Some(device),
+            Opened::Vulkan(..) => None,
+        }
+    }
+}
+
+/// The devices of `held` as one backend's, for the runtime: all CUDA or all Vulkan (a load
+/// opens the devices of one backend).
+pub(crate) enum Devices {
+    Cuda(Vec<Device>),
+    Vulkan(Vec<ares_vulkan::Device>),
+}
+
+impl Devices {
+    pub(crate) fn of(held: &[Held]) -> Self {
+        match held.first().map(|h| &h.device) {
+            Some(Opened::Vulkan(..)) => Devices::Vulkan(
+                held.iter()
+                    .filter_map(|h| match &h.device {
+                        Opened::Vulkan(device, _) => Some(device.clone()),
+                        Opened::Cuda(_) => None,
+                    })
+                    .collect(),
+            ),
+            _ => Devices::Cuda(held.iter().filter_map(|h| h.device.cuda().cloned()).collect()),
+        }
+    }
+}
 
 /// A device that was opened, what it had free then, and what a plan may take
 /// of it ([`Device::room`]: the free memory less a reserve, or under a cap).
 pub(crate) struct Held {
-    pub(crate) device: Device,
+    pub(crate) device: Opened,
     pub(crate) free: u64,
     pub(crate) room: u64,
     /// What the engine leaves on the device, for the log.
@@ -23,10 +104,97 @@ pub(crate) struct Held {
     pub(crate) own: Option<u64>,
 }
 
-/// Opens the devices the operator named, or all the driver reports, and says
-/// in the log what each is. A device of a class this build does not run
-/// ([`runnable`]) is skipped.
+/// The backend a load runs on: the one the operator named, else CUDA where its driver reports
+/// a device of a class this build runs, else Vulkan (every other GPU runs through it).
+pub(crate) fn backend(options: &LoadOptions) -> Backend {
+    if let Some(backend) = options.backend {
+        return backend;
+    }
+    let runs_cuda =
+        ares_cuda::devices().is_ok_and(|known| known.iter().any(|info| info.check_class().is_ok()));
+    if runs_cuda { Backend::Cuda } else { Backend::Vulkan }
+}
+
+/// Opens the devices the operator named, or all the driver reports, on the backend of the load
+/// ([`backend`]), and says in the log what each is and which backend runs it. A CUDA device of a
+/// class this build does not run ([`runnable`]) is skipped.
 pub(crate) fn hold_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
+    match backend(options) {
+        Backend::Cuda => hold_cuda_devices(options),
+        Backend::Vulkan => hold_vulkan_devices(options),
+    }
+}
+
+/// The ordinals `options` names among `known` (all of them when it names none), checked.
+fn named(options: &LoadOptions, known: &[u32]) -> Result<Vec<u32>, LoadError> {
+    let ordinals: Vec<u32> = match &options.devices {
+        Some(list) => {
+            for (i, ordinal) in list.iter().enumerate() {
+                if !known.contains(ordinal) {
+                    return Err(refuse(format!(
+                        "--devices: there is no device {ordinal}; the driver reports {}",
+                        join(known.iter(), ", ")
+                    )));
+                }
+                if list[..i].contains(ordinal) {
+                    return Err(refuse(format!("--devices names device {ordinal} twice")));
+                }
+            }
+            list.clone()
+        }
+        None => known.to_vec(),
+    };
+    if ordinals.is_empty() {
+        return Err(refuse("--devices names no device"));
+    }
+    Ok(ordinals)
+}
+
+/// [`hold_devices`] on Vulkan: the devices the loader reports, by its index.
+fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
+    let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
+    if known.is_empty() {
+        return Err(refuse("the Vulkan loader reports no device"));
+    }
+    tracing::info!("Vulkan: {} device(s); the devices run through the Vulkan backend", known.len());
+    let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
+    let mut held = Vec::new();
+    for ordinal in &ordinals {
+        let device = ares_vulkan::Device::open(*ordinal).map_err(ares_gpu::Error::from)?;
+        // What the attention's planner aims for on this device is measured when its kernels
+        // load (Vulkan reports no count of multiprocessors): the plan reads it as CUDA's
+        // multiprocessors, which its planner aims three blocks at.
+        let attention =
+            ares_vulkan::AttentionKernels::load(&device).map_err(ares_gpu::Error::from)?;
+        let info = device.info();
+        let facts = DeviceInfo {
+            ordinal: info.ordinal,
+            name: info.name.clone(),
+            uuid: info.uuid,
+            compute_capability: (0, 0),
+            total_memory: info.total_memory,
+            pci: info.pci.map_or(ares_cuda::PciAddress { domain: 0, bus: 0, device: 0 }, |p| {
+                ares_cuda::PciAddress { domain: p.domain, bus: p.bus, device: p.device }
+            }),
+            multiprocessors: attention.plan_config().target_blocks.div_ceil(3).max(1),
+            memory_bus_width_bits: 0,
+            memory_clock_khz: 0,
+            max_shared_per_block_optin: 0,
+            l2_cache_bytes: 0,
+        };
+        let device = Opened::Vulkan(device, Box::new(facts));
+        let memory = device.mem_info()?;
+        let room = device.room()?;
+        let limit =
+            "all it has free by the driver's budget (Vulkan: no reserve and no cap yet)".to_owned();
+        held.push(Held { device, free: memory.free, room, limit, own: None });
+        describe(&held[held.len() - 1]);
+    }
+    Ok((ordinals, held))
+}
+
+/// [`hold_devices`] on CUDA.
+fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
     let known = ares_cuda::devices()?;
     if known.is_empty() {
         return Err(refuse("the driver reports no CUDA device"));
@@ -42,26 +210,7 @@ pub(crate) fn hold_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>
             }
         );
     }
-    let ordinals: Vec<u32> = match &options.devices {
-        Some(list) => {
-            for (i, ordinal) in list.iter().enumerate() {
-                if !known.iter().any(|info| info.ordinal == *ordinal) {
-                    return Err(refuse(format!(
-                        "--devices: there is no device {ordinal}; the driver reports {}",
-                        join(known.iter().map(|info| info.ordinal), ", ")
-                    )));
-                }
-                if list[..i].contains(ordinal) {
-                    return Err(refuse(format!("--devices names device {ordinal} twice")));
-                }
-            }
-            list.clone()
-        }
-        None => known.iter().map(|info| info.ordinal).collect(),
-    };
-    if ordinals.is_empty() {
-        return Err(refuse("--devices names no device"));
-    }
+    let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
     let ordinals = runnable(&known, &ordinals)?;
     let mut held = Vec::new();
     for ordinal in &ordinals {
@@ -70,7 +219,7 @@ pub(crate) fn hold_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>
         let free = device.mem_info()?.free;
         let room = device.room()?;
         let own = ares_cuda::device_use(device.info().pci).ok().map(|u| u.own);
-        held.push(Held { device, free, room, limit, own });
+        held.push(Held { device: Opened::Cuda(device), free, room, limit, own });
         describe(&held[held.len() - 1]);
     }
     Ok((ordinals, held))
@@ -152,11 +301,29 @@ pub(crate) fn bandwidth(info: &DeviceInfo) -> f64 {
 
 pub(crate) fn describe(held: &Held) {
     let info = held.device.info();
+    if held.device.cuda().is_none() {
+        tracing::info!(
+            "device {}: {} on {}, {} of {} free, {} work-groups at once (measured), PCI {}{}; \
+             {}: a plan may take {}",
+            info.ordinal,
+            info.name,
+            held.device.backend(),
+            Bytes(held.free),
+            Bytes(info.total_memory),
+            info.multiprocessors,
+            info.pci,
+            pci_link(info).map(|link| format!(" ({link})")).unwrap_or_default(),
+            held.limit,
+            Bytes(held.room),
+        );
+        return;
+    }
     tracing::info!(
-        "device {}: {}, compute capability {}.{}, {} of {} free, memory interface {} bit at {} \
-         MHz, PCI {}{}; {}: a plan may take {}",
+        "device {}: {} on {}, compute capability {}.{}, {} of {} free, memory interface {} bit \
+         at {} MHz, PCI {}{}; {}: a plan may take {}",
         info.ordinal,
         info.name,
+        held.device.backend(),
         info.compute_capability.0,
         info.compute_capability.1,
         Bytes(held.free),

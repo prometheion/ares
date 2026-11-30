@@ -104,7 +104,10 @@ pub(super) fn load(
 
     // The devices, and how the model is spread over them.
     let OnDevices { held, spread, why_split, tower_at } = hold_and_spread(options, &asked)?;
-    let devices: Vec<Device> = held.iter().map(|h| h.device.clone()).collect();
+    let devices: Vec<Device> =
+        held.iter().map(|h| h.device.cuda().cloned()).collect::<Option<_>>().ok_or_else(|| {
+            refuse("Qwen3.8-Flash-Next does not run on Vulkan yet: --backend cuda")
+        })?;
     // How two devices share every layer is measured at load, and the state of
     // a sequence is laid out by it: the prompt cache on SSD keeps state that
     // another load reads only with the same split. With `--cache` the split

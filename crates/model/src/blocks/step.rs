@@ -15,7 +15,8 @@
 
 use std::ops::Range;
 
-use ares_cuda::{CacheFormat, DevicePtr, Segment};
+use ares_cuda::Segment;
+use ares_gpu::{CacheFormat, Cuda, DevicePtr, Gpu};
 use ares_runtime::{Drafter as ModelDrafter, DrafterKind, ModelDrafts, ModelError, RecordView};
 
 use super::kv;
@@ -221,12 +222,12 @@ pub(crate) fn accepted(record: &RecordView<'_>, slot: u32, row0: u32) -> Option<
 /// each at the places of its windows: the MTP block's list when the part has
 /// the block, else the DFlash drafter's own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Drafters<'a> {
-    pub mtp: Option<&'a Driver>,
-    pub dflash: Option<&'a Drafter>,
+pub(crate) struct Drafters<'a, B: Gpu = Cuda> {
+    pub mtp: Option<&'a Driver<B>>,
+    pub dflash: Option<&'a Drafter<B>>,
 }
 
-impl Drafters<'_> {
+impl<B: Gpu> Drafters<'_, B> {
     /// The step's list of drafts; null without a drafter.
     pub(crate) fn list(&self) -> DevicePtr {
         match (self.mtp, self.dflash) {
@@ -269,7 +270,10 @@ impl Drafters<'_> {
 /// block's chains and the DFlash drafter's pass. The step must have ended. A
 /// time that cannot be read counts 0: the drafter's price stays what it was
 /// measured as before, which is not worth failing the step for.
-pub(crate) fn draft_ms(mtp: Option<&mut Driver>, dflash: Option<&mut Drafter>) -> f64 {
+pub(crate) fn draft_ms<B: Gpu>(
+    mtp: Option<&mut Driver<B>>,
+    dflash: Option<&mut Drafter<B>>,
+) -> f64 {
     let chain = mtp.and_then(|m| m.chain_ms().ok()).unwrap_or(0.0);
     let pass = dflash.and_then(|d| d.pass_ms().ok()).unwrap_or(0.0);
     chain + pass

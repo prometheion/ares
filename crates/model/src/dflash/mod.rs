@@ -46,16 +46,16 @@ impl File {
     /// `n_layer` layers and `n_vocab` tokens, whose embedding of the mask token
     /// is `mask_row`: refused when the drafter does not fit the model.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_drafter(
+    pub fn open_drafter<D: ares_gpu::GpuDevice>(
         &self,
         n_embd: usize,
         n_layer: usize,
         n_vocab: usize,
-        device: &ares_cuda::Device,
+        device: &D,
         ledger: &mut ares_core::Ledger,
         setup: DrafterSetup,
         mask_row: Vec<f32>,
-    ) -> Result<Drafter, ares_runtime::ModelError> {
+    ) -> Result<Drafter<D::Gpu>, ares_runtime::ModelError> {
         let invalid = |e: String| ares_runtime::ModelError::Invalid(e);
         self.config.fits(n_embd, n_layer, n_vocab).map_err(|e| invalid(e.to_string()))?;
         let w = self.weights().map_err(|e| invalid(e.to_string()))?;

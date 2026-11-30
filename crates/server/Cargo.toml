@@ -19,6 +19,9 @@ ares-api = { path = "../api" }
 ares-core = { path = "../core" }
 # Devices are chosen, opened and described here before the runtime gets them.
 ares-cuda.workspace = true
+# The devices of every other GPU, through the Vulkan backend, and the one surface over both.
+ares-gpu = { path = "../gpu" }
+ares-vulkan = { path = "../vulkan" }
 ares-gguf = { path = "../gguf" }
 # The grammar of the calls of tools, and the kinds of value a tool's schema
 # allows for an argument.

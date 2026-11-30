@@ -6,7 +6,8 @@
 //! is measured, capped or not, and the faster path runs; there is no option for
 //! another (issue #54).
 
-use ares_cuda::{ExpertChoice, ExpertShape, LayoutTable, PrefillChoice, PrefillPath};
+use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
+use ares_gpu::LayoutSummary;
 
 use super::join;
 
@@ -14,7 +15,7 @@ use super::join;
 pub(crate) fn products_line(
     full_rate: bool,
     paths: &[PrefillChoice],
-    tables: &[LayoutTable],
+    tables: &[LayoutSummary],
 ) -> String {
     let rate = if full_rate {
         "the tensor cores add f16 products into f32 at full rate"
@@ -57,7 +58,7 @@ fn path_text(choice: &PrefillChoice) -> String {
     format!("{name} ({} / {} / {})", ms(int8), ms(f16), ms(flushed))
 }
 
-fn table_text(table: &LayoutTable) -> String {
+fn table_text(table: &LayoutSummary) -> String {
     let rows = table.rows.iter().map(|bucket| {
         let up_to = match bucket.up_to_rows {
             u32::MAX => "above".to_owned(),
