@@ -505,7 +505,7 @@ waits for an expert that the host brings, also serves that in
 end of its step.
 **The 27B's steps of few rows run as CUDA graphs** (`blocks/graphs.rs`, 2026-11-29). A
 device runs the kernels of a graph with less time between them than kernels launched one by
-one: 1.0 to 1.3 us less a kernel on the RTX 3060, 0.5 to 0.65 on the RTX 4070, where a step of
+one: 0.95 to 1.27 us less a kernel on the RTX 3060, 0.52 to 0.65 on the RTX 4070, where a step of
 the 27B has about 1 300 kernels on a device ([`kernel-profile.md`](../experiments/kernel-profile.md),
 "Lever 6"). A step's kernels take other arguments at every step, so the part records its blocks
 into a graph at every step (recording runs nothing and costs the host about what launching
@@ -517,7 +517,18 @@ each card for the steps with drafts. The blocks are recorded in pieces of 1, 2, 
 so that the device starts on the first while the host records the next, in steps of up to 16
 rows (`GRAPH_ROWS`) on one device and under a tensor split whose merges push their rows;
 prompts, steps cut into groups and a part that keeps a profile launch kernel by kernel. The
-output is the launches' bit for bit (`qwen35_device`, the fingerprint on two cards).
+output is the launches' bit for bit: `qwen35_device` on one device, `qwen35_device_runtime` on
+every placement with two sequences at once, f16 and f32 merges and windows of 2 to 17 rows, and
+the 27B's fingerprint on two cards against `qwen35_run --launches` (`Options::graphs`, a tool of
+the tests). `/metrics` counts the pieces, those that needed an instance of their own and the
+instantiations that failed (`ares_graph_pieces_total` and the two after it). An instance takes
+memory of the driver's own pool, outside the plan's buffers and inside the headroom the server
+leaves every device for the driver (`VRAM_HEADROOM`, 256 MiB): 20 to 28 MiB a card at the
+production settings. An instantiation that fails drops the part's instances (the driver gives
+their memory to the next) and tries once more; when that fails too, the step ends with the
+error and the part launches kernel by kernel from then on. The recorded piece cannot be
+launched kernel by kernel instead: the tensor split's merges took their tokens when it was
+recorded.
 Making a new instance can wait until the device has run everything enqueued before it (when
 the driver grows its memory for graphs): harmless for the 27B, whose queued kernels need
 nothing from the host. Flash-Next's layers do (a missing expert is brought by the host while

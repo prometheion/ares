@@ -428,12 +428,15 @@ in 2.5 layers and 0.34 ms for the CPU in 4.1. The RTX 3060 alone reads the file 
 **Between two steps.** The store's end of a step ran `promote_hot` over every expert of every
 layer and sorted each layer's candidates and members whole: 0.49 to 0.65 ms of the 0.76 to 0.82
 ms the end of a step took, while both devices wait (load 7, a probe of the store). It walks the
-slots now and passes over the layers where nothing can change (`experts.md`, "Promotions"): the
-store's end of a step 0.13 to 0.31 ms. The steps' medians do not show it above their spread,
-which the misses make: two cards, main / the change, alternating (start loads 1.1 to 1.5),
-decode at 1 000 18.86, 18.30 / 18.47, 19.46 ms, its steps with misses from RAM or the CPU only
-15.44, 15.29 / 15.30, 15.23; windows of 8 rows 52.86, 55.09 / 66.51, 67.98 in one pair of rounds
-and 57.73 / 56.32 (59.72 with the split of the host's time alone) in the next.
+slots now and passes over the layers where nothing can change (`experts.md`, "Promotions").
+The store's end of a step, the old pairing (with the split of the host's time) and the new in
+turn, both cards, decode and windows of 4 and 8 rows (start loads 1.43 to 1.47): 0.515, 0.626,
+0.706 and 0.550, 0.590, 0.695 ms -> 0.147, 0.244, 0.243 and 0.156, 0.228, 0.241 ms. The steps'
+medians do not show it above their spread, which the misses make: two cards, main / the change,
+alternating (start loads 1.1 to 1.5), decode at 1 000 18.86, 18.30 / 18.47, 19.46 ms, its steps
+with misses from RAM or the CPU only 15.44, 15.29 / 15.30, 15.23; windows of 8 rows 52.86, 55.09
+/ 66.51, 67.98 in one pair of rounds, and old pairing / change / main 59.72 / 56.32 / 57.73 and
+58.34 / 55.45 / 57.16 in the two rounds after.
 
 **The 27B between two steps** (`qwen35_run --engine 1 --no-profile`, the production split, three
 requests of 300 tokens, start load 1.48): 41.0 tokens/s, a step 24.40 to 24.43 ms at the median,
@@ -450,7 +453,7 @@ graph (`examples/graph_probe.rs`, medians of 8, start load 1.49), ms:
 | RTX 3060 | 36.83 / 35.45 / 35.47 | 73.81 / 72.33 / 72.19 | 150.50 / 149.47 / 149.07 |
 | RTX 4070 | 20.81 / 20.13 / 20.14 | 36.15 / 35.44 / 35.32 | 73.09 / 72.14 / 72.24 |
 
-1.0 to 1.3 us less a kernel on the RTX 3060 (on PCIe 3.0 x4) and 0.5 to 0.65 on the RTX 4070, of
+0.95 to 1.27 us less a kernel on the RTX 3060 (on PCIe 3.0 x4) and 0.52 to 0.65 on the RTX 4070, of
 1 280 to 1 510 kernels a step. The host records a whole step in 0.39 to 0.51 ms, brings an
 instance up to date from it in 0.11 to 0.20 ms and makes a new one in 1.5 to 3.5 ms. An instance
 holds about 7 KiB of the device's memory a kernel (`graphmem`, 100 graphs of 25 to 1 300 kernel
@@ -483,15 +486,48 @@ each load: a load that chose others writes another text.) Loading 6.6 to 6.7 s (
 the MTP block's runs) either way, 19.3 to 36.9 s for the first load of the files. The output: the fingerprint of fixed steps (285 picks with
 their logits' bits, decode, windows, steps of 16 rows) on both cards is main's.
 
+**After the review (2026-11-30).** The bits: the 27B's fingerprint on two cards is the same for
+main, the graphs and the same build launching kernel by kernel (`qwen35_run --launches`), with
+the layouts fixed both ways (`device`: f63f638aa5da6942, `file`: f4dbe6e12c64a3c1); and
+`qwen35_device_runtime` holds the graphs to the launches' bits on one device, the tensor split
+(f16 and f32 merges, attention by 1:3) and the layer split, with two sequences at once and
+windows of 2 to 17 rows (78 pieces on each device, 9 to 26 of them instantiated). The layouts
+fixed (`--layouts device`), main and the graphs in turn (start loads 1.41 to 1.47), ms a step:
+decode at 1 000 24.79, 24.78 -> 23.90, 23.89; windows of 1 row 24.75, 24.78 -> 23.90, 23.89, of
+8 rows 30.13, 30.11 -> 29.32, 29.26, of 16 rows 39.73, 39.73 -> 38.81, 38.83 (the 41 to 43 ms
+before were the measured layouts of each load); VRAM 9 757 / 5 623 -> 9 777 / 5 643 MiB; loading
+5.6 s and unloading 0.13 to 0.20 s either way.
+
+The server at the production settings (`prod-ab/session.sh`'s command line: `--context 262144
+--parallel 2 --kv q5 --drafters mtp --ram 16G`; bench.py's decode, prompts of 2k to 98k cells
+and agent turns, then two requests at once), main and the graphs in turn (start loads 1.38 to
+1.85): the copies that accept every draft 248.8 to 251.0 -> 256.2 to 256.7 tokens/s, the decode
+after a prompt of 96 000 tokens 111.2, 111.8 -> 113.0, 113.2, the prompts' rates the same (1 181
+to 1 191, 1 010 to 1 013 and 717 to 719 tokens/s at 2k to 8k, 32k and 98k), two requests at once
+together German 108.0, 106.5 -> 109.7, 107.9, English 110.3, 108.3 -> 111.6, 112.0, code 136.3,
+135.2 -> 134.3, 138.2 tokens/s (the texts with drafts move with what was drafted). VRAM most
+held with the 98k prompt beside generation 11 489 / 10 127 -> 11 519 / 10 155 MiB (+30, +28).
+`/metrics`: 35 332 and 34 694 pieces as graphs, 289 and 308 of them instantiated (0.8 to 0.9 %),
+no instantiation failed. Up to the first answer of `/health` 19.6, 16.3 -> 21.2, 19.2 s; the
+stop, which writes the prompt cache to the SSD, 133.5, 122.1 -> 172.7, 99.2 s. Every unload of
+the graphs warned that 30 and 28 MiB did not come back: the driver keeps destroyed instances'
+memory in a pool of the context (`graphtrim.cu`: 310 MiB of 30 instances of 1 300 nodes stayed
+out after the destroy and after `cudaDeviceGraphMemTrim`), which goes when the context closes;
+the unload now reads NVML after the devices' handles have gone (a check: 1 276 pieces, 58
+instantiated, no warning, stopped in 300 ms). The pool also serves the next instance: with the
+card full (`graphoom.cu`, each card) the 62nd instance of 1 300 nodes failed out of memory, a new
+one was made after the others were destroyed, and the same kernels launched one by one ran.
+
 **Flash-Next's layers as graphs: not taken.** Each layer of a decode step recorded as a graph,
 the copies of the route record and the predictions enqueued behind its launch (the router's
 event recorded inside the graph, `Event::record_in_graph`): the logits were the launches' bit for
 bit on the made-up model on every placement, with misses uploaded and on the CPU. On the real
 IQ2_XS on both cards the reading of a context stood still: the host waited inside
-`cuGraphInstantiateWithFlags` while both cards spun. A bench (a kernel spinning on a flag the host
-sets after 5 s, graphs of 400 kernels kept alive): one instantiation in about twenty waited
-4 977 ms, until the kernel ended; 200 updates of an instance and instantiations of graphs whose
-instances were freed before never waited. Flash-Next's queued kernels wait for experts the host
+`cuGraphInstantiateWithFlags` while both cards spun. A bench (`instblock.cu`: a kernel spinning on a flag
+the host sets after 5 s, graphs of 400 kernels kept alive; 2026-11-30, each card): the 21st
+instantiation waited 5 021 ms (RTX 4070) and 4 980 ms (RTX 3060), until the kernel ended, the
+others 1.3 to 5.6 ms; 200 updates of one instance (0.3 to 2.4 ms) and instantiations of graphs
+whose instances were freed before (0.8 to 2.9 ms) never waited. Flash-Next's queued kernels wait for experts the host
 brings, so an instantiation inside a step can wait for ever; making it on a thread of its own
 while the host served the store did not end the wait. What would: instances made only where no
 kernel can wait for the host (between steps, or at load for every shape), or the driver's memory
@@ -502,4 +538,5 @@ end.
 cards, on the step's path through both, is not measured); the misses from the file, which 70 to
 83 % of its steps on two cards wait 5.9 ms for, and every step of the RTX 3060 alone. The 27B:
 the MTP chain's links and the sampler outside the pieces. The test machine (RTX 4060 Ti) was not
-measured: another agent's A/Bs held it until it switched off.
+measured: another agent's A/Bs held it until it switched off, and it was off (21:00 to 08:00)
+during the review's round.

@@ -1,8 +1,8 @@
 //! Pieces of a step launched as CUDA graphs.
 //!
 //! A device runs the kernels of a graph with less time between them than the same kernels
-//! launched one by one on a stream: 1.0 to 1.3 us less a kernel on the RTX 3060 and 0.5 to
-//! 0.65 on the RTX 4070, where a decode step of the 27B has about 1 300 kernels on a device
+//! launched one by one on a stream: 0.95 to 1.27 us less a kernel on the RTX 3060 and 0.52
+//! to 0.65 on the RTX 4070, where a decode step of the 27B has about 1 300 kernels on a device
 //! (`docs/dev/experiments/kernel-profile.md`, "Lever 6"). The arguments of a step's kernels
 //! change from step to step (positions, the tokens of the exchanges' flags), so a piece is
 //! recorded again at every step and the instance kept for its key takes the new arguments
