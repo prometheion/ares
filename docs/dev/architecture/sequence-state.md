@@ -128,16 +128,21 @@ one array per part, indexed by page number.
     the same prompt asked a second time, 6784 of its 6832 tokens cached,
     took 31.2 s against 30.3 s for the first ask: it replayed from the root.
     The host executor's test of the suite replayed 672 of 736 cached rows.)
-    With a level on SSD (`--cache`) the end state takes the place all the
-    same from an anchor at a page boundary whose copy has run, when a
-    buffer to the drive is spare for it (one that finds none within a
-    quarter of a second is not written, and the place would have kept it):
-    the anchor goes to the drive and comes back alone for a turn that parts
-    inside the reply (`Cache::want_state`), and a turn that sends the reply back whole,
-    as an agent's does after a tool call, resumes at the end (#90: once the
-    agent's second turn kept its anchor, the third replayed the 245 rows of
-    the reply, 10.3 s to the first token against 3.9 s). An anchor that is a
-    tail's state stays: the drive keeps a tail's page only with its state.
+    With a level on SSD (`--cache`) the anchor at a page boundary goes to
+    the drive ahead, staying in its place, once its copy has run
+    (`Cache::write_anchor_ahead`), and the end state takes the place from
+    it once the drive has it: the anchor comes back alone for a turn that
+    parts inside the reply (`Cache::want_state`), and a turn that sends the
+    reply back whole, as an agent's does after a tool call, resumes at the
+    end (#90: once the agent's second turn kept its anchor, the third
+    replayed the 245 rows of the reply, 10.3 s to the first token against
+    3.9 s). Until the drive has it the anchor stays, as without a drive: a
+    chat's next question comes at once, and when the end state took the
+    place from an anchor that went to the drive only as it left, the
+    question looked before the write was done and replayed every row from
+    the root (review 1 of #90: 6144 to 6406 rows, 26 to 35 s against main's
+    7 to 12). An anchor that is a tail's state stays: the drive keeps a
+    tail's page only with its state.
     A root keeps its mark when its page goes to RAM and comes back, is
     written to the drive when it leaves RAM (if its text is worth writing)
     or the index (whatever its text), and comes back from the drive as a

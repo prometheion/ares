@@ -242,11 +242,69 @@ Found:
   32.3 tokens/s against 20.8 to 27.9; first asks 12.3 to 17.2 against 13.0 to 18.5).
 
 The local RTX 3060 alone (`--devices 1`), swift IQ2_XS at `--ram 8G --cache`, two pairs (fix4,
-main, then main, fix4; under the quiet lock, load 1.43 and 1.48 at the pairs' starts, 7 to 9
-at the second sessions'): turns asked again 6.0-14.6 / 6.2-16.7 / 2.4-3.2 s with fix4 (0 rows
-replayed) against 26.4-26.6 / 24.3-25.9 / 11.5-12.4 s (512, 6131 and 135 to 178 rows); the
-first round 16.3-17.6 / 20.3-21.1 / 3.9-6.6 s against 16.4-17.6 / 20.3-21.3 / 4.2-4.5 s. With
-8 GiB of RAM the tier holds few experts, and the rows after the checkpoint (115 and 53) read
-8 to 13 GB of experts from the drive: a short step costs there what a long one does (see
-"Measurements owed" in `OPEN.md`). Decode 8.5 to 17.3 tokens/s against 8.8 to 15.6.
+main, then main, fix4) on 2026-11-29: half of these sessions started at a load of 7 to 9 (the
+script waited for the load once per pair), so they are replaced by the runs of review 1 below.
 
+### Review 1 (2026-11-30): a chat's next question, the 27B, every session quiet at its start
+
+The same RTX 3060 alone, swift IQ2_XS at `--ram 8G --cache` (a fresh directory per session), the
+bench with a new `chat` suite: three conversations of a 6300-token prompt (a source file and a
+question), 200 tokens of reply, then a new question. Two of them think, and the template drops
+the reasoning of the answered turn; in the third the client sends the reply back cut in half.
+Either way the next turn parts inside the reply and wants the anchor, which a turn after a tool
+call does not. Each session took the quiet lock for itself and started at a 1-minute load of
+1.31 to 1.49; the builds: main ae4c72b7, fix6 364148e4 (e44cfde0 with the store's reach and a
+spare buffer for the anchor), fix7 1896e461 (a prompt waits 250 ms for a checkpoint on its way
+to the drive), fix8 b7de8ea0 (the anchor is written ahead, and the end state takes its place
+only once the drive has it). fix8 has not run on the test machine yet (it is off from 21:00 to
+about 08:00): the table of the test machine above is fix4's. Times to the first token, with the
+rows replayed:
+
+| | main (3 sessions) | fix6 (1) | fix7 (2) | fix8 (2) |
+| --- | --- | --- | --- | --- |
+| Turn 1 / 2 / 3, first round | 16.6-16.8 / 20.3-21.0 / 4.0-4.2 s | 16.5 / 20.2 / 3.9 s | 16.5-19.3 / 20.3-20.7 / 3.9-4.1 s | 16.5-40.1 / 20.3-44.4 / 3.9-4.0 s |
+| Turn 1 asked again | 27.3-51.8 s (512 rows) | 11.4 s (0) | 5.9-6.0 s (0) | 5.9 s (0) |
+| Turn 2 asked again | 25.8-26.9 s (6133 rows) | 10.4 s (0) | 6.4 s (0) | 6.4 s (0) |
+| Turn 3 asked again | 11.1-11.4 s (133 rows) | 6.0 s (0) | 3.1-3.3 s (0) | 3.1 s (0) |
+| Chat, the next question (3 conversations) | 7.3-12.0 / 8.1-8.7 / 9.2-11.3 s | 29.7 / 26.4 / 27.0 s (6144-6406 rows) | 7.3-8.5 / 8.6-12.6 / 18.2-22.5 s | 7.2-11.5 / 8.7-9.9 / 19.3-23.1 s |
+| Chat, the third prompt (cold, 6300 tokens) | 22.4-22.8 s | 18.1 s | 22.4-42.1 s | 22.1-38.6 s |
+| Decode, first / second ask (tokens/s) | 3.9-13.1 / 14.9-17.1 | 4.7-12.9 / 15.2-17.7 | 7.3-12.5 / 11.2-16.5 | 5.7-13.0 / 10.2-16.9 |
+| Ready after / stop | 43.2-48.4 s / 1.0-1.5 s | 35.1 s / 1.0 s | 38.5-39.6 s / 1.0-9.0 s | 40.5-42.2 s / 1.6-9.0 s |
+| VRAM | 11703 MiB | the same | the same | the same |
+
+With the same prompts in every session (`--tag`, the chat suite alone; main 3 sessions, fix7 2,
+fix8 2) the next question took 7.4-12.4 / 7.8-25.8 / 6.9-7.3 s on main, 9.2-34.8 / 6.8-7.6 /
+7.0-7.3 s on fix7 (one session replayed 6272 rows: 34.8 s) and 7.7-9.5 / 7.8-8.8 / 7.7-11.8 s
+on fix8; the cold third prompt 21.9-22.1 s on main, 17.6-22.5 on fix7 and 30.2-38.3 on fix8.
+
+Found:
+
+- *A chat's next question replayed from the root* with e44cfde0's rule (fix6): the end state
+  took the place, the anchor went to the drive as it left, and the next question, which comes
+  at once, looked before the write was done. 26.4 to 29.7 s against main's 7.3 to 12.0. fix7
+  waited a quarter of a second for it, but a write of 112 MB takes about 1.5 s on this drive,
+  and one session in four replayed again. fix8 writes the anchor while the reply is computed
+  and leaves it in its place until the drive has it: no replay from the root in its sessions,
+  the next question within 1 to 2 s of main's (the anchor read back, 118 MB) but for the
+  late-session case below, the agent's turns asked again as with fix7.
+- *Slower late in a session, not yet explained.* The third conversation's next question,
+  after 18 requests, took 18.2 to 23.1 s in all four full sessions of fix7 and fix8 against 9.2
+  to 11.3 s in all three of main, with about the same rows to compute (0 replayed, 130 to 220
+  new); in the sessions of the chat suite alone, after 6 requests, it took 7.0 to 7.7 s on both.
+  The cold prompt before it took 30 to 42 s in 4 of 8 sessions of the branch against 21.9 to
+  22.8 s in all 6 of main, and one fix8 session took 40 and 44 s for the first round's turns 1
+  and 2 (main 17 and 20). The model and `--cache` lie on one Crucial P3 Plus (QLC, 94 % full, btrfs), where a write
+  of a checkpoint took about 1.5 s; the branch writes one or two checkpoints a request against
+  main's none or one, and in the slow windows the expert reads waited 150 to 590 ms at the
+  median against 2 to 3 ms otherwise. Main had such windows too (140 to 222 ms), and outliers of
+  its own (a turn asked again 51.8 s against 27.3, a next question 25.8 s against 8), so the
+  writes are a suspect, not a finding. In `OPEN.md`.
+- *The 27B* at the production settings (UD-Q4_K_S, two cards, `--ram 16G --cache --cache-size
+  48G`), fix7, main, main, fix7, then one session of fix8, load 1.02 to 1.49 at the starts:
+  every first token and decode is main's (agent turns 0.14 to 5.27 s, the chat's next question
+  0.11 to 0.20 s, decode 70 to 255 tokens/s), VRAM 11455 + 10093 MiB and ready after 19.4 to
+  21.4 s in all five. The drive was neither read nor written while the sessions ran: the 27B's
+  checkpoints stay in its places and RAM, and `Cache::want_state` never came up. The stop took
+  27.6, 32.6 and 58.1 s against main's 6.6 and 23.1: the drain wrote 3 to 5 more checkpoints
+  (2.8 to 3.1 GB against 2.4), the ones later requests left behind, which the drive keeps since
+  06806221, on a drive that writes them at about 75 MB/s.
