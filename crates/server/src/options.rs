@@ -818,6 +818,29 @@ pub const OPTIONS: &[Opt] = &[
          log holds neither",
     )
     .switch(None),
+    Opt::command(
+        "--self-check",
+        "<quick|full>",
+        "Check this machine instead of serving: its GPUs, CPU, RAM and drive, the kernels \
+         and the small model against the CPU on every device, and fixed benchmarks of the \
+         models found. Writes a JSON report and a summary for a hardware report; nothing is sent \
+         anywhere. quick takes a few minutes, full adds contexts of 32k tokens and repeats. \
+         Besides the two options below it takes only --ram, --vram, --devices, --log-format \
+         and --log-file (the log goes beside the report without one)",
+    )
+    .heading("The self-check, on the command line only."),
+    Opt::command(
+        "--self-check-models",
+        "<LIST>",
+        "Directories and model files the self-check looks in, separated by commas \
+         [default: the current directory]",
+    ),
+    Opt::command(
+        "--self-check-out",
+        "<FILE>",
+        "The JSON report of the self-check; the summary goes beside it with .md \
+         [default: ares-self-check-<date>-<time>.json]",
+    ),
 ];
 
 /// The option that is written `name` on the command line (`--context`,

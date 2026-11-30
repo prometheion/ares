@@ -189,6 +189,7 @@ dependencies = [
  "ares-gpu",
  "ares-grammar",
  "ares-model",
+ "ares-quant",
  "ares-runtime",
  "ares-sampler",
  "ares-state",

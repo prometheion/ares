@@ -1,11 +1,13 @@
 # Options
 
-`ares --help` prints the same list. There are three ways to start the server:
+`ares --help` prints the same list. There are three ways to start the server, and
+one to check the machine instead:
 
 ```sh
 ares --model <PATH> [OPTIONS]          # one model
 ares --models-preset <FILE> [OPTIONS]  # several models from a preset file
 ares --config <FILE> [OPTIONS]         # options from a file (which names the model)
+ares --self-check <quick|full> [...]   # check the machine instead (see self-check.md)
 ```
 
 How an option is written:
@@ -197,9 +199,22 @@ All three are server options.
 
 The log level is the `RUST_LOG` environment variable (default `info`).
 
+## The self-check
+
+`ares --self-check <quick|full>` checks the machine instead of serving and
+writes a report ([self-check.md](self-check.md)). These three options are for
+the command line only.
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
+| `--self-check-models <LIST>` | Directories and model files to find the models in, separated by commas. Only with `--self-check`. | the current directory |
+| `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
+
 ## The environment
 
-Every option except `--config`, `--help` and `--version` is also an environment variable:
+Every option except `--config`, `--help`, `--version` and the three of the
+self-check is also an environment variable:
 `ARES_`, then the option's name without its leading dashes, with every dash
 turned into an underscore, in capitals.
 
@@ -230,7 +245,8 @@ reader as the preset file, without sections.
 | an empty line | nothing |
 
 - A key stands once, except `chat-var`.
-- Server options and `models-preset` may stand here; `config`, `help` and `version` may not.
+- Server options and `models-preset` may stand here; `config`, `help`, `version` and the
+  options of the self-check may not.
 - `[section]` lines are an error: several models go in a preset file.
 - An unknown key or a wrong value is an error that names the file and the line.
 - Paths are taken as written: `~` is not expanded, and a relative path starts at
