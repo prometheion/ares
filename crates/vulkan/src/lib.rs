@@ -97,6 +97,7 @@ mod module;
 mod prefill;
 mod sampler;
 mod stream;
+mod testing;
 mod timeline;
 mod transfer;
 mod weights;
@@ -112,6 +113,7 @@ pub use device::{
 };
 pub use error::{Error, Result};
 pub use host::{HostRegistration, PinnedBuffer};
+pub use instance::{require_subgroup_size, without_cooperative_matrices};
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
 };
@@ -128,4 +130,5 @@ pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
 pub use stream::{DEFAULT_BATCH, Event, MAX_IN_FLIGHT, Stream};
+pub use testing::test_devices;
 pub use timeline::SharedTimeline;

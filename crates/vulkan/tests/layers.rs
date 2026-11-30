@@ -27,7 +27,7 @@ use ares_quant::act;
 use ares_vulkan::{
     ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels,
     LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams, Segment, StepRecord,
-    Stream, Wire, device_count, partial_wire_bytes,
+    Stream, Wire, partial_wire_bytes, test_devices,
 };
 
 /// The devices every test shares, opened once and never closed: the process leaves through
@@ -68,10 +68,12 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
             return None;
         }
-        let count = device_count().expect("the Vulkan loader");
-        assert!(count > 0, "ARES_TEST_VULKAN is set but the loader reports no device");
+        // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
+        // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
+        let ordinals = test_devices().expect("the Vulkan loader");
+        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
         let opened: Vec<Device> =
-            (0..count).map(|i| Device::open(i).expect("open device")).collect();
+            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })

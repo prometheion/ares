@@ -126,12 +126,26 @@ impl Module {
             .collect();
         let data: Vec<u8> = constants.iter().flat_map(|(_, value)| value.to_le_bytes()).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let device = &self.0.device;
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(self.0.raw)
             .name(&c_name)
             .specialization_info(&specialization);
-        let device = &self.0.device;
+        // The subgroup width the device's pipelines require, when it is not its default
+        // (`Physical::required_subgroup`). With 32, every subgroup of a workgroup is asked to
+        // be full where the device can promise it: every kernel's workgroup is a whole
+        // multiple of 32 invocations (some are exactly 32, so a wider width a test forces
+        // cannot ask for that).
+        let physical = device.physical();
+        let mut width = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(physical.required_subgroup.unwrap_or(0));
+        if let Some(lanes) = physical.required_subgroup {
+            stage = stage.push_next(&mut width);
+            if physical.full_subgroups && lanes == 32 {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+        }
         let mut info =
             vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.0.device.0.layout);
         if device.0.pipeline_stats.is_some() {

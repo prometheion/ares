@@ -23,12 +23,12 @@
 #![allow(clippy::undocumented_unsafe_blocks, clippy::redundant_closure)]
 
 use ares_core::GgmlType;
+use ares_quant::act;
 use ares_vulkan::{
     AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
-    Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord,
-    Stream, devices,
+    Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment,
+    StateFormat, StepDims, StepRecord, Stream, devices,
 };
-use ares_quant::act;
 
 const D: u32 = 5120;
 const FF: u32 = 17408;

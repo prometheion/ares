@@ -26,7 +26,7 @@ use ares_quant::kvhead::OUTPUT_TOLERANCE;
 use ares_quant::{KvFormat, KvHead, KvPolicy, encode_row, encode_tile};
 use ares_vulkan::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    PlanConfig, Planner, Stream, device_count,
+    PlanConfig, Planner, Stream, test_devices,
 };
 
 const TILE: usize = 128;
@@ -65,10 +65,12 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
             return None;
         }
-        let count = device_count().expect("the Vulkan loader");
-        assert!(count > 0, "ARES_TEST_VULKAN is set but the loader reports no device");
+        // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
+        // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
+        let ordinals = test_devices().expect("the Vulkan loader");
+        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
         let opened: Vec<Device> =
-            (0..count).map(|i| Device::open(i).expect("open device")).collect();
+            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })

@@ -22,7 +22,7 @@ use ares_core::GgmlType;
 use ares_vulkan::{
     Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
     HostRegistration, Kernels, MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream,
-    Wait, device_count, devices,
+    Wait, device_count, devices, test_devices,
 };
 
 struct Gpu {
@@ -39,10 +39,13 @@ fn gpus() -> Option<&'static [Gpu]> {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
             return None;
         }
-        let count = device_count().expect("the Vulkan loader");
-        assert!(count > 0, "ARES_TEST_VULKAN is set but the loader reports no device");
+        // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
+        // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
+        let ordinals = test_devices().expect("the Vulkan loader");
+        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
         Some(
-            (0..count)
+            ordinals
+                .into_iter()
                 .map(|i| {
                     let device = Device::open(i).expect("open device");
                     let kernels = Kernels::load(&device).expect("load kernels");
@@ -60,7 +63,9 @@ fn gpus() -> Option<&'static [Gpu]> {
 /// on a device that no other test thread uses. A logical device costs next to
 /// nothing, unlike a CUDA context, so tests can simply open their own.
 fn isolated() -> Vec<Gpu> {
-    (0..device_count().unwrap())
+    test_devices()
+        .unwrap()
+        .into_iter()
         .map(|i| {
             let device = Device::open(i).expect("open device");
             let kernels = Kernels::load(&device).expect("load kernels");

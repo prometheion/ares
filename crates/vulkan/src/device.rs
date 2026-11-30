@@ -324,6 +324,22 @@ impl Device {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             features = features.push_next(&mut coop_features);
         }
+        // A subgroup width of the engine's own for every pipeline, where the device's default
+        // is not the one the kernels are written for (`Physical::required_subgroup`). The
+        // extension is listed only by a device older than Vulkan 1.3, where it is not core.
+        let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+            .subgroup_size_control(true)
+            .compute_full_subgroups(physical.full_subgroups);
+        if physical.required_subgroup.is_some() {
+            if physical
+                .extensions
+                .iter()
+                .any(|e| e.as_str() == ash::ext::subgroup_size_control::NAME.to_str().unwrap_or(""))
+            {
+                extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
+            }
+            features = features.push_next(&mut size_features);
+        }
         // The compiler's statistics of a pipeline (registers, instructions), when asked
         // for with `ARES_VK_PIPELINE_STATS` and the driver has them.
         let mut executable_features =

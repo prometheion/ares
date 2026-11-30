@@ -14,6 +14,18 @@ GPU that CUDA 13 does not run on.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.
+- The kernels are written for subgroups of 32 invocations or a multiple of
+  it (the tile kernels for exactly 32). Where a device's own width is another
+  one and it can run 32 by request (`VK_EXT_subgroup_size_control`, core in
+  Vulkan 1.3: Intel's 8 or 16, AMD's 64 on some drivers), every pipeline
+  requires 32, and the device runs the shapes that are tested on NVIDIA; a
+  device that cannot is refused for the kernels that need 32, by name. The
+  test binaries take switches (`ares_vulkan::test_devices`):
+  `ARES_TEST_VULKAN_SUBGROUP=<n>` requires another width where the device can
+  run it (16 and 64 are skipped on NVIDIA, whose only width is 32),
+  `ARES_TEST_VULKAN_PLAIN=1` hides the cooperative matrices so that the paths
+  of a device without them run, and `ARES_TEST_VULKAN_DEVICE=<name>` picks a
+  device by name (lavapipe: `llvmpipe`).
 - Page-locked host memory takes CUDA's calls (`PinnedBuffer`,
   `HostRegistration`, `copy_from_host` and `copy_to_host` with any pointer
   into such memory): a range is imported into every device that is open when

@@ -25,8 +25,8 @@ use ares_sampler::{
     SampleParams, SamplePick, SampleRow, Stage, TokenMask, sample_reference,
 };
 use ares_vulkan::{
-    Args, Device, DeviceBuffer, DevicePtr, Module, SampleBatch, SamplePlan, SamplerKernels,
-    Stream, device_count,
+    Args, Device, DeviceBuffer, DevicePtr, Module, SampleBatch, SamplePlan, SamplerKernels, Stream,
+    test_devices,
 };
 
 /// Ends the process at once when it exits, with the status it exits with: no exit handler of
@@ -59,10 +59,12 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
             return None;
         }
-        let count = device_count().expect("the Vulkan loader");
-        assert!(count > 0, "ARES_TEST_VULKAN is set but the loader reports no device");
+        // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
+        // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
+        let ordinals = test_devices().expect("the Vulkan loader");
+        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
         let opened: Vec<Device> =
-            (0..count).map(|i| Device::open(i).expect("open device")).collect();
+            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })
