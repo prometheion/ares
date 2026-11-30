@@ -61,9 +61,9 @@ pub use dflash::{
 pub use driver::{LIBRARY_ENV, driver_version};
 pub use error::{Error, Result};
 pub use experts::{
-    EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertKernels, ExpertRowKernels, ExpertShape, HostShare,
-    NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights, ROWS_TILES, RouteGroup,
-    RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
+    EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,
+    ExpertShape, HostShare, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
+    ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
 };
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, Kernels, LayoutKernel, LayoutRows, LayoutTable,

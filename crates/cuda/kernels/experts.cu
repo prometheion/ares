@@ -15,8 +15,13 @@
 #include "expert_down_q2.cuh"
 #include "expert_predict.cuh"
 
-// The router's logits: its matrix is F32 and multiplies the rows exactly.
-ARES_MMVF_KERNEL(ares_expert_logits, AresF32)
+// The router's logits: its matrix is F32 and multiplies the rows exactly. A warp takes one
+// expert, ARES_ROUTER_WARPS of them a block (ares_mmvf sums a row the same way whatever its
+// warp takes and its block holds, so the logits have the same bits in any such shape).
+extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert_logits(
+    const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    ares_mmvf<AresF32, ARES_ROUTER_WARPS, 1>(w, aq, y, n_in, n_out, n_batch);
+}
 
 // Gate and up, and down, for every weight type: an expert's matrices may be stored in any
 // of them (a row must be whole blocks of the type). The Rust side (src/experts.rs) makes
@@ -77,3 +82,31 @@ ARES_EXPERT_DOWN_FIELDS_KERNEL(ares_expert_down_fields_q2_0_r4, 4, 2)
 
 ARES_EXPERT_WHOLE_TYPE(iq2_xxs, EngIQ2XXS)
 ARES_EXPERT_WHOLE_TYPE(iq1_m, EngIQ1M)
+
+// Gate and up in the plain form's second shape (expert_ffn.cuh), for the types of the Flash-Next
+// files whose gate and up take the plain form: which shape runs for each number of rows is
+// measured on the device (ExpertKernels::measure in src/experts.rs, GATE_UP_SHAPED).
+#define ARES_EXPERT_W4_TYPE(SUFFIX, T, MIN_BLOCKS_2)                                         \
+    ARES_EXPERT_GATE_UP_W4_KERNEL(ares_expert_gate_up_w4_##SUFFIX, T, ARES_MAX_BATCH, 1)         \
+    ARES_EXPERT_GATE_UP_W4_KERNEL(ares_expert_gate_up_w4_##SUFFIX##_r1, T, 1, 8)                \
+    ARES_EXPERT_GATE_UP_W4_KERNEL(ares_expert_gate_up_w4_##SUFFIX##_r2, T, 2, MIN_BLOCKS_2)     \
+    ARES_EXPERT_GATE_UP_W4_KERNEL(ares_expert_gate_up_w4_##SUFFIX##_r4, T, 4, 1)
+
+// At one row each fits 64 registers; at two IQ2_S does, Q4_K and Q5_K spill (ptxas, sm_86).
+// Bounded so, gate and up of IQ2_S at one row took 38.7 us on the RTX 4060 Ti against 42.5
+// unbounded and 42.6 in the first shape (the micro bench, random weights).
+ARES_EXPERT_W4_TYPE(iq2_s, EngIQ2S, 8)
+ARES_EXPERT_W4_TYPE(q4_K, EngQ4K, 1)
+ARES_EXPERT_W4_TYPE(q5_K, EngQ5K, 1)
+
+// Down in rows (expert_ffn.cuh, ares_expert_down_rows: 4 output rows a warp, 2 warps a block) for
+// the down types of the UD files with blocks of 32 values; whether it runs in place of the
+// template's kernel is measured on the device (DOWN_IN_ROWS in src/experts.rs).
+#define ARES_EXPERT_ROWS_TYPE(SUFFIX, T)                                                        \
+    ARES_EXPERT_DOWN_ROWS_KERNEL(ares_expert_down_rows_##SUFFIX, T, ARES_MAX_BATCH, 4, 2)       \
+    ARES_EXPERT_DOWN_ROWS_KERNEL(ares_expert_down_rows_##SUFFIX##_r1, T, 1, 4, 2)               \
+    ARES_EXPERT_DOWN_ROWS_KERNEL(ares_expert_down_rows_##SUFFIX##_r2, T, 2, 4, 2)               \
+    ARES_EXPERT_DOWN_ROWS_KERNEL(ares_expert_down_rows_##SUFFIX##_r4, T, 4, 4, 2)
+
+ARES_EXPERT_ROWS_TYPE(q5_1, EngQ51)
+ARES_EXPERT_ROWS_TYPE(q8_0, EngQ80)
