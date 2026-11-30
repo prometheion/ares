@@ -734,8 +734,9 @@ Image input (F11) is built, pieces 0 to 8 (2026-11-15 to 2026-11-22; [`dev/histo
 is left of it to speed up is in "Store of levers".
 - [ ] Fetching remote image URLs (backlog; refused with a 400 today).
 - [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
-      `docs/user/api.md`, "Documents"). Open: PDF, which waits for the owner's choice of a parser (a PDF is refused by
-      name until then); video stays backlog.
+      `docs/user/api.md`, "Documents"). Open: PDF, which is the next piece (the owner chose a crate on 2026-11-29: `lopdf`, MIT, or another
+      MIT/Apache-2.0 one, no hand-written extractor; scanned PDFs without a text layer stay out of scope; a PDF is
+      refused by its media type or first bytes until then); video stays backlog.
 - [ ] llama.cpp's web UI (#61, 2026-11-29): every route it calls was read at `f6d944f6d`
       (`docs/dev/studies/llama-webui-routes.md`) and the missing ones are built (`/slots`, `/tools`, the stream replay
       behind `X-Conversation-Id`, `n_predict: 0`, `typ_p` read as `typical_p`, the members of `/props`). Open: the page

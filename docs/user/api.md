@@ -315,8 +315,8 @@ A blank line stands between the block and the text before and after it. It works
 What is read is text: a media type of `text/...`, or of a format that is text (JSON, XML, YAML, TOML,
 JavaScript, SQL and their `+json`, `+xml` and `+yaml` forms), or `application/octet-stream` or none when
 the bytes are UTF-8 without a zero byte. A byte order mark is dropped. Refused with a 400 that names the
-part: a **PDF** (by its media type, its name or its first bytes: it waits for a parser, so send the text of
-the document), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
+part: a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the
+text of the document; text that carries a `.pdf` name is read as text), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
 document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id (`file_id`),
 and a data URL that is not base64. The size is the body's (64 MiB) and the context's.
 
@@ -428,9 +428,11 @@ page calls, and what Ares answers, is in
   answers `[{"conversation_id", "is_done", "total_bytes", "started_at", "completed_at"}]` for those
   conversations only, so that the streams of others cannot be listed. `DELETE /v1/stream?conv_id=<id>` is
   the stop: the generation ends and the stream is dropped (204, also for an id that has none). A stream
-  holds its newest 4 MiB, and a request for an older byte is a 400; a stream is kept for 300 seconds after it
-  ended; a new request of the same id ends the old stream; the server keeps at most 256 streams, and one
-  more, when all are running, streams as it would without the header. A request that fails leaves no stream.
+  holds its newest 4 MiB, and all streams together at most 64 MiB of ordinary host memory (outside `--ram`;
+  a stream that would go over drops its own oldest bytes), and a request for a byte that is gone is a 400; a
+  stream is kept for 300 seconds after it ended; a new request of the same id ends the old stream once it has
+  a stream of its own; the server keeps at most 256 streams, and one more, when all are running, streams as
+  it would without the header. A request that fails leaves no stream, and the old one goes on.
   Without the header a stream ends with its connection, as it always did.
 - **A prompt-only request.** `n_predict: 0` (chat and completions, not streamed, one completion) reads the
   prompt into the prompt cache and writes nothing: no content, `completion_tokens` 0,

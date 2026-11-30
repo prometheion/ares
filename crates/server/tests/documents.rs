@@ -1,6 +1,7 @@
 //! Text documents as input on the three routes: the text goes into the
 //! message where the part that carries it stands, as a block with the file's
-//! name before it and a line that ends it; what is not text is refused by name.
+//! name before it and a line that ends it; what is not text is refused by its type or its bytes, and the file name
+//! decides nothing.
 
 mod common;
 
@@ -113,6 +114,22 @@ async fn a_document_block_of_the_messages_route_is_read_in_its_three_forms() {
 }
 
 #[tokio::test]
+async fn a_text_that_carries_the_name_of_a_pdf_is_read_as_text() {
+    // A client that took the text out of `paper.pdf` itself sends it under
+    // that name: the data is text, so it is read.
+    let body = json!({"model": "mock", "max_tokens": 16, "messages": [{"role": "user", "content": [
+        {"type": "document", "title": "paper.pdf",
+         "source": {"type": "text", "media_type": "text/plain", "data": "extracted\n"}}]}]});
+    let request = received(MESSAGES, &body.to_string()).await;
+    assert_eq!(prompt_of(&request), "--- File: paper.pdf ---\nextracted\n--- End of file ---");
+    let chat = json!({"model": "mock", "messages": [{"role": "user", "content": [
+        {"type": "file", "file": {"filename": "Report.PDF",
+         "file_data": data_url("text/plain", b"extracted")}}]}]});
+    let request = received(CHAT, &chat.to_string()).await;
+    assert_eq!(prompt_of(&request), "--- File: Report.PDF ---\nextracted\n--- End of file ---");
+}
+
+#[tokio::test]
 async fn an_input_file_part_of_the_responses_route_is_read() {
     let body = json!({"model": "mock", "input": [{"role": "user", "content": [
         {"type": "input_text", "text": "Summarize:"},
@@ -134,7 +151,7 @@ async fn refusal(path: &str, body: Value) -> (StatusCode, String, String) {
 }
 
 #[tokio::test]
-async fn what_is_not_text_is_refused_by_name_on_every_route() {
+async fn what_is_not_text_is_refused_by_its_type_or_bytes_on_every_route() {
     let pdf = data_url("application/pdf", b"%PDF-1.7 ...");
     let chat = |file: Value| {
         json!({"model": "mock", "messages": [{"role": "user", "content": [
@@ -144,8 +161,9 @@ async fn what_is_not_text_is_refused_by_name_on_every_route() {
     let (status, param, message) = refusal(CHAT, chat(json!({"file_data": pdf}))).await;
     assert_eq!((status, param.as_str()), (StatusCode::BAD_REQUEST, "messages[0].content[1].file"));
     assert!(message.contains("PDF is not read yet"), "{message}");
-    let named = json!({"filename": "report.pdf", "file_data": data_url("text/plain", b"x")});
-    assert!(refusal(CHAT, chat(named)).await.2.contains("PDF"));
+    // The first bytes say it is a PDF whatever the type says.
+    let sniffed = json!({"file_data": data_url("application/octet-stream", b"%PDF-1.4 ...")});
+    assert!(refusal(CHAT, chat(sniffed)).await.2.contains("PDF"));
     // Files that are kept by the server, and what is no file.
     let (_, param, message) = refusal(CHAT, chat(json!({"file_id": "file-1"}))).await;
     assert_eq!(param, "messages[0].content[1].file.file_id");

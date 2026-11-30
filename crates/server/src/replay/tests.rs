@@ -175,7 +175,7 @@ async fn text_of(response: Response) -> String {
 async fn a_kept_stream_reaches_its_client_and_can_be_read_again_from_a_byte() {
     let streams = Arc::new(Streams::default());
     let session = streams.create("conv").unwrap();
-    let keeping = Keeping::new(streams.clone(), session.clone());
+    let keeping = Keeping::new(streams.clone(), session.clone(), None);
     let sent =
         vec![b"data: one\n\n".to_vec(), b"data: two\n\n".to_vec(), b"data: [DONE]\n\n".to_vec()];
     let response = keeping.keep(events(sent, Some(Duration::from_millis(5))));
@@ -195,7 +195,7 @@ async fn a_kept_stream_reaches_its_client_and_can_be_read_again_from_a_byte() {
 async fn a_stream_goes_on_when_its_client_is_gone_and_a_stop_ends_it() {
     let streams = Arc::new(Streams::default());
     let session = streams.create("conv").unwrap();
-    let keeping = Keeping::new(streams.clone(), session.clone());
+    let keeping = Keeping::new(streams.clone(), session.clone(), None);
     let chunks: Vec<Vec<u8>> = (0..6).map(|n| format!("data: {n}\n\n").into_bytes()).collect();
     let response = keeping.keep(events(chunks, Some(Duration::from_millis(30))));
     // The client reads a first chunk and goes away.
@@ -212,7 +212,7 @@ async fn a_stream_goes_on_when_its_client_is_gone_and_a_stop_ends_it() {
 
     // A stop ends a stream that is still running, and its client's body.
     let session = streams.create("running").unwrap();
-    let keeping = Keeping::new(streams.clone(), session.clone());
+    let keeping = Keeping::new(streams.clone(), session.clone(), None);
     let chunks: Vec<Vec<u8>> = (0..200).map(|n| format!("data: {n}\n\n").into_bytes()).collect();
     let response = keeping.keep(events(chunks, Some(Duration::from_millis(20))));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -228,7 +228,7 @@ async fn a_stream_goes_on_when_its_client_is_gone_and_a_stop_ends_it() {
 async fn an_error_is_no_stream_and_leaves_no_session() {
     let streams = Arc::new(Streams::default());
     let session = streams.create("conv").unwrap();
-    let keeping = Keeping::new(streams.clone(), session);
+    let keeping = Keeping::new(streams.clone(), session, None);
     let refused = HttpResponse::builder()
         .status(StatusCode::BAD_REQUEST)
         .header(header::CONTENT_TYPE, "application/json")
@@ -238,4 +238,86 @@ async fn an_error_is_no_stream_and_leaves_no_session() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text_of(response).await, "{\"error\":{}}");
     assert!(streams.get("conv").is_none());
+}
+
+#[test]
+fn a_request_that_fails_gives_the_old_stream_back_and_one_that_streams_ends_it() {
+    let streams = Arc::new(Streams::default());
+    let (old, _) = streams.begin("conv").unwrap();
+    old.append(b"data: old\n\n");
+    // A second request of the conversation starts, then fails (an unknown
+    // model, a full queue): the old stream was never touched.
+    let (new, previous) = streams.begin("conv").unwrap();
+    assert!(Arc::ptr_eq(previous.as_ref().unwrap(), &old));
+    assert!(!old.cancelled.load(Ordering::Acquire));
+    Keeping::new(streams.clone(), new.clone(), previous).abandon();
+    assert!(!old.cancelled.load(Ordering::Acquire));
+    assert_eq!(old.read(0), Read::Bytes(b"data: old\n\n".to_vec()));
+    assert_eq!(new.read(0), Read::End);
+    assert!(Arc::ptr_eq(&streams.get("conv").unwrap(), &old));
+
+    // A stream that ended is given back too: it is kept its 300 seconds.
+    old.finish();
+    let (new, previous) = streams.begin("conv").unwrap();
+    Keeping::new(streams.clone(), new, previous).abandon();
+    assert!(Arc::ptr_eq(&streams.get("conv").unwrap(), &old));
+
+    // A third request that took the place meanwhile keeps it.
+    let streams = Arc::new(Streams::default());
+    let (first, _) = streams.begin("c").unwrap();
+    let (second, previous) = streams.begin("c").unwrap();
+    let (third, previous_of_third) = streams.begin("c").unwrap();
+    Keeping::new(streams.clone(), second, previous).abandon();
+    assert!(Arc::ptr_eq(&streams.get("c").unwrap(), &third));
+    assert!(first.cancelled.load(Ordering::Acquire), "nobody can reach it by its id any more");
+    drop(previous_of_third);
+}
+
+#[tokio::test]
+async fn the_old_stream_ends_when_the_new_request_has_a_stream() {
+    let streams = Arc::new(Streams::default());
+    let (old, _) = streams.begin("conv").unwrap();
+    let (new, previous) = streams.begin("conv").unwrap();
+    let keeping = Keeping::new(streams.clone(), new.clone(), previous);
+    // An answer that is not a stream is no stream: the old one stays.
+    let error = HttpResponse::builder().status(503).body(Body::empty()).unwrap();
+    let kept = keeping.keep(error);
+    assert_eq!(kept.status(), 503);
+    assert!(!old.cancelled.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&streams.get("conv").unwrap(), &old));
+
+    let (new, previous) = streams.begin("conv").unwrap();
+    let keeping = Keeping::new(streams.clone(), new.clone(), previous);
+    let response = keeping.keep(events(vec![b"data: new\n\n".to_vec()], None));
+    assert_eq!(text_of(response).await, "data: new\n\n");
+    assert!(old.cancelled.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&streams.get("conv").unwrap(), &new));
+}
+
+#[test]
+fn all_sessions_together_hold_no_more_than_their_total() {
+    let streams = Streams::with_total(100);
+    let (a, _) = streams.begin_with("a", 80, 10).unwrap();
+    let (b, _) = streams.begin_with("b", 80, 10).unwrap();
+    a.append(&[1; 60]);
+    assert_eq!(a.held_bytes(), 60);
+    // b would take the whole over 100: it keeps what fits and says what it lost.
+    b.append(&[2; 70]);
+    assert_eq!(b.held_bytes(), 40);
+    assert_eq!(b.dropped(), 30);
+    assert_eq!(b.read(0), Read::Lost);
+    assert_eq!(a.held_bytes(), 60);
+    assert!(streams.budget.held.load(Ordering::Acquire) <= 100);
+    // The memory comes back when a session is gone.
+    let held = |streams: &Streams| streams.budget.held.load(Ordering::Acquire);
+    assert_eq!(held(&streams), 100);
+    drop(streams.map().remove("a"));
+    drop(a);
+    assert_eq!(held(&streams), 40);
+    // A session at the ring's cap gives back what its ring dropped.
+    let (c, _) = streams.begin_with("c", 10, 10).unwrap();
+    c.append(&[3; 8]);
+    c.append(&[3; 8]);
+    assert_eq!(c.held_bytes(), 10);
+    assert_eq!(held(&streams), 50);
 }

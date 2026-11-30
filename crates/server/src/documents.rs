@@ -20,8 +20,11 @@
 //! it attaches (`--- File: name ---`), and so that a model can tell where a
 //! document ends.
 //!
-//! A PDF is refused by name: its text has to be taken out of it by a parser,
-//! which is not chosen yet, and what the client can do now is send the text.
+//! A PDF is refused by its media type or its first bytes, never by the name
+//! it is given (a client may send the text it took out of `paper.pdf` under
+//! that name): its text has to be taken out of it, which is the next piece
+//! of this (a PDF crate, #40), and what the client can do until then is send
+//! the text.
 //! A document at a URL or by a file id is refused as an image is: the server
 //! fetches nothing and keeps no files.
 
@@ -79,15 +82,15 @@ pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document,
         }
         None => (String::new(), data),
     };
-    refuse_pdf(&refuse, name, &media, None)?;
+    refuse_pdf(&refuse, &media, None)?;
     if !media.is_empty() && !is_text(&media) && media != "application/octet-stream" {
         return Err(refuse(format!(
-            "a document of the type '{media}' is not read: only text is (a PDF waits for a parser)"
+            "a document of the type '{media}' is not read: only text is (a PDF is not read yet)"
         )));
     }
     let bytes = crate::base64::decode_lenient(encoded)
         .ok_or_else(|| refuse("the base64 of the document does not decode".into()))?;
-    refuse_pdf(&refuse, name, &media, Some(&bytes))?;
+    refuse_pdf(&refuse, &media, Some(&bytes))?;
     if bytes.contains(&0) {
         return Err(refuse("the document is not text (it has zero bytes)".into()));
     }
@@ -98,19 +101,18 @@ pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document,
     Ok(Document { name: name.map(clean_name).filter(|name| !name.is_empty()), text })
 }
 
-/// A PDF, by its media type, its name or its first bytes.
+/// A PDF, by its media type or its first bytes. The name is not looked at: it
+/// says what the client called the file, not what the data is.
 fn refuse_pdf(
     refuse: &dyn Fn(String) -> ApiError,
-    name: Option<&str>,
     media: &str,
     bytes: Option<&[u8]>,
 ) -> Result<(), ApiError> {
-    let by_name = name.is_some_and(|name| name.to_ascii_lowercase().ends_with(".pdf"));
     let by_bytes = bytes.is_some_and(|bytes| bytes.starts_with(b"%PDF-"));
-    if media == "application/pdf" || by_name || by_bytes {
+    if media == "application/pdf" || by_bytes {
         return Err(refuse(
-            "a PDF is not read yet: the text has to be taken out of it by a parser, which this \
-             server does not have; send the text of the document"
+            "a PDF is not read yet (taking the text out of a PDF is not built); send the text of \
+             the document"
                 .into(),
         ));
     }
@@ -227,11 +229,13 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_text_is_refused_by_name() {
+    fn what_is_not_text_is_refused_by_its_type_or_its_bytes() {
         let pdf = refused(None, &data("application/pdf", b"%PDF-1.7"));
         assert!(pdf.contains("PDF is not read yet"), "{pdf}");
-        // By its name, and by its first bytes under another type.
-        assert!(refused(Some("Report.PDF"), &data("text/plain", b"x")).contains("PDF"));
+        // By its first bytes under another type; the name does not decide: text
+        // that a client took out of a PDF may carry the PDF's name.
+        let text = read("at", Some("Report.PDF"), &data("text/plain", b"extracted")).unwrap();
+        assert_eq!(text, Document { name: Some("Report.PDF".into()), text: "extracted".into() });
         assert!(refused(None, &data("application/octet-stream", b"%PDF-1.4 ...")).contains("PDF"));
         assert!(refused(None, &data("image/png", b"x")).contains("'image/png' is not read"));
         assert!(refused(None, &data("application/zip", b"PK")).contains("application/zip"));

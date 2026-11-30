@@ -30,9 +30,16 @@
 //!   llama.cpp's lets it run to its end, unread.
 //! - A request the server cannot keep a session for (the limit of sessions,
 //!   all of them still streaming) streams as it would without the header.
+//! - The old stream of a conversation ends when its new request has a stream,
+//!   not when it starts: a request that fails (an unknown model, a full
+//!   queue) leaves the stream that was running where it was.
+//! - The bytes the sessions hold are bounded in all ([`TOTAL_BYTES`]), not
+//!   only by session: when they would go over, the session that grows drops its
+//!   oldest bytes (a client that asks for one of them gets the 400 for a byte
+//!   that is gone, and restarts).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +61,9 @@ pub(crate) const CONVERSATION_HEADER: &str = "x-conversation-id";
 pub(crate) const SESSION_KEPT: Duration = Duration::from_secs(300);
 /// The most bytes of a stream that a session holds.
 pub(crate) const SESSION_BYTES: usize = 4 << 20;
+/// The most bytes that all sessions hold together (ordinary host memory, not
+/// part of `--ram`); a session that would go over it drops its own oldest bytes.
+pub(crate) const TOTAL_BYTES: usize = 64 << 20;
 /// The most sessions at once: a session that ended makes room for a new one,
 /// the oldest first.
 pub(crate) const SESSIONS_MAX: usize = 256;
@@ -75,6 +85,18 @@ enum Read {
     Lost,
 }
 
+/// The bytes held by the sessions of a server, against their limit.
+struct Budget {
+    held: AtomicUsize,
+    cap: usize,
+}
+
+impl Budget {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self { held: AtomicUsize::new(0), cap })
+    }
+}
+
 #[derive(Default)]
 struct Held {
     /// The newest bytes of the stream, at most [`SESSION_BYTES`].
@@ -91,6 +113,7 @@ pub(crate) struct Session {
     id: String,
     started_at: u64,
     cap: usize,
+    budget: Arc<Budget>,
     held: Mutex<Held>,
     /// Raised when bytes come or the stream ends, for readers that wait.
     wake: Notify,
@@ -101,11 +124,17 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(id: &str, cap: usize) -> Self {
+        Self::with_budget(id, cap, Budget::new(usize::MAX))
+    }
+
+    fn with_budget(id: &str, cap: usize, budget: Arc<Budget>) -> Self {
         Self {
             id: id.to_owned(),
             started_at: unix_seconds(),
             cap,
+            budget,
             held: Mutex::new(Held::default()),
             wake: Notify::new(),
             cancelled: AtomicBool::new(false),
@@ -128,6 +157,7 @@ impl Session {
             if held.ended.is_some() {
                 return false;
             }
+            let before = held.buffer.len();
             if data.len() >= self.cap {
                 // One piece larger than the buffer: only its tail is kept.
                 held.dropped += held.buffer.len() + data.len() - self.cap;
@@ -138,6 +168,21 @@ impl Session {
                 held.buffer.drain(..over);
                 held.dropped += over;
                 held.buffer.extend_from_slice(data);
+            }
+            let after = held.buffer.len();
+            let budget = &self.budget;
+            let total = if after >= before {
+                budget.held.fetch_add(after - before, Ordering::AcqRel) + (after - before)
+            } else {
+                budget.held.fetch_sub(before - after, Ordering::AcqRel) - (before - after)
+            };
+            if total > budget.cap {
+                // All sessions together would hold more than they may: this
+                // one gives up its oldest bytes.
+                let over = (total - budget.cap).min(held.buffer.len());
+                held.buffer.drain(..over);
+                held.dropped += over;
+                budget.held.fetch_sub(over, Ordering::AcqRel);
             }
         }
         self.wake.notify_waiters();
@@ -199,6 +244,12 @@ impl Session {
         held.dropped + held.buffer.len()
     }
 
+    /// The bytes the session holds now.
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.held().buffer.len()
+    }
+
     fn dropped(&self) -> usize {
         self.held().dropped
     }
@@ -221,13 +272,34 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The memory goes with the last hold on the session.
+        let held = self.held.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.budget.held.fetch_sub(held.buffer.len(), Ordering::AcqRel);
+    }
+}
+
+/// A session just begun, and the one it replaced.
+type Begun = (Arc<Session>, Option<Arc<Session>>);
+
 /// The sessions of a server, by conversation id.
-#[derive(Default)]
 pub(crate) struct Streams {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    budget: Arc<Budget>,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self::with_total(TOTAL_BYTES)
+    }
 }
 
 impl Streams {
+    fn with_total(total: usize) -> Self {
+        Self { sessions: Mutex::default(), budget: Budget::new(total) }
+    }
+
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -240,14 +312,15 @@ impl Streams {
     }
 
     /// A new session for the conversation `id`, which takes the place of one
-    /// it had (that one is cancelled). `None` when the server holds
-    /// [`SESSIONS_MAX`] sessions that are all still streaming.
-    fn create(&self, id: &str) -> Option<Arc<Session>> {
-        self.create_with(id, SESSION_BYTES, SESSIONS_MAX)
+    /// it had, and that one (not ended: the caller ends it, or gives it back).
+    /// `None` when the server holds [`SESSIONS_MAX`] sessions that are all
+    /// still streaming.
+    fn begin(&self, id: &str) -> Option<Begun> {
+        self.begin_with(id, SESSION_BYTES, SESSIONS_MAX)
     }
 
-    fn create_with(&self, id: &str, cap: usize, most: usize) -> Option<Arc<Session>> {
-        let session = Arc::new(Session::new(id, cap));
+    fn begin_with(&self, id: &str, cap: usize, most: usize) -> Option<Begun> {
+        let session = Arc::new(Session::with_budget(id, cap, self.budget.clone()));
         let previous = {
             let mut map = self.map();
             Self::expire(&mut map, Instant::now());
@@ -263,10 +336,39 @@ impl Streams {
             }
             map.insert(id.to_owned(), session.clone())
         };
+        Some((session, previous))
+    }
+
+    /// A new session that ends the old one at once.
+    #[cfg(test)]
+    fn create(&self, id: &str) -> Option<Arc<Session>> {
+        self.create_with(id, SESSION_BYTES, SESSIONS_MAX)
+    }
+
+    #[cfg(test)]
+    fn create_with(&self, id: &str, cap: usize, most: usize) -> Option<Arc<Session>> {
+        let (session, previous) = self.begin_with(id, cap, most)?;
         if let Some(previous) = previous {
             previous.cancel();
         }
         Some(session)
+    }
+
+    /// The request that began `session` failed: its session goes, and the
+    /// stream it replaced (kept its 300 seconds if it has ended) is the
+    /// conversation's again, if no newer request has taken the place.
+    fn give_back(&self, session: &Arc<Session>, previous: Option<Arc<Session>>) {
+        let mut map = self.map();
+        if map.get(&session.id).is_some_and(|held| Arc::ptr_eq(held, session)) {
+            map.remove(&session.id);
+            if let Some(previous) = previous {
+                map.insert(session.id.clone(), previous);
+            }
+        } else if let Some(previous) = previous {
+            // A newer request of the conversation has taken the place; the
+            // stream before this one has nobody left to read it by its id.
+            previous.cancel();
+        }
     }
 
     fn get(&self, id: &str) -> Option<Arc<Session>> {
@@ -277,6 +379,7 @@ impl Streams {
 
     /// Takes the session of `id` out of the map when it is `session` (a new
     /// request of the conversation may have taken its place).
+    #[cfg(test)]
     fn remove(&self, id: &str, session: &Arc<Session>) {
         let mut map = self.map();
         if map.get(id).is_some_and(|held| Arc::ptr_eq(held, session)) {
@@ -361,19 +464,23 @@ fn reading(session: Arc<Session>, offset: usize) -> Body {
 pub(crate) struct Keeping {
     streams: Arc<Streams>,
     session: Arc<Session>,
+    /// The stream of the conversation that this request's session replaced; it
+    /// ends when this request has a stream of its own, and comes back when
+    /// the request fails.
+    previous: Option<Arc<Session>>,
     /// Whether the session is still the request's to end.
     armed: bool,
 }
 
 impl Keeping {
-    fn new(streams: Arc<Streams>, session: Arc<Session>) -> Self {
-        Self { streams, session, armed: true }
+    fn new(streams: Arc<Streams>, session: Arc<Session>, previous: Option<Arc<Session>>) -> Self {
+        Self { streams, session, previous, armed: true }
     }
 
     /// Starts a session for the conversation `id`, if the server can keep one.
     pub(crate) fn start(app: &App, id: &str) -> Option<Self> {
-        let session = app.streams.create(id)?;
-        Some(Self::new(app.streams.clone(), session))
+        let (session, previous) = app.streams.begin(id)?;
+        Some(Self::new(app.streams.clone(), session, previous))
     }
 
     /// The request failed before it had a stream: nothing is left to find.
@@ -397,6 +504,10 @@ impl Keeping {
             return response;
         }
         self.armed = false;
+        // The conversation's old stream ends now that the new one is there.
+        if let Some(previous) = self.previous.take() {
+            previous.cancel();
+        }
         let (parts, body) = response.into_parts();
         let session = self.session.clone();
         let mut data = body.into_data_stream();
@@ -428,7 +539,7 @@ impl Keeping {
 impl Drop for Keeping {
     fn drop(&mut self) {
         if self.armed {
-            self.streams.remove(&self.session.id, &self.session);
+            self.streams.give_back(&self.session, self.previous.take());
             self.session.cancel();
         }
     }

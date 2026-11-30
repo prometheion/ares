@@ -503,7 +503,10 @@ llama.cpp's test `test_return_progress` checks them, and the log).
 `server-stream.cpp` in Rust: a streamed chat completion whose request has `X-Conversation-Id`
 is run by a task of its own from the start (`openai::try_completion`), and `replay::Keeping::keep`
 writes the response's bytes into a session (a buffer of at most 4 MiB, the oldest bytes first
-out, a condition to wake readers); the client that sent the request reads the session from its
+out, a condition to wake readers; all sessions share a budget of 64 MiB, `replay::TOTAL_BYTES`, that a
+growing session keeps by dropping its own oldest bytes, and a session gives its bytes back when its last
+hold goes; a new session of an id replaces the old one in the map at once, but the old stream is ended
+only when the new request has a stream (`Keeping::keep`), and comes back if the request fails); the client that sent the request reads the session from its
 first byte like every client
 that comes back (`GET /v1/stream?conv_id=&from=`), so a connection that ends changes nothing
 for the generation; `DELETE /v1/stream` cancels the task, which drops the response body and
@@ -524,8 +527,10 @@ over the runtime with the synthetic model, a reload in the middle of a stream, a
 writes it, and the Messages `document` block and the Responses `input_file` part are written
 over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
 puts the file's text at its place in the message with a header of the file's name and a line
-that ends it, and a blank line between it and the text around it. A PDF, a document at a URL
-and one by a file id are refused by name; the parser for a PDF is the owner's choice.
+that ends it, and a blank line between it and the text around it. A PDF (by its media
+type or its first bytes, never by the file's name), a document at a URL and one by a file id are
+refused. The PDF is the next piece of #40: the owner decided on a crate (`lopdf`, MIT, or another
+MIT/Apache-2.0 one) and no hand-written extractor, scanned PDFs without a text layer stay out.
 
 **Several models (router mode).** `ares --models-preset <file.ini>` serves the
 models of a preset file. A model is loaded when a request names it, stays
