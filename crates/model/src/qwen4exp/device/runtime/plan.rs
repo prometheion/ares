@@ -56,12 +56,29 @@ pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
 }
 
 /// What the drafters take of the bytes for expert slots on the device with
-/// the head, for the plan of the context: the tensors of the MTP block in
-/// `mtp` (its experts stay resident there) and the weights of the DFlash
-/// drafter `dflash`, each with a margin of 128 MiB for its pools and buffers.
-pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -> u64 {
+/// the head of `model`, for the plan of the context: the tensors of the MTP
+/// block in `mtp` (its experts stay resident there) and the rows of the
+/// model's embedding table it keeps there (those of the draft vocabulary of
+/// `draft_rows` tokens, or of every token: 497 MiB for Flash-Next), and the
+/// weights of the DFlash drafter `dflash`, each with a margin of 128 MiB for
+/// its pools and buffers.
+pub fn drafter_bytes(
+    model: &Gguf,
+    mtp: Option<&Gguf>,
+    dflash: Option<&crate::dflash::File>,
+    draft_rows: Option<u32>,
+) -> u64 {
     const MARGIN: u64 = 128 << 20;
-    mtp.map_or(0, |file| MtpWeights::file_bytes(file) + MARGIN)
+    let kept_rows = || {
+        model.tensor(crate::blocks::rows::TOKEN_EMBD).map_or(0, |t| {
+            let dims = t.dims.as_slice();
+            let n_embd = dims.first().copied().unwrap_or(0);
+            let n_vocab: u64 = dims.iter().skip(1).product();
+            let row = t.ty.bytes_for(n_embd).unwrap_or(0);
+            draft_rows.map_or(n_vocab, |rows| u64::from(rows).min(n_vocab)) * row
+        })
+    };
+    mtp.map_or(0, |file| MtpWeights::file_bytes(file) + kept_rows() + MARGIN)
         + dflash.map_or(0, |file| file.bytes() + MARGIN)
 }
 

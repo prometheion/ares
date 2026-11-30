@@ -316,7 +316,6 @@ impl Asked {
             MtpWeights::load(file, config)
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
-        let drafter_bytes = drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref());
         let window = options.window.unwrap_or(DRAFT_WINDOW);
         let drafts = mtp.is_some() || dflash.is_some();
         if options.window.is_some() && !drafts {
@@ -336,6 +335,12 @@ impl Asked {
             Some(path) => Some(read_vocabulary(path)?),
             None => None,
         };
+        let drafter_bytes = drafter_bytes(
+            gguf,
+            mtp.as_ref().map(|(_, file)| file),
+            dflash.as_deref(),
+            vocabulary.as_ref().map(|list| list.len() as u32),
+        );
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
             return Err(refuse(format!(
