@@ -10,7 +10,9 @@
 use crate::error::{Error, Result};
 
 /// The ordinals of the devices a test binary opens, after it applied the switches above. Call
-/// it before anything else of the crate. Prints why a device is left out.
+/// it before anything else of the crate. Prints why a device is left out; the list is empty
+/// when the switches leave none (the tests then skip), and an error when the loader reports
+/// no device at all.
 pub fn test_devices() -> Result<Vec<u32>> {
     let subgroup = match std::env::var("ARES_TEST_VULKAN_SUBGROUP") {
         Ok(text) => Some(text.parse::<u32>().map_err(|_| {
@@ -34,8 +36,12 @@ pub fn test_devices() -> Result<Vec<u32>> {
         }
     }
     let wanted = std::env::var("ARES_TEST_VULKAN_DEVICE").ok().map(|t| t.to_lowercase());
+    let all = crate::devices()?;
+    if all.is_empty() {
+        return Err(Error::invalid("test devices", "the Vulkan loader reports no device"));
+    }
     let mut ordinals = Vec::new();
-    for info in crate::devices()? {
+    for info in all {
         if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
             continue;
         }

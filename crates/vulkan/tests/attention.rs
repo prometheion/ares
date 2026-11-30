@@ -68,7 +68,10 @@ fn gpus() -> Option<&'static [Device]> {
         // The devices and switches of `ares_vulkan::test_devices` (`ARES_TEST_VULKAN_DEVICE`,
         // `ARES_TEST_VULKAN_SUBGROUP`, `ARES_TEST_VULKAN_PLAIN`).
         let ordinals = test_devices().expect("the Vulkan loader");
-        assert!(!ordinals.is_empty(), "ARES_TEST_VULKAN is set but no device is chosen");
+        if ordinals.is_empty() {
+            eprintln!("skipped: the switches leave no device (the reasons are above)");
+            return None;
+        }
         let opened: Vec<Device> =
             ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
         leave_at_exit();
