@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// A mutex of which [`Yielding::try_help`] never takes what a thread in [`Yielding::lock`]
-/// waits for.
+/// waits for. It has no plain `try_lock` on purpose: a helper that had one would starve the
+/// threads that need the lock again.
 pub(super) struct Yielding<T> {
     inner: Mutex<T>,
     /// Threads in [`Yielding::lock`] that have not got the lock yet.
@@ -59,6 +60,7 @@ impl<T> Yielding<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -95,6 +97,70 @@ mod tests {
         release.send(()).unwrap();
         waiter.join().unwrap();
         assert_eq!(*lock.try_help().unwrap().expect("nobody holds or wants it"), 1);
+    }
+
+    /// Flash-Next's pattern (`Flow::pump` in a wait, `Flow::complete` at a layer's missed
+    /// experts): helpers spin on `try_help` with short holds while a thread takes the lock
+    /// again and again. A helper may take the lock once while a thread waits for it, when it
+    /// looked before the thread asked; then never again in that wait. Counted per wait: a
+    /// helper that holds the lock and sees a thread waiting keeps that thread in its wait, so
+    /// the wait's number does not change under it. With a plain `try_lock` in `try_help` this
+    /// test failed 20 times in 20 (2026-12-01, the test profile on a desktop CPU): the helpers
+    /// took the lock up to dozens of times in a wait.
+    #[test]
+    fn helpers_spinning_on_the_lock_take_it_at_most_once_each_in_a_wait() {
+        const HELPERS: usize = 2;
+        const WAITS: usize = 2000;
+        let lock = Arc::new(Yielding::new(0u64));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wait = Arc::new(AtomicUsize::new(0));
+        let taken: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..WAITS).map(|_| AtomicUsize::new(0)).collect());
+        let hold = |d: Duration| {
+            let began = Instant::now();
+            while began.elapsed() < d {
+                std::hint::spin_loop();
+            }
+        };
+        let helpers: Vec<_> = (0..HELPERS)
+            .map(|_| {
+                let (lock, stop, wait, taken) =
+                    (Arc::clone(&lock), Arc::clone(&stop), Arc::clone(&wait), Arc::clone(&taken));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some(mut value) = lock.try_help().unwrap() {
+                            if lock.waiting.load(Ordering::SeqCst) > 0 {
+                                taken[wait.load(Ordering::SeqCst)].fetch_add(1, Ordering::SeqCst);
+                            }
+                            *value += 1;
+                            hold(Duration::from_micros(1));
+                        }
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        for at in 0..WAITS {
+            wait.store(at, Ordering::SeqCst);
+            let value = lock.lock();
+            hold(Duration::from_micros(2));
+            drop(value);
+            hold(Duration::from_micros(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for helper in helpers {
+            helper.join().unwrap();
+        }
+        let over: Vec<(usize, usize)> = (0..WAITS)
+            .map(|at| (at, taken[at].load(Ordering::SeqCst)))
+            .filter(|(_, n)| *n > HELPERS)
+            .collect();
+        assert!(
+            over.is_empty(),
+            "{} waits in which the helpers took the lock more often than once per helper, the first: {:?}",
+            over.len(),
+            &over[..over.len().min(10)]
+        );
     }
 
     #[test]

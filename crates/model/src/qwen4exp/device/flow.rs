@@ -1057,6 +1057,18 @@ impl VramUser for Flow {
 mod tests {
     use super::*;
 
+    /// The store and the n-gram rows stay behind [`Yielding`], which has no plain `try_lock`:
+    /// a thread that serves them in a wait (`pump`, `progress`, `moved`, the stall message,
+    /// the VRAM looks) can only take them with `try_help`, which gives way to a thread in
+    /// `lock` (#122; `yielding.rs` tests the lock itself). This fails to build when either
+    /// goes back to a plain mutex.
+    #[test]
+    fn the_store_and_the_ngram_rows_are_served_through_the_yielding_lock() {
+        fn yielding<T>(_: fn(&Flow) -> &Yielding<T>) {}
+        yielding(|flow| &flow.feed);
+        yielding(|flow| &flow.ngram);
+    }
+
     #[test]
     fn a_wait_stands_still_from_its_start_or_the_last_move_whichever_is_later() {
         let s = Duration::from_secs;
