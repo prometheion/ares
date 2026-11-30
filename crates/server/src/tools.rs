@@ -47,6 +47,7 @@
 //! rest of the thinking is then content), and the white space before it
 //! stays in `reasoning_content`.
 
+mod recover;
 mod split;
 
 use std::collections::HashMap;

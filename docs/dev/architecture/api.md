@@ -401,6 +401,25 @@ string) and has a call. Assistant messages with `tool_calls` and messages of
 the role `tool` are checked (a name, arguments that are a JSON object) and
 handed to the template, which writes them into the prompt.
 
+*A call that drifted from the format* (row T05 of
+[`../studies/feature-checklist.md`](../studies/feature-checklist.md)). Where no
+rule binds the reply (with `auto`, before the marker), a model may leave the
+marker out and write `<function=NAME>` and its arguments at once, as Qwen's
+models now and then do; llama-server takes such text as a call for
+Qwen3-Coder (`common/parsers/qwen3-coder.cpp`). `CallSplitter` reads it back as
+a call (`tools/recover.rs`) when the name is a tool of the request and the rest
+is that tool's call apart from slips: the white space of the format and the tag
+that closes the marker may be missing, and the end of the reply may cut the tags
+that close the last value and the call; each argument is a property of the
+tool's schema, once, the required ones all there, and is typed by the schema as
+in a call in the format; a value that cannot be a string is JSON after its slips
+are repaired (a comma before a closing bracket, strings in single quotes,
+Python's `True`, `False` and `None`, brackets the end left open). Anything else
+stays text, byte for byte. The text of such a call is held back from its opener
+until it is decided and goes out whole, as a call (its arguments in one
+fragment) or as content. The pieces of the drifted form are the format's own
+without their white space (`Drift::of`), not known by the name of a model.
+
 A reply that the limit of tokens cuts inside a call ends with `length` and
 returns the call as far as it came: the name if it was whole, and arguments that
 are not whole JSON (`{"city":"Köl`); a call whose name was cut is not returned.

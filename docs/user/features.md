@@ -58,7 +58,7 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
 | Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a loop guard |
 | Structured output | GBNF `grammar`, `json_schema`, `response_format`; the thinking stays free |
-| Tool calls | held to the tools' schemas by a grammar (the rules of a string argument too), streamed, also when opened inside the thinking |
+| Tool calls | held to the tools' schemas by a grammar (the rules of a string argument too), streamed, also when opened inside the thinking; a call the model writes without its marker is read back |
 | Claude Code | works against `/v1/messages`, with `context_management` and `thinking.display` |
 | Reply length | `--max-tokens` and the cap `--max-tokens-limit` |
 | Continuing a message | a last assistant message is continued (prefill) |
