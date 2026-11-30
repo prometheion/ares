@@ -508,7 +508,10 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
 /// prompt of about 1500 tokens read alone is a pass too, and the answer after it is about
 /// light. Until 2026-11-30 the second device's wait for a pass's rows kept the first device's
 /// experts from the store, and the warm-up's pass stood still for 30 s at every start, with
-/// peer access or without: the model did not load (#122).
+/// peer access or without: the model did not load (#122). This test does not catch that: it
+/// passes on main too (the test profile and its smaller settings do not starve the lock; the
+/// stall needed the release build with `--ram 16G --parallel 4 --context 131072`). It checks
+/// the placement and its answers; `yielding.rs` guards the lock on the host.
 #[test]
 fn flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access() {
     let Some(model) = flash_model() else { return };
@@ -539,6 +542,15 @@ fn flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access() {
         eprintln!("LOG {line}");
     }
     eprintln!("RES layer pass: listening after {:.1} s", begun.elapsed().as_secs_f64());
+    // The stock driver gives some cards peer access: then the hand-over through host memory
+    // this test is about does not run.
+    if log.lines().any(|l| l.contains("link ") && l.contains(": peer access")) {
+        eprintln!("skipped: the stock driver gives these devices peer access");
+        server.stop();
+        let _ = std::fs::remove_dir_all(&cache);
+        return;
+    }
+    assert!(log.contains("no peer access"), "the links are described: {log}");
     assert!(log.contains("plan: layers 0.."), "the plan splits by layers: {log}");
     assert!(log.contains("layer by layer"), "prompts are read layer by layer: {log}");
     assert!(log.contains("the warm-up read a text"), "the start read the warm-up text: {log}");

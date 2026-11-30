@@ -515,6 +515,14 @@ waits for its rows in the link without serving the store, and one card has no se
 only the passes stood still. The fix (`device/yielding.rs`): a thread that only serves the store
 takes its lock only while no thread waits for it.
 
+What guards it is a host test: in `yielding.rs`, two helpers spin on the lock while a thread
+takes it 2000 times, and no wait may see a helper take it more than once (with a plain
+`try_lock` it failed 20 runs in 20). The GPU test of the placement
+(`flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access`) passes on main too:
+the review ran it there (the test profile, `--ram 8G`), and the warm-up's pass took 51.6 s
+against 22 s with the fix, but it did not stand still. It checks that the split runs without
+peer access and answers, not the stall.
+
 With the fix (346443a7, release build), each start loaded:
 
 | Start | Load at start | Cards, peer access, K and V | Ready | Warm-up pass | A prompt of 5465 tokens |
