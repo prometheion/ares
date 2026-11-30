@@ -103,6 +103,7 @@ the prompt cache first, and takes it again when it is free.
 | --- | --- |
 | Model weights | read with io_uring, with direct I/O where the file system allows it (else through the page cache) |
 | Flash-Next experts | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
+| Models by name | kept in `--models-dir`, 6 to 51 GiB for the 27B and 62 to 330 GiB for Flash-Next; the free space is checked before a download, with 1 GiB to spare |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart |
 
 Flash-Next computes experts that are missing on the card on the CPU, from their

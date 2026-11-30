@@ -1,7 +1,8 @@
 # Models
 
 Ares runs two model architectures, from GGUF files. The model's id is its file
-name without `.gguf`, or the section name in a preset file.
+name without `.gguf`, the name of a model by name, or the section name in a
+preset file.
 
 ## Architectures
 
@@ -12,6 +13,40 @@ name without `.gguf`, or the section name in a preset file.
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"),
 and so is a file that names none. A split model is loaded from any of its parts.
+
+## Models by name
+
+Two models can be named instead of a file, and Ares fetches them ([options.md](options.md#a-model-by-name)
+says from where and how). Every quant unsloth publishes can be chosen with `--quant`.
+
+| Name | Files of | Quants | Licence of the model |
+| --- | --- | --- | --- |
+| `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
+| `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
+
+Without `--quant` Ares recommends one of the `UD-` quants. It asks the loader's own planner what each
+would come to on the devices (their free VRAM less what other programs keep, or `--vram`) with the
+options given (`--devices`, `--split`, `--context`, `--parallel`, `--kv`, `--ram`):
+
+- **27B:** the largest quant at the first of these that any quant meets: at least 4 bits a weight and
+  room for 131072 tokens of context (half of the model's own), at least 4 bits and 65536, any bits and
+  65536, then 32768, then 8192. With `--context` it has to hold that context, at 4 bits if any does. Nothing above `UD-Q6_K`:
+  more bits cost speed in proportion and gain little.
+- **Flash-Next:** the largest quant of whose experts VRAM and RAM hold at least 90 %, since the hot
+  experts are there and the rest is seldom picked; all of them on a drive that turns. RAM counts with
+  three quarters of the machine's, or `--ram` if that is less. If none is held, the smallest, and it
+  says how much stays on the drive.
+
+`UD-IQ1_S` of Flash-Next is not one Ares loads (the gates and ups of its experts are of two types); it is
+refused by name before anything is fetched.
+
+The numbers of the two rules are judgement and not measurements. `ares --self-check` lists what is
+recommended and what each quant would mean on the machine ([self-check.md](self-check.md)). The five
+smallest quants of the 27B carry no MTP block, so they draft with nothing.
+
+In the models directory a file is kept under its repository's name; `<file>.sha256` beside it marks that
+it was checked. Parts that two quants of Flash-Next share (the n-gram table, 26.8 GiB) are fetched
+once and hard-linked. Delete a quant by deleting its files.
 
 ## Weight types
 

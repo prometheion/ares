@@ -98,6 +98,16 @@ pub fn test(dir: &Path, file: Option<&Path>, amount: Amount) -> Drive {
     drive
 }
 
+/// Whether the drive under `dir`, or under the nearest directory above it that is there, turns, as
+/// Linux says it.
+pub(crate) fn rotational(dir: &Path) -> Option<bool> {
+    let there = dir.ancestors().find(|path| path.exists()).unwrap_or(Path::new("."));
+    let (source, _) = mount_of(there)?;
+    let device = block_device(&source)?;
+    let text = std::fs::read_to_string(format!("/sys/block/{device}/queue/rotational")).ok()?;
+    Some(text.trim() == "1")
+}
+
 /// The mount that holds `path`: its source and its file system, from
 /// `/proc/self/mountinfo` (the longest mount point that is a prefix of it).
 fn mount_of(path: &Path) -> Option<(String, String)> {

@@ -44,7 +44,7 @@
 //!
 //! Nothing is ignored: a key the server does not know, a value an option does
 //! not take, two keys that cannot hold together (`max-tokens` above
-//! `max-tokens-limit`), a section without a model file or with a file that is
+//! `max-tokens-limit`, `quant` beside a file), a section without a model file or with a file that is
 //! not there, and an id that two sections answer to are errors with the file
 //! and the line.
 //! An option of llama-server that Ares has under another name is answered with
@@ -116,7 +116,9 @@ impl Presets {
     /// for being idle. `--ram` is the server's, and so all of it the model's.
     pub fn single(mut options: ModelOptions) -> Self {
         let ram = options.load.ram.take();
-        let id = id_of_file(&options.load.model);
+        // A model by name is known by it, and not by the name of a quant's file.
+        options.load.name = options.load.named.map(|named| named.name.to_owned());
+        let id = options.load.name.clone().unwrap_or_else(|| id_of_file(&options.load.model));
         let model =
             Preset { id, aliases: Vec::new(), options, load_on_startup: true, idle_unload: None };
         Self { ram, models: vec![model] }
@@ -228,18 +230,22 @@ impl Presets {
                 return Err(at(
                     section.line,
                     format!(
-                        "the section [{}] names no model file: add model = <file.gguf>",
-                        section.name
+                        "the section [{}] names no model file: add model = <file.gguf>, or a \
+                         model by name ({})",
+                        section.name,
+                        ares_hub::table::names()
                     ),
                 ));
             };
-            if !exists(&preset.options.load.model) {
+            let load = &preset.options.load;
+            if load.named.is_none() && !exists(&load.model) {
                 return Err(at(
                     model_line,
                     format!(
                         "the model file '{}' does not exist (a path that is not absolute starts \
-                         at the directory the server runs in)",
-                        preset.options.load.model.display()
+                         at the directory the server runs in; the models by name are {})",
+                        load.model.display(),
+                        ares_hub::table::names()
                     ),
                 ));
             }

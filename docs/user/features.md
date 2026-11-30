@@ -74,6 +74,7 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | --- | --- |
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
+| Models by name | `--model qwen3.8-27b` or `qwen3.8-flash-next`, `--quant`: the quant recommended for the machine or any of unsloth's, fetched once with resume and sha256 ([options.md](options.md#a-model-by-name)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes |
 | The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients |
 | Watchdog | a step that runs longer than 600 s fails its engine; its requests end with the reason |

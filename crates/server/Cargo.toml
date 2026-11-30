@@ -27,6 +27,8 @@ ares-gguf = { path = "../gguf" }
 # allows for an argument.
 ares-grammar.workspace = true
 ares-model = { path = "../model" }
+# Models by name: the table, the directory they are kept in, the download.
+ares-hub.workspace = true
 ares-runtime = { path = "../runtime" }
 # The variables of a chat template that are set at start.
 ares-tokenizer.workspace = true
@@ -53,6 +55,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+# The server of the hub's tests, which the tests of a fetch share.
+sha2 = "0.10"
 # The sampler settings and the page layout a test model reports
 # (tests/reasoning_cache.rs).
 ares-sampler.workspace = true

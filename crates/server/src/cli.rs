@@ -12,7 +12,7 @@ const HEAD: &str = "\
 ares: inference server with an OpenAI-compatible API
 
 USAGE:
-    ares --model <PATH> [OPTIONS]
+    ares --model <PATH or NAME> [OPTIONS]
     ares --models-preset <FILE> [OPTIONS]
     ares --config <FILE> [OPTIONS]
     ares --self-check <quick|full> [OPTIONS]
@@ -268,8 +268,9 @@ pub enum CliError {
     #[error("options '{}' and '{}': {reason}", flags[0], flags[1])]
     Conflict { flags: [&'static str; 2], reason: String },
     #[error(
-        "there is nothing to serve: name a model file with --model, or a preset file of several \
-         models with --models-preset"
+        "there is nothing to serve: name a model file or a model by name with --model ({}), or a \
+         preset file of several models with --models-preset",
+        ares_hub::table::names()
     )]
     NoModel,
     #[error(

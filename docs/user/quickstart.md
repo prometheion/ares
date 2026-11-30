@@ -54,7 +54,17 @@ The build environment:
 
 ## Run a model
 
-Qwen3.8 27B, with everything left to the server:
+Qwen3.8 27B by its name: Ares recommends a quant for the machine, fetches it from
+unsloth's repository on Hugging Face (6 to 51 GiB, checked by sha256, into
+`~/.local/share/ares/models`) and serves it. The next start finds it there.
+
+```sh
+target/release/ares --model qwen3.8-27b
+```
+
+[options.md](options.md#a-model-by-name) says what is fetched and how,
+[models.md](models.md#models-by-name) how the quant is chosen. A file of your own, with everything left
+to the server:
 
 ```sh
 target/release/ares --model ~/models/Qwen3.8-27B-UD-Q4_K_S.gguf

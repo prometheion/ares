@@ -400,3 +400,62 @@ fn a_step_that_does_not_come_back_restarts_the_server_in_place_on_its_port() {
     let log = server.stop();
     assert!(log.iter().any(|line| line.contains("ERROR") && line.contains("stuck")), "{log:#?}");
 }
+
+#[test]
+fn what_no_model_by_name_can_be_is_refused_before_anything_is_fetched() {
+    let dir = scratch("names");
+    let at = dir.to_str().unwrap();
+    let refused = |args: &[&str]| {
+        let output = ares(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        stderr(&output)
+    };
+    let said = refused(&["--model", "qwen3.8-27b", "--quant", "UD-Q9", "--models-dir", at]);
+    assert!(said.contains("qwen3.8-27b has no quant UD-Q9: there are UD-IQ1_S, "), "{said}");
+    let said = refused(&["--model", "m.gguf", "--quant", "UD-Q4_K_XL"]);
+    assert!(said.contains("the file is the quant"), "{said}");
+    let said = refused(&["--quant", "UD-Q4_K_XL"]);
+    assert!(said.contains("qwen3.8-27b, qwen3.8-flash-next"), "{said}");
+    let said = refused(&["--hf-repo", "unsloth/x"]);
+    assert!(said.contains("a model by name is 'model'"), "{said}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was written");
+
+    // A path that is not there may have been meant as a name.
+    let output = ares(&["--model", "./qwen3.8-27b", "--port", "0"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("the models by name are qwen3.8-27b, "), "{output:?}");
+}
+
+/// The one client of Hugging Face is made in `main`: nothing else of the server can fetch, and no
+/// test can reach the network.
+#[test]
+fn the_network_is_reached_from_main_alone() {
+    fn look(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                look(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let call = concat!("Hub::hugging", "_face()");
+                if text.contains(call) {
+                    found
+                        .push(path.to_str().unwrap().rsplit("/crates/").next().unwrap().to_owned());
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for krate in std::fs::read_dir(crates).unwrap().flatten() {
+        for part in ["src", "tests", "examples"] {
+            let dir = krate.path().join(part);
+            if dir.is_dir() {
+                look(&dir, &mut found);
+            }
+        }
+    }
+    found.sort();
+    // The client's own file asks it for its address, which needs no network.
+    assert_eq!(found, ["hub/src/client.rs", "server/src/main.rs"]);
+}

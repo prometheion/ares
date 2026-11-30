@@ -224,7 +224,8 @@ async fn run(
     for preset in &presets.models {
         tracing::info!(model = preset.id.as_str(), "{}", preset.options.defaults);
     }
-    let loader = Arc::new(DeviceLoader::default());
+    // The one client there is: what it fetches is what a model by name needs.
+    let loader = Arc::new(DeviceLoader::fetching(ares_hub::Hub::hugging_face()));
     let models = Arc::new(Models::start(presets, loader, Arc::new(SystemClock::default())));
 
     match &single {
@@ -239,6 +240,12 @@ async fn run(
                     result = &mut loading => {
                         match result {
                             Ok(()) => break,
+                            // A download that the signal ended: what came of it is kept.
+                            Err(AcquireError::Failed { reason, .. }) if stop_after_load => {
+                                tracing::info!("stopped before the model was loaded: {reason}");
+                                models.shutdown().await;
+                                return Ok(());
+                            }
                             Err(AcquireError::Failed { reason, .. }) => return Err(reason),
                             // A first step that did not come back: a new image
                             // would load again what may stick again, so the
@@ -260,9 +267,9 @@ async fn run(
                             exit_now(1);
                         }
                         tracing::warn!(
-                            "stopping as soon as the model is loaded: the upload of the weights \
-                             cannot be interrupted, what fills the caches after it is cut short. \
-                             A second signal exits at once"
+                            "stopping: a download ends now and keeps what it has; the upload of \
+                             the weights cannot be interrupted, what fills the caches after it is \
+                             cut short. A second signal exits at once"
                         );
                         models.stop_loads();
                         stop_after_load = true;

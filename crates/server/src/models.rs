@@ -25,6 +25,15 @@
 //! is therefore bounded by the requests that run when it arrives, and it
 //! waits; no request is answered 503 for a model that is busy.
 //!
+//! # Fetching
+//!
+//! A model by name may have to be downloaded first ([`Loader::fetches`]). That
+//! takes minutes to hours, so it is no part of the load: the manager starts it
+//! beside itself, one at a time, and goes on loading and unloading the other
+//! models. The model is `loading` meanwhile, and whoever waits for it waits;
+//! when its files are there it takes its place in the line of loads. A request
+//! that goes away does not end a download.
+//!
 //! # Idle unload
 //!
 //! A model whose preset has an `idle-unload` is unloaded when no request has
@@ -84,9 +93,27 @@ pub trait Loader: Send + Sync + 'static {
     /// take; called from a thread that may block, one call at a time.
     fn load(&self, preset: &Preset, site: &Site) -> Result<Box<dyn Unit>, LoadFailure>;
 
+    /// What [`Loader::fetch`] would fetch for the model of `preset` now, in
+    /// words; `None` when everything a load needs is there. Looks at the disk
+    /// alone; called from a thread that may block.
+    fn fetches(&self, preset: &Preset) -> Option<String> {
+        let _ = preset;
+        None
+    }
+
+    /// Fetches what a load of `preset` needs and the disk does not have. Takes
+    /// as long as the network takes; called from a thread that may block, one
+    /// call at a time, beside loads of other models. `ram` is the most the
+    /// model's engine could use with no other model loaded, if a limit is named.
+    fn fetch(&self, preset: &Preset, ram: Option<u64>) -> Result<(), LoadFailure> {
+        let _ = (preset, ram);
+        Ok(())
+    }
+
     /// The server stops: a load that runs now or later ends as soon as it
     /// can, with what it has (the weights reach the devices; what fills a
-    /// model's caches afterwards is cut short). Called from any thread.
+    /// model's caches afterwards is cut short), and so does a fetch. Called
+    /// from any thread.
     fn stop(&self) {}
 }
 
@@ -200,6 +227,8 @@ pub enum AcquireError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Unloaded,
+    /// What its load needs is being fetched, or waits for its turn to be.
+    Fetching,
     Loading,
     Loaded,
     Unloading,
@@ -236,6 +265,10 @@ struct Entry {
     wanted: Option<u64>,
     /// A load nobody waits for: at start, or asked through the endpoint.
     asked: bool,
+    /// What is being fetched for it.
+    fetching: Option<String>,
+    /// Its fetch went well, and its load follows without another look.
+    fetched: bool,
     /// Its load found no room and waits for a busy model to end its requests.
     blocked: Option<String>,
     /// The model whose load this one is unloaded for, once it is idle.
@@ -261,6 +294,9 @@ impl Entry {
     fn status(&self) -> (&'static str, Option<String>) {
         match self.phase {
             Phase::Loading => ("loading", None),
+            Phase::Fetching => {
+                ("loading", self.fetching.as_ref().map(|what| format!("fetching {what}")))
+            }
             Phase::Loaded => ("loaded", None),
             Phase::Unloading => ("unloading", None),
             Phase::Unloaded if self.wanted.is_some() => {
@@ -292,6 +328,8 @@ struct Shared {
     clock: Arc<dyn Clock>,
     /// Wakes the manager.
     wake: Notify,
+    /// The turn of the fetches: one at a time.
+    fetch_turn: tokio::sync::Mutex<()>,
     /// Counts the changes of state, for the requests that wait for one.
     version: watch::Sender<u64>,
     events: broadcast::Sender<ModelEvent>,
@@ -529,6 +567,62 @@ impl Shared {
         }
     }
 
+    /// Starts the fetch of what entry `index` needs, if it needs any: its load
+    /// comes when that has ended. `false`: it can be loaded now.
+    async fn begin_fetch(self: &Arc<Self>, index: usize) -> bool {
+        let preset = {
+            let mut state = self.lock();
+            let entry = &mut state.entries[index];
+            if std::mem::take(&mut entry.fetched) {
+                return false;
+            }
+            entry.preset.clone()
+        };
+        let loader = self.loader.clone();
+        let asked = preset.clone();
+        let look = tokio::task::spawn_blocking(move || loader.fetches(&asked));
+        let Ok(Some(what)) = look.await else { return false };
+        {
+            let mut state = self.lock();
+            let entry = &mut state.entries[index];
+            tracing::info!(model = %entry.preset.id, "{what} is not there yet: fetching it first");
+            entry.phase = Phase::Fetching;
+            entry.fetching = Some(what);
+            self.say(entry, None);
+        }
+        self.changed();
+        let shared = self.clone();
+        tokio::spawn(async move {
+            let turn = shared.fetch_turn.lock().await;
+            let loader = shared.loader.clone();
+            let ram = preset.options.load.ram.or(shared.ram);
+            let fetch = tokio::task::spawn_blocking(move || loader.fetch(&preset, ram));
+            let result = fetch.await.unwrap_or_else(|lost| {
+                Err(LoadFailure::Failed(format!("the fetch ended without a result: {lost}")))
+            });
+            drop(turn);
+            let mut state = shared.lock();
+            let entry = &mut state.entries[index];
+            entry.phase = Phase::Unloaded;
+            entry.fetching = None;
+            match result {
+                Ok(()) => {
+                    entry.fetched = true;
+                    entry.failure = None;
+                }
+                Err(LoadFailure::Failed(why) | LoadFailure::NoRoom(why)) => {
+                    (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+                    entry.failure = Some(why);
+                    entry.attempts += 1;
+                }
+            }
+            shared.say(entry, None);
+            drop(state);
+            shared.changed();
+        });
+        true
+    }
+
     async fn load(&self, index: usize) {
         let (preset, site) = {
             let mut state = self.lock();
@@ -622,7 +716,11 @@ impl Shared {
         loop {
             match self.next_job() {
                 Job::Exit => break,
-                Job::Load(index) => self.load(index).await,
+                Job::Load(index) => {
+                    if !self.begin_fetch(index).await {
+                        self.load(index).await;
+                    }
+                }
                 Job::Unload(index, why) => self.unload(index, why).await,
                 Job::Restart(index) => self.restart(index),
                 Job::Wait(None) => self.wake.notified().await,
@@ -786,6 +884,8 @@ impl Models {
             .map(|(preset, ticket)| Entry {
                 wanted: preset.load_on_startup.then_some(ticket),
                 asked: preset.load_on_startup,
+                fetching: None,
+                fetched: false,
                 defaults: Arc::new(preset.options.defaults.clone()),
                 preset: Arc::new(preset),
                 phase: Phase::Unloaded,
@@ -816,6 +916,7 @@ impl Models {
             loader,
             clock,
             wake: Notify::new(),
+            fetch_turn: tokio::sync::Mutex::new(()),
             version: watch::channel(0).0,
             events: broadcast::channel(256).0,
             ram: presets.ram,
@@ -927,7 +1028,7 @@ impl Models {
                     }
                     Some(_) => {}
                 }
-                if entry.phase == Phase::Unloaded {
+                if matches!(entry.phase, Phase::Unloaded | Phase::Fetching) {
                     shared.want(&mut state, index);
                     shared.wake.notify_one();
                 }
@@ -949,7 +1050,7 @@ impl Models {
         let index = shared.resolve(&state, name)?;
         let entry = &mut state.entries[index];
         entry.unload_asked = false;
-        if entry.phase == Phase::Unloaded {
+        if matches!(entry.phase, Phase::Unloaded | Phase::Fetching) {
             entry.asked = true;
             shared.want(&mut state, index);
         }

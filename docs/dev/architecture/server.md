@@ -621,6 +621,10 @@ loaded and idle. One task does every load and every unload, one at a time, so
 that what the devices report as free is what the next load is planned
 against.
 
+A model by name may have to be downloaded first. That is a step of its own beside the manager, which
+loads and unloads the other models meanwhile ([`models-by-name.md`](models-by-name.md), "Fetching beside
+the manager").
+
 *Making room.* Nothing counts models. The loader plans a model as on the
 command line, against what the devices report as free and what the server's
 RAM limit has left, and says "no room" before it reads the weights when the

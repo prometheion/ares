@@ -4,7 +4,7 @@
 one to check the machine instead:
 
 ```sh
-ares --model <PATH> [OPTIONS]          # one model
+ares --model <PATH or NAME> [OPTIONS]  # one model
 ares --models-preset <FILE> [OPTIONS]  # several models from a preset file
 ares --config <FILE> [OPTIONS]         # options from a file (which names the model)
 ares --self-check <quick|full> [...]   # check the machine instead (see self-check.md)
@@ -37,11 +37,45 @@ stand in a section of a preset file; all other options are options of a model.
 | `--config <FILE>` | A file of options, one on each line (see [The config file](#the-config-file)). Command line only. | `ARES_CONFIG`, else none |
 | `-h`, `--help` | Print the help and exit. | |
 | `-V`, `--version` | Print what the binary is and exit: `ares <version> (<commit>, <date of the build>)`. The log's first line and `build_info` of `/props` say the same. | |
-| `--model <PATH>` | The GGUF model file to serve; any part of a split model. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
+| `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
+| `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
+| `--models-dir <DIR>` | Where models by name are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
 | `--models-preset <FILE>` | Server option. Serve several models from a preset file (see [The preset file](#the-preset-file)). | none |
 | `--host <ADDR>` | Server option. Address to listen on. | `127.0.0.1` |
 | `--port <PORT>` | Server option. Port to listen on; `0` picks a free one. | `8000` |
 | `--timeout <SECONDS>` | Server option. How long a client may take to send a request, and to take what one write of an answer sent; then the connection is closed and its request ended. A reply the engine takes long for is never cut. At least 1. | `600` |
+
+### A model by name
+
+`--model qwen3.8-27b` (or `model = qwen3.8-27b` in a section of a preset file) serves unsloth's
+GGUF files of the model. Files that are not in the models directory are fetched first:
+
+- **From where.** `unsloth/Qwen3.8-27B-GGUF` and `unsloth/Qwen3.8-Flash-Next-GGUF` on Hugging Face, at
+  the revision this version of Ares names, over TLS with the certificate verified. Each file must
+  have the size and the sha256 of Ares's table before it gets its name; a download with another one
+  is deleted. The requests carry a generic user agent and nothing else: no token, no name, no
+  version. Nothing else is ever fetched by itself, and nothing is sent.
+- **Which quant.** `--quant`, or else the one Ares recommends: the planner of the loader is asked
+  about every quant, and the log says why this one. [models.md](models.md#models-by-name) has the rule.
+  The choice is kept (`recommended` beside the files), so a later start fetches nothing new; delete that
+  file to have it chosen again.
+- **How it goes.** The log says what is fetched, from where, how large, where it goes and the model's
+  licence, then a line every 10 seconds. With `ares --model` the server answers when the model is
+  there; in a preset file the other models are served meanwhile, and a request for this one waits. A
+  stop, a crash or a cut connection keeps what came (a `.part` file), and the next start goes on from
+  there. The free space is checked first: too little is refused with the numbers.
+- **Without the network** the load fails and names the file and where to place it by hand. A file
+  placed there is checked once (its bytes are read) and then used like a fetched one; one that is not
+  the table's file is refused and left alone.
+- **Afterwards** it is a normal file: the next load reads none of it to check it, and makes no request.
+
+```sh
+ares --model qwen3.8-27b                        # the recommended quant
+ares --model qwen3.8-flash-next --quant UD-IQ2_XS --ram 24G
+```
+
+A system that inspects TLS with a certificate of its own cannot be fetched through, and neither can
+an HTTP proxy (its variables are not read): place the files by hand there.
 
 ## Who may use the server
 
@@ -327,7 +361,8 @@ an unknown key, a server option (`host`, `port`, `api-key`, `log-file`, ...), a
 value the option does not take, a key before the first section, a key or a
 section that stands twice, a section without `model`, a model file that does not
 exist, an id or alias that two sections answer to, a model's `ram` above the
-server's, and a `max-tokens` above the `max-tokens-limit` of the same model. A
+server's, a `quant` for a file or one the model does not have, and a `max-tokens`
+above the `max-tokens-limit` of the same model. A
 file without a model section is an error too. Paths are taken as in the config
 file.
 
@@ -344,6 +379,7 @@ unload models.
 | `ARES_CONFIG` | the config file, when `--config` is not given |
 | `ARES_LIBCUDA` | the driver library to load instead of the system's `libcuda.so.1`, for example a driver build with peer access on consumer cards (see [hardware.md](hardware.md)) |
 | `XDG_CACHE_HOME`, `HOME` | without `--cache`, Flash-Next's expert usage profiles go to `$XDG_CACHE_HOME/ares` (an absolute path only), else `~/.cache/ares`; without either, none is kept |
+| `XDG_DATA_HOME`, `HOME` | without `--models-dir`, models by name are kept in `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models` |
 | `ARES_ATTENTION_FATBIN` | kernel development only: the attention kernels are loaded from this file instead of the built-in ones |
 
 The build reads `ARES_CUDA_ARCHS`, `NVCC` (with `CUDA_PATH`, `CUDA_HOME`) and

@@ -57,6 +57,9 @@ impl Clock for ManualClock {
 /// The least a model without a named context is loaded with next to others.
 const LEAST: u64 = 2;
 
+/// What a fetch waits for, and how it ends.
+type Absent = (Gate, Result<(), String>);
+
 #[derive(Default)]
 struct Machine {
     /// Free units of every device.
@@ -73,6 +76,9 @@ struct Machine {
     engines: Mutex<HashMap<String, Arc<MockEngine>>>,
     /// What a model's engine does with a request, where it is not the usual.
     scripts: Mutex<HashMap<String, Vec<Step>>>,
+    /// Models by name that are not there: what their fetch waits for, and how
+    /// it ends.
+    absent: Mutex<HashMap<String, Absent>>,
 }
 
 impl Machine {
@@ -92,6 +98,15 @@ impl Machine {
         let latch = Gate::default();
         self.latches.lock().unwrap().insert(model.to_owned(), latch.clone());
         latch
+    }
+
+    /// The model's files are to be fetched first, which ends as `result` says
+    /// once the test opens the gate.
+    fn absent(&self, model: &str, result: Result<(), &str>) -> Gate {
+        let gate = Gate::default();
+        let result = result.map_err(str::to_owned);
+        self.absent.lock().unwrap().insert(model.to_owned(), (gate.clone(), result));
+        gate
     }
 
     fn engine(&self, model: &str) -> Arc<MockEngine> {
@@ -185,6 +200,23 @@ impl Loader for Loads {
         machine.engines.lock().unwrap().insert(id.clone(), engine.clone());
         let ram = site.ram.unwrap_or(0);
         Ok(Box::new(Running { machine: machine.clone(), id, engine, taken, ram }))
+    }
+
+    fn fetches(&self, preset: &Preset) -> Option<String> {
+        let absent = self.0.absent.lock().unwrap().contains_key(&preset.id);
+        absent.then(|| format!("the files of {}", preset.id))
+    }
+
+    fn fetch(&self, preset: &Preset, ram: Option<u64>) -> Result<(), LoadFailure> {
+        let id = preset.id.clone();
+        self.0.log.lock().unwrap().push(format!("fetch {id} with {ram:?}"));
+        let (gate, result) = self.0.absent.lock().unwrap()[&id].clone();
+        gate.wait();
+        if result.is_ok() {
+            self.0.absent.lock().unwrap().remove(&id);
+        }
+        self.0.log.lock().unwrap().push(format!("fetched {id}"));
+        result.map_err(LoadFailure::Failed)
     }
 
     fn stop(&self) {
@@ -711,7 +743,129 @@ async fn a_drain_tells_the_requests_that_wait_for_a_load_and_serves_the_others()
     assert_eq!(w.machine.free(), [10, 10], "everything is given back");
 }
 
+// --- fetching -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn while_a_model_is_fetched_the_others_are_loaded_used_and_unloaded() {
+    let w = world(THREE, &[10, 10]);
+    let network = w.machine.absent("a", Ok(()));
+    let waiting = w.request("a");
+    w.until_logged("fetch a with None").await;
+    let fetching = ("loading".to_owned(), Some("fetching the files of a".to_owned()));
+    assert_eq!(w.status("a"), fetching);
+
+    drop(w.models.acquire("c").await.unwrap());
+    w.models.ask_unload("c").unwrap();
+    w.until("c", "unloaded").await;
+    drop(w.models.acquire("b").await.unwrap());
+    assert!(!waiting.is_finished() && w.status("a") == fetching);
+
+    network.open();
+    assert_eq!(waiting.await.unwrap().unwrap().id(), "a");
+    assert_eq!(
+        w.machine.log(),
+        ["fetch a with None", "load c", "unload c", "load b", "fetched a", "load a"]
+    );
+    // It is there now: the next load fetches nothing.
+    w.models.ask_unload("a").unwrap();
+    w.until("a", "unloaded").await;
+    drop(w.models.acquire("a").await.unwrap());
+    assert_eq!(w.machine.log()[6..], ["unload a", "load a"]);
+}
+
+#[tokio::test]
+async fn a_fetch_that_fails_is_the_reason_and_the_next_request_tries_again() {
+    let w = world(THREE, &[10, 10]);
+    w.machine.absent("a", Err("no network: place the file by hand")).open();
+    let (first, second) = (w.request("a"), w.request("first"));
+    for request in [first, second] {
+        let reason = "no network: place the file by hand".to_owned();
+        let failed = AcquireError::Failed { model: "a".into(), reason };
+        assert_eq!(request.await.unwrap().unwrap_err(), failed);
+    }
+    let (status, reason) = w.status("a");
+    assert_eq!((status.as_str(), reason.as_deref().unwrap().contains("by hand")), ("failed", true));
+    assert!(!w.machine.log().iter().any(|line| line == "load a"));
+
+    w.machine.absent("a", Ok(())).open();
+    drop(w.models.acquire("a").await.unwrap());
+    assert!(w.is("a", "loaded"));
+}
+
+#[tokio::test]
+async fn one_model_is_fetched_at_a_time_with_the_ram_it_could_have() {
+    let ini = format!("[*]\nram = 1000\n{THREE}ram = 600\n");
+    let w = world(&ini, &[10, 10]);
+    let (a, d) = (w.machine.absent("a", Ok(())), w.machine.absent("d", Ok(())));
+    let first = w.request("a");
+    w.until_logged("fetch a with Some(1000)").await;
+    let second = w.request("d");
+    eventually("d to wait for its turn", || w.status("d").1.is_some()).await;
+    d.open();
+    assert!(!w.machine.log().iter().any(|line| line.starts_with("fetch d")));
+    a.open();
+    drop(first.await.unwrap().unwrap());
+    drop(second.await.unwrap().unwrap());
+    w.until_logged("fetch d with Some(600)").await;
+}
+
+#[tokio::test]
+async fn a_request_that_goes_away_does_not_end_the_download() {
+    let w = world(THREE, &[10, 10]);
+    let network = w.machine.absent("a", Ok(()));
+    let gone = w.request("a");
+    w.until_logged("fetch a with None").await;
+    gone.abort();
+    let _ = gone.await;
+    network.open();
+    w.until_logged("fetched a").await;
+    w.until("a", "unloaded").await;
+    assert!(!w.machine.log().iter().any(|line| line == "load a"), "nobody waits for it");
+    drop(w.models.acquire("a").await.unwrap());
+    assert_eq!(w.machine.log(), ["fetch a with None", "fetched a", "load a"]);
+
+    // A request that comes while it is fetched for another waits for the same fetch.
+    let network = w.machine.absent("b", Ok(()));
+    let gone = w.request("b");
+    w.until_logged("fetch b with None").await;
+    gone.abort();
+    let _ = gone.await;
+    w.models.ask_load("b").unwrap();
+    network.open();
+    w.until("b", "loaded").await;
+}
+
+#[tokio::test]
+async fn a_stop_tells_the_loader_and_the_requests_that_wait() {
+    let w = world(THREE, &[10, 10]);
+    let network = w.machine.absent("a", Err("stopped"));
+    let waiting = w.request("a");
+    w.until_logged("fetch a with None").await;
+    w.models.drain();
+    assert_eq!(waiting.await.unwrap().unwrap_err(), AcquireError::Stopping);
+    assert!(w.machine.log().iter().any(|line| line == "stop"), "the loader ends its download");
+    network.open();
+    w.models.shutdown().await;
+}
+
 // --- the routes ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn props_of_a_model_by_name_that_is_not_there_say_so() {
+    let dir = common::scratch("props-by-name");
+    let ini = format!(
+        "[x]\nmodel = qwen3.8-27b\nquant = UD-IQ1_S\nmodels-dir = {}\ntemperature = 0.5\n",
+        dir.display()
+    );
+    let w = world(&ini, &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    let (status, props) = json(get(&app, "/props?model=x").await).await;
+    assert_eq!(status, 200, "{props}");
+    assert_eq!((&props["model"], &props["loaded"]), (&"x".into(), &false.into()));
+    let said = props["not_downloaded"].as_str().unwrap();
+    assert!(said.starts_with("Qwen3.8 27B UD-IQ1_S (5.77 GiB"), "{said}");
+    assert!(w.machine.log().is_empty(), "nothing is fetched for it");
+}
 
 #[tokio::test]
 async fn the_routes_list_load_and_unload_models_and_a_request_loads_its_own() {

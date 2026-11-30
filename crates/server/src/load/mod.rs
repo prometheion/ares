@@ -17,6 +17,7 @@
 //!   the model built, the engine started, what it took.
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
+//! - `fetch.rs` fetches the files of a model by name that are not there.
 //! - `devices.rs` opens and describes the devices and their links.
 //! - `ram.rs` is the host RAM of both: one limit, what the engine needs to
 //!   run, and the machine it follows (`Budget`).
@@ -26,6 +27,7 @@
 //!   what the engine found when it started.
 
 mod devices;
+mod fetch;
 mod files;
 mod host;
 mod products;
@@ -42,11 +44,15 @@ use std::time::Instant;
 use ares_api::Engine;
 use ares_core::units::{Bytes, MIB};
 use ares_gguf::Gguf;
+use ares_hub::Hub;
 use ares_runtime::Runtime;
 
-pub(crate) use devices::Held;
+pub(crate) use devices::{
+    DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
+};
 pub(crate) use files::chat_options;
 pub use ram::{follow, machine};
+pub(crate) use vram::room_before;
 pub use vram::set_vram_cap;
 
 use crate::models::{LoadFailure, Loader, Site, Unit};
@@ -318,10 +324,24 @@ impl Unit for Loaded {
 
 /// Loads models onto the devices: the server's [`Loader`]. Once the server
 /// stops ([`Loader::stop`]), a load that runs fills the tiers of experts no
-/// further and ends with what its devices hold, which the stop then unloads.
+/// further and ends with what its devices hold, which the stop then unloads;
+/// a download that runs ends and keeps what it has.
+///
+/// Only a loader that was handed a [`Hub`] can fetch
+/// ([`DeviceLoader::fetching`]): the server's, and `ares setup`'s. The default
+/// one has none, so a load of the self-check, a test or an example never uses
+/// the network; a model by name that is not there is refused by name.
 #[derive(Debug, Default, Clone)]
 pub struct DeviceLoader {
     stop: Arc<AtomicBool>,
+    hub: Option<Hub>,
+}
+
+impl DeviceLoader {
+    /// A loader that fetches from `hub` what a model by name needs.
+    pub fn fetching(hub: Hub) -> Self {
+        Self { stop: Arc::default(), hub: Some(hub) }
+    }
 }
 
 impl Loader for DeviceLoader {
@@ -339,8 +359,67 @@ impl Loader for DeviceLoader {
         }
     }
 
+    fn fetches(&self, preset: &crate::preset::Preset) -> Option<String> {
+        self.hub.as_ref()?;
+        crate::names::missing(&preset.options.load)
+    }
+
+    fn fetch(&self, preset: &crate::preset::Preset, ram: Option<u64>) -> Result<(), LoadFailure> {
+        let Some(hub) = &self.hub else { return Ok(()) };
+        let options = LoadOptions { ram, ..preset.options.load.clone() };
+        let survey = |options: &LoadOptions, dir: &std::path::Path| {
+            crate::recommend::Machine::survey(options, Some(dir))
+        };
+        fetch::fetch(hub, &options, &survey, &self.stop)
+            .map_err(|error| LoadFailure::Failed(error.to_string()))
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// What a load of a model that is not there would come to: the planner over a
+/// header ([`Gguf::hollow`]) and over facts of devices that are not open.
+pub(crate) mod outlook {
+    use ares_gguf::Gguf;
+
+    use super::{DeviceFacts, LoadError, LoadOptions, qwen4exp, qwen35};
+
+    pub(crate) use super::qwen4exp::Outlook as Experts;
+    pub(crate) use super::qwen35::Outlook as Dense;
+
+    /// A dense model.
+    pub(crate) fn dense(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        devices: &[DeviceFacts],
+    ) -> Result<Dense, LoadError> {
+        qwen35::outlook(gguf, options, devices)
+    }
+
+    /// A mixture of experts.
+    pub(crate) fn experts(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        devices: &[DeviceFacts],
+        peers: bool,
+        drafter_bytes: u64,
+    ) -> Result<Experts, LoadError> {
+        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes)
+    }
+
+    /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.
+    pub(crate) fn drafter_rows(gguf: &Gguf) -> u64 {
+        qwen4exp::drafter_rows(gguf)
+    }
+
+    /// Refuses what `options` ask of the model of `gguf` that no load would do.
+    pub(crate) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+        match gguf.architecture() {
+            Some(ares_model::qwen35::config::ARCHITECTURE) => qwen35::check(gguf, options),
+            _ => qwen4exp::check(gguf, options),
+        }
     }
 }
 
@@ -367,7 +446,8 @@ pub(crate) struct Described {
 /// Reads [`Described`] for the model of `options`: the file's metadata and
 /// its tokenizer, no tensor. Call it where waiting is allowed.
 pub(crate) fn read_described(options: &LoadOptions) -> Result<Described, LoadError> {
-    let gguf = Gguf::open(&options.model)?;
+    let options = &crate::names::resolve(options)?;
+    let gguf = open(options)?;
     let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?.to_owned();
     let tokenizer =
         ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;
@@ -394,7 +474,9 @@ fn load_until(
     stop: &Arc<AtomicBool>,
 ) -> Result<Loaded, LoadError> {
     let begun = Instant::now();
-    let gguf = Gguf::open(&options.model)?;
+    let options = &crate::names::resolve(options)?;
+    let gguf = open(options)?;
+    debug_assert!(!gguf.is_hollow(), "a model opened from its file");
     let architecture = gguf.architecture().map(str::to_owned);
     tracing::info!(
         path = %options.model.display(),
@@ -412,6 +494,17 @@ fn load_until(
         }
         host::ARCHITECTURE => host::load(options, begun),
         _ => Err(LoadError::Architecture(architecture)),
+    }
+}
+
+/// Opens the model file of `options`; one that is not there may have been meant as a model by name.
+fn open(options: &LoadOptions) -> Result<Gguf, LoadError> {
+    match Gguf::open(&options.model) {
+        Err(error) if !options.model.exists() => Err(refuse(format!(
+            "cannot open the model: {error} (the models by name are {})",
+            ares_hub::table::names()
+        ))),
+        opened => Ok(opened?),
     }
 }
 
