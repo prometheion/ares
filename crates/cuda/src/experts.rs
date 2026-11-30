@@ -44,6 +44,8 @@
 //! for all the rows that picked it, from an address the caller gives for the expert (a
 //! slot, transit memory).
 
+use std::sync::{Arc, Mutex};
+
 use ares_core::GgmlType;
 
 use crate::device::Device;
@@ -53,6 +55,10 @@ use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Module};
 use crate::stream::Stream;
+
+mod measure;
+
+pub use measure::ExpertSample;
 
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
@@ -77,12 +83,66 @@ const FIELDS_ROWS: [u32; 4] = [2, 2, 2, 3];
 /// model). IQ2_S, Q4_K and Q5_K were slower at one row, so they keep the plain form.
 const WHOLE_ROW_GATE_UP: [GgmlType; 2] = [GgmlType::IQ2_XXS, GgmlType::IQ1_M];
 
+/// The gate and up types of the plain form that have its second shape (`ares_expert_gate_up_w4_*`
+/// in `kernels/experts.cu`: 4 warps a block, each 8 values two at a time, the same bits as the
+/// first): the types of the Flash-Next files that take the plain form. Which shape runs for each
+/// number of rows is measured on the device ([`ExpertKernels::measure`]).
+const GATE_UP_SHAPED: [GgmlType; 3] = [GgmlType::IQ2_S, GgmlType::Q4_K, GgmlType::Q5_K];
+
+/// The down types that have a kernel in rows (`ares_expert_down_rows_*`: a warp takes 4 output
+/// rows whole, 2 warps a block): those of blocks of 32 values in the UD files. It sums in
+/// another order than the template's kernel, so one of the two runs for every number of rows of
+/// a shape on a device; which is measured ([`ExpertKernels::measure`]).
+const DOWN_IN_ROWS: [GgmlType; 2] = [GgmlType::Q5_1, GgmlType::Q8_0];
+
+/// Threads of a block of the second shape of gate and up, and output rows of a block of the
+/// kernel in rows.
+const GATE_UP_W4_THREADS: u32 = 128;
+const DOWN_ROWS_THREADS: u32 = 64;
+const DOWN_ROWS_PER_BLOCK: u32 = 8;
+
+/// How the decode kernels of the experts run the layers of one shape on one device
+/// ([`ExpertKernels::measure`]). Every choice gives a row the same bits alone and in a batch:
+/// the two shapes of gate and up the same bits, and down one form for every number of rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertChoice {
+    /// For steps of up to 1, 2, 4 and 8 rows: whether gate and up take the second shape of the
+    /// plain form.
+    pub gate_up_w4: [bool; 4],
+    /// Whether down takes the kernel in rows.
+    pub down_rows: bool,
+    /// Whether this was measured on the device; otherwise the kernels of the first shape and of
+    /// the template run.
+    pub measured: bool,
+    /// What the probe measured, microseconds a layer, for 1, 2, 4 and 8 rows: gate and up in
+    /// the first and the second shape, and the layer's experts whole (gate and up in the first
+    /// shape) with down in the template's kernel and in rows; 0 where nothing was measured (a
+    /// type without the other kernel).
+    pub gate_up_us: [[f32; 2]; 4],
+    pub down_us: [[f32; 2]; 4],
+}
+
+impl ExpertChoice {
+    /// The kernels a shape runs that was not measured.
+    pub const DEFAULT: Self = Self {
+        gate_up_w4: [false; 4],
+        down_rows: false,
+        measured: false,
+        gate_up_us: [[0.0; 2]; 4],
+        down_us: [[0.0; 2]; 4],
+    };
+}
+
 /// The order in which the decode kernels store a pair's hidden values
 /// (`ares_hidden_position` in `kernels/expert_layout.cuh`): the value `j` of every group of
 /// 32 is at [`hidden_position`]`(order, j)` of the group.
 pub fn hidden_position(order: u32, j: u32) -> u32 {
     if order == 0 { j } else { (j & 16) | ((j & 3) << 2) | ((j >> 2) & 3) }
 }
+
+/// Warps of a block of the router's logits, a warp per expert (`ARES_ROUTER_WARPS` in
+/// `kernels/expert_layout.cuh`).
+const ROUTER_WARPS: u32 = 2;
 
 /// The most experts a layer may have (`ARES_EXPERT_MAX_EXPERTS`).
 pub const EXPERT_MAX_EXPERTS: u32 = 1024;
@@ -537,6 +597,22 @@ impl<'a> PredictedList<'a> {
     }
 }
 
+/// The kernels of `table` (per type of [`TYPES`]) for `ty`, when `chosen` and the type has them.
+fn other_kernel(
+    table: &[Option<[Function; 4]>],
+    ty: GgmlType,
+    chosen: bool,
+) -> Option<&[Function; 4]> {
+    types::index(ty).and_then(|i| table[i].as_ref()).filter(|_| chosen)
+}
+
+/// Which kernels of a layer's experts a launch runs ([`ExpertKernels::experts_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launch {
+    Both,
+    GateUp,
+}
+
 /// The kernels of the mixture of experts on one device.
 #[derive(Debug, Clone)]
 pub struct ExpertKernels {
@@ -557,6 +633,12 @@ pub struct ExpertKernels {
     /// (`kernels/expert_down_q2.cuh`), for steps of up to 1, 2, 4 and 8 rows: in place of
     /// the type's kernel in `typed` where the inner width allows ([`ExpertKernels::fields`]).
     down_fields: [Function; 4],
+    /// Per type of [`TYPES`], for steps of up to 1, 2, 4 and 8 rows: the second shape of gate
+    /// and up ([`GATE_UP_SHAPED`]) and down in rows ([`DOWN_IN_ROWS`]), where the type has them.
+    gate_up_w4: Vec<Option<[Function; 4]>>,
+    down_rows: Vec<Option<[Function; 4]>>,
+    /// What [`ExpertKernels::measure`] chose per shape, shared by the clones.
+    choices: Arc<Mutex<Vec<(ExpertShape, ExpertChoice)>>>,
 }
 
 /// The most rows of a step each of the decode kernels of the experts takes (`_r1`, `_r2`,
@@ -586,6 +668,20 @@ impl ExpertKernels {
         let fields =
             |suffix: &str| module.function(&format!("ares_expert_down_fields_q2_0{suffix}"));
         let down_fields = [fields("_r1")?, fields("_r2")?, fields("_r4")?, fields("")?];
+        let other = |prefix: &str, types: &[GgmlType]| -> Result<Vec<Option<[Function; 4]>>> {
+            TYPES
+                .iter()
+                .map(|t| {
+                    if !types.contains(&t.ty) {
+                        return Ok(None);
+                    }
+                    let f = |suffix: &str| module.function(&format!("{prefix}{}{suffix}", t.ty));
+                    Ok(Some([f("_r1")?, f("_r2")?, f("_r4")?, f("")?]))
+                })
+                .collect()
+        };
+        let gate_up_w4 = other("ares_expert_gate_up_w4_", &GATE_UP_SHAPED)?;
+        let down_rows = other("ares_expert_down_rows_", &DOWN_IN_ROWS)?;
         Ok(Self {
             device: device.clone(),
             logits: module.function("ares_expert_logits")?,
@@ -598,7 +694,26 @@ impl ExpertKernels {
             predict_pick: module.function("ares_expert_predict_pick")?,
             typed,
             down_fields,
+            gate_up_w4,
+            down_rows,
+            choices: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// How the kernels run layers of `shape` on this device: what [`ExpertKernels::measure`]
+    /// or [`ExpertKernels::keep_choice`] chose, else [`ExpertChoice::DEFAULT`].
+    pub fn choice(&self, shape: &ExpertShape) -> ExpertChoice {
+        let choices = self.choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.iter().find(|(s, _)| s == shape).map_or(ExpertChoice::DEFAULT, |(_, c)| *c)
+    }
+
+    /// Runs layers of `shape` as `choice` says from now on (a test or a bench that compares
+    /// the kernels; a loader measures, [`ExpertKernels::measure`]). A choice of a kernel the
+    /// shape's types do not have is taken as the default's.
+    pub fn keep_choice(&self, shape: &ExpertShape, choice: ExpertChoice) {
+        let mut choices = self.choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.retain(|(s, _)| s != shape);
+        choices.push((*shape, choice));
     }
 
     /// Whether the down matrices of `shape` go through the down kernel of Q2_0 that multiplies
@@ -784,10 +899,10 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(n_rows);
-        let blocks = shape.n_experts.div_ceil(MMVQ_ROWS_PER_BLOCK);
+        let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
         // SAFETY: the argument list matches ares_expert_logits (the float
         // weight kernel); the ranges are the caller's guarantee.
-        unsafe { self.logits.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
+        unsafe { self.logits.launch(stream, [blocks, 1, 1], [ROUTER_WARPS * 32, 1, 1], 0, args) }
     }
 
     /// Picks the experts of `n_rows` rows from their logits: each row's
@@ -914,11 +1029,17 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(n_rows);
-        let blocks = shape.n_experts.div_ceil(MMVQ_ROWS_PER_BLOCK);
+        let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
         // SAFETY: the argument list matches ares_expert_predict_logits; the ranges are the
         // caller's guarantee.
         unsafe {
-            self.predict_logits.launch(stream, [blocks, n, 1], [MMVQ_THREADS, 1, 1], 0, args)?;
+            self.predict_logits.launch(
+                stream,
+                [blocks, n, 1],
+                [ROUTER_WARPS * 32, 1, 1],
+                0,
+                args,
+            )?;
         }
         let threads = shape.n_experts.next_multiple_of(32);
         let args = Args::new()
@@ -1092,6 +1213,50 @@ impl ExpertKernels {
         n_rows: u32,
         groups: Option<u32>,
     ) -> Result<()> {
+        let choice = self.choice(shape);
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            self.experts_with(
+                stream,
+                shape,
+                pool,
+                slot_table,
+                record,
+                act,
+                hidden,
+                out,
+                host,
+                n_rows,
+                groups,
+                &choice,
+                Launch::Both,
+            )
+        }
+    }
+
+    /// [`ExpertKernels::experts`] with the kernels `choice` names, and only gate and up when
+    /// `launch` says so (the probe of [`ExpertKernels::measure`] times them alone).
+    ///
+    /// # Safety
+    ///
+    /// That of [`ExpertKernels::experts`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn experts_with(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        pool: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        host: Option<DevicePtr>,
+        n_rows: u32,
+        groups: Option<u32>,
+        choice: &ExpertChoice,
+        launch: Launch,
+    ) -> Result<()> {
         shape.check()?;
         check_rows(n_rows)?;
         let host = host.unwrap_or(DevicePtr::NULL);
@@ -1109,6 +1274,10 @@ impl ExpertKernels {
                 .ok_or_else(|| invalid("expert shape", "no kernel for the types".into()))
         };
         let (gate_up, down) = (&kernel(shape.gate_ty)?.0, &kernel(shape.down_ty)?.1);
+        let gate_up_w4 = other_kernel(&self.gate_up_w4, shape.gate_ty, choice.gate_up_w4[rows])
+            .map(|f| &f[rows]);
+        let down_rows =
+            other_kernel(&self.down_rows, shape.down_ty, choice.down_rows).map(|f| &f[rows]);
         check_align("expert pool", pool, 16)?;
         check_align("slot table", slot_table, 4)?;
         check_align("route record", record, 4)?;
@@ -1139,9 +1308,16 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(order);
         let tiles = shape.n_ff / GATE_UP_VALUES;
+        let (gate_up, threads) = match gate_up_w4 {
+            Some(w4) => (w4, GATE_UP_W4_THREADS),
+            None => (gate_up, GATE_UP_THREADS),
+        };
         // SAFETY: the argument list matches the ares_expert_gate_up_* kernels;
         // the ranges are the caller's guarantee.
-        unsafe { gate_up.launch(stream, [tiles, groups, 1], [GATE_UP_THREADS, 1, 1], 0, args)? };
+        unsafe { gate_up.launch(stream, [tiles, groups, 1], [threads, 1, 1], 0, args)? };
+        if launch == Launch::GateUp {
+            return Ok(());
+        }
 
         let args = Args::new()
             .ptr(pool)
@@ -1172,6 +1348,10 @@ impl ExpertKernels {
                     args,
                 )
             }
+        } else if let Some(rows) = down_rows {
+            let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_BLOCK);
+            // SAFETY: the argument list matches the ares_expert_down_rows_* kernels.
+            unsafe { rows.launch(stream, [blocks, 1, 1], [DOWN_ROWS_THREADS, 1, 1], 0, args) }
         } else {
             let blocks = shape.n_embd.div_ceil(MMVQ_ROWS_PER_BLOCK);
             // SAFETY: the argument list matches the ares_expert_down_* kernels.

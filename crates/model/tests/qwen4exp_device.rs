@@ -24,7 +24,8 @@ use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, Device, ExpertShape, Precision, Prune, PruneRule, PruneWeights, peer_access,
+    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, Precision, Prune, PruneRule,
+    PruneWeights, peer_access,
 };
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
@@ -1363,105 +1364,147 @@ impl Probe for ExpertRows<'_> {
 fn expert_types_match_the_reference(part: usize) {
     let Some(devices) = devices() else { return };
     for (gate_ty, down_ty) in type_pairs().into_iter().skip(7 * part).take(7) {
-        let synthetic = model_of(41, down_ty);
-        let name = format!("types-{gate_ty}-{down_ty}");
-        let gguf = open(&name, &synthetic.bytes_with_experts(gate_ty, down_ty));
-        let c = Config::from_gguf(&gguf).unwrap();
-        let w = Weights::load(&gguf, &c).unwrap();
-        let reference = Reference::new(&c, &w);
-        let steps = [8usize, 3, 64, 20, 1];
-        let prompt = synthetic.shape.tokens(steps.iter().sum(), 9);
-        let open_session = || {
-            let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
-            opts.model.part.max_rows = 64;
-            let mut session =
-                Session::open(&gguf, &c, &w, devices.clone(), opts).expect("the model opens");
-            let n_expert = c.experts.count as u32;
-            session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
-            session
-        };
-
-        // Layer by layer: [up to eight rows, more][expert output, residual] of the rows
-        // that are compared.
-        let mut session = open_session();
-        let mut state = SequenceState::new(&c);
-        let mut worst = [[0.0f64; 2]; 2];
-        let (mut rows, mut compared, mut at) = (0, 0, 0);
-        for count in steps {
-            let tokens = &prompt[at..at + count];
-            at += count;
-            let wide = usize::from(count > 8);
-            let layers = expected(&reference, &c, &w, &state, tokens);
-            let mut probe = ExpertRows {
-                expected: &layers,
-                n: c.n_embd,
-                worst: worst[wide],
-                rows: 0,
-                compared: 0,
-            };
-            session
-                .step_probed(
-                    &[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }],
-                    &mut probe,
-                )
-                .unwrap();
-            worst[wide] = probe.worst;
-            rows += probe.rows;
-            compared += probe.compared;
-            let window = reference.window(&state, tokens, LogitRows::None).unwrap();
-            reference.commit(&mut state, &window, count).unwrap();
-        }
-        drop(session);
-
-        // A free run.
-        let mut session = open_session();
-        let mut state = SequenceState::new(&c);
-        let (mut at, mut logits) = (0, [0.0f64; 2]);
-        for count in steps {
-            let tokens = &prompt[at..at + count];
-            at += count;
-            let picks = session
-                .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])
-                .unwrap()
-                .to_vec();
-            let window = reference.window(&state, tokens, LogitRows::All).unwrap();
-            let want = window.logits_of(count - 1).unwrap();
-            let got = session.logits(0).unwrap();
-            let error = rel_rms(got, want);
-            // A maximum drops what is not a number.
-            assert!(
-                error.is_finite() && got.iter().all(|v| v.is_finite()),
-                "{gate_ty} and {down_ty}: the logits after {at} tokens are not numbers"
-            );
-            assert!(
-                is_near_best(picks[0], want, error),
-                "{gate_ty} and {down_ty}: the most likely token after {at} tokens ({error:.2e})"
-            );
-            let wide = usize::from(count > 8);
-            logits[wide] = logits[wide].max(error);
-            reference.commit(&mut state, &window, count).unwrap();
-        }
-        eprintln!(
-            "  ERR {gate_ty} and {down_ty}, {} device(s): the experts of a row differ from the \
-             reference's by at most {:.2e} (up to eight rows) and {:.2e} (64 and 20 rows), the \
-             residual by {:.2e} and {:.2e}, in the {compared} of {rows} rows of layers that made \
-             the reference's choices; the logits of a free run by {:.2e} and {:.2e} (relative \
-             RMS)",
-            devices.len(),
-            worst[0][0],
-            worst[1][0],
-            worst[0][1],
-            worst[1][1],
-            logits[0],
-            logits[1],
-        );
-        for (wide, (experts, residual)) in [EXPERT_ROW_8BIT, EXPERT_ROW_F16].iter().enumerate() {
-            let what = format!("{gate_ty} and {down_ty}, {}", ["up to eight rows", "wide"][wide]);
-            assert!(worst[wide][0] < *experts, "{what}: experts {:.2e}", worst[wide][0]);
-            assert!(worst[wide][1] < *residual, "{what}: residual {:.2e}", worst[wide][1]);
-        }
-        assert!(compared * 100 >= rows * 97, "{compared} of {rows} rows could be compared");
+        check_expert_types(&devices, gate_ty, down_ty, None);
     }
+}
+
+/// The kernels a device's probe may choose instead of the first ones (the second shape of gate
+/// and up, down in rows), forced on every device, in a model with the down types of the UD
+/// files, held to the reference as [`expert_types_match_the_reference`] holds every type.
+#[test]
+fn the_kernels_a_probe_may_choose_match_the_reference_in_a_model() {
+    let Some(devices) = devices() else { return };
+    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    for (gate_ty, down_ty) in [(GgmlType::IQ2_S, GgmlType::Q5_1), (GgmlType::IQ2_S, GgmlType::Q8_0)]
+    {
+        check_expert_types(&devices, gate_ty, down_ty, Some(other));
+    }
+}
+
+/// [`expert_types_match_the_reference`] for the model with experts of `gate_ty` and `down_ty`,
+/// with the kernels `choice` names on every device when it is given.
+fn check_expert_types(
+    devices: &[Device],
+    gate_ty: GgmlType,
+    down_ty: GgmlType,
+    choice: Option<ExpertChoice>,
+) {
+    let synthetic = model_of(41, down_ty);
+    let name = format!("types-{gate_ty}-{down_ty}");
+    let gguf = open(&name, &synthetic.bytes_with_experts(gate_ty, down_ty));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    if let Some(choice) = choice {
+        let shape = ExpertShape {
+            n_embd: c.n_embd as u32,
+            n_ff: c.experts.ff as u32,
+            n_experts: c.experts.count as u32,
+            top_k: c.experts.used as u32,
+            gate_ty,
+            down_ty,
+        };
+        for device in devices {
+            ExpertKernels::assume(device.ordinal(), &shape, choice);
+        }
+    }
+    let reference = Reference::new(&c, &w);
+    let steps = [8usize, 3, 64, 20, 1];
+    let prompt = synthetic.shape.tokens(steps.iter().sum(), 9);
+    let open_session = || {
+        let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+        opts.model.part.max_rows = 64;
+        let mut session =
+            Session::open(&gguf, &c, &w, devices.to_vec(), opts).expect("the model opens");
+        if let Some(choice) = choice {
+            for part in session.report() {
+                assert!(
+                    part.experts.iter().all(|(_, c)| c.gate_up_w4 == choice.gate_up_w4
+                        && c.down_rows == choice.down_rows),
+                    "the parts run the forced kernels: {:?}",
+                    part.experts
+                );
+            }
+        }
+        let n_expert = c.experts.count as u32;
+        session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+        session
+    };
+
+    // Layer by layer: [up to eight rows, more][expert output, residual] of the rows
+    // that are compared.
+    let mut session = open_session();
+    let mut state = SequenceState::new(&c);
+    let mut worst = [[0.0f64; 2]; 2];
+    let (mut rows, mut compared, mut at) = (0, 0, 0);
+    for count in steps {
+        let tokens = &prompt[at..at + count];
+        at += count;
+        let wide = usize::from(count > 8);
+        let layers = expected(&reference, &c, &w, &state, tokens);
+        let mut probe =
+            ExpertRows { expected: &layers, n: c.n_embd, worst: worst[wide], rows: 0, compared: 0 };
+        session
+            .step_probed(
+                &[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }],
+                &mut probe,
+            )
+            .unwrap();
+        worst[wide] = probe.worst;
+        rows += probe.rows;
+        compared += probe.compared;
+        let window = reference.window(&state, tokens, LogitRows::None).unwrap();
+        reference.commit(&mut state, &window, count).unwrap();
+    }
+    drop(session);
+
+    // A free run.
+    let mut session = open_session();
+    let mut state = SequenceState::new(&c);
+    let (mut at, mut logits) = (0, [0.0f64; 2]);
+    for count in steps {
+        let tokens = &prompt[at..at + count];
+        at += count;
+        let picks = session
+            .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])
+            .unwrap()
+            .to_vec();
+        let window = reference.window(&state, tokens, LogitRows::All).unwrap();
+        let want = window.logits_of(count - 1).unwrap();
+        let got = session.logits(0).unwrap();
+        let error = rel_rms(got, want);
+        // A maximum drops what is not a number.
+        assert!(
+            error.is_finite() && got.iter().all(|v| v.is_finite()),
+            "{gate_ty} and {down_ty}: the logits after {at} tokens are not numbers"
+        );
+        assert!(
+            is_near_best(picks[0], want, error),
+            "{gate_ty} and {down_ty}: the most likely token after {at} tokens ({error:.2e})"
+        );
+        let wide = usize::from(count > 8);
+        logits[wide] = logits[wide].max(error);
+        reference.commit(&mut state, &window, count).unwrap();
+    }
+    eprintln!(
+        "  ERR {gate_ty} and {down_ty}, {} device(s): the experts of a row differ from the \
+         reference's by at most {:.2e} (up to eight rows) and {:.2e} (64 and 20 rows), the \
+         residual by {:.2e} and {:.2e}, in the {compared} of {rows} rows of layers that made \
+         the reference's choices; the logits of a free run by {:.2e} and {:.2e} (relative \
+         RMS)",
+        devices.len(),
+        worst[0][0],
+        worst[1][0],
+        worst[0][1],
+        worst[1][1],
+        logits[0],
+        logits[1],
+    );
+    for (wide, (experts, residual)) in [EXPERT_ROW_8BIT, EXPERT_ROW_F16].iter().enumerate() {
+        let what = format!("{gate_ty} and {down_ty}, {}", ["up to eight rows", "wide"][wide]);
+        assert!(worst[wide][0] < *experts, "{what}: experts {:.2e}", worst[wide][0]);
+        assert!(worst[wide][1] < *residual, "{what}: residual {:.2e}", worst[wide][1]);
+    }
+    assert!(compared * 100 >= rows * 97, "{compared} of {rows} rows could be compared");
 }
 
 /// The matrices the device multiplies unquantized (the stream mixers' down, up and inject,

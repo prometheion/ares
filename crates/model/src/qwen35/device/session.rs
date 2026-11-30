@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use ares_cuda::{Device, ENTRY_CELLS};
 use ares_runtime::{
-    Commit, Executor, FREED_PER_RECORD, GpuConfig, GpuExecutor, Model, Pick, RecordWriter, Row,
-    RuntimeError, StepMeta, StepOutput, TableUpdate,
+    Commit, Executor, FREED_PER_RECORD, GpuConfig, GpuExecutor, GraphCounts, Model, Pick,
+    RecordWriter, Row, RuntimeError, StepMeta, StepOutput, TableUpdate,
 };
 
 use ares_sampler::{LogprobOut, Logprobs, SampleParams};
@@ -291,6 +291,12 @@ impl Session {
     /// What the last step took.
     pub fn last_time(&self) -> StepTime {
         self.last
+    }
+
+    /// How each device has run pieces of its steps as CUDA graphs so far, as of the last
+    /// step.
+    pub fn graph_counts(&self) -> Vec<GraphCounts> {
+        self.out.devices.iter().map(|d| d.graphs).collect()
     }
 }
 

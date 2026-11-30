@@ -10,7 +10,7 @@ use std::path::Path;
 
 use ares_cuda::{CacheFormat, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::qwen35::device::{Harness, Layouts, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::gpu;
 use common::helpers::{argmax, argmax_lead, env_path, read_f32, rel_l2, rel_max};
@@ -260,6 +260,70 @@ fn the_forward_pass_agrees_with_the_reference_and_llama_cpp() {
                     ref_rows[n - 1].0
                 );
             }
+        }
+    }
+}
+
+/// Steps of few rows run their blocks as CUDA graphs, recorded again at every step: the
+/// logits are those of the same steps launched kernel by kernel, bit for bit, through decode
+/// steps, draft windows with their commits and a wide step between them.
+#[test]
+fn steps_in_graphs_give_the_bits_of_their_launches() {
+    let (Some(device), Some(path), Some(capture)) =
+        (gpu(), env_path("ARES_TEST_QWEN35_0_8B"), env_path("ARES_TEST_QWEN35_CAPTURE"))
+    else {
+        return;
+    };
+    let gguf = Gguf::open(path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let ids = read_ids(&capture.join("english/base/prompt.tokens"));
+    let prompt = 60usize;
+    // The layouts fixed: measured at each load, they may differ between the two harnesses.
+    for (precision, layouts) in [
+        (Precision::Fast, Layouts::File),
+        (Precision::Fast, Layouts::Device),
+        (Precision::Exact, Layouts::File),
+    ] {
+        let opts = Options { layouts, ..options(precision) };
+        let run = |graphs: bool| {
+            let mut harness = Harness::open(device, &c, &w, &opts, 1, 512).unwrap();
+            harness.set_graphs(graphs);
+            let bits = |logits: Vec<f32>| logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let mut out = Vec::new();
+            // A prompt in steps of 40 and 20 rows: the first launches, the second is few.
+            let (_, last) = feed(&mut harness, &ids[..prompt], 0, 40, false);
+            out.push(bits(last));
+            for i in 0..6 {
+                let logits = harness.step(&direct(1, prompt + i), &[ids[prompt + i]], &[0]);
+                out.push(bits(logits.unwrap()));
+            }
+            let at = prompt + 6;
+            let mut tokens: Vec<u32> = ids[at..at + 3].to_vec();
+            tokens.extend([11u32, 12, 13]);
+            let window = [Segment { row0: 0, n_rows: 6, slot: 0, pos0: at as i32, direct: false }];
+            out.push(bits(harness.step(&window, &tokens, &[0, 1, 2, 3, 4, 5]).unwrap()));
+            harness.commit(&[3]).unwrap();
+            for i in 0..4 {
+                let p = at + 3 + i;
+                out.push(bits(harness.step(&direct(1, p), &[ids[p]], &[0]).unwrap()));
+            }
+            // Sixteen rows, the most a graph takes, and seventeen, which launch.
+            let (_, last) = feed(&mut harness, &ids[at + 7..at + 40], at + 7, 16, false);
+            out.push(bits(last));
+            (out, harness.part().graph_counts())
+        };
+        let (launched, none) = run(false);
+        let (graphed, counts) = run(true);
+        assert_eq!(none.pieces, 0);
+        assert!(counts.pieces > 0 && counts.instantiated < counts.pieces, "{counts:?}");
+        eprintln!("RES graphs {precision:?} {layouts:?}: {counts:?}");
+        assert_eq!(launched.len(), graphed.len());
+        for (i, (a, b)) in launched.iter().zip(&graphed).enumerate() {
+            assert!(
+                a == b,
+                "{precision:?} {layouts:?}: step {i} differs between launches and graphs"
+            );
         }
     }
 }

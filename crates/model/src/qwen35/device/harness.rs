@@ -127,6 +127,11 @@ impl Harness {
         &self.part
     }
 
+    /// Whether steps of few rows run their blocks as CUDA graphs ([`Part::set_graphs`]).
+    pub fn set_graphs(&mut self, on: bool) {
+        self.part.set_graphs(on);
+    }
+
     /// The device's memory accounts: who reserved what.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
@@ -470,4 +475,108 @@ impl Harness {
         self.stream.synchronize()?;
         self.part.flush_profile()
     }
+
+    /// The device time of one step of `segments` three ways, `repeats` times each in turn:
+    /// launched kernel by kernel on the stream, as the part runs it (its blocks in pieces
+    /// recorded as CUDA graphs, [`Part::set_graphs`]), and recorded whole into one graph. A
+    /// measurement and nothing else: every launch runs the step again on the same cells, so
+    /// what the part holds afterwards is no sequence's.
+    pub fn graph_probe(
+        &mut self,
+        segments: &[Segment],
+        tokens: &[u32],
+        out_rows: &[u32],
+        repeats: usize,
+    ) -> Result<GraphProbe, ModelError> {
+        let record = StepRecord::new(segments, tokens, None, out_rows)?;
+        self.part.set_rotary(Vec::new());
+        let dims = self.upload(&record)?;
+        let env = StepEnv {
+            stream: &self.stream,
+            step: self.record.ptr(),
+            dims,
+            tokens,
+            segments,
+            tables: self.tables.ptr(),
+            pages: self.pages.ptr(),
+            exchange: None,
+            replay: &[],
+        };
+        let (start, end) =
+            (ares_cuda::Event::timed(&self.device)?, ares_cuda::Event::timed(&self.device)?);
+        let mut probe = GraphProbe::default();
+        // Once each way first: what the part allocates and instantiates for this shape.
+        for graphs in [false, true] {
+            self.part.set_graphs(graphs);
+            self.part.enqueue(&env)?;
+            self.stream.synchronize()?;
+        }
+        let mut exec: Option<ares_cuda::GraphExec> = None;
+        let result = (|| {
+            for _ in 0..repeats {
+                for (graphs, ms, enqueue_ms) in [
+                    (false, &mut probe.stream_ms, &mut probe.enqueue_ms),
+                    (true, &mut probe.pieces_ms, &mut probe.pieces_enqueue_ms),
+                ] {
+                    self.part.set_graphs(graphs);
+                    start.record(&self.stream)?;
+                    let began = std::time::Instant::now();
+                    self.part.enqueue(&env)?;
+                    enqueue_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                    end.record(&self.stream)?;
+                    end.synchronize()?;
+                    ms.push(end.elapsed_ms_since(&start)?);
+                }
+
+                self.part.set_graphs(false);
+                let began = std::time::Instant::now();
+                self.stream.begin_capture()?;
+                let enqueued = self.part.enqueue(&env);
+                let graph = self.stream.end_capture()?;
+                enqueued?;
+                probe.capture_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                probe.nodes = graph.nodes()?;
+                let began = std::time::Instant::now();
+                match &exec {
+                    Some(exec) if exec.update(&graph)? => {
+                        probe.update_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                    }
+                    _ => {
+                        let made = graph.instantiate()?;
+                        made.upload(&self.stream)?;
+                        probe.instantiate_ms = began.elapsed().as_secs_f64() * 1e3;
+                        exec = Some(made);
+                    }
+                }
+                self.stream.synchronize()?;
+                let Some(exec) = &exec else { unreachable!("instantiated above") };
+                start.record(&self.stream)?;
+                exec.launch(&self.stream)?;
+                end.record(&self.stream)?;
+                end.synchronize()?;
+                probe.graph_ms.push(end.elapsed_ms_since(&start)?);
+            }
+            Ok::<(), ModelError>(())
+        })();
+        self.part.set_graphs(true);
+        result.map(|()| probe)
+    }
+}
+
+/// What [`Harness::graph_probe`] measured: device milliseconds of each run of the step
+/// launched kernel by kernel, in the part's pieces of graphs and as one graph; the one graph's
+/// nodes; and the host's milliseconds to enqueue the step kernel by kernel and in pieces, to
+/// record it whole, to instantiate that graph (once) and to update its instance from a graph
+/// recorded again.
+#[derive(Clone, Debug, Default)]
+pub struct GraphProbe {
+    pub stream_ms: Vec<f32>,
+    pub pieces_ms: Vec<f32>,
+    pub graph_ms: Vec<f32>,
+    pub nodes: usize,
+    pub enqueue_ms: Vec<f64>,
+    pub pieces_enqueue_ms: Vec<f64>,
+    pub capture_ms: Vec<f64>,
+    pub instantiate_ms: f64,
+    pub update_ms: Vec<f64>,
 }

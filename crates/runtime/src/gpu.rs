@@ -1390,6 +1390,7 @@ impl Worker {
         self.inexact.clear();
         self.model.rows_not_exact(&mut self.inexact);
         times.pick_ns = sampler_ns + pick_begun.elapsed().as_nanos() as u64;
+        times.graphs = self.model.graph_counts();
         times.finished_at_ns = self.clock.now_ns();
         Ok((times, produced))
     }

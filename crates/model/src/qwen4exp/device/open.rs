@@ -217,6 +217,9 @@ pub struct PartReport {
     /// The path of the tile kernels each quantized dense type takes in wide
     /// steps, measured on the device.
     pub paths: Vec<ares_cuda::PrefillChoice>,
+    /// Which decode kernels the experts of each shape of the part's layers take, measured on
+    /// the device.
+    pub experts: Vec<(ares_cuda::ExpertShape, ares_cuda::ExpertChoice)>,
 }
 
 impl PartReport {
@@ -240,6 +243,7 @@ impl PartReport {
             upload: part.upload_time(),
             full_rate: part.tensor_cores_full_rate(),
             paths: part.prefill_paths(),
+            experts: part.expert_choices(),
         }
     }
 }
