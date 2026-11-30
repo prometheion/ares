@@ -34,6 +34,7 @@ repository and are not needed to build, run or test Ares.
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
+| [`models-by-name.md`](architecture/models-by-name.md) | Models by name: the source table, the client, the models directory, fetching beside the manager, the recommendation |
 | [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, JSON values, tool calls, the Messages and Responses APIs |
 
 ## Experiments

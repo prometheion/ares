@@ -1,0 +1,297 @@
+//! The source table: every model Ares knows by name, the quants of it, and the files of each with
+//! their size and sha256 at a pinned revision. Written by `tools/hub-table.py` (`sources.rs` and the
+//! files under `data/`), which takes every value from Hugging Face; it changes with Ares's releases.
+//!
+//! The table also knows what is inside the files without having them: the metadata a model's
+//! configuration is read from and every tensor's name, dimensions and type
+//! ([`Named::header`]), so that the planner can say where a quant would go before it is fetched.
+
+mod sources;
+
+use ares_core::GgmlType;
+use ares_core::ggml_type::ALL_TYPES;
+use ares_core::units::align_up;
+
+/// A model Ares knows by name.
+#[derive(PartialEq, Eq)]
+pub struct Named {
+    /// What `--model` takes (`qwen3.8-27b`).
+    pub name: &'static str,
+    /// What people call it (`Qwen3.8 27B`).
+    pub title: &'static str,
+    /// The architecture its files declare.
+    pub architecture: &'static str,
+    /// The licence of the model itself.
+    pub licence: Licence,
+    /// Where its files are.
+    pub source: Source,
+    /// Its quants, from the smallest download to the largest.
+    pub quants: &'static [Quant],
+    /// The official MTP block, for the files that carry none.
+    pub mtp: Single,
+    /// The official DFlash drafter.
+    pub dflash: Single,
+    /// The norms that tell a file of this model, whatever its quant, from other models' files.
+    pub family: &'static [Norm],
+    /// The metadata and the tensors every quant has (`data/<name>.shape`).
+    pub shape: &'static str,
+    /// The tensors' types of every quant, in the order of the shape (`data/<name>.types`).
+    pub types: &'static str,
+}
+
+/// Its name: the rest is the table.
+impl std::fmt::Debug for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Named({})", self.name)
+    }
+}
+
+/// A licence, by its name and where its text is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Licence {
+    pub name: &'static str,
+    pub link: &'static str,
+}
+
+/// A repository on Hugging Face at one revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub repository: &'static str,
+    pub revision: &'static str,
+}
+
+/// A quant of a model: the files it is made of, in their order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Quant {
+    pub name: &'static str,
+    pub files: &'static [File],
+}
+
+/// One file of a repository.
+#[derive(Debug, PartialEq, Eq)]
+pub struct File {
+    /// Its path in the repository, and under the repository's name in the models directory.
+    pub path: &'static str,
+    pub bytes: u64,
+    /// The sha256 of its bytes, 64 hexadecimal digits.
+    pub sha256: &'static str,
+}
+
+/// A file of its own: a drafter, or the model of the self-check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Single {
+    pub source: Source,
+    pub file: File,
+}
+
+/// A tensor no quantizer touches, and the sha256 of its bytes in the files of one model.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Norm {
+    pub tensor: &'static str,
+    pub sha256: &'static str,
+}
+
+/// The small model (Qwen3.5 0.8B) the self-check holds the devices' answers to the CPU reference
+/// with. It is no model by name.
+pub fn reference() -> &'static Single {
+    &sources::REFERENCE
+}
+
+/// Every model the table names.
+pub fn models() -> &'static [Named] {
+    sources::MODELS
+}
+
+/// The model of this name, in any case of letters.
+pub fn named(name: &str) -> Option<&'static Named> {
+    models().iter().find(|model| model.name.eq_ignore_ascii_case(name))
+}
+
+/// The names of the table as a sentence lists them: `qwen3.8-27b, qwen3.8-flash-next`.
+pub fn names() -> String {
+    models().iter().map(|model| model.name).collect::<Vec<_>>().join(", ")
+}
+
+impl Quant {
+    /// The size of its download.
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+
+    /// Whether it is one of unsloth's dynamic quants, the ones Ares recommends from.
+    pub fn is_dynamic(&self) -> bool {
+        self.name.starts_with("UD-")
+    }
+}
+
+impl File {
+    /// The first 12 digits of its sha256, as file names carry them.
+    pub fn short(&self) -> &'static str {
+        &self.sha256[..12]
+    }
+}
+
+/// One tensor of a quant, as the header of its file says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tensor {
+    pub name: &'static str,
+    /// In ggml's order, the innermost dimension first.
+    pub dims: Vec<u64>,
+    pub ty: GgmlType,
+}
+
+impl Tensor {
+    pub fn bytes(&self) -> u64 {
+        self.ty.bytes_for(self.dims.iter().product()).expect("a size the table's test has seen")
+    }
+}
+
+/// The data of a file that is not what `tools/hub-table.py` writes: a mistake of the build.
+const WRITTEN: &str = "the table's data is written by tools/hub-table.py";
+
+impl Named {
+    /// The quant of this name, in any case of letters.
+    pub fn quant(&self, name: &str) -> Option<&'static Quant> {
+        self.quants.iter().find(|quant| quant.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The names of its quants as a sentence lists them.
+    pub fn quant_names(&self) -> String {
+        self.quants.iter().map(|quant| quant.name).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The tensors of `quant`, in the order of the shape: those of its file, or with `block` also
+    /// those of the MTP block where the file has none, in Q4 (Q4_K, the small ones in F32) as a
+    /// drafter fetched for it is kept.
+    pub fn tensors(&self, quant: &Quant, block: bool) -> Vec<Tensor> {
+        let types = self
+            .types
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(name, _)| *name == quant.name)
+            .expect(WRITTEN)
+            .1;
+        let types = types.split(',').flat_map(|run| {
+            let (ty, n) = run.split_once('*').unwrap_or((run, "1"));
+            std::iter::repeat_n(ty, n.parse().expect(WRITTEN))
+        });
+        let shape = self.shape.lines().filter(|line| !line.starts_with(['#', '=']));
+        shape
+            .zip(types)
+            .filter(|(_, ty)| block || *ty != "-")
+            .map(|(line, ty)| {
+                let (name, dims) = line.split_once(' ').expect(WRITTEN);
+                let dims: Vec<u64> =
+                    dims.split('x').map(|dim| dim.parse().expect(WRITTEN)).collect();
+                let ty = match ty {
+                    "-" if dims.len() > 1 => "Q4_K",
+                    "-" => "F32",
+                    ty => ty,
+                };
+                let known = ALL_TYPES.iter().find(|known| known.name().eq_ignore_ascii_case(ty));
+                Tensor { name, dims, ty: *known.expect(WRITTEN) }
+            })
+            .collect()
+    }
+
+    /// The header of a GGUF file that holds `quant` whole: the metadata its configuration is read
+    /// from and the directory of its tensors ([`Named::tensors`]), without a tokenizer and without
+    /// data. The second value is the size of the file it would be the header of.
+    pub fn header(&self, quant: &Quant, block: bool) -> (Vec<u8>, u64) {
+        let tensors = self.tensors(quant, block);
+        let blocks = |key: &str| format!("{}.{key}", self.architecture);
+        // The 27B's smallest quants come without the MTP block, and their metadata says so.
+        let nextn = blocks("nextn_predict_layers");
+        let count = blocks("block_count");
+        let meta: Vec<(&str, &str, &str)> = self
+            .shape
+            .lines()
+            .filter_map(|line| line.strip_prefix("= "))
+            .map(|line| {
+                let (key, rest) = line.split_once(' ').expect(WRITTEN);
+                let (kind, value) = rest.split_once(' ').expect(WRITTEN);
+                (key, kind, value)
+            })
+            .collect();
+        let number = |key: &str| {
+            let found = meta.iter().find(|(known, _, _)| *known == key);
+            found.and_then(|(_, _, value)| value.parse::<u64>().ok())
+        };
+        let declared = number(&count).expect(WRITTEN);
+        let block = |n: u64| format!("blk.{n}.");
+        let carries = |n: u64| tensors.iter().any(|tensor| tensor.name.starts_with(&block(n)));
+        let dropped = if carries(declared - 1) { 0 } else { number(&nextn).unwrap_or(0) };
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (key, kind, value) in &meta {
+            put_text(&mut out, key);
+            match *kind {
+                "str" => {
+                    put_u32(&mut out, 8);
+                    put_text(&mut out, value);
+                }
+                "bool" => {
+                    put_u32(&mut out, 7);
+                    out.push(u8::from(*value == "true"));
+                }
+                "uint" => {
+                    let mut value: u64 = value.parse().expect(WRITTEN);
+                    if *key == count || *key == nextn {
+                        value -= dropped;
+                    }
+                    put_u32(&mut out, 4);
+                    put_u32(&mut out, u32::try_from(value).expect(WRITTEN));
+                }
+                "float" => {
+                    let bits = value.strip_prefix("0x").expect(WRITTEN);
+                    put_u32(&mut out, 6);
+                    put_u32(&mut out, u32::from_str_radix(bits, 16).expect(WRITTEN));
+                }
+                "uints" => {
+                    let values: Vec<u64> =
+                        value.split(',').map(|value| value.parse().expect(WRITTEN)).collect();
+                    put_u32(&mut out, 9);
+                    put_u32(&mut out, 10);
+                    put_u64(&mut out, values.len() as u64);
+                    for value in values {
+                        put_u64(&mut out, value);
+                    }
+                }
+                _ => panic!("{WRITTEN}"),
+            }
+        }
+        const ALIGNMENT: u64 = 32;
+        let aligned = |n: u64| align_up(n, ALIGNMENT).expect("a size the table's test has seen");
+        let mut offset = 0;
+        for tensor in &tensors {
+            put_text(&mut out, tensor.name);
+            put_u32(&mut out, tensor.dims.len() as u32);
+            for dim in &tensor.dims {
+                put_u64(&mut out, *dim);
+            }
+            put_u32(&mut out, tensor.ty.id());
+            put_u64(&mut out, offset);
+            offset = aligned(offset + tensor.bytes());
+        }
+        let data = aligned(out.len() as u64);
+        out.resize(data as usize, 0);
+        (out, data + offset)
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    put_u64(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
