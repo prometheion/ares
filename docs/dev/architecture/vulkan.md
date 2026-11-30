@@ -68,7 +68,14 @@ GPU that CUDA 13 does not run on.
   takes a cell per invocation for the scores and a slice of the columns per
   invocation for V, in `f32`, with the rows decoded in registers; it holds up
   to 16 vectors (the query heads of its rows; 8 on a device with less than
-  28 KiB of shared memory) where CUDA's hold 64. The planner aims for three
+  28 KiB of shared memory) where CUDA's hold 64. A window planned as alone
+  (`Planner::window`: the rows of a draft window, a row generated without
+  drafts) gets for each row the pieces it has as the only row of a step, so
+  its bits do not depend on what else the step holds, and may read one tile
+  from an entry it names instead of the table's (the swapped tile of a
+  window, as on CUDA). The bounds of a plan's state slots and bytes
+  (`PlanConfig::state_slots_bound`, `plan_bytes_bound`) are CUDA's, worked
+  out for this backend's items of 16 vectors. The planner aims for three
   workgroups for each multiprocessor, as CUDA's does; Vulkan does not report
   their count, so it is measured at load, by how many workgroups of 1024
   invocations the device runs at once (46 and 27 on these cards, the same in

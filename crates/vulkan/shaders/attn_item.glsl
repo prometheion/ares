@@ -254,6 +254,9 @@ void main() {
     const uint it_table = w0.x, row0 = w0.y, n_rows = w0.z, kv_head = w0.w;
     const uint ranges_off = w1.x, n_ranges = w1.y, total = w1.z, flags = w1.w;
     const uint it_slot = w2.x;
+    // One more than the tile whose entry the item takes from `swap_entry` instead of the
+    // table (a window that reads a tile the rows before it read in another form); 0: none.
+    const uint swap_tile = w2.y, swap_entry = w2.z;
     const Geo g = attn_geo(pc.cfg);
     const uint G = g.G;
     const uint nvec = n_rows * G;
@@ -327,7 +330,8 @@ void main() {
         }
         const uint cell = ld4(pc.ranges + 4ul * (ranges_off + 3u * r))
             + (jj - ld4(pc.ranges + 4ul * (ranges_off + 3u * r + 2u)));
-        const uint entry = ld4(pc.tables + 4ul * (it_table + (cell >> 7)));
+        const uint entry = (cell >> 7) + 1u == swap_tile
+            ? swap_entry : ld4(pc.tables + 4ul * (it_table + (cell >> 7)));
         const uint64_t slot = entry & ~CONVERTED_BIT;
         const uint rr = cell & 127u;
         uint64_t krow, kmean = 0ul;
