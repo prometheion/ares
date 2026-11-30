@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ares_api::RequestId;
-use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -34,24 +33,25 @@ pub(crate) struct App {
     pub stop: Stop,
 }
 
-pub(crate) async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok" }))
+pub(crate) async fn health() -> Response {
+    json_body(&ares_api::Json::object([("status", "ok".into())]))
 }
 
 /// `GET /v1/models`: every model, and with each what a field means that a
 /// request to it leaves out (`defaults`, under the names of the fields) and
 /// the most tokens of a reply, if the model has such a limit.
-pub(crate) async fn models(State(app): State<App>) -> Json<serde_json::Value> {
+pub(crate) async fn models(State(app): State<App>) -> Response {
     let listed = app.models.list();
     let mut list = model_list(&listed);
-    let models = list["data"].as_array_mut().into_iter().flatten();
-    for (model, listed) in models.zip(&listed) {
-        model["defaults"] = listed.defaults.fields();
-        if let Some(limit) = listed.defaults.max_tokens_limit {
-            model["max_tokens_limit"] = limit.into();
+    if let Some(ares_api::Json::Array(models)) = list.get_mut("data") {
+        for (model, listed) in models.iter_mut().zip(&listed) {
+            model.insert("defaults", listed.defaults.fields());
+            if let Some(limit) = listed.defaults.max_tokens_limit {
+                model.insert("max_tokens_limit", limit.into());
+            }
         }
     }
-    Json(list)
+    json_body(&list)
 }
 
 /// The model a request names, loaded if it was not, which the request waits
@@ -126,12 +126,14 @@ pub(crate) async fn unload_model(State(app): State<App>, request: Request) -> Re
 }
 
 fn status_event(model: &str, status: &str, reason: Option<&str>) -> Result<SseEvent, Infallible> {
-    let mut data = serde_json::json!({ "status": status });
+    use ares_api::Json;
+    let mut data = Json::object([("status", status.into())]);
     if let Some(reason) = reason {
-        data["reason"] = reason.into();
+        data.insert("reason", reason.into());
     }
-    let event = serde_json::json!({ "model": model, "event": "model_status", "data": data });
-    Ok(SseEvent::default().data(event.to_string()))
+    let event =
+        Json::object([("model", model.into()), ("event", "model_status".into()), ("data", data)]);
+    Ok(SseEvent::default().data(json_text(&event)))
 }
 
 /// `GET /models/sse`: the state of every model as it is, then every change.
@@ -302,4 +304,14 @@ pub(crate) fn next_request_id() -> RequestId {
 
 pub(crate) fn json_response(body: String) -> Response {
     ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
+}
+
+/// A JSON value as the body of an answer.
+pub(crate) fn json_body(value: &ares_api::Json) -> Response {
+    json_response(json_text(value))
+}
+
+/// A JSON value as compact text.
+pub(crate) fn json_text(value: &ares_api::Json) -> String {
+    serde_json::to_string(value).expect("a JSON value is JSON")
 }

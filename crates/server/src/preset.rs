@@ -403,8 +403,8 @@ fn apply(preset: &mut Preset, within: Within, key: &Key) -> Result<Applied, Stri
 
 #[cfg(test)]
 mod tests {
+    use ares_api::Json;
     use ares_cuda::CacheFormat;
-    use ares_tokenizer::Json;
 
     use super::*;
     use crate::ReasoningFormat;

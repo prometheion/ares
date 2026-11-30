@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use ares_tokenizer::{ChatError, ChatOptions, ChatTemplate, Json, Message};
+use ares_api::Json;
+use ares_tokenizer::{ChatError, ChatOptions, ChatTemplate, Message};
 
 fn get<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
     match json {
@@ -65,7 +66,8 @@ impl Reference {
             *self = Self::start(&self.path.clone());
             return Err("the reference crashed".into());
         }
-        let json = Json::parse(&response).map_err(|e| format!("unparsable response: {e}"))?;
+        let json: Json =
+            serde_json::from_str(&response).map_err(|e| format!("unparsable response: {e}"))?;
         match (get(&json, "ok"), get(&json, "error")) {
             (Some(Json::String(prompt)), _) => Ok(prompt.clone()),
             (_, Some(Json::String(error))) => Err(error.clone()),
@@ -94,7 +96,7 @@ fn main() {
     ) = (0, 0, 0, 0, 0, 0);
     let mut shown: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for line in text.lines() {
-        let probe = Json::parse(line).expect("a probe is JSON");
+        let probe: Json = serde_json::from_str(line).expect("a probe is JSON");
         let (Some(Json::String(label)), Some(Json::String(source))) =
             (get(&probe, "label"), get(&probe, "template"))
         else {
@@ -112,7 +114,8 @@ fn main() {
                 .render(&[Message::new("user", "x")], &[], &options)
                 .map_err(|e| (false, e.to_string())),
         };
-        let value = get(&probe, "kwargs").map(Json::dump).unwrap_or_default();
+        let value =
+            get(&probe, "kwargs").map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default();
         let mut show = |kind: &'static str, theirs: String, ours: String| {
             let count = shown.entry((kind, label.clone())).or_default();
             *count += 1;

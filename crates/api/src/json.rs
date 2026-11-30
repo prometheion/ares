@@ -1,25 +1,41 @@
-//! A JSON value that does not depend on a JSON library.
+//! The one JSON value of the engine and its server: [`Json`].
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A JSON value, kept as the client sent it.
+/// The one JSON value of the engine and its server.
 ///
-/// Tool definitions and tool calls are read by the model's chat template, not
-/// by this engine, so they must survive the trip unchanged. That rules out
-/// `serde_json::Value` (this crate has no JSON dependency) and rules out a
-/// map type that sorts its keys: a template that renders a tool schema shows
-/// the properties in the order the client wrote them, and a model that was
-/// trained on that order should see it. So objects are a list of pairs in
-/// document order, duplicate keys included.
+/// Everything that is JSON on its way through Ares is a [`Json`]: the body of
+/// a request as the server reads it, the schemas of tools and the arguments of
+/// calls, the variables of a chat template and the template's view of them,
+/// the bodies the server answers with. The crate depends on no JSON library;
+/// text becomes a value through `serde` (the server reads it with
+/// `serde_json`), and a value becomes text the same way.
 ///
-/// The value is exact, the spelling is not: members, order, strings and
-/// integers come back as they went in, but `1e2` is read as the float `100.0`
-/// and an integer that does not fit 64 bits becomes a float, as in most JSON
-/// parsers. Integers have exactly one representation: [`Json::Uint`] exists
-/// only for values above `i64::MAX`.
+/// # Numbers
+///
+/// An integer of the text is exact from `i64::MIN` to `u64::MAX`: a
+/// [`Json::Int`] up to `i64::MAX` and a [`Json::Uint`] above it, so an integer
+/// has one representation. Every other number is a [`Json::Float`], the
+/// nearest one: a fraction or an exponent (`1e2` is the float `100.0`), an
+/// integer outside that range, and `-0`, which only a float can hold. That is
+/// how `serde_json` reads numbers, and it holds on every path: an integer
+/// above `i64::MAX` in a tool's schema, in the arguments of a call or in a
+/// template variable is the same integer when it is written back out, when the
+/// grammar of calls reads it and when a chat template shows it (llama.cpp's
+/// templates see such an integer wrapped to a negative number; Ares does not
+/// copy that).
+///
+/// # Objects
+///
+/// An object keeps its members in the order they were written, which is the
+/// order a chat template shows the properties of a tool in, and in which a
+/// model was trained to see them. A key appears once: a repeated key keeps the
+/// place of its first appearance and takes the value of its last, as Python's
+/// `json` module, JavaScript's `JSON.parse` and `serde_json` read it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -30,13 +46,42 @@ pub enum Json {
     Float(f64),
     String(String),
     Array(Vec<Json>),
-    /// Members in document order.
+    /// Members in the order of the text, each key once.
     Object(Vec<(String, Json)>),
 }
 
 impl Json {
+    /// An object of `members`, in their order. A key that comes again
+    /// replaces the value of the first, at its place.
+    pub fn object<K: Into<String>>(members: impl IntoIterator<Item = (K, Json)>) -> Json {
+        let mut object = Json::Object(Vec::new());
+        for (key, value) in members {
+            object.insert(key, value);
+        }
+        object
+    }
+
+    /// Sets the member `key` of an object to `value`: in the place of the
+    /// member of that name, or at the end. Does nothing to a value that is
+    /// not an object.
+    pub fn insert(&mut self, key: impl Into<String>, value: Json) {
+        let Json::Object(members) = self else { return };
+        let key = key.into();
+        match members.iter_mut().find(|(k, _)| *k == key) {
+            Some(member) => member.1 = value,
+            None => members.push((key, value)),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
     }
 
     pub fn as_str(&self) -> Option<&str> {
@@ -60,10 +105,45 @@ impl Json {
         }
     }
 
-    /// The member `key` of an object. When the key appears more than once the
-    /// last occurrence wins, as it does in common JSON parsers.
+    /// Whether the value is a number.
+    pub fn is_number(&self) -> bool {
+        matches!(self, Json::Int(_) | Json::Uint(_) | Json::Float(_))
+    }
+
+    /// The member `key` of an object.
     pub fn get(&self, key: &str) -> Option<&Json> {
-        self.as_object()?.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.as_object()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// The member `key` of an object, to change.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The value a JSON Pointer (RFC 6901) names inside this one: `""` is
+    /// the value itself, `/a/0` the first item of its member `a`.
+    pub fn pointer(&self, pointer: &str) -> Option<&Json> {
+        if pointer.is_empty() {
+            return Some(self);
+        }
+        let rest = pointer.strip_prefix('/')?;
+        rest.split('/').try_fold(self, |value, token| {
+            let token = token.replace("~1", "/").replace("~0", "~");
+            match value {
+                Json::Object(_) => value.get(&token),
+                Json::Array(items) => {
+                    // A leading zero is not an index, except for 0 itself.
+                    if token.starts_with('0') && token.len() > 1 {
+                        return None;
+                    }
+                    items.get(token.parse::<usize>().ok()?)
+                }
+                _ => None,
+            }
+        })
     }
 
     /// A short name of the kind of value, for error messages.
@@ -76,6 +156,80 @@ impl Json {
             Json::Array(_) => "an array",
             Json::Object(_) => "an object",
         }
+    }
+}
+
+impl From<bool> for Json {
+    fn from(value: bool) -> Self {
+        Json::Bool(value)
+    }
+}
+
+impl From<i64> for Json {
+    fn from(value: i64) -> Self {
+        Json::Int(value)
+    }
+}
+
+impl From<i32> for Json {
+    fn from(value: i32) -> Self {
+        Json::Int(value.into())
+    }
+}
+
+impl From<u32> for Json {
+    fn from(value: u32) -> Self {
+        Json::Int(value.into())
+    }
+}
+
+impl From<u8> for Json {
+    fn from(value: u8) -> Self {
+        Json::Int(value.into())
+    }
+}
+
+/// The integer, as a [`Json::Uint`] only above `i64::MAX`.
+impl From<u64> for Json {
+    fn from(value: u64) -> Self {
+        i64::try_from(value).map_or(Json::Uint(value), Json::Int)
+    }
+}
+
+impl From<usize> for Json {
+    fn from(value: usize) -> Self {
+        Json::from(value as u64)
+    }
+}
+
+impl From<f64> for Json {
+    fn from(value: f64) -> Self {
+        Json::Float(value)
+    }
+}
+
+impl From<&str> for Json {
+    fn from(value: &str) -> Self {
+        Json::String(value.to_owned())
+    }
+}
+
+impl From<String> for Json {
+    fn from(value: String) -> Self {
+        Json::String(value)
+    }
+}
+
+impl<T: Into<Json>> From<Vec<T>> for Json {
+    fn from(items: Vec<T>) -> Self {
+        Json::Array(items.into_iter().map(Into::into).collect())
+    }
+}
+
+/// `None` is `null`.
+impl<T: Into<Json>> From<Option<T>> for Json {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Json::Null, Into::into)
     }
 }
 
@@ -102,6 +256,11 @@ impl<'de> Deserialize<'de> for Json {
 
 struct JsonVisitor;
 
+/// Objects of up to this many members find a repeated key by looking at the
+/// members before it; larger ones keep an index of their keys, so that a
+/// hostile body of many keys costs time in proportion to its length.
+const SCANNED: usize = 16;
+
 impl<'de> Visitor<'de> for JsonVisitor {
     type Value = Json;
 
@@ -118,7 +277,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
-        Ok(i64::try_from(v).map_or(Json::Uint(v), Json::Int))
+        Ok(Json::from(v))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Json, E> {
@@ -156,9 +315,27 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-        let mut members = Vec::with_capacity(map.size_hint().unwrap_or(0).min(1024));
-        while let Some(member) = map.next_entry::<String, Json>()? {
-            members.push(member);
+        let mut members: Vec<(String, Json)> =
+            Vec::with_capacity(map.size_hint().unwrap_or(0).min(1024));
+        let mut index: HashMap<String, usize> = HashMap::new();
+        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+            let earlier = if members.len() <= SCANNED {
+                members.iter().position(|(k, _)| *k == key)
+            } else {
+                if index.is_empty() {
+                    index = members.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+                }
+                index.get(&key).copied()
+            };
+            match earlier {
+                Some(at) => members[at].1 = value,
+                None => {
+                    if !index.is_empty() {
+                        index.insert(key.clone(), members.len());
+                    }
+                    members.push((key, value));
+                }
+            }
         }
         Ok(Json::Object(members))
     }
@@ -174,34 +351,72 @@ mod tests {
 
     #[test]
     fn a_document_survives_a_round_trip_byte_for_byte() {
-        // Key order (b before a), a repeated key, both integer extremes, a
-        // float, an escaped non-ASCII character and null: everything a tool
-        // schema or a tool call can contain.
-        let text = r#"{"b":1,"a":[-9223372036854775808,18446744073709551615,2.5,"ä\n",null,true],"b":{"x":[]}}"#;
-        let json = parse(text);
-        assert_eq!(
-            serde_json::to_string(&json).unwrap(),
-            r#"{"b":1,"a":[-9223372036854775808,18446744073709551615,2.5,"ä\n",null,true],"b":{"x":[]}}"#
-        );
+        // Key order (b before a), both integer extremes, a float, an escaped
+        // non-ASCII character and null: everything a tool schema or a tool
+        // call can contain.
+        let text = r#"{"b":1,"a":[-9223372036854775808,18446744073709551615,2.5,"ä\n",null,true],"c":{"x":[]}}"#;
+        assert_eq!(serde_json::to_string(&parse(text)).unwrap(), text);
     }
 
     #[test]
-    fn integers_have_one_representation_and_floats_stay_floats() {
+    fn integers_are_exact_up_to_u64_max_and_every_other_number_is_a_float() {
         assert_eq!(parse("5"), Json::Int(5));
+        assert_eq!(parse("-9223372036854775808"), Json::Int(i64::MIN));
         assert_eq!(parse("9223372036854775807"), Json::Int(i64::MAX));
         assert_eq!(parse("9223372036854775808"), Json::Uint(1 << 63));
+        assert_eq!(parse("18446744073709551615"), Json::Uint(u64::MAX));
+        assert_eq!(parse("18446744073709551616"), Json::Float(18446744073709551616.0));
+        assert_eq!(parse("-9223372036854775809"), Json::Float(-9223372036854775808.0));
         assert_eq!(parse("5.0"), Json::Float(5.0));
+        assert_eq!(parse("1e2"), Json::Float(100.0));
+        let Json::Float(zero) = parse("-0") else { panic!("-0 is a float") };
+        assert!(zero == 0.0 && zero.is_sign_negative());
         assert_eq!(serde_json::to_string(&parse("5.0")).unwrap(), "5.0");
+        // An integer made in the code has the same one representation.
+        assert_eq!(Json::from(u64::MAX), Json::Uint(u64::MAX));
+        assert_eq!(Json::from(7u64), Json::Int(7));
     }
 
     #[test]
-    fn objects_keep_document_order_and_get_returns_the_last_duplicate() {
+    fn a_repeated_key_keeps_its_first_place_and_takes_its_last_value() {
         let json = parse(r#"{"z":1,"a":2,"z":3}"#);
-        let keys: Vec<_> = json.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["z", "a", "z"]);
+        assert_eq!(
+            json,
+            Json::Object(vec![("z".into(), Json::Int(3)), ("a".into(), Json::Int(2))])
+        );
         assert_eq!(json.get("z"), Some(&Json::Int(3)));
         assert_eq!(json.get("missing"), None);
         assert_eq!(Json::Int(1).get("z"), None);
+        // An object large enough to keep an index of its keys reads alike.
+        let members: Vec<String> = (0..40).map(|i| format!("\"k{}\":{i}", i % 25)).collect();
+        let json = parse(&format!("{{{}}}", members.join(",")));
+        let Json::Object(kept) = &json else { panic!("an object") };
+        assert_eq!(kept.len(), 25);
+        assert_eq!(kept[0], ("k0".into(), Json::Int(25)));
+        assert_eq!(kept[24], ("k24".into(), Json::Int(24)));
+        assert_eq!(kept[14], ("k14".into(), Json::Int(39)));
+    }
+
+    #[test]
+    fn values_are_made_and_changed_in_place() {
+        let mut json = Json::object([("a", Json::from(1u32)), ("b", Json::from("x"))]);
+        json.insert("a", Json::from(true));
+        json.insert("c", Json::from(vec![Some(2.5), None]));
+        assert_eq!(serde_json::to_string(&json).unwrap(), r#"{"a":true,"b":"x","c":[2.5,null]}"#);
+        let mut not_an_object = Json::from(1i64);
+        not_an_object.insert("a", Json::Null);
+        assert_eq!(not_an_object, Json::Int(1));
+    }
+
+    #[test]
+    fn a_pointer_names_a_value_inside() {
+        let json = parse(r#"{"$defs":{"a/b":{"x~y":[10,20]}},"0":"zero"}"#);
+        assert_eq!(json.pointer(""), Some(&json));
+        assert_eq!(json.pointer("/$defs/a~1b/x~0y/1"), Some(&Json::Int(20)));
+        assert_eq!(json.pointer("/0"), Some(&Json::from("zero")));
+        for missing in ["/$defs/a~1b/x~0y/2", "/$defs/a~1b/x~0y/01", "/nope", "nope", "/0/0"] {
+            assert_eq!(json.pointer(missing), None, "{missing}");
+        }
     }
 
     #[test]
@@ -209,6 +424,8 @@ mod tests {
         assert_eq!(parse(r#""s""#).as_str(), Some("s"));
         assert_eq!(parse("1").as_str(), None);
         assert_eq!(parse("[1]").as_array().map(<[Json]>::len), Some(1));
+        assert_eq!(parse("true").as_bool(), Some(true));
+        assert!(parse("1.5").is_number() && !parse("\"1\"").is_number());
         assert!(parse("null").is_null());
         assert!(!parse("0").is_null());
         assert_eq!(parse("{}").kind(), "an object");

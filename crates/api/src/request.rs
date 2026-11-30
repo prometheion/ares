@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Json, Message, Sampling, Structure};
+use crate::{Json, Message, Sampling, Structure, Tool};
 
 /// Identifies a request from [`Engine::submit`](crate::Engine::submit) or
 /// [`Engine::decide`](crate::Engine::decide) until its last event or its
@@ -30,9 +30,10 @@ pub enum Prompt {
     /// A conversation. The engine renders it with the model's chat template.
     Chat {
         messages: Vec<Message>,
-        /// Tool definitions as the client sent them, for the template.
-        /// `None` when the client sent none.
-        tools: Option<Vec<Json>>,
+        /// The tools the request offers, for the template; empty when it
+        /// offers none.
+        #[serde(default)]
+        tools: Vec<Tool>,
         /// Variables of the chat template for this request
         /// (`chat_template_kwargs`): they come on top of the ones the engine
         /// was started with and win over them.
@@ -106,10 +107,11 @@ mod tests {
             model: "m".into(),
             prompt: Prompt::Chat {
                 messages: vec![Message::new(Role::User, "hi")],
-                tools: Some(vec![Json::Object(vec![(
-                    "type".into(),
-                    Json::String("function".into()),
-                )])]),
+                tools: vec![Tool {
+                    description: "A tool.".into(),
+                    parameters: Json::object([("type", Json::from("object"))]),
+                    ..Tool::new("f")
+                }],
                 variables: vec![("enable_thinking".into(), Json::Bool(false))],
                 continue_final: true,
             },

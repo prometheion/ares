@@ -22,7 +22,7 @@ const END: u8 = b'~';
 /// The grammar of calls of two tools whose arguments the model cannot write
 /// without end: numbers and one string of a few.
 fn calls(format: &ToolFormat, parallel: bool, triggered: bool) -> Shape {
-    let set = json!({
+    let set: ares_api::Json = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "level": {"type": "integer", "minimum": 0, "maximum": 99},
@@ -30,7 +30,8 @@ fn calls(format: &ToolFormat, parallel: bool, triggered: bool) -> Shape {
             "on": {"type": "boolean"},
         },
         "required": ["level", "mode"],
-    });
+    }))
+    .unwrap();
     let tools = [
         Callable { name: "set_volume", parameters: Some(&set) },
         Callable { name: "mute", parameters: None },
@@ -82,11 +83,13 @@ fn check(calls: &[(String, Vec<(String, String)>)]) {
     }
 }
 
-/// How many rows of a run wanted a pick, and how many of them had no mask.
+/// How many rows of a run wanted a pick, how many of them had no mask, and
+/// how many of those banned the end token.
 #[derive(Default)]
 struct Rows {
     wanted: usize,
     unmasked: usize,
+    unmasked_ending_banned: usize,
 }
 
 fn watch(rows: &Arc<Mutex<Rows>>) -> impl FnMut(&RecordView<'_>) + Send + 'static {
@@ -94,8 +97,16 @@ fn watch(rows: &Arc<Mutex<Rows>>) -> impl FnMut(&RecordView<'_>) + Send + 'stati
     move |record| {
         let mut rows = rows.lock().unwrap();
         for index in 0..record.picked_rows() {
+            let row = record.sampler(index);
             rows.wanted += 1;
-            rows.unmasked += usize::from(record.sampler(index).mask().is_none());
+            if row.mask().is_none() {
+                rows.unmasked += 1;
+                let (first, count) = row.entries();
+                let banned = (first..first + count)
+                    .map(|i| record.correction(i))
+                    .any(|entry| entry.token == u32::from(END) && entry.bias == f32::NEG_INFINITY);
+                rows.unmasked_ending_banned += usize::from(banned);
+            }
         }
     }
 }
@@ -194,17 +205,17 @@ fn a_call_opened_inside_the_reasoning_is_bound_with_drafts_and_without() {
             check(&calls);
             assert!(!calls.is_empty(), "{}", run.text);
             let rows = rows.lock().unwrap();
-            if must_call {
-                // The reasoning may not end the reply: its rows carry a mask.
-                assert_eq!(rows.unmasked, 0, "every wanted row carries a mask");
-            } else {
-                assert!(
-                    rows.unmasked >= at && rows.unmasked < rows.wanted,
-                    "the marker is at {at}: {} rows, {} without a mask",
-                    rows.wanted,
-                    rows.unmasked
-                );
-            }
+            // The rows of the reasoning carry no mask; a reply that has to call
+            // may not end there, and each of them bans the end token instead.
+            // A reply that need not call may end there: no row bans it.
+            assert!(
+                rows.unmasked >= at && rows.unmasked < rows.wanted,
+                "the marker is at {at}: {} rows, {} without a mask",
+                rows.wanted,
+                rows.unmasked
+            );
+            let want = if must_call { rows.unmasked } else { 0 };
+            assert_eq!(rows.unmasked_ending_banned, want, "rows of the reasoning that ban the end");
             if speculation {
                 let stats = rt.stats().expect("stats");
                 assert!(stats.drafts_proposed > 0, "no drafts were verified: nothing was tested");

@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ares_api::Engine;
+use ares_api::Json;
 use ares_cuda::{Device, Precision, Wait};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
@@ -50,8 +51,8 @@ use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 use ares_server::Config;
 use ares_server::load::{self, Loaded};
 use ares_server::options::{self, Kind, ModelOptions};
+use ares_tokenizer::ChatOptions;
 use ares_tokenizer::Tokenizer;
-use ares_tokenizer::{ChatOptions, Json};
 use axum::Router;
 
 use crate::common::{body_text, model_file, post, router_of, test_device};

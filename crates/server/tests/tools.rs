@@ -174,7 +174,13 @@ async fn tools_reach_the_template_and_the_reply_gets_the_rule_of_the_tool_choice
     for extra in [json!({}), json!({"tool_choice": "auto"})] {
         let request = submitted(extra, qwen()).await;
         let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
-        assert_eq!(serde_json::to_value(sent).unwrap(), tools(), "the tools as the client sent");
+        // What a template sees of each tool: its name, description and schema.
+        let read = json!([
+            {"name": "get_weather", "description": "The weather of a city.",
+             "parameters": tools()[0]["function"]["parameters"]},
+            {"name": "now", "description": "", "parameters": {}},
+        ]);
+        assert_eq!(serde_json::to_value(sent).unwrap(), read, "the tools the client sent");
         let structure = request.structure.as_ref().unwrap();
         assert_eq!(structure.trigger.as_deref(), Some("<tool_call>"));
         assert_eq!(structure.start, after_reasoning, "the reasoning is free");
@@ -218,7 +224,7 @@ async fn tools_reach_the_template_and_the_reply_gets_the_rule_of_the_tool_choice
     let inside = opened(&request);
     assert!(inside.contains("<function=now>") && !inside.contains("get_weather"), "{inside}");
     let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
-    assert_eq!(sent.as_ref().map(Vec::len), Some(2), "the prompt has all the tools");
+    assert_eq!(sent.len(), 2, "the prompt has all the tools");
 
     // One call at most, inside the reasoning too.
     let request = submitted(json!({"parallel_tool_calls": false}), qwen()).await;
@@ -231,7 +237,7 @@ async fn tools_reach_the_template_and_the_reply_gets_the_rule_of_the_tool_choice
     let request = submitted(json!({"tool_choice": "none"}), qwen()).await;
     assert_eq!(request.structure, None);
     let Prompt::Chat { tools: sent, .. } = &request.prompt else { panic!() };
-    assert_eq!(sent.as_ref().map(Vec::len), Some(2));
+    assert_eq!(sent.len(), 2);
 
     // Thinking off: the rule binds from the first token of the reply.
     let off = json!({"chat_template_kwargs": {"enable_thinking": false}});
@@ -538,7 +544,14 @@ async fn the_calls_and_results_of_earlier_turns_reach_the_template() {
     let request = engine.submitted().remove(0);
     let Prompt::Chat { messages, .. } = &request.prompt else { panic!() };
     assert_eq!(messages.len(), 4);
-    assert_eq!(serde_json::to_value(&messages[1].tool_calls).unwrap(), calls);
+    // Read into calls, the arguments of text as the object they are.
+    assert_eq!(
+        serde_json::to_value(&messages[1].tool_calls).unwrap(),
+        json!([
+            {"id": "call_1", "name": "get_weather", "arguments": {"city": "Köln"}},
+            {"id": "call_2", "name": "now", "arguments": {}},
+        ])
+    );
     assert_eq!(messages[1].content, "");
     assert_eq!(messages[1].reasoning_content.as_deref(), Some("I look."));
     assert_eq!(

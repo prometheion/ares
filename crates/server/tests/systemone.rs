@@ -351,11 +351,10 @@ async fn the_state_and_the_instructions_reach_the_engine_as_the_client_wrote_the
     assert_eq!(
         request.state,
         Json::Object(vec![
-            ("z".into(), Json::Int(1)),
-            ("a".into(), Json::Array(vec![Json::Bool(true), Json::Null])),
             ("z".into(), string("ä")),
+            ("a".into(), Json::Array(vec![Json::Bool(true), Json::Null])),
         ]),
-        "the engine writes it as Python does, a repeated key with its last value"
+        "read as Python reads it: a repeated key at its first place, with its last value"
     );
     // No state is null, which the model reads as the text `null`, as in Flide.
     let request = received(r#"{"questions":{"q":{"type":"noul"}}}"#).await;

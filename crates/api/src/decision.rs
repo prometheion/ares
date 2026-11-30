@@ -353,7 +353,7 @@ pub fn user_turn(state: &Json, question: &str) -> String {
 pub fn question_prompt(state: &Json, question: &str) -> Prompt {
     Prompt::Chat {
         messages: vec![Message::new(Role::User, user_turn(state, question))],
-        tools: None,
+        tools: Vec::new(),
         variables: vec![("enable_thinking".into(), Json::Bool(false))],
         continue_final: false,
     }

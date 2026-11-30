@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Json;
+use crate::ToolCall;
 
 /// Who wrote a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,10 +64,10 @@ impl fmt::Debug for Image {
 ///
 /// `content` is plain text: a front end that accepts richer content (a list
 /// of parts) flattens it before it gets here, or refuses what it cannot
-/// flatten. Its images are beside it, each at its place in the text. The four
-/// optional fields exist for the chat template and are never interpreted on
-/// the way; they are `None` when the client did not send them. The chat
-/// template sees an empty value as an absent one, as llama.cpp's does.
+/// flatten. Its images are beside it, each at its place in the text. The
+/// other fields exist for the chat template and are never interpreted on the
+/// way; they are `None` (or empty) when the client did not send them. The
+/// chat template sees an empty value as an absent one, as llama.cpp's does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -78,10 +78,9 @@ pub struct Message {
     /// On a [`Role::Tool`] message: the call this message answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// On an [`Role::Assistant`] message: the tool calls the assistant made,
-    /// each as the client sent it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<Json>>,
+    /// On an [`Role::Assistant`] message: the tools the assistant called.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
     /// On an [`Role::Assistant`] message: what the assistant thought before it
     /// answered, as an earlier reply of the engine gave it. The template writes
     /// it back into the prompt, so that a reply that is sent back is the text
@@ -101,7 +100,7 @@ impl Message {
             content: content.into(),
             name: None,
             tool_call_id: None,
-            tool_calls: None,
+            tool_calls: Vec::new(),
             reasoning_content: None,
             images: Vec::new(),
         }
@@ -124,9 +123,9 @@ mod tests {
 
     #[test]
     fn tool_calls_come_back_exactly_as_they_went_in() {
-        let text = r#"{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"z\":1,\"a\":2}"}}]}"#;
+        let text = r#"{"role":"assistant","content":"","tool_calls":[{"id":"call_1","name":"f","arguments":{"z":1,"a":2}}]}"#;
         let message: Message = serde_json::from_str(text).unwrap();
-        assert_eq!(message.tool_calls.as_ref().map(Vec::len), Some(1));
+        assert_eq!(message.tool_calls.len(), 1);
         assert_eq!(serde_json::to_string(&message).unwrap(), text);
     }
 

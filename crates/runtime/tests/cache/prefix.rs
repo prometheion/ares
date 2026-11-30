@@ -974,7 +974,7 @@ fn chat(messages: &[(ares_api::Role, String)], max_tokens: u32) -> ares_api::Gen
             .iter()
             .map(|(role, text)| ares_api::Message::new(*role, text.as_str()))
             .collect(),
-        tools: None,
+        tools: Vec::new(),
         variables: Vec::new(),
         continue_final: false,
     };
