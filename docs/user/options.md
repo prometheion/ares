@@ -172,6 +172,10 @@ engine's own: without options a reply is greedy.
 | `--seed <N>` | The seed of a request that names none, which then draws the same for the same prompt; a request asks for a draw of its own with `seed: -1` | a whole number from 0 | a new seed for every request |
 | `--reasoning-budget-tokens <N>` | The most tokens the thinking of a reply may take; then the budget's message and the end of the thinking are written, and the answer follows | a number of tokens | none: no budget |
 | `--reasoning-budget-message <TEXT>` | What is written before the end of the thinking when its budget is spent | text | none |
+| `--reasoning-loop-tokens <N>` | The guard against a loop in the thinking: the thinking is ended (as a spent budget ends it) when its last N tokens go round one cycle | a number of tokens, at least twice `--reasoning-loop-period`; `0` looks for no loop | `512` |
+| `--reasoning-loop-period <N>` | The longest cycle, in tokens, that counts as such a loop | 1 to 1024 | `64` |
+| `--reasoning-loop-passages <SHARE>` | Also look for whole passages that come again in the thinking, whatever the length of their cycle: it is ended when this share of its last 1024 tokens lies inside passages of 16 tokens that it has three times or more, checked every 256 tokens once the thinking is 1024 tokens long. It can take repeated code or a table for a loop, so it is not on unless asked for | 0 to 1; `0` does not look | `0` (off) |
+| `--repeat-run-tokens <N>` | One token this many times in a row ends a reply as a limit of tokens does (in the answer of a model that thinks) | a number of tokens; `0` looks for none | `256` |
 
 ## The length of a reply
 

@@ -31,6 +31,8 @@ pub(crate) struct App {
     pub models: Arc<Models>,
     pub config: Config,
     pub stop: Stop,
+    /// The streams that survive their connections (`replay`).
+    pub streams: Arc<crate::replay::Streams>,
 }
 
 pub(crate) async fn health() -> Response {
@@ -162,7 +164,15 @@ pub(crate) async fn model_events(State(app): State<App>) -> Response {
 /// The value of `model` in the query of a URL (`?model=<id>`), with its
 /// percent escapes read.
 pub(crate) fn model_in_query(query: Option<&str>) -> Option<String> {
-    let value = query?.split('&').find_map(|pair| pair.strip_prefix("model="))?;
+    query_value(query, "model")
+}
+
+/// The value of `name` in the query of a URL (`?name=<value>`), with its
+/// percent escapes read; the first of a name that is given twice.
+pub(crate) fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    let value = query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))?;
     let mut bytes = Vec::with_capacity(value.len());
     let mut rest = value.as_bytes();
     while let [first, tail @ ..] = rest {
