@@ -13,7 +13,9 @@ device threads each run them for their own part and meet twice in between
 (`runtime/parts.rs`: the plan needs every device's room, the store every
 device's slots), the roles' trial runs the first and the last of them on parts
 without a store. A step is driven through `Flow` (`device/flow.rs`): the store
-behind a lock no thread waits for, the n-gram rows, the lead of at most six
+behind a lock that a thread waits for only where its work needs the store, and that the
+threads that only serve it leave to such a thread (`device/yielding.rs`, #122), the n-gram
+rows, the lead of at most six
 layers over the route records, the rounds of a wide step's missed experts, the
 waits. `Session` steps the model by hand for the tests and the tools through the
 same stages and the same flow, from one host thread for every part; it stays a

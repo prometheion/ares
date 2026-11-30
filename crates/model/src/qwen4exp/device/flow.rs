@@ -8,7 +8,12 @@
 //! over the route records that have arrived, polls reads and copies), and
 //! whoever does not goes on. A thread serves it whenever it would otherwise
 //! wait: for the lead ([`LEAD_LAYERS`]), for the rows of the n-gram table, for
-//! the experts a wide step misses, and for the end of its step.
+//! the experts a wide step misses, and for the end of its step. A thread whose
+//! work needs the store (the rounds of a wide step's missed experts) takes it
+//! and waits, and the threads that only serve it leave it alone meanwhile
+//! (`yielding.rs`): on two devices split by layers, the second's wait for a
+//! pass's rows otherwise kept the first from its experts until the pass stood
+//! still (#122).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -27,6 +32,7 @@ use super::ngram::NgramFeed;
 use super::part::{Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
+use super::yielding::Yielding;
 use crate::blocks::PAGE_ENTRY;
 use crate::blocks::far::FarPool;
 use crate::qwen4exp::Config;
@@ -94,8 +100,8 @@ impl HostClock {
 /// The expert store, the rows of the n-gram table, and the counters that tell
 /// the threads how far each part's step has got.
 pub(super) struct Flow {
-    pub(super) feed: Mutex<Feed>,
-    pub(super) ngram: Mutex<NgramFeed>,
+    pub(super) feed: Yielding<Feed>,
+    pub(super) ngram: Yielding<NgramFeed>,
     /// Per part: the layers of the running step that it has enqueued, and the
     /// layers whose route records the store has handled.
     pub(super) enqueued: Vec<AtomicUsize>,
@@ -181,8 +187,8 @@ impl Flow {
     ) -> Self {
         let ram_bytes = feed.store.ram_bytes().0;
         Self {
-            feed: Mutex::new(feed),
-            ngram: Mutex::new(ngram),
+            feed: Yielding::new(feed),
+            ngram: Yielding::new(ngram),
             enqueued: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
             followed: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
             begun: AtomicU64::new(0),
@@ -244,8 +250,10 @@ impl Flow {
         self.failed.store(true, Ordering::SeqCst);
     }
 
+    /// The store, once no other thread holds it: for work that needs it. The threads
+    /// that only serve it ([`Flow::pump`]) leave it to this one meanwhile.
     pub(super) fn lock_feed(&self) -> MutexGuard<'_, Feed> {
-        self.feed.lock().unwrap_or_else(|e| e.into_inner())
+        self.feed.lock()
     }
 
     /// The tier of experts in RAM follows `allowance`, the bytes it may hold.
@@ -407,7 +415,7 @@ impl Flow {
     }
 
     pub(super) fn lock_ngram(&self) -> MutexGuard<'_, NgramFeed> {
-        self.ngram.lock().unwrap_or_else(|e| e.into_inner())
+        self.ngram.lock()
     }
 
     /// A step begins on part `index` (device `index`, whose stream is
@@ -600,8 +608,8 @@ impl Flow {
     }
 
     /// Hands the route records that have arrived to the store and lets it and
-    /// the reads of table rows work, if no other thread is doing that now.
-    /// Never waits.
+    /// the reads of table rows work, if no other thread holds them or waits for
+    /// them now. Never waits.
     pub(super) fn pump(&self) -> Result<(), ModelError> {
         self.pump_timed().map(|_| ())
     }
@@ -609,8 +617,8 @@ impl Flow {
     /// [`Flow::pump`], and how long this thread served the store in it.
     fn pump_timed(&self) -> Result<Duration, ModelError> {
         let mut served = Duration::ZERO;
-        match self.feed.try_lock() {
-            Ok(mut feed) => {
+        match self.feed.try_help() {
+            Ok(Some(mut feed)) => {
                 let began = Instant::now();
                 let enqueued = self.enqueued_layers();
                 feed.pump(&enqueued)?;
@@ -619,12 +627,10 @@ impl Flow {
                 }
                 served = HostClock::add(&self.host.store, began);
             }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(_)) => {
-                return Err(invalid("the expert store was left broken by a failed step"));
-            }
+            Ok(None) => {}
+            Err(_) => return Err(invalid("the expert store was left broken by a failed step")),
         }
-        if let Ok(mut ngram) = self.ngram.try_lock() {
+        if let Ok(Some(mut ngram)) = self.ngram.try_help() {
             ngram.poll();
         }
         Ok(served)
@@ -634,7 +640,7 @@ impl Flow {
     /// an upload or a read. A wide step that waits for the other part's layers makes no
     /// progress of its own, and has stood still only when this does not change either.
     pub(super) fn progress(&self) -> u64 {
-        if let Ok(feed) = self.feed.try_lock() {
+        if let Ok(Some(feed)) = self.feed.try_help() {
             let stats = feed.store.stats();
             let moved = stats.uploads
                 + stats.demand_reads
@@ -684,9 +690,9 @@ impl Flow {
         }
         self.fail();
         let enqueued = self.enqueued_layers();
-        let state = match self.feed.try_lock() {
-            Ok(feed) => feed.standing_still(&enqueued),
-            Err(_) => "the expert store is busy".to_owned(),
+        let state = match self.feed.try_help() {
+            Ok(Some(feed)) => feed.standing_still(&enqueued),
+            _ => "the expert store is busy".to_owned(),
         };
         Err(invalid(format!("a step stood still for {still:.0?} while {what}: {state}")))
     }
@@ -695,12 +701,12 @@ impl Flow {
     /// [`Flow::progress`] counts, a pass's rows handed on, taken or let run, and
     /// reads of the n-gram table's rows that ended.
     fn moved(&self) -> u64 {
-        let ngram = match self.ngram.try_lock() {
-            Ok(ngram) => {
+        let ngram = match self.ngram.try_help() {
+            Ok(Some(ngram)) => {
                 self.ngram_seen.store(ngram.completed(), Ordering::Relaxed);
                 ngram.completed()
             }
-            Err(_) => self.ngram_seen.load(Ordering::Relaxed),
+            _ => self.ngram_seen.load(Ordering::Relaxed),
         };
         let pass =
             self.pass_sent.load(Ordering::Acquire) + self.pass_released.load(Ordering::Acquire);
@@ -1028,10 +1034,10 @@ impl Routing {
 /// memory, and takes it again (`ares_runtime::vram`).
 impl VramUser for Flow {
     fn vram(&self) -> Vec<VramHeld> {
-        match self.feed.try_lock() {
-            Ok(feed) => self.vram_of(&feed),
+        match self.feed.try_help() {
+            Ok(Some(feed)) => self.vram_of(&feed),
             // A step holds the store: what it held when last seen.
-            Err(_) => self.vram_seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            _ => self.vram_seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -1040,7 +1046,7 @@ impl VramUser for Flow {
         self.vram_allowed[d].store(bytes, Ordering::Release);
         // At every look: what was given up goes back to the device once the
         // device has moved what stays out of it, also while nothing runs.
-        if let Ok(mut feed) = self.feed.try_lock() {
+        if let Ok(Some(mut feed)) = self.feed.try_help() {
             self.follow_vram(&mut feed);
             self.vram_of(&feed);
         }
