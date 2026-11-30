@@ -25,8 +25,7 @@ use ares_model::qwen35::device::{
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    Devices, Held, bandwidth, describe_links, hold_devices, multiprocessors_of, ordinals, room_of,
-    tower_of,
+    DeviceFacts, Devices, Held, describe_links, facts, hold_devices, ordinals, tower_of,
 };
 use super::files::{
     MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector, read_vocabulary,
@@ -80,7 +79,7 @@ pub(super) fn load(
     };
 
     // Which devices, and how the model is spread over them.
-    let (split, why_split) = plan.split(options, &held, ordinals.len())?;
+    let (split, why_split) = plan.split(options, &facts(&held), ordinals.len())?;
     if held.iter().any(|h| h.device.cuda().is_none()) {
         // The merges of a tensor split and the hand-over of a layer split are not built on
         // Vulkan (its mesh has no slots, and the model's parts are tested on one device).
@@ -102,7 +101,7 @@ pub(super) fn load(
             return Err(refuse("--shares is for a split over several devices, and there is one"));
         }
         if held.len() > 1 {
-            let chosen = plan.single_device(&held)?;
+            let chosen = plan.single_device(&facts(&held))?;
             let mut keep = held.swap_remove(chosen);
             // The tower runs on the one device left.
             if let Some(t) = tower_at
@@ -120,7 +119,8 @@ pub(super) fn load(
              heads of every attention block",
         ));
     }
-    let (spread, why_shares) = plan.spread(options, &config, site, &held, split)?;
+    let known = facts(&held);
+    let (spread, why_shares) = plan.spread(options, &config, site, &known, split)?;
     describe_links(&held)?;
     let placement = plan.estimate.place(&spread, &part_options).map_err(model_error)?;
     if asked.vocabulary.is_some() && placement.draft.is_none() {
@@ -129,11 +129,11 @@ pub(super) fn load(
              split",
         ));
     }
-    let footprint = plan.footprint_of(&placement, &held);
-    let fit = plan.pages_that_fit(&held, &footprint);
+    let footprint = plan.footprint_of(&placement, &known);
+    let fit = plan.pages_that_fit(&known, &footprint);
 
     // Context: tokens of state for all sequences together.
-    let (context, why_context) = plan.context(options, &config, site, &held, &footprint, fit)?;
+    let (context, why_context) = plan.context(options, &config, site, &known, &footprint, fit)?;
     let longest = context.min(config.n_ctx as u32);
     let pages = plan::pool_pages(context, parallel);
     log_split(&held, split, why_split, &spread, why_shares);
@@ -363,20 +363,24 @@ struct Planning<'a> {
     smallest: u32,
 }
 
+fn multiprocessors_of(devices: &[DeviceFacts]) -> Vec<u32> {
+    devices.iter().map(|device| device.multiprocessors).collect()
+}
+
 impl Planning<'_> {
-    /// What each of `held` takes with the model placed as `placement`.
-    fn footprint_of(&self, placement: &Placement, held: &[Held]) -> Vec<Footprint> {
-        let sms = multiprocessors_of(held);
+    /// What each of `devices` takes with the model placed as `placement`.
+    fn footprint_of(&self, placement: &Placement, devices: &[DeviceFacts]) -> Vec<Footprint> {
+        let sms = multiprocessors_of(devices);
         self.estimate.footprint(placement, self.part, self.parallel, &sms)
     }
 
-    /// The pages of sequence state that fit on `held` next to `footprint`.
-    fn pages_that_fit(&self, held: &[Held], footprint: &[Footprint]) -> u32 {
-        let rooms: Vec<Room> = room_of(held)
+    /// The pages of sequence state that fit on `devices` next to `footprint`.
+    fn pages_that_fit(&self, devices: &[DeviceFacts], footprint: &[Footprint]) -> u32 {
+        let rooms: Vec<Room> = devices
             .iter()
             .zip(footprint)
-            .map(|(free, f)| Room {
-                usable: free.saturating_sub(VRAM_HEADROOM),
+            .map(|(device, f)| Room {
+                usable: device.room.saturating_sub(VRAM_HEADROOM),
                 fixed: f.weights + f.step + f.exact,
                 per_sequence: f.per_sequence,
                 per_page: f.per_page,
@@ -385,11 +389,11 @@ impl Planning<'_> {
         plan::pages_that_fit(&rooms, self.parallel)
     }
 
-    /// Whether `held` hold the model spread as `spread` with the least
+    /// Whether `devices` hold the model spread as `spread` with the least
     /// context a device is chosen for.
-    fn holds(&self, held: &[Held], spread: &Spread) -> Result<bool, LoadError> {
+    fn holds(&self, devices: &[DeviceFacts], spread: &Spread) -> Result<bool, LoadError> {
         let placement = self.estimate.place(spread, self.part).map_err(model_error)?;
-        let fit = self.pages_that_fit(held, &self.footprint_of(&placement, held));
+        let fit = self.pages_that_fit(devices, &self.footprint_of(&placement, devices));
         Ok(fit >= plan::pool_pages(self.smallest, self.parallel))
     }
 
@@ -398,7 +402,7 @@ impl Planning<'_> {
     fn split(
         &self,
         options: &LoadOptions,
-        held: &[Held],
+        devices: &[DeviceFacts],
         named: usize,
     ) -> Result<(SplitKind, &'static str), LoadError> {
         let split = match options.split {
@@ -410,17 +414,17 @@ impl Planning<'_> {
                      choose tensor or layer",
                 ));
             }
-            Some(kind @ (SplitKind::Tensor | SplitKind::Layer)) if held.len() < 2 => {
+            Some(kind @ (SplitKind::Tensor | SplitKind::Layer)) if devices.len() < 2 => {
                 return Err(refuse(format!(
                     "--split {} needs at least two devices and there is one",
                     kind.name()
                 )));
             }
             Some(kind) => kind,
-            None if held.len() == 1 => SplitKind::Single,
+            None if devices.len() == 1 => SplitKind::Single,
             None => {
                 let mut alone = false;
-                for candidate in held {
+                for candidate in devices {
                     alone |= self.holds(std::slice::from_ref(candidate), &Spread::Single)?;
                 }
                 if alone { SplitKind::Single } else { SplitKind::Tensor }
@@ -435,11 +439,11 @@ impl Planning<'_> {
         Ok((split, why))
     }
 
-    /// The device of `held` the model goes on alone: the first, in the order
+    /// The device of `devices` the model goes on alone: the first, in the order
     /// given, that holds it; the first one if none does, so that its ledger
     /// says what is missing.
-    fn single_device(&self, held: &[Held]) -> Result<usize, LoadError> {
-        for (i, candidate) in held.iter().enumerate() {
+    fn single_device(&self, devices: &[DeviceFacts]) -> Result<usize, LoadError> {
+        for (i, candidate) in devices.iter().enumerate() {
             if self.holds(std::slice::from_ref(candidate), &Spread::Single)? {
                 return Ok(i);
             }
@@ -447,7 +451,7 @@ impl Planning<'_> {
         Ok(0)
     }
 
-    /// How `split` spreads the model over `held`: the shares of the weights
+    /// How `split` spreads the model over `devices`: the shares of the weights
     /// as asked or by the devices' memory bandwidth, lowered where a device's
     /// memory is too small for its share, and under a tensor split the shares
     /// of the attention heads, given or placed for the context; with why the
@@ -457,18 +461,18 @@ impl Planning<'_> {
         options: &LoadOptions,
         config: &Config,
         site: &Site,
-        held: &[Held],
+        devices: &[DeviceFacts],
         split: SplitKind,
     ) -> Result<(Spread, &'static str), LoadError> {
         if split == SplitKind::Single {
             return Ok((Spread::Single, ""));
         }
         let (shares, why) = match &options.shares {
-            Some(shares) if shares.len() != held.len() => {
+            Some(shares) if shares.len() != devices.len() => {
                 return Err(refuse(format!(
                     "--shares has {} values for {} devices",
                     shares.len(),
-                    held.len()
+                    devices.len()
                 )));
             }
             Some(shares) => {
@@ -478,16 +482,16 @@ impl Planning<'_> {
                 }
                 (shares.iter().map(|s| s / total).collect::<Vec<_>>(), "as asked")
             }
-            None => self.shares_by_bandwidth(site, held)?,
+            None => self.shares_by_bandwidth(site, devices)?,
         };
         match (split, &options.attention) {
             (SplitKind::Tensor, AttentionShares::Given(attention))
-                if attention.len() != held.len() =>
+                if attention.len() != devices.len() =>
             {
                 Err(refuse(format!(
                     "{} shares of the attention heads for {} devices",
                     attention.len(),
-                    held.len()
+                    devices.len()
                 )))
             }
             (SplitKind::Tensor, AttentionShares::Given(attention)) => {
@@ -500,8 +504,8 @@ impl Planning<'_> {
                     .attention_for_context(
                         self.part,
                         self.parallel,
-                        &room_of(held),
-                        &multiprocessors_of(held),
+                        &devices.iter().map(|d| d.room).collect::<Vec<_>>(),
+                        &multiprocessors_of(devices),
                         &shares,
                         VRAM_HEADROOM,
                         plan::pool_pages(wanted, self.parallel),
@@ -525,19 +529,18 @@ impl Planning<'_> {
     fn shares_by_bandwidth(
         &self,
         site: &Site,
-        held: &[Held],
+        devices: &[DeviceFacts],
     ) -> Result<(Vec<f64>, &'static str), LoadError> {
-        let wanted = plan::shares_by_bandwidth(
-            &held.iter().map(|h| bandwidth(h.device.info())).collect::<Vec<_>>(),
-        );
-        let most_sms = held.iter().map(|h| h.device.info().multiprocessors).max();
+        let wanted =
+            plan::shares_by_bandwidth(&devices.iter().map(|d| d.bandwidth).collect::<Vec<_>>());
+        let most_sms = devices.iter().map(|d| d.multiprocessors).max();
         let whole = self.estimate.whole(
             self.part,
             self.parallel,
             plan::pool_pages(self.smallest, self.parallel),
             most_sms.unwrap_or(1),
         );
-        let most: Vec<f64> = held
+        let most: Vec<f64> = devices
             .iter()
             .map(|h| {
                 let usable = h.room.saturating_sub(VRAM_HEADROOM + whole.per_device);
@@ -557,9 +560,9 @@ impl Planning<'_> {
                 let error = refuse(format!(
                     "the model does not fit on the devices: it needs about {} with a context of \
                      {} tokens, and a plan may take {} of them",
-                    Bytes(whole.shared + whole.per_device * held.len() as u64),
+                    Bytes(whole.shared + whole.per_device * devices.len() as u64),
                     self.smallest,
-                    Bytes(held.iter().map(|h| h.room.saturating_sub(VRAM_HEADROOM)).sum()),
+                    Bytes(devices.iter().map(|h| h.room.saturating_sub(VRAM_HEADROOM)).sum()),
                 ));
                 Err(short(site, error))
             }
@@ -574,18 +577,18 @@ impl Planning<'_> {
         options: &LoadOptions,
         config: &Config,
         site: &Site,
-        held: &[Held],
+        devices: &[DeviceFacts],
         footprint: &[Footprint],
         fit: u32,
     ) -> Result<(u32, String), LoadError> {
         let parallel = self.parallel;
         let taken = |without_k_and_v: &str| {
             join(
-                held.iter().zip(footprint).map(|(h, f)| {
+                devices.iter().zip(footprint).map(|(h, f)| {
                     format!(
                         "a plan may take {} of device {} and the model takes {}{without_k_and_v}",
                         Bytes(h.room),
-                        h.device.ordinal(),
+                        h.ordinal,
                         Bytes(f.fixed(parallel))
                     )
                 }),
@@ -614,10 +617,10 @@ impl Planning<'_> {
                     if parallel == 1 { "" } else { "s" },
                     taken(" without K and V"),
                     join(
-                        held.iter().zip(footprint).map(|(h, f)| format!(
+                        devices.iter().zip(footprint).map(|(h, f)| format!(
                             "{} on device {}",
                             Bytes(f.per_page * 1000 / u64::from(CELLS_PER_PAGE)),
-                            h.device.ordinal()
+                            h.ordinal
                         )),
                         " and "
                     ),
@@ -655,6 +658,84 @@ impl Planning<'_> {
             }
         }
     }
+}
+
+/// What a load of a model would come to on devices that are not open.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Outlook {
+    pub(crate) split: SplitKind,
+    /// The devices the model would be on, by their numbers.
+    pub(crate) devices: Vec<u32>,
+    /// The tokens of context that fit, for all sequences together, at most the model's own.
+    pub(crate) context: u32,
+    /// What the model takes with the least context it is loaded for, and what a plan may take.
+    pub(crate) needs: u64,
+    pub(crate) room: u64,
+}
+
+/// What a load with `options` would do with the model of `gguf` on `devices`, by the same plan. The
+/// options that name files are left out: they are checked when the model is loaded.
+pub(super) fn outlook(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    devices: &[DeviceFacts],
+) -> Result<Outlook, LoadError> {
+    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    let options = LoadOptions {
+        drafters: options.drafters.as_ref().filter(|list| list.is_empty()).cloned(),
+        window: None,
+        draft_vocabulary: None,
+        mmproj: None,
+        mmproj_weights: plan::ProjectorWeights::Ram,
+        image_max_tokens: plan::IMAGE_MAX_TOKENS,
+        expert_prune: None,
+        ..options.clone()
+    };
+    let asked = Asked::read(gguf, &config, &options)?;
+    let part = asked.part_options(&options)?;
+    let parallel = asked.parallel;
+    let plan = Planning {
+        estimate: Estimate::for_options(gguf, &part).map_err(model_error)?,
+        part: &part,
+        parallel,
+        smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
+    };
+    let (split, _) = plan.split(&options, devices, devices.len())?;
+    let on = match split {
+        SplitKind::Single => vec![devices[plan.single_device(devices)?].clone()],
+        _ => devices.to_vec(),
+    };
+    let room = on.iter().map(|device| device.room.saturating_sub(VRAM_HEADROOM)).sum();
+    let site = Site { beside: false, ram: None, ram_is_rest: false };
+    let mut outlook = Outlook {
+        split,
+        devices: on.iter().map(|device| device.ordinal).collect(),
+        context: 0,
+        needs: 0,
+        room,
+    };
+    // Spread for the whole context, as a load without a named one.
+    let Ok((spread, _)) = plan.spread(&options, &config, &site, &on, split) else {
+        let pages = plan::pool_pages(plan.smallest, parallel);
+        let sms = multiprocessors_of(&on).into_iter().max().unwrap_or(1);
+        let whole = plan.estimate.whole(&part, parallel, pages, sms);
+        outlook.needs = whole.shared + whole.per_device * on.len() as u64;
+        return Ok(outlook);
+    };
+    let placement = plan.estimate.place(&spread, &part).map_err(model_error)?;
+    let footprint = plan.footprint_of(&placement, &on);
+    let fit = plan.pages_that_fit(&on, &footprint);
+    outlook.context = plan::pool_tokens(fit, parallel).min(config.n_ctx as u32);
+    let pages = plan::pool_pages(plan.smallest, parallel);
+    outlook.needs = footprint.iter().map(|f| f.total(parallel, pages)).sum();
+    Ok(outlook)
+}
+
+/// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
+/// touched and before the file is there.
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    Asked::read(gguf, &config, options)?.part_options(options).map(drop)
 }
 
 /// The plan's line of the split and its shares.
