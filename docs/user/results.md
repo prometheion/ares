@@ -27,7 +27,8 @@ How to read it:
 
 | Date | Machine | Commit | Model, setup | Decode with MTP | Decode, no drafter | Prompt | Longest context | Next turn | Other engine, same machine |
 | --- | --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- |
-| 2026-11-30 | A | 0a8ffef5 | one card | 111 | 44.7 | 16k: 1,650 (default); 1,829 (micro-batch 2,048) | 90,112 | 0.17 s | llama.cpp: MTP 78 (82 at best), no drafter 47.1, prompt 1,889, context 76,800 (started at 83,968 and crashed on the first prompt), next turn 0.30 s; VRAM at 65,536 tokens 14.2 GiB (Ares) vs 15.1 GiB |
+| 2026-11-30 | A | 0a8ffef5 | IQ3_XXS, one card | 111 | 44.7 | 16k: 1,650 (default); 1,829 (micro-batch 2,048) | 90,112 | 0.17 s | llama.cpp: MTP 78 (82 at best), no drafter 47.1, prompt 1,889, context 76,800 (started at 83,968 and crashed on the first prompt), next turn 0.30 s; VRAM at 65,536 tokens 14.2 GiB (Ares) vs 15.1 GiB |
+| 2026-11-30 | A | 192928b8 against 0a8ffef5, one after the other | IQ3_XXS, one card, 90,112 tokens, the image projector loaded | 22k prompt: 119 (97-124) against 116 (91-120); 16k prompt: 120 (112-129) against 128 (118-131) | – | 22k: 1,611 against 1,609; 16k: 1,598 against 1,610 | 90,112 | 0.14-0.19 s against 0.14-0.24 s | – (one image and 256 tokens out 2.48 s against 2.50 s; VRAM 15,414 against 15,372 MiB, +42 MiB of CUDA graphs) |
 | 2026-11-30 | C | dcce59ff | UD-Q4_K_S, tensor split 0.625/0.375, context 262,144, parallel 2, K/V q5, MTP, `--ram 16G` (the owner's production settings) | 256 (every draft accepted); 113 after a 96k prompt | – | 2k-8k: 1,182-1,190; 32k: 1,011-1,013; 98k: 718-719 | 262,144 | – | – |
 
 ## Flash-Next (Qwen3.8 Flash-Next, mixture of experts)
