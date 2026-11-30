@@ -144,6 +144,11 @@ pub struct Options {
     pub pipeline_rows: u32,
     /// Where the parts add up the device time of their kernels, by kind.
     pub profile: Option<Arc<Profile>>,
+    /// Whether steps of few rows run their blocks as CUDA graphs ([`GRAPH_ROWS`],
+    /// `blocks/graphs.rs`). The server always runs them; the launches kernel by kernel are a
+    /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
+    /// the launches.
+    pub graphs: bool,
 }
 
 impl Default for Options {
@@ -163,6 +168,7 @@ impl Default for Options {
             dflash: None,
             pipeline_rows: 256,
             profile: None,
+            graphs: true,
         }
     }
 }
@@ -1198,7 +1204,7 @@ impl Part {
             mtp,
             dflash,
             graphs: StepGraphs::default(),
-            use_graphs: true,
+            use_graphs: opts.graphs,
         })
     }
 
