@@ -186,13 +186,7 @@ fn default_backend(
             "the CUDA driver failed: {error}{}. The load does not fall back to Vulkan by itself: \
              mend the driver, or name --backend vulkan to run the GPUs through Vulkan",
             if library_named {
-                format!(
-                    " ({} names the library: {})",
-                    ares_cuda::LIBRARY_ENV,
-                    std::env::var_os(ares_cuda::LIBRARY_ENV)
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )
+                format!(" (the library {} names)", ares_cuda::LIBRARY_ENV)
             } else {
                 String::new()
             }
