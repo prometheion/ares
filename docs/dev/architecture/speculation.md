@@ -32,8 +32,12 @@ a flag or a constant of this machine:
   room for windows (`--window`). The n-gram drafter costs nothing to
   ask and takes part as soon as at least one model drafter does, never on its
   own: a server with no model drafter (`--drafters none`, a file without a
-  MTP block, a layer split, which has no MTP block) does not speculate,
-  and says so in the plan.
+  MTP block) does not speculate, and says so in the plan. Under a split by
+  layers the MTP block drafts on the last device, which holds the head, for both
+  models (Flash-Next with the model's own MTP file on an RTX 3060 and an RTX 4070
+  without peer access: 0.56 to 0.62 of the drafts accepted, 2026-11-30,
+  [`two-small-cards.md`](../experiments/two-small-cards.md)); a DFlash drafter
+  does not run there (see "Not built" below).
 - *The price of a step is a table*, by its rows, because the weight kernels
   read their rows in launches of eight and a ninth row is a second launch
   (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16). `Conductor::warm_up`
