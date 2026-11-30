@@ -358,6 +358,12 @@ run took the quiet lock for itself and started at a 1-minute load of 1.38 to 1.4
   took 1.3 to 13 s for 118 MB in them. fix9 writes what main writes and, per agent
   conversation, the two anchors a turn asked again resumes from (both in the second turn's
   window: in fix9's third session the slow phase began after them).
+- *The chat suite alone* on the RTX 3060, review 1's prompts, fix9, main, fix9, main (load 0.15
+  to 1.44 at the starts): cold prompts 19.4-19.6 / 18.0-18.1 / 21.8-22.0 s against main's
+  19.7-20.7 / 18.4-19.5 / 22.2-38.0 (fix8: the third 30.2 to 38.3); next questions 7.5-8.2 /
+  6.7-7.3 / 7.4-7.5 s against 7.2-8.0 / 6.7-9.2 / 6.9-7.1. The next question waits for its
+  anchor from the drive: about 0.4 s more than main's in the third conversation, as on the test
+  machine below.
 - *The 27B's stop* at the production settings (fix9 = 62403c4f with 75246ee3: the drain writes
   what main's wrote), alternating, warm-up, decode, agent and chat suites:
 
