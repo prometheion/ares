@@ -17,8 +17,11 @@ CUDA runs only on the GPU classes Ares was tested on.
 
 A device of another class is refused when it is opened: the server skips it and
 logs why, and the load fails only when no device is left. Code for 8.6 does not
-run an 8.7 device. Every other GPU is meant to run through the Vulkan backend
-later: its kernels exist, but no model runs on Vulkan yet.
+run an 8.7 device. Every other GPU runs through the Vulkan backend (`--backend`,
+[options.md](options.md)): the 27B and the smaller `qwen35` models on one device, without
+the image tower so far; Flash-Next does not run there yet. The server takes Vulkan
+when the CUDA driver reports no device of a class this build runs. A build without the
+CUDA toolkit (no `nvcc`) runs on Vulkan only and refuses every CUDA device.
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
 for one RTX 40 card. The default is the tested classes, `86,89`. A class that is
