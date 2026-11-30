@@ -341,6 +341,17 @@ fn add_and_rms_norm_match_the_cpu() {
             let got = read_f32(&dy, n as usize);
             let want: Vec<f32> = x.iter().zip(&y).map(|(a, b)| a + b).collect();
             assert_eq!(got, want, "add, n = {n}");
+            // The sum into a third buffer, and into one of its operands.
+            let out = DeviceBuffer::new(device, u64::from(n) * 4).unwrap();
+            // SAFETY: the buffers hold `n` values on this device.
+            unsafe { kernels.add_to_f32(&stream, out.ptr(), dx.ptr(), dy.ptr(), n).unwrap() };
+            stream.synchronize().unwrap();
+            let twice: Vec<f32> = x.iter().zip(&want).map(|(a, b)| a + b).collect();
+            assert_eq!(read_f32(&out, n as usize), twice, "add into a third buffer, n = {n}");
+            // SAFETY: as above.
+            unsafe { kernels.add_to_f32(&stream, dx.ptr(), dx.ptr(), dy.ptr(), n).unwrap() };
+            stream.synchronize().unwrap();
+            assert_eq!(read_f32(&dx, n as usize), twice, "add into an operand, n = {n}");
         }
 
         for (n, rows) in [(32u32, 1u32), (160, 3), (2560, 4), (10240, 2), (1000, 5)] {

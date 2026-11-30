@@ -39,10 +39,20 @@ GPU that CUDA 13 does not run on.
   and Q6_K at 75.5 / 34.3 *(measured by the agent that built the kernels;
   CUDA: 88.8 / 39.3 and 74.5)*.
 - The layer kernels exist with CUDA's semantics and are held to the same
-  references. The int8 form of activations is CUDA's byte for byte, the f32
-  copy of the values behind the codes and pairs included
-  (`ares_quant::act::Layout`), which the decode kernels of the float types
-  read: one form for every product of a few rows.
+  references. Since 2026-11-29 they have every one the 27B's step on one
+  device calls on CUDA (the tensor split's merge through push slots and its
+  merges that write f16 activations are not built): the embedding gather from the rows a device keeps and the rows the
+  host staged (`EmbedRows`), the gated norm and SwiGLU in both forms of
+  activations (int8 and f16; the f16 kernels compute a row twice, with the
+  same `precise` arithmetic as the int8 ones, where CUDA's keep it in
+  registers, so they take any width, and their bytes equal the conversion of
+  the values the int8 form keeps), `place_rows`, and `add_to_f32`. The int8
+  form of activations is CUDA's byte for byte, the f32 copy of the values
+  behind the codes and pairs included (`ares_quant::act::Layout`), which the
+  decode kernels of the float types read: one form for every product of a
+  few rows. The delta rule rounds a state held in f16 after every row, as
+  CUDA's does, so that the rows of a window, a prompt or a commit go on from
+  the values a step of one row stores.
 - Attention exists for every stored K/V format (`f16`, `q8` and the formats
   with a tile mean down to `q4`, separately for K and V), over dense ranges,
   lists of ranges and prefixes that several sequences share, with the kernels

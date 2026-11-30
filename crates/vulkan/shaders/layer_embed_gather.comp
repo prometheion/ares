@@ -16,19 +16,47 @@
 // them) and the scales of the 4-bit floats are theirs too (fp4_scales.glsl). The type ids are
 // ggml's.
 //
-// One workgroup per gathered row. A token past the table writes zeros.
+// The rows come from two places (as CUDA's `layer_embed.cuh`): rows the device keeps (`kept`,
+// `n_kept` of them, of the tokens `kept_tokens` ascending, or of the first `n_kept` tokens when
+// that is null), and rows the host staged for the step (row r of the step is `staged[r]`; null
+// when none was staged). A row is read from the kept rows when they hold its token, otherwise
+// from its staged row.
+//
+// One workgroup per gathered row. A token past the table, and a token that neither holds,
+// writes zeros.
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {
     uint64_t step;
-    uint64_t table;
+    uint64_t kept;
+    uint64_t kept_tokens;
+    uint64_t staged;
     uint64_t row_bytes;
     uint64_t out_;
     uint64_t tables;
+    uint n_kept;
     uint ty;
     uint n_vocab;
     uint n_embd;
 } pc;
+
+// The place of `token`'s row among the kept rows, or `n_kept` when the device keeps none of it.
+uint kept_row(uint token) {
+    if (pc.kept_tokens == 0ul) {
+        return token < pc.n_kept ? token : pc.n_kept;
+    }
+    uint lo = 0u;
+    uint hi = pc.n_kept;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (ld4(pc.kept_tokens + 4ul * mid) < token) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo < pc.n_kept && ld4(pc.kept_tokens + 4ul * lo) == token) ? lo : pc.n_kept;
+}
 
 float f16_at(uint64_t a) { return half_of(ld2(a)); }
 int s8(uint b) { return int(b << 24) >> 24; }
@@ -365,13 +393,21 @@ void main() {
     }
     const uint token = step_token(pc.step, uint(r));
     const uint64_t dst = pc.out_ + 4 * r * pc.n_embd;
-    if (token >= pc.n_vocab) {
+    uint64_t src = 0ul;
+    if (token < pc.n_vocab) {
+        const uint row = kept_row(token);
+        if (row < pc.n_kept) {
+            src = pc.kept + uint64_t(row) * pc.row_bytes;
+        } else if (pc.staged != 0ul) {
+            src = pc.staged + r * pc.row_bytes;
+        }
+    }
+    if (src == 0ul) {
         for (uint j = gl_LocalInvocationID.x; j < pc.n_embd; j += 256) {
             FloatRef(dst + 4 * uint64_t(j)).v[0] = 0.0;
         }
         return;
     }
-    const uint64_t src = pc.table + uint64_t(token) * pc.row_bytes;
     for (uint j = gl_LocalInvocationID.x; j < pc.n_embd; j += 256) {
         FloatRef(dst + 4 * uint64_t(j)).v[0] = embed_value(src, pc.ty, j, pc.tables);
     }

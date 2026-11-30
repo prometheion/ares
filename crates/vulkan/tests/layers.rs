@@ -23,11 +23,12 @@
 use std::sync::OnceLock;
 
 use ares_core::GgmlType;
-use ares_vulkan::{
-    AttentionShape, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, NormKind, OutputGate,
-    RopeParams, Segment, StepRecord, Stream, Wire, device_count, partial_wire_bytes,
-};
 use ares_quant::act;
+use ares_vulkan::{
+    ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels,
+    LayerKernels, MergeNorm, NormKind, OutputGate, PrefillPath, RopeParams, Segment, StepRecord,
+    Stream, Wire, device_count, partial_wire_bytes,
+};
 
 /// The devices every test shares, opened once and never closed: the process leaves through
 /// [`leave`].
@@ -251,18 +252,20 @@ fn the_embedding_gather_decodes_every_weight_type() {
             let record = StepRecord::new(&segments, &tokens, None, &[]).unwrap();
             let (step, table_buf) = (gpu.step(&record), gpu.bytes(table));
             let out = gpu.empty((tokens.len() * n_embd * 4) as u64);
+            let rows = EmbedRows {
+                ty,
+                n_vocab: n_vocab as u32,
+                n_embd: n_embd as u32,
+                kept: KeptRows {
+                    rows: table_buf.ptr(),
+                    tokens: DevicePtr::NULL,
+                    count: n_vocab as u32,
+                },
+                staged: DevicePtr::NULL,
+            };
             unsafe {
                 gpu.layers
-                    .embed_gather(
-                        &gpu.stream,
-                        step.ptr(),
-                        record.dims(),
-                        table_buf.ptr(),
-                        ty,
-                        n_vocab as u32,
-                        n_embd as u32,
-                        out.ptr(),
-                    )
+                    .embed_gather(&gpu.stream, step.ptr(), record.dims(), &rows, out.ptr())
                     .unwrap();
             }
             let got = gpu.read(&out, tokens.len() * n_embd);
@@ -296,19 +299,126 @@ fn the_embedding_gather_decodes_every_weight_type() {
         let record = StepRecord::new(&[], &[], None, &[]).unwrap();
         let buf = gpu.bytes(&[0u8; 64]);
         for ty in [GgmlType::Q8_K, GgmlType::I8, GgmlType::F64] {
+            let rows = EmbedRows {
+                ty,
+                n_vocab: 1,
+                n_embd: 256,
+                kept: KeptRows { rows: buf.ptr(), tokens: DevicePtr::NULL, count: 1 },
+                staged: DevicePtr::NULL,
+            };
             let err = unsafe {
-                gpu.layers.embed_gather(
-                    &gpu.stream,
-                    buf.ptr(),
-                    record.dims(),
-                    buf.ptr(),
-                    ty,
-                    1,
-                    256,
-                    buf.ptr(),
-                )
+                gpu.layers.embed_gather(&gpu.stream, buf.ptr(), record.dims(), &rows, buf.ptr())
             };
             assert!(err.unwrap_err().to_string().contains(ty.name()), "{ty}");
+        }
+    }
+}
+
+/// A table of `n` rows of three Q8_0 blocks with scales of one, so that no value is a NaN.
+fn q8_table(rng: &mut Rng, n: usize) -> Vec<u8> {
+    let mut table: Vec<u8> = (0..n * 102).map(|_| (rng.unit() * 120.0) as i8 as u8).collect();
+    assert_eq!(GgmlType::Q8_0.block_bytes(), 34);
+    for block in table.as_chunks_mut::<34>().0 {
+        block[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+    }
+    table
+}
+
+#[test]
+fn the_embedding_gather_takes_a_row_from_the_rows_the_device_keeps_or_the_staged_one() {
+    let Some(gpus) = gpus() else { return };
+    let ty = GgmlType::Q8_0;
+    let (n_vocab, n_embd) = (40usize, 96usize);
+    let row_bytes = ty.bytes_for(n_embd as u64).unwrap() as usize;
+    assert_eq!(row_bytes, 102);
+    let mut rng = Rng(11);
+    // The table, and the rows the host stages, which differ from it so that the source of
+    // a row shows in its values.
+    let table = q8_table(&mut rng, n_vocab);
+    let other = q8_table(&mut rng, n_vocab);
+    let decode = |rows: &[u8], row: usize| {
+        let mut values = vec![0.0f32; n_embd];
+        ares_quant::dequantize(ty, &rows[row * row_bytes..][..row_bytes], &mut values).unwrap();
+        values
+    };
+    let zeros = vec![0.0f32; n_embd];
+    // The device keeps the rows of the tokens 3, 4, 17, 18 and 30 (as a list), or of the
+    // tokens 0 to 4 (as a prefix).
+    let listed: Vec<u32> = vec![3, 4, 17, 18, 30];
+    let listed_rows: Vec<u8> = listed
+        .iter()
+        .flat_map(|&t| table[t as usize * row_bytes..][..row_bytes].to_vec())
+        .collect();
+    let prefix = 5;
+    // Tokens kept by both, by one, by neither, and past the table.
+    let tokens: Vec<u32> = vec![17, 5, 30, 3, 39, 0, 4, 40, 41, u32::MAX, 18, 2];
+    let n = tokens.len();
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let segments = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: false }];
+        let record = StepRecord::new(&segments, &tokens, None, &[]).unwrap();
+        let step = gpu.step(&record);
+        // Row `r` of the step is staged from `other` for the token it has; a kept token's
+        // staged row is the wrong one, which must not be read.
+        let staged: Vec<u8> = tokens
+            .iter()
+            .flat_map(|&t| {
+                let row = (t as usize + 1) % n_vocab;
+                other[row * row_bytes..][..row_bytes].to_vec()
+            })
+            .collect();
+        let (listed_buf, tokens_buf) = (
+            gpu.bytes(&listed_rows),
+            gpu.bytes(&listed.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>()),
+        );
+        let prefix_buf = gpu.bytes(&table[..prefix * row_bytes]);
+        let staged_buf = gpu.bytes(&staged);
+        let run = |kept: KeptRows, staged: DevicePtr| {
+            let out = gpu.empty((n * n_embd * 4) as u64);
+            let source =
+                EmbedRows { ty, n_vocab: n_vocab as u32, n_embd: n_embd as u32, kept, staged };
+            unsafe {
+                gpu.layers
+                    .embed_gather(&gpu.stream, step.ptr(), record.dims(), &source, out.ptr())
+                    .unwrap();
+            }
+            gpu.read(&out, n * n_embd)
+        };
+        let list = KeptRows { rows: listed_buf.ptr(), tokens: tokens_buf.ptr(), count: 5 };
+        let first = KeptRows { rows: prefix_buf.ptr(), tokens: DevicePtr::NULL, count: 5 };
+        let cases: [(&str, KeptRows, DevicePtr); 4] = [
+            ("a list and staged rows", list, staged_buf.ptr()),
+            ("a prefix and staged rows", first, staged_buf.ptr()),
+            ("staged rows only", KeptRows::NONE, staged_buf.ptr()),
+            ("a list only", list, DevicePtr::NULL),
+        ];
+        for (what, kept, staged_ptr) in cases {
+            let got = run(kept, staged_ptr);
+            for (r, &t) in tokens.iter().enumerate() {
+                let in_list = listed.iter().position(|&l| l == t);
+                let kept_row = match what {
+                    "a prefix and staged rows" => (t as usize) < prefix,
+                    "staged rows only" => false,
+                    _ => in_list.is_some(),
+                };
+                let want = if t as usize >= n_vocab {
+                    zeros.clone()
+                } else if kept_row {
+                    match what {
+                        "a prefix and staged rows" => decode(&table, t as usize),
+                        _ => decode(&listed_rows, in_list.unwrap()),
+                    }
+                } else if staged_ptr != DevicePtr::NULL {
+                    decode(&staged, r)
+                } else {
+                    zeros.clone()
+                };
+                assert_eq!(
+                    &got[r * n_embd..][..n_embd],
+                    want.as_slice(),
+                    "{what}: row {r} (token {t})"
+                );
+            }
         }
     }
 }
@@ -956,5 +1066,147 @@ fn the_merges_of_a_tensor_split_give_the_same_sum_and_its_norm() {
             unsafe { gpu.layers.partial_to_wire(&gpu.stream, Wire::F16, b.ptr(), b.ptr(), 1, 40) }
                 .is_err()
         );
+    }
+}
+
+/// The fused kernels that write f16 activations write, byte for byte, what the conversion of
+/// the values they compute writes: the gated norm and SwiGLU against the f32 copy their
+/// quantizing twins keep (the twin of the test in `crates/model/tests/qwen35_layout.rs`; the
+/// merges that write f16 are not built on Vulkan yet).
+#[test]
+fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        if !gpu.kernels.has_prefill_path(PrefillPath::F16) {
+            eprintln!("skipped on {}: no f16 cooperative matrices", device.info().name);
+            continue;
+        }
+        let mut rng = Rng(0x5EED_000F);
+        let f16_bytes = |n_in: u32, n: u32| Kernels::activation_bytes(ActivationForm::F16, n_in, n);
+        let convert = |rows: DevicePtr, n_in: u32, n: u32| -> Vec<u8> {
+            let out = gpu.empty(f16_bytes(n_in, n));
+            unsafe {
+                gpu.kernels
+                    .prepare_activations(&gpu.stream, ActivationForm::F16, rows, out.ptr(), n_in, n)
+                    .unwrap();
+            }
+            gpu.read_bytes(&out, f16_bytes(n_in, n) as usize)
+        };
+
+        // The gated norm: heads of every width, rows of one head to more heads than a
+        // workgroup has clusters, both gates.
+        for &(n, heads, width) in &[
+            (1u32, 6u32, 128u32),
+            (3, 40, 128),
+            (9, 2, 64),
+            (2, 1, 256),
+            (5, 33, 64),
+            (2, 48, 128),
+        ] {
+            let n_in = heads * width;
+            let values = u64::from(n) * u64::from(n_in);
+            let o = gpu.floats(&random_floats(&mut rng, values as usize, 3.0));
+            let z = gpu.floats(&random_floats(&mut rng, values as usize, 4.0));
+            let weight = gpu.floats(&random_floats(&mut rng, width as usize, 2.0));
+            let act = gpu.empty(act::Layout::of(values).bytes);
+            let got = gpu.empty(f16_bytes(n_in, n));
+            for gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+                unsafe {
+                    gpu.layers
+                        .gated_norm_quant(
+                            &gpu.stream,
+                            gate,
+                            o.ptr(),
+                            z.ptr(),
+                            weight.ptr(),
+                            act.ptr(),
+                            n * heads,
+                            width,
+                            1e-6,
+                        )
+                        .unwrap();
+                    gpu.layers
+                        .gated_norm_f16(
+                            &gpu.stream,
+                            gate,
+                            o.ptr(),
+                            z.ptr(),
+                            weight.ptr(),
+                            got.ptr(),
+                            n,
+                            heads,
+                            width,
+                            1e-6,
+                        )
+                        .unwrap();
+                }
+                let want = convert(act.ptr().offset(act::Layout::of(values).values_at), n_in, n);
+                let got = gpu.read_bytes(&got, f16_bytes(n_in, n) as usize);
+                assert!(got == want, "gated norm, {n} rows of {heads} heads of {width}, {gate:?}");
+            }
+        }
+
+        // SwiGLU: rows up to the width of a large feed-forward part.
+        for &(n, n_in) in &[(1u32, 3584u32), (4, 17408), (7, 32), (2, 10880)] {
+            let values = u64::from(n) * u64::from(n_in);
+            let gate = gpu.floats(&random_floats(&mut rng, values as usize, 5.0));
+            let up = gpu.floats(&random_floats(&mut rng, values as usize, 3.0));
+            let act = gpu.empty(act::Layout::of(values).bytes);
+            let got = gpu.empty(f16_bytes(n_in, n));
+            unsafe {
+                gpu.layers
+                    .swiglu_quant(&gpu.stream, gate.ptr(), up.ptr(), act.ptr(), n * n_in)
+                    .unwrap();
+                gpu.layers
+                    .swiglu_f16(&gpu.stream, gate.ptr(), up.ptr(), got.ptr(), n, n_in)
+                    .unwrap();
+            }
+            let want = convert(act.ptr().offset(act::Layout::of(values).values_at), n_in, n);
+            let got = gpu.read_bytes(&got, f16_bytes(n_in, n) as usize);
+            assert!(got == want, "swiglu, {n} rows of {n_in}");
+        }
+        println!("{}: the fused f16 activations equal the conversion", device.info().name);
+    }
+}
+
+/// The logits of a head that lies on the device in parts: the rows of each part put in their
+/// place (the twin of the test in `crates/model/tests/qwen35_layout.rs`).
+#[test]
+fn rows_of_parts_are_put_in_their_place() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x5EED_0010);
+        let (n, widths) = (5u32, [777u32, 1234, 3]);
+        let total: u32 = widths.iter().sum();
+        let dst = gpu.floats(&vec![-1.0f32; (n * total) as usize]);
+        let mut want = vec![0.0f32; (n * total) as usize];
+        let mut at = 0;
+        for width in widths {
+            let src = random_floats(&mut rng, (n * width) as usize, 9.0);
+            for r in 0..n as usize {
+                let row = &src[r * width as usize..(r + 1) * width as usize];
+                want[r * total as usize + at as usize..][..width as usize].copy_from_slice(row);
+            }
+            let src = gpu.floats(&src);
+            unsafe {
+                gpu.layers
+                    .place_rows(&gpu.stream, src.ptr(), dst.ptr(), n, width, total, at)
+                    .unwrap()
+            };
+            at += width;
+        }
+        let got = gpu.read(&dst, (n * total) as usize);
+        assert!(
+            got.iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())),
+            "rows in their place"
+        );
+        // A part that does not fit the row is refused.
+        let src = gpu.floats(&[0.0; 8]);
+        let refused = unsafe {
+            gpu.layers.place_rows(&gpu.stream, src.ptr(), dst.ptr(), 1, 8, total, total - 4)
+        };
+        assert!(refused.is_err());
     }
 }

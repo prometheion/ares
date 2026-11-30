@@ -24,8 +24,8 @@
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    AttentionShape, CommitSet, Device, DeviceBuffer, Event, Kernels, LayerKernels, NormKind,
-    OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+    AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
+    Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord,
     Stream, devices,
 };
 use ares_quant::act;
@@ -220,19 +220,15 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
         let step = rig.buf(rec.as_bytes().len() as u64, 0);
         step.write(0, rec.as_bytes()).unwrap();
         let dims: StepDims = rec.dims();
+        let rows = EmbedRows {
+            ty: GgmlType::Q3_K,
+            n_vocab: table_rows as u32,
+            n_embd: D,
+            kept: KeptRows { rows: table.ptr(), tokens: DevicePtr::NULL, count: table_rows as u32 },
+            staged: DevicePtr::NULL,
+        };
         let us = rig.time(iters(c), |_| unsafe {
-            rig.layers
-                .embed_gather(
-                    &rig.stream,
-                    step.ptr(),
-                    dims,
-                    table.ptr(),
-                    GgmlType::Q3_K,
-                    table_rows as u32,
-                    D,
-                    emb_out.ptr(),
-                )
-                .unwrap()
+            rig.layers.embed_gather(&rig.stream, step.ptr(), dims, &rows, emb_out.ptr()).unwrap()
         });
         let bytes = f64::from(c.rows()) * f64::from(D) * (4.0 + 0.43);
         (us, gbs(bytes, us))

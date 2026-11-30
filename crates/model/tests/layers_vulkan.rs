@@ -33,8 +33,8 @@ use std::sync::OnceLock;
 
 use ares_vulkan as backend;
 use backend::{
-    Device, DeviceBuffer, DevicePtr, Kernels, LayerKernels, MAX_BATCH, Precision, PrefillPath,
-    StateFormat, StepDims, Stream, device_count,
+    Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, MAX_BATCH,
+    Precision, PrefillPath, StateFormat, StepDims, Stream, device_count,
 };
 use ares_quant::act;
 use layers::DeviceMatrix;
@@ -145,20 +145,14 @@ fn embed_gather(
     n_embd: usize,
     out: &DeviceBuffer,
 ) {
-    unsafe {
-        gpu.layers
-            .embed_gather(
-                &gpu.stream,
-                step.ptr(),
-                dims,
-                table.ptr(),
-                ty,
-                n_vocab,
-                n_embd as u32,
-                out.ptr(),
-            )
-            .unwrap();
-    }
+    let rows = EmbedRows {
+        ty,
+        n_vocab,
+        n_embd: n_embd as u32,
+        kept: KeptRows { rows: table.ptr(), tokens: DevicePtr::NULL, count: n_vocab },
+        staged: DevicePtr::NULL,
+    };
+    unsafe { gpu.layers.embed_gather(&gpu.stream, step.ptr(), dims, &rows, out.ptr()).unwrap() };
 }
 
 /// `x + y` for `n` values, in the buffer of `y`.

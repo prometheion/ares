@@ -752,6 +752,95 @@ fn corrections_and_masks_equal_the_host() {
     }
 }
 
+/// The logits of chosen tokens at wanted rows (`SamplerKernels::scores`, what a decision reads):
+/// the value of the token's column in the row, or NaN for a token another slice holds, with and
+/// without a token map, for the whole vocabulary and for slices of it.
+#[test]
+fn the_scores_of_chosen_tokens_are_their_logits() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x5eed_1234_abcd_0008);
+    for device in devices {
+        let kernels = SamplerKernels::load(device).unwrap();
+        let stream = Stream::new(device).unwrap();
+        let (n, n_rows) = (4097usize, 3usize);
+        let rows: Vec<Vec<f32>> = (0..n_rows).map(|_| row(&mut rng, n, Shape::Peaked)).collect();
+        let params = vec![SampleParams::GREEDY.row(0); n_rows];
+        let extras = Extras::none(n_rows);
+        let mut map: Vec<u32> = (0..n as u32).collect();
+        for i in (1..n).rev() {
+            map.swap(i, rng.below(i + 1));
+        }
+        let pairs: Vec<[u32; 2]> = (0..300)
+            .map(|k| {
+                // Tokens past the vocabulary too: no slice holds them.
+                let token = if k % 50 == 7 { n as u32 + 3 } else { rng.below(n) as u32 };
+                [rng.below(n_rows) as u32, token]
+            })
+            .collect();
+        let pair_words: Vec<u32> = pairs.iter().flatten().copied().collect();
+        let pairs_buffer = buffer(device, &u32_bytes(&pair_words));
+        for with_map in [false, true] {
+            let map = with_map.then_some(&map[..]);
+            for range in [0..n, 0..n * 5 / 8, n * 5 / 8..n] {
+                let slice = Slice::new(
+                    device,
+                    &stream,
+                    &kernels,
+                    &rows,
+                    &params,
+                    &extras,
+                    range.clone(),
+                    map,
+                    1,
+                    0,
+                );
+                let out = DeviceBuffer::new(device, pairs.len() as u64 * 4).unwrap();
+                // SAFETY: the slice holds `n_rows` rows, the pairs name rows below that.
+                unsafe {
+                    kernels
+                        .scores(
+                            &stream,
+                            &slice.batch,
+                            pairs_buffer.ptr(),
+                            pairs.len() as u32,
+                            out.ptr(),
+                        )
+                        .unwrap();
+                }
+                stream.synchronize().unwrap();
+                let mut bytes = vec![0u8; pairs.len() * 4];
+                out.read(0, &mut bytes).unwrap();
+                for (k, (got, [r, token])) in bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .zip(&pairs)
+                    .enumerate()
+                {
+                    let column = match map {
+                        Some(map) => map.iter().position(|t| t == token),
+                        None => Some(*token as usize).filter(|&c| c < n),
+                    };
+                    let want = column.filter(|c| range.contains(c)).map(|c| rows[*r as usize][c]);
+                    match want {
+                        Some(v) => assert_eq!(
+                            got.to_bits(),
+                            v.to_bits(),
+                            "pair {k} (row {r}, token {token}), map {with_map}, {range:?}"
+                        ),
+                        None => assert!(
+                            got.is_nan(),
+                            "pair {k} (row {r}, token {token}) is not in {range:?}: {got}"
+                        ),
+                    }
+                }
+            }
+        }
+        println!("{}: the scores equal the logits", device.info().name);
+    }
+}
+
 /// Batches of different sizes one after another in the same scratch area, as
 /// the steps of an engine are: a step of four rows, then one row, then three.
 /// (The histograms of a row must be where the batch before left them clear.)

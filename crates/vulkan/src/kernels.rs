@@ -27,6 +27,7 @@ mod layout;
 pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
 
 static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
+static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
 static RMS_NORM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_f32.spv"));
 static SUM32_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sum32_f32.spv"));
 static MATVEC_Q4_K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_K.spv"));
@@ -51,6 +52,7 @@ const MATVEC_SIZES: usize = MATVEC_MAX_WARPS as usize;
 struct Set {
     device: Device,
     add_f32: Function,
+    add_to_f32: Function,
     rms_norm_f32: Function,
     sum32_f32: Function,
     /// Index `i` has workgroups of `32 * (i + 1)` invocations.
@@ -161,6 +163,7 @@ impl Kernels {
         Ok(Self(Arc::new(Set {
             device: device.clone(),
             add_f32: main(ADD_F32)?,
+            add_to_f32: main(ADD_TO_F32)?,
             rms_norm_f32: main(RMS_NORM_F32)?,
             sum32_f32: main(SUM32_F32)?,
             matvec_q4_k,
@@ -534,6 +537,29 @@ impl Kernels {
         // SAFETY: the argument list matches add_f32.comp; the ranges are the
         // caller's guarantee.
         unsafe { self.0.add_f32.launch(stream, self.grid(n.div_ceil(256)), args) }
+    }
+
+    /// `out[i] = a[i] + b[i]` for `n` f32 values. `out` may be `a` or `b`.
+    ///
+    /// # Safety
+    ///
+    /// `out`, `a` and `b` must each address `n` f32 values on the stream's
+    /// device, alive until the launch has run.
+    pub unsafe fn add_to_f32(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        a: DevicePtr,
+        b: DevicePtr,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(out).ptr(a).ptr(b).u32(n);
+        // SAFETY: the argument list matches add_to_f32.comp; the ranges are
+        // the caller's guarantee.
+        unsafe { self.0.add_to_f32.launch(stream, self.grid(n.div_ceil(256)), args) }
     }
 
     /// RMS normalisation of `rows` rows of `n` values:

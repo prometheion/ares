@@ -384,6 +384,7 @@ struct Set {
     scatter: Arc<Lazy>,
     mask: Arc<Lazy>,
     invert: Arc<Lazy>,
+    scores: Arc<Lazy>,
     hist: Arc<Lazy>,
     export: Arc<Lazy>,
     decide: Arc<Lazy>,
@@ -415,6 +416,7 @@ impl Set {
             &self.scatter,
             &self.mask,
             &self.invert,
+            &self.scores,
             &self.hist,
             &self.export,
             &self.decide,
@@ -474,6 +476,7 @@ impl SamplerKernels {
             scatter: lazy("sample_scatter")?,
             mask: lazy("sample_mask")?,
             invert: lazy("sample_invert")?,
+            scores: lazy("sample_scores")?,
             hist: lazy("sample_hist")?,
             export: lazy("sample_export")?,
             decide: lazy("sample_decide")?,
@@ -565,6 +568,42 @@ impl SamplerKernels {
                 Args::new().ptr(tokens).ptr(inverse).u32(n_local).u32(vocab),
             )
         }
+    }
+
+    /// Enqueues reading the logits of chosen tokens at the wanted rows of `batch`, before the
+    /// picks change them: `pairs` holds `n` pairs of u32 (the wanted row, the token), and
+    /// `out[k]` becomes the logit of pair `k`, or NaN when the token is not among this
+    /// device's columns.
+    ///
+    /// # Safety
+    ///
+    /// `batch.logits` must hold `batch.n_rows` rows of `batch.stride` values (and
+    /// `batch.inverse`, when it is not null, `batch.vocab` u32), `pairs` `2 * n` u32 with every
+    /// row below `batch.n_rows`, and `out` `n` f32, all live memory of the stream's device.
+    pub unsafe fn scores(
+        &self,
+        stream: &Stream,
+        batch: &SampleBatch,
+        pairs: DevicePtr,
+        n: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let first = if batch.inverse == DevicePtr::NULL { batch.first } else { 0 };
+        let args = Args::new()
+            .ptr(batch.logits)
+            .ptr(batch.inverse)
+            .ptr(pairs)
+            .ptr(out)
+            .u32(batch.stride)
+            .u32(first)
+            .u32(batch.n_local)
+            .u32(batch.vocab)
+            .u32(n);
+        // SAFETY: the arguments match sample_scores.comp; the memory is the caller's guarantee.
+        unsafe { self.0.scores.get()?.launch(stream, [n.div_ceil(THREADS), 1, 1], args) }
     }
 
     /// Enqueues one part of the picks of `batch` and returns the number of f32 values at
