@@ -856,6 +856,16 @@ fn log_taken(
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
+        tracing::info!(
+            "device {}: the ledger holds {} in {} reservations when the part is open: {}",
+            h.device.ordinal(),
+            Bytes(report.ledger.iter().map(|(_, bytes)| bytes).sum()),
+            report.ledger.len(),
+            join(
+                report.ledger.iter().map(|(name, bytes)| format!("{name} {}", Bytes(*bytes))),
+                "; "
+            ),
+        );
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
         let all = config.n_layer * config.experts.count;
