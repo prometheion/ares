@@ -448,7 +448,9 @@ gate and up and down kernels compared with cuobjdump, sm_86); their 0.2 to 0.4 %
 branch's bench process does before those layers (the probe's and the forms' allocations), not a
 kernel. Down in rows is one kernel for every number of rows (a row keeps its bits alone and in a
 batch), so at 8 rows of Q5_1 and Q8_0 it costs 0.4 to 0.5 % for 2 to 10 % at 1 to 4 rows and
-with shared experts: the probe takes it within 1 % of the template's at one number of rows.
+with shared experts: the probe of this run took it within 1 % of the template's at one number of
+rows. Since review 1 it takes it only where the layer is slower with it at no number of rows, and
+times down in the layer (below); this card has not been measured with that probe.
 
 **The layer on the local cards** (the same bench, main and 01b7814f in turn, 5 runs each, loads
 1.19 to 1.37 at the start; microseconds of a layer's experts, median): the probe keeps the first
@@ -466,8 +468,11 @@ shape of IQ2_S at every number of rows on both cards, so their kernels are main'
 
 On the RTX 3060 the second shape is slower at every number of rows, also held to 64 registers so
 that one row's 200 blocks are one wave (the micro bench: 52.0 against 49.6 us at one row): the
-grid was not what bounds gate and up of IQ2_S there. On the RTX 4070 it is 3 % faster at 2 rows in
-the forms, which the probe measures under its margin. The router of a layer: RTX 4070 22.5 -> 13.6
+grid was not what bounds gate and up of IQ2_S there. On the RTX 4070 the forms have it 3 % faster
+at 2 rows (72.6 against 75.1 us), but the probe measures it 3 % slower (50.6 to 50.9 against 49.1
+to 49.3 us, and at one row 33.2 to 33.3 against 32.0 to 32.2, in all five runs): there the probe
+ranks the two shapes the other way round from the bench's cold forms, which is evidence that the
+probe's slots do not stand for a model's. The router of a layer: RTX 4070 22.5 -> 13.6
 us at one row, 31.5 -> 25.0 at eight; RTX 3060 35.3 -> 22.7 and 44.8 -> 34.5; 48 layers of blk.0
 with the router, enqueued whole: RTX 4070 3.12 to 3.14 -> 2.70 ms and 12.31 to 12.94 -> 12.04 to
 12.45; RTX 3060 5.09 -> 4.27 to 4.49 and 24.92 to 25.17 -> 24.54 to 24.64.
@@ -514,3 +519,65 @@ Close: 0.50 and 0.39 s, unchanged. In the final tree the probe takes longer (bur
 the L2 cache written before each timed run): 67 ms for IQ2_XS's one probed shape, 150 and 195 ms
 for UD-Q4_K_XL's Q4_K / Q5_1 and Q5_K / Q8_0 (`expert_layer_bench`, RTX 4060 Ti), so about half a
 second more at the open of a UD file with three probed shapes; not measured in a decode run.
+
+**Review 1: the UD files' layers on the local cards, and down timed in the layer** (2026-11-30).
+No UD file fits here (UD-Q4_K_XL is 111 GB, the line 2 MB/s), so `expert_layer_bench` ran on
+files of one layer each, fetched by HTTP ranges from `unsloth/Qwen3.8-Flash-Next-GGUF` at f5d175de:
+the layer's router and its first 32 experts of each matrix, which stand for all 512 (expert e is
+expert e mod 32; these types decode at a speed that does not depend on which weights a block
+holds, and the probe reads experts 0 to 7 of the file as a load does). UD-Q4_K_XL has three
+shapes, Q4_K / Q5_1 (43 layers, blk.0), Q4_K / Q8_0 (4, blk.4) and Q5_K / Q8_0 (1, blk.2);
+UD-Q5_K_XL Q5_K / Q8_0 (47) and Q6_K / Q8_0 (1, blk.2).
+
+- The probe of down alone was wrong at 8 rows: its 12 layers took turns over the same 66
+  experts, whose down matrices (40 to 60 MB) the L2 cache largely held from one layer to the
+  next, where a model's gate and up read over them in between. It had the kernel in rows 11 to
+  13 % faster at 8 rows on the RTX 4070 (the bench's cold forms: 2.5 to 5.5 %) and 2 to 4 % on
+  the RTX 4060 Ti (the forms: 0.1 to 0.2 % slower, the main table 0.4 to 0.5 %). Timed after
+  gate and up, as a layer runs, it measures 4.2 % (Q8_0) and 4.3 % (Q5_1) faster on the RTX 4070
+  and 10 to 13 % slower on the RTX 3060 (the forms: 11 %).
+- Down in rows is now taken only when the layer is slower with it at no number of rows, with no
+  tolerance for the probe's noise; from 8 rows down, and the probe stops at the first number of
+  rows where it is slower. On the local cards no UD shape takes it: on the RTX 3060 it is 10 to
+  12 % slower at 8 rows (the forms: Q5_1 819.7 against 737.0 us, Q8_0 1019.3 against 921.3),
+  on the RTX 4070 slower at 1 to 4 rows for Q5_1 (+1 to +3 %) and equal at 1 to 4 rows for
+  Q8_0 (0.1 % slower at one), faster only at 8 (-2.5 %).
+- The second shape of Q4_K and Q5_K is taken at one row on both cards: on the RTX 4070 -5.9 %
+  (Q4_K / Q5_1), -5.0 % (Q4_K / Q8_0), -6.8 % (Q5_K / Q8_0) for the layer against main, on the
+  RTX 3060 for Q4_K -0.4 and -1.5 %.
+
+The layer (`expert_layer_bench`, main ae4c72b7 and fe17572d in turn, 3 runs each, loads 1.02 to
+1.46 at the start; microseconds of a layer's experts, median):
+
+| Layer | rows | RTX 4070 main | branch | RTX 3060 main | branch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_K / Q5_1 | 1 | 75.1 | 70.7 (-5.9 %, second shape) | 102.4 | 102.0 (second shape) |
+| | 2 / 4 / 8 | 134.8 / 229.2 / 468.4 | 135.5 / 230.3 / 471.1 | 196.5 / 345.1 / 732.1 | 196.7 / 345.1 / 732.1 |
+| | 8, the same 10 | 143.1 | 143.1 | 243.3 | 243.5 |
+| Q4_K / Q8_0 | 1 | 85.9 | 81.6 (-5.0 %, second shape) | 116.9 | 115.2 (-1.5 %, second shape) |
+| | 2 / 4 / 8 | 157.1 / 266.4 / 484.5 | 157.9 / 267.7 / 486.7 | 223.5 / 381.5 / 727.0 | 223.6 / 381.5 / 726.6 |
+| Q5_K / Q8_0 | 1 | 97.1 | 90.5 (-6.8 %, second shape) | 129.6 | 128.1 |
+| | 2 / 4 / 8 | 174.6 / 344.4 / 625.3 | 175.2 / 345.7 / 627.1 | 247.4 / 492.4 / 920.2 | 247.6 / 492.3 / 920.1 |
+| Q6_K / Q8_0 | 1 | 110.8 | 109.0 | 144.3 | 141.9 |
+| | 2 / 4 / 8 | 194.5 / 383.9 / 693.5 | 194.9 / 391.5 / 694.8 | 276.9 / 559.7 / 1016.1 | 277.0 / 559.6 / 1017.3 |
+
+At 2 to 8 rows both run main's kernels (the first shape and the template's down; main's SASS),
+and on the RTX 4070 the branch's bench has them 0.3 to 0.6 % slower, once 2.0 % (Q6_K / Q8_0 at 4
+rows); at one row Q6_K / Q8_0 on both cards and Q5_K / Q8_0 on the RTX 3060 run main's kernels
+too and measure 1.2 to 1.7 % faster. That is the bench process: `expert_layer_bench --plain` (no probe, no forms, what main's
+bench allocates) on the same layers, main and the branch in turn 3 times (loads 1.13 to 1.29),
+gives main's numbers within 0.1 % on both cards, the 4 rows of Q6_K / Q8_0 384.0 against 384.0,
+and two cells 0.6 and 0.7 % faster. The router of a UD layer: 22.4 -> 13.4 us at one row on the
+RTX 4070, 33.7 -> 22.7 on the RTX 3060; 48 layers with the router, enqueued whole, at one row
+4.83 -> 4.04 ms (RTX 4070) and 6.52 to 6.66 -> 5.90 (RTX 3060) for Q4_K / Q5_1.
+
+The probe takes 119 to 182 ms per UD shape on these cards (145 and 167 to 176 ms on the RTX 3060
+for Q4_K / Q5_1 and Q5_K / Q8_0), about 0.45 s for UD-Q4_K_XL's three shapes, and 33 (RTX 4070)
+and 55 ms (RTX 3060) for IQ2_XS's IQ2_S, which no longer times down (45 and 68 ms before). Open of
+Flash-Next IQ2_XS on the RTX 3060 alone (`--devices 1 --ram-gib 8`, main and fe17572d in turn 4
+times, loads 1.32 to 1.49): 4.6, 4.0, 4.6, 4.2 -> 4.6, 4.2, 10.4, 4.2 s (the 10.4 s had its dense
+upload at 8.8 s, a part the branch does not touch; the others 2.3 to 2.8 s); both cards, split
+pinned, 2 pairs: 5.0, 3.2 -> 3.4, 3.3 s. Close 0.53 to 0.58 -> 0.53 to 0.59 s and 0.76, 0.81 ->
+0.76, 0.78 s. So the 4.0, 4.6 -> 5.1, 5.1 s of the decode runs above were their spread.
+Not measured yet: the RTX 4060 Ti with this probe, and the open and decode of a UD file with it
+(the test machine was off).
