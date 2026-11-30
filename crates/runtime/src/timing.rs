@@ -831,7 +831,7 @@ mod tests {
         stats.record_device(0, &counts(11, 11, 0), 0);
         stats.record_device(1, &counts(11, 9, 0), 0);
         stats.record_device(0, &counts(22, 12, 1), 0);
-        assert_eq!(stats.counters.graphs, GraphCounts { pieces: 33, instantiated: 23, failed: 1 });
+        assert_eq!(stats.counters.graphs, GraphCounts { pieces: 33, instantiated: 21, failed: 1 });
         // A reset forgets what was counted, not what the devices had already run.
         stats.reset();
         stats.record_device(1, &counts(22, 9, 0), 0);
