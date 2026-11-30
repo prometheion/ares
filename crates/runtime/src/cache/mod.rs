@@ -150,6 +150,9 @@ struct StateOut {
     depth: u32,
     /// It stays in its place and is written ahead; otherwise it has left.
     keep: bool,
+    /// Its text is not worth writing yet: it waits in a spare buffer,
+    /// unwritten, for a prompt that makes it so ([`Cache::index_state_out`]).
+    park: bool,
 }
 
 /// What one transfer of a batch is for.
@@ -304,6 +307,10 @@ pub(crate) struct Cache {
     /// The cache gives way to running sequences ([`Cache::give_way`]): what
     /// leaves the devices finds no buffer in RAM.
     giving_way: bool,
+    /// The checkpoints the cache gives up for running sequences
+    /// ([`Cache::give_way`]) go at once: one that finds no buffer for the
+    /// drive is not written, instead of waiting for the writer.
+    yielding: bool,
 }
 
 impl Cache {
@@ -399,6 +406,7 @@ impl Cache {
             far_held: 0,
             far_keep: 0,
             giving_way: false,
+            yielding: false,
         }
     }
 
@@ -591,6 +599,15 @@ impl Cache {
         let looked = &tokens[..tokens.len() - 1];
         let mut found = self.index.lookup_chain(chain, looked);
         let mut brought = 0;
+        // A prompt long enough for the drive makes the pages it shares worth
+        // writing, as its sequence would once it holds that many cells
+        // ([`Cache::note`]): a checkpoint of them that the index gives up
+        // while it is computed goes to the drive ([`Cache::index_state_out`]).
+        if exec.is_some()
+            && self.ssd.as_ref().is_some_and(|ssd| tokens.len() as u64 >= ssd.min_cells())
+        {
+            self.worth.extend(found.hashes.iter().copied());
+        }
         // A checkpoint that left its place for the drive goes to the writer
         // now, where the look below waits for it ([`Cache::want_state`]);
         // the pages that leave the devices go at the next pump, as before.

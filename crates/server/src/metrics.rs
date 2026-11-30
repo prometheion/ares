@@ -56,7 +56,7 @@ pub(crate) async fn metrics(State(app): State<App>, request: Request) -> Respons
 /// The counters and gauges of `GET /metrics`.
 fn stats_text(stats: &ares_api::EngineStats) -> String {
     let (ram, ssd) = (&stats.ram, &stats.ssd);
-    let rows: [(&str, &str, &str, u64); 68] = [
+    let rows: [(&str, &str, &str, u64); 70] = [
         (
             "cache_transfer_nanoseconds_total",
             "counter",
@@ -149,6 +149,19 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "counter",
             "Checkpoints of recurrent state that were due on SSD and were given up unwritten",
             ssd.checkpoints_skipped,
+        ),
+        (
+            "cache_ssd_checkpoints_held_total",
+            "counter",
+            "Checkpoints of recurrent state the writer held back while a prompt waited or was computed",
+            ssd.checkpoints_held,
+        ),
+        (
+            "cache_ssd_checkpoints_kept_total",
+            "counter",
+            "Checkpoints of recurrent state brought back from the buffer they were written from, \
+             without a read",
+            ssd.checkpoints_kept,
         ),
         (
             "requests_finished_total",

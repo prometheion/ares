@@ -290,8 +290,9 @@ impl Cache {
     /// The text of the page or tail `hash` at `depth` (a tail's number is one
     /// more than its page's), which goes on from `parent`, is worth writing:
     /// it lies deep enough, or a sequence that held enough cells went
-    /// through it ([`Cache::note`]), so that the drive keeps its pages from
-    /// the first on.
+    /// through it ([`Cache::note`]) or a prompt that long shares it
+    /// ([`Cache::probe`]), so that the drive keeps its pages from the first
+    /// on.
     pub(super) fn text_worth(&self, hash: ChainHash, parent: ChainHash, depth: u32) -> bool {
         let in_ram = |hash: ChainHash| {
             self.in_ram.as_ref().and_then(|ram| ram.get(hash)).is_some_and(|entry| entry.worth)
@@ -310,7 +311,7 @@ impl Cache {
     ) -> Option<StateOut> {
         let ssd = self.ssd.as_ref()?;
         let due = !ssd.has_or_queued(Kind::State, hash);
-        due.then_some(StateOut { place, hash, parent, depth, keep: false })
+        due.then_some(StateOut { place, hash, parent, depth, keep: false, park: false })
     }
 
     /// The checkpoint in `place`, at the end of page or tail `hash`, is
@@ -332,15 +333,21 @@ impl Cache {
     }
 
     /// The checkpoint in `place` that the index gives up from its page or
-    /// tail `hash` goes to the drive unless the drive has it, however short
-    /// its text: the devices still hold the pages, and while they do the
-    /// checkpoint alone saves replaying every row before it
-    /// ([`Cache::want_state`]). Which text is worth writing is known only
-    /// later: the first turn of an agent's conversation is shorter than the
-    /// drive's least text, and its checkpoints leave the one place of the
-    /// floor before the next turn has made it long. A tail's state is stored
-    /// one deeper than its page, under the tail's name, as the drain writes
-    /// it. When the pages leave the devices too, they go with the text's
+    /// tail `hash` goes to the drive unless the drive has it, when its text
+    /// is worth writing ([`Cache::text_worth`]): the devices still hold the
+    /// pages, and while they do the checkpoint alone saves replaying every
+    /// row before it ([`Cache::want_state`]). One whose text is not worth
+    /// writing yet waits unwritten in a buffer that is spare (`park`): the
+    /// first turn of an agent's conversation is shorter than the drive's
+    /// least text, the index gives its anchor up between the turns, and the
+    /// next turn's prompt, which shares it, makes the text long
+    /// ([`Cache::probe`], [`Cache::write_parked`]); the first turn asked
+    /// again resumes there. Until review 2 of #90 every such checkpoint was
+    /// written however short its text, the one of the warm-up at load too: a
+    /// write of 112.6 MiB that main did not make for every short conversation
+    /// on Flash-Next. A tail's state is
+    /// stored one deeper than its page, under the tail's name, as the drain
+    /// writes it. When the pages leave the devices too, they go with the text's
     /// worth; the store counts a state it keeps without them as reached while
     /// this process runs (it cannot see the devices), and as reached by
     /// nothing, the first to go when it is full, once it is opened again.
@@ -360,11 +367,32 @@ impl Cache {
         if self.ends.remove(&hash) {
             return None;
         }
-        if let Some((_, parent, depth)) = self.index.page(hash) {
-            return self.unless_stored(place, hash, parent, depth);
+        let (parent, depth) = match self.index.page(hash) {
+            Some((_, parent, depth)) => (parent, depth),
+            None => self.index.tail(hash).map(|(prior, depth, _)| (prior, depth + 1))?,
+        };
+        let mut out = self.unless_stored(place, hash, parent, depth)?;
+        out.park = !self.text_worth(hash, parent, depth);
+        Some(out)
+    }
+
+    /// The checkpoint that waits in a buffer unwritten ([`ssd::Ssd::park`]) goes
+    /// to the drive once its text is worth writing: a prompt long enough
+    /// shares it ([`Cache::probe`]).
+    pub(super) fn write_parked(&mut self) {
+        let Some((hash, parent, depth)) = self.ssd.as_ref().and_then(|ssd| ssd.parked()) else {
+            return;
+        };
+        if !self.text_worth(hash, parent, depth) {
+            return;
         }
-        let (prior, depth, _) = self.index.tail(hash)?;
-        self.unless_stored(place, hash, prior, depth + 1)
+        let ssd = self.ssd.as_mut().expect("checked above");
+        let Some(parts) = ssd.take_parked() else { return };
+        if ssd.has_or_queued(Kind::State, hash) {
+            ssd.free_states.push(parts);
+            return;
+        }
+        ssd.write(Kind::State, hash, parent, depth, parts);
     }
 
     pub(super) fn state_out_of(
@@ -393,7 +421,12 @@ impl Cache {
             self.saves.retain(|copy| copy.place != place);
         }
         if let (Some(ssd), Some(out)) = (&mut self.ssd, out) {
-            if unsaved {
+            if out.park {
+                // Not due: nothing to count, nothing on its way.
+                if !unsaved {
+                    self.states_out.push(out);
+                }
+            } else if unsaved {
                 ssd.counters.states_skipped += 1;
             } else {
                 ssd.queue(Kind::State, out.hash);
@@ -582,8 +615,9 @@ impl Cache {
     }
 
     /// With a level on SSD, the anchor of [`Cache::anchor`] at a page
-    /// boundary goes to the drive ahead, staying in its place, once its copy
-    /// has run and a buffer is spare beside the checkpoints that leave: the
+    /// boundary whose text is worth writing ([`Cache::text_worth`]) goes to
+    /// the drive ahead, staying in its place, once its copy has run and a
+    /// buffer is spare beside the checkpoints that leave: the
     /// request's end state takes the place from it when the drive has it
     /// ([`Cache::save_end`]). A tail's state is written with its page only
     /// while the index holds both ([`Cache::leave_cards`]).
@@ -598,7 +632,10 @@ impl Cache {
             return;
         }
         let Some((_, parent, depth)) = self.index.page(only.hash) else { return };
-        let out = StateOut { place, hash: only.hash, parent, depth, keep: true };
+        if !self.text_worth(only.hash, parent, depth) {
+            return;
+        }
+        let out = StateOut { place, hash: only.hash, parent, depth, keep: true, park: false };
         self.ssd.as_mut().expect("checked above").queue(Kind::State, only.hash);
         self.states_out.push(out);
     }

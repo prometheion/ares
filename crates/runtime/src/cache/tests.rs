@@ -331,6 +331,12 @@ impl Following {
     }
 
     fn with(tag: &str, ssd: bool, budget: u64) -> Self {
+        // A text of one page is deep enough to be written.
+        Self::with_least(tag, ssd, budget, PER_PAGE)
+    }
+
+    /// [`Following::with`] whose level on SSD writes texts of `least` cells.
+    fn with_least(tag: &str, ssd: bool, budget: u64, least: u32) -> Self {
         let dir =
             std::env::temp_dir().join(format!("ares-cache-following-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -345,8 +351,7 @@ impl Following {
         let config = RuntimeConfig {
             cells_per_page: PER_PAGE,
             cache_ram: budget,
-            // A text of one page is deep enough to be written.
-            ssd: ssd.then(|| SsdConfig { min_cells: PER_PAGE, ..SsdConfig::new(&dir, 1 << 30) }),
+            ssd: ssd.then(|| SsdConfig { min_cells: least, ..SsdConfig::new(&dir, 1 << 30) }),
             ..RuntimeConfig::default()
         };
         let spec = PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None };
@@ -575,6 +580,167 @@ fn the_stop_writes_no_checkpoint_that_later_requests_left_behind() {
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(ssd.stored(Kind::State, f.hashes[2]));
     assert!(!ssd.stored(Kind::State, f.hashes[1]));
+}
+
+#[test]
+fn the_stop_writes_of_ram_only_the_checkpoints_it_wrote_before_90() {
+    // Two turns of a conversation in RAM: the second leaves the first one's
+    // checkpoint behind. The stop writes the second's only (review 2 of #90:
+    // nothing failed with the RAM half of the rule undone).
+    let mut f = Following::new("stop-ram");
+    let mut devices = Devices::default();
+    assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
+    assert!(f.cache.save(1, f.hashes[2], Owner(2), false).taken);
+    written(&mut f.cache);
+    f.all_into_ram(&mut devices);
+    assert_eq!(f.cache.in_ram.as_ref().unwrap().checkpoints(), 2);
+    devices.asked.clear();
+    f.cache.drain(&mut f.pool, &mut devices);
+    assert_eq!(of(&devices.asked, TransferKind::StateOut).len(), 1, "{:?}", devices.asked);
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    assert!(ssd.stored(Kind::State, f.hashes[2]));
+    assert!(!ssd.stored(Kind::State, f.hashes[1]));
+
+    // A checkpoint of a text the drive keeps because a long sequence went
+    // through it, which itself lies shallower than the drive's least text:
+    // written while the engine serves, as it leaves RAM, but not at the stop.
+    let budget = 4 * STATE + RESERVE * PAGE;
+    let mut f = Following::with_least("stop-shallow", true, budget, 3 * PER_PAGE);
+    let mut devices = Devices::default();
+    let tokens: Vec<u64> = (0..12).collect();
+    let chain = f.cache.chain(&tokens);
+    f.cache.note(Owner(1), &chain, 12, true);
+    assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
+    written(&mut f.cache);
+    f.all_into_ram(&mut devices);
+    let held = f.cache.in_ram.as_ref().unwrap().get(f.hashes[1]).and_then(|e| e.checkpoint);
+    assert!(held.is_some_and(|held| held.worth && !held.at_stop), "{held:?}");
+    devices.asked.clear();
+    f.cache.drain(&mut f.pool, &mut devices);
+    assert!(of(&devices.asked, TransferKind::StateOut).is_empty(), "{:?}", devices.asked);
+}
+
+#[test]
+fn a_short_text_s_checkpoint_is_written_once_a_prompt_long_enough_shares_it() {
+    // The drive keeps texts of three pages. A conversation of two pages: its
+    // anchor is not written ahead, nor when the index gives it up; it waits
+    // in a spare buffer (the warm-up at load wrote one of 112.6 MiB on
+    // Flash-Next, review 2 of #90).
+    let mut f = Following::with_least("short", true, STATE, 3 * PER_PAGE);
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[1], Owner(1), false).taken);
+    written(&mut f.cache);
+    let asked = f.pumped(&mut devices);
+    assert!(of(&asked, TransferKind::StateOut).is_empty(), "{asked:?}");
+    assert!(f.cache.give_up_index_checkpoint(false));
+    let asked = f.pumped(&mut devices);
+    assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "into a buffer: {asked:?}");
+    let counters = f.written();
+    assert_eq!((counters.states_written, counters.states_skipped), (0, 0));
+
+    // The agent's next turn shares its text with a prompt long enough (and
+    // resumes elsewhere: here it parts after the first page): it goes to the
+    // drive, where the first turn asked again finds it (#90).
+    let tokens: Vec<u64> = (0..4).chain(500..509).collect();
+    let chain = f.cache.chain(&tokens);
+    f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    f.pumped(&mut devices);
+    assert_eq!(f.written().states_written, 1);
+    assert!(f.cache.ssd.as_ref().unwrap().stored(Kind::State, hashes[1]));
+}
+
+#[test]
+fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
+    // The writes of #90 slowed the prompt they fell into on a drive that also
+    // holds the model (review 2 of #90): they wait until no prompt does.
+    let mut f = Following::new("hold");
+    let mut devices = Devices::default();
+    assert!(f.cache.save(0, f.hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    f.cache.hold_writes(true);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    let asked = f.pumped(&mut devices);
+    assert_eq!(of(&asked, TransferKind::StateOut).len(), 1, "copied out of its place at once");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.ssd_counters().states_held == 0 {
+        assert!(std::time::Instant::now() < deadline, "the writer did not hold it");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let counters = f.cache.ssd_counters();
+    assert_eq!((counters.states_written, counters.pending), (0, 1));
+
+    // More checkpoints leave than the writer has buffers: it lets what it
+    // holds go, as before the hold, so that an engine whose prompts never
+    // stop writes what it wrote before and nothing waits longer.
+    for slot in 0..2 {
+        let hash = f.text(slot + 1)[2];
+        assert!(f.cache.save(slot, hash, Owner(2 + u64::from(slot)), false).taken);
+        written(&mut f.cache);
+        assert!(f.cache.give_up_index_checkpoint(false));
+        f.pumped(&mut devices);
+    }
+    let last = f.text(3)[2];
+    assert!(f.cache.save(0, last, Owner(5), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    let counters = f.written();
+    assert_eq!((counters.states_written, counters.states_skipped), (4, 0));
+}
+
+#[test]
+fn a_checkpoint_comes_back_from_the_buffer_it_was_written_from() {
+    // A chat's next question resumes from the anchor that was written ahead
+    // while the reply was computed: it takes it from the buffer, without a
+    // read (review 2 of #90).
+    let mut f = Following::new("kept");
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    assert_eq!(f.written().states_written, 1);
+    let tokens: Vec<u64> = (0..13).collect();
+    let chain = f.cache.chain(&tokens);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.found.computing.map(|(hash, _)| hash), Some(hashes[2]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.busy() {
+        assert!(std::time::Instant::now() < deadline, "the checkpoint did not come back");
+        f.cache.pump(&mut f.pool, &mut devices);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(f.cache.index.checkpoint(hashes[2]).is_some(), "it hangs on its page");
+    let counters = f.cache.ssd_counters();
+    assert_eq!((counters.states_kept, counters.states_read), (1, 0));
+
+    // Once another checkpoint was written after it, it comes from the drive.
+    let mut f = Following::new("kept-gone");
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    f.written();
+    let other = f.text(1)[2];
+    assert!(f.cache.save(0, other, Owner(2), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    assert_eq!(f.written().states_written, 2);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.found.computing.map(|(hash, _)| hash), Some(hashes[2]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.busy() {
+        assert!(std::time::Instant::now() < deadline, "the checkpoint did not come back");
+        f.cache.pump(&mut f.pool, &mut devices);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let counters = f.cache.ssd_counters();
+    assert_eq!((counters.states_kept, counters.states_read), (0, 1));
 }
 
 #[test]

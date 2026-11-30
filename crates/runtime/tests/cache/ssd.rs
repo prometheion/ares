@@ -399,9 +399,11 @@ fn an_earlier_turn_asked_again_takes_its_checkpoint_back_from_the_drive() {
         assert!(report.cached_tokens + PAGE > report.prompt_tokens, "{report:?}");
         assert!(report.replayed_rows < PAGE, "{report:?}");
     }
+    // Read, or taken from the buffer the last one written still lies in
+    // (review 2 of #90).
     let s = e.snapshot();
-    let read = s.counters.ssd.states_read - before.counters.ssd.states_read;
-    assert_eq!(read, 2, "{s}");
+    let back = |c: &SsdCounters| c.states_read + c.states_kept;
+    assert_eq!(back(&s.counters.ssd) - back(&before.counters.ssd), 2, "{s}");
     assert_eq!(s.counters.ssd.pages_read, 0, "{s}");
     e.consistent();
 }
@@ -422,40 +424,57 @@ fn with_one_place_a_turn_that_keeps_the_reply_resumes_at_its_end() {
     assert!(b.report.replayed_rows < 8, "{:?}", b.report);
 
     // A turn that parts inside the reply resumes at the first turn's last
-    // checkpoint inside its prompt (at 128 of 150), from the drive.
-    let read = e.snapshot().counters.ssd.states_read;
+    // checkpoint inside its prompt (at 128 of 150), from the drive or from
+    // the buffer it was written from.
+    let back = |e: &Rig| {
+        let c = e.snapshot().counters.ssd;
+        c.states_read + c.states_kept
+    };
+    let read = back(&e);
     let other = format!("{first}{}", text_of(82, 40));
     let c = e.ask(&other, 8);
     assert_eq!(c.run.text, fresh(&other, 8));
     assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
-    assert_eq!(e.snapshot().counters.ssd.states_read, read + 1);
+    assert_eq!(back(&e), read + 1);
     e.consistent();
 }
 
 #[test]
-fn a_checkpoint_the_index_gives_up_while_its_text_is_short_is_written_all_the_same() {
+fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long() {
     let dir = TempDir::new("short-anchor");
     let model = model(1, |_| {});
-    // A drive whose least text is longer than any here: what leaves RAM is
-    // not written. One place: the first turn's anchor (at 128 of 150) leaves
-    // it for the end state while the devices keep its pages, and goes to the
-    // drive all the same; a turn that parts inside the reply comes back from
-    // there (#90: the first turn of an agent's conversation is shorter than
-    // the drive's least text).
-    let at = SsdConfig { min_cells: 4096, ..store(&dir.0) };
+    // A drive whose least text is 200 cells. One place: the first turn's
+    // anchor (at 128 of 150) leaves it while the second turn, which makes
+    // the text long, is computed, and goes to the drive; a turn that parts
+    // inside the first reply comes back from there (#90: the first turn of
+    // an agent's conversation is shorter than the drive's least text).
+    let at = SsdConfig { min_cells: 200, ..store(&dir.0) };
     let e = engine(&model, config(256, 1, Some(at)));
     let first = text_of(100, 150);
     e.ask(&first, 8);
+    e.ask(&format!("{first}{}", text_of(102, 100)), 8);
     // Another text: the records of its steps carry out what went.
     e.ask(&text_of(101, 30), 8);
     let s = e.written();
     assert_eq!(s.counters.ssd.pages_written, 0, "{s}");
     assert!(s.counters.ssd.states_written >= 1, "{s}");
-    let other = format!("{first}{}", text_of(102, 40));
+    let other = format!("{first}{}", text_of(103, 40));
     let c = e.ask(&other, 8);
     assert_eq!(c.run.text, fresh(&other, 8));
     assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
     assert_eq!(e.snapshot().counters.ssd.states_read, s.counters.ssd.states_read + 1);
+    e.consistent();
+
+    // Short conversations alone write nothing, as before #90: until review 2
+    // of #90 every one cost a write (Flash-Next's warm-up at load too).
+    let dir = TempDir::new("short-alone");
+    let at = SsdConfig { min_cells: 200, ..store(&dir.0) };
+    let e = engine(&model, config(256, 1, Some(at)));
+    for i in 0..3 {
+        e.ask(&text_of(110 + i, 150), 8);
+    }
+    let s = e.written();
+    assert_eq!(s.counters.ssd.states_written, 0, "{s}");
     e.consistent();
 }
 
