@@ -11,6 +11,7 @@ is on `main` and change with it.
 | [`user/options.md`](user/options.md) | Every option, its default, and the environment, config and preset files |
 | [`user/models.md`](user/models.md) | The models and weight types Ares runs, K/V formats, drafters, what was run and what it needed |
 | [`user/hardware.md`](user/hardware.md) | GPUs, two cards and peer access, RAM, SSD |
+| [`user/results.md`](user/results.md) | What Ares does on real machines, beside llama.cpp and Strata: one table of every run, with hardware, setup and commit |
 | [`user/api.md`](user/api.md) | The routes and the request fields of each API, priorities, thinking, tools, images |
 | [`user/features.md`](user/features.md) | What Ares does, one line each |
 

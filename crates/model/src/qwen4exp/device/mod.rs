@@ -18,7 +18,8 @@
 //! - `open.rs` holds the stages every way of opening the parts goes through,
 //!   and `flow.rs` what the threads that drive a step share: the store behind
 //!   its lock, the n-gram rows, the lead over the route records, the rounds of
-//!   a wide step's missed experts and the waits.
+//!   a wide step's missed experts and the waits; `yielding.rs` the lock whose
+//!   helpers give way to the threads that need it.
 //! - `mtp.rs` runs the model's MTP block next to the part that holds the
 //!   output head, for a model the runtime drives ([`Qwen4Exp::with_mtp`]).
 //! - `roles.rs` times, when two devices share every layer, the second
@@ -50,6 +51,7 @@ mod roles;
 mod runtime;
 mod session;
 mod usage;
+mod yielding;
 
 pub use board::Board;
 pub use feed::Fill;
