@@ -233,11 +233,14 @@ pub struct PlanConfig {
     pub min_shared_cells: u32,
     /// Blocks of the prompt kernel ([`AttnShape::Prompt128`]) that run at once:
     /// [`PROMPT_BLOCKS_PER_MULTIPROCESSOR`] on each multiprocessor, or as many as the device
-    /// holds, measured at load (`AttentionKernels::plan_config`). The tiles of a prompt's
-    /// rows may take pieces for [`PROMPT_WAVES`] waves of such blocks
-    /// ([`PlanConfig::prompt_budget`]), and their converted cells are cut into as many pieces
-    /// as make the fewest, fullest waves.
+    /// holds, measured at load (`AttentionKernels::plan_config`). The converted cells of a
+    /// prompt's tiles are cut into as many pieces as make the fewest, fullest waves of them.
     pub prompt_blocks: u32,
+    /// The waves of those blocks that the tiles of a prompt's rows may take pieces for
+    /// ([`PlanConfig::prompt_budget`]): [`PROMPT_WAVES`], or 0 for a model whose dense steps end
+    /// after few cells (Flash-Next's), where more pieces than the budget's are not worth the
+    /// partial states they reserve.
+    pub prompt_waves: u32,
 }
 
 impl PlanConfig {
@@ -248,11 +251,12 @@ impl PlanConfig {
             max_pieces: 64,
             min_shared_cells: 512,
             prompt_blocks: sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR,
+            prompt_waves: PROMPT_WAVES,
         }
     }
 
     /// The pieces the tiles of a prompt's rows ([`AttnShape::Prompt128`]) of a step may take
-    /// per KV head, in all: [`PROMPT_WAVES`] waves of the prompt kernel's blocks over the
+    /// per KV head, in all: `prompt_waves` waves of the prompt kernel's blocks over the
     /// heads, or the budget of pieces (`target_blocks` over the heads) where that is more.
     /// The budget is three blocks per multiprocessor, for the decode kernels; the prompt
     /// kernel holds one, so on a device with several KV heads the budget alone gave the
@@ -261,7 +265,7 @@ impl PlanConfig {
     pub fn prompt_budget(&self, kv_heads: u32) -> u64 {
         let heads = u64::from(kv_heads.max(1));
         let budget = u64::from((self.target_blocks / kv_heads.max(1)).max(1));
-        budget.max(u64::from(PROMPT_WAVES) * u64::from(self.prompt_blocks) / heads)
+        budget.max(u64::from(self.prompt_waves) * u64::from(self.prompt_blocks) / heads)
     }
 
     /// The most state slots ([`Plan::state_slots`]) a plan of [`Planner::finish`] takes for
@@ -979,11 +983,11 @@ impl Builder {
     }
 }
 
-/// Cells a piece of the prompt kernel costs besides its cells, over quantized K and V: loading
-/// the queries, writing a partial state and merging it. Measured 2026-11-30 with every number
-/// of pieces forced (`docs/dev/experiments/kernel-profile.md`, "Lever 5"): it is the ratio of
-/// two kinds of a block's own work, so a property of the kernel more than of the card, and 384
-/// to 512 cells choose as well on an RTX 4070 as on an RTX 3060.
+/// Cells a piece of the prompt kernel costs besides its cells, over quantized K and V: loading the
+/// queries, writing a partial state and merging it. Measured 2026-11-30 with every number of
+/// pieces forced (`docs/dev/experiments/kernel-profile.md`, "Lever 5: the pieces of a prompt's
+/// tiles"): it is the ratio of two kinds of a block's own work, so a property of the kernel more
+/// than of the card, and 384 to 512 cells choose as well on an RTX 4070 as on an RTX 3060.
 const PIECE_OVERHEAD_CELLS: u64 = 448;
 
 /// The same where K or V is `f16`, whose cells cost about twice as much each, so that the same
@@ -993,10 +997,15 @@ const PIECE_OVERHEAD_CELLS_F16: u64 = 224;
 /// Cells a piece costs in [`prompt_pieces`]' cut within the budget of the decode kernels.
 const BUDGET_OVERHEAD_CELLS: u64 = 64;
 
-/// The waves are a model: it does not know that the blocks of a launch of several waves drift
-/// apart and so read less of their cells from the L2 cache. Cuts whose costs differ by less
-/// than one part in this many were as often slower as faster.
+/// Costs that differ by less than one part in this many are alike. The waves are a model: it
+/// does not know that the blocks of a launch of several waves drift apart and so read less of
+/// their cells from the L2 cache.
 const PIECE_MARGIN: u64 = 20;
+
+/// The same for a cut of fewer pieces than the budget's. What it saves are the overheads of its
+/// pieces, and those are the model's least certain part: a cut of fewer pieces that the model has
+/// 5 % cheaper was measured up to 6 % slower.
+const FEWER_PIECES_MARGIN: u64 = 10;
 
 /// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
 /// thread take the 64 Ki registers of a multiprocessor of every class built. The count of
@@ -1005,7 +1014,7 @@ const PIECE_MARGIN: u64 = 20;
 pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
 
 /// The waves of the prompt kernel's blocks the tiles of a step's prompt may take
-/// ([`PlanConfig::prompt_budget`]): with seven, the blocks a last wave leaves idle cost at
+/// ([`PlanConfig::prompt_waves`]): with seven, the blocks a last wave leaves idle cost at
 /// most a seventh of the launch. Whether a step's cut takes that many is `prompt_pieces`'
 /// choice.
 pub const PROMPT_WAVES: u32 = 7;
@@ -1032,11 +1041,11 @@ impl PromptTiles {
 }
 
 /// Pieces per tile of the prompt kernel. The cut to beat is the one that fills the waves best
-/// within the tiles' share of the budget of the decode kernels, `budget` pieces. Where the
-/// prompt budget allows more, `most` pieces, the fewest pieces are found that cost at most one
-/// part in [`PIECE_MARGIN`] more than the cheapest cut, and they are taken if they are cheaper
-/// than the first cut by as much: the costs are a model, and a cut that is not clearly cheaper
-/// in it is not always faster.
+/// within the tiles' share of the budget of the decode kernels, `budget` pieces. Of the cuts
+/// within their share of the prompt budget, `most` pieces, the one of the fewest pieces that
+/// costs at most one part in [`PIECE_MARGIN`] more than the cheapest takes its place if it is
+/// clearly cheaper: by one part in [`PIECE_MARGIN`] if it has more pieces, by one in
+/// [`FEWER_PIECES_MARGIN`] if it has fewer.
 fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u32 {
     if step.tiles == 0 {
         return 1;
@@ -1048,8 +1057,8 @@ fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u3
     let fewest = (1..=most)
         .find(|&p| step.cost(p, overhead) <= cheapest + cheapest / PIECE_MARGIN)
         .unwrap_or(1);
-    let cheaper = step.cost(fewest, overhead) * PIECE_MARGIN
-        <= step.cost(first, overhead) * (PIECE_MARGIN - 1);
+    let margin = if fewest < first { FEWER_PIECES_MARGIN } else { PIECE_MARGIN };
+    let cheaper = step.cost(fewest, overhead) * margin <= step.cost(first, overhead) * (margin - 1);
     if cheaper { fewest } else { first }
 }
 
@@ -1320,6 +1329,22 @@ mod tests {
                 "{sms} SMs, {kv_heads} heads, {hist} cells: {tiles:?}"
             );
         }
+    }
+
+    /// A cut of fewer pieces than the budget's must be a tenth cheaper: on 46 multiprocessors
+    /// with four KV heads the 13 tiles of 256 rows at the end of 512 cells keep the 2 pieces of
+    /// the budget, where one is 5.5 % cheaper in the model (and was measured 5.6 % slower). At
+    /// the end of 32 768 cells, where more pieces are 5 % cheaper or more, they take 4.
+    #[test]
+    fn fewer_pieces_than_the_budget_must_be_clearly_cheaper() {
+        let step = |cells: u64| PromptTiles { tiles: 13, cells: 13 * cells, heads: 4, blocks: 46 };
+        assert_eq!(prompt_pieces(step(652), 2, 6, PIECE_OVERHEAD_CELLS), 2);
+        assert_eq!(prompt_pieces(step(32_908), 2, 6, PIECE_OVERHEAD_CELLS), 4);
+        // A tenth cheaper is enough: at 340 cells a tile one piece takes the budget's 2's place.
+        let short = step(340);
+        let (one, two) = (short.cost(1, PIECE_OVERHEAD_CELLS), short.cost(2, PIECE_OVERHEAD_CELLS));
+        assert!(one * 10 <= two * 9);
+        assert_eq!(prompt_pieces(short, 3, 3, PIECE_OVERHEAD_CELLS), 1);
     }
 
     #[test]

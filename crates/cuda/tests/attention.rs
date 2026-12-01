@@ -1373,8 +1373,8 @@ fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x15);
     let cfg = PlanConfig::for_multiprocessors(16);
-    // Without prompt blocks the prompt budget is the budget of the decode kernels' pieces.
-    let one_cfg = PlanConfig { prompt_blocks: 0, ..cfg };
+    // Without waves the prompt budget is the budget of the decode kernels' pieces.
+    let one_cfg = PlanConfig { prompt_waves: 0, ..cfg };
     for device in devices {
         let kernels = AttentionKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
