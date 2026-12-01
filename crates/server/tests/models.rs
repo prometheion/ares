@@ -844,8 +844,14 @@ async fn a_stop_tells_the_loader_and_the_requests_that_wait() {
     w.models.drain();
     assert_eq!(waiting.await.unwrap().unwrap_err(), AcquireError::Stopping);
     assert!(w.machine.log().iter().any(|line| line == "stop"), "the loader ends its download");
+    // The stop is over when the download is: it writes what it has to the drive first.
+    let models = w.models.clone();
+    let stopping = tokio::spawn(async move { models.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!stopping.is_finished());
     network.open();
-    w.models.shutdown().await;
+    stopping.await.unwrap();
+    assert!(w.machine.log().iter().any(|line| line == "fetched a"));
 }
 
 // --- the routes ---------------------------------------------------------------------

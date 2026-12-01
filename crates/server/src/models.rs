@@ -465,7 +465,9 @@ impl Shared {
             }
         }
         if stopping {
-            return Job::Exit;
+            // A download that ends writes what it has to the drive, and says so.
+            let fetching = state.entries.iter().any(|entry| entry.phase == Phase::Fetching);
+            return if fetching { Job::Wait(None) } else { Job::Exit };
         }
         let next = state
             .entries
