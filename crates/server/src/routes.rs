@@ -227,6 +227,11 @@ pub(crate) async fn tell_refusals(request: Request, next: axum::middleware::Next
     if status.is_client_error() || status.is_server_error() {
         let at = format!("{method} {}", uri.path());
         match response.extensions().get::<crate::error::Refused>() {
+            // A path nobody serves is a client's guess (a page that probes,
+            // a scanner), not a fault of a request: debug.
+            Some(refused) if refused.0.code == "not_found" => {
+                tracing::debug!("{at}: {status} {}", refused.0.message);
+            }
             Some(refused) => refused.0.tell(&at),
             None => tracing::warn!("{at}: {status}"),
         }
