@@ -33,7 +33,7 @@
 
 use std::ops::Range;
 
-use super::{AttnRow, CacheGeometry, ENTRY_CELLS};
+use super::{AttnRow, CacheFormat, CacheGeometry, ENTRY_CELLS};
 
 pub const ITEM_CONVERTED: u32 = 1;
 pub const ITEM_CAUSAL: u32 = 2;
@@ -774,16 +774,27 @@ impl Planner {
                 r += n;
             }
         }
-        let prompt_budget = self.cfg.prompt_budget(h);
+        // Their share of a budget, in proportion to their cells as `pieces_for` gives the budget
+        // to the other tiles.
+        let share = |budget: u64| -> u32 {
+            ((budget * prompt_cells / work.max(1)) as u32 / prompt_tiles.max(1))
+                .clamp(1, max_pieces)
+        };
+        let overhead = if geo.k == CacheFormat::F16 || geo.v == CacheFormat::F16 {
+            PIECE_OVERHEAD_CELLS_F16
+        } else {
+            PIECE_OVERHEAD_CELLS
+        };
         let prompt_pieces = prompt_pieces(
-            prompt_tiles,
-            prompt_cells,
-            h,
-            self.cfg.prompt_blocks,
-            // their share of the prompt budget, in proportion to their cells as `pieces_for`
-            // gives the budget to the other tiles
-            ((prompt_budget * prompt_cells / work.max(1)) as u32 / prompt_tiles.max(1))
-                .clamp(1, max_pieces),
+            PromptTiles {
+                tiles: prompt_tiles,
+                cells: prompt_cells,
+                heads: h,
+                blocks: self.cfg.prompt_blocks,
+            },
+            share(budget),
+            share(self.cfg.prompt_budget(h)),
+            overhead,
         );
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
@@ -968,18 +979,23 @@ impl Builder {
     }
 }
 
-/// Cells a piece of the prompt kernel costs besides its cells: loading the queries, writing
-/// a partial state and merging it, 14 chunks of 32. Measured 2026-11-30 with every number of
-/// pieces forced (`docs/dev/experiments/kernel-profile.md`, "Lever 5"): it is a property of the
-/// kernel more than of the card (the ratio of two kinds of the block's own work); 416 to 480
-/// cells pick as well on an RTX 4070 as on an RTX 3060.
+/// Cells a piece of the prompt kernel costs besides its cells, over quantized K and V: loading
+/// the queries, writing a partial state and merging it. Measured 2026-11-30 with every number
+/// of pieces forced (`docs/dev/experiments/kernel-profile.md`, "Lever 5"): it is the ratio of
+/// two kinds of a block's own work, so a property of the kernel more than of the card, and 384
+/// to 512 cells choose as well on an RTX 4070 as on an RTX 3060.
 const PIECE_OVERHEAD_CELLS: u64 = 448;
 
-/// What more pieces must be worth, as the share of the cheapest cut's cost (one part in this
-/// many) a cut of fewer pieces may cost more and still be taken: the waves are a model, and it
-/// does not know that blocks of a launch of several waves drift apart and so read less of
-/// their cells from the L2 cache. Cuts that differ by less were as often slower as faster, up
-/// to 10 %, and more pieces take more state slots.
+/// The same where K or V is `f16`, whose cells cost about twice as much each, so that the same
+/// work is worth half the cells (measured the same way).
+const PIECE_OVERHEAD_CELLS_F16: u64 = 224;
+
+/// Cells a piece costs in [`prompt_pieces`]' cut within the budget of the decode kernels.
+const BUDGET_OVERHEAD_CELLS: u64 = 64;
+
+/// The waves are a model: it does not know that the blocks of a launch of several waves drift
+/// apart and so read less of their cells from the L2 cache. Cuts whose costs differ by less
+/// than one part in this many were as often slower as faster.
 const PIECE_MARGIN: u64 = 20;
 
 /// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
@@ -994,24 +1010,47 @@ pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
 /// choice.
 pub const PROMPT_WAVES: u32 = 7;
 
-/// Pieces per tile for `tiles` tiles of the prompt kernel over `cells` cells in all, each
-/// read for `heads` KV heads by blocks of which `blocks` run at once: a cut costs the waves it
-/// takes times the cells of a piece (and its overhead), and of the cuts of at most `most`
-/// pieces the fewest pieces are taken that cost at most one part in [`PIECE_MARGIN`] more than
-/// the cheapest.
-fn prompt_pieces(tiles: u32, cells: u64, heads: u32, blocks: u32, most: u32) -> u32 {
-    if tiles == 0 {
+/// The tiles of the prompt kernel in a step: how many, their cells in all, the KV heads each
+/// is read for, and the blocks of the kernel that run at once.
+#[derive(Clone, Copy)]
+struct PromptTiles {
+    tiles: u32,
+    cells: u64,
+    heads: u32,
+    blocks: u32,
+}
+
+impl PromptTiles {
+    /// What a cut into `pieces` pieces a tile costs: the waves of blocks it takes, times the
+    /// cells of a piece and the `overhead` a piece has besides them.
+    fn cost(&self, pieces: u32, overhead: u64) -> u64 {
+        let units = u64::from(self.tiles) * u64::from(self.heads.max(1));
+        let cells = self.cells.div_ceil(u64::from(self.tiles.max(1)));
+        let waves = (units * u64::from(pieces)).div_ceil(u64::from(self.blocks.max(1)));
+        waves * (cells.div_ceil(u64::from(pieces)) + overhead)
+    }
+}
+
+/// Pieces per tile of the prompt kernel. The cut to beat is the one that fills the waves best
+/// within the tiles' share of the budget of the decode kernels, `budget` pieces. Where the
+/// prompt budget allows more, `most` pieces, the fewest pieces are found that cost at most one
+/// part in [`PIECE_MARGIN`] more than the cheapest cut, and they are taken if they are cheaper
+/// than the first cut by as much: the costs are a model, and a cut that is not clearly cheaper
+/// in it is not always faster.
+fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u32 {
+    if step.tiles == 0 {
         return 1;
     }
-    let units = u64::from(tiles) * u64::from(heads.max(1));
-    let avg = cells.div_ceil(u64::from(tiles));
-    let cost = |p: u32| -> u64 {
-        let waves = (units * u64::from(p)).div_ceil(u64::from(blocks.max(1)));
-        waves * (avg.div_ceil(u64::from(p)) + PIECE_OVERHEAD_CELLS)
-    };
-    let cheapest = (1..=most.max(1)).map(cost).min().unwrap_or(0);
-    let enough = cheapest + cheapest / PIECE_MARGIN;
-    (1..=most.max(1)).find(|&p| cost(p) <= enough).unwrap_or(1)
+    let most = most.max(budget).max(1);
+    let first =
+        (1..=budget.max(1)).min_by_key(|&p| (step.cost(p, BUDGET_OVERHEAD_CELLS), p)).unwrap_or(1);
+    let cheapest = (1..=most).map(|p| step.cost(p, overhead)).min().unwrap_or(0);
+    let fewest = (1..=most)
+        .find(|&p| step.cost(p, overhead) <= cheapest + cheapest / PIECE_MARGIN)
+        .unwrap_or(1);
+    let cheaper = step.cost(fewest, overhead) * PIECE_MARGIN
+        <= step.cost(first, overhead) * (PIECE_MARGIN - 1);
+    if cheaper { fewest } else { first }
 }
 
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
@@ -1216,34 +1255,36 @@ mod tests {
     }
 
     /// The tiles of a prompt step may take pieces for seven waves of the prompt kernel's
-    /// blocks (issue #15), and take them where they are worth it: at the end of a long history.
-    /// On 28 multiprocessors with three KV heads (the RTX 3060's share of the 27B at the owner's
-    /// settings), a group of 256 rows at the end of 98 304 cells in `q5` cuts the converted cells
-    /// of every tile into 5 pieces (the budget of the decode kernels alone gave 2), at the end of
-    /// 8192 and 32 768 into the same 2; on 46 with one head (the RTX 4070's) into 7, 7 and 3 of
-    /// the 10 the budget gives; on 46 with all four heads (one card) a step of 512 rows into 3 at
-    /// the end of 98 304 cells and of 32 768, into 2 at 8192 and 1 at 1024, where the budget gave 1.
+    /// blocks (issue #15), and take them where the waves are worth it: at the end of a long
+    /// history.
+    ///
+    /// On 28 multiprocessors with three KV heads (the RTX 3060's share of the 27B at the
+    /// owner's settings), a group of 256 rows at the end of 98 304 cells in `q5` cuts the
+    /// converted cells of every tile into 5 pieces (the budget of the decode kernels gave 2),
+    /// at the end of 8192 and 32 768 into the same 2. On 46 with one head (the RTX 4070's) the
+    /// budget's 7 is kept from 8192 cells on and 3 are taken at 4096. On 46 with all four heads
+    /// (one card) a step of 512 rows takes 3 at the end of 98 304 and of 32 768 cells, 2 at 8192
+    /// and 1 at 1024 (the budget gave 1 in all of them), and 3 from 16 384 cells in `f16`, whose
+    /// cells cost more.
     #[test]
     fn a_prompt_step_takes_the_pieces_that_are_worth_their_waves() {
-        for (sms, kv_heads, rows, hist, want) in [
-            (28, 3, 256, 98_304, 5),
-            (28, 3, 256, 32_768, 2),
-            (28, 3, 256, 8192, 2),
-            (46, 1, 256, 98_304, 7),
-            (46, 1, 256, 32_768, 7),
-            (46, 1, 256, 8192, 3),
-            (46, 4, 512, 98_304, 3),
-            (46, 4, 512, 32_768, 3),
-            (46, 4, 512, 8192, 2),
-            (46, 4, 512, 1024, 1),
+        let (q, f) = (CacheFormat::Q5, CacheFormat::F16);
+        for (format, sms, kv_heads, rows, hist, want) in [
+            (q, 28, 3, 256, 98_304u32, 5),
+            (q, 28, 3, 256, 32_768, 2),
+            (q, 28, 3, 256, 8192, 2),
+            (q, 46, 1, 256, 98_304, 7),
+            (q, 46, 1, 256, 16_384, 7),
+            (q, 46, 1, 256, 4096, 3),
+            (q, 46, 4, 512, 98_304, 3),
+            (q, 46, 4, 512, 32_768, 3),
+            (q, 46, 4, 512, 8192, 2),
+            (q, 46, 4, 512, 1024, 1),
+            (f, 46, 4, 512, 16_384, 3),
+            (f, 46, 4, 512, 1024, 1),
         ] {
-            let geo = CacheGeometry {
-                k: CacheFormat::Q5,
-                v: CacheFormat::Q5,
-                kv_heads,
-                first_kv_head: 0,
-                ..geometry()
-            };
+            let geo =
+                CacheGeometry { k: format, v: format, kv_heads, first_kv_head: 0, ..geometry() };
             let n_entries = (hist + rows).div_ceil(ENTRY_CELLS);
             // the first tile and the newest 256 cells exact, the others converted
             let entries: Vec<u32> = (0..n_entries)
