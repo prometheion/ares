@@ -31,6 +31,7 @@ use super::super::feed::Feed;
 use super::super::flow::{Flow, Routing, Turn};
 use super::super::invalid;
 use super::super::misses::{Misses, SpanPicks};
+use super::super::options::WorkerLag;
 use super::super::part::{
     MicroPlan, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
     micro_batches_at,
@@ -374,6 +375,30 @@ impl Flow {
         Ok(())
     }
 
+    /// For tests: holds the worker's thread back as `lag` says before the experts of layer
+    /// `layer` of `n_layers`, while the pass does not pause.
+    fn hold_worker(
+        &self,
+        lag: WorkerLag,
+        layer: usize,
+        n_layers: usize,
+        picks: &SpanPicks,
+    ) -> Result<(), ModelError> {
+        let started = Instant::now();
+        while match lag {
+            WorkerLag::Overtaken => {
+                layer + 1 < n_layers
+                    && !picks.overtook(layer)
+                    && !self.pass_paused.load(Ordering::Acquire)
+            }
+        } {
+            self.check(started, "a test held the worker's thread back")?;
+            self.pump()?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     /// The pass of the step has read its rows (by the last part to end the step).
     pub(in super::super) fn pass_done(&self) {
         if let Some(loan) = self.pass.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -669,9 +694,10 @@ impl Qwen4ExpDevice {
             self.part.pass_routed(stream, i)?;
             if !follows {
                 let (host, copied) = run.picks.target();
-                // SAFETY: the buffer holds the picks of the pass's rows and the host reads it
-                // only after `copied`, until the next layer's copies are enqueued (after this
-                // layer is done).
+                // SAFETY: the buffer holds the picks of the pass's rows. The copies run behind
+                // this layer's routers, which the device runs once the worker has sent its
+                // output of the layer before: until then the buffer holds that layer's picks,
+                // and no thread reads them any more (`SpanPicks`).
                 unsafe { self.part.pass_record_to_host(i, host, copied)? };
                 run.picks.mark(i);
             }
@@ -939,6 +965,9 @@ fn pass_experts(
 ) -> Result<(), ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
+    if let Some(lag) = flow.worker_lag.filter(|_| relay) {
+        flow.hold_worker(lag, layer, part.n_layers(), picks)?;
+    }
     let misses = {
         let feed = flow.lock_feed();
         let owned = |expert: u32| routing.owns(layer, expert);

@@ -35,6 +35,17 @@ pub enum Spread {
     },
 }
 
+/// How a test holds the thread of a worker back in a pass (a prompt read layer by layer by
+/// both devices on every layer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerLag {
+    /// It asks for the picks of a layer only when the mixer's thread has enqueued the next
+    /// layer's copies, at every layer but the last. The mixer's thread gets there without it
+    /// in a pass of up to four micro-batches (its ring of inboxes); in a longer one it waits
+    /// for the device, so the pass stands still.
+    Overtaken,
+}
+
 /// The choices of a model on its devices.
 #[derive(Clone, Debug)]
 pub struct ModelOptions {
@@ -91,6 +102,8 @@ pub struct ModelOptions {
     /// Where the trial of the second device's role is kept between loads, per model,
     /// cards, driver and binary (`roles.rs`); `None` measures it at every placement.
     pub roles_dir: Option<std::path::PathBuf>,
+    /// For tests: the worker's thread comes late to the layers of a pass.
+    pub worker_lag: Option<WorkerLag>,
 }
 
 impl Default for ModelOptions {
@@ -111,6 +124,7 @@ impl Default for ModelOptions {
             ram_piece: None,
             pass_rows: 0,
             roles_dir: None,
+            worker_lag: None,
         }
     }
 }

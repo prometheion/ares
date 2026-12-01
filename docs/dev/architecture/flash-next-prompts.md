@@ -289,8 +289,22 @@ wider than the parts' own scratch runs as a **pass**:
   numbered again when a paused pass goes on), so that every flag only grows; the mixer decides
   for both whether a piece runs; the worker folds its shared expert's gated output into its
   experts' output, keeps its experts' input per row, and takes the mixer's picks of every row
-  (with their weights) from the host, tagged by layer so that its thread never takes the layer
-  before's.
+  (with their weights) from the host. One page-locked buffer and one event serve every layer,
+  and a count of the layers whose copies the mixer's thread has enqueued says whose they are
+  (`Enqueued` in `device/misses.rs`): a count behind a layer says its picks are still to come,
+  its own that the event says, and one beyond it that they have arrived, since the mixer's
+  thread enqueues a layer's copies only once it has seen the layer before's arrive. The buffer
+  holds a layer's picks until both parts are done with them: the next layer's copies run behind
+  its routers, which take the worker's output of the layer first. The worker's thread may look
+  late. The mixer's goes on without it, up to the next layer's copies in a pass of at most four
+  micro-batches (its ring of inboxes holds four); in a longer one it waits for its device, which
+  waits for the worker. Until 2026-12-01 the worker asked for the count of its layer alone, so
+  a worker that came later than the next layer's count waited for ever, and the engine with it:
+  prompts of 190 to 900 rows on two cards stood still within minutes (#135).
+  (`no_order_of_the_two_threads_steps_makes_a_pass_stand_still`, which tries every order of the
+  steps of the two threads and the mixer's device;
+  `a_pass_whose_worker_comes_late_to_every_layer_answers`, which holds the worker back on two
+  cards.)
 - *Interruptible.* Before every micro-batch but the first of a step, the pass may **pause**
   (`DeviceModel::paused`, `StepOutput::paused`): when the engine was asked something since the
   conductor last took its commands (`StepContext::asks`, which the runtime raises on every

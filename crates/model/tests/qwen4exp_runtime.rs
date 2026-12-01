@@ -21,7 +21,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
-    ModelOptions, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted,
+    ModelOptions, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{
@@ -1785,6 +1785,69 @@ fn an_engine_whose_device_fails_in_a_pass_leaves_the_devices_to_the_next() {
         assert!(ended < Duration::from_secs(20), "{placement:?}: the failure took {ended:?}");
         let after = after.expect("the next engine answers within a minute").unwrap();
         assert_near_the_reference(&format!("{placement:?}, after an error"), &path, &short, &after);
+    }
+}
+
+/// The engine over the made-up model at `path` with both devices on every layer, whose prompts
+/// of more than `own` rows run layer by layer, with the part `wrapped` makes of the model in
+/// front and a step that may stand still for `stall`. No warm-up: its steps are the requests'.
+fn start_shared(
+    path: &std::path::Path,
+    own: u32,
+    stall: Duration,
+    lag: Option<WorkerLag>,
+    wrapped: impl FnOnce(Wrapped) -> Arc<dyn Model>,
+) -> Runtime {
+    let devices = open_devices(Placement::Shared);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, own);
+    opts.pass_rows = 512;
+    opts.stall = stall;
+    opts.worker_lag = lag;
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model = wrapped(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts")
+}
+
+/// With both devices on every layer, a pass whose worker's thread comes to the picks of each
+/// layer after the mixer's thread has enqueued the next layer's answers, and starts as the
+/// reference does (later tokens of a made-up model follow near ties, which the order of the
+/// experts' sums flips, also between two runs of the same engine: see
+/// [`a_prompt_read_layer_by_layer_gives_the_reference_answer`]). Only a pass of up to four
+/// micro-batches lets the mixer's thread get there (its ring of inboxes), so short prompts alone
+/// stood still on main of 2026-12-01 (#135): the worker waited for a count of layers the mixer
+/// had left behind, the mixer for the worker's output.
+#[test]
+fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for rows in [20, 40, 64] {
+        let prompt = prompt(rows, 5);
+        let lag = Some(WorkerLag::Overtaken);
+        let runtime =
+            start_shared(&path, 16, Duration::from_secs(10), lag, |model| Arc::new(model));
+        let answer = submit(&runtime, 1, &prompt, 8).recv_timeout(Duration::from_secs(60));
+        let failure = runtime.failure();
+        runtime.shutdown();
+        let answer = answer.expect("the request ends within a minute");
+        let answer =
+            answer.unwrap_or_else(|e| panic!("{rows} rows: {e} (the engine: {failure:?})"));
+        assert_eq!(answer.len(), 8);
+        assert_near_the_reference(&format!("{rows} rows"), &path, &prompt, &answer[..2]);
     }
 }
 

@@ -521,6 +521,7 @@ impl Qwen4Exp {
             pass_sizes: std::mem::take(&mut build.pass_sizes),
             far: build.far.iter().flatten().cloned().collect(),
             ordinals,
+            worker_lag: self.opts.worker_lag,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         });
         // The tier of experts gives VRAM back when other programs need the

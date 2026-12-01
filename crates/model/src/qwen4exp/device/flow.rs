@@ -29,6 +29,7 @@ use super::feed::Feed;
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
+use super::options::WorkerLag;
 use super::part::{Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
@@ -149,6 +150,8 @@ pub(super) struct Flow {
     pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
+    /// How a test holds the worker's thread back in a pass.
+    pub(super) worker_lag: Option<WorkerLag>,
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
     /// pieces cover now, and the engine's RAM, which books them.
     pub(super) far: Vec<Arc<Mutex<FarPool>>>,
@@ -215,6 +218,7 @@ impl Flow {
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
+            worker_lag: None,
             far: Vec::new(),
             far_live: Mutex::new(Vec::new()),
             pages_live: Mutex::new(Vec::new()),
