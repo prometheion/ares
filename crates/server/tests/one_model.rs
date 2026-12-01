@@ -217,6 +217,8 @@ async fn tokenize_and_detokenize_follow_the_same_rule() {
         ("/tokenize", json!({"content": "hi"})),
         ("/tokenize", json!({"content": "hi", "model": ""})),
         ("/tokenize", json!({"messages": [{"role": "user", "content": "hi"}]})),
+        ("/tokenize", json!({"messages": [{"role": "user", "content": "hi"}], "model": ""})),
+        ("/tokenize", json!({"messages": [{"role": "user", "content": "hi"}], "model": null})),
         ("/detokenize", json!({"tokens": [1, 2]})),
         ("/detokenize", json!({"tokens": [1, 2], "model": ""})),
     ] {

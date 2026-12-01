@@ -47,7 +47,8 @@ A model that is not loaded is loaded, and the request waits; with a preset file 
 the longest makes room, and a model that serves requests is never unloaded under them.
 `/tokenize` and `/detokenize` without a name use the one model if it is loaded (503
 `model_not_loaded` if not); with a name they load it. A path the server does not have is a 404
-`not_found`, written to the log at debug level only.
+`not_found`, written to the log at debug level only (the stored-response routes under `/v1/responses/{id}`
+refuse with the same code and are logged as refusals, a warning).
 
 | Status | When |
 | --- | --- |

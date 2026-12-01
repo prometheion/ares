@@ -287,6 +287,27 @@ async fn the_log_of_a_request_says_what_it_took_as_llama_cpp_does() {
     assert!(refusal.contains(" WARN "), "{refusal}");
 }
 
+/// A path the server does not have is a client's guess (a page that probes): debug, so not in the
+/// default log. A route that refuses (a stored response, which the server keeps none of) is a
+/// warning like every refusal.
+#[tokio::test]
+async fn an_unknown_path_is_not_in_the_default_log_but_a_refusing_route_is() {
+    let captured = captured();
+    let app = served().await;
+    assert_eq!(get(&app, "/no-such-page-of-the-log-test").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&app, "/v1/responses/resp_log_test_stored").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let lines = captured.lines();
+    assert!(lines.iter().all(|line| !line.contains("/no-such-page-of-the-log-test")), "{lines:#?}");
+    let stored = lines
+        .iter()
+        .find(|line| line.contains("GET /v1/responses/resp_log_test_stored: 404 not_found"))
+        .unwrap_or_else(|| panic!("no warning for the stored response in {lines:#?}"));
+    assert!(stored.contains(" WARN "), "{stored}");
+}
+
 /// llama.cpp's `sse_ping_interval`: a stream that stays silent that many seconds
 /// sends a ping (a comment line on the OpenAI routes, Anthropic's `ping` event on
 /// /v1/messages), -1 and 0 none; without the member the route's own pings come

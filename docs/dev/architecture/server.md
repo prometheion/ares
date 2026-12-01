@@ -427,7 +427,8 @@ before are the debug lines `request` and `request finished`. Every refusal and
 failure that a client gets is written by one layer over all routes
 (`tell_refusals`, from the error the response carries, `error::Refused`): the
 method and path, the status, the code, the request's id when the engine had it,
-and the message, a warning (a 500 an error); a failure inside a stream is
+and the message, a warning (a 500 an error; a path no route has, the fallback's 404, is debug,
+marked by `routes::Unrouted`); a failure inside a stream is
 written where the stream writes it (`ApiError::tell`). An unload after an
 engine failure is an error with the cause. `--log-text` adds the prompt and the reply,
 which a log otherwise never holds. `--log-format json` writes every line as a

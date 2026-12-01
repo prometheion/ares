@@ -224,12 +224,14 @@ pub(crate) async fn tell_refusals(request: Request, next: axum::middleware::Next
     let (method, uri) = (request.method().clone(), request.uri().clone());
     let response = next.run(request).await;
     let status = response.status();
+    let unrouted = response.extensions().get::<Unrouted>().is_some();
     if status.is_client_error() || status.is_server_error() {
         let at = format!("{method} {}", uri.path());
         match response.extensions().get::<crate::error::Refused>() {
             // A path nobody serves is a client's guess (a page that probes,
-            // a scanner), not a fault of a request: debug.
-            Some(refused) if refused.0.code == "not_found" => {
+            // a scanner), not a fault of a request: debug. A route that
+            // refuses with a 404 of its own (a stored response) stays a warning.
+            Some(refused) if unrouted => {
                 tracing::debug!("{at}: {status} {}", refused.0.message);
             }
             Some(refused) => refused.0.tell(&at),
@@ -239,8 +241,14 @@ pub(crate) async fn tell_refusals(request: Request, next: axum::middleware::Next
     response
 }
 
-pub(crate) async fn not_found(request: Request) -> ApiError {
-    ApiError::not_found(request.uri().path())
+/// Marks the response to a path no route has, for [`tell_refusals`].
+#[derive(Clone, Copy)]
+struct Unrouted;
+
+pub(crate) async fn not_found(request: Request) -> Response {
+    let mut response = ApiError::not_found(request.uri().path()).into_response();
+    response.extensions_mut().insert(Unrouted);
+    response
 }
 
 pub(crate) async fn method_not_allowed(request: Request) -> ApiError {

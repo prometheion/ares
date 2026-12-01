@@ -280,7 +280,11 @@ async fn chat_prompt(
     app: &App,
     mut members: Vec<(String, Json)>,
 ) -> Result<(Lease, Prompt, String), ApiError> {
-    if !members.iter().any(|(key, _)| key == "model") {
+    // A name that is missing, null or empty is no name: the model that is loaded (503 if none),
+    // as `named` takes it for the other forms.
+    let unnamed = Fields(&members).string("model")?.is_none_or(str::is_empty);
+    if unnamed {
+        members.retain(|(key, _)| key != "model");
         let (_, id) = loaded(app, None).await?;
         members.push(("model".to_owned(), Json::String(id)));
     }
