@@ -277,7 +277,13 @@ wider than the parts' own scratch runs as a **pass**:
   `--batch-size` (32 768 by default).
 - *Two devices.* By layers, each device runs its layers for every micro-batch, and the first
   hands the residual over per micro-batch in the lane's two parcels (the second waits on the
-  host for them, or for the first to pause). With both devices on every layer, the exchanges of
+  host for them, or for the first to pause, serving the store meanwhile). A thread that only
+  serves the store takes its lock only while no thread waits for it (`device/yielding.rs`):
+  std's mutex is not fair, and until 2026-11-30 the second device's wait took the store about
+  30 million times in half a minute while the first device's experts of a layer waited up to
+  26 s for it at a round, so the warm-up's pass stood still on every split by layers, with peer
+  access or without (#122; the same binary loaded with the rule in 37 s, its warm-up pass
+  of 564 rows in 22 s). With both devices on every layer, the exchanges of
   a piece are numbered by the pieces in the order they run, a block of eight each (the output of
   a layer's experts crosses in the next layer's piece of the same micro-batch, first, and is
   numbered again when a paused pass goes on), so that every flag only grows; the mixer decides
