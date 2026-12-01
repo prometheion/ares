@@ -322,8 +322,12 @@ wider than the parts' own scratch runs as a **pass**:
   request arrives. The model goes on where it stopped; its sequence never gives way, neither to a shortage
   of pages nor to a request of a better priority (`Claims::keep`: its state is neither before
   nor after its rows), and when it is cancelled nothing of it is kept and the next record gives
-  the step up (`RecordView::gives_up_paused`). A request that arrives therefore waits for at
-  most a layer's experts of the pass in flight and a micro-batch, then runs its own steps.
+  the step up (`RecordView::gives_up_paused`). Each part gives up the loan of the pass it kept,
+  by the pass's number (`PassLoan::give_up`): the first part to begin that step may have lent
+  to a new pass already, which a later part's give-up marked done until 2026-12-01, so that the
+  new pass began again from its first layer once it paused. A request that arrives therefore
+  waits for at most a layer's experts of the pass in flight and a micro-batch, then runs its own
+  steps.
 - *How far it has got.* After every micro-batch the part raises the step's share
   (`StepContext::share`: the micro-batches of the model's layers done, of all of them, the
   layers before a part's own counted), which the conductor reads about once a second while the

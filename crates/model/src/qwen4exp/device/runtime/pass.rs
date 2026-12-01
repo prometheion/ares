@@ -71,6 +71,17 @@ pub(in super::super) struct PassLoan {
     done: bool,
 }
 
+impl PassLoan {
+    /// The pass numbered `generation` is given up: the loan may serve the next pass or go
+    /// back, if it is still that pass's. Every part says so in its own time, and a later part
+    /// may find that an earlier one has begun the step and lent to its pass already.
+    fn give_up(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.done = true;
+        }
+    }
+}
+
 /// The parcels a split by layers hands the residual over in (`Model::links`).
 pub(super) const PARCELS: usize = super::super::placement::PARCELS;
 
@@ -540,10 +551,13 @@ impl Qwen4ExpDevice {
     /// The record says the paused pass is given up: what this part keeps of it goes, and
     /// its loan with the next step that is no pass.
     pub(super) fn give_up_pass(&mut self) {
-        if self.pass_run.take().is_some() {
+        if let Some(run) = self.pass_run.take() {
             self.part.pass_close();
+            let mut loan = self.flow.pass.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(loan) = loan.as_mut() {
+                loan.give_up(run.generation);
+            }
         }
-        self.flow.pass_done();
     }
 
     /// Waits until the device has read the inbox buffer the next micro-batch takes, serving
@@ -980,6 +994,28 @@ fn pass_experts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step gives a paused pass up and reads another prompt as a pass. The first part to get
+    /// there gives the loan up, begins the step and lends to the new pass; the other gives the
+    /// old pass up only then. Until 2026-12-01 that marked the new pass's loan done in its
+    /// middle: once it paused, it began again from its first layer.
+    #[test]
+    fn a_part_that_gives_a_pass_up_late_leaves_the_loan_to_the_pass_that_has_it_now() {
+        let key = |pos0| PassKey { slot: 0, pos0, rows: 100, cuts: Vec::new() };
+        let loan = |generation, pos0| PassLoan {
+            key: key(pos0),
+            generation,
+            held: Vec::new(),
+            at: Vec::new(),
+            done: false,
+        };
+        let mut old = loan(1, 0);
+        old.give_up(1);
+        assert!(old.done);
+        let mut new = loan(2, 100);
+        new.give_up(1);
+        assert!(!new.done);
+    }
 
     #[test]
     fn a_pass_spans_the_most_rows_that_fit() {
