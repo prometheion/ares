@@ -342,7 +342,7 @@ Flide works unchanged.
 | Field | Meaning |
 | --- | --- |
 | `state` | what the questions are about: text, or any JSON (written into the prompt as Python's `json.dumps` writes it); null when left out |
-| `model` | the model's id or an alias; `jev-latest` or none: the one model the server serves (with several, none is a 400 that lists the ids, and `jev-latest` a 404) |
+| `model` | the model's id or an alias; `jev-latest` or none: the one model the server serves (with several, none is a 422 that lists the ids, and `jev-latest` a 404) |
 | `questions` | a map of question id to `{"type", "instructions", "criteria"}`: `choice` with `criteria` a map of option to description (1 to 256 options), `score` with a list of levels (1 to 256), `noul` with `{"true", "false"}` descriptions (optional); `instructions` (any JSON) optional |
 | `requests` | instead of `state` and `questions`: a list of up to 1024 such requests, answered together; one that fails fails them all |
 
