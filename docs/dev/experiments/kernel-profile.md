@@ -214,11 +214,9 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
    vectors, as the 48 has three) would read them once, but as the kernel lays out its shared
    memory (the queries, two chunks of K and V and their raw stages) it needs about 132 KB at a
    head size of 256, where a block may have 99 KB: it needs the queries out of shared memory.
-   *Built 2026-11-30 (`kernel/attention-windows`, not measured yet): the registers bound it
-   before the shared memory does (the accumulators of a decode shape's two cell groups for 96
-   vectors are 192 KiB), so the shape is two blocks per item, one per cell group, that merge
-   their states across the blocks with the bits of the other decode shapes (`kernels.md`, "Wide
-   windows"). Off until its A/B.*
+   *Built and measured 2026-11-30 ("Lever 3" below): the registers bound it before the shared
+   memory does, so the shape is two blocks per item that merge across the blocks. It is slower
+   than two items of the 48 shape up to 16 384 to 65 536 cells with quantized K and V: not taken.*
 4. **27B: the codebook i-quants in a device layout** (#18, the first lever). IQ3_S, IQ3_XXS,
    IQ2_S and IQ2_XS run on the decode kernels of the file's layout: 77 % of the RTX 3060's
    bandwidth at one row, and two launches of 8 rows above 8 (1.4 to 2.5 ms at one row, 5.3 to 8.2
@@ -228,9 +226,8 @@ cost of a step of 16 rows against one row, which #14 wants near 1.05 to 1.2.
 5. **Prompts: the RTX 3060's tile kernels and prompt attention** (#15). The RTX 3060 bounds the
    prompt (the RTX 4070 waits a third of every step); its prompt attention is 63 ms of a 512-row
    step at 32 k cells against the RTX 4070's 48, the weights 31 to 35 of 51.2 TFLOPS.
-   *Built 2026-11-30 (`kernel/attention-windows`, not measured yet): the prompt kernel's tiles
-   may take pieces for seven waves of its blocks (`PlanConfig::prompt_budget`): 5 a tile on the
-   RTX 3060 where the budget gave 2, the owner's decision of 2026-11-25.*
+   *Built and measured 2026-11-30 ("Lever 5" below): the prompt kernel's tiles may take pieces
+   for seven waves of its blocks where that is worth it.*
 6. **Gaps between launches**: 1.3 ms (RTX 4070) and 2.7 to 4.2 ms (RTX 3060) of every step of
    the 27B; Flash-Next's host takes 18 ms to enqueue a step of 22 ms. CUDA graphs or a step that
    overlaps the host's work with the device's (#18).
@@ -731,3 +728,53 @@ cards, on the step's path through both, is not measured); the misses from the fi
 the MTP chain's links and the sampler outside the pieces. The test machine (RTX 4060 Ti) was not
 measured: another agent's A/Bs held it until it switched off, and it was off (21:00 to 08:00)
 during the review's round.
+
+## Lever 3: attention for wide windows (2026-11-30, #14)
+
+A decode shape of 96 vectors for windows of 9 to 16 rows (6 query heads per KV head) and of 5 to
+8 or 16 (12, Flash-Next), so that the cells are read and decoded once and not twice. **Built,
+measured, and left out: it is slower at short histories on every card, and at long ones only
+partly faster.** The code is not in the tree; the commits that built it are
+`acddf419` to `293b023a` of the branch `kernel/attention-windows`.
+
+*The shape.* Two blocks per item, block `blockIdx.x & 1` one cell group: six warps that share
+the 96 vectors (16 each, as in the 48 shape) and two that load and decode, over the 16 cells of
+its group of every chunk of 32, so the item reads K and V once. The first block to finish
+publishes its state into the item's output rows and a record of 772 bytes; the second waits for
+it and merges the two with the arithmetic of the in-block merge, so a vector has the bits of the
+other shapes (checked against them, 11 448 rows a card, all 36 pairs of formats). One block is not
+possible at the same arithmetic: the accumulators of a decode shape's two cell groups for 96
+vectors are 192 KiB, three quarters of a multiprocessor's registers, and the queries in shared
+memory make it 132 KB. Resources: 92 KB of shared memory at head size 256, 254 registers a thread.
+
+*Measured* (one attention layer, the same plan configurations narrow and wide in turn in one
+process, medians of 4 rounds; histories inside an entry, where a window takes the paired shape;
+RTX 4070: 27B 1 KV head, RTX 3060: 3, Flash-Next 2 of 12; RTX 4060 Ti: 4 and 2 of 12, one card;
+start loads 0.2 to 1.5). Wide against narrow, percent, for windows of 9, 12 and 16 rows (Flash-Next:
+5, 8 and 16 rows):
+
+| Formats, cells | RTX 4070, 27B | RTX 3060, 27B | RTX 4060 Ti, 27B | RTX 4070, Flash-Next | RTX 3060, Flash-Next | RTX 4060 Ti, Flash-Next |
+|---|---|---|---|---|---|---|
+| q5/q5, 1 088 | -23 +37 +60 | +32 +42 +49 | +18 +15 +29 | -23 +60 +40 | -2 +36 +37 | -21 +44 +29 |
+| q5/q5, 8 256 | +8 +39 +49 | +5 +11 +16 | +8 +4 +10 | +29 +41 +41 | +9 +25 +23 | +29 +30 +29 |
+| q5/q5, 32 832 | -18 +9 +18 | -13 -5 -1 | -14 -20 -16 | -4 +11 +10 | -15 +3 +1 | -5 -4 -6 |
+| q5/q5, 131 136 | -36 -9 -6 | -18 -12 -10 | -21 -30 -27 | -19 -8 -9 | -22 -9 -9 | -20 -23 -23 |
+| q8/q8, 8 256 | +15 +41 +56 | +19 +18 +24 | +9 +7 +14 | +38 +45 +41 | +19 +28 +25 | +35 +37 +33 |
+| q8/q8, 32 832 | -17 +6 +14 | -7 -9 -7 | -17 -23 -19 | -2 +6 +2 | -2 +1 0 | -9 -6 -6 |
+| q4/q4, 32 832 | -12 +15 +23 | -5 +4 +8 | -6 -14 -10 | +6 +19 +17 | 0 +12 +10 | +6 +3 +2 |
+| f16/f16, 8 256 | -20 +9 +11 | -27 -20 -18 | -41 -30 -26 | | | |
+| f16/f16, 32 832 | -36 -6 -4 | -36 -28 -29 | -44 -43 -41 | | | |
+
+With quantized K and V the paired shape turns between 16 384 and 65 536 cells, at a place that
+depends on the card, the KV heads, the format and the number of rows: below it a step loses more
+(up to 60 %, some 20 us) than a step above it gains in these sizes (0 to 23 % at 32 768 cells).
+A threshold measured at load would be a table of heads, formats and rows; the windows it could
+help (more than 8 rows, or more than 4 of Flash-Next) are only a server's with `--window` set
+wider than the default, so nothing that is served by default would change. With `f16` K and V
+the paired shape wins at every size on the RTX 3060 (-12 to -39 %) and, for 9 rows, on the RTX
+4070 and 4060 Ti; with 12 and 16 rows it wins on the RTX 4060 Ti from 8 256 cells (16 rows at 1 088
+are +4 %) and on the RTX 4070 only from 32 832 (+49 and +66 % at 1 088, +1 to +11 % at 8 256 and
+16 448). No server setting decodes wide windows over `f16` by default either.
+Not done: the Nsight Compute of the kernel, and end-to-end sessions, since the shape is out. A
+window of 9 to 16 rows of the 27B that has the 48 shape twice has the cost the profile names, 3.3
+and 4.8 ms a step at 32 768 cells.

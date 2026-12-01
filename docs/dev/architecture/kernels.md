@@ -1082,7 +1082,7 @@ the bytes `ares_quant::kvhead` stores). Formats without a mean (`f16`,
 first tile and the newest tiles are exact entries, and a full tile is
 converted with its mean when the policy says so. One kernel template serves
 all 36 pairs of K and V formats (a switch per chunk), in shapes for up to 8,
-16, 48, 64 and 96 query vectors, over dense windows and over lists of ranges,
+16, 48 and 64 query vectors, over dense windows and over lists of ranges,
 for several sequences in a step; the rows of a prompt have a kernel of their
 own of up to 128 vectors (below). A planner cuts a step into items of one
 block each, and their results are merged as log-sum-exp states, so a head
@@ -1094,11 +1094,10 @@ of the largest output element of `KvHead::attend` on the same stored bytes
 (6e-3 at worst in cases of 16 rows; checked on every row of windows and prompt
 steps of every pair of formats, 2026-11-30, the tail reaches 1.49e-2 at a head
 size of 256, in a window of 16 rows of the 27B's 6 query heads per KV head in
-`q7` / `q6`, and 1.2e-2 at 128; on the same data a wide window has the narrow
-shapes' bits and a prompt step cut for seven waves is within 1.9e-3 of main's
-cut with main's error, so the tail is not the cut's; the every-row tests' bound,
-1.5e-2, which the tail reaches, cannot see one missing cell, which the planner's
-host tests rule out), which is the `f16` operands of the tensor cores; it does
+`q7` / `q6`, and 1.2e-2 at 128; a prompt step cut into one piece a tile and into
+three is on the same data within 1.9e-3 of itself with the same error, so the
+tail is not the cut's; the every-row test's bound, 1.5e-2, cannot see one missing
+cell, which the planner's host tests rule out), which is the `f16` operands of the tensor cores; it does
 not depend on the format, and `q4` / `q4` on captured rows of Qwen3.8-27B is as
 close as `f16` / `f16`.
 
@@ -1111,14 +1110,13 @@ for these rows each is fixed by the row alone:
   budget of blocks (three per multiprocessor, by the KV heads of the device,
   at most 64 pieces), cut over the entries the row reads. Rows of a window
   that read the same entries have the same pieces and share their items, so
-  the cells are read once for all of them while their vectors fit a decode
-  shape (48, or 96 with wide windows, below); a window that begins a new entry
+  the cells are read once for all of them; a window that begins a new entry
   is two tiles of rows in that step. Other sequences change nothing, and
   such rows read no prefix together with other sequences.
-- The kernel is the tensor-core kernel in its decode shapes (8, 16, 48 and
-  the paired 96 vectors), for one row as for eight: a vector has the same
-  arithmetic in each of them, whatever shares the item, and the cells past a
-  row's own are masked to exact zeros. The direct kernel, which is faster for one row over
+- The kernel is the tensor-core kernel in its decode shapes (8, 16 and 48
+  vectors), for one row as for eight: a vector has the same arithmetic in
+  each of them, whatever shares the item, and the cells past a row's own are
+  masked to exact zeros. The direct kernel, which is faster for one row over
   quantized K and V, is not taken for these rows: a window of rows has no
   kernel with its arithmetic that reads the cells once (its work is per
   vector, eight rows would cost it eight times one). It still serves the rows
@@ -1128,52 +1126,41 @@ for these rows each is fixed by the row alone:
   the position at which a tile leaves the newest cells read it converted (see
   "Where the tile formats keep their exact cells").
 
-*Wide windows* (`AttnShape::Decode96`, `PlanConfig::wide_windows`, 2026-11-30, issue #14).
-Without them a window of 9 to 16 rows of 6 query heads is two items of the 48 shape over the
-same pieces, and so reads and decodes every cell twice (at 32 768 cells a step of 9 rows of
-the 27B cost 11.4 ms more than one of 8, `experiments/kernel-profile.md`). One block of 96
-vectors does not fit: the decode shapes give a vector two cell groups (the warps of group 0
-take cells 0 to 15 of every chunk of 32, those of group 1 cells 16 to 31, each with its own
-softmax state, merged at the end), and at a head size of 256 the accumulators of both groups
-of 96 vectors are 192 KiB, three quarters of a multiprocessor's registers (the 48 shape uses
-255 registers a thread already), besides 132 KB of shared memory. The paired shape is two
-blocks per item, block `blockIdx.x & 1` one cell group: six warps that share the 96 vectors
-(16 each, as in the 48 shape) and two that load and decode, over the 16 cells of its group of
-every chunk, so the item reads its cells once. The first block to finish publishes its state
-(the accumulator into the item's own output rows, the maximum and sum into a record of the
-plan's state slots, `Plan::pair_slot`); the second waits for it (an atomic counter per item,
-zeroed by the launch; it waits only for a block that is running) and merges the two as the
-other decode shapes merge their groups in the block (`attn_merge_halves`, `attn_merge_value`,
-whose roundings are written out so that no contraction of the compiler can make them differ).
-With an `f16` side (chunks of 16 cells) group 1 has no cells, and its block leaves at once. A
-vector has the bits it has in the other decode shapes, so a row of a wide window has the bits
-it has alone (`a_row_of_a_window_has_the_bits_it_has_alone`, and
-`a_wide_window_equals_the_reference_and_the_narrow_shapes_bit_for_bit` for every pair of
-formats at both head sizes, and with Flash-Next's 12 query heads per KV head, where a window of
-5 to 8 rows is one paired item and one of 16 two). A block has 92 KB of shared memory at a head size of 256 (the
-queries, tiles of 16 cells, one raw stage a side, so its helpers issue the next chunk once the
-decode is done) and the registers of the 48 shape (254 a thread, no spills). Its warps whose
-vectors are all past the item's skip the products (9 rows of 6 heads leave two of six idle).
-Only rows alone take it, and only with wide windows (without, a row alone of more than 48
-query heads keeps the prompt kernel, as before); the rows of a prompt keep the prompt kernel. It
-is off until its A/B against two items of the 48 shape (`attention_bench --windows`, with
-`--kv 2 --g 12` for Flash-Next's windows of 5 to 8 rows), for both models. Its records are 772 bytes an
-item, about 0.1 MB of a step's state slots on a device of the 27B.
+*Wide windows.* A window of more than 48 vectors (9 rows of the 27B's 6 query heads per KV head, 5
+of Flash-Next's 12) is two items over the same pieces and reads and decodes every cell twice. A
+shape of 96 vectors that reads them once, two blocks per item that merge their cell groups across
+the blocks with the bits of the other decode shapes, was built and measured on three GPUs
+(2026-11-30, `experiments/kernel-profile.md`, "Lever 3: attention for wide windows"): with
+quantized K and V it is slower up to 16 384 or 65 536 cells, where it turns depends on the card,
+the heads, the format and the rows, and a server's windows are not that wide unless `--window` asks
+for it. It is not taken.
 
-*Rows of a prompt* (`AttnShape::Prompt128`, `kernels/attn_prompt.cuh`, 2026-11-23). A prompt's
-rows are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per KV head,
-the tiles of a step as equal as they can be), and each tile into the same number of pieces: the
-count that fills the waves of the prompt kernel best (one block per multiprocessor, its
-registers fill one; `PlanConfig::prompt_blocks`; `AttentionKernels::plan_config` has the count
-measured on the device from its registers and shared memory when the kernels load), within the tiles' share of the prompt budget: pieces for
-seven waves of those blocks over the KV heads, or the budget of pieces of the decode kernels
-(three blocks per multiprocessor over the heads) where that is more (`PlanConfig::prompt_budget`,
-2026-11-30, issue #15). The budget alone gave a device with several KV heads few waves: the RTX
-3060 with three of the 27B's heads cut a group of 256 rows into 2 pieces a tile (2.8 waves) where
-5 (7.0 waves) save about 6 % of its prompt attention (measured 2026-11-23); it now takes 5, the
-RTX 4070 with one head 7 as before, and one card with all four heads 3 a tile of a step of 512
-rows instead of 1. The partial states this allows cost VRAM (`PlanConfig::state_slots_bound`):
-for the 27B at the owner's settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070.
+*Rows of a prompt* (`AttnShape::Prompt128`, `kernels/attn_prompt.cuh`, 2026-11-23). A prompt's rows
+are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per KV head, the tiles
+of a step as equal as they can be), and each tile into the same number of pieces. A cut costs the
+waves of the prompt kernel's blocks it takes (one block per multiprocessor, its registers fill one;
+`PlanConfig::prompt_blocks`; `AttentionKernels::plan_config` has the count measured on the device
+from its registers and shared memory when the kernels load), times the cells of a piece and an
+overhead a piece has besides them (the queries loaded, a partial state written and merged): 448
+cells over quantized K and V and 224 where one is `f16`, measured with every number of pieces
+forced. The cut to beat is the one that fills the waves best within the budget of pieces of the
+decode kernels (three blocks per multiprocessor over the KV heads). The prompt budget allows more
+where it is worth it: pieces for seven waves of the prompt kernel's blocks over the heads, or that
+budget where it is more (`PlanConfig::prompt_budget`, 2026-11-30, issue #15). Of the cuts it allows
+the one of the fewest pieces is looked for that costs at most 5 % more than the cheapest, and it is
+taken only if it is clearly cheaper than the cut to beat (`prompt_pieces`): by 5 % with more
+pieces, by 10 % with fewer. The waves are a model, and a cut that is not clearly cheaper in it was
+measured as often slower as faster. A cut of several waves is worth it at the end of a long history
+and for a wide step; a short one's it can slow down by half (blocks of several waves drift apart,
+and probably share less of their cells in the L2 cache). An RTX 3060 with three of the 27B's heads
+takes 2 pieces a tile of a group of 256 rows up to 74 000 cells and 5 (7.0 waves) beyond, the RTX
+4070 with one head 3 up to 4600 cells and 7 beyond (7 at 4096 cells was 13 % slower than 3), and
+one card with all four heads 1 up to 2500, 2 up to 21 000 and 3 beyond in a step of 512 rows, where
+the budget gives 1 (`experiments/kernel-profile.md`, "Lever 5: the pieces of a prompt's tiles").
+The partial states the prompt budget allows cost VRAM (`PlanConfig::state_slots_bound`): for the
+27B at the owner's settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070. Flash-Next
+keeps the decode kernels' budget (`PlanConfig::prompt_waves` is 0): its dense steps end at 2051
+cells, later ones are lists of cells, and the states would cost it expert slots.
 The items run piece by piece and KV head, so the blocks that run at once read the same cells and
 the L2 cache serves them all. (Sharing the cells out evenly over one wave instead, blocks reading
 several pieces one after the other, was built and measured: 15 % slower on both cards, because the
