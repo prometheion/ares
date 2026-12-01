@@ -2,7 +2,8 @@
 //!
 //! It exists so tests in this and other crates can build small model files
 //! with exactly the metadata and tensors they need, without depending on
-//! files outside the repository.
+//! files outside the repository, and for the metadata of the files a
+//! [`Writer`](crate::Writer) writes.
 
 use std::io::Write;
 use std::path::Path;
@@ -10,10 +11,12 @@ use std::path::Path;
 use ares_core::GgmlType;
 use ares_core::units::align_up;
 
-const ALIGNMENT: u64 = 32;
+use crate::ValueType;
+
+pub(crate) const ALIGNMENT: u64 = 32;
 
 /// Builds a GGUF version 3 file in memory.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GgufBuilder {
     meta: Vec<u8>,
     n_meta: u64,
@@ -132,6 +135,14 @@ impl GgufBuilder {
         self
     }
 
+    /// A value as a file stores it ([`Gguf::raw_metadata`](crate::Gguf::raw_metadata)): the bytes
+    /// behind the number of its type.
+    pub fn raw(mut self, key: &str, ty: ValueType, bytes: &[u8]) -> Self {
+        self.key(key, ty as u32);
+        self.meta.extend_from_slice(bytes);
+        self
+    }
+
     /// Adds a tensor. `dims` are in ggml order (innermost first) and `data`
     /// must be the encoded bytes of exactly that many values.
     ///
@@ -155,15 +166,20 @@ impl GgufBuilder {
         self.tensor(name, dims, GgmlType::F32, data)
     }
 
-    /// The bytes of the file.
-    pub fn build(&self) -> Vec<u8> {
+    /// The bytes of the file up to the directory of its tensors.
+    pub(crate) fn head(&self, tensors: u64) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"GGUF");
         out.extend_from_slice(&3u32.to_le_bytes());
-        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&tensors.to_le_bytes());
         out.extend_from_slice(&self.n_meta.to_le_bytes());
         out.extend_from_slice(&self.meta);
+        out
+    }
 
+    /// The bytes of the file.
+    pub fn build(&self) -> Vec<u8> {
+        let mut out = self.head(self.tensors.len() as u64);
         let mut offset = 0u64;
         for (name, dims, ty, data) in &self.tensors {
             put_str(&mut out, name.as_bytes());
@@ -190,7 +206,7 @@ impl GgufBuilder {
     }
 }
 
-fn put_str(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_str(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }

@@ -14,6 +14,7 @@
 mod builder;
 mod error;
 mod value;
+mod writer;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -27,6 +28,7 @@ use memmap2::{Mmap, MmapOptions};
 pub use builder::GgufBuilder;
 pub use error::{Error, Result};
 pub use value::{Array, ArrayIter, Value, ValueType};
+pub use writer::{Planned, Writer};
 
 /// The most dimensions a tensor can have (ggml's `GGML_MAX_DIMS`).
 pub const MAX_DIMS: usize = 4;
@@ -267,6 +269,13 @@ impl Gguf {
     /// All metadata in file order.
     pub fn metadata(&self) -> impl Iterator<Item = (&str, Value<'_>)> {
         self.meta.iter().filter_map(|e| Some((e.key.as_str(), self.decode_entry(e)?)))
+    }
+
+    /// All metadata in file order as the file stores it: the key, the type of the value and the
+    /// bytes behind the number of that type.
+    pub fn raw_metadata(&self) -> impl Iterator<Item = (&str, ValueType, &[u8])> {
+        let map = &self.parts[0].map;
+        self.meta.iter().map(|e| (e.key.as_str(), e.ty, &map[e.range.clone()]))
     }
 
     /// An integer value. Any integer type is accepted when the value is not
