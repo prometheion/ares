@@ -4,7 +4,8 @@
 //! crate is what those kernels are checked against: [`dequantize`] turns a
 //! stream of blocks of any GGUF type into `f32` exactly as ggml's
 //! `dequantize_row_*` functions do, and [`quantize`] produces the same bytes as
-//! ggml's `quantize_row_*_ref` for the few simple types the KV cache uses. It is
+//! ggml's `quantize_row_*_ref` for the few simple types the KV cache uses and for
+//! the K-quants a drafter is quantized to when it is loaded. It is
 //! also the fallback for anything that has no GPU path yet.
 //!
 //! The engine's own KV-cache formats (`f16` and the rotated `q8` to `q4`) are
@@ -88,11 +89,13 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Error
 }
 
 /// Encodes `src` into `dst` as blocks of type `ty`, matching ggml's
-/// `quantize_row_*_ref` byte for byte.
+/// `quantize_row_*_ref` byte for byte, and for Q2_0 Strata's search for the
+/// scale.
 ///
 /// `src.len()` must be a whole number of blocks and `dst.len()` exactly
-/// `ty.bytes_for(src.len())`. Only the types the KV cache stores are supported:
-/// F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0.
+/// `ty.bytes_for(src.len())`. Only the types the KV cache stores and the ones a
+/// drafter is quantized to are supported: F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+/// Q4_K, Q2_K and Q2_0.
 ///
 /// The input of the quantized types must be finite and its magnitude moderate
 /// (below about 1e30 and not subnormal): ggml turns floats into small integers
@@ -170,13 +173,17 @@ fn encoder(ty: GgmlType) -> Result<Encoder, Error> {
         Q5_0 => encode::q5_0,
         Q5_1 => encode::q5_1,
         Q8_0 => encode::q8_0,
-        F32 | F64 | I8 | I16 | I32 | I64 | Q8_1 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | Q8_K
-        | IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ4_NL | IQ4_XS | TQ1_0
-        | TQ2_0 | MXFP4 | NVFP4 | Q1_0 | Q2_0 => {
+        Q4_K => encode::q4_k,
+        Q2_K => encode::q2_k,
+        Q2_0 => encode::q2_0,
+        F32 | F64 | I8 | I16 | I32 | I64 | Q8_1 | Q3_K | Q5_K | Q6_K | Q8_K | IQ1_S | IQ1_M
+        | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ4_NL | IQ4_XS | TQ1_0 | TQ2_0 | MXFP4
+        | NVFP4 | Q1_0 => {
             return Err(unsupported(
                 ty,
                 Operation::Quantize,
-                "only the KV cache types (f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0) can be encoded",
+                "only the types of the KV cache and of a drafter's file (f16, bf16, q4_0, q4_1, \
+                 q5_0, q5_1, q8_0, q4_K, q2_K, q2_0) can be encoded",
             ));
         }
     })
@@ -255,8 +262,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_kv_cache_types_can_be_encoded() {
+    fn only_the_types_of_the_kv_cache_and_of_drafters_can_be_encoded() {
         let encodable = [
+            GgmlType::Q4_K,
+            GgmlType::Q2_K,
+            GgmlType::Q2_0,
             GgmlType::F16,
             GgmlType::BF16,
             GgmlType::Q4_0,
@@ -319,7 +329,8 @@ mod tests {
 
     #[test]
     fn an_all_zero_block_encodes_to_zero_codes_and_decodes_to_zero() {
-        for ty in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q8_0, GgmlType::Q4_1, GgmlType::Q5_1] {
+        use GgmlType::{Q2_0, Q2_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q8_0};
+        for ty in [Q4_0, Q5_0, Q8_0, Q4_1, Q5_1, Q4_K, Q2_K, Q2_0] {
             let n = ty.block_values() as usize;
             let mut bytes = vec![0xaa; ty.block_bytes() as usize];
             quantize(ty, &vec![0.0; n], &mut bytes).unwrap();
@@ -327,5 +338,18 @@ mod tests {
             dequantize(ty, &bytes, &mut back).unwrap();
             assert!(back.iter().all(|&v| v == 0.0), "{ty}: {back:?}");
         }
+    }
+
+    #[test]
+    fn q2_0_uses_the_level_plus_two_where_it_is_nearer() {
+        // Values of 1 with one of 2: the scale that reaches the 2 is right for all of them, and
+        // ggml's, the largest magnitude, for that one alone.
+        let mut x = [1.0f32; 64];
+        (x[5], x[9], x[20]) = (2.0, -1.0, 0.0);
+        let mut bytes = [0u8; 18];
+        quantize(GgmlType::Q2_0, &x, &mut bytes).unwrap();
+        let mut back = [0.0f32; 64];
+        dequantize(GgmlType::Q2_0, &bytes, &mut back).unwrap();
+        assert_eq!(back, x);
     }
 }
