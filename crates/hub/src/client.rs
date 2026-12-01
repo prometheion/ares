@@ -4,7 +4,7 @@
 //! A request carries a generic user agent, the range and nothing about the machine or who runs it:
 //! no token, no cookie, no query, no version. The certificate is verified against Mozilla's roots,
 //! which are compiled in; no option and no variable of the environment changes that, names another
-//! host or puts a proxy between. Redirects are followed by hand, at most [`REDIRECTS`], each only to
+//! host or puts a proxy between. Redirects are followed by hand, at most five, each only to
 //! a host the rule allows.
 
 use std::io::{self, Read};

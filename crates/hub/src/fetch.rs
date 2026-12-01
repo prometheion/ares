@@ -1,6 +1,6 @@
 //! A download: what is there already, whether the rest fits, and the bytes that are missing.
 //!
-//! [`fetch`] takes a list of files of one repository and returns when every one of them is in the
+//! [`fetch()`] takes a list of files of one repository and returns when every one of them is in the
 //! models directory, checked. A file that is ready costs nothing; one without a marker is hashed; one
 //! whose bytes are in the directory under another name is linked; what is left is fetched, range by
 //! range into a `.part` that a later call continues.

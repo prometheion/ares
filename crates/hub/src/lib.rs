@@ -1,6 +1,6 @@
 //! Models and drafters by name: the table of what Ares can fetch and from where ([`table`]), the
 //! client that fetches it ([`client`]), the directory it is kept in ([`dir`]) and the download
-//! itself ([`fetch`]).
+//! itself ([`fetch()`]).
 //!
 //! The crate knows nothing of devices and starts nothing by itself: whoever holds a [`Hub`] can
 //! fetch, and only the server's loader and `ares setup` are handed one. What is fetched is checked
