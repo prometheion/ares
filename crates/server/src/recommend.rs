@@ -1,13 +1,13 @@
 //! What each quant of a model by name would mean on this machine, and which one Ares recommends.
 //!
 //! The planner of the loader is asked, over the headers the source table knows and over what the
-//! driver and NVML report of the devices ([`Machine`]): no file is there yet, no device is opened and
+//! driver and NVML report of the devices (`Machine`): no file is there yet, no device is opened and
 //! nothing is measured. So the answer is a load's own decision, less what a load measures.
 //!
 //! - **A dense model** lives wholly on the devices. The recommended quant is the largest at the
-//!   first of the [`RUNGS`] that any quant meets: first enough bits and a long context, then less.
+//!   first of the `RUNGS` that any quant meets: first enough bits and a long context, then less.
 //! - **A mixture of experts** keeps its experts in VRAM, in RAM and on the drive. The recommended
-//!   quant is the largest of which VRAM and RAM hold [`HELD`]; the hot experts are there, and what is
+//!   quant is the largest of which VRAM and RAM hold `HELD`; the hot experts are there, and what is
 //!   left on the drive is seldom picked. On a drive that turns or is slow all of it has to be held.
 //!
 //! Where the header of a model is hollow, a load of it is refused (`crate::load`): it is planned
