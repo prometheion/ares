@@ -430,6 +430,15 @@ model list. Ares does not serve the page. Run it apart from the server, for inst
 page calls, and what Ares answers, is in
 [`docs/dev/studies/llama-webui-routes.md`](../dev/studies/llama-webui-routes.md).
 
+- **Same origin.** `llama-chat --server` sends its chat, stream and slots calls to the origin that
+  served the page, and its own static server answers them with a 405 (it is not Ares). Put a
+  same-origin reverse proxy in front: it serves the page's files, passes `/v1/`, `/props`,
+  `/slots`, `/tools` and `/models` to Ares, and you open the page at the proxy's address (no
+  `--cors-origins` is needed then).
+- **No `model`.** With one model served the page sends no `model` (its `/props` says role
+  `model`), and Ares takes it for that one model; with several models it sends the name it
+  picked from the list.
+
 - **The stream that goes on.** A streamed `/v1/chat/completions` whose request has the header
   `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or closed), also
   while its model loads or its prompt is read.
