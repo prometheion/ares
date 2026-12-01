@@ -114,3 +114,68 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
         }
     }
 }
+
+#[test]
+fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
+    use ares_hub::table::{Licence, Norm, Single, Source};
+    use sha2::{Digest, Sha256};
+
+    let sha = |data: &[u8]| -> &'static str {
+        Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>().leak()
+    };
+    let source = Source { repository: "someone/Model-GGUF", revision: "0" };
+    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "" } };
+    let mut model = Named {
+        name: "tiny",
+        title: "Tiny",
+        architecture: "qwen35",
+        licence: Licence { name: "none", link: "nowhere" },
+        source,
+        quants: &[],
+        mtp: single(),
+        dflash: single(),
+        family: vec![
+            Norm { tensor: "output_norm.weight", sha256: sha(b"the last norm") },
+            Norm { tensor: "blk.0.attn_norm.weight", sha256: sha(b"the first norm") },
+        ]
+        .leak(),
+        shape: "",
+        types: "",
+    };
+    type Tensors = &'static [(&'static str, &'static [u8])];
+    let is = |model: &Named, architecture: &str, tensors: Tensors| {
+        let data = |name: &str| tensors.iter().find(|(is, _)| *is == name).map(|(_, data)| *data);
+        model.is_of(architecture, &data)
+    };
+    let last: (&str, &[u8]) = ("output_norm.weight", b"the last norm");
+    let whole: Tensors = vec![last, ("blk.0.attn_norm.weight", b"the first norm")].leak();
+    let trained: Tensors = vec![last, ("blk.0.attn_norm.weight", b"another norm")].leak();
+    assert!(is(&model, "qwen35", whole), "in every quant, and in a finetune that left them");
+    assert!(!is(&model, "qwen4exp", whole), "of another architecture");
+    assert!(!is(&model, "qwen35", trained), "a finetune that trained them");
+    assert!(!is(&model, "qwen35", vec![last].leak()), "one of them is not there");
+    assert_eq!(table::family("qwen35", &|_| Some(b"a norm".as_slice())), None);
+    // A model the table has no norms of is no file's.
+    model.family = &[];
+    assert!(!is(&model, "qwen35", whole));
+}
+
+/// On real files, none of which is needed.
+#[test]
+fn the_real_files_are_of_their_models() {
+    for (variable, name) in [
+        ("ARES_TEST_QWEN38_27B", Some("qwen3.8-27b")),
+        ("ARES_TEST_QWEN38_27B_IQ2", Some("qwen3.8-27b")),
+        ("ARES_TEST_FLASH_NEXT", Some("qwen3.8-flash-next")),
+        ("ARES_TEST_QWEN35_0_8B", None),
+    ] {
+        let Some(path) = std::env::var_os(variable) else {
+            eprintln!("skipped: set {variable} to run this test on that file");
+            continue;
+        };
+        let gguf = Gguf::open(path).unwrap();
+        let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
+        let found = table::family(gguf.architecture().unwrap(), &data);
+        assert_eq!(found.map(|model| model.name), name, "{variable}");
+    }
+}

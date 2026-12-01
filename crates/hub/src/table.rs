@@ -12,6 +12,8 @@ use ares_core::GgmlType;
 use ares_core::ggml_type::ALL_TYPES;
 use ares_core::units::align_up;
 
+use crate::dir::sha256;
+
 /// A model Ares knows by name.
 #[derive(PartialEq, Eq)]
 pub struct Named {
@@ -107,6 +109,15 @@ pub fn named(name: &str) -> Option<&'static Named> {
     models().iter().find(|model| model.name.eq_ignore_ascii_case(name))
 }
 
+/// The model of the table that a file of `architecture` is of, whatever its quant and whoever made
+/// it ([`Named::is_of`]).
+pub fn family<'a>(
+    architecture: &str,
+    data: &dyn Fn(&str) -> Option<&'a [u8]>,
+) -> Option<&'static Named> {
+    models().iter().find(|model| model.is_of(architecture, data))
+}
+
 /// The names of the table as a sentence lists them: `qwen3.8-27b, qwen3.8-flash-next`.
 pub fn names() -> String {
     models().iter().map(|model| model.name).collect::<Vec<_>>().join(", ")
@@ -150,6 +161,15 @@ impl Tensor {
 const WRITTEN: &str = "the table's data is written by tools/hub-table.py";
 
 impl Named {
+    /// Whether a file of `architecture` is of this model, by the bytes of the tensors no quantizer
+    /// touches (`data`, of a tensor by its name). Every quant of the model is, and a finetune that
+    /// left them; a finetune that trained them is not.
+    pub fn is_of<'a>(&self, architecture: &str, data: &dyn Fn(&str) -> Option<&'a [u8]>) -> bool {
+        let is = |norm: &Norm| data(norm.tensor).is_some_and(|data| sha256(data) == norm.sha256);
+        let known = self.architecture == architecture && !self.family.is_empty();
+        known && self.family.iter().all(is)
+    }
+
     /// The quant of this name, in any case of letters.
     pub fn quant(&self, name: &str) -> Option<&'static Quant> {
         self.quants.iter().find(|quant| quant.name.eq_ignore_ascii_case(name))

@@ -110,6 +110,24 @@ impl Dir {
         &self.root
     }
 
+    /// A directory below this one, on the same drive.
+    pub fn below(&self, sub: &str) -> Self {
+        Self { root: self.root.join(sub), free: self.free }
+    }
+
+    /// Removes a file with its marker, and the directories that are empty then, up to this one.
+    pub fn remove(&self, source: &Source, file: &File) -> io::Result<()> {
+        let path = self.path(source, file);
+        fs::remove_file(&path)?;
+        let _ = fs::remove_file(self.marker(source, file));
+        for parent in path.ancestors().skip(1).take_while(|parent| *parent != self.root) {
+            if fs::remove_dir(parent).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The directory of a repository's files.
     pub fn repository(&self, source: &Source) -> PathBuf {
         self.root.join(source.repository)
@@ -324,6 +342,11 @@ pub(crate) fn hash_rest(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The sha256 of `data` in hexadecimal digits.
+pub(crate) fn sha256(data: &[u8]) -> String {
+    hex(Sha256::new_with_prefix(data))
 }
 
 /// A sha256 in hexadecimal digits.

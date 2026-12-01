@@ -248,9 +248,13 @@ pub const SOURCE: Source = Source { repository: "someone/Model-GGUF", revision: 
 /// A file of `bytes` made-up bytes, as a table would name it.
 pub fn file(path: &str, bytes: usize, seed: u8) -> (File, Vec<u8>) {
     let data: Vec<u8> = (0..bytes).map(|i| ((i * 31 + i / 251) as u8).wrapping_add(seed)).collect();
-    let sha256: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
-    let path: &'static str = path.to_owned().leak();
-    (File { path, bytes: bytes as u64, sha256: sha256.leak() }, data)
+    (file_of(path, &data), data)
+}
+
+/// A file of these bytes, as a table would name it.
+pub fn file_of(path: &str, data: &[u8]) -> File {
+    let sha256: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+    File { path: path.to_owned().leak(), bytes: data.len() as u64, sha256: sha256.leak() }
 }
 
 /// Leaves `bytes` as the part of a file in `dir`, of which `synced` are known to be on the drive.
