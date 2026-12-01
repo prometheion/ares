@@ -192,25 +192,54 @@ uint token_of(uint64_t tokens, uint first, uint i) {
 float fadd(float a, float b) { precise float r = a + b; return r; }
 float fsub(float a, float b) { precise float r = a - b; return r; }
 float fmul(float a, float b) { precise float r = a * b; return r; }
-// a / b correctly rounded (the division of GLSL may be 2.5 ulp off).
-float fdiv(float a, float b) {
-    precise float r = 1.0 / b;
-    precise float e = fma(-b, r, 1.0);
-    r = fma(e, r, r);
-    precise float q = a * r;
-    precise float rem = fma(-q, b, a);
-    return fma(rem, r, q);
-}
+// a / b correctly rounded (the division of GLSL may be 2.5 ulp off): `div_rn` of common.glsl.
+float fdiv(float a, float b) { return div_rn(a, b); }
 double dadd(double a, double b) { precise double r = a + b; return r; }
 double dsub(double a, double b) { precise double r = a - b; return r; }
 double dmul(double a, double b) { precise double r = a * b; return r; }
+// a / b correctly rounded, as `div_rn` of common.glsl (which says why no `fma`) in double
+// precision: halves of 27 bits.
+void ares_dsplit(double x, out double hi, out double lo) {
+    precise double c = 134217729.0LF * x;
+    precise double h = c - (c - x);
+    precise double l = x - h;
+    hi = h;
+    lo = l;
+}
+double ares_dremainder(double a, double q, double b) {
+    double qh, ql, bh, bl;
+    ares_dsplit(q, qh, ql);
+    ares_dsplit(b, bh, bl);
+    precise double p = q * b;
+    precise double e = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl;
+    precise double r = (a - p) - e;
+    return r;
+}
 double ddiv(double a, double b) {
-    precise double r = 1.0LF / b;
-    precise double e = fma(-b, r, 1.0LF);
-    r = fma(e, r, r);
-    precise double q = a * r;
-    precise double rem = fma(-q, b, a);
-    return fma(rem, r, q);
+    if (a == 0.0LF || isinf(a) || isnan(a) || b == 0.0LF || isinf(b) || isnan(b)) {
+        precise double plain = a / b;
+        return plain;
+    }
+    int ea, eb;
+    const double ma = frexp(a, ea);
+    const double mb = frexp(b, eb);
+    precise double r = 1.0LF / mb;
+    precise double q0 = ma * r;
+    precise double step = ares_dremainder(ma, q0, mb) * r;
+    precise double q = q0 + step;
+    const double rem = ares_dremainder(ma, q, mb);
+    if (rem != 0.0LF) {
+        const bool above = (rem > 0.0LF) == (mb > 0.0LF);
+        const uint64_t bits = doubleBitsToUint64(q);
+        const double next = uint64BitsToDouble(above == (q > 0.0LF) ? bits + 1ul : bits - 1ul);
+        precise double gap = next - q;
+        precise double twice = rem + rem;
+        precise double limit = gap * mb;
+        if (abs(twice) > abs(limit)) {
+            q = next;
+        }
+    }
+    return ldexp(q, ea - eb);
 }
 
 // --- the keys of tokens ---------------------------------------------------------------------

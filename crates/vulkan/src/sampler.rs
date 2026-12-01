@@ -19,7 +19,8 @@
 //! Everything that is summed over tokens is an integer, so the order in which invocations,
 //! workgroups and devices add does not matter. Floating point goes through IEEE operations in
 //! round-to-nearest that the compiler may not fuse (`precise` in the shaders), the division is
-//! corrected by a fused multiply-add to the correctly rounded quotient, and the exponential and
+//! corrected by its exact remainder to the correctly rounded quotient (`div_rn` in
+//! `shaders/common.glsl`, which says why not by a fused multiply-add), and the exponential and
 //! the logarithm are polynomials of those operations, not the library's.
 //!
 //! The kernels that finish a stage work out the entropy, the deviation, a dynamic temperature
