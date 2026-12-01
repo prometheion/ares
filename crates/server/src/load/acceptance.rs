@@ -5,6 +5,9 @@
 //! often, where it is sure. So here every window carries three drafts, whatever they cost, and nothing
 //! else drafts ([`ares_runtime::Runtime::measure_drafts`]). The text is the model's most probable one,
 //! which no drafter changes, so two drafters are compared on the same tokens.
+//!
+//! A row of a window that the model left (an expert on the drive, with Flash-Next) tests no draft, so
+//! fewer chains test the second and the third; what those that do say of the drafter holds.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -81,8 +84,13 @@ impl std::fmt::Display for Measured {
         if !self.counts() {
             return write!(f, "only {} chains, too few to say anything", self.tested[0]);
         }
-        let right = self.right();
-        write!(f, "{right:.2} drafts of three are right, of {} chains", self.tested[0])
+        let [first, second, third] = self.tested;
+        write!(
+            f,
+            "{:.2} drafts of three are right, of {first} chains ({second} and {third} of them tested \
+             the second and the third draft)",
+            self.right()
+        )
     }
 }
 
@@ -234,7 +242,8 @@ mod tests {
         assert_eq!(of([500, 0, 0], [0, 0, 0]).right(), 0.0);
         // A window of two has one draft.
         assert!((of([200, 0, 0], [100, 0, 0]).right() - 0.5).abs() < 1e-9);
-        assert_eq!(measured.to_string(), "1.70 drafts of three are right, of 500 chains");
+        let says = "1.70 drafts of three are right, of 500 chains (400 and 300 of them tested";
+        assert!(measured.to_string().starts_with(says), "{measured}");
     }
 
     #[test]
