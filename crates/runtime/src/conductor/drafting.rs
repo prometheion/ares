@@ -93,8 +93,11 @@ impl Conductor {
                 };
                 if cap > 0 {
                     // The n-gram drafter first: its proposal costs nothing, and it
-                    // learns from what is right whether it is taken or not.
-                    a.drafter.draft(&self.corpus, cap, &mut a.ngram, &mut a.ngram_chances);
+                    // learns from what is right whether it is taken or not. While a
+                    // drafter is measured it alone drafts.
+                    if self.measured.is_none() {
+                        a.drafter.draft(&self.corpus, cap, &mut a.ngram, &mut a.ngram_chances);
+                    }
                     // A draft that a rule of the request forbids cannot be
                     // picked: it and the ones after it are not offered.
                     a.sampler.cut_drafts(
@@ -108,7 +111,9 @@ impl Conductor {
                     // free. The round verifies their drafts with their masks
                     // and corrections, as an n-gram draft's.
                     let free = a.sampler.allows_model_drafts(&a.tokens, a.prompt_len as usize);
-                    for (d, drafter) in self.drafters.iter().enumerate() {
+                    let asked = |d: usize| self.measured.is_none_or(|(measured, _)| measured == d);
+                    for (d, drafter) in self.drafters.iter().enumerate().filter(|(d, _)| asked(*d))
+                    {
                         let own = if free { cap.min(drafter.drafts as usize) } else { 0 };
                         let chances = &mut a.offered[d];
                         a.model_acceptance[d].rates(
@@ -179,6 +184,10 @@ impl Conductor {
         let choices =
             self.drafting.choose_windows(&wishes, &step, spare_rows, &passes, prior, window_rows);
         drop(wishes);
+        let choices = match self.measured {
+            None => choices,
+            Some((d, links)) => measured(&offers, d + 1, links, spare_rows),
+        };
         let mut asked = vec![false; self.drafters.len()];
         for (slot, choice) in asking.iter().zip(choices) {
             let a = self.slots[*slot].as_mut().expect("asked");
@@ -197,7 +206,9 @@ impl Conductor {
                     a.model_needs.clear();
                     a.model_needs.push(0.0);
                     let needs = &self.drafting.needs[d];
-                    a.model_needs.extend(needs.iter().take(drafts.saturating_sub(1)));
+                    // A chain that is measured ends at no bar.
+                    let bar = |need: &f32| if self.measured.is_some() { 0.0 } else { *need };
+                    a.model_needs.extend(needs.iter().take(drafts.saturating_sub(1)).map(bar));
                 }
                 None => {}
             }
@@ -333,7 +344,8 @@ impl Conductor {
         for ((index, choice), own) in asking.into_iter().zip(choices).zip(chances.iter()) {
             let part = &mut self.parts[index];
             let a = self.slots[part.slot as usize].as_mut().expect("running");
-            let taken = (choice.drafts as usize).min(a.draft.len());
+            let pays = if self.measured.is_some() { usize::MAX } else { choice.drafts as usize };
+            let taken = pays.min(a.draft.len());
             // The chance of each draft the round verifies, for what its row
             // is worth.
             a.model_chances.clear();
@@ -347,4 +359,24 @@ impl Conductor {
             a.cells.truncate(&mut self.pool, keep);
         }
     }
+}
+
+/// The choices while a drafter is measured: `links` of the drafts of `drafter` for every sequence it
+/// offers them to, as far as `spare_rows` go, the first sequences first.
+fn measured(
+    offers: &[Vec<Offer<'_>>],
+    drafter: usize,
+    links: u32,
+    mut spare_rows: u32,
+) -> Vec<Choice> {
+    offers
+        .iter()
+        .map(|offers| {
+            let offered = offers.iter().find(|offer| offer.drafter == drafter);
+            let drafts = offered.map_or(0, |offer| offer.chances.len() as u32);
+            let drafts = drafts.min(links).min(spare_rows);
+            spare_rows -= drafts;
+            Choice { drafter: (drafts > 0).then_some(drafter), drafts }
+        })
+        .collect()
 }

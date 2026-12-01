@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use ares_api::{Engine, EngineError, Event, EventSink, FinishReason, RequestId};
 use ares_runtime::testing::{Gate, HostExecutor};
-use ares_runtime::{Model, Runtime, RuntimeConfig, Split, SyntheticConfig, SyntheticModel};
+use ares_runtime::{
+    DrafterKind, Model, Runtime, RuntimeConfig, Split, SyntheticConfig, SyntheticModel,
+};
 use common::*;
 
 fn model(configure: impl FnOnce(&mut SyntheticConfig)) -> Arc<SyntheticModel> {
@@ -188,6 +190,42 @@ fn a_round_says_what_its_draft_rows_are_worth() {
         assert!(w[1..].windows(2).all(|p| 0.0 <= p[1] && p[1] <= p[0]), "{w:?}");
     }
     assert!(windows.iter().any(|w| w[1] > 0.0), "{windows:?}");
+}
+
+#[test]
+fn a_drafter_that_is_measured_makes_so_many_drafts_for_every_window_and_nothing_else_drafts() {
+    // Drafts that are dear and mostly wrong, which no round would take, and a text that was
+    // written before, which the n-gram drafter would copy.
+    let model = model(|c| drafter(c, &[0.4, 0.3, 0.5]));
+    let rt = runtime_with(&model, config(true, 4096), |e| e.with_delay(Duration::from_micros(100)));
+    let expected = alone(&rt, "a text", Some(200));
+    let lengths = || snapshot(&rt).counters.draft_lengths;
+    let more = |before: &[[u64; ares_runtime::DRAFT_POSITIONS + 1]], source: usize| {
+        let now = lengths();
+        now[source].iter().zip(before[source]).map(|(a, b)| a - b).collect::<Vec<_>>()
+    };
+    for links in [3usize, 1] {
+        rt.measure_drafts(Some((DrafterKind::Mtp, links as u32)));
+        let before = lengths();
+        assert_eq!(alone(&rt, "a text", Some(200)), expected);
+        assert_eq!(more(&before, 0).iter().sum::<u64>(), 0, "the n-gram drafter drafts nothing");
+        let mtp = more(&before, 1);
+        // Only the last windows, of which fewer tokens are wanted, carry fewer.
+        let (as_asked, all) = (mtp[links], mtp.iter().sum::<u64>());
+        assert!(as_asked > 50 && all - as_asked <= links as u64, "{links}: {mtp:?}");
+    }
+    let c = snapshot(&rt).counters;
+    let accepted =
+        |at: usize| c.drafts_accepted_at[1][at] as f64 / c.drafts_tested_at[1][at].max(1) as f64;
+    assert!((0.25..0.55).contains(&accepted(0)), "{c:?}");
+    // It ends, and the drafts are chosen by what pays again.
+    rt.measure_drafts(None);
+    let before = lengths();
+    assert_eq!(alone(&rt, "a text", Some(200)), expected);
+    assert!(more(&before, 0).iter().sum::<u64>() > 0);
+    // A drafter the model does not have.
+    rt.measure_drafts(Some((DrafterKind::Dflash, 3)));
+    assert_eq!(alone(&rt, "a text", Some(200)), expected);
 }
 
 #[test]

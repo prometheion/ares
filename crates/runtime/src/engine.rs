@@ -506,6 +506,17 @@ impl Runtime {
         }
     }
 
+    /// From now on every window that may carry drafts carries `links` of the drafter of `kind`,
+    /// whatever they cost and however sure the drafter is of them, and no others; `None` ends that.
+    /// How many of them are accepted is then a fact about the drafter alone, and two drafters that
+    /// draft for the same text are compared by it: the choice of drafts by what pays would ask the
+    /// less sure one only where it is sure.
+    pub fn measure_drafts(&self, measured: Option<(crate::DrafterKind, u32)>) {
+        if let Some(sender) = self.commands.lock().expect("commands").as_ref() {
+            let _ = sender.send(Command::MeasureDrafts(measured));
+        }
+    }
+
     /// The running sequences and their page tables, for tests and logs.
     pub fn sequences(&self) -> Option<Vec<SequenceInfo>> {
         self.ask(|reply| Command::Inspect { reply })
