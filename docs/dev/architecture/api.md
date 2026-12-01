@@ -510,7 +510,7 @@ events.
 
 | Field | Here |
 | --- | --- |
-| `model`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream` | as on the chat route |
+| `model` (as on the chat route: a missing name is the one model served), `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream` | as on the chat route |
 | `system` | a string or text blocks: one system message |
 | `messages` | turns of `user`, `assistant` and `system`, a string or blocks. User: `text`, `image` (a `base64` source with an `image/` media type, an `image_url` part of the chat body; a model loaded with `--mmproj` reads it), and `tool_result` (a string, or text and image blocks), which becomes a message of the role `tool` where it stands. Assistant: `text`, `thinking`, `redacted_thinking`, `tool_use`. System: text; before every other turn it joins the system prompt, after one it is a user turn with its text (below) |
 | `tools` | `name`, `description`, `input_schema` (and `type: custom`, `strict`, `eager_input_streaming`, which ask for what is always done) |

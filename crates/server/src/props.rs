@@ -354,7 +354,7 @@ async fn try_detokenize(app: App, request: Request) -> Result<Response, ApiError
 /// The model of a body's `model`, or the only one of the server: loaded if it
 /// is not, as for a request that generates.
 async fn named(app: &App, fields: &Fields<'_>) -> Result<(Lease, String), ApiError> {
-    match fields.string("model")? {
+    match fields.string("model")?.filter(|name| !name.is_empty()) {
         Some(name) => {
             let mut model = name.to_owned();
             let lease = crate::routes::model_of(app, &mut model).await?;

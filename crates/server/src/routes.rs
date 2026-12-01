@@ -58,10 +58,15 @@ pub(crate) async fn models(State(app): State<App>) -> Response {
 
 /// The model a request names, loaded if it was not, which the request waits
 /// for: behind a load that runs, and behind the requests of a model that has
-/// to make room. `model` becomes the id the engine knows the model by, which
-/// is what the answer says, whatever alias the request used. A client that
-/// goes away gives the wait up, and so does the end of the server.
+/// to make room. A request that names none (`model` empty) gets the one model
+/// of the server ([`wanted`]). `model` becomes the id the engine knows the
+/// model by, which is what the answer says, whatever alias the request used.
+/// A client that goes away gives the wait up, and so does the end of the
+/// server.
 pub(crate) async fn model_of(app: &App, model: &mut String) -> Result<Lease, ApiError> {
+    if model.is_empty() {
+        *model = wanted(app, None)?;
+    }
     let mut stop = app.stop.clone();
     let lease = tokio::select! {
         lease = app.models.acquire(model) => lease?,
@@ -71,19 +76,33 @@ pub(crate) async fn model_of(app: &App, model: &mut String) -> Result<Lease, Api
     Ok(lease)
 }
 
-/// The name of the model a request names (`asked`), or of the only one of the
-/// server; with several, the request must name one.
+/// The one rule for a request that names a model, on every route: the name
+/// the request gives (`asked`), or, when it gives none or an empty one, the
+/// only model of the server. With several models a request without a name is
+/// refused (400) with the ids to choose from; a name that no model has stays
+/// what it is (404, in `model_of` and the loads).
 pub(crate) fn wanted(app: &App, asked: Option<String>) -> Result<String, ApiError> {
-    if let Some(name) = asked {
+    if let Some(name) = asked.filter(|name| !name.is_empty()) {
         return Ok(name);
     }
     match app.models.offered().as_slice() {
         [only] => Ok(only.clone()),
-        _ => Err(ApiError::invalid_param(
-            "model",
-            "several models are served: name one (model, or ?model=<id>)",
-        )),
+        offered => Err(unnamed_model(offered)),
     }
+}
+
+/// The refusal of a request that names no model when the server does not
+/// serve exactly one: it says which ids can be named.
+pub(crate) fn unnamed_model(offered: &[String]) -> ApiError {
+    let message = if offered.is_empty() {
+        "no model is served".to_owned()
+    } else {
+        format!(
+            "several models are served: name one in model (or ?model=<id>): {}",
+            offered.join(", ")
+        )
+    };
+    ApiError::invalid_param("model", message)
 }
 
 /// The body of `POST /models/load` and `/models/unload`.
