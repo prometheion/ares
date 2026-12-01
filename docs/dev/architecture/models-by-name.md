@@ -1,6 +1,7 @@
-# Models by name
+# Models and drafters by name
 
-`--model qwen3.8-27b` names a model instead of a file (#125). Four things make it: a table of what can
+`--model qwen3.8-27b` names a model instead of a file (#125), and `--drafters mtp` or `dflash` a drafter by
+its kind (#124; the last section). Four things make it: a table of what can
 be fetched, a client that can reach nothing else, a directory that never holds an unchecked file under its
 real name, and a recommendation by the loader's own planner. The first three are `ares-hub`
 (`crates/hub`), which knows nothing of devices and is tested on the host against an HTTP server of its
@@ -116,3 +117,77 @@ other rungs, 4 and 6.5 bits, 90 % of the experts, three quarters of the RAM, 500
 are judgement; whether they hold on other machines is owed a measurement. The choice is kept in
 `recommended` before the download begins, so that a start after a cut one, on a machine with other
 programs running, goes on with the same quant.
+
+## The drafters
+
+`load/drafters.rs` decides, before a device is opened, which file each drafter of a load is. A drafter is
+the block of the model file, a file the operator named, or the model's **official** one
+(`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
+the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
+model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
+`mtp`.
+
+**Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
+loaders take as they take every other. The weights it makes smaller:
+
+| | Q4 | Q2 |
+| --- | --- | --- |
+| the 27B's MTP layer, a DFlash drafter: every matrix | Q4_K | Q2_K |
+| Flash-Next's MTP block: the experts' gate and up | Q4_K | Q2_0 |
+| the experts' down, whose rows of 640 are no whole blocks of 256 | Q4_0 | Q2_0 |
+
+Norms, vectors, and Flash-Next's dense matrices (97 of 2647 MiB) stay, and so does a matrix that takes as few bits
+already. The encoders are in `ares-quant` (`encode.rs`): `Q4_K` and `Q2_K` are ggml's byte for byte, `Q2_0` is
+Strata's search of 17 scales for the least squared error; ggml's own `Q2_0` takes the largest magnitude as the
+scale and never uses the level +2. The work is cut by rows among the machine's threads. A file is written by
+`ares_gguf::Writer` under a temporary name, synced, opened again and compared with its source (the directory,
+every copied tensor whole, 64 rows of every other through the CPU reference) and then renamed, so no file under
+its name is half or wrong. Only after both are there is the download removed. What a killed writer left is
+removed by the next one: the temporary file is locked while it is written.
+
+```text
+<models-dir>/drafters/
+  <model>-mtp-<source>-q4.gguf, -q2.gguf    what is chosen from; afterwards the one that is kept
+  <model>-mtp-<source>.choice               what is kept, with the numbers it was chosen by
+  download/<repository>/<file>              a drafter while it comes; removed when both are written
+```
+
+`<model>` is the fingerprint of the model file (16 digits; how many drafts are right depends on the quant that is
+drafted for), `<source>` the first 12 digits of the table's sha256, or of the fingerprint of the file that was
+written smaller. Each file says in its metadata (`ares.drafter.*`) what it is of and by which encoders
+(`ENCODER`); one that says something else is made again, and so is a choice of other encoders. A kept file that
+is gone is made again by itself (a download is fetched again): the choice holds, and nothing is measured.
+
+**Chosen by measurement** (`decide`, `load/acceptance.rs`). The first load of a model with a drafter loads the
+model with each candidate in turn, by the loader and with the operator's options, and counts the drafts that are
+right. So nothing is planned for a drafter that is not there, the kept one's plan is its own, and no device
+part knows of any of this. The baseline comes first: the drafter as it is, or of a download Q4 (Q8_0 is not
+kept). Then Q2 and then Q4; the first that gets at least 97 % of the baseline's right drafts of three is kept
+and is the one that is loaded. None: the baseline is loaded again. The numbers:
+
+- The measure is `E = a1 + a1 a2 + a1 a2 a3`, the right drafts of a chain of three, with `a_k` the share of the
+  drafts at place `k` that are right when those before them are.
+- A model that serves cannot be asked for it: it takes a drafter's drafts as far as they pay, and from a drafter
+  that is less sure fewer, the sure ones, whose acceptance is as high as before; and the n-gram drafter drafts
+  beside it. So `Runtime::measure_drafts` makes every window carry three drafts of the one drafter, whatever
+  they cost, and nothing else drafts. Prices are aged afterwards.
+- Eight fixed questions (German and English, prose, code, JSON; half of them thought about first), two at once,
+  192 tokens each, the most probable token, no prompt cache; until 500 chains are tested or 45 s are over.
+  The text does not depend on the drafter, so the candidates are compared on the same texts: those the baseline
+  was measured on.
+- Fewer than 100 chains say nothing: the baseline is kept, so that it is not tried at every start. A baseline that
+  does not load (too large for the cards), a candidate that does not load, and a stop leave it undecided: the
+  model is served with what loaded, and the next load measures.
+
+With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and
+`ares_server::load` (tests, examples) use what was kept and write and measure nothing (`Mode::UseKept`, none).
+
+**When it cannot be had.** No network, a wrong checksum, a source with another file: the model is loaded without
+that drafter, with the reason and the place for the file in the log, and `--window` and `--draft-vocab` are left out
+of that load when nothing drafts. Too little disk is refused with the numbers (the download, and as much again
+for what is written of it). A block that is there and cannot be written smaller (no directory, no room) is used as
+it is. A stop ends the fetch, the writing and the choice, and no load follows; the part of a download stays, and the
+next start goes on from it. What the options ask that no load would do is refused before anything is fetched or
+written (`drafters::check`: the loader's own check, with a drafter that is only promised).
+
+Not built: the files are kept for one model file, so another quant of the same model fetches the drafter again.

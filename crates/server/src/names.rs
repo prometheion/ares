@@ -45,8 +45,8 @@ pub(crate) fn dir(options: &LoadOptions) -> Result<Dir, LoadError> {
     let of = |name: &str| std::env::var_os(name).map(PathBuf::from);
     Dir::default_root(of("XDG_DATA_HOME"), of("HOME")).map(Dir::new).ok_or_else(|| {
         refuse(
-            "a model by name is kept in the models directory, and there is neither XDG_DATA_HOME \
-             nor HOME to find it by: name one with --models-dir",
+            "models by name and drafters are kept in the models directory, and there is neither \
+             XDG_DATA_HOME nor HOME to find it by: name one with --models-dir",
         )
     })
 }

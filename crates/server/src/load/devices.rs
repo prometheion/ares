@@ -116,14 +116,19 @@ pub(crate) struct Held {
 /// The backend a load runs on ([`default_backend`] unless the operator named one), said in the
 /// log with the reason.
 pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
+    let (backend, why) = backend_of(options)?;
+    tracing::info!("backend: {}, {why}", backend_name(backend));
+    Ok(backend)
+}
+
+/// [`backend`], and why.
+pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), LoadError> {
     if let Some(backend) = options.backend {
-        tracing::info!("backend: {}, as --backend names", backend_name(backend));
-        return Ok(backend);
+        return Ok((backend, "as --backend names".to_owned()));
     }
     let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
     let (backend, why) = default_backend(ares_cuda::devices(), library_named).map_err(refuse)?;
-    tracing::info!("backend: {}, since {why}", backend_name(backend));
-    Ok(backend)
+    Ok((backend, format!("since {why}")))
 }
 
 fn backend_name(backend: Backend) -> &'static str {

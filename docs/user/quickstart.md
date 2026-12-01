@@ -74,12 +74,12 @@ The server picks the devices, the split and the context from what the GPUs
 report, and the log says what it chose. It answers on `127.0.0.1:8000` once
 the model is loaded; a model that fails to load ends the start.
 
-Qwen3.8 Flash-Next, a split GGUF file, with its MTP block from a file of its own,
+Qwen3.8 Flash-Next, a split GGUF file, with its MTP block, which is fetched,
 40 GiB of RAM for the experts and the prompt cache, and the prompt cache on the SSD:
 
 ```sh
 target/release/ares --model ~/models/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf \
-  --drafters ~/models/mtp-q2_0.gguf --ram 40G --cache ~/.cache/ares-prompts
+  --drafters mtp --ram 40G --cache ~/.cache/ares-prompts
 ```
 
 Name any part of a split model. [models.md](models.md) has the measured setups.

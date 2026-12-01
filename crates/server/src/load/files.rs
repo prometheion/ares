@@ -56,6 +56,13 @@ pub(crate) fn drafter_files(
     mtp: &MtpFiles,
 ) -> Result<DrafterFiles, LoadError> {
     let mut files = DrafterFiles { mtp: None, dflash: None };
+    // A kind that is not in the model file is a file by now (`super::drafters`).
+    if options.drafters.iter().flatten().any(|drafter| *drafter == Drafter::Dflash) {
+        return Err(refuse(
+            "--drafters dflash: the drafter is not there, and only the server fetches it; a file \
+             of it is named by its path",
+        ));
+    }
     for drafter in options.drafters.iter().flatten() {
         let Drafter::File(path) = drafter else { continue };
         let named = |e: String| refuse(format!("--drafters {}: {e}", path.display()));

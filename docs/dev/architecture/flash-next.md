@@ -35,7 +35,7 @@ behind it, and its own final mixer in front of the model's output head. The
 IQ2_XS file carries none; `--drafters FILE` names the file Strata packs it in
 (architecture `qwen4exp-mtp`, 889 MB for Flash-Next: 175 MiB of dense weights,
 the experts in Q2_0), and `--drafters mtp` reads the block from a model file
-that carries its `mtp.*` tensors. `--drafters FILE` takes the model's own MTP
+that carries its `mtp.*` tensors, or fetches the model's own file of it. `--drafters FILE` takes the model's own MTP
 files too (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of Unsloth's repository, made by
 llama.cpp's converter, since 2026-11-30): architecture `qwen4exp`,
 `nextn_predict_layers` 1 and `block_count` one more than the model's, the block
@@ -247,9 +247,10 @@ be larger than the model's own: four sequences of 131 072 cells are
 the same way (the owner, 2026-11-24). The plan says what was wanted and how
 much of it is in VRAM (`plan::ContextPlan::overflowing`). Options that mean nothing for the
 model are errors that name them: `--shares`, `--draft-vocab`, more sequences than the eight rows of a
-generating step (`--parallel`), `--drafters mtp` (the model file carries no MTP block;
-`--drafters FILE` names the block's file), and `--window` without a drafter or beyond
-the eight rows of a step that verifies.
+generating step (`--parallel`), and `--window` without a drafter or beyond
+the eight rows of a step that verifies. `--drafters mtp` with a file that carries no block takes
+the model's official one, where the file is of a model the table knows
+([models-by-name.md](models-by-name.md#the-drafters)).
 
 **K and V beyond VRAM** (`blocks/far.rs`, 2026-11-22). Flash-Next's attention
 reads what its indexer picks: past 2051 cells a row reads 512 blocks of 4

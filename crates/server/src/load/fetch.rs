@@ -1,7 +1,8 @@
-//! Fetching what a model by name needs: the one place of the server that uses the network, reached
-//! only through a [`DeviceLoader`](super::DeviceLoader) that was handed a [`Hub`]. It decides the
-//! quant where none is named, says what it fetches, from where, how large and to what place, and
-//! returns when the files are there and checked. No device is opened for it.
+//! Fetching what a load needs: the one place of the server that uses the network, reached only
+//! through a [`DeviceLoader`](super::DeviceLoader) that was handed a [`Hub`]. For a model by name it
+//! decides the quant where none is named; it says what it fetches, from where, how large and to what
+//! place, and returns when the files are there and checked. The drafters a load asks for by their
+//! kind follow (`super::drafters`). No device is opened for it.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -9,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use ares_core::units::Bytes;
 use ares_gguf::Gguf;
-use ares_hub::{Dir, FetchError, Hub, Named, Progress, Quant};
+use ares_hub::{Dir, FetchError, File, Hub, Named, Progress, Quant, Source};
 
-use super::{LoadError, refuse};
+use super::{LoadError, drafters, refuse};
 use crate::names;
 use crate::plan::LoadOptions;
 use crate::recommend::{self, Machine};
@@ -19,9 +20,23 @@ use crate::recommend::{self, Machine};
 /// How often the log says how far a download is.
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Fetches the files of the model by name of `options` that are not there. `survey` says what the
-/// machine is. Whatever of the options no load would do is refused before the first byte.
+/// Fetches what the load of `options` needs and the disk does not have: the files of a model by name,
+/// and the drafters named by their kind. `survey` says what the machine is.
 pub(super) fn fetch(
+    hub: &Hub,
+    options: &LoadOptions,
+    survey: &dyn Fn(&LoadOptions, &Path) -> Machine,
+    stop: &AtomicBool,
+) -> Result<(), LoadError> {
+    if names::missing(options).is_some() {
+        model(hub, options, survey, stop)?;
+    }
+    drafters::fetch(hub, &names::resolve(options)?, stop)
+}
+
+/// Fetches the files of the model by name of `options` that are not there. Whatever of the options no
+/// load would do is refused before the first byte.
+fn model(
     hub: &Hub,
     options: &LoadOptions,
     survey: &dyn Fn(&LoadOptions, &Path) -> Machine,
@@ -39,7 +54,7 @@ pub(super) fn fetch(
     };
     let (header, bytes) = named.header(quant, false);
     let hollow = Gguf::hollow(&header, bytes)?;
-    super::outlook::check(&hollow, options)?;
+    drafters::check(&hollow, options)?;
     let view = recommend::view(named, quant, options, &machine)
         .map_err(|why| refuse(format!("{} does not run on this machine: {why}", named.name)))?;
     if let Some(why) = &view.refused {
@@ -101,8 +116,21 @@ fn files(
             Bytes(quant.bytes())
         );
     }
+    get(hub, dir, &named.source, quant.files, stop)?;
+    tracing::info!("{} {}: every file is there and checked", named.title, quant.name);
+    Ok(())
+}
+
+/// Fetches files of one repository, with its progress in the log.
+pub(super) fn get(
+    hub: &Hub,
+    dir: &Dir,
+    source: &Source,
+    files: &[File],
+    stop: &AtomicBool,
+) -> Result<(), FetchError> {
     let mut said = Instant::now();
-    ares_hub::fetch(hub, dir, &named.source, quant.files, stop, &mut |progress| {
+    ares_hub::fetch(hub, dir, source, files, stop, &mut |progress| {
         if matches!(progress, Progress::Goes { .. }) {
             if said.elapsed() < EVERY {
                 return;
@@ -110,9 +138,8 @@ fn files(
             said = Instant::now();
         }
         log(progress);
-    })?;
-    tracing::info!("{} {}: every file is there and checked", named.title, quant.name);
-    Ok(())
+    })
+    .map(drop)
 }
 
 /// A step of a download in the log.
@@ -191,7 +218,7 @@ fn minutes(seconds: u64) -> String {
 
 #[cfg(test)]
 #[path = "../../../hub/tests/common/mod.rs"]
-mod hub_server;
+pub(super) mod hub_server;
 
 #[cfg(test)]
 mod tests {
@@ -272,6 +299,8 @@ mod tests {
         let root = scratch(&format!("server-{name}"));
         let mut options = LoadOptions::new("tiny");
         (options.named, options.models_dir) = (Some(named), Some(root.clone()));
+        // Its files are no models to look for a drafter in (`super::drafters` has tests of that).
+        options.drafters = Some(Vec::new());
         let hub = Hub::at(&server.origin, pace());
         World { server, hub, named, options, dir: Dir::new(root) }
     }

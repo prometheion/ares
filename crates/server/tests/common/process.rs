@@ -14,13 +14,21 @@ use serde_json::{Value, json};
 use super::socket::{Reply, request_bytes};
 
 /// The binary with the environment every test gives it: the user's cache
-/// directory moved into the build's, so that no test reads or writes
-/// `~/.cache/ares` (where Flash-Next keeps the usage profiles of its
-/// experts), no `RUST_LOG` of the caller, and no input.
+/// and data directories moved into the build's, so that no test reads or
+/// writes `~/.cache/ares` (where Flash-Next keeps the usage profiles of its
+/// experts) or `~/.local/share/ares` (where models by name and drafters are),
+/// no `RUST_LOG` of the caller, and no input.
 pub fn ares() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ares"));
-    command.env("XDG_CACHE_HOME", cache_home()).env_remove("RUST_LOG").stdin(Stdio::null());
+    command.env("XDG_CACHE_HOME", cache_home()).env("XDG_DATA_HOME", data_home());
+    command.env_remove("RUST_LOG").stdin(Stdio::null());
     command
+}
+
+/// The user's data directory as the servers of the tests see it. The drafters
+/// a first load of a model wrote and chose are there for the loads after it.
+fn data_home() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("data-home")
 }
 
 /// The user's cache directory as the servers of the tests see it: one of the

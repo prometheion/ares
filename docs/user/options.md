@@ -39,7 +39,7 @@ stand in a section of a preset file; all other options are options of a model.
 | `-V`, `--version` | Print what the binary is and exit: `ares <version> (<commit>, <date of the build>)`. The log's first line and `build_info` of `/props` say the same. | |
 | `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
 | `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
-| `--models-dir <DIR>` | Where models by name are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
+| `--models-dir <DIR>` | Where models by name and drafters are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
 | `--models-preset <FILE>` | Server option. Serve several models from a preset file (see [The preset file](#the-preset-file)). | none |
 | `--host <ADDR>` | Server option. Address to listen on. | `127.0.0.1` |
 | `--port <PORT>` | Server option. Port to listen on; `0` picks a free one. | `8000` |
@@ -54,7 +54,8 @@ GGUF files of the model. Files that are not in the models directory are fetched 
   the revision this version of Ares names, over TLS with the certificate verified. Each file must
   have the size and the sha256 of Ares's table before it gets its name; a download with another one
   is deleted after a second try. The requests carry a generic user agent and nothing else: no token,
-  no name, no version. Nothing else is ever fetched by itself, and nothing is sent.
+  no name, no version. These files and the drafters named by their kind
+  ([models.md](models.md#drafters)) are all that is ever fetched by itself, and nothing is sent.
 - **Which quant.** `--quant`, or else the one Ares recommends: the planner of the loader is asked
   about every quant, and the log says why this one. [models.md](models.md#models-by-name) has the rule.
   The choice is kept (`recommended` beside the files), so a later start fetches nothing new; delete that
@@ -135,7 +136,7 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--drafters <LIST>` | The model drafters, separated by commas: `mtp` (the MTP block in the model file), a file (an MTP block or a DFlash2 drafter, told apart by the architecture the file names), or `none` (no speculation at all). The n-gram drafter takes part with them, never alone. See [models.md](models.md). | 27B: `mtp` if the model file has an MTP block. Flash-Next: none; name `mtp` or a file |
+| `--drafters <LIST>` | The model drafters, separated by commas: by their kind, `mtp` (the model's MTP block, from the model file or fetched) and `dflash` (the model's DFlash2 drafter, fetched), or a file (an MTP block or a DFlash2 drafter, told apart by the architecture the file names; a file called `dflash` is `./dflash`), or `none` (no speculation at all). The first load writes each in 4 and in 2 bits and chooses what is kept. The n-gram drafter takes part with them, never alone. See [models.md](models.md#drafters). | a model by name: `mtp`. A file of the 27B: `mtp` if it has an MTP block. A file of Flash-Next: none |
 | `-b`, `--batch-size <ROWS>` | Most rows of prompt in one step while a prompt is read alone. Above `--ubatch-size` only for Flash-Next, whose expert slots in VRAM lend the room for the step. At least 8. | 27B: `--ubatch-size`. Flash-Next: 32768 when a prompt is read layer by layer (K and V in `f16` or `q8`, no DFlash drafter), else 8192; as far as the slots can lend the room |
 | `-ub`, `--ubatch-size <ROWS>` | Most rows of a step in the memory the model keeps for good, and of a piece of prompt while another request waits. At least 8. | 27B: `512`. Flash-Next: the most rows, a power of two from 8 to 4096, whose step scratch fits in a thirty-second of the smaller device's memory |
 | `--window <ROWS>` | Most rows of one sequence's window: its newest token and the drafts verified with it. The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). At least 2; Flash-Next at most 8. Only with a model drafter. | 27B: `8`. Flash-Next: `4` |
@@ -345,7 +346,7 @@ load-on-startup = true
 
 [flash-next]
 model = Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf
-drafters = mtp-q2_0.gguf
+drafters = mtp
 ```
 
 | Section | Holds |

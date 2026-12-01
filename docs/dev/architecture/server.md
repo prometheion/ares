@@ -85,7 +85,9 @@ with `plan.rs` loads one onto the devices: `load/qwen35.rs` the dense model and
 refused before a device is touched, the devices and the split, the shares or
 the role of the second device, the context, the rows of a step, the plan in
 the log, the model built, the engine started, what it took), sharing
-`load/files.rs` (the drafters, the draft vocabulary, the projector, the chat
+`load/drafters.rs` (which file each drafter is, how it is fetched, written smaller and
+chosen, with `load/acceptance.rs`; see [models-by-name.md](models-by-name.md#the-drafters)),
+`load/files.rs` (the drafters' files, the draft vocabulary, the projector, the chat
 template), `load/devices.rs` (the devices and their links), `load/ram.rs` (one
 budget of host RAM for both: the limit, what the engine needs to run, the
 plan's line of the RAM, the machine's memory the engines follow) and

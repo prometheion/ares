@@ -899,9 +899,15 @@ mod tests {
     }
 
     #[test]
-    fn drafters_are_named_one_by_one_and_a_file_is_a_block_drafter() {
+    fn drafters_are_named_one_by_one_by_their_kind_or_a_file() {
         let drafters = |list: &str| run(&["--model=m", "--drafters", list]).model.load.drafters;
         assert_eq!(drafters("mtp"), Some(vec![Drafter::Mtp]));
+        assert_eq!(drafters("mtp,dflash"), Some(vec![Drafter::Mtp, Drafter::Dflash]));
+        assert_eq!(
+            drafters("./dflash"),
+            Some(vec![Drafter::File(PathBuf::from("./dflash"))]),
+            "a file of that name"
+        );
         assert_eq!(drafters("none"), Some(Vec::new()));
         assert_eq!(
             drafters("mtp, /models/dflash2.gguf"),

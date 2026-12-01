@@ -59,7 +59,7 @@ pub(super) fn load(
         config.n_ctx,
         if config.n_nextn == 1 { "with an MTP block" } else { "no MTP block" },
     );
-    let asked = Asked::read(&gguf, &config, options)?;
+    let asked = Asked::read(&gguf, &config, options, false)?;
     let parallel = asked.parallel;
 
     // The devices. The image tower's VRAM is held back on the device that
@@ -219,13 +219,21 @@ struct Asked {
     /// The MTP block's own file, when `--drafters` names one.
     mtp_file: Option<Arc<Gguf>>,
     dflash: Option<Arc<ares_model::dflash::File>>,
+    /// A drafter that is not there yet takes part.
+    promised: bool,
     vocabulary: Option<Arc<[u32]>>,
     projector: Option<Projector>,
 }
 
 impl Asked {
-    /// Reads and checks what `options` ask of the model of `gguf`.
-    fn read(gguf: &Gguf, config: &Config, options: &LoadOptions) -> Result<Self, LoadError> {
+    /// Reads and checks what `options` ask of the model of `gguf`, where a
+    /// drafter takes part that is not there yet (`promised`) with that one.
+    fn read(
+        gguf: &Gguf,
+        config: &Config,
+        options: &LoadOptions,
+        promised: bool,
+    ) -> Result<Self, LoadError> {
         if options.expert_prune.is_some() {
             return Err(refuse(
                 "--expert-prune does nothing for this model: it has no mixture of experts",
@@ -242,8 +250,9 @@ impl Asked {
         let files = drafter_files(
             options,
             &MtpFiles {
-                is_block: |gguf| gguf.architecture() == Some(ares_model::qwen35::MTP_ARCHITECTURE),
-                described: "a file of architecture 'qwen35-mtp'",
+                is_block: ares_model::qwen35::is_mtp_file,
+                described: "a file of architecture 'qwen35-mtp', or of 'qwen35' that holds the \
+                            block alone",
             },
         )?;
         let mtp_file = match files.mtp {
@@ -290,7 +299,7 @@ impl Asked {
             );
         }
         let window = options.window.unwrap_or(DEFAULT_WINDOW);
-        let drafts = mtp || dflash.is_some();
+        let drafts = mtp || dflash.is_some() || promised;
         if options.window.is_some() && !drafts {
             return Err(refuse("--window without a model drafter does nothing"));
         }
@@ -308,12 +317,12 @@ impl Asked {
             return Err(refuse("--context must be at least 1"));
         }
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self { kv, parallel, window, mtp, mtp_file, dflash, vocabulary, projector })
+        Ok(Self { kv, parallel, window, mtp, mtp_file, dflash, promised, vocabulary, projector })
     }
 
     /// Whether a model drafter takes part.
     fn drafts(&self) -> bool {
-        self.mtp || self.dflash.is_some()
+        self.mtp || self.dflash.is_some() || self.promised
     }
 
     /// The model's settings, which do not depend on the placement. A dense
@@ -691,7 +700,7 @@ pub(super) fn outlook(
         expert_prune: None,
         ..options.clone()
     };
-    let asked = Asked::read(gguf, &config, &options)?;
+    let asked = Asked::read(gguf, &config, &options, false)?;
     let part = asked.part_options(&options)?;
     let parallel = asked.parallel;
     let plan = Planning {
@@ -732,10 +741,11 @@ pub(super) fn outlook(
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
-/// touched and before the file is there.
-pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+/// touched and before the file is there; with a drafter that is not there either when one is
+/// `promised`.
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
     let config = Config::from_gguf(gguf).map_err(model_error)?;
-    Asked::read(gguf, &config, options)?.part_options(options).map(drop)
+    Asked::read(gguf, &config, options, promised)?.part_options(options).map(drop)
 }
 
 /// The plan's line of the split and its shares.

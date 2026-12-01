@@ -73,8 +73,11 @@ impl SplitKind {
 /// A model drafter, as the operator names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafter {
-    /// `mtp`: the MTP block (multi-token prediction) in the model file.
+    /// `mtp`: the model's MTP block (multi-token prediction), from the model
+    /// file or, where that carries none, the official one of the model.
     Mtp,
+    /// `dflash`: the model's official DFlash drafter.
+    Dflash,
     /// A drafter from a file of its own: a DFlash2 drafter (architecture
     /// `dflash`), or the MTP block of a model whose file carries none.
     File(PathBuf),
@@ -142,9 +145,10 @@ pub struct LoadOptions {
     /// ([`DEFAULT_CACHE_SIZE`]).
     pub cache_size: Option<u64>,
     /// The model drafters that take part. `None`: every one that is
-    /// available (the model's MTP block, if the file has one). An empty
-    /// list: none, and with none the engine does not speculate at all. The
-    /// n-gram drafter takes part with them and never alone.
+    /// available (the model's MTP block, if the file has one; for a model by
+    /// name the official one where it has none). An empty list: none, and with
+    /// none the engine does not speculate at all. The n-gram drafter takes part
+    /// with them and never alone.
     pub drafters: Option<Vec<Drafter>>,
     /// The most rows of one sequence's window ([`DEFAULT_WINDOW`]).
     pub window: Option<u32>,

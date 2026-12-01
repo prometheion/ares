@@ -18,6 +18,8 @@
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
 //! - `fetch.rs` fetches the files of a model by name that are not there.
+//! - `drafters.rs` finds and fetches the drafters of a load, writes them smaller
+//!   and chooses which file of each is kept, by `acceptance.rs`.
 //! - `devices.rs` opens and describes the devices and their links.
 //! - `ram.rs` is the host RAM of both: one limit, what the engine needs to
 //!   run, and the machine it follows (`Budget`).
@@ -26,7 +28,9 @@
 //! - `start.rs` is the tail both share: the runtime's settings, the start,
 //!   what the engine found when it started.
 
+mod acceptance;
 mod devices;
+mod drafters;
 mod fetch;
 mod files;
 mod host;
@@ -330,17 +334,20 @@ impl Unit for Loaded {
 /// Only a loader that was handed a [`Hub`] can fetch
 /// ([`DeviceLoader::fetching`]): the server's, and `ares setup`'s. The default
 /// one has none, so a load of the self-check, a test or an example never uses
-/// the network; a model by name that is not there is refused by name.
+/// the network; a model by name that is not there is refused by name. Nor does
+/// the default one write drafters smaller or choose among them: it uses what a
+/// server kept.
 #[derive(Debug, Default, Clone)]
 pub struct DeviceLoader {
     stop: Arc<AtomicBool>,
     hub: Option<Hub>,
+    drafters: drafters::Mode,
 }
 
 impl DeviceLoader {
     /// A loader that fetches from `hub` what a model by name needs.
     pub fn fetching(hub: Hub) -> Self {
-        Self { stop: Arc::default(), hub: Some(hub) }
+        Self { stop: Arc::default(), hub: Some(hub), drafters: drafters::Mode::Decide }
     }
 }
 
@@ -352,7 +359,11 @@ impl Loader for DeviceLoader {
     ) -> Result<Box<dyn Unit>, LoadFailure> {
         let mut options = preset.options.load.clone();
         options.ram = site.ram;
-        match load_until(&options, site, &self.stop) {
+        let loaded = crate::names::resolve(&options).and_then(|options| {
+            let mut one = |options: &LoadOptions| load_until(options, site, &self.stop);
+            drafters::load(&options, self.drafters, &self.stop, &mut one)
+        });
+        match loaded {
             Ok(loaded) => Ok(Box::new(loaded)),
             Err(LoadError::NoRoom(why)) => Err(LoadFailure::NoRoom(why)),
             Err(error) => Err(LoadFailure::Failed(error.to_string())),
@@ -361,7 +372,8 @@ impl Loader for DeviceLoader {
 
     fn fetches(&self, preset: &crate::preset::Preset) -> Option<String> {
         self.hub.as_ref()?;
-        crate::names::missing(&preset.options.load)
+        let options = &preset.options.load;
+        crate::names::missing(options).or_else(|| drafters::missing(options))
     }
 
     fn fetch(&self, preset: &crate::preset::Preset, ram: Option<u64>) -> Result<(), LoadFailure> {
@@ -414,11 +426,22 @@ pub(crate) mod outlook {
         qwen4exp::drafter_rows(gguf)
     }
 
-    /// Refuses what `options` ask of the model of `gguf` that no load would do.
-    pub(crate) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+    /// Refuses what `options` ask of the model of `gguf` that no load would do; `promised`: a
+    /// drafter takes part that is not there yet.
+    pub(crate) fn check(
+        gguf: &Gguf,
+        options: &LoadOptions,
+        promised: bool,
+    ) -> Result<(), LoadError> {
         match gguf.architecture() {
-            Some(ares_model::qwen35::config::ARCHITECTURE) => qwen35::check(gguf, options),
-            _ => qwen4exp::check(gguf, options),
+            Some(ares_model::qwen35::config::ARCHITECTURE) => {
+                qwen35::check(gguf, options, promised)
+            }
+            Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
+                qwen4exp::check(gguf, options, promised)
+            }
+            // The load says which architectures there are.
+            _ => Ok(()),
         }
     }
 }

@@ -102,7 +102,7 @@ pub(super) fn load(
         config.n_vocab,
         config.n_ctx,
     );
-    let asked = Asked::read(&gguf, &config, options)?;
+    let asked = Asked::read(&gguf, &config, options, false)?;
     let parallel = asked.parallel;
 
     // The devices, and how the model is spread over them.
@@ -269,8 +269,14 @@ struct Asked {
 }
 
 impl Asked {
-    /// Reads and checks what `options` ask of the model of `gguf`.
-    fn read(gguf: &Gguf, config: &Config, options: &LoadOptions) -> Result<Self, LoadError> {
+    /// Reads and checks what `options` ask of the model of `gguf`, where a
+    /// drafter takes part that is not there yet (`promised`) with that one.
+    fn read(
+        gguf: &Gguf,
+        config: &Config,
+        options: &LoadOptions,
+        promised: bool,
+    ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
         if options.shares.is_some() {
             return Err(refuse(
@@ -287,7 +293,7 @@ impl Asked {
         }
         // The model's MTP block: in the model file (`--drafters mtp`, a file
         // that carries the `mtp.*` tensors) or a file of its own, which
-        // --drafters names by its path (architecture `qwen4exp-mtp`). A DFlash
+        // --drafters names by its path or `super::drafters` found. A DFlash
         // drafter (a file of architecture `dflash`) may come with it. Without a
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
@@ -308,8 +314,8 @@ impl Asked {
                 let path = gguf.path(0).to_owned();
                 if !MtpWeights::in_model_file(gguf) {
                     return Err(refuse(
-                        "--drafters mtp: this model file carries no MTP block; a file of the \
-                         block is named by its path",
+                        "--drafters mtp: this model file carries no MTP block; the server \
+                         fetches the official one, and a file of one is named by its path",
                     ));
                 }
                 let file = Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
@@ -324,7 +330,7 @@ impl Asked {
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
         let window = options.window.unwrap_or(DRAFT_WINDOW);
-        let drafts = mtp.is_some() || dflash.is_some();
+        let drafts = mtp.is_some() || dflash.is_some() || promised;
         if options.window.is_some() && !drafts {
             return Err(refuse("--window without a model drafter does nothing"));
         }
@@ -850,12 +856,14 @@ pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
-/// touched and before the file is there.
-pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+/// touched and before the file is there; with a drafter that is not there either when one is
+/// `promised`.
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
     let config = Config::from_gguf(gguf).map_err(model_error)?;
     // A table of the experts is kept for a model file by its own data, which is not there yet.
     let prune = options.expert_prune.filter(|prune| prune.rule != ares_cuda::PruneRule::Similar);
-    Asked::read(gguf, &config, &LoadOptions { expert_prune: prune, ..options.clone() }).map(drop)
+    let options = LoadOptions { expert_prune: prune, ..options.clone() };
+    Asked::read(gguf, &config, &options, promised).map(drop)
 }
 
 /// The plan's line of the split: where the layers go.
@@ -904,10 +912,10 @@ fn log_drafting(asked: &Asked) {
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
         match (&asked.mtp, &asked.dflash) {
-            (None, None) => "no speculation: the model drafts with an MTP block from a file \
-                             of its own (--drafters <file>), and earlier text alone is not a \
-                             drafter"
-                .to_owned(),
+            (None, None) =>
+                "no speculation: the model drafts with its MTP block (--drafters mtp), \
+                             and earlier text alone is not a drafter"
+                    .to_owned(),
             (block, dflash) => format!(
                 "{}{}{} draft{}, on the device that holds the output head: windows of up to \
                  {window} rows a sequence, {MAX_ROWS} rows a step, as long as they pay; the \

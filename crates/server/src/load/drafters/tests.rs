@@ -1,0 +1,638 @@
+//! The drafters of a load on made-up models and a server of the test, and the choice on loads a test
+//! scripts. No device is opened and nothing leaves the machine.
+
+use std::path::Path;
+
+use ares_core::GgmlType;
+use ares_hub::client::Pace;
+use ares_hub::table::Licence;
+use ares_hub::{File, Quant};
+use ares_model::qwen4exp::synthetic::Synthetic;
+
+use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratch};
+use super::*;
+use crate::load::DeviceLoader;
+use crate::models::Loader;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// A mixture whose experts' rows are whole blocks of the small types.
+fn synthetic() -> Synthetic {
+    let mut model = Synthetic::small(31);
+    (model.shape.n_embd, model.shape.expert_ff, model.shape.n_expert) = (64, 64, 48);
+    model
+}
+
+/// The model's own file, which carries no block.
+fn trunk(model: &Synthetic) -> Vec<u8> {
+    model.bytes_with_experts(GgmlType::Q8_0, GgmlType::Q8_0)
+}
+
+const EXPERTS: Option<(GgmlType, GgmlType)> = Some((GgmlType::Q8_0, GgmlType::Q8_0));
+
+struct World {
+    server: Server,
+    hub: Hub,
+    root: PathBuf,
+    /// The options of the model by name, whose file is there.
+    options: LoadOptions,
+    block: &'static Single,
+}
+
+/// A model by name that is there without its drafters, and a server that has them.
+fn world(name: &str) -> World {
+    let server = Server::start();
+    let pace = Pace { first: 1 << 20, least: 1 << 20, most: 1 << 20, ..pace() };
+    let hub = Hub::at(&server.origin, pace);
+    let model = synthetic();
+    let (trunk, block) = (trunk(&model), model.draft_bytes_named(EXPERTS, true));
+    let single = |path: &str, data: &[u8]| Single { source: SOURCE, file: file_of(path, data) };
+    let files: &'static [File] = Box::leak(Box::new([file_of("model.gguf", &trunk)]));
+    let named: &'static Named = Box::leak(Box::new(Named {
+        name: "tiny",
+        title: "Tiny",
+        architecture: "qwen4exp",
+        licence: Licence { name: "none", link: "nowhere" },
+        source: SOURCE,
+        quants: Box::leak(Box::new([Quant { name: "Q", files }])),
+        mtp: single("MTP/mtp.gguf", &block),
+        dflash: single("dflash.gguf", b"no drafter at all"),
+        family: &[],
+        shape: "",
+        types: "",
+    }));
+    server.add(&SOURCE, &files[0], &trunk);
+    server.add(&SOURCE, &named.mtp.file, &block);
+    server.add(&SOURCE, &named.dflash.file, b"no drafter at all");
+    let root = scratch(&format!("drafters-{name}"));
+    let mut options = LoadOptions::new("tiny");
+    (options.named, options.models_dir) = (Some(named), Some(root.clone()));
+    options.quant = Some("Q".to_owned());
+    let dir = Dir::new(&root);
+    ares_hub::fetch(&hub, &dir, &SOURCE, files, &STOP, &mut |_| {}).unwrap();
+    let options = names::resolve(&options).unwrap();
+    server.requests();
+    World { server, hub, root, options, block: &named.mtp }
+}
+
+impl World {
+    fn fetch(&self) -> Result<(), String> {
+        fetch(&self.hub, &self.options, &STOP).map_err(|e| e.to_string())
+    }
+
+    fn plan(&self) -> Plan {
+        plan(&self.options, Mode::Decide, &STOP).unwrap().expect("drafters")
+    }
+
+    /// What lies in the directory of the drafters, by the end of its name.
+    fn kept(&self) -> Vec<String> {
+        let names = fs::read_dir(self.root.join(DRAFTERS)).into_iter().flatten().flatten();
+        let mut names: Vec<String> =
+            names.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names.iter().map(|name| name.rsplit('-').next().unwrap().to_owned()).collect()
+    }
+
+    fn downloads(&self) -> Dir {
+        Dir::new(&self.root).below(DOWNLOADS)
+    }
+}
+
+fn choices(candidates: &[Candidate]) -> Vec<Choice> {
+    candidates.iter().map(|candidate| candidate.choice).collect()
+}
+
+const FILE: Choice = Choice::AsItIs;
+const Q4: Choice = Choice::Level(Level::Q4);
+const Q2: Choice = Choice::Level(Level::Q2);
+
+#[test]
+fn a_drafter_by_kind_is_fetched_written_in_both_levels_and_not_fetched_again() {
+    let w = world("fetched");
+    // A model by name drafts with its MTP block, which its file does not carry.
+    let said = missing(&w.options).unwrap();
+    assert!(said.contains("MTP/mtp.gguf of someone/Model-GGUF"), "{said}");
+    w.fetch().unwrap();
+    assert!(!w.server.requests().is_empty());
+    assert_eq!(w.kept(), ["q2.gguf", "q4.gguf"], "and the download is gone");
+    assert_eq!(missing(&w.options), None);
+
+    let plan = w.plan();
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    assert_eq!(choices(candidates), [Q4, Q2], "Q4 is what Q2 is held against");
+    assert!(candidates[1].bytes < candidates[0].bytes);
+    assert_eq!(wanted.kind, Kind::Mtp);
+    // The model's own loader takes both.
+    let trunk = Gguf::open(&w.options.model).unwrap();
+    let config = ares_model::qwen4exp::Config::from_gguf(&trunk).unwrap();
+    for (level, ty) in [(Level::Q4, GgmlType::Q4_0), (Level::Q2, GgmlType::Q2_0)] {
+        let file = Gguf::open(files.level(level)).unwrap();
+        let block = ares_model::qwen4exp::MtpWeights::load(&file, &config).unwrap();
+        assert_eq!((block.layer.moe.gate.ty(), block.layer.moe.down.ty()), (ty, ty));
+    }
+
+    // A second fetch and a second plan ask for nothing.
+    w.fetch().unwrap();
+    w.plan();
+    assert_eq!(w.server.requests(), Vec::<String>::new());
+
+    // Once one of them is kept it is the drafter, and the other is gone.
+    files.keep(Q2, "measured").unwrap();
+    for mode in [Mode::Decide, Mode::UseKept] {
+        let plan = plan_of(&w.options, mode);
+        assert!(plan.open.is_empty());
+        assert_eq!(plan.settled, [Drafter::File(files.level(Level::Q2))]);
+    }
+    assert!(!files.level(Level::Q4).exists() && files.level(Level::Q2).exists());
+    assert_eq!(missing(&w.options), None);
+    w.fetch().unwrap();
+    assert_eq!(w.server.requests(), Vec::<String>::new());
+}
+
+fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {
+    plan(options, mode, &STOP).unwrap().expect("drafters")
+}
+
+#[test]
+fn a_kept_file_that_is_not_the_one_is_made_again_and_chosen_again_only_for_other_encoders() {
+    let w = world("kept");
+    w.fetch().unwrap();
+    let plan = w.plan();
+    let files = &plan.open[0].1;
+    files.keep(Q4, "measured").unwrap();
+    assert_eq!(files.kept(), Some(Q4));
+    // Encoders of another build.
+    let text = fs::read_to_string(files.choice()).unwrap();
+    fs::write(files.choice(), text.replace("encoder", "encoder 9")).unwrap();
+    assert_eq!(files.kept(), None);
+    fs::write(files.choice(), &text).unwrap();
+    assert_eq!(files.kept(), Some(Q4));
+    // A file of another model, or of nothing: the same is made again, and what was chosen holds.
+    fs::write(files.level(Level::Q4), b"GGUF").unwrap();
+    assert_eq!(files.kept(), None);
+    w.server.requests();
+    assert!(missing(&w.options).is_some());
+    w.fetch().unwrap();
+    assert!(!w.server.requests().is_empty());
+    assert_eq!(files.kept(), Some(Q4));
+    assert!(!files.level(Level::Q2).exists());
+    let plan = w.plan();
+    assert_eq!((plan.settled, plan.open.len()), (vec![Drafter::File(files.level(Level::Q4))], 0));
+    // Chosen among the files of other encoders: they are made and measured again.
+    fs::write(files.choice(), text.replace("encoder", "encoder 9")).unwrap();
+    w.fetch().unwrap();
+    assert_eq!(choices(&w.plan().open[0].2), [Q4, Q2]);
+}
+
+#[test]
+fn without_the_network_the_model_is_loaded_without_the_drafter() {
+    let mut w = world("offline");
+    w.server.leave();
+    w.options.window = Some(4);
+    w.options.draft_vocabulary = Some(PathBuf::from("/vocabulary"));
+    w.options.drafters = Some(vec![Drafter::Mtp]);
+    // The vocabulary is read before a byte is asked for, and this one is not there.
+    let error = w.fetch().unwrap_err();
+    assert!(error.contains("--draft-vocab /vocabulary"), "{error}");
+    w.options.draft_vocabulary = None;
+    w.fetch().expect("a drafter that cannot be had is no failure");
+    let plan = w.plan();
+    assert!(plan.settled.is_empty() && plan.open.is_empty());
+    assert_eq!(plan.options.window, None, "it would be refused without a drafter");
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    let wanted = wanted(&w.options, &gguf).unwrap().0.remove(0);
+    let State::Missing(why) = state(&w.options, &gguf, &wanted, Mode::Decide, &STOP).unwrap()
+    else {
+        panic!("it is not there");
+    };
+    let place = w.downloads().path(&SOURCE, &w.block.file);
+    assert!(why.contains(&place.display().to_string()), "{why}");
+    assert_eq!(w.kept().len(), 1, "the directory of the downloads, with what came of them");
+
+    // Placed by hand it is taken as if it had been fetched.
+    let data = synthetic().draft_bytes_named(EXPERTS, true);
+    fs::create_dir_all(place.parent().unwrap()).unwrap();
+    fs::write(&place, data).unwrap();
+    w.fetch().unwrap();
+    assert_eq!(choices(&w.plan().open[0].2), [Q4, Q2]);
+    assert_eq!(w.plan().options.window, Some(4));
+    assert!(!place.exists());
+}
+
+#[test]
+fn a_wrong_checksum_is_no_drafter() {
+    let w = world("checksum");
+    w.server.always(Act::Flip(500));
+    w.fetch().expect("a drafter that cannot be had is no failure");
+    assert!(w.plan().settled.is_empty() && w.plan().open.is_empty());
+    assert!(!w.downloads().path(&SOURCE, &w.block.file).exists());
+    assert!(!w.downloads().part(&SOURCE, &w.block.file).exists());
+    // Another start tries again, and it may be right then.
+    assert!(missing(&w.options).is_some());
+    w.server.always(Act::Serve);
+    w.fetch().unwrap();
+    assert_eq!(w.plan().open.len(), 1);
+}
+
+#[test]
+fn a_download_that_is_no_drafter_is_none() {
+    let mut w = world("no-drafter");
+    w.options.drafters = Some(vec![Drafter::Dflash]);
+    // Named, so that the driver of the machine is not asked.
+    w.options.backend = Some(Backend::Cuda);
+    w.fetch().unwrap();
+    assert!(w.plan().settled.is_empty() && w.plan().open.is_empty());
+}
+
+#[test]
+fn too_little_disk_is_refused_before_a_byte() {
+    let w = world("space");
+    let gguf = Gguf::open(&w.options.model).unwrap();
+    // Room for the download and what is spared, and not for what is written of it.
+    let free = ares_hub::dir::SPARE + w.block.file.bytes + 1000;
+    let dir = Dir::with_free(&w.root, free);
+    let error = fetch_into(&w.hub, &dir, &w.options, &gguf, &STOP).unwrap_err().to_string();
+    assert!(error.contains("--drafters mtp: too little disk space"), "{error}");
+    assert!(error.contains("--drafters none"), "{error}");
+    assert_eq!(w.server.requests(), Vec::<String>::new());
+    let dir = Dir::with_free(&w.root, free + w.block.file.bytes);
+    fetch_into(&w.hub, &dir, &w.options, &gguf, &STOP).unwrap();
+}
+
+#[test]
+fn a_fetch_goes_on_from_where_a_stop_or_a_crash_left_it() {
+    let w = world("crash");
+    let stop = AtomicBool::new(true);
+    let error = fetch(&w.hub, &w.options, &stop).unwrap_err().to_string();
+    assert!(error.starts_with("drafter mtp: "), "the server stops, nothing is loaded: {error}");
+    assert!(missing(&w.options).is_some());
+    // Cut in the download: the part is gone on from.
+    let dir = w.downloads();
+    let single = std::slice::from_ref(&w.block.file);
+    let at_once = Pace { tries: 1, patience: std::time::Duration::ZERO, ..pace() };
+    let cut = Hub::at(&w.server.origin, at_once);
+    w.server.then([Act::Serve, Act::Status(503, Vec::new())]);
+    ares_hub::fetch(&cut, &dir, &SOURCE, single, &STOP, &mut |_| {}).unwrap_err();
+    let part = dir.part(&SOURCE, &w.block.file);
+    let have = fs::metadata(&part).unwrap().len();
+    w.server.requests();
+    // Killed while it was written smaller: the download is whole, and half a file is there.
+    ares_hub::fetch(&w.hub, &dir, &SOURCE, single, &STOP, &mut |_| {}).unwrap();
+    assert!(w.server.ranges()[0].starts_with(&format!("bytes={have}-")));
+    let drafters = w.root.join(DRAFTERS);
+    fs::write(drafters.join("x-q4.gguf.77-abc.new"), b"half").unwrap();
+    assert!(missing(&w.options).is_some());
+    w.fetch().unwrap();
+    assert_eq!(w.server.requests(), Vec::<String>::new(), "the download was whole");
+    assert_eq!(w.kept(), ["q2.gguf", "q4.gguf"]);
+}
+
+#[test]
+fn only_a_loader_with_a_hub_fetches_and_only_a_drafter_that_is_missing() {
+    let w = world("loader");
+    let preset = crate::preset::Preset {
+        id: "tiny".to_owned(),
+        aliases: Vec::new(),
+        options: crate::options::ModelOptions { load: w.options.clone(), ..Default::default() },
+        load_on_startup: false,
+        idle_unload: None,
+    };
+    let loader = DeviceLoader::fetching(w.hub.clone());
+    assert!(loader.fetches(&preset).unwrap().contains("the drafter MTP/mtp.gguf"));
+    assert_eq!(DeviceLoader::default().fetches(&preset), None);
+    loader.fetch(&preset, None).unwrap();
+    assert_eq!(loader.fetches(&preset), None);
+    assert!(!w.server.requests().is_empty());
+    let none = LoadOptions { drafters: Some(Vec::new()), ..w.options.clone() };
+    assert_eq!(missing(&none), None);
+    assert!(plan(&none, Mode::Decide, &STOP).unwrap().is_none());
+}
+
+#[test]
+fn mistakes_of_the_options_are_refused_before_a_request() {
+    let w = world("refused");
+    let refused = |change: &dyn Fn(&mut LoadOptions)| {
+        let mut options = w.options.clone();
+        change(&mut options);
+        fetch(&w.hub, &options, &STOP).unwrap_err().to_string()
+    };
+    let dflash = || Some(vec![Drafter::Dflash]);
+    let error = refused(&|o| (o.drafters, o.split) = (dflash(), Some(SplitKind::Layer)));
+    assert!(error.contains("not built for a layer split"), "{error}");
+    let error = refused(&|o| (o.drafters, o.backend) = (dflash(), Some(Backend::Vulkan)));
+    assert!(error.contains("not built on Vulkan"), "{error}");
+    let error = refused(&|o| o.window = Some(99));
+    assert!(error.contains("--window 99"), "{error}");
+    let block = w.root.join("block.gguf");
+    fs::write(&block, synthetic().draft_bytes(EXPERTS)).unwrap();
+    let error = refused(&|o| o.drafters = Some(vec![Drafter::Mtp, Drafter::File(block.clone())]));
+    assert!(error.contains("the model drafts with one"), "{error}");
+    let error = refused(&|o| {
+        o.drafters = Some(vec![Drafter::File(block.clone()), Drafter::File(block.clone())]);
+    });
+    assert!(error.contains("one MTP block and one DFlash drafter at most"), "{error}");
+    let absent = || Some(vec![Drafter::File(PathBuf::from("/nowhere.gguf"))]);
+    let error = refused(&|o| o.drafters = absent());
+    assert!(error.contains("--drafters /nowhere.gguf"), "{error}");
+    assert_eq!(w.server.requests(), Vec::<String>::new());
+}
+
+/// The options of a model file that is no model by name, with the drafters `list`.
+fn by_path(root: &Path, model: &[u8], list: Option<Vec<Drafter>>) -> LoadOptions {
+    let path = root.join("model-by-path.gguf");
+    fs::write(&path, model).unwrap();
+    let mut options = LoadOptions::new(path);
+    (options.drafters, options.models_dir) = (list, Some(root.to_owned()));
+    options
+}
+
+#[test]
+fn a_model_the_table_does_not_know_has_no_official_drafter() {
+    let root = scratch("drafters-unknown");
+    let model = synthetic();
+    for (drafter, says) in [
+        (Drafter::Mtp, "this model file carries no MTP block, and Ares knows no official one"),
+        (Drafter::Dflash, "Ares knows no official DFlash drafter of this model"),
+    ] {
+        let options = by_path(&root, &trunk(&model), Some(vec![drafter]));
+        let error = plan(&options, Mode::Decide, &STOP).unwrap_err().to_string();
+        assert!(error.contains(says), "{error}");
+        assert_eq!(missing(&options), None, "there is nothing to fetch");
+    }
+    // Named by nobody, nothing drafts.
+    let options = by_path(&root, &trunk(&model), None);
+    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
+    // What is no drafter is the load's to refuse.
+    let itself = Drafter::File(root.join("model-by-path.gguf"));
+    let options = by_path(&root, &trunk(&model), Some(vec![itself]));
+    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
+}
+
+#[test]
+fn a_block_that_is_there_is_held_against_itself() {
+    let root = scratch("drafters-there");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let named = Drafter::File(source.clone());
+    for (bytes, drafter) in [
+        (trunk(&model), named.clone()),
+        (model.bytes_with_mtp((GgmlType::Q8_0, GgmlType::Q8_0)), Drafter::Mtp),
+    ] {
+        let options = by_path(&root, &bytes, Some(vec![drafter.clone()]));
+        // Who only uses what is kept writes nothing.
+        let plan = plan_of(&options, Mode::UseKept);
+        assert_eq!((plan.settled, plan.open.len()), (vec![drafter.clone()], 0));
+        assert!(!root.join(DRAFTERS).exists());
+        let plan = plan_of(&options, Mode::Decide);
+        let [(_, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+        assert_eq!(choices(candidates), [FILE, Q2, Q4], "the smallest is tried first");
+        assert_eq!(candidates[0].drafter, drafter);
+        // A chosen file that is gone is made again, and nothing is measured for it.
+        files.keep(Q2, "it is as good").unwrap();
+        fs::remove_file(files.level(Level::Q2)).unwrap();
+        let again = plan_of(&options, Mode::Decide);
+        assert_eq!(again.settled, [Drafter::File(files.level(Level::Q2))]);
+        assert!(files.has(Level::Q2) && !files.has(Level::Q4));
+        // What is kept is what it was: the file of the operator stays in every case.
+        files.keep(FILE, "it is better").unwrap();
+        for mode in [Mode::Decide, Mode::UseKept] {
+            assert_eq!(plan_of(&options, mode).settled, [drafter.clone()]);
+        }
+        assert!(source.exists() && !files.has(Level::Q4) && !files.has(Level::Q2));
+        fs::remove_dir_all(root.join(DRAFTERS)).unwrap();
+    }
+
+    // A block in two bits is as small as it gets: nothing is written and nothing measured.
+    fs::write(&source, model.draft_bytes(Some((GgmlType::Q2_0, GgmlType::Q2_0)))).unwrap();
+    let options = by_path(&root, &trunk(&model), Some(vec![named.clone()]));
+    let plan = plan_of(&options, Mode::Decide);
+    assert_eq!((plan.settled, plan.open.len()), (vec![named.clone()], 0));
+    assert!(!root.join(DRAFTERS).exists());
+    // One in four bits has the smaller one to try.
+    fs::write(&source, model.draft_bytes(Some((GgmlType::Q4_0, GgmlType::Q4_0)))).unwrap();
+    let plan = plan_of(&options, Mode::Decide);
+    assert_eq!(choices(&plan.open[0].2), [FILE, Q2]);
+}
+
+#[test]
+fn a_directory_nothing_can_be_written_to_leaves_a_block_as_it_is() {
+    let root = scratch("drafters-read-only");
+    let model = synthetic().bytes_with_mtp((GgmlType::Q8_0, GgmlType::Q8_0));
+    let mut options = by_path(&root, &model, Some(vec![Drafter::Mtp]));
+    let file = root.join("a-file");
+    fs::write(&file, b"").unwrap();
+    options.models_dir = Some(file);
+    let plan = plan_of(&options, Mode::Decide);
+    assert_eq!((plan.settled, plan.open.len()), (vec![Drafter::Mtp], 0));
+}
+
+/// A dense model of two layers, as far as the choice of its drafters reads it: the third is its block.
+fn dense(block: bool) -> Vec<u8> {
+    let layers = 2 + u32::from(block);
+    let mut file = ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "qwen35")
+        .u32("qwen35.block_count", layers)
+        .u32("qwen35.embedding_length", 256)
+        .u32("qwen35.nextn_predict_layers", u32::from(block))
+        .tensor_f32("output_norm.weight", &[4], &[1.0; 4]);
+    if block {
+        let values: Vec<f32> =
+            (0..256 * 8).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        file = file.tensor_f32("blk.2.nextn.eh_proj.weight", &[256, 8], &values);
+    }
+    file.build()
+}
+
+#[test]
+fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_block() {
+    let root = scratch("drafters-layer");
+    let of = |block: bool, list: Option<Vec<Drafter>>, split: Option<SplitKind>| {
+        let options = LoadOptions { split, ..by_path(&root, &dense(block), list) };
+        let gguf = Gguf::open(&options.model).unwrap();
+        let (found, others) = wanted(&options, &gguf).map_err(|e| e.to_string())?;
+        Ok::<_, String>((found.len(), others))
+    };
+    let (layer, mtp) = (Some(SplitKind::Layer), || Some(vec![Drafter::Mtp]));
+    assert_eq!(of(true, None, None), Ok((1, vec![])), "the block of the file, by default");
+    assert_eq!(of(true, None, Some(SplitKind::Tensor)), Ok((1, vec![])));
+    assert_eq!(of(true, None, layer), Ok((0, vec![Drafter::Mtp])), "it is left to the load");
+    assert_eq!(of(true, mtp(), layer), Ok((0, vec![Drafter::Mtp])));
+    assert_eq!(of(false, None, layer), Ok((0, vec![])));
+    let error = of(false, mtp(), layer).unwrap_err();
+    assert!(error.contains("none is fetched for a layer split"), "{error}");
+    let options = LoadOptions { split: layer, ..by_path(&root, &dense(true), None) };
+    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none(), "the load as it was");
+}
+
+/// Loads a test scripts: what each candidate does, and what was done in which order.
+struct Scripted {
+    /// The drafts of three that are right, by candidate; `None` does not load.
+    right: Vec<Option<f64>>,
+    chains: u64,
+    /// The loads after which a stop ends the measurement.
+    stop_at: usize,
+    loads: usize,
+    done: Vec<String>,
+}
+
+impl Scripted {
+    fn new(right: &[Option<f64>]) -> Self {
+        let right = right.to_vec();
+        Self { right, chains: 600, stop_at: usize::MAX, loads: 0, done: Vec::new() }
+    }
+}
+
+impl Trial for Scripted {
+    type Loaded = Choice;
+
+    fn load(&mut self, candidate: &Candidate) -> Result<Choice, LoadError> {
+        self.loads += 1;
+        let at = [FILE, Q4, Q2].iter().position(|choice| *choice == candidate.choice).unwrap();
+        match self.right[at] {
+            Some(_) => {
+                self.done.push(format!("load {}", candidate.choice.name()));
+                Ok(candidate.choice)
+            }
+            None => Err(refuse(format!("{} is too large", candidate.choice.name()))),
+        }
+    }
+
+    fn measure(&mut self, loaded: &Choice) -> Result<Option<Measured>, LoadError> {
+        if self.loads >= self.stop_at {
+            return Ok(None);
+        }
+        let at = [FILE, Q4, Q2].iter().position(|choice| choice == loaded).unwrap();
+        let right = self.right[at].expect("it was loaded");
+        // One draft of three, right so often.
+        let accepted = (self.chains as f64 * right) as u64;
+        Ok(Some(Measured { tested: [self.chains, 0, 0], accepted: [accepted, 0, 0], texts: 8 }))
+    }
+
+    fn unload(&mut self, loaded: Choice) {
+        self.done.push(format!("unload {}", loaded.name()));
+    }
+}
+
+fn candidates(list: &[Choice]) -> Vec<Candidate> {
+    let of = |choice: &Choice| Candidate {
+        choice: *choice,
+        drafter: Drafter::File(PathBuf::from(choice.name())),
+        bytes: 1 << 20,
+    };
+    list.iter().map(of).collect()
+}
+
+/// What is kept of `list` with what each gets right (as it is, Q4, Q2), and what was done.
+fn decided(list: &[Choice], mut trial: Scripted) -> (Choice, bool, String) {
+    let candidates = candidates(list);
+    let outcome = decide(&candidates, &mut trial).unwrap();
+    let chosen = candidates[outcome.loaded_with].choice;
+    assert_eq!(outcome.loaded, chosen);
+    (chosen, outcome.undecided.is_none(), trial.done.join(", "))
+}
+
+#[test]
+fn the_smallest_that_drafts_as_well_is_kept() {
+    let there = [FILE, Q2, Q4];
+    let run = |right: &[Option<f64>]| decided(&there, Scripted::new(right));
+    let (kept, sure, done) = run(&[Some(0.80), Some(0.80), Some(0.79)]);
+    assert_eq!((kept, sure), (Q2, true));
+    assert_eq!(done, "load file, unload file, load q2", "what is kept is loaded");
+    let (kept, sure, done) = run(&[Some(0.80), Some(0.79), Some(0.70)]);
+    assert_eq!((kept, sure), (Q4, true));
+    assert_eq!(done, "load file, unload file, load q2, unload q2, load q4");
+    let (kept, sure, done) = run(&[Some(0.80), Some(0.75), Some(0.70)]);
+    assert_eq!((kept, sure), (FILE, true));
+    assert_eq!(done, "load file, unload file, load q2, unload q2, load q4, unload q4, load file");
+    // A download has no baseline but Q4.
+    let run = |right: &[Option<f64>]| decided(&[Q4, Q2], Scripted::new(right));
+    assert_eq!(run(&[None, Some(0.8), Some(0.8)]).0, Q2);
+    let (kept, sure, done) = run(&[None, Some(0.8), Some(0.7)]);
+    assert_eq!((kept, sure), (Q4, true));
+    assert_eq!(done, "load q4, unload q4, load q2, unload q2, load q4");
+}
+
+#[test]
+fn what_cannot_be_compared_is_not_decided() {
+    let there = [FILE, Q2, Q4];
+    // Too large for the cards: the largest that loads, and the next load tries again.
+    let (kept, sure, _) = decided(&there, Scripted::new(&[None, Some(0.8), Some(0.8)]));
+    assert_eq!((kept, sure), (Q4, false));
+    let (kept, sure, _) = decided(&there, Scripted::new(&[None, None, Some(0.8)]));
+    assert_eq!((kept, sure), (Q2, false));
+    let mut trial = Scripted::new(&[None, None, None]);
+    let error = decide(&candidates(&there), &mut trial).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("file is too large"), "the baseline's: {error}");
+    // A candidate that does not load, which is not expected of a smaller one.
+    let (kept, sure, done) = decided(&there, Scripted::new(&[Some(0.8), Some(0.8), None]));
+    assert_eq!((kept, sure), (FILE, false));
+    assert_eq!(done, "load file, unload file, load file");
+    // A stop ends it with what is loaded.
+    for (stop_at, loaded) in [(1, FILE), (2, Q2), (3, Q4)] {
+        let mut trial = Scripted::new(&[Some(0.8), Some(0.7), Some(0.6)]);
+        trial.stop_at = stop_at;
+        let (kept, sure, _) = decided(&there, trial);
+        assert_eq!((kept, sure), (loaded, false), "{stop_at}");
+    }
+    // A placement in which nothing drafts.
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.chains = 0;
+    let (kept, sure, done) = decided(&there, trial);
+    assert_eq!((kept, sure, done.as_str()), (FILE, false, "load file"));
+    // A text too short to say anything: what there was before, so that it is not tried again.
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.chains = 20;
+    let (kept, sure, done) = decided(&there, trial);
+    assert_eq!((kept, sure), (FILE, true));
+    assert_eq!(done, "load file");
+}
+
+#[test]
+fn another_model_makes_room_before_a_smaller_drafter_is_tried() {
+    struct Full;
+    impl Trial for Full {
+        type Loaded = ();
+
+        fn load(&mut self, _: &Candidate) -> Result<(), LoadError> {
+            Err(LoadError::NoRoom("beside the other".to_owned()))
+        }
+
+        fn measure(&mut self, (): &()) -> Result<Option<Measured>, LoadError> {
+            unreachable!("nothing was loaded")
+        }
+
+        fn unload(&mut self, (): ()) {}
+    }
+    let error = decide(&candidates(&[FILE, Q2]), &mut Full).map(|_| ()).unwrap_err();
+    assert!(matches!(error, LoadError::NoRoom(_)), "{error}");
+}
+
+#[test]
+fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
+    let root = scratch("drafters-choice");
+    let files = Files {
+        dir: root.clone(),
+        stem: "0123-mtp-abcd".to_owned(),
+        about: About { model: "0123".to_owned(), source: "abcd".to_owned() },
+    };
+    for level in Level::ALL {
+        fs::write(files.level(level), b"").unwrap();
+    }
+    let wanted = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
+    let mut trial = Scripted::new(&[Some(0.80), Some(0.8), Some(0.79)]);
+    let (_, drafter) = choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial).unwrap();
+    assert_eq!(drafter, Drafter::File(PathBuf::from("q2")));
+    let text = fs::read_to_string(files.choice()).unwrap();
+    assert!(text.starts_with("q2\nencoder 1\n"), "{text}");
+    assert!(text.contains("the drafter as it is: 0.80 drafts of three are right"), "{text}");
+    assert!(text.contains("Q2: 0.79 drafts of three are right, of 600 chains"), "{text}");
+    assert!(files.level(Level::Q2).exists() && !files.level(Level::Q4).exists());
+
+    // Nothing decided: nothing is written and nothing removed.
+    fs::remove_file(files.choice()).unwrap();
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.stop_at = 2;
+    choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial).unwrap();
+    assert!(!files.choice().exists() && files.level(Level::Q2).exists());
+}
