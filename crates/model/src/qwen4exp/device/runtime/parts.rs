@@ -276,6 +276,7 @@ impl Qwen4Exp {
             dflash_embedding,
         );
         device.picks = picks;
+        device.open_exit(cx.device)?;
         Ok(Box::new(device))
     }
 

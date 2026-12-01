@@ -44,6 +44,8 @@ pub enum WorkerLag {
     /// in a pass of up to four micro-batches (its ring of inboxes); in a longer one it waits
     /// for the device, so the pass stands still.
     Overtaken,
+    /// It stands still from this layer on.
+    Stuck(usize),
 }
 
 /// The choices of a model on its devices.

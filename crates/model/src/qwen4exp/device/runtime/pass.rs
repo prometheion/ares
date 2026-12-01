@@ -402,6 +402,7 @@ impl Flow {
                     && !picks.overtook(layer)
                     && !self.pass_paused.load(Ordering::Acquire)
             }
+            WorkerLag::Stuck(from) => layer >= from,
         } {
             self.check(started, "a test held the worker's thread back")?;
             self.pump()?;
@@ -781,7 +782,7 @@ impl Qwen4ExpDevice {
                     // The block sends its records from page-locked buffers that a step's
                     // following and its newest cells use once each: the micro-batch before
                     // has to have taken them.
-                    stream.synchronize()?;
+                    self.flow.wait_until_idle(stream, "the MTP block followed a pass's rows")?;
                     block.follow(stream, &direct, self.part.pass_residual(m - 1)?)?;
                     // A checkpoint where the micro-batch before ends: the block's state there.
                     if let Some(&(_, place)) = run.saves.iter().find(|(row, _)| *row == micro.first)
