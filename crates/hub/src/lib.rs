@@ -9,6 +9,7 @@
 pub mod client;
 pub mod dir;
 pub mod fetch;
+mod part;
 pub mod table;
 
 pub use client::Hub;

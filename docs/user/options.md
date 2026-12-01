@@ -53,20 +53,25 @@ GGUF files of the model. Files that are not in the models directory are fetched 
 - **From where.** `unsloth/Qwen3.8-27B-GGUF` and `unsloth/Qwen3.8-Flash-Next-GGUF` on Hugging Face, at
   the revision this version of Ares names, over TLS with the certificate verified. Each file must
   have the size and the sha256 of Ares's table before it gets its name; a download with another one
-  is deleted. The requests carry a generic user agent and nothing else: no token, no name, no
-  version. Nothing else is ever fetched by itself, and nothing is sent.
+  is deleted after a second try. The requests carry a generic user agent and nothing else: no token,
+  no name, no version. Nothing else is ever fetched by itself, and nothing is sent.
 - **Which quant.** `--quant`, or else the one Ares recommends: the planner of the loader is asked
   about every quant, and the log says why this one. [models.md](models.md#models-by-name) has the rule.
   The choice is kept (`recommended` beside the files), so a later start fetches nothing new; delete that
   file to have it chosen again.
 - **How it goes.** The log says what is fetched, from where, how large, where it goes and the model's
   licence, then a line every 10 seconds. With `ares --model` the server answers when the model is
-  there; in a preset file the other models are served meanwhile, and a request for this one waits. A
-  stop, a crash or a cut connection keeps what came (a `.part` file), and the next start goes on from
-  there. The free space is checked first: too little is refused with the numbers.
-- **Without the network** the load fails and names the file and where to place it by hand. A file
-  placed there is checked once (its bytes are read) and then used like a fetched one; one that is not
-  the table's file is refused and left alone.
+  there; in a preset file the other models are served meanwhile, and a request for this one waits. The
+  free space is checked first: too little is refused with the numbers.
+- **Interrupted.** Once a byte is there, an outage is waited out: it tries again after 1 s up to every
+  60 s, and gives up after 30 minutes without a new byte. A stop, giving up, a kill or a loss of power keeps
+  what came (a `.part` file; after a kill or a loss of power all but the last 256 MiB or 30 s of it, since the
+  rest may not have reached the drive), and the same command goes on from there: `continuing at 7.20 GiB of
+  13.4 GiB`. A file of a split model that is done is never fetched again. A file that arrives with a wrong
+  sha256 is fetched once more from the start by itself.
+- **Without the network** (and nothing there yet) the load fails within seconds and names the file and
+  where to place it by hand. A file placed there is checked once (its bytes are read) and then used
+  like a fetched one; one that is not the table's file is refused and left alone.
 - **Afterwards** it is a normal file: the next load reads none of it to check it, and makes no request.
 
 ```sh

@@ -92,6 +92,15 @@ fn files(
         named.licence.name,
         named.licence.link,
     );
+    if let Some(have) = dir.begun(named, quant) {
+        tracing::info!(
+            "{} {}: continuing at {} of {}",
+            named.title,
+            quant.name,
+            Bytes(have),
+            Bytes(quant.bytes())
+        );
+    }
     let mut said = Instant::now();
     ares_hub::fetch(hub, dir, &named.source, quant.files, stop, &mut |progress| {
         if matches!(progress, Progress::Goes { .. }) {
@@ -124,10 +133,14 @@ fn log(progress: Progress<'_>) {
             tracing::info!("fetching {url} ({}) to {}", Bytes(bytes), path.display());
         }
         Progress::Begins { url, path, bytes, have } => tracing::info!(
-            "fetching {url} to {}: going on at {} of {}",
+            "fetching {url} to {}: continuing at {} of {}",
             path.display(),
             Bytes(have),
             Bytes(bytes)
+        ),
+        Progress::Again { url, found } => tracing::warn!(
+            "{url} arrived with the sha256 {found}, which is not the table's: it is fetched once more \
+             from the start"
         ),
         Progress::Goes { path, bytes, have, fetched, time } => {
             let rate = fetched as f64 / time.as_secs_f64().max(1e-3);
@@ -142,15 +155,27 @@ fn log(progress: Progress<'_>) {
                 minutes(left as u64)
             );
         }
-        Progress::Waits { url, why, wait } => tracing::warn!(
-            "{url}: {why}; trying again in {:.0} s from where it stopped",
-            wait.as_secs_f64().ceil()
+        Progress::Waits { url, why, wait, left: None } => {
+            tracing::warn!("{url}: {why}; trying again in {:.0} s", wait.as_secs_f64().ceil())
+        }
+        Progress::Waits { url, why, wait, left: Some(left) } => tracing::warn!(
+            "{url}: {why}; trying again in {:.0} s from where it stopped, and for {} without a new \
+             byte before it gives up",
+            wait.as_secs_f64().ceil(),
+            minutes(left.as_secs())
         ),
         Progress::Done { path, fetched, time } => tracing::info!(
             "{}: fetched {} in {}, its sha256 is the table's",
             name(path),
             Bytes(fetched),
             minutes(time.as_secs())
+        ),
+        Progress::Kept { path, have, bytes } => tracing::warn!(
+            "the download ended before all of it was there: {} of {} are kept ({}), and the same \
+             command, or the next request for the model, goes on from there",
+            Bytes(have),
+            Bytes(bytes),
+            path.display()
         ),
     }
 }
@@ -347,7 +372,7 @@ mod tests {
     #[test]
     fn a_wrong_checksum_is_the_reason_and_nothing_can_be_loaded() {
         let w = world("checksum");
-        w.server.then([Act::Serve, Act::Flip(1500)]);
+        w.server.always(Act::Flip(500));
         let error = w.fetch().unwrap_err();
         assert!(error.contains("nothing of it is used"), "{error}");
         assert!(names::resolve(&w.options).is_err());
@@ -361,7 +386,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         stop.store(true, Ordering::Release);
         let error = fetch(&w.hub, &w.options, &machine, &stop).unwrap_err().to_string();
-        assert!(error.contains("the next start goes on from it"), "{error}");
+        assert!(error.contains("the same command goes on from what came of it"), "{error}");
     }
 
     #[test]

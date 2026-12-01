@@ -8,6 +8,7 @@
 //! a host the rule allows.
 
 use std::io::{self, Read};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
 use ureq::http::{HeaderMap, Uri};
@@ -29,8 +30,16 @@ pub struct Pace {
     pub body: Duration,
     /// Before the second try after a failure; it doubles from try to try.
     pub wait: Duration,
-    /// The longest wait a server may ask for (`retry-after`).
+    /// The longest wait between two tries, also one a server asks for (`retry-after`).
     pub longest_wait: Duration,
+    /// How many tries in a row a download may fail of which nothing is there yet: the network or
+    /// the host may not be there at all, and whoever waits should know soon.
+    pub tries: u32,
+    /// How long a download of which something is there goes on trying without a single new byte.
+    pub patience: Duration,
+    /// The part is synced when so much came since it was synced last, or so much time went by.
+    pub sync_bytes: u64,
+    pub sync_time: Duration,
     /// The first range of a download. The ranges after it are what the rate so far fills in
     /// `range_time`, between `least` and `most`.
     pub first: u64,
@@ -47,6 +56,10 @@ impl Default for Pace {
             body: Duration::from_secs(300),
             wait: Duration::from_secs(1),
             longest_wait: Duration::from_secs(60),
+            tries: 5,
+            patience: Duration::from_secs(30 * 60),
+            sync_bytes: 256 << 20,
+            sync_time: Duration::from_secs(30),
             first: 64 << 20,
             least: 16 << 20,
             most: 4 << 30,
@@ -112,6 +125,22 @@ pub(crate) enum Refused {
     AnotherFile(String),
 }
 
+/// What happens to a request, in this order: the answer begins, its bytes come, it ends. Or it is
+/// refused. The channel closes behind the last one.
+pub(crate) enum Event {
+    /// The offsets of the first byte that comes and behind the last one.
+    Begins {
+        from: u64,
+        end: u64,
+    },
+    Bytes(Vec<u8>),
+    /// The body ended, whole or early.
+    Ends,
+    /// The connection broke while the body came.
+    Breaks(String),
+    Refused(Refused),
+}
+
 /// The body of an answer.
 pub(crate) struct Answer {
     pub body: Box<dyn Read + Send>,
@@ -172,6 +201,46 @@ impl Hub {
     /// The address of a file: the one place every request begins at.
     pub fn url(&self, source: &Source, file: &File) -> String {
         format!("{}/{}/resolve/{}/{}", self.base, source.repository, source.revision, file.path)
+    }
+
+    /// Asks for the bytes `from..to` of a file, on a thread of its own: whoever waits for what comes
+    /// can stop waiting at once, however long the network hangs. Nobody listening ends the thread
+    /// with its next event.
+    pub(crate) fn ask(&self, source: &Source, file: &File, from: u64, to: u64) -> Receiver<Event> {
+        let (say, events) = sync_channel(4);
+        let (hub, source) = (self.clone(), *source);
+        let file = File { path: file.path, bytes: file.bytes, sha256: file.sha256 };
+        let failed = say.clone();
+        let work = move || {
+            let mut answer = match hub.range(&source, &file, from, to) {
+                Ok(answer) => answer,
+                Err(refused) => {
+                    let _ = say.send(Event::Refused(refused));
+                    return;
+                }
+            };
+            if say.send(Event::Begins { from: answer.from, end: answer.end }).is_err() {
+                return;
+            }
+            let mut block = vec![0u8; 256 << 10];
+            loop {
+                let event = match answer.body.read(&mut block) {
+                    Ok(0) => Event::Ends,
+                    Ok(n) => Event::Bytes(block[..n].to_vec()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => Event::Breaks(error.to_string()),
+                };
+                let last = !matches!(event, Event::Bytes(_));
+                if say.send(event).is_err() || last {
+                    return;
+                }
+            }
+        };
+        if let Err(error) = std::thread::Builder::new().name("ares-fetch".into()).spawn(work) {
+            let why = format!("no thread for the request: {error}");
+            let _ = failed.send(Event::Refused(Refused::Passing { why, after: None }));
+        }
+        events
     }
 
     /// Asks for the bytes `from..to` of a file.

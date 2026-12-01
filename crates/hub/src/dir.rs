@@ -5,7 +5,8 @@
 //! `<file>.sha256`: the sha256 of the file's bytes, its size and its time of change. A file whose
 //! marker says the table's sha256 and the file's own size and time is used without being read. A
 //! file without such a marker (put there by hand, or changed) is hashed once. A download is
-//! `<file>.<12 digits of its sha256>.part` until all of it was checked.
+//! `<file>.<12 digits of its sha256>.part` until all of it was checked, with the length that is known to
+//! be on the drive in `<part>.synced`.
 
 use std::fs::{self, File as DiskFile, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -122,6 +123,26 @@ impl Dir {
     /// Where its download is until all of it was checked.
     pub fn part(&self, source: &Source, file: &File) -> PathBuf {
         beside(&self.path(source, file), &format!("{}.part", file.short()))
+    }
+
+    /// The bytes of a file that a fetch would not ask for again: all of a file that is there, or what
+    /// its part goes on from.
+    pub fn there(&self, source: &Source, file: &File) -> u64 {
+        if fs::metadata(self.path(source, file)).is_ok_and(|found| found.len() == file.bytes) {
+            return file.bytes;
+        }
+        let part = self.part(source, file);
+        match fs::metadata(&part) {
+            Ok(found) => found.len().min(synced_length(&part)).min(file.bytes),
+            Err(_) => 0,
+        }
+    }
+
+    /// The bytes of a quant whose download was begun and is not done, files of it that are whole
+    /// counted; `None` where nothing of it is there, and where all of it is.
+    pub fn begun(&self, model: &Named, quant: &Quant) -> Option<u64> {
+        let there = quant.files.iter().map(|file| self.there(&model.source, file)).sum();
+        (there > 0 && there < quant.bytes()).then_some(there)
     }
 
     fn marker(&self, source: &Source, file: &File) -> PathBuf {
@@ -250,17 +271,32 @@ fn quant_of(model: &Named, name: &str) -> Option<&'static Quant> {
     model.quants.iter().find(|quant| quant.name == name)
 }
 
+/// The file beside a part that says how much of it is on the drive.
+pub(crate) fn synced(part: &Path) -> PathBuf {
+    beside(part, "synced")
+}
+
+/// How much of a part is known to be on the drive: nothing, where nothing says so.
+pub(crate) fn synced_length(part: &Path) -> u64 {
+    let text = fs::read_to_string(synced(part)).unwrap_or_default();
+    text.trim().parse().unwrap_or(0)
+}
+
 /// Writes a small file under a name of its own and gives it its name when it is whole.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let new = beside(path, &format!("{}.new", std::process::id()));
+    write_through(&beside(path, &format!("{}.new", std::process::id())), path, bytes)
+}
+
+/// [`write_whole`] with the name it has until then.
+pub(crate) fn write_through(new: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = (|| {
-        let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&new)?;
+        let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(new)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&new, path)
+        fs::rename(new, path)
     })();
     if written.is_err() {
-        let _ = fs::remove_file(&new);
+        let _ = fs::remove_file(new);
     }
     written
 }

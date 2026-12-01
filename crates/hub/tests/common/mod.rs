@@ -6,11 +6,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ares_hub::client::Pace;
-use ares_hub::{File, Source};
+use ares_hub::{Dir, File, Source};
 use sha2::{Digest, Sha256};
 
 /// What becomes of one request.
@@ -28,6 +29,8 @@ pub enum Act {
     Redirect(String, Vec<(String, String)>),
     /// The whole file, as a server without ranges sends it.
     Whole,
+    /// The same, which ends after this many bytes.
+    WholeCut(usize),
     /// Nothing for this long, then the end of the connection.
     Hang(Duration),
     /// The file's bytes, this many at a time with a pause.
@@ -46,6 +49,8 @@ struct Inner {
 pub struct Server {
     pub origin: String,
     inner: Arc<Mutex<Inner>>,
+    /// Nobody listens on the port when it is set.
+    gone: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -53,14 +58,39 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let inner = Arc::new(Mutex::new(Inner::default()));
-        let shared = inner.clone();
+        let server = Self { origin, inner, gone: Arc::default() };
+        server.listen(listener);
+        server
+    }
+
+    fn listen(&self, listener: TcpListener) {
+        let (shared, gone) = (self.inner.clone(), self.gone.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if gone.load(Ordering::Acquire) {
+                    drop(listener);
+                    gone.store(false, Ordering::Release);
+                    return;
+                }
                 let shared = shared.clone();
                 std::thread::spawn(move || while serve(&stream, &shared) {});
             }
         });
-        Self { origin, inner }
+    }
+
+    /// Nobody listens on the port any more.
+    pub fn leave(&self) {
+        self.gone.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.origin.trim_start_matches("http://"));
+        while self.gone.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The server listens again, on the same port.
+    pub fn back(&self) {
+        let address = self.origin.trim_start_matches("http://");
+        self.listen(TcpListener::bind(address).unwrap());
     }
 
     /// Gives the server the bytes of a file of a repository.
@@ -146,6 +176,7 @@ fn serve(stream: &TcpStream, shared: &Mutex<Inner>) -> bool {
     if let Act::Flip(at) = act {
         bytes[at] ^= 1;
     }
+    let whole = matches!(act, Act::Whole | Act::WholeCut(_));
     let range = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         let range = name.eq_ignore_ascii_case("range").then(|| value.trim())?;
@@ -153,10 +184,10 @@ fn serve(stream: &TcpStream, shared: &Mutex<Inner>) -> bool {
         Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
     });
     let (head, body) = match range {
-        Some((from, _)) if !matches!(act, Act::Whole) && from >= bytes.len() => {
+        Some((from, _)) if !whole && from >= bytes.len() => {
             return plain(416, &[]);
         }
-        Some((from, to)) if !matches!(act, Act::Whole) => {
+        Some((from, to)) if !whole => {
             let to = to.min(bytes.len() - 1);
             let head = format!(
                 "HTTP/1.1 206 X\r\ncontent-range: bytes {from}-{to}/{}\r\ncontent-length: \
@@ -175,7 +206,7 @@ fn serve(stream: &TcpStream, shared: &Mutex<Inner>) -> bool {
         return false;
     }
     match act {
-        Act::Cut(n) => {
+        Act::Cut(n) | Act::WholeCut(n) => {
             let _ = out.write_all(&body[..n.min(body.len())]);
             let _ = stream.shutdown(std::net::Shutdown::Both);
             false
@@ -201,6 +232,10 @@ pub fn pace() -> Pace {
         body: Duration::from_secs(10),
         wait: Duration::from_millis(2),
         longest_wait: Duration::from_millis(20),
+        tries: 5,
+        patience: Duration::from_millis(400),
+        sync_bytes: 1 << 20,
+        sync_time: Duration::from_secs(60),
         first: 1000,
         least: 1000,
         most: 1000,
@@ -216,6 +251,17 @@ pub fn file(path: &str, bytes: usize, seed: u8) -> (File, Vec<u8>) {
     let sha256: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
     let path: &'static str = path.to_owned().leak();
     (File { path, bytes: bytes as u64, sha256: sha256.leak() }, data)
+}
+
+/// Leaves `bytes` as the part of a file in `dir`, of which `synced` are known to be on the drive.
+pub fn leave_part(dir: &Dir, file: &File, bytes: &[u8], synced: usize) -> std::path::PathBuf {
+    let part = dir.part(&SOURCE, file);
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, bytes).unwrap();
+    let mut side = part.clone().into_os_string();
+    side.push(".synced");
+    std::fs::write(side, format!("{synced}\n")).unwrap();
+    part
 }
 
 /// A directory of the test, empty.
