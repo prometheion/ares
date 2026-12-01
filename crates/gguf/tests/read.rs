@@ -262,8 +262,7 @@ fn planned(gguf: &Gguf) -> Vec<Planned> {
 
 /// The metadata of `gguf`, each value as its file has it.
 fn same_metadata(gguf: &Gguf) -> GgufBuilder {
-    gguf.raw_metadata()
-        .fold(GgufBuilder::new(), |meta, (key, ty, bytes)| meta.raw(key, ty, bytes))
+    gguf.raw_metadata().fold(GgufBuilder::new(), |meta, (key, ty, bytes)| meta.raw(key, ty, bytes))
 }
 
 fn names(dir: &TempDir) -> Vec<String> {

@@ -357,10 +357,8 @@ pub(crate) fn q2_k(src: &[f32], dst: &mut [u8]) {
         for half in 0..2 {
             let codes = &codes[128 * half..128 * half + 128];
             for l in 0..32 {
-                y[16 + 32 * half + l] = codes[l]
-                    | (codes[l + 32] << 2)
-                    | (codes[l + 64] << 4)
-                    | (codes[l + 96] << 6);
+                y[16 + 32 * half + l] =
+                    codes[l] | (codes[l + 32] << 2) | (codes[l + 64] << 4) | (codes[l + 96] << 6);
             }
         }
     });
