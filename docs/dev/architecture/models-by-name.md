@@ -57,7 +57,7 @@ has the file is an error by name, not a failed checksum 80 GB later.
 - A file is **ready** when its marker names the table's sha256 and the file's own size and time of change:
   then nothing of it is read. Without a marker (placed by hand, changed, a crash between the rename and
   the marker) it is hashed once, and is refused by name if it is another file. It is never overwritten
-  or deleted.
+  or deleted, also where it got its name while the download of it ran.
 - A **download** goes to the part, whose name carries the sha256, and gets the file's name by `rename` after the
   sha256 of all of it was compared and it was synced. A wrong sum empties the part and fetches the file
   from the start once more; a second one deletes the part and is the error. A part of another sha256 (the

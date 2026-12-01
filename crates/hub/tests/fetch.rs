@@ -733,6 +733,43 @@ fn a_file_by_hand_is_checked_once_and_a_wrong_one_is_left() {
     assert_eq!(server.requests(), Vec::<String>::new());
 }
 
+/// Someone places a file under the name while its download runs: the error of an outage says where.
+#[test]
+fn a_file_placed_by_hand_while_its_download_runs_is_checked_and_not_replaced() {
+    for wrong in [false, true] {
+        let server = Server::start();
+        let dir = Dir::new(scratch(if wrong { "placed-wrong" } else { "placed" }));
+        let (file, data) = file("model.gguf", 5000, 24);
+        server.add(&SOURCE, &file, &data);
+        let path = dir.path(&SOURCE, &file);
+        let mut placed = data.clone();
+        placed[7] ^= u8::from(wrong);
+        let hub = Hub::at(&server.origin, pace());
+        let never = AtomicBool::new(false);
+        let ended = fetch(&hub, &dir, &SOURCE, &[copy(&file)], &never, &mut |progress| {
+            if matches!(progress, Progress::Goes { .. }) {
+                std::fs::write(&path, &placed).unwrap();
+            }
+        });
+        assert!(std::fs::read(&path).unwrap() == placed, "it is not Ares's to replace");
+        if wrong {
+            let error = ended.unwrap_err();
+            assert!(matches!(error, FetchError::NotTheFile { .. }), "{error}");
+            assert_ne!(dir.kept(&SOURCE, &file), Kept::Ready);
+            // What came stays: once the other file is moved away, nothing is fetched again.
+            assert!(!server.requests().is_empty());
+            std::fs::remove_file(&path).unwrap();
+            get(&server, &dir, &[copy(&file)]).unwrap();
+            assert_eq!(server.requests(), Vec::<String>::new());
+            assert!(std::fs::read(&path).unwrap() == data);
+        } else {
+            ended.unwrap();
+        }
+        assert_eq!(dir.kept(&SOURCE, &file), Kept::Ready);
+        assert_eq!(names_in(&dir), ["model.gguf", "model.gguf.sha256"]);
+    }
+}
+
 #[test]
 fn a_crash_between_the_name_and_the_marker_heals() {
     let server = Server::start();

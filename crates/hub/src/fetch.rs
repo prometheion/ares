@@ -306,6 +306,23 @@ fn download(
         part.empty()?;
         say(Progress::Again { url: &url, found: &found });
     }
+    // A file that got the name while this came, placed by hand: it is checked as any other, and
+    // never replaced.
+    let taken = match dir.kept(source, file) {
+        Kept::Missing => false,
+        Kept::Ready => true,
+        Kept::Unchecked => {
+            if let Err(error) = check(dir, source, file, stop, say) {
+                part.keep();
+                return Err(error);
+            }
+            true
+        }
+    };
+    if taken {
+        part.remove()?;
+        return Ok(());
+    }
     part.name(dir, source, file)?;
     say(Progress::Done { path: &path, fetched: download.fetched, time: begun.elapsed() });
     Ok(())
