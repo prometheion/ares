@@ -5,14 +5,15 @@
 //! `qwen35` (dense) and `qwen4exp` (a mixture of experts) exist so far, with
 //! `qwen3vl`, the image tower and merger that both read images through, and
 //! `dflash`, the drafter both can draft with; `reference` holds what their
-//! CPU references share. `chat` is the way from a
-//! request's prompt to a model's tokens; the blocks (`blocks/`) are the parts
-//! of a step every model is built from, and `files` is what every model reads
-//! from its GGUF files the same way.
+//! CPU references share. `chat` is the way from a request's prompt to a model's
+//! tokens; `drafters` writes a drafter smaller; the blocks (`blocks/`) are the
+//! parts of a step every model is built from, and `files` is what every model
+//! reads from its GGUF files the same way.
 
 mod blocks;
 pub mod chat;
 pub mod dflash;
+pub mod drafters;
 pub mod files;
 pub mod qwen35;
 pub mod qwen3vl;

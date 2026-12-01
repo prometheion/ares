@@ -18,8 +18,8 @@ pub enum Error {
     },
     /// A file given as the MTP block that is none.
     #[error(
-        "the file is no MTP block of a qwen35 model: its architecture is '{found}', not \
-         'qwen35-mtp'"
+        "the file is no MTP block of a qwen35 model: its architecture is '{found}', and an MTP \
+         block is a file of 'qwen35-mtp', or of 'qwen35' that holds the block alone"
     )]
     NotAnMtpFile {
         /// The architecture the file names.
