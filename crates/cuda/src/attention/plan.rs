@@ -764,7 +764,7 @@ impl Planner {
         // The tiles of the prompt kernel (more vectors than the decode shapes hold) get the
         // same number of pieces each: the one that runs them in the fewest, fullest waves of
         // blocks, within the budget.
-        let (mut prompt_tiles, mut prompt_cells) = (0u32, 0u64);
+        let (mut prompt_tiles, mut prompt_cells, mut longest) = (0u32, 0u64, 0u64);
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
             let per = rows_per_tile(d.n_rows, g);
@@ -773,7 +773,9 @@ impl Planner {
                 let n = per.min(d.n_rows - r);
                 if n * g > AttnShape::Decode48.max_vecs() {
                     prompt_tiles += 1;
-                    prompt_cells += u64::from(d.pos0 + r + n - from);
+                    let cells = u64::from(d.pos0 + r + n - from);
+                    prompt_cells += cells;
+                    longest = longest.max(cells);
                 }
                 r += n;
             }
@@ -793,6 +795,7 @@ impl Planner {
             PromptTiles {
                 tiles: prompt_tiles,
                 cells: prompt_cells,
+                longest,
                 heads: h,
                 blocks: self.cfg.prompt_blocks,
             },
@@ -1019,12 +1022,13 @@ pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
 /// choice.
 pub const PROMPT_WAVES: u32 = 7;
 
-/// The tiles of the prompt kernel in a step: how many, their cells in all, the KV heads each
-/// is read for, and the blocks of the kernel that run at once.
+/// The tiles of the prompt kernel in a step: how many, their cells in all and those of the
+/// longest, the KV heads each is read for, and the blocks of the kernel that run at once.
 #[derive(Clone, Copy)]
 struct PromptTiles {
     tiles: u32,
     cells: u64,
+    longest: u64,
     heads: u32,
     blocks: u32,
 }
@@ -1045,7 +1049,10 @@ impl PromptTiles {
 /// within their share of the prompt budget, `most` pieces, the one of the fewest pieces that
 /// costs at most one part in [`PIECE_MARGIN`] more than the cheapest takes its place if it is
 /// clearly cheaper: by one part in [`PIECE_MARGIN`] if it has more pieces, by one in
-/// [`FEWER_PIECES_MARGIN`] if it has fewer.
+/// [`FEWER_PIECES_MARGIN`] if it has fewer. It never has fewer where the longest tile has more
+/// than half as many cells again as the mean (a wide step after a short history): the cost takes
+/// the tiles for alike, but the few blocks of such a cut wait for the longest (measured up to 10 %
+/// slower than the budget's cut).
 fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u32 {
     if step.tiles == 0 {
         return 1;
@@ -1057,6 +1064,9 @@ fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u3
     let fewest = (1..=most)
         .find(|&p| step.cost(p, overhead) <= cheapest + cheapest / PIECE_MARGIN)
         .unwrap_or(1);
+    if fewest < first && 2 * step.longest * u64::from(step.tiles) > 3 * step.cells {
+        return first;
+    }
     let margin = if fewest < first { FEWER_PIECES_MARGIN } else { PIECE_MARGIN };
     let cheaper = step.cost(fewest, overhead) * margin <= step.cost(first, overhead) * (margin - 1);
     if cheaper { fewest } else { first }
@@ -1337,7 +1347,13 @@ mod tests {
     /// the end of 32 768 cells, where more pieces are 5 % cheaper or more, they take 4.
     #[test]
     fn fewer_pieces_than_the_budget_must_be_clearly_cheaper() {
-        let step = |cells: u64| PromptTiles { tiles: 13, cells: 13 * cells, heads: 4, blocks: 46 };
+        let step = |cells: u64| PromptTiles {
+            tiles: 13,
+            cells: 13 * cells,
+            longest: cells,
+            heads: 4,
+            blocks: 46,
+        };
         assert_eq!(prompt_pieces(step(652), 2, 6, PIECE_OVERHEAD_CELLS), 2);
         assert_eq!(prompt_pieces(step(32_908), 2, 6, PIECE_OVERHEAD_CELLS), 4);
         // A tenth cheaper is enough: at 340 cells a tile one piece takes the budget's 2's place.
@@ -1345,6 +1361,10 @@ mod tests {
         let (one, two) = (short.cost(1, PIECE_OVERHEAD_CELLS), short.cost(2, PIECE_OVERHEAD_CELLS));
         assert!(one * 10 <= two * 9);
         assert_eq!(prompt_pieces(short, 3, 3, PIECE_OVERHEAD_CELLS), 1);
+        // But not where the longest tile is far from the mean.
+        let wide = |longest: u64| PromptTiles { longest, ..short };
+        assert_eq!(prompt_pieces(wide(510), 3, 3, PIECE_OVERHEAD_CELLS), 1);
+        assert_eq!(prompt_pieces(wide(511), 3, 3, PIECE_OVERHEAD_CELLS), 2);
     }
 
     #[test]
