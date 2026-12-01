@@ -141,6 +141,9 @@ impl std::fmt::Debug for Work<'_> {
     }
 }
 
+/// Which tensors of a file are the drafter's.
+type Holds = Box<dyn Fn(&str) -> bool>;
+
 impl<'g> Full<'g> {
     /// The drafter that `gguf` holds: the block among the tensors of a model file, or a file of a
     /// drafter alone.
@@ -151,7 +154,7 @@ impl<'g> Full<'g> {
     /// The MTP block that `gguf` holds.
     pub fn mtp(gguf: &'g Gguf) -> Option<Self> {
         let meta = GgufBuilder::new();
-        let (meta, experts, holds): (_, _, Box<dyn Fn(&str) -> bool>) = match gguf.architecture()? {
+        let (meta, experts, holds): (_, _, Holds) = match gguf.architecture()? {
             qwen35::config::ARCHITECTURE | qwen35::MTP_ARCHITECTURE => {
                 let (layer, width) = qwen35::weights::mtp_layer(gguf)?;
                 let arch = qwen35::MTP_ARCHITECTURE;

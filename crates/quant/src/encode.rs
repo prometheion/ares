@@ -306,7 +306,7 @@ pub(crate) fn q4_k(src: &[f32], dst: &mut [u8]) {
             }
             let dm = f16_to_f32(dmin) * f32::from(lm[j]);
             for i in 32 * j..32 * j + 32 {
-                codes[i] = nearest_int((x[i] + dm) / d).min(15).max(0) as u8;
+                codes[i] = nearest_int((x[i] + dm) / d).clamp(0, 15) as u8;
             }
         }
         for pair in 0..4 {
@@ -344,14 +344,14 @@ pub(crate) fn q2_k(src: &[f32], dst: &mut [u8]) {
         let (d, dmin) = (of(max_scale), of(max_min));
         y[80..82].copy_from_slice(&d.to_le_bytes());
         y[82..84].copy_from_slice(&dmin.to_le_bytes());
-        for j in 0..16 {
-            let d = f16_to_f32(d) * f32::from(y[j] & 0x0f);
+        for (j, packed) in y[..16].iter().enumerate() {
+            let d = f16_to_f32(d) * f32::from(packed & 0x0f);
             if d == 0.0 {
                 continue;
             }
-            let dm = f16_to_f32(dmin) * f32::from(y[j] >> 4);
+            let dm = f16_to_f32(dmin) * f32::from(packed >> 4);
             for i in 16 * j..16 * j + 16 {
-                codes[i] = nearest_int((x[i] + dm) / d).min(3).max(0) as u8;
+                codes[i] = nearest_int((x[i] + dm) / d).clamp(0, 3) as u8;
             }
         }
         for half in 0..2 {
