@@ -28,9 +28,9 @@
 //!
 //! [`Misses::advance`] never waits. The caller serves the store and calls it again.
 
-use std::time::{Duration, Instant};
-
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ares_runtime::expert_store::{WideCpu, WidePick};
 
@@ -114,15 +114,57 @@ enum Stage {
 /// rounds of its experts: a header of 16 bytes, then the ids of every row's picks in the order
 /// of the rows, then their weights (the form the router's board has them in), which a worker
 /// that does not route takes for its own rounds.
+///
+/// One buffer serves every layer, and with both devices on every layer both threads read it: a
+/// layer's picks stay in it until both parts are done with the layer. The mixer's thread goes on
+/// without the worker's and may have enqueued the next layer's copies before the worker's has
+/// looked ([`Enqueued`]), but the mixer's device runs those copies behind the routers of the next
+/// layer, and every micro-batch there takes the worker's output of the layer first, which the
+/// worker sends when it is done with the layer's picks.
 pub(super) struct SpanPicks {
     host: PinnedBuffer,
     /// The bytes the picks of the running pass take, at most those of the buffer.
-    len: std::sync::atomic::AtomicUsize,
+    len: AtomicUsize,
     copied: Event,
-    /// The layer whose copies `copied` was last recorded behind, plus one (0: none yet): a
-    /// worker's thread reads the picks the mixer's thread copies, and must not take the
-    /// event of the layer before for its layer's.
-    layer: std::sync::atomic::AtomicUsize,
+    enqueued: Enqueued,
+}
+
+/// How far the copies of a pass's picks to the host are: the last layer whose copies the mixer's
+/// thread has enqueued (and recorded the one event behind), plus one (0: none of the pass's yet).
+///
+/// The mixer's thread counts it up and both threads ask it. The worker's asks whenever it gets
+/// there: once it was later than the mixer's next layer, and waited for ever for a count it had
+/// missed (#135).
+#[derive(Debug, Default)]
+struct Enqueued(AtomicUsize);
+
+impl Enqueued {
+    /// A pass begins: none of its layers' copies are enqueued.
+    fn reset(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    /// The copies of layer `layer`'s picks are enqueued and the event is recorded behind them.
+    fn mark(&self, layer: usize) {
+        self.0.store(layer + 1, Ordering::Release);
+    }
+
+    /// Whether the picks of layer `layer` have reached the host; `copied` says whether the event
+    /// has passed. A count beyond the layer says so without it: the mixer's thread enqueues the
+    /// copies of the next layer only once it has seen this one's arrive, and the event is the
+    /// next layer's from then on. (Where the event is recorded anew between the count and the
+    /// look at it, it has not passed, and the next look finds the count beyond the layer.)
+    fn arrived<E>(
+        &self,
+        layer: usize,
+        copied: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        match self.0.load(Ordering::Acquire).cmp(&(layer + 1)) {
+            std::cmp::Ordering::Less => Ok(false),
+            std::cmp::Ordering::Equal => copied(),
+            std::cmp::Ordering::Greater => Ok(true),
+        }
+    }
 }
 
 impl SpanPicks {
@@ -137,12 +179,7 @@ impl SpanPicks {
         let len = Self::bytes(rows, top_k);
         let host = PinnedBuffer::new(device, len)?;
         let copied = Event::new(device)?;
-        Ok(Self {
-            host,
-            len: std::sync::atomic::AtomicUsize::new(len),
-            copied,
-            layer: std::sync::atomic::AtomicUsize::new(0),
-        })
+        Ok(Self { host, len: AtomicUsize::new(len), copied, enqueued: Enqueued::default() })
     }
 
     /// Whether `rows` rows of `top_k` picks fit.
@@ -158,31 +195,30 @@ impl SpanPicks {
     /// The copies of layer `layer`'s picks are enqueued behind the event (after
     /// [`SpanPicks::target`]'s copies were).
     pub(super) fn mark(&self, layer: usize) {
-        self.layer.store(layer + 1, std::sync::atomic::Ordering::Release);
+        self.enqueued.mark(layer);
     }
 
     /// A new pass of `rows` rows of `top_k` picks begins (they fit: [`SpanPicks::holds`]):
     /// no layer's copies are enqueued yet.
     pub(super) fn reset(&self, rows: u32, top_k: u32) {
         let len = Self::bytes(rows, top_k).min(self.host.len());
-        self.len.store(len, std::sync::atomic::Ordering::Release);
-        self.layer.store(0, std::sync::atomic::Ordering::Release);
+        self.len.store(len, Ordering::Release);
+        self.enqueued.reset();
+    }
+
+    /// Whether the copies of a layer after `layer` are enqueued.
+    pub(super) fn overtook(&self, layer: usize) -> bool {
+        self.enqueued.0.load(Ordering::Acquire) > layer + 1
     }
 
     fn arrived(&self, layer: usize) -> Result<bool, Error> {
-        Ok(self.layer.load(std::sync::atomic::Ordering::Acquire) == layer + 1
-            && self.copied.is_done()?)
+        self.enqueued.arrived(layer, || Ok(self.copied.is_done()?))
     }
 
     fn record(&self) -> &[u8] {
-        // SAFETY: the copies behind `copied` have run, and nothing writes the buffer before
-        // the next layer's copies are enqueued, after this layer is done.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.host.as_ptr(),
-                self.len.load(std::sync::atomic::Ordering::Acquire),
-            )
-        }
+        // SAFETY: the layer's copies have run (`arrived`), and the next layer's write the
+        // buffer once both parts are done with this layer (see [`SpanPicks`]).
+        unsafe { std::slice::from_raw_parts(self.host.as_ptr(), self.len.load(Ordering::Acquire)) }
     }
 }
 
@@ -592,5 +628,154 @@ impl Misses {
             self.cpu_sums = None;
         }
         Ok(self.cpu.is_none() && self.cpu_sums.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// The worker's thread comes to a layer when the mixer's has gone on to the next one: the
+    /// layer's picks are there, and the next one's only once their copies have run. Before #135
+    /// was fixed the first look at layer 0 here said no, and so did every later one.
+    #[test]
+    fn a_worker_that_comes_late_finds_the_picks_of_its_layer() {
+        let enqueued = Enqueued::default();
+        let ran = || Ok::<bool, Error>(true);
+        let runs = || Ok::<bool, Error>(false);
+        // Nothing is enqueued: whatever the event says is of a pass before.
+        assert!(!enqueued.arrived(0, ran).unwrap());
+        enqueued.mark(0);
+        assert!(!enqueued.arrived(0, runs).unwrap());
+        assert!(enqueued.arrived(0, ran).unwrap());
+        assert!(!enqueued.arrived(1, ran).unwrap());
+        // The mixer's thread has seen layer 0's arrive and has enqueued layer 1's, whose copies
+        // wait on its device for the worker's output of layer 0.
+        enqueued.mark(1);
+        assert!(enqueued.arrived(0, runs).unwrap());
+        assert!(!enqueued.arrived(1, runs).unwrap());
+        assert!(enqueued.arrived(1, ran).unwrap());
+        // The next pass.
+        enqueued.reset();
+        assert!(!enqueued.arrived(0, ran).unwrap());
+        assert!(!enqueued.arrived(1, ran).unwrap());
+    }
+
+    /// Where a thread is in the layers of a pass.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    enum At {
+        /// Its next step enqueues the copies of the layer's picks and the event behind them, or,
+        /// on the worker, sends its output of the layer before.
+        Enqueue,
+        /// The mixer's: the copies are enqueued and not counted yet.
+        Mark,
+        /// Its next step asks whether the layer's picks have arrived.
+        Ask,
+        /// It reads the layer's picks.
+        Read,
+    }
+
+    /// A pass of two parts between two of their steps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct Pass {
+        mixer: (usize, At),
+        worker: (usize, At),
+        /// The count ([`Enqueued`]), the layer the event was last recorded for, and how many
+        /// layers' copies the mixer's device has run: the buffer holds the last one's picks.
+        count: usize,
+        recorded: Option<usize>,
+        ran: usize,
+        /// The layers whose output the worker has sent.
+        sent: usize,
+    }
+
+    const LAYERS: usize = 4;
+
+    impl Pass {
+        fn arrived(&self, layer: usize) -> bool {
+            let enqueued = Enqueued(AtomicUsize::new(self.count));
+            let copied = || Ok::<bool, Error>(self.recorded.is_some_and(|l| self.ran > l));
+            enqueued.arrived(layer, copied).unwrap()
+        }
+
+        fn is_over(&self) -> bool {
+            self.mixer.0 == LAYERS && self.worker.0 == LAYERS
+        }
+
+        /// What can happen next: a step of the mixer's thread, of the worker's, or of the
+        /// mixer's device. Neither thread has to wait for the other: the ring of inboxes holds
+        /// a layer of a short prompt.
+        fn next(&self) -> Vec<Pass> {
+            let mut all = Vec::new();
+            let mut step = |to: Pass| all.push(to);
+            let (layer, at) = self.mixer;
+            if layer < LAYERS {
+                match at {
+                    At::Enqueue => {
+                        step(Pass { mixer: (layer, At::Mark), recorded: Some(layer), ..*self })
+                    }
+                    At::Mark => step(Pass { mixer: (layer, At::Ask), count: layer + 1, ..*self }),
+                    At::Ask if self.arrived(layer) => {
+                        step(Pass { mixer: (layer, At::Read), ..*self });
+                    }
+                    At::Ask => {}
+                    At::Read => step(Pass { mixer: (layer + 1, At::Enqueue), ..*self }),
+                }
+            }
+            let (layer, at) = self.worker;
+            if layer < LAYERS {
+                match at {
+                    At::Enqueue | At::Mark => step(Pass { worker: (layer, At::Ask), ..*self }),
+                    At::Ask if self.arrived(layer) => {
+                        step(Pass { worker: (layer, At::Read), ..*self });
+                    }
+                    At::Ask => {}
+                    // Its output of the layer follows what it computes of the picks.
+                    At::Read => {
+                        step(Pass { worker: (layer + 1, At::Enqueue), sent: layer + 1, ..*self });
+                    }
+                }
+            }
+            // The copies of a layer run behind its routers, which take the worker's output of
+            // the layer before.
+            let next = self.ran;
+            if next < LAYERS && self.recorded.is_some_and(|l| l >= next) && self.sent >= next {
+                step(Pass { ran: next + 1, ..*self });
+            }
+            all
+        }
+    }
+
+    /// Every order in which the mixer's thread, the worker's and the mixer's device can do their
+    /// steps of a pass: none stands still, and each thread reads its layer's picks, which no copy
+    /// overwrites meanwhile. (With `arrived` as it was before #135, which asked for the count of
+    /// the layer alone, the passes whose worker looks after the mixer's next `mark` stood still.)
+    #[test]
+    fn no_order_of_the_two_threads_steps_makes_a_pass_stand_still() {
+        let begin = Pass {
+            mixer: (0, At::Enqueue),
+            worker: (0, At::Enqueue),
+            count: 0,
+            recorded: None,
+            ran: 0,
+            sent: 0,
+        };
+        let (mut seen, mut left, mut late, mut ended) = (HashSet::from([begin]), vec![begin], 0, 0);
+        while let Some(pass) = left.pop() {
+            for (layer, at) in [pass.mixer, pass.worker] {
+                if at == At::Read {
+                    assert_eq!(pass.ran, layer + 1, "other picks than its layer's: {pass:?}");
+                }
+            }
+            late += usize::from(pass.worker.1 == At::Ask && pass.count > pass.worker.0 + 1);
+            ended += usize::from(pass.is_over());
+            let next = pass.next();
+            assert!(pass.is_over() || !next.is_empty(), "a pass that stands still: {pass:?}");
+            left.extend(next.into_iter().filter(|to| seen.insert(*to)));
+        }
+        assert!(late > 0, "no worker came late");
+        assert_eq!(ended, 1);
     }
 }

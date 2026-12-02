@@ -21,7 +21,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
-    ModelOptions, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted,
+    ModelOptions, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{
@@ -1360,6 +1360,9 @@ impl DeviceModel for Towered {
     fn paused(&self) -> bool {
         self.part.paused()
     }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
 }
 
 /// The greedy tokens of the CPU reference after `prompt`, whose rows `inputs.rows` are an
@@ -1785,6 +1788,171 @@ fn an_engine_whose_device_fails_in_a_pass_leaves_the_devices_to_the_next() {
         assert!(ended < Duration::from_secs(20), "{placement:?}: the failure took {ended:?}");
         let after = after.expect("the next engine answers within a minute").unwrap();
         assert_near_the_reference(&format!("{placement:?}, after an error"), &path, &short, &after);
+    }
+}
+
+/// The engine over the made-up model at `path` with both devices on every layer, whose prompts
+/// of more than `own` rows run layer by layer, with the part `wrapped` makes of the model in
+/// front and a step that may stand still for `stall`. No warm-up: its steps are the requests'.
+fn start_shared(
+    path: &std::path::Path,
+    own: u32,
+    stall: Duration,
+    lag: Option<WorkerLag>,
+    wrapped: impl FnOnce(Wrapped) -> Arc<dyn Model>,
+) -> Runtime {
+    let devices = open_devices(Placement::Shared);
+    let gguf = Gguf::open(path).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, own);
+    opts.pass_rows = 512;
+    opts.stall = stall;
+    opts.worker_lag = lag;
+    let inner =
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let model = wrapped(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts")
+}
+
+/// What an engine that has gone left behind: the threads of its devices, and the bytes this
+/// process holds of every device (as NVML says it, when it does).
+fn left_behind() -> (usize, Vec<u64>) {
+    let threads = std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
+        .filter(|name| name.starts_with("ares-device"))
+        .count();
+    let held = ares_cuda::devices()
+        .expect("the CUDA driver")
+        .iter()
+        .map(|device| ares_cuda::device_use(device.pci).map_or(0, |used| used.own))
+        .collect();
+    (threads, held)
+}
+
+/// With both devices on every layer, a pass whose worker's thread comes to the picks of each
+/// layer after the mixer's thread has enqueued the next layer's answers, and starts as the
+/// reference does (later tokens of a made-up model follow near ties, which the order of the
+/// experts' sums flips, also between two runs of the same engine: see
+/// [`a_prompt_read_layer_by_layer_gives_the_reference_answer`]). Only a pass of up to four
+/// micro-batches lets the mixer's thread get there (its ring of inboxes), so short prompts alone
+/// stood still on main of 2026-12-01 (#135): the worker waited for a count of layers the mixer
+/// had left behind, the mixer for the worker's output.
+#[test]
+fn a_pass_whose_worker_comes_late_to_every_layer_answers() {
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    for rows in [20, 40, 64] {
+        let prompt = prompt(rows, 5);
+        let lag = Some(WorkerLag::Overtaken);
+        let runtime =
+            start_shared(&path, 16, Duration::from_secs(10), lag, |model| Arc::new(model));
+        let answer = submit(&runtime, 1, &prompt, 8).recv_timeout(Duration::from_secs(60));
+        let failure = runtime.failure();
+        runtime.shutdown();
+        let answer = answer.expect("the request ends within a minute");
+        let answer =
+            answer.unwrap_or_else(|e| panic!("{rows} rows: {e} (the engine: {failure:?})"));
+        assert_eq!(answer.len(), 8);
+        assert_near_the_reference(&format!("{rows} rows"), &path, &prompt, &answer[..2]);
+    }
+}
+
+/// How an engine on two devices comes to its end in
+/// [`an_engine_that_failed_gives_its_threads_and_its_memory_back`].
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// A pass stands still: the worker's thread stops at this layer of it.
+    Still(usize),
+    /// Device part and step (the first is a pass) at whose beginning the part fails.
+    Fails(usize, u64),
+    /// The same with a panic.
+    Panics(usize, u64),
+}
+
+/// With both devices on every layer, an engine that fails ends its threads and gives the memory
+/// of both devices back, and the next engine on them answers, whatever the kernels of the failed
+/// one were waiting for: each device's wait for the other's, so a thread that stops, in a pass or
+/// between tokens, leaves the other device's kernels behind that nobody will serve (#135: the
+/// mixer's kernels spun for four billion polls, its thread waited for them in the driver, the
+/// memory of both devices stayed taken and no model could be loaded).
+#[test]
+fn an_engine_that_failed_gives_its_threads_and_its_memory_back() {
+    use ares_runtime::testing::{Failure, Fault, Faulty};
+    if !enabled() || !placements().contains(&Placement::Shared) {
+        return;
+    }
+    let long = prompt(60, 7);
+    let short = prompt(12, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let stall = Duration::from_secs(3);
+    // What an engine that answers holds of each device.
+    let healthy = |what: &str| {
+        let runtime = start_shared(&path, 16, stall, None, |model| Arc::new(model));
+        let answer = ask(&runtime, 1, &short, 8);
+        let (_, up) = left_behind();
+        runtime.shutdown();
+        drop(runtime);
+        assert_near_the_reference(what, &path, &short, &answer);
+        up
+    };
+    let up = healthy("before");
+    let (_, before) = left_behind();
+    // The measure sees an engine's memory, so that it means something once one has gone.
+    assert!(
+        up.iter().zip(&before).all(|(up, before)| up > before),
+        "NVML sees no memory of an engine: {up:?} bytes while it ran, {before:?} after"
+    );
+    let ends = [End::Still(0), End::Still(2)]
+        .into_iter()
+        .chain([0, 1].into_iter().flat_map(|d| [1, 3, 5].map(|step| End::Fails(d, step))))
+        .chain([0, 1].into_iter().flat_map(|d| [1, 4].map(|step| End::Panics(d, step))));
+    for end in ends {
+        let (lag, fault) = match end {
+            End::Still(layer) => (Some(WorkerLag::Stuck(layer)), None),
+            End::Fails(device, step) => (None, Some(Fault { device, step, how: Failure::Error })),
+            End::Panics(device, step) => (None, Some(Fault { device, step, how: Failure::Panic })),
+        };
+        let runtime = start_shared(&path, 16, stall, lag, |model| match fault {
+            Some(fault) => Arc::new(Faulty::new(model, fault)),
+            None => Arc::new(model),
+        });
+        let begun = std::time::Instant::now();
+        let failed = submit(&runtime, 1, &long, 16).recv_timeout(Duration::from_secs(60));
+        let ended = begun.elapsed();
+        let begun = std::time::Instant::now();
+        drop(runtime);
+        let stopped = begun.elapsed();
+        let (threads, after) = left_behind();
+        eprintln!(
+            "END {end:?}: {failed:?} after {ended:?}, stopped in {stopped:?}; {threads} device \
+             threads left; held of the devices {before:?} bytes before, {after:?} after"
+        );
+        let failed = failed.expect("the request ends within a minute");
+        assert!(failed.is_err(), "{end:?}: the step did not fail: {failed:?}");
+        assert!(stopped < Duration::from_secs(5), "{end:?}: the engine stopped in {stopped:?}");
+        assert_eq!(threads, 0, "{end:?}: threads left behind");
+        for (device, (before, after)) in before.iter().zip(&after).enumerate() {
+            assert!(
+                *after <= before + (32 << 20),
+                "{end:?}: device {device} holds {after} bytes, {before} before"
+            );
+        }
+        healthy(&format!("after {end:?}"));
     }
 }
 

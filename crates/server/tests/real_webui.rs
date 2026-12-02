@@ -109,8 +109,8 @@ async fn the_page_opens_chats_with_thinking_and_tools_and_reads_its_stream_again
     assert_eq!((status, found.as_str()), (200, "[]"));
 
     // A chat with thinking and a tool, as the page sends it.
+    // The page sends no `model` when one model is served.
     let body = json!({
-        "model": "q",
         "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
         "stream": true, "return_progress": true, "sse_ping_interval": 1,
         "reasoning_format": "auto", "reasoning_control": true,
@@ -160,7 +160,7 @@ async fn the_page_opens_chats_with_thinking_and_tools_and_reads_its_stream_again
         assert_eq!(again, whole[from..], "from {from}");
     }
     // The thinking cannot be ended any more: the reply is over.
-    let control = json!({"id": sent[0]["id"], "action": "reasoning_end", "model": "q"});
+    let control = json!({"id": sent[0]["id"], "action": "reasoning_end"});
     let (status, text) =
         call(app, Method::POST, "/v1/chat/completions/control", &[], Some(&control)).await;
     assert_eq!(status, 200, "{text}");
@@ -182,7 +182,6 @@ async fn a_prompt_only_request_fills_the_cache_for_the_next_turn() {
     let question =
         "Name three colors of the rainbow, in a sentence of about twenty words. ".repeat(8);
     let warm = json!({
-        "model": "q",
         "messages": [{"role": "user", "content": question}],
         "n_predict": 0, "stream": false,
     });

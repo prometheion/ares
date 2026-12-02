@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::device::{Device, peer_access};
 use crate::error::{Error, Result};
+use crate::escape::Escape;
 use crate::kernels::{Kernels, SUM_PEER_BLOCKS};
 use crate::memory::{DeviceBuffer, DevicePtr, PinnedBuffer};
 use crate::stream::{Event, Stream};
@@ -143,14 +144,6 @@ struct SlotSide {
     bytes: Vec<AtomicU64>,
 }
 
-/// What [`Mesh::release_waiters`] writes the flags with: a stream of the
-/// device that nothing else uses, and the values to write, in page-locked
-/// memory, so that the copy needs nothing the device's own streams hold.
-struct Escape {
-    stream: Stream,
-    values: PinnedBuffer,
-}
-
 struct Member {
     device: Device,
     kernels: Kernels,
@@ -247,10 +240,7 @@ impl Mesh {
                 };
                 let escape = if push.is_some() {
                     let n_flags = SUM_PEER_BLOCKS.max(PUSH_MAX_ROWS) as usize;
-                    Some(Mutex::new(Escape {
-                        stream: Stream::new(device, 0)?,
-                        values: PinnedBuffer::new(device, n_flags * 4)?,
-                    }))
+                    Some(Mutex::new(Escape::new(device, n_flags)?))
                 } else {
                     None
                 };
@@ -355,15 +345,9 @@ impl Mesh {
             // hundred more before it gives up.
             let ahead = self.tokens[rank].load(Ordering::Relaxed).wrapping_add(1 << 30);
             let mut escape = escape.lock().unwrap_or_else(|e| e.into_inner());
-            let Escape { stream, values } = &mut *escape;
-            for word in values.as_chunks_mut::<4>().0 {
-                *word = ahead.to_le_bytes();
-            }
-            // SAFETY: the pinned buffer holds as many bytes as the flags
-            // (one u32 per kernel block or row) and stays unchanged until
-            // the stream has synchronised, which is below.
-            unsafe { stream.copy_from_host(push.flags.ptr(), values.as_ptr(), values.len())? };
-            stream.synchronize()?;
+            // SAFETY: the escape was made for as many flags as the member has
+            // (one u32 per kernel block or row), which live as long as it.
+            unsafe { escape.write(push.flags.ptr(), ahead)? };
         }
         Ok(())
     }

@@ -769,7 +769,6 @@ async fn what_the_server_does_not_do_is_a_400_that_names_it() {
         (json!({"input": [{"type": "item_reference", "id": "msg_1"}]}), "item_reference"),
         (json!({"reasoning": {"summary": "detailed"}}), "reasoning.summary \"detailed\""),
         (json!({"top_k": 20}), "top_k is not supported"),
-        (json!({"model": null}), "model is required"),
         (json!({"temperature": "hot"}), "temperature must be a number"),
         (json!({"tool_choice": "required"}), "the request has no tools"),
         (

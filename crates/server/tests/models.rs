@@ -944,3 +944,25 @@ async fn props_of_a_model_that_is_not_loaded_are_read_from_its_preset_and_file()
     );
     assert_eq!(props["total_slots"], 4);
 }
+
+/// One model served and not loaded: `/tokenize` without a name loads nothing (503
+/// `model_not_loaded`), in every way a name can be missing (key absent, null, empty) and on both
+/// forms of the body (issue 132).
+#[tokio::test]
+async fn tokenize_without_a_name_loads_nothing_on_every_form() {
+    let w = world("[a]\nmodel = /a.gguf\ncontext = 4\n", &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    let chat = serde_json::json!([{"role": "user", "content": "hi"}]);
+    for body in [
+        serde_json::json!({"messages": chat}),
+        serde_json::json!({"messages": chat, "model": ""}),
+        serde_json::json!({"messages": chat, "model": null}),
+        serde_json::json!({"content": "hi"}),
+        serde_json::json!({"content": "hi", "model": ""}),
+    ] {
+        let (status, answer) = json(post(&app, "/tokenize", &body.to_string()).await).await;
+        assert_eq!(status, 503, "{body}: {answer}");
+        assert_eq!(answer["error"]["code"], "model_not_loaded", "{body}: {answer}");
+    }
+    assert_eq!(w.machine.log(), Vec::<String>::new(), "nothing was loaded");
+}

@@ -59,7 +59,7 @@ pub use load::{LayerShare, Role};
 pub use misses::WideStats;
 pub use mtp::{MtpDrafted, MtpReport, MtpTimes};
 pub use open::PartReport;
-pub use options::{ModelOptions, Spread};
+pub use options::{ModelOptions, Spread, WorkerLag};
 pub use part::{
     ExpertAt, Options, PAGE_ENTRY, PHASES, Part, PartSetup, Phase, Ports, Profile, StepEnv,
 };

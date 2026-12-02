@@ -82,9 +82,9 @@ async fn text_of(response: axum::response::Response) -> String {
 
 /// The body of a chat request as the UI sends it for a streamed reply, with the
 /// settings it sends when they are on (`ChatService.sendMessage`).
+/// A chat as the page sends it with one model served: it sends no `model`.
 fn chat(content: &str, extra: Value) -> Value {
     let mut body = json!({
-        "model": "synthetic",
         "messages": [{"role": "user", "content": content}],
         "stream": true,
         "return_progress": true,
@@ -162,6 +162,36 @@ async fn the_calls_a_page_makes_when_it_opens_are_answered() {
         assert_eq!(slot["is_processing"], false);
     }
     assert_eq!(send(&app, Method::GET, "/health", &[], None).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_chat_without_a_model_is_the_one_model_and_a_named_one_answers_the_same() {
+    // llama-chat sends no `model` when `/props` says role "model" (issue 132).
+    let app = served().await;
+    let plain = chat("the quick brown fox", json!({"stream": false, "max_tokens": 8}));
+    for (how, extra) in [
+        ("no model", json!({})),
+        ("an empty model", json!({"model": ""})),
+        ("the model's id", json!({"model": "synthetic"})),
+    ] {
+        let mut body = plain.clone();
+        for (name, value) in extra.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        let (status, answer) = json(send(&app, Method::POST, CHAT, &[], Some(&body)).await).await;
+        assert_eq!(status, StatusCode::OK, "{how}: {answer}");
+        assert_eq!(answer["model"], "synthetic", "{how}: {answer}");
+    }
+    // The pre-fill after a message and after a compaction has no model either.
+    let warm = json!({"messages": plain["messages"], "n_predict": 0, "stream": false});
+    let (status, answer) = json(send(&app, Method::POST, CHAT, &[], Some(&warm)).await).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // The control of the page's stop button, too.
+    let control = json!({"id": "chatcmpl-0", "action": "reasoning_end"});
+    let (status, _) =
+        json(send(&app, Method::POST, "/v1/chat/completions/control", &[], Some(&control)).await)
+            .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

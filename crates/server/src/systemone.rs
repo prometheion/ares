@@ -47,7 +47,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::bridge::DecisionRun;
 use crate::error::ApiError;
-use crate::routes::{App, model_of, next_request_id, read_body};
+use crate::routes::{App, model_of, next_request_id, read_body, unnamed_model};
 
 /// The API's default model name, which names the served model whatever it is
 /// (Flide's `jev-latest`).
@@ -599,6 +599,11 @@ fn resolve(app: &App, asked: Option<&str>) -> Result<String, Refusal> {
         Some(name) => Ok(name.to_owned()),
         None => match offered.as_slice() {
             [only] => Ok(only.clone()),
+            // No name at all is the one rule of every route: a 400 with the
+            // ids. The API's default name, with several models, names none.
+            _ if asked.is_none_or(str::is_empty) => {
+                Err(Refusal::from_api(unnamed_model(&offered), body_loc()))
+            }
             _ => Err(not_served(asked.unwrap_or(DEFAULT_MODEL), &offered)),
         },
     }
