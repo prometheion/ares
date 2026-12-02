@@ -417,6 +417,7 @@ fn large_allocations_take_device_memory_and_are_described() {
         // Memory that is free is not waited for, and lives where it was allocated.
         assert!(a.waited < std::time::Duration::from_millis(100), "{name}: {a:?}");
         assert_eq!(a.displaced.unwrap_or(0), 0, "{name}: {a:?}");
+        assert!(!a.retried, "{name}: {a:?}");
         let kernel = device.kernel_memory();
         eprintln!("{name}: {a:?}; the kernel's count {kernel:?}");
         assert!(kernel.and_then(|k| k.displaced()).unwrap_or(0) < bytes, "{name}");

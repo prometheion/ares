@@ -94,7 +94,12 @@ GPU that CUDA 13 does not run on.
   needs, for memory the driver is still giving back (until the heap has room, nothing came back
   for 0.5 s, or 5 s in all), and is described afterwards with the kernel's count of the process
   before and after it where Linux reports one (DRM fdinfo, `drm-total-<region>` against
-  `drm-resident-<region>`, for any driver). The server logs every such allocation at debug level
+  `drm-resident-<region>`, for any driver; on older amdgpu such as Linux 6.8's,
+  `amd-requested-<region>` against `drm-memory-<region>`). Where the kernel placed most of it
+  elsewhere, it is freed and made once more after nothing more came back for 0.5 s; where the
+  card has too little room in truth (RADV's budget can show up to 256 MiB more than there is:
+  it rounds the size of video memory up to 256 MiB), the second one lands elsewhere too and is
+  kept, with the warning. The server logs every such allocation at debug level
   (a warning where the kernel put it in system memory), the heaps and types at open, and after
   the load the driver's and the kernel's count per heap and region, with a warning by name where
   memory allocated for the device lives elsewhere. `VK_EXT_memory_priority` would not help on

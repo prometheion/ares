@@ -19,8 +19,15 @@
 //!   still giving back ([`wait_for_free`]), and goes ahead when none comes back for a while;
 //! - is described, with what the kernel counts of this process on the device before and after
 //!   it where Linux reports that (`/proc/self/fdinfo` of the driver's DRM file, the
-//!   `drm-total-<region>` and `drm-resident-<region>` keys of `drm-usage-stats`): what was
-//!   allocated for one region and lives in another shows there, whichever driver it is;
+//!   `drm-total-<region>` and `drm-resident-<region>` keys of `drm-usage-stats`; amdgpu before
+//!   it printed those, Linux 6.8 for one, prints the same counts as `amd-requested-<region>` and
+//!   `drm-memory-<region>`): what was allocated for one region and lives in another shows there,
+//!   whichever driver it is;
+//! - is freed and made once more when the kernel placed most of it elsewhere, after waiting until
+//!   no more memory comes back ([`Watch::retry`]): memory still on its way back then has
+//!   arrived. Where the device has too little room in truth (RADV's budget can show up to
+//!   256 MiB more than there is, as it rounds the size of video memory up), the second one lands
+//!   elsewhere too, and is kept and reported;
 //! - is handed to the observer of [`on_large_allocation`], where the server logs it.
 
 use std::sync::OnceLock;
@@ -56,6 +63,9 @@ pub struct LargeAllocation {
     /// How many of its bytes the kernel placed outside the region it was allocated for, by its
     /// count of this process before and after (`None` where the kernel does not count).
     pub displaced: Option<u64>,
+    /// Whether it was made a second time because the kernel had placed most of the first one
+    /// elsewhere (`displaced` and the free bytes are then the second one's).
+    pub retried: bool,
 }
 
 type Observer = Box<dyn Fn(&LargeAllocation) + Send + Sync>;
@@ -153,9 +163,10 @@ pub(crate) fn wait_for_free(
 }
 
 /// What the kernel counts of a process's memory in one region of a device (DRM fdinfo): what
-/// was allocated for the region (`drm-total-<region>`; amdgpu files a buffer that may live in
-/// video or system memory under video memory) and what lives there now (`drm-resident-<region>`,
-/// or the older `drm-memory-<region>`).
+/// was allocated for the region (`drm-total-<region>`, or amdgpu's older
+/// `amd-requested-<region>`; amdgpu files a buffer that may live in video or system memory
+/// under video memory) and what lives there now (`drm-resident-<region>`, or the older
+/// `drm-memory-<region>`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Region {
     /// The kernel driver's name of the region: `vram`, `gtt` and `cpu` on amdgpu.
@@ -252,8 +263,12 @@ fn region<'r>(regions: &'r mut Vec<Region>, name: &str) -> &'r mut Region {
 pub(crate) fn parse_fdinfo(text: &str) -> Option<Client> {
     let (mut pdev, mut id, mut driver) = (None, None, String::new());
     let mut regions: Vec<Region> = Vec::new();
-    // The older amdgpu key of what is resident, used where `drm-resident-` is missing.
+    // The older amdgpu keys of what is resident and what was allocated, used where
+    // `drm-resident-` and `drm-total-` are missing. amdgpu printed them before the generic keys
+    // (Linux 6.8 prints only these): `amd-requested-<region>` counts every buffer under the
+    // first of video memory and GTT it prefers, as `drm-total-` does later.
     let mut legacy: Vec<(String, u64)> = Vec::new();
+    let mut requested: Vec<(String, u64)> = Vec::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let (key, value) = (key.trim(), value.trim());
@@ -270,12 +285,22 @@ pub(crate) fn parse_fdinfo(text: &str) -> Option<Client> {
                     && let Some(bytes) = parse_size(value)
                 {
                     legacy.push((name.to_owned(), bytes));
+                } else if let Some(name) = key.strip_prefix("amd-requested-")
+                    && let Some(bytes) = parse_size(value)
+                {
+                    requested.push((name.to_owned(), bytes));
                 }
             }
         }
     }
     for (name, bytes) in legacy {
         region(&mut regions, &name).resident.get_or_insert(bytes);
+    }
+    // Only for a region the kernel says what lives in (not `amd-requested-visible-vram`).
+    for (name, bytes) in requested {
+        if let Some(r) = regions.iter_mut().find(|r| r.name == name && r.resident.is_some()) {
+            r.total.get_or_insert(bytes);
+        }
     }
     Some(Client { pdev: pdev?, id: id?, memory: KernelMemory { driver, regions } })
 }
@@ -417,6 +442,7 @@ pub(crate) struct Watch<'a> {
     free_at_allocation: Option<u64>,
     waited: Duration,
     kernel_before: Option<KernelMemory>,
+    retried: bool,
 }
 
 impl<'a> Watch<'a> {
@@ -449,7 +475,43 @@ impl<'a> Watch<'a> {
             free_at_allocation,
             waited,
             kernel_before,
+            retried: false,
         }
+    }
+
+    /// The bytes of the allocation made since [`Watch::begin`] (or [`Watch::retry`]) that the
+    /// kernel counts outside their region; `None` where it does not count.
+    fn displaced(&self) -> Option<u64> {
+        let before = self.kernel_before.as_ref()?.displaced()?;
+        let after = self.device.kernel_memory()?.displaced()?;
+        Some(after.saturating_sub(before).min(self.bytes))
+    }
+
+    /// Whether the allocation just made should be freed and made once more: the kernel placed
+    /// most of it outside the region it was allocated for, and it has not been made twice yet.
+    pub(crate) fn should_retry(&self) -> bool {
+        !self.retried && self.displaced().is_some_and(|bytes| bytes >= self.bytes / 2)
+    }
+
+    /// After the misplaced allocation was freed: waits until no more memory comes back to the
+    /// heap (nothing for [`PATIENCE`]'s stall, at most its limit), and notes the kernel's count
+    /// again for the second one.
+    pub(crate) fn retry(&mut self) {
+        let heap = self.device.physical().memory.memory_types[self.memory_type as usize].heap_index;
+        let begun = Instant::now();
+        if self.device.heap_free(heap).is_some() {
+            let waited = wait_for_free(
+                u64::MAX,
+                PATIENCE,
+                || self.device.heap_free(heap).unwrap_or(0),
+                std::thread::sleep,
+                || begun.elapsed(),
+            );
+            self.free_at_allocation = Some(waited.last);
+            self.waited += waited.waited;
+        }
+        self.kernel_before = self.device.kernel_memory();
+        self.retried = true;
     }
 
     /// After the allocation: describes it and hands it to the observer.
@@ -457,14 +519,7 @@ impl<'a> Watch<'a> {
         let memory = &self.device.physical().memory;
         let ty = memory.memory_types[self.memory_type as usize];
         let heap = memory.memory_heaps[ty.heap_index as usize];
-        let after = self.device.kernel_memory();
-        let displaced = match (self.kernel_before.as_ref().and_then(KernelMemory::displaced), after)
-        {
-            (Some(before), Some(after)) => {
-                after.displaced().map(|after| after.saturating_sub(before).min(self.bytes))
-            }
-            _ => None,
-        };
+        let displaced = self.displaced();
         let allocation = LargeAllocation {
             device: self.device.ordinal(),
             bytes: self.bytes,
@@ -477,6 +532,7 @@ impl<'a> Watch<'a> {
             free_at_allocation: self.free_at_allocation,
             waited: self.waited,
             displaced,
+            retried: self.retried,
         };
         if let Some(observer) = OBSERVER.get() {
             observer(&allocation);
@@ -537,6 +593,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn before_a_second_try_the_wait_lasts_until_nothing_more_comes_back() {
+        // `Watch::retry` waits for no amount: memory comes back for 20 ms, then nothing.
+        let waited =
+            run(u64::MAX, |t| 4 * GIB + t.min(Duration::from_millis(20)).as_millis() as u64 * MIB);
+        assert_eq!(waited.last, 4 * GIB + 20 * MIB);
+        let until = Duration::from_millis(20) + PATIENCE.stall;
+        assert!(waited.waited >= until && waited.waited < until + 2 * PATIENCE.poll, "{waited:?}");
+    }
+
     /// The fdinfo of the tester's `ares` on the RX 9070 XT as the kernel would print it
     /// (`amdgpu_show_fdinfo`), with the numbers `amdgpu_top` showed: the arena of the weights
     /// was allocated for video memory and lives in GTT.
@@ -565,9 +631,36 @@ mod tests {
         assert_eq!(memory.displaced(), Some((15160832 - 5060608) << 10));
     }
 
+    /// The same process as Linux 6.8 (Ubuntu 24.04's kernel) prints it
+    /// (`amdgpu_show_fdinfo`, `amdgpu_bo_get_memory` of v6.8): no `drm-total-` or
+    /// `drm-resident-`, but `amd-requested-<region>` by the buffers' preferred places, and an
+    /// `amd-evicted-vram` that does count video memory placed in GTT.
+    const AMDGPU_6_8_SPILLED: &str = "pos:\t0\nflags:\t02100002\nmnt_id:\t26\nino:\t1063\n\
+        drm-driver:\tamdgpu\ndrm-client-id:\t1527\ndrm-pdev:\t0000:03:00.0\npasid:\t32771\n\
+        drm-memory-vram:\t5060608 KiB\ndrm-memory-gtt: \t10106880 KiB\ndrm-memory-cpu: \t0 KiB\n\
+        amd-memory-visible-vram:\t5060608 KiB\namd-evicted-vram:\t10100224 KiB\n\
+        amd-evicted-visible-vram:\t0 KiB\namd-requested-vram:\t15160832 KiB\n\
+        amd-requested-visible-vram:\t0 KiB\namd-requested-gtt:\t5120 KiB\n\
+        drm-engine-gfx:\t81234567 ns\n";
+
+    #[test]
+    fn an_older_amdgpu_shows_the_spill_by_its_own_keys() {
+        let memory = parse_fdinfo(AMDGPU_6_8_SPILLED).expect("a DRM file").memory;
+        let vram = memory.region("vram").expect("vram");
+        assert_eq!(vram.total, Some(15160832 << 10));
+        assert_eq!(vram.resident, Some(5060608 << 10));
+        assert_eq!(memory.region("gtt").expect("gtt").total, Some(5120 << 10));
+        assert_eq!(memory.displaced(), Some((15160832 - 5060608) << 10));
+        // The visible window is no region of its own.
+        assert_eq!(memory.region("visible-vram"), None);
+        // The generic key wins where both are printed (7.4 prints both, alike).
+        let both = parse_fdinfo(AMDGPU_SPILLED).expect("a DRM file").memory;
+        assert_eq!(both.displaced(), memory.displaced());
+    }
+
     #[test]
     fn fdinfo_without_totals_or_of_other_files_tells_nothing() {
-        // An older amdgpu without `drm-total-`: what lives where, but not what was placed.
+        // A driver that says what lives where, but not what was allocated for it.
         let old = "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t7\n\
                    drm-memory-vram:\t1024 KiB\ndrm-memory-gtt: \t2048 KiB\n";
         let memory = parse_fdinfo(old).expect("a DRM file").memory;

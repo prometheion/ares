@@ -73,8 +73,13 @@ fn allocation_line(a: &LargeAllocation) -> String {
         ),
         Some(bytes) => format!("; the kernel counts {} more outside their region", Bytes(bytes)),
     };
+    let retried = match a.retried {
+        true => "; made a second time, as the kernel had placed the first in system memory",
+        false => "",
+    };
     format!(
-        "device {}: allocated {} of memory type {} ({}) in heap {} ({}, {}){free}{short}{kernel}",
+        "device {}: allocated {} of memory type {} ({}) in heap {} ({}, {}){free}{short}{retried}\
+         {kernel}",
         a.device,
         Bytes(a.bytes),
         a.memory_type,
@@ -303,6 +308,7 @@ mod tests {
             free_at_allocation: Some(14 << 30),
             waited: Duration::from_millis(7),
             displaced: Some(0),
+            retried: false,
         };
         assert!(!displaced_most(&arena));
         let line = allocation_line(&arena);
@@ -312,6 +318,12 @@ mod tests {
         arena.displaced = Some(9800 * MIB);
         assert!(displaced_most(&arena));
         assert!(allocation_line(&arena).contains("placed 9.57 GiB of it in system memory"));
+        // Made once more, and in video memory the second time: said, but no warning.
+        arena.displaced = Some(0);
+        arena.retried = true;
+        assert!(!displaced_most(&arena));
+        assert!(allocation_line(&arena).ends_with("made a second time, as the kernel had placed the first in system memory; the kernel counts it where it was allocated"));
+        arena.retried = false;
         // Too little room after the wait, where the kernel does not tell: said as well.
         arena.displaced = None;
         arena.free_at_allocation = Some(9 << 30);

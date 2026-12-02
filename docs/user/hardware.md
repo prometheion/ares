@@ -78,7 +78,11 @@ A driver may put memory the engine allocated for the card in system memory
 it over the bus and decode is many times slower; the log warns of it by name
 ("lives elsewhere"). `RUST_LOG=info,ares_server::load::placement=debug` adds a
 line for every large allocation: its size, memory type, heap and where the
-kernel put it.
+kernel put it. Where it still happens on an AMD card,
+`RADV_PERFTEST=nogttspill` makes RADV ask the kernel for video memory only, and
+the kernel then moves other memory out of the card to make room; where even
+that is not enough it still places the buffer in system memory, and the log
+says so.
 
 ## Peer access between cards
 

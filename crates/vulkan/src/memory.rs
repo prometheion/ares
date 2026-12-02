@@ -481,7 +481,7 @@ impl DeviceBuffer {
         }
         // A large allocation of fresh memory waits for memory the driver is still giving back
         // and is described afterwards (`placement`).
-        let watch = (!imported && requirements.size >= LARGE_ALLOCATION)
+        let mut watch = (!imported && requirements.size >= LARGE_ALLOCATION)
             .then(|| Watch::begin(device, memory_type, requirements.size));
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -526,15 +526,26 @@ impl DeviceBuffer {
         if let Some(import) = import_host.as_mut() {
             allocate = allocate.push_next(import);
         }
-        // SAFETY: valid allocation info; the memory type came from the buffer's
-        // own requirements, restricted by what the import allows.
-        let memory = match unsafe { raw.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(code) => {
+        let allocate_memory = || {
+            // SAFETY: valid allocation info; the memory type came from the buffer's
+            // own requirements, restricted by what the import allows.
+            unsafe { raw.allocate_memory(&allocate, None) }.map_err(|code| {
                 destroy_buffer();
-                return Err(Error::vk("vkAllocateMemory", code));
-            }
+                Error::vk("vkAllocateMemory", code)
+            })
         };
+        let mut memory = allocate_memory()?;
+        // Fresh memory the kernel placed elsewhere is made once more, after memory still on its
+        // way back has come (`placement`). Only fresh memory is watched: an import is never
+        // made twice.
+        if let Some(watch) = watch.as_mut()
+            && watch.should_retry()
+        {
+            // SAFETY: the memory was allocated just above and is neither bound nor exported.
+            unsafe { raw.free_memory(memory, None) };
+            watch.retry();
+            memory = allocate_memory()?;
+        }
         let (export, pages) = match source {
             Source::Export(kind) => (Some(kind), None),
             Source::ImportHost { pages, .. } => (None, pages),
@@ -884,7 +895,10 @@ mod tests {
     /// `radv_physical_device_init_mem_types` (027a31c, 2026-12-02) for the RX 9070 XT of #134
     /// (16,304 MiB of video memory, 62.7 GiB of RAM): with resizable BAR all video memory is
     /// one heap the CPU can map, behind the GTT heap; without it a heap of the video memory the
-    /// CPU cannot see comes first and a window of 256 MiB last. The types are the same in both:
+    /// CPU cannot see comes first and a window of 256 MiB last. RADV rounds the size of video
+    /// memory up to 256 MiB (`fix_vram_size` in `ac_gpu_info.c`) before it takes the window
+    /// off, so that heap is 16,384 - 256 = 16,128 MiB, 80 MiB more than the card has outside
+    /// the window. The types are the same in both:
     /// video memory without and with CPU access, GTT write-combined and cached, each also in a
     /// 32-bit variant, then (where the driver enables `VK_AMD_device_coherent_memory`) the
     /// uncached copies of the plain ones.
@@ -914,7 +928,7 @@ mod tests {
             ]
         } else {
             &[
-                (16048 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
+                (16128 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
                 (31 << 30, vk::MemoryHeapFlags::empty()),
                 (256 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
             ]
