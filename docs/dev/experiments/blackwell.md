@@ -41,6 +41,15 @@ projector against llama.cpp's rows fails as on the other cards (#139, the CPU re
 the device), Flash-Next's passes. The four server tests from the tree with their fix: they skip
 on one card and the rest of their binaries pass.
 
+The suites of the routes (`real_tools`, `real_structured`, `real_messages`, `real_responses`) on
+a model loaded as the server loads it (`ARES_TEST_API_MODEL`, fast products, `--ram 8G`), the
+only device coverage of tool calls and structured output on that path, from the tree with the
+test fixes, x4: on the 27B UD-IQ2_XXS all four passed (9, 7, 3 and 3 tests; the one test that
+wants the 27B Q4_K_S on two cards skipped). On Flash-Next Swift IQ2_XS, as far as the evening
+allowed: `real_messages` passed (3), `real_tools` passed 6 tests (and the same skip) before its
+300 s limit cut it in the middle of the 8th; the rest of it, `real_structured` and
+`real_responses` on Flash-Next are owed.
+
 What one card cannot run was skipped and is owed: the 27B's tests on two cards, the second
 device's role and the placements across Ada and Blackwell (once the 4060 Ti joins through the
 splitter), and the DFlash and DSpark drafters (no files there).
