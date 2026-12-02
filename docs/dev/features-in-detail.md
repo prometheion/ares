@@ -7,9 +7,9 @@ kept current; the user list and the architecture are.
 Updated 2026-11-23 for `main`. One line per feature; how it works is in
 [`architecture/`](architecture/overview.md), what is missing in [`OPEN.md`](../OPEN.md).
 Everything here runs on CUDA and was tested on an RTX 4070 with an RTX 3060. CUDA runs on the
-GPU classes it was tested on only: Ampere (8.6, RTX 30) and Ada (8.9, RTX 40); another GPU is
-refused (the server skips it) and is to run through Vulkan, where the kernels exist and no model
-runs yet.
+GPU classes it was tested on only: Ampere (8.6, RTX 30), Ada (8.9, RTX 40) and Blackwell (12.0,
+RTX 50; since 2026-12-02); another GPU is refused (the server skips it) and is to run through
+Vulkan, where the kernels exist and no model runs yet.
 
 ## Models
 

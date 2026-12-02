@@ -118,8 +118,8 @@ What was merged, and when, is in [`dev/history.md`](dev/history.md).
   forced off (and without prefix reuse for requests with tools), so its quality against the 27B
   there (code 80 against 91 %, harder agent tasks 8/12 against 12/12) says little about the model.
   Inkling in Ares stays after the 27B and Flash-Next are on par.
-- CUDA runs only on tested classes (the owner, 2026-11-23): today Ampere (8.6) and Ada (8.9);
-  Blackwell (12.0) after the RTX 5060 Ti's tests. Every other GPU goes through the Vulkan backend
+- CUDA runs only on tested classes (the owner, 2026-11-23): Ampere (8.6), Ada (8.9) and, since
+  the RTX 5060 Ti's tests (2026-12-02, #25), Blackwell (12.0). Every other GPU goes through the Vulkan backend
   once it runs models; no untested machine code and no PTX fallback (`cuda/tested-archs`).
 - Order from 2026-11-23 (the owner): 1 prefill (the 27B's long prompts, Flash-Next's prompts and
   cached agent turns), 2 the fixes the parallel-request comparison finds, 3 large mixtures of

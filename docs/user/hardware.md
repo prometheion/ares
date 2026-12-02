@@ -12,8 +12,8 @@ CUDA runs only on the GPU classes Ares was tested on.
 | --- | --- | --- | --- |
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
-| Blackwell | 12.0 | RTX 50 | refused until it has been tested |
-| any other (8.0, 8.7, 9.0, below 8.0) | | | refused |
+| Blackwell | 12.0 | RTX 50 | runs |
+| any other (8.0, 8.7, 9.0, 10.x, 12.1, below 8.0) | | | refused |
 
 A device of another class is refused when it is opened: the server skips it and
 logs why, and the load fails only when no device is left. Code for 8.6 does not
@@ -34,7 +34,7 @@ kernels need: the integer dot product, 8- and 16-bit storage, subgroups of 32 or
 skipped and logged as a CUDA device of another class is.
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
-for one RTX 40 card. The default is the tested classes, `86,89`. A class that is
+for one RTX 40 card. The default is the tested classes, `86,89,120`. A class that is
 not tested can be named on purpose and the build warns; a class below 8.0 is
 an error, and so is a class the installed `nvcc` does not list.
 

@@ -53,10 +53,11 @@ pub struct DeviceInfo {
 }
 
 /// The GPU classes this build runs, as compute capabilities `(major, minor)`:
-/// those `build.rs` compiled machine code for. By default Ampere (8.6, RTX 30)
-/// and Ada (8.9, RTX 40), the classes the engine was tested on; a developer's
-/// build may name others in `ARES_CUDA_ARCHS`. A device of any other class is
-/// refused when it is opened ([`DeviceInfo::check_class`]).
+/// those `build.rs` compiled machine code for. By default Ampere (8.6, RTX 30),
+/// Ada (8.9, RTX 40) and Blackwell (12.0, RTX 50), the classes the engine was
+/// tested on; a developer's build may name others in `ARES_CUDA_ARCHS`. A
+/// device of any other class is refused when it is opened
+/// ([`DeviceInfo::check_class`]).
 pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/classes.rs"));
 
 impl DeviceInfo {

@@ -10,7 +10,7 @@ source to a first answer.
 | Item | Needed for |
 | --- | --- |
 | Linux, with the GPU's driver (NVIDIA's for CUDA; a Vulkan 1.2 driver otherwise, such as Mesa's RADV for AMD) | running |
-| An Ampere (RTX 30) or Ada (RTX 40) card for CUDA; any other GPU runs through Vulkan, see [hardware.md](hardware.md) | running |
+| An Ampere (RTX 30), Ada (RTX 40) or Blackwell (RTX 50) card for CUDA; any other GPU runs through Vulkan, see [hardware.md](hardware.md) | running |
 | Rust 1.95 or newer (`rust-toolchain.toml` picks the stable channel) | building |
 | CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards of the tested classes only; not for running, and not on a machine without them |
 | `glslc` 2024 or newer, from the Vulkan SDK or from LunarG's `shaderc` package | building the Vulkan shaders |
@@ -46,7 +46,7 @@ The build environment:
 
 | Variable | Meaning |
 | --- | --- |
-| `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card. Default: the tested classes, `86,89`. A class that is not tested can be named on purpose; the build warns. Classes below Ampere are an error. |
+| `ARES_CUDA_ARCHS` | Compute capabilities to build machine code for, such as `89` for one RTX 40 card. Default: the tested classes, `86,89,120`. A class that is not tested can be named on purpose; the build warns. Classes below Ampere are an error. |
 | `NVCC` | The CUDA compiler. Default: `$CUDA_PATH/bin/nvcc`, `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`, `/usr/local/cuda/bin/nvcc`. |
 | `GLSLC` | The shader compiler. Default: `glslc` on `PATH`, `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc`. |
 | `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). In a checkout git says it. Default: `unknown`. |
