@@ -905,7 +905,9 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
                 // up (the model's own waits first), and the error says if
                 // that did not work.
                 if outcome.is_err() {
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| worker.model.step_failed()));
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                        worker.model.step_failed(&worker.stream);
+                    }));
                 }
                 let released = outcome
                     .is_err()

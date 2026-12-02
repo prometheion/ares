@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ares_api::ExpertStats;
 use ares_core::units::Bytes;
-use ares_cuda::{Event, Stream};
+use ares_cuda::{Device, DevicePtr, Escape, Event, Stream};
 use ares_runtime::vram::{VramHeld, VramUser};
 use ares_runtime::{ModelError, PinnedRam, RecordView};
 
@@ -29,6 +29,7 @@ use super::feed::Feed;
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
+use super::options::WorkerLag;
 use super::part::{Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
@@ -51,9 +52,14 @@ use crate::qwen4exp::Config;
 /// this far ahead never leaves a device without work.
 pub(super) const LEAD_LAYERS: usize = 6;
 
-/// How long a failed step serves the store so that the kernels that wait for
-/// an expert can end, before the device threads leave it.
+/// How long a failed step serves the store, so that the kernels that wait for
+/// an expert can end, and lets the kernels go that wait for the other device,
+/// before the device threads leave it.
 const DRAIN: Duration = Duration::from_secs(5);
+
+/// How often a failed step lets the kernels go that wait for the other device
+/// ([`Flow::release_waiters`]).
+const RELEASE_EVERY: Duration = Duration::from_micros(200);
 
 /// How often a wait of a second or more looks at what the steps moved ([`Flow::check`]).
 const LOOK_EVERY: Duration = Duration::from_millis(10);
@@ -131,13 +137,14 @@ pub(super) struct Flow {
     /// Whether the running step runs on the loan.
     pub(super) on_loan: AtomicBool,
     /// Prompts read layer by layer (`runtime/pass.rs`): the most rows of one (0: none), what
-    /// each part keeps of a row, the picks of a row, the loan of the pass that runs or ran
-    /// last, and whether the step being run is a pass.
+    /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
+    /// ran last.
     pub(super) pass_rows: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
-    pub(super) pass_completed: AtomicBool,
+    /// The number of the pass that read its last rows in the running step (0: none).
+    pub(super) pass_completed: AtomicU64,
     /// In a step of a pass: a part paused it; and by layers, the residuals of micro-batches
     /// the device before has handed over and the next has released.
     pub(super) pass_paused: AtomicBool,
@@ -149,6 +156,8 @@ pub(super) struct Flow {
     pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
+    /// How a test holds the worker's thread back in a pass.
+    pub(super) worker_lag: Option<WorkerLag>,
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
     /// pieces cover now, and the engine's RAM, which books them.
     pub(super) far: Vec<Arc<Mutex<FarPool>>>,
@@ -167,8 +176,46 @@ pub(super) struct Flow {
     pub(super) ordinals: Vec<u32>,
     pub(super) vram_allowed: Vec<AtomicU64>,
     pub(super) vram_seen: Mutex<Vec<VramHeld>>,
+    /// Both devices on every layer: per part, the way out of its kernels that
+    /// wait for the other part's ([`Flow::release_waiters`]), while the part is
+    /// open.
+    pub(super) exits: Vec<Mutex<Option<Exit>>>,
     /// Where the host's time went.
     pub(super) host: HostClock,
+}
+
+/// What lets the kernels of a part go that wait on its device for the flags the other part's
+/// kernels write: the flags, and how many exchanges a step numbers.
+pub(super) struct Exit {
+    escape: Escape,
+    flags: DevicePtr,
+    per_step: u32,
+}
+
+impl Exit {
+    /// The exit of a part on `device` whose flags are the `n` at `flags`, in steps that number
+    /// `per_step` exchanges.
+    ///
+    /// # Safety
+    ///
+    /// The flags must be the part's, on `device`, and live until the exit is taken out of
+    /// the flow ([`Flow::close_exit`]).
+    pub(super) unsafe fn new(
+        device: &Device,
+        flags: DevicePtr,
+        n: u32,
+        per_step: u32,
+    ) -> Result<Self, ModelError> {
+        Ok(Self { escape: Escape::new(device, n as usize)?, flags, per_step })
+    }
+
+    /// Writes the flags ahead of every exchange of step `step` and of any step near it.
+    fn release(&mut self, step: u64) -> Result<(), ModelError> {
+        let ahead = (step as u32).wrapping_mul(self.per_step).wrapping_add(1 << 30);
+        // SAFETY: the flags are the escape's, and live as long as it (`Exit::new`).
+        unsafe { self.escape.write(self.flags, ahead)? };
+        Ok(())
+    }
 }
 
 impl Flow {
@@ -208,13 +255,14 @@ impl Flow {
             pass_sizes: Vec::new(),
             top_k,
             pass: Mutex::new(None),
-            pass_completed: AtomicBool::new(false),
+            pass_completed: AtomicU64::new(0),
             pass_paused: AtomicBool::new(false),
             pass_sent: AtomicUsize::new(0),
             pass_released: AtomicUsize::new(0),
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
+            worker_lag: None,
             far: Vec::new(),
             far_live: Mutex::new(Vec::new()),
             pages_live: Mutex::new(Vec::new()),
@@ -223,6 +271,7 @@ impl Flow {
             ordinals: Vec::new(),
             vram_allowed: (0..parts).map(|_| AtomicU64::new(u64::MAX)).collect(),
             vram_seen: Mutex::new(Vec::new()),
+            exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
         }
     }
@@ -463,7 +512,7 @@ impl Flow {
                 drop(far_live);
                 self.lend_pass(&mut feed, pass, far_reach)?;
             }
-            self.pass_completed.store(false, Ordering::Release);
+            self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
             let wide = rows > self.own_rows && windows.is_some() && pass.is_none();
             if wide {
@@ -751,16 +800,54 @@ impl Flow {
         }
     }
 
-    /// Serves the store for a while so that kernels that wait for an expert
-    /// can end: after a step failed, before its buffers are freed.
+    /// After a step failed, before its buffers are freed: serves the store, so
+    /// that kernels that wait for an expert can end, and lets the kernels of
+    /// both devices go that wait for each other, until this thread's device is
+    /// `idle` or [`DRAIN`] has passed. What the released kernels compute is
+    /// meaningless, in a step nobody reads.
+    ///
+    /// The other device's kernels too: its thread may be where it releases
+    /// nothing. And again and again: what a device had queued before the
+    /// failure still runs, and each exchange among it writes the other device's
+    /// flags with the number it had, behind the later kernels that wait there.
+    /// Once this device is idle it writes none any more, and the last release
+    /// holds.
     pub(super) fn drain(&self, idle: impl Fn() -> bool) {
         let started = Instant::now();
+        let (mut serves, mut released) = (true, None);
         while !idle() && started.elapsed() < DRAIN {
-            if self.pump().is_err() {
-                break;
+            if released.is_none_or(|at: Instant| at.elapsed() >= RELEASE_EVERY) {
+                self.release_waiters();
+                released = Some(Instant::now());
             }
+            serves = serves && self.pump().is_ok();
             std::hint::spin_loop();
         }
+        self.release_waiters();
+    }
+
+    /// Lets the kernels go that wait on either device for the other's, where both are on
+    /// every layer: a thread that failed, or that found the step standing still, leaves them
+    /// waiting for exchanges nobody enqueues, and with them the end of its step, the stop of
+    /// its thread and the memory of its device (#135).
+    fn release_waiters(&self) {
+        let step = self.begun.load(Ordering::Acquire);
+        for exit in &self.exits {
+            if let Some(exit) = exit.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                // What cannot be written leaves the kernels waiting, as without it.
+                let _ = exit.release(step);
+            }
+        }
+    }
+
+    /// Part `index` is open, and `exit` lets its kernels go.
+    pub(super) fn open_exit(&self, index: usize, exit: Exit) {
+        *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    }
+
+    /// Part `index` closes: its flags go.
+    pub(super) fn close_exit(&self, index: usize) {
+        *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Nothing runs and nobody waits ([`Model::idle`](ares_runtime::Model::idle)):
@@ -809,8 +896,9 @@ impl Flow {
             }
             // A pass that ended in this step has read its rows; its loan stays until the
             // next step begins.
-            if self.pass_completed.load(Ordering::Acquire) {
-                self.pass_done();
+            match self.pass_completed.load(Ordering::Acquire) {
+                0 => {}
+                generation => self.pass_done(generation),
             }
             // VRAM lent for wide steps goes back after the first step that did
             // not run on it: that step's start still read what the last one
@@ -857,6 +945,19 @@ impl Flow {
             if now != seen {
                 (started, seen) = (Instant::now(), now);
             }
+            self.check(started, what)?;
+            self.pump()?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// Serves the store until everything enqueued on `stream` has run: where a step must not
+    /// go on before, and what is enqueued may wait for the other device (which a wait in the
+    /// driver would do for ever once the other part failed).
+    pub(super) fn wait_until_idle(&self, stream: &Stream, what: &str) -> Result<(), ModelError> {
+        let started = Instant::now();
+        while !stream.is_idle()? {
             self.check(started, what)?;
             self.pump()?;
             std::hint::spin_loop();

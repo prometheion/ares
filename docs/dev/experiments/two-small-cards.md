@@ -558,6 +558,69 @@ tokens, too few to say; an A/B of decode is owed. The tensor split's warm-up pas
 took 88 to 124 s against 22 to 24 s on the split by layers, both from cold tiers: not looked
 into.
 
+## The pass that stood still with both devices on every layer (#135)
+
+2026-12-01 and 02, the local RTX 4070 + RTX 3060 (both on every layer, the patched driver), Swift
+IQ2_XS, `--ram 8G --drafters mtp-q2_0.gguf`, every start with an empty cache directory, beside the
+other agents' builds (load 3 to 35) unless said.
+
+**On main** (87de7a55, test wave 1, lane api): fresh prompts of 190 to 900 tokens one after
+another (`stall-main.py`: cycles in the thinking, eight passes of 364 tokens, six of 150 to 860)
+stood still after 98 and 196 requests, with `per part [2, 1] layers are enqueued and [1, 0] have
+their route record handled`, and the engine kept 11.29 + 11.14 GiB, its threads and a hung
+reload. A build with prints of the picks' count stood still after about 220 requests and said
+why, for 31 s: the worker waited for count 1 while the count was 2 (it had missed it), and the
+mixer for count 2, whose copies wait on its device for the worker's output of layer 0.
+
+**The fix** (`Enqueued` in `device/misses.rs`: a count beyond the layer says its picks have
+arrived), on two cards:
+
+- `a_pass_whose_worker_comes_late_to_every_layer_answers` holds the worker until the mixer has
+  enqueued the next layer's copies. With main's rule its first pass (20 rows) stands still with
+  the field's message; with the fix every pass of 2, 3 and 4 micro-batches answers.
+- A checksum of the picks each part read, for every layer of 12 passes of 20, 40 and 64 rows, with
+  the worker in time and late: the worker's were the mixer's in every layer. The tokens were the
+  same in time and late (one in-time run of 40 rows flipped a near tie at token 6; the tiers fill
+  during the first request).
+- The stress of main on the fix (`ares` 99057d3c), holds of 12 minutes:
+
+| Hold | Load | Requests | Answered | Slowest |
+| --- | --- | --- | --- | --- |
+| 1 | 8 to 35 | 240 | 240 | 29.0 s (a pass of 364 tokens at load 26.8, the next 3.4 s) |
+| 2 | 5 to 29 | 272 | 272 | 11.5 s |
+| 3 | 3 to 7 | 256 | 256 | 11.3 s |
+| 4 | 4 to 8 | 272 | 272 | 11.5 s |
+| 5 | 4 to 8 | 320 | 320 | 11.2 s |
+
+An hour, 1360 requests, none stood still. Main stood still within 6 and 10 minutes.
+
+**The take-down.** A forced stall in the server: ptrace held the mixer's thread 1.5 s into a
+prompt of about 900 tokens, 45 s long. The step stood still (`44s ... [13, 13] enqueued,
+[12, 13] handled`), and 1 s later the engine had no thread left and held nothing on either card
+(4 MiB used); the next request loaded the model again and answered in 27.7 s, a pass after it
+too. Main kept both cards' memory and could not load again. Holding the worker's thread the same
+way did not fail the step: the request answered 45 s late. The mixer's thread slept meanwhile,
+most likely on the store's lock, which the held thread then had; a wait on a lock does not count
+toward the limit. In the tests (`an_engine_that_failed_gives_its_threads_and_its_memory_back`: a
+pass that stands still at layer 0 and 2, an error and a panic on either device in a pass and
+between tokens) every engine stopped in 0.12 to 0.18 s; with main's drains the first case
+stopped after the 10 s patience, a thread and 394 MiB left.
+
+**Not slower**, `ab.py`: four prompts each of 398, 896, 1752 and 4324 tokens and 96 tokens of
+decode, a start per arm, alone on the machine (`quiet.sh exclusive`), load below 1.5 at each start
+(2.5 to 6.8 during, the server's own); medians in tokens/s, main / fix:
+
+| Pair, order | Load at start | 398 | 896 | 1752 | 4324 | Decode (398 to 4324) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1, main first | 1.48 / 1.47 | 32.9 / 46.2 | 74.0 / 99.2 | 144.2 / 168.1 | 302.7 / 342.5 | 36.6-40.7 / 39.3-42.6 |
+| 2, fix first | 1.40 / 1.43 | 44.4 / 48.5 | 96.7 / 88.4 | 140.1 / 153.9 | 300.5 / 327.1 | 34.5-39.5 / 35.6-42.4 |
+
+Not slower: the fix is ahead in 7 of 8 prompt medians, in both orders, and behind once (896
+tokens in pair 2, 9 %); main's own medians differ by up to 35 % between the pairs, so no gain is
+claimed (perhaps the MTP block that follows a pass, which now serves the store while it waits for
+the micro-batch before, where it waited in the driver). Decode goes with the drafts accepted
+(0.37 to 0.64 a draft) on both.
+
 ## Proposals (not built)
 
 Ranked by what they would give the colleague's setup:

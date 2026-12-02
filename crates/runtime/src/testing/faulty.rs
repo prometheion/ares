@@ -5,10 +5,12 @@
 use ares_api::{EngineError, ModelCard, Prompt};
 use ares_state::PageLayout;
 
+use crate::exec::Pick;
 use crate::model::{
     ContextSpec, DeviceContext, DeviceModel, LinkSpec, Logits, Model, ModelDrafts, ModelError,
     PrefixCache, Split, StepContext,
 };
+use crate::record::RecordView;
 
 /// How the part fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.page_entry(page)
     }
 
+    fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
+        self.inner.before_step(record)
+    }
+
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {
         self.inner.page_layout(cells_per_page)
     }
@@ -176,6 +182,26 @@ impl DeviceModel for FaultyPart {
         self.inner.enqueue(step)
     }
 
+    fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
+        self.inner.wait(end)
+    }
+
+    fn picked(&mut self, picks: &[Pick]) {
+        self.inner.picked(picks);
+    }
+
+    fn paused(&self) -> bool {
+        self.inner.paused()
+    }
+
+    fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
+        self.inner.rows_not_exact(out);
+    }
+
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        self.inner.model_draft_probs(out);
+    }
+
     fn logit_tokens(&self) -> ares_cuda::DevicePtr {
         self.inner.logit_tokens()
     }
@@ -188,7 +214,7 @@ impl DeviceModel for FaultyPart {
         self.inner.model_draft_ms()
     }
 
-    fn step_failed(&mut self) {
-        self.inner.step_failed();
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.inner.step_failed(stream);
     }
 }

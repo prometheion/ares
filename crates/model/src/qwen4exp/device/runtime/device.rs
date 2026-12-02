@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use ares_cuda::{DevicePtr, Event, MAX_BATCH, StepRecord, Stream};
+use ares_cuda::{Device, DevicePtr, Event, MAX_BATCH, StepRecord, Stream};
 use ares_runtime::{
     DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, Pick, StepContext, TowerJob,
     TransferContext,
 };
 
-use super::super::flow::{Flow, Routing, Turn, wide_layer};
+use super::super::flow::{Exit, Flow, Routing, Turn, wide_layer};
 use super::super::invalid;
 use super::super::misses::SpanPicks;
 use super::super::mtp::MtpBlock;
@@ -140,11 +140,23 @@ impl std::fmt::Debug for Qwen4ExpDevice {
     }
 }
 
+impl Drop for Qwen4ExpDevice {
+    fn drop(&mut self) {
+        // The flags go with the part: no thread writes them from here on.
+        self.flow.close_exit(self.index);
+    }
+}
+
 impl Qwen4ExpDevice {
-    /// The stream is idle: nothing of a failed step waits for the host any
-    /// more.
-    fn settle(&self, stream: &Stream) {
-        self.flow.drain(|| stream.is_idle().unwrap_or(true));
+    /// The kernels of this part that wait for the other part's can be let go from now on
+    /// ([`Flow::drain`]).
+    pub(super) fn open_exit(&self, device: &Device) -> Result<(), ModelError> {
+        if let Some((flags, n)) = self.part.exchange_flags() {
+            // SAFETY: the flags are the part's, which lives until `drop` has closed the exit.
+            let exit = unsafe { Exit::new(device, flags, n, self.per_step)? };
+            self.flow.open_exit(self.index, exit);
+        }
+        Ok(())
     }
 
     fn enqueue_step(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
@@ -457,7 +469,6 @@ impl DeviceModel for Qwen4ExpDevice {
         let result = self.enqueue_step(step);
         if result.is_err() {
             self.flow.fail();
-            self.settle(step.stream);
         }
         result
     }
@@ -466,7 +477,6 @@ impl DeviceModel for Qwen4ExpDevice {
         let result = self.wait_step(end);
         if result.is_err() {
             self.flow.fail();
-            self.flow.drain(|| end.is_done().unwrap_or(true));
         }
         result
     }
@@ -523,9 +533,11 @@ impl DeviceModel for Qwen4ExpDevice {
 
     /// The other parts' waits of the step give up at once: a step that failed where this
     /// part did not see it (a panic in it) leaves the flow not knowing, and the other parts
-    /// waited until their step stood still for its limit.
-    fn step_failed(&mut self) {
+    /// waited until their step stood still for its limit. Nothing of the step waits on this
+    /// device any more, for the host or for the other device, when this returns.
+    fn step_failed(&mut self, stream: &Stream) {
         self.flow.fail();
+        self.flow.drain(|| stream.is_idle().unwrap_or(true));
     }
 
     fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
