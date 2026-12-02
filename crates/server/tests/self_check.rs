@@ -37,10 +37,16 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
         out.to_str().unwrap(),
         "--ram",
         "4G",
+        "--models-dir",
+        dir.join("by-name").to_str().unwrap(),
     ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("self-check: Qwen3.5 0.8B: not found"), "{stderr}");
+    // A models directory that is not there is not searched, and without a device nothing is fetched.
+    assert!(stderr.contains(&format!("self-check: looking in {} and below", models.display())));
+    assert!(!stderr.contains("fetched into the models directory"), "{stderr}");
+    assert!(!dir.join("by-name").exists());
 
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("a JSON report");
@@ -50,6 +56,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert_eq!(report["result"], "incomplete");
     assert!(report["step"].is_null(), "{}", report["step"]);
     assert_eq!(report["settings"]["ram_bytes"], 4u64 << 30);
+    assert!(report["settings"]["models_dir"].as_str().unwrap().ends_with("by-name"));
     assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
     assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
     assert!(report["machine"]["ram"]["total_bytes"].as_u64().unwrap() > 0);

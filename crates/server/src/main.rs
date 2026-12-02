@@ -122,7 +122,9 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     tracing::info!("{}", ares_server::BUILD_INFO);
     tracing::info!("self-check: {check:?}");
     log_panics();
-    let code = match ares_server::selfcheck::run(&check).await {
+    // The one client there is: what it may fetch is the 0.8B of the correctness run.
+    let hub = Some(ares_hub::Hub::hugging_face());
+    let code = match ares_server::selfcheck::run(&check, hub).await {
         Ok(report) if report.result == "failed" => 1,
         Ok(_) => 0,
         Err(message) => {

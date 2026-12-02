@@ -4,7 +4,8 @@
 whether the engine computes right on it, and how fast it runs a few fixed
 scenarios. It writes a JSON file and a short summary in Markdown, for a
 [hardware report](https://github.com/prometheion/ares/issues/new?template=hardware-report.yml).
-Ares sends nothing anywhere: what you post is up to you.
+Ares sends nothing anywhere: what you post is up to you. The one thing it may fetch is
+the small model of the correctness run, when it finds none (below).
 
 Most hardware Ares will meet has never been tested by its developers (other
 NVIDIA classes, AMD and Intel through Vulkan, little RAM, slow drives). A report
@@ -20,10 +21,11 @@ ares --self-check quick --self-check-models ~/models
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--self-check <quick\|full>` | Run the check. `quick` takes a few minutes; `full` adds contexts and prompts of 32k tokens, an agent turn after 16k tokens, and runs each scenario of up to 16k tokens three times. | |
-| `--self-check-models <LIST>` | Directories (their first level) and model files to find the models in, separated by commas. A `~` at the start of an item is your home directory, in every item (a shell expands it only in the first). | the current directory |
+| `--self-check-models <LIST>` | Directories (and what is below them, four levels deep; hidden directories are passed over) and model files to find the models in, separated by commas; the models directory is searched besides them. A `~` at the start of an item is your home directory, in every item (a shell expands it only in the first). | the current directory |
 | `--self-check-out <FILE>` | The JSON file, a name ending in `.json`; the summary goes beside it with `.md`, and the log with `.log` unless `--log-file` names another (which must not be the report or its summary). | `ares-self-check-<date>-<time>.json` |
 
-The check takes, besides these, only the facts of the machine: `--ram`,
+The check takes, besides these, only the facts of the machine: `--models-dir`
+(where models by name are kept, [options.md](options.md#a-model-by-name)), `--ram`,
 `--vram`, `--devices`, `--log-format` and `--log-file`, as the server takes
 them ([options.md](options.md)). Every other option is refused, from the
 command line, the environment or a config file: the settings of the scenarios
@@ -43,9 +45,10 @@ it was in. Post that one too, with the `.log`: it says where the machine stops.
 
 ## The models
 
-The check looks for three models and tells them apart by what their GGUF files
-say, not by their names. A model that is not there is skipped, and the check
-says which file to get and where:
+The check looks for three models in the places named and in the models
+directory, and tells them apart by what their GGUF files say, not by their
+names. A model that is not there is skipped, and the check says which file to
+get and where; the 0.8B alone it fetches itself:
 
 | Model | File to download | From |
 | --- | --- | --- |
@@ -53,7 +56,14 @@ says which file to get and where:
 | Qwen3.8 27B | `Qwen3.8-27B-UD-Q4_K_S.gguf` (14.3 GiB); for less than about 20 GiB of VRAM `Qwen3.8-27B-UD-IQ2_XXS.gguf` (6.7 GiB) | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
 | Qwen3.8 Flash-Next | `Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf` and its two other parts (70 GiB), and its MTP block `MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf` | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) |
 
-The 0.8B is the one the check needs: without it there is no correctness run.
+The 0.8B is the one the check needs: without it there is no correctness run. So
+when none is found and a device would run it, the check fetches it from
+Hugging Face at the revision Ares names, checks its sha256, and keeps it in the
+models directory (`unsloth/Qwen3.5-0.8B-GGUF/` there), where the next check
+finds it; the log says what it fetched, from where, how large, and where it is.
+Nothing else is fetched, and nothing is sent. Without the network, with too
+little room or with a wrong checksum, the check goes on, and the correctness
+run counts as skipped with the reason and where to place the file by hand.
 Flash-Next runs larger than RAM, its experts read from the drive while it runs,
 so a machine with little RAM can run it too, slowly.
 
@@ -139,7 +149,7 @@ milliseconds as named.
 | `step` | the step the check was in when it wrote the file, as it printed it: in a finished report `null`, in a `"running"` one where it stopped |
 | `problems` | what failed, a line each |
 | `ares` | `info` (as `ares --version`), `version`, `commit` |
-| `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
+| `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; `models_dir` (searched too, and where a missing 0.8B goes); the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
 | `machine.os` | `name`, `kernel`, `arch` |
 | `machine.cpu` | `model`, `cores` (physical), `threads`, `features` (`avx2`, `fma`, `f16c`, `avx_vnni`, `avx512f`, `avx512_vnni`) |
 | `machine.ram` | `total_bytes`, `available_bytes` at the start, `limit_bytes` (`--ram`) |

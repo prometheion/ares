@@ -1,5 +1,7 @@
 //! The models of the self-check: found in the directories and files the user
-//! names, told apart by what their GGUF metadata says, not by their names.
+//! names and in the models directory, below them too, told apart by what their
+//! GGUF metadata says, not by their names. The 0.8B the correctness run needs is
+//! fetched into the models directory when none is found ([`small`]).
 //!
 //! The check knows three models (the small Qwen3.5 0.8B, Qwen3.8 27B and
 //! Qwen3.8 Flash-Next) and Flash-Next's MTP block in a file of its own. Of
@@ -7,9 +9,20 @@
 //! in its order, then the others, the largest first: the first that loads is
 //! the one measured.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
+use ares_core::units::Bytes;
+use ares_hub::{Dir, FetchError, Hub, Single};
 use serde::Serialize;
+
+/// How far below a directory that is named the search looks: as deep as the models directory keeps
+/// the parts of a split model (`unsloth/<repository>/<quant>/`), and one more.
+const DEPTH: usize = 4;
+
+/// The most directories one place is searched in, so that a place such as a home directory ends.
+const MOST_DIRECTORIES: usize = 10_000;
 
 /// The models the self-check runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -127,25 +140,22 @@ fn later_part(name: &str) -> bool {
             .is_some_and(|part| part > 1)
 }
 
-/// Looks at every `.gguf` in `places` (directories, not searched below
-/// their first level, and files).
+/// Looks at every `.gguf` in `places`: files, and directories with what is
+/// below them ([`DEPTH`] levels; hidden directories are passed over, and each
+/// directory is searched once, however it is reached).
 pub fn search(places: &[PathBuf]) -> Found {
     let mut found = Found::default();
     let mut files = Vec::new();
+    let mut seen = HashSet::new();
     for place in places {
         if place.is_dir() {
-            match std::fs::read_dir(place) {
-                Ok(entries) => {
-                    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                    entries.sort();
-                    files.extend(
-                        entries
-                            .into_iter()
-                            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "gguf")),
-                    );
-                }
-                Err(error) => found.passed_over.push(format!("{}: {error}", place.display())),
-            }
+            let mut walk = Walk {
+                files: &mut files,
+                found: &mut found,
+                seen: &mut seen,
+                left: MOST_DIRECTORIES,
+            };
+            walk.dir(place, DEPTH);
         } else if place.is_file() {
             files.push(place.clone());
         } else {
@@ -166,6 +176,102 @@ pub fn search(places: &[PathBuf]) -> Found {
         }
     }
     found
+}
+
+/// A search below one place.
+struct Walk<'a> {
+    files: &'a mut Vec<PathBuf>,
+    found: &'a mut Found,
+    /// The directories searched, as their real paths.
+    seen: &'a mut HashSet<PathBuf>,
+    /// How many more directories may be searched.
+    left: usize,
+}
+
+impl Walk<'_> {
+    fn dir(&mut self, dir: &Path, depth: usize) {
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+        if !self.seen.insert(real) {
+            return;
+        }
+        if self.left == 0 {
+            let said =
+                format!("{}: not searched, {MOST_DIRECTORIES} directories were", dir.display());
+            self.found.passed_over.push(said);
+            return;
+        }
+        self.left -= 1;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.found.passed_over.push(format!("{}: {error}", dir.display()));
+                return;
+            }
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            let hidden =
+                path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            if path.is_dir() {
+                if depth > 0 && !hidden {
+                    self.dir(&path, depth - 1);
+                }
+            } else if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
+                self.files.push(path);
+            }
+        }
+    }
+}
+
+/// The 0.8B the correctness run holds the devices to: the first one `found`, else `reference`
+/// fetched from `hub` into the models directory `dir`, where it is kept for the next check. Without a
+/// hub (the tests of the binary), without the network, without room or with a wrong checksum, the
+/// error says why and where to place the file by hand.
+pub(crate) fn small(
+    found: &Found,
+    reference: &Single,
+    dir: Option<&Dir>,
+    hub: Option<&Hub>,
+) -> Result<PathBuf, String> {
+    if let Some(file) = found.of(Role::Small).first() {
+        return Ok(file.path.clone());
+    }
+    let url = format!("https://huggingface.co/{}", reference.source.repository);
+    let by_hand = match dir {
+        Some(dir) => format!(
+            "place {} of {url} as {}, or in a directory of --self-check-models",
+            reference.file.path,
+            dir.path(&reference.source, &reference.file).display()
+        ),
+        None => format!(
+            "download {} from {url} into a directory of --self-check-models",
+            reference.file.path
+        ),
+    };
+    let (Some(dir), Some(hub)) = (dir, hub) else {
+        return Err(format!("the 0.8B is missing: {by_hand}"));
+    };
+    let path = dir.path(&reference.source, &reference.file);
+    tracing::info!(
+        "the 0.8B is missing: fetching {} ({}) of {} at {}, sha256 checked, to {}; it is kept there \
+         for the next check",
+        reference.file.path,
+        Bytes(reference.file.bytes),
+        reference.source.repository,
+        reference.source.revision,
+        path.display()
+    );
+    let files = std::slice::from_ref(&reference.file);
+    match crate::load::fetch_files(hub, dir, &reference.source, files, &AtomicBool::new(false)) {
+        Ok(()) => Ok(path),
+        Err(error @ (FetchError::NoNetwork { .. } | FetchError::Status { .. })) => {
+            Err(format!("the 0.8B is missing and was not fetched: {error}"))
+        }
+        Err(error) => {
+            Err(format!("the 0.8B is missing and was not fetched: {error}; or {by_hand}"))
+        }
+    }
 }
 
 fn look(file: &Path) -> Result<Option<Candidate>, String> {
@@ -245,5 +351,104 @@ mod tests {
         assert!(names(Role::FlashNext).is_empty());
         assert_eq!(found.passed_over.len(), 3, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
+    }
+
+    #[test]
+    fn directories_are_searched_below_and_each_once() {
+        let dir = std::env::temp_dir().join(format!("ares-found-below-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let small = || {
+            Builder::new()
+                .str("general.architecture", "qwen35")
+                .u32("qwen35.block_count", 24)
+                .u32("qwen35.embedding_length", 1024)
+                .tensor_f32("x", &[4], &[0.0; 4])
+        };
+        for (below, name) in [
+            ("unsloth/Qwen3.5-0.8B-GGUF", "a.gguf"),
+            ("a/b/c/d", "four.gguf"),
+            ("a/b/c/d/e", "five.gguf"),
+            (".hidden", "h.gguf"),
+        ] {
+            std::fs::create_dir_all(dir.join(below)).unwrap();
+            small().write(dir.join(below).join(name)).unwrap();
+        }
+        // A link back up is no loop, and a place named twice is searched once.
+        std::os::unix::fs::symlink(&dir, dir.join("a/b/up")).unwrap();
+        let found = search(&[dir.clone(), dir.join("a")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let names: Vec<String> = found
+            .of(Role::Small)
+            .iter()
+            .map(|c| c.path.file_name().unwrap().to_string_lossy().into())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?} {:?}", found.passed_over);
+        assert!(names.contains(&"a.gguf".to_owned()) && names.contains(&"four.gguf".to_owned()));
+    }
+
+    mod small {
+        use ares_hub::{Dir, Hub, Single};
+
+        use super::super::*;
+        use crate::load::hub_server::{SOURCE, Server, file, pace, scratch};
+
+        fn world(name: &str) -> (Server, &'static Single, Dir, Hub, Vec<u8>) {
+            let server = Server::start();
+            let (file, data) = file("Small-Q4_K_M.gguf", 3000, 7);
+            server.add(&SOURCE, &file, &data);
+            let reference: &'static Single = Box::leak(Box::new(Single { source: SOURCE, file }));
+            let hub = Hub::at(&server.origin, pace());
+            (server, reference, Dir::new(scratch(name)), hub, data)
+        }
+
+        #[test]
+        fn the_one_found_is_taken_else_it_is_fetched_once_and_kept() {
+            let (server, reference, dir, hub, data) = world("small-fetched");
+            let found = Found {
+                candidates: vec![Candidate {
+                    role: Role::Small,
+                    path: PathBuf::from("/m/small.gguf"),
+                    bytes: 1,
+                    file_type: None,
+                    known: false,
+                }],
+                passed_over: Vec::new(),
+            };
+            let taken = small(&found, reference, Some(&dir), Some(&hub)).unwrap();
+            assert_eq!(taken, PathBuf::from("/m/small.gguf"));
+            assert!(server.requests().is_empty(), "found: nothing is asked");
+
+            let path = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap();
+            assert_eq!(path, dir.path(&SOURCE, &reference.file));
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            assert!(!server.requests().is_empty());
+            // It is kept, and the next check finds it where it searches.
+            assert!(dir.kept(&SOURCE, &reference.file) == ares_hub::Kept::Ready);
+            let again = search(&[dir.root().to_owned()]);
+            assert!(again.passed_over.iter().any(|said| said.contains("Small-Q4_K_M.gguf")));
+        }
+
+        #[test]
+        fn without_the_network_or_a_client_it_says_where_to_place_the_file() {
+            let (server, reference, dir, hub, _) = world("small-offline");
+            server.leave();
+            let error = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap_err();
+            assert!(error.starts_with("the 0.8B is missing and was not fetched: "), "{error}");
+            let place = dir.path(&SOURCE, &reference.file);
+            assert!(error.contains(&format!("place the file by hand as {}", place.display())));
+            assert!(!place.exists());
+
+            // The tests of the binary have no client: nothing is asked.
+            let error = small(&Found::default(), reference, Some(&dir), None).unwrap_err();
+            assert!(
+                error.starts_with(
+                    "the 0.8B is missing: place Small-Q4_K_M.gguf of \
+                     https://huggingface.co/someone/Model-GGUF as "
+                ),
+                "{error}"
+            );
+            let error = small(&Found::default(), reference, None, Some(&hub)).unwrap_err();
+            assert!(error.contains("into a directory of --self-check-models"), "{error}");
+        }
     }
 }

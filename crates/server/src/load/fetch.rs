@@ -122,7 +122,7 @@ fn files(
 }
 
 /// Fetches files of one repository, with its progress in the log.
-pub(super) fn get(
+pub(crate) fn get(
     hub: &Hub,
     dir: &Dir,
     source: &Source,
@@ -218,7 +218,7 @@ fn minutes(seconds: u64) -> String {
 
 #[cfg(test)]
 #[path = "../../../hub/tests/common/mod.rs"]
-pub(super) mod hub_server;
+pub(crate) mod hub_server;
 
 #[cfg(test)]
 mod tests {

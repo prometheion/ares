@@ -159,7 +159,8 @@ pub struct SelfCheck {
 /// The options a self-check takes besides its own: the facts about the
 /// machine, and where the log goes. Its settings are otherwise fixed, so that
 /// reports compare.
-const SELF_CHECK_TAKES: &[&str] = &["--ram", "--vram", "--devices", "--log-format", "--log-file"];
+const SELF_CHECK_TAKES: &[&str] =
+    &["--models-dir", "--ram", "--vram", "--devices", "--log-format", "--log-file"];
 
 /// What `ares setup` is to do, and where its log goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -646,6 +647,7 @@ pub fn parse_with(
             ram: model.load.ram,
             vram: vram_given,
             devices: model.load.devices,
+            models_dir: model.load.models_dir,
         };
         let summary = ares_server::selfcheck::summary_path(&check.out);
         if let Some(file) = &log.file
@@ -1563,7 +1565,7 @@ mod tests {
         assert_eq!(
             refused(&["--self-check", "quick", "--context", "4096"], &[]),
             "options '--self-check' and '--context': the self-check runs fixed settings and \
-             takes only --ram, --vram, --devices, --log-format, --log-file"
+             takes only --models-dir, --ram, --vram, --devices, --log-format, --log-file"
         );
         assert!(refused(&["--self-check", "quick", "--model", "m.gguf"], &[]).contains("--model"));
         // From the environment too, with the variable named.
