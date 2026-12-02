@@ -52,6 +52,31 @@ The build environment:
 | `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). In a checkout git says it. Default: `unknown`. |
 | `SOURCE_DATE_EPOCH` | The date of the build `ares --version` names, in seconds since 1970, for a build that is to come out the same twice. Default: the day of the build. |
 
+## Set it up
+
+`ares setup` asks two questions and leaves a preset file that serves the answer:
+
+```sh
+target/release/ares setup
+```
+
+It says what the machine has, asks for the model (Qwen3.8 27B or Flash-Next) and then for its quant, each
+with its download and what it would be here (the devices and the context, or the share of the experts in
+VRAM and RAM). The quant Ares recommends is the default, so Enter at every question is a served model. It
+fetches the files from Hugging Face (sha256 checked, into `~/.local/share/ares/models` or `--models-dir`),
+writes the model's MTP drafter in four and in two bits, loads the model once to choose between them and to
+see that it runs, and writes `ares.ini` (`ares-2.ini` where that is there: a file that is there is never
+changed). Then:
+
+```sh
+target/release/ares --models-preset ares.ini
+```
+
+Besides its answers it takes only `--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and
+`--log-file`; the engine's log goes to `ares-setup.log`. It needs a terminal (`ssh -t`, `docker run -it`): a
+script writes the preset itself, as below. Ctrl-C in the download keeps what came, and the next
+`ares setup` offers first to go on with it.
+
 ## Run a model
 
 Qwen3.8 27B by its name: Ares recommends a quant for the machine, fetches it from

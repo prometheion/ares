@@ -75,6 +75,7 @@ mod replay;
 mod responses;
 mod routes;
 pub mod selfcheck;
+pub mod setup;
 mod sorter;
 mod structured;
 mod systemone;

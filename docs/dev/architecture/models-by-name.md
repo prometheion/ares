@@ -101,6 +101,23 @@ machine that does not run the model) before the first byte, says what it fetches
 `names.rs` is everything that looks at the disk alone: what a name means, which quant, where the file
 is, what is missing. `load` resolves a name with it and refuses what is not there.
 
+## `ares setup`
+
+`crates/server/src/setup/` (#125): a mode of the server, as the self-check is, with the server's own steps
+behind a trait (`Steps`: the survey, the fetch, the load) and the dialogue over lines in and out (`Terminal`),
+so that a test scripts the one and fakes the other. The survey is `Machine::survey` and `recommend`, the
+same as a server's first start makes (the drive is not measured, so a drive is slow only where it turns).
+The fetch is `Loader::fetch` of a `DeviceLoader` with the one client there is, made by `main`, and its
+progress on the terminal is the size of the part on the disk, read once a second. The load is a `Models` of
+that loader, `Decide`: it writes the drafter in four and two bits and chooses it, as the first start of a
+server would, and is unloaded. What was chosen is read from the `.choice` files it wrote.
+
+What was begun (`Dir::begun`) is offered first, so a setup killed in a download, in the writing of the drafter
+or before the preset goes on where it was: the parts, the download of the drafter and its written levels are
+where any fetch or load finds them. The preset is written to a name of its own and linked to its name, which
+fails where a file is there; so a file is never changed, and none is half written. It always names the quant,
+so that a later Ares that would recommend another fetches nothing new.
+
 ## The recommendation
 
 `recommend.rs` asks the planner about every quant: for the dense model `Planning` of `load/qwen35.rs`, which

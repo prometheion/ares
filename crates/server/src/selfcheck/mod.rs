@@ -830,7 +830,7 @@ async fn benchmark(
 }
 
 /// A time as UTC, `2026-11-30T09:15:00Z`.
-fn utc(time: SystemTime) -> String {
+pub(crate) fn utc(time: SystemTime) -> String {
     let seconds = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (year, month, day) = civil_date(seconds / 86_400);
     let rest = seconds % 86_400;

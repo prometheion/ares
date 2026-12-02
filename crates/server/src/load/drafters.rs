@@ -32,6 +32,30 @@ use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 const DRAFTERS: &str = "drafters";
 const DOWNLOADS: &str = "drafters/download";
 
+/// What was chosen of the drafters of the models directory `dir` since `since`, a line each:
+/// `mtp: q4 kept (Q4: 1.13 drafts of three are right, ...)`.
+pub(crate) fn chosen_since(dir: &Dir, since: std::time::SystemTime) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.root().join(DRAFTERS)) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".choice") else { continue };
+        let fresh = entry.metadata().and_then(|found| found.modified()).is_ok_and(|at| at >= since);
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        if !fresh {
+            continue;
+        }
+        // `<model>-<kind>-<source>`, and the choice, the encoder and what was measured.
+        let kind = stem.split('-').nth(1).unwrap_or("drafter");
+        let mut said = text.lines();
+        let (choice, why) = (said.next().unwrap_or_default(), said.nth(1).unwrap_or_default());
+        let choice = if choice == "file" { "the drafter as it is" } else { choice };
+        lines.push(format!("{kind}: {choice} kept ({why})"));
+    }
+    lines.sort();
+    lines
+}
+
 /// What a loader does about a drafter that was not chosen yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Mode {

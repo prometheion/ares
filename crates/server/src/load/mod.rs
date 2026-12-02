@@ -54,6 +54,7 @@ use ares_runtime::Runtime;
 pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
 };
+pub(crate) use drafters::chosen_since as drafters_chosen;
 pub(crate) use files::chat_options;
 pub use ram::{follow, machine};
 pub(crate) use vram::room_before;

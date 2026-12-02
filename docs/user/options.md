@@ -251,6 +251,16 @@ the command line only.
 | `--self-check-models <LIST>` | Directories and model files to find the models in, separated by commas. Only with `--self-check`. | the current directory |
 | `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
 
+## Setup
+
+`ares setup` asks for a model and a quant, fetches them, loads the model once and writes a preset file
+([quickstart.md](quickstart.md#set-it-up)). `setup` is the first word; besides it, it takes only
+`--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and `--log-file`, and any other option, also
+from the environment or a config file, is refused. `--models-dir`, `--ram` and `--devices` go into the
+preset (`ram` into `[*]`, the most RAM of the server); `--vram` is in the command it prints. The log goes to
+`ares-setup.log` unless `--log-file` names another. Without a terminal on standard input and output it is
+refused with exit code 2; it ends with 0 when it wrote a preset and with 1 when it did not.
+
 ## The environment
 
 Every option except `--config`, `--help`, `--version` and the three of the

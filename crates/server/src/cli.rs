@@ -16,6 +16,7 @@ USAGE:
     ares --models-preset <FILE> [OPTIONS]
     ares --config <FILE> [OPTIONS]
     ares --self-check <quick|full> [OPTIONS]
+    ares setup [OPTIONS]
 
 Every option is also a variable of the environment, ARES_ and its name in
 capitals with underscores (ARES_TOP_P=0.9 for --top-p), and a line of the file
@@ -160,6 +161,20 @@ pub struct SelfCheck {
 /// reports compare.
 const SELF_CHECK_TAKES: &[&str] = &["--ram", "--vram", "--devices", "--log-format", "--log-file"];
 
+/// What `ares setup` is to do, and where its log goes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setup {
+    pub setup: ares_server::setup::Options,
+    /// `--vram`: the most VRAM the engine may hold on its devices.
+    pub vram: Option<VramCap>,
+    pub log: LogOptions,
+}
+
+/// The options `ares setup` takes: the facts of the machine, where the models go, and where the
+/// log goes. It asks for the rest.
+const SETUP_TAKES: &[&str] =
+    &["--models-dir", "--ram", "--vram", "--devices", "--log-format", "--log-file"];
+
 /// The options of `--log-format`, `--log-file` and `--log-text`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogOptions {
@@ -239,6 +254,8 @@ pub enum Command {
     Run(Box<Options>),
     /// `--self-check`: check the machine instead of serving.
     SelfCheck(Box<SelfCheck>),
+    /// `ares setup`: ask for a model, fetch it and write a preset.
+    Setup(Box<Setup>),
     Help,
     /// `--version`: print [`ares_server::BUILD_INFO`].
     Version,
@@ -425,7 +442,9 @@ pub fn parse_with(
     let mut check_places: Option<Vec<PathBuf>> = None;
     let mut check_out: Option<PathBuf> = None;
     let mut seen: Vec<&'static str> = Vec::new();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    // `setup` is a word, not an option: the first one.
+    let setup = args.next_if(|arg| arg == "setup").is_some();
     while let Some(arg) = args.next() {
         let whole =
             arg.to_str().ok_or_else(|| CliError::NotUnicode(arg.to_string_lossy().into_owned()))?;
@@ -539,6 +558,34 @@ pub fn parse_with(
         (None, _, true) => return Err(only_with_self_check("--self-check-out")),
         _ => {}
     }
+    if setup {
+        if self_check.is_some() {
+            return Err(CliError::Conflict {
+                flags: ["setup", "--self-check"],
+                reason: "they are two modes: run one, then the other".into(),
+            });
+        }
+        // It asks for the model itself: an option of a model or of the server, from any place,
+        // would not go into what it writes.
+        for given in file.iter().chain(&environ).chain(&line) {
+            if !SETUP_TAKES.contains(&given.flag) {
+                let error = CliError::Conflict {
+                    flags: ["setup", given.flag],
+                    reason: format!(
+                        "ares setup asks for the model and takes only {}; the preset it writes \
+                         takes every option",
+                        SETUP_TAKES.join(", ")
+                    ),
+                };
+                return Err(match &given.place {
+                    Some(place) => {
+                        CliError::Placed { place: place.clone(), message: error.to_string() }
+                    }
+                    None => error,
+                });
+            }
+        }
+    }
     if self_check.is_some() {
         // Its settings are fixed: an option it does not take, from any place,
         // would change what it measures or do nothing.
@@ -585,6 +632,10 @@ pub fn parse_with(
         })?;
     }
     let Reading { host, port, timeout, log, access, presets, vram, model, given } = reading;
+    if setup {
+        let setup = ares_server::setup::Options { given, vram: vram_given, log: log.file.clone() };
+        return Ok(Command::Setup(Box::new(Setup { setup, vram, log })));
+    }
     if let Some(mode) = self_check {
         let check = ares_server::selfcheck::Options {
             mode,
@@ -1465,6 +1516,39 @@ mod tests {
         // Without a home it stays as written.
         let check = self_check(&["--self-check", "quick", "--self-check-models", "~/b"], &[]);
         assert_eq!(check.check.places, [PathBuf::from("~/b")]);
+    }
+
+    #[test]
+    fn setup_is_the_first_word_and_takes_the_facts_of_the_machine_alone() {
+        let setup = match with(
+            &["setup", "--ram", "8G", "--models-dir=/m", "--devices", "1", "--vram", "10G"],
+            &[("ARES_LOG_FORMAT", "json")],
+        ) {
+            Ok(Command::Setup(setup)) => *setup,
+            other => panic!("{other:?}"),
+        };
+        let given = [("--ram", "8G"), ("--models-dir", "/m"), ("--devices", "1")];
+        assert_eq!(setup.setup.given, given.map(|(flag, value)| (flag, value.to_owned())));
+        assert_eq!(setup.setup.vram.as_deref(), Some("10G"));
+        assert_eq!(setup.vram, Some(VramCap::Every(10 << 30)));
+        assert!(setup.log.json);
+        assert!(matches!(with(&["setup"], &[]), Ok(Command::Setup(_))));
+
+        let refused = |args: &[&str], variables: &[(&str, &str)]| {
+            with(args, variables).expect_err("refused").to_string()
+        };
+        assert_eq!(
+            refused(&["setup", "--model", "qwen3.8-27b"], &[]),
+            "options 'setup' and '--model': ares setup asks for the model and takes only \
+             --models-dir, --ram, --vram, --devices, --log-format, --log-file; the preset it \
+             writes takes every option"
+        );
+        assert!(
+            refused(&["setup"], &[("ARES_PORT", "1")]).starts_with("ARES_PORT: options 'setup'")
+        );
+        assert!(refused(&["setup", "--self-check", "quick"], &[]).contains("two modes"));
+        // Only as the first word: anywhere else it is no option.
+        assert!(refused(&["--ram", "8G", "setup"], &[]).starts_with("unknown option 'setup'"));
     }
 
     #[test]

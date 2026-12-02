@@ -31,6 +31,7 @@ async fn main() -> ExitCode {
     let options = match cli::parse_with(std::env::args_os().skip(1), &environment) {
         Ok(cli::Command::Run(options)) => *options,
         Ok(cli::Command::SelfCheck(check)) => return self_check(*check).await,
+        Ok(cli::Command::Setup(setup)) => return run_setup(*setup).await,
         Ok(cli::Command::Help) => {
             print!("{}", cli::usage());
             return ExitCode::SUCCESS;
@@ -127,6 +128,67 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
         Err(message) => {
             tracing::error!("self-check: {message}");
             eprintln!("error: {message}");
+            1
+        }
+    };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    exit_now(code)
+}
+
+/// `ares setup`: asks for a model and a quant, fetches them, loads them once and writes a preset;
+/// exits with 0 when it wrote one, 1 when it did not, 2 without a terminal.
+async fn run_setup(setup: cli::Setup) -> ExitCode {
+    // Before anything is looked at: a script that runs it gets the way to do without.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("error: {}", ares_server::setup::NO_TERMINAL);
+        return ExitCode::from(2);
+    }
+    let cli::Setup { setup: mut options, vram, mut log } = setup;
+    let mut devices = ares_server::options::ModelOptions::default();
+    for (flag, value) in &options.given {
+        let _ = ares_server::options::set(&mut devices, flag, value);
+    }
+    if let Err(error) = ares_server::load::set_vram_cap(vram, devices.load.devices.as_deref()) {
+        eprintln!("error: {error}\nrun 'ares --help' for the options");
+        return ExitCode::from(2);
+    }
+    // The terminal is the dialogue's; the engine's log goes to a file.
+    let file = log.file.get_or_insert_with(|| std::path::PathBuf::from("ares-setup.log"));
+    options.log = Some(std::path::absolute(&*file).unwrap_or_else(|_| file.clone()));
+    if let Err(error) = start_log(&log) {
+        eprintln!("error: {error}");
+        return ExitCode::from(2);
+    }
+    tracing::info!("{}", ares_server::BUILD_INFO);
+    log_panics();
+
+    // The one client there is, as the server's: what it fetches is what the model needs.
+    let loader = Arc::new(DeviceLoader::fetching(ares_hub::Hub::hugging_face()));
+    let mut steps =
+        ares_server::setup::DeviceSteps::new(loader.clone(), tokio::runtime::Handle::current());
+    // A signal ends a download or the load and keeps what came of it; at a question it ends setup.
+    let busy = steps.busy();
+    tokio::spawn(async move {
+        let mut signals = Signals::install();
+        signals.next().await;
+        if busy.load(std::sync::atomic::Ordering::Acquire) {
+            println!("\nstopping: what came is kept, and ares setup goes on from there");
+            ares_server::models::Loader::stop(&*loader);
+            signals.next().await;
+        }
+        println!();
+        exit_now(130);
+    });
+    let ended = tokio::task::spawn_blocking(move || {
+        ares_server::setup::run(&options, &mut ares_server::setup::Stdio, &mut steps)
+    })
+    .await;
+    let code = match ended {
+        Ok(Ok(_)) => 0,
+        Ok(Err(_)) => 1,
+        Err(error) => {
+            tracing::error!("setup: {error}");
             1
         }
     };
