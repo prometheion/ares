@@ -1091,13 +1091,15 @@ can be computed over any split of its cells.
 Writing is bit-exact against the golden files of the formats and against
 `KvHead` for appends, drafts and conversions. Reading is within about 1e-3
 of the largest output element of `KvHead::attend` on the same stored bytes
-(6e-3 at worst in cases of 16 rows; checked on every row of windows and prompt
-steps of every pair of formats, 2026-11-30, the tail reaches 1.49e-2 at a head
-size of 256, in a window of 16 rows of the 27B's 6 query heads per KV head in
-`q7` / `q6`, and 1.2e-2 at 128; a prompt step cut into one piece a tile and into
-three is on the same data within 1.9e-3 of itself with the same error, so the
-tail is not the cut's; the every-row test's bound, 1.5e-2, cannot see one missing
-cell, which the planner's host tests rule out), which is the `f16` operands of the tensor cores; it does
+(6e-3 at worst in cases of 16 rows; on every row of windows of every pair of
+formats, with a test that went out with the wide windows, the tail reached 1.49e-2
+at a head size of 256 on 2026-11-30, in a window of 16 rows of the 27B's 6 query
+heads per KV head in `q7` / `q6`, and 1.2e-2 at 128; the test that is left,
+`a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair`, checks
+every 16th row of a prompt step of every pair: 8.96e-3 at worst, bound 1.2e-2; cut
+into one piece a tile and into three, the step is on the same data within 1.9e-3
+of itself with the same error, so the tail is not the cut's; the bound cannot see
+one missing cell, which the planner's host tests rule out), which is the `f16` operands of the tensor cores; it does
 not depend on the format, and `q4` / `q4` on captured rows of Qwen3.8-27B is as
 close as `f16` / `f16`.
 
@@ -1140,7 +1142,9 @@ are cut into tiles of up to 128 vectors (21 rows of the 27B's 6 query heads per 
 of a step as equal as they can be), and each tile into the same number of pieces. A cut costs the
 waves of the prompt kernel's blocks it takes (one block per multiprocessor, its registers fill one;
 `PlanConfig::prompt_blocks`; `AttentionKernels::plan_config` has the count measured on the device
-from its registers and shared memory when the kernels load), times the cells of a piece and an
+from its registers and shared memory when the kernels load, but only `attention_bench` and the GPU
+tests use it: the models' plans and the partial states reserved for them still count one block a
+multiprocessor, `for_multiprocessors`, which is what every tested class holds), times the cells of a piece and an
 overhead a piece has besides them (the queries loaded, a partial state written and merged): 448
 cells over quantized K and V and 224 where one is `f16`, measured with every number of pieces
 forced. The cut to beat is the one that fills the waves best within the budget of pieces of the
@@ -1159,8 +1163,11 @@ rows up to 74 000 cells and 5 (7.0 waves) beyond, the RTX 4070 with one head 3 u
 7 beyond (7 at 4096 cells was 13 % slower than 3), and one card with all four heads 1 up to 2500, 2
 up to 21 000 and 3 beyond in a step of 512 rows, where the budget gives 1
 (`experiments/kernel-profile.md`, "Lever 5: the pieces of a prompt's tiles"). The partial states
-the prompt budget allows cost VRAM (`PlanConfig::state_slots_bound`): for the 27B at the owner's
-settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070. Flash-Next keeps the decode
+the prompt budget allows cost VRAM (`PlanConfig::state_slots_bound`), reserved at load whether a
+step takes more pieces or not: 21 rows a tile times four more pieces a multiprocessor, about
+0.49 MiB a multiprocessor for the 27B, whatever its heads on the card. That is 13.8 MiB on the
+RTX 3060 (28), 16.8 on the RTX 4060 Ti (34) and 22.7 on the RTX 4070 (46), and would be 37.6 on an
+RTX 4080 (76) and 63.2 on an RTX 4090 (128). Flash-Next keeps the decode
 kernels' budget (`PlanConfig::prompt_waves` is 0): its dense steps end at 2051 cells, later ones
 are lists of cells, and the states would cost it expert slots.
 The items run piece by piece and KV head, so the blocks that run at once read the same cells and

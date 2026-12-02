@@ -735,7 +735,7 @@ A decode shape of 96 vectors for windows of 9 to 16 rows (6 query heads per KV h
 8 or 16 (12, Flash-Next), so that the cells are read and decoded once and not twice. **Built,
 measured, and left out: it is slower at short histories on every card, and at long ones only
 partly faster.** The code is not in the tree; the commits that built it are
-`acddf419` to `293b023a` of the branch `kernel/attention-windows`.
+`acddf419` to `293b023a` of pull request #117, whose branch is removed after the merge.
 
 *The shape.* Two blocks per item, block `blockIdx.x & 1` one cell group: six warps that share
 the 96 vectors (16 each, as in the 48 shape) and two that load and decode, over the 16 cells of
@@ -829,8 +829,9 @@ keeps the decode kernels' budget (`prompt_waves` 0); the larger one's partial st
 cost 22 MiB and 48 expert slots on the RTX 4070.
 
 *End to end, the 27B* at the owner's settings (RTX 4070 + RTX 3060, `q5`, two rounds each in turn,
-start loads 1.4 to 1.5; tokens per second of the prompt; the branch's rule without the guard, which
-does not touch these steps):
+start loads 1.4 to 1.5; tokens per second of the prompt; the branch's rule without the guard for unlike tiles, which
+changes only the first step of each prompt, a history under about half its rows, back to main's
+cut):
 
 | Prompt | Main | Branch |
 |---|---|---|
@@ -839,6 +840,10 @@ does not touch these steps):
 | 96 319 | 718.8, 719.2 | 723.9, 722.6 |
 
 Step scratch and small buffers: 439.2 to 461.9 MiB (RTX 4070) and 388.8 to 402.6 MiB (RTX 3060).
+The prompt budget's partial states are +22.7 and +13.8 MiB of it: 21 rows a tile times
+(`prompt_budget` - budget) times the state of a slot (heads x 6 x 257 x 4 bytes), about 0.49 MiB a
+multiprocessor, so +16.8 MiB on the RTX 4060 Ti, +37.6 on an RTX 4080 and +63.2 on an RTX 4090
+(computed, not measured).
 Loading takes 8.8 s and stopping 0.30 to 0.31 s on both sides (file cached, 4 runs each).
 *End to end, Flash-Next* on both cards (`qwen4exp_run --ram-gib 8`, steps of 512 rows, main and
 the branch in turn, start loads below 1.5; seconds, median and range):
