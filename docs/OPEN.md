@@ -431,13 +431,6 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       `crates/runtime/src/cache/ssd/pump.rs`.
 
 ### Model, runtime, kernels
-- [ ] The prompt kernel's blocks a multiprocessor holds are measured at load
-      (`AttentionKernels::plan_config`, PR #117) but only the bench and the GPU tests use them: the
-      models plan and reserve partial states with `PlanConfig::for_multiprocessors` (one block a
-      multiprocessor, what sm_86 and sm_89 hold). A class built with `ARES_CUDA_ARCHS` that holds two
-      plans for half the blocks that run at once. Plans and bounds must come from the same
-      configuration. Files: `crates/gpu/src/cuda.rs` (`plan_config`), `qwen35/device/part.rs`,
-      `qwen35/device/plan.rs`, `qwen4exp/device/part/frame.rs`; log the measured count. GPU.
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are
       still decoded on the host for every pass (both models). Files:
       `crates/model/src/dflash/device.rs` (`pass_layers`), `qwen35/device/part/dflash.rs`,
