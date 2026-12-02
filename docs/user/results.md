@@ -22,6 +22,7 @@ How to read it:
 | B | 2x RTX 3060 12 GB (PCIe 3.0 x4 + x16, no peer access; the x16 card drives a display) | Ryzen 5 3500X, 6 cores | 62 GiB | Kingston NV3 (QLC NVMe) |
 | C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4; peer access through the patched driver) | 16 cores | 31 GiB | NVMe |
 | D | RTX 4060 Ti 16 GB (PCIe 4.0 x4) | Core Ultra 5 235HX | 62 GiB | Samsung 990 |
+| E | RTX 5060 Ti 16 GB, Blackwell (PCIe 4.0 x4 for now, the card is PCIe 5.0 x16; drives a display: 1.17 GiB kept for it); machine D with this card in place of the 4060 Ti | Core Ultra 5 235HX | 62 GiB | Samsung 990 |
 
 ## The 27B (Qwen3.8 27B)
 
@@ -32,6 +33,7 @@ How to read it:
 | 2026-11-30 | A | 192928b8 against 0a8ffef5, 3 runs each (new first, then old) | IQ3_XXS, one card, 90,112 tokens, the image projector loaded, no drafter | – | 22k prompt: 43.4-43.9 against 42.1-43.1; 16k prompt: 43.7-44.3 against 40.9-43.0 | 22k: 1,565-1,602 against 1,565-1,584; 16k: 1,579-1,619 against 1,484-1,594 | 90,112 | 0.10-0.19 s against 0.17-0.22 s | VRAM 14,699 against 14,676 MiB at 22k |
 | 2026-11-30 | A | 192928b8 (`--self-check quick`) | UD-IQ2_XXS, one card, context 16,384, no drafter | – | 64.7 at 1k | 2k: 1,714; 8k: 1,748 | – | 0.13 s (27 tokens after 4,188 cached; 2.4 s cold) | the self-check picked this file, not the tester's IQ3_XXS (#129) |
 | 2026-11-30 | C | dcce59ff | UD-Q4_K_S, tensor split 0.625/0.375, context 262,144, parallel 2, K/V q5, MTP, `--ram 16G` (the owner's production settings) | 256 (every draft accepted); 113 after a 96k prompt | – | 2k-8k: 1,182-1,190; 32k: 1,011-1,013; 98k: 718-719 | 262,144 | – | – |
+| 2026-12-02 | E | 0cf6f166 (`--self-check quick`; the server's numbers with `bench.py`, [blackwell.md](../dev/experiments/blackwell.md)) | UD-IQ2_XXS, one card, no drafter (the UD-Q4_K_S does not fit beside the display) | – | 43.4 at 1k; 43.5 through the server | 2k: 977; 8k: 965; 32k: 837 (server) | 200,704 | 0.17 s (27 tokens after 4,188 cached; 4.3 s cold) | – |
 
 ## Flash-Next (Qwen3.8 Flash-Next, mixture of experts)
 
@@ -40,6 +42,7 @@ How to read it:
 | 2026-11-30 | B | ae4c72b7 | unsloth UD-IQ3_XXS, split by layers, `ram 30G`, K/V q5, parallel 4 | – (unsloth's MTP file was refused then; taken since #126) | 20.5 (one card, the x4 one: 14.8) | 13.5k: 405 (one card: 296) | – | Strata (MTP, `--spec 4`, no RAM limit): 31.3, prompt 622 |
 | 2026-11-30 | B | ae4c72b7 | Strata's GSQ-RCO IQ3_XXS and its `mtp-q2_0` block, split by layers, `ram 62G` (the whole machine), parallel 4 | 32.7 | – | 13.5k: 433 | – | Strata: 37, prompt 622 |
 | 2026-11-30 | D | b9005ed9 (#123's branch) | unsloth UD-Q4_K_XL, one card, `--ram 40G --cache` | – | 19.0-35.9 (second ask) | – | agent turns asked again 1.5-5.6 s (main before #123: 8.3-24.1 s) | Strata (0.2.22, 2026-11-26): agent turns asked again 0.35-5.0 s |
+| 2026-12-02 | E | 0cf6f166 (`--self-check quick`; the server's numbers with `bench.py`, [blackwell.md](../dev/experiments/blackwell.md)) | unsloth UD-Q4_K_XL, one card, `--ram 40G` (29-30 GiB of experts on the drive) | 11.0 at 1k (the Q8_0 MTP block); 9.4-25.0 through the server (the Q4_K_M block) | 12.5 at 1k | 2k: 228 (138 through the server); 8k: 423 (413); 32k: 845 | 1.6 s (27 tokens after 4,188 cached; 18.8 s cold) | – |
 
 ### Flash-Next against the RAM it gets, machine A, 2026-11-30, 192928b8
 
