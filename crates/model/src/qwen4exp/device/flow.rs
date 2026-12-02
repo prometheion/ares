@@ -137,13 +137,14 @@ pub(super) struct Flow {
     /// Whether the running step runs on the loan.
     pub(super) on_loan: AtomicBool,
     /// Prompts read layer by layer (`runtime/pass.rs`): the most rows of one (0: none), what
-    /// each part keeps of a row, the picks of a row, the loan of the pass that runs or ran
-    /// last, and whether the step being run is a pass.
+    /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
+    /// ran last.
     pub(super) pass_rows: u32,
     pub(super) pass_sizes: Vec<PassSizes>,
     pub(super) top_k: u32,
     pub(super) pass: Mutex<Option<PassLoan>>,
-    pub(super) pass_completed: AtomicBool,
+    /// The number of the pass that read its last rows in the running step (0: none).
+    pub(super) pass_completed: AtomicU64,
     /// In a step of a pass: a part paused it; and by layers, the residuals of micro-batches
     /// the device before has handed over and the next has released.
     pub(super) pass_paused: AtomicBool,
@@ -254,7 +255,7 @@ impl Flow {
             pass_sizes: Vec::new(),
             top_k,
             pass: Mutex::new(None),
-            pass_completed: AtomicBool::new(false),
+            pass_completed: AtomicU64::new(0),
             pass_paused: AtomicBool::new(false),
             pass_sent: AtomicUsize::new(0),
             pass_released: AtomicUsize::new(0),
@@ -511,7 +512,7 @@ impl Flow {
                 drop(far_live);
                 self.lend_pass(&mut feed, pass, far_reach)?;
             }
-            self.pass_completed.store(false, Ordering::Release);
+            self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
             let wide = rows > self.own_rows && windows.is_some() && pass.is_none();
             if wide {
@@ -895,8 +896,9 @@ impl Flow {
             }
             // A pass that ended in this step has read its rows; its loan stays until the
             // next step begins.
-            if self.pass_completed.load(Ordering::Acquire) {
-                self.pass_done();
+            match self.pass_completed.load(Ordering::Acquire) {
+                0 => {}
+                generation => self.pass_done(generation),
             }
             // VRAM lent for wide steps goes back after the first step that did
             // not run on it: that step's start still read what the last one
