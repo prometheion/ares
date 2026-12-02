@@ -25,7 +25,7 @@ use ares_model::qwen35::device::{
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    DeviceFacts, Devices, Held, describe_links, facts, hold_devices, ordinals, tower_of,
+    DeviceFacts, Devices, Held, Opened, describe_links, facts, hold_devices, ordinals, tower_of,
 };
 use super::files::{
     MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector, read_vocabulary,
@@ -883,6 +883,9 @@ fn log_taken(
             (room.saturating_sub(VRAM_HEADROOM) / report.page_bytes.max(1))
                 .saturating_mul(u64::from(CELLS_PER_PAGE)),
         );
+        if let Opened::Vulkan(device, _) = &h.device {
+            super::placement::check_placement(device);
+        }
         let layouts = &report.layouts;
         tracing::info!(
             "device {}: {}",

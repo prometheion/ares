@@ -79,6 +79,27 @@ GPU that CUDA 13 does not run on.
   mapped read-only) is refused by name where the driver does not import it,
   as NVIDIA's does not (it pins the pages for writing); nothing registers
   such memory today.
+- **Where device memory lives** (`src/placement.rs`, #134). A device buffer takes the first
+  device-local type the CPU cannot map (the same on RADV with and without resizable BAR, held by
+  host tests on RADV's tables), never a protected type or AMD's uncached one. That type is no
+  promise of video memory: RADV asks amdgpu for every allocation of it as "video or system
+  memory", amdgpu places a new buffer that does not fit in the video memory free at that instant
+  in GTT, whole and without evicting anything, and a buffer of the process's address space that
+  lies in one of its preferred places is never moved back; memory freed a moment earlier comes
+  back from a worker after the unmapping. On the RX 9070 XT of #134 the layout chooser's probe
+  (as large as the weights) was freed just before the weights' arena was made, and the 9.8 GiB
+  of weights were read over PCIe for the life of the process (the reading of the source; not
+  yet seen on the card); RADV's budget counted them as video memory all along. So an allocation
+  of fresh memory of 32 MiB or more waits, while the budget shows less free in its heap than it
+  needs, for memory the driver is still giving back (until the heap has room, nothing came back
+  for 0.5 s, or 5 s in all), and is described afterwards with the kernel's count of the process
+  before and after it where Linux reports one (DRM fdinfo, `drm-total-<region>` against
+  `drm-resident-<region>`, for any driver). The server logs every such allocation at debug level
+  (a warning where the kernel put it in system memory), the heaps and types at open, and after
+  the load the driver's and the kernel's count per heap and region, with a warning by name where
+  memory allocated for the device lives elsewhere. `VK_EXT_memory_priority` would not help on
+  RADV: it reaches the kernel only through the lists of a submission, which RADV's per-process
+  buffers are not on.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row

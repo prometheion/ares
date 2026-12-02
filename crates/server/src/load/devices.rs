@@ -334,6 +334,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
         return Err(refuse("the Vulkan loader reports no device"));
     }
     tracing::info!("Vulkan: {} device(s); the devices run through the Vulkan backend", known.len());
+    super::placement::watch_allocations();
     let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
     let preferred = preferred(&known, &ordinals, options.devices.is_some());
     for info in known
@@ -512,6 +513,9 @@ pub(crate) fn describe(held: &Held) {
             held.limit,
             Bytes(held.room),
         );
+        if let Opened::Vulkan(device, _) = &held.device {
+            super::placement::describe_memory(device);
+        }
         return;
     }
     tracing::info!(
