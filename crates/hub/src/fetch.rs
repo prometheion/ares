@@ -6,7 +6,8 @@
 //! range into a `.part` that a later call continues.
 //!
 //! A download is long and networks are not steady. Once something of a file is there, an outage is
-//! waited out for a long while ([`Pace::patience`](crate::client::Pace)); what came is safe from a
+//! waited out for a long while ([`Pace::patience`](crate::client::Pace); for an optional file, only
+//! once a byte of it came in this fetch); what came is safe from a
 //! crash and a loss of power (`part.rs`); and whatever ends the download, it says what is kept.
 
 use std::fs::{self, File as DiskFile};
@@ -285,7 +286,7 @@ fn download(
         begun,
         waited: Duration::ZERO,
         fetched: 0,
-        reached: reached || have > 0,
+        reached: reached || (have > 0 && hub.pace().patient_with_a_part),
     };
     let mut begins_again = false;
     loop {

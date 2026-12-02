@@ -234,6 +234,7 @@ pub fn pace() -> Pace {
         longest_wait: Duration::from_millis(20),
         tries: 5,
         patience: Duration::from_millis(400),
+        patient_with_a_part: true,
         sync_bytes: 1 << 20,
         sync_time: Duration::from_secs(60),
         first: 1000,

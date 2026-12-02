@@ -58,6 +58,8 @@ struct Fake {
     machine: Machine,
     here_quants: Vec<&'static str>,
     begun: Vec<(&'static str, u64)>,
+    /// A model none of whose quants runs here, whatever the machine.
+    runs_not: Option<&'static str>,
     fetch: Result<(), String>,
     load: Result<Vec<String>, String>,
     fetched: Vec<ModelOptions>,
@@ -74,6 +76,7 @@ impl Fake {
             machine: machine(),
             here_quants: Vec::new(),
             begun: Vec::new(),
+            runs_not: None,
             fetch: Ok(()),
             load: Ok(vec!["mtp: q4 kept (Q4: 1.13 drafts of three are right)".to_owned()]),
             fetched: Vec::new(),
@@ -100,9 +103,17 @@ impl Steps for Fake {
                 let mut options = options.clone();
                 options.named = Some(named);
                 let first = named.name == "qwen3.8-27b";
+                let mut recommendation = recommend(named, &self.machine, &options);
+                if self.runs_not == Some(named.name) {
+                    recommendation.quant = None;
+                    recommendation.why = "the test runs none of it".into();
+                    for view in &mut recommendation.quants {
+                        view.refused = Some("the test runs none of it".into());
+                    }
+                }
                 Offer {
                     named,
-                    recommendation: recommend(named, &self.machine, &options),
+                    recommendation,
                     here: if first { self.here_quants.clone() } else { Vec::new() },
                     begun: if first { self.begun.clone() } else { Vec::new() },
                 }
@@ -329,4 +340,57 @@ fn a_machine_that_runs_no_model_is_told_so() {
     let mut terminal = Script::new(&[""]);
     assert_eq!(run(&options(), &mut terminal, &mut steps), Err(Ended::Machine));
     assert!(terminal.out.contains("Ares runs no model here: no device of CUDA or Vulkan"));
+}
+
+/// Whether a quant of `name` runs on `machine`, by the plan.
+fn runs_on(machine: &Machine, name: &str) -> bool {
+    let named = table::named(name).unwrap();
+    let mut options = LoadOptions::new("");
+    options.named = Some(named);
+    recommend(named, machine, &options)
+        .quants
+        .iter()
+        .any(|view| view.fits && view.refused.is_none())
+}
+
+#[test]
+fn enter_takes_the_first_model_that_runs_here() {
+    // A machine where the first model runs in no quant, and the second does. With the table and
+    // the plan of today no machine is so (the 27B fits wherever Flash-Next does), so the survey
+    // says it.
+    let mut steps = Fake::new("first-that-runs");
+    steps.runs_not = Some("qwen3.8-27b");
+    assert!(runs_on(&steps.machine, "qwen3.8-flash-next"));
+    let mut terminal = Script::new(&["", "", "", ""]);
+    let path = run(&options(), &mut terminal, &mut steps).unwrap();
+    let out = terminal.out;
+    assert!(out.contains("does not run here: the test runs none of it"), "{out}");
+    assert!(out.contains("Model [2]: "), "{out}");
+    assert!(!out.contains("Choose another"), "{out}");
+    assert_eq!(read(&path).models[0].id, "qwen3.8-flash-next");
+}
+
+#[test]
+fn a_begun_download_that_does_not_run_here_is_not_taken() {
+    let mut steps = Fake::new("begun-too-large");
+    steps.begun = vec![("UD-Q8_K_XL", 3 << 30)];
+    let views = {
+        let named = table::named("qwen3.8-27b").unwrap();
+        let mut options = LoadOptions::new("");
+        options.named = Some(named);
+        recommend(named, &steps.machine, &options).quants
+    };
+    let q8 = views.iter().find(|view| view.quant == "UD-Q8_K_XL").unwrap();
+    assert!(!q8.fits || q8.refused.is_some(), "the test needs a quant that does not fit");
+    // "1" is refused and asked again; Enter then takes the model, and its recommended quant.
+    let mut terminal = Script::new(&["1", "", "", "", ""]);
+    let path = run(&options(), &mut terminal, &mut steps).unwrap();
+    let out = terminal.out;
+    assert!(out.contains("  1  go on with Qwen3.8 27B UD-Q8_K_XL: "), "{out}");
+    assert!(out.contains("     but it does not run here: "), "{out}");
+    assert!(out.contains("Model [2]: 1\n"), "{out}");
+    assert_eq!(out.matches("Choose another.").count(), 1, "{out}");
+    let quant = read(&path).models[0].options.load.quant.clone().unwrap();
+    assert_ne!(quant, "UD-Q8_K_XL");
+    assert_eq!(steps.fetched[0].load.quant.as_deref(), Some(quant.as_str()));
 }

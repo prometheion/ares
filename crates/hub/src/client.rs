@@ -37,6 +37,10 @@ pub struct Pace {
     pub tries: u32,
     /// How long a download of which something is there goes on trying without a single new byte.
     pub patience: Duration,
+    /// Whether a part an earlier fetch left counts as something there, so that an outage from the
+    /// first request on is waited out for `patience` too. A model the user asked for waits so; an
+    /// optional file ([`Hub::optional`]) waits so only once a byte of it came in this fetch.
+    pub patient_with_a_part: bool,
     /// The part is synced when so much came since it was synced last, or so much time went by.
     pub sync_bytes: u64,
     pub sync_time: Duration,
@@ -58,6 +62,7 @@ impl Default for Pace {
             longest_wait: Duration::from_secs(60),
             tries: 5,
             patience: Duration::from_secs(30 * 60),
+            patient_with_a_part: true,
             sync_bytes: 256 << 20,
             sync_time: Duration::from_secs(30),
             first: 64 << 20,
@@ -192,6 +197,13 @@ impl Hub {
             .build()
             .into();
         Self { agent, base, hosts, pace }
+    }
+
+    /// The same client for a file that is optional (a drafter, the self-check's 0.8B): a part an
+    /// earlier fetch left is no reason to wait out an outage, so that without the network it gives
+    /// up after `tries`, as a download that never began, and whoever waits goes on without it.
+    pub fn optional(&self) -> Self {
+        Self { pace: Pace { patient_with_a_part: false, ..self.pace }, ..self.clone() }
     }
 
     pub(crate) fn pace(&self) -> &Pace {
@@ -427,6 +439,16 @@ mod tests {
         assert!(allowed(&origin, &"http://127.0.0.1:80/a".parse().unwrap()));
         assert!(!allowed(&origin, &"http://127.0.0.1:81/a".parse().unwrap()));
         assert!(!allowed(&origin, &"https://huggingface.co/a".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_optional_file_is_not_waited_for_on_an_earlier_part_alone() {
+        let hub = Hub::hugging_face();
+        assert!(hub.pace().patient_with_a_part);
+        let optional = hub.optional();
+        assert!(!optional.pace().patient_with_a_part);
+        assert_eq!(optional.pace().patience, hub.pace().patience);
+        assert_eq!((optional.base.as_str(), &optional.hosts), (hub.base.as_str(), &hub.hosts));
     }
 
     #[test]

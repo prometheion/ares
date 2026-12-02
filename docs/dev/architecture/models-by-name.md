@@ -76,7 +76,9 @@ has the file is an error by name, not a failed checksum 80 GB later.
 - **Outages**: as long as nothing of a file is there, five failures in a row end it, so a machine without
   the network is told within seconds. Once a byte of it came, or its part was there at the start, or another
   file of the same download came, it tries for 30 minutes without a new byte, with waits of 1 s that double to
-  60 s (the numbers are in `Pace`, the log says them). A byte is new when the part was never so long. A wrong
+  60 s (the numbers are in `Pace`, the log says them). An optional file (`Hub::optional`: a drafter, the
+  self-check's 0.8B) does not wait so for a part of an earlier start alone, only once a byte came in this
+  fetch: without the network the model loads without its drafter, and the self-check goes on, within seconds. A byte is new when the part was never so long. A wrong
   certificate is an outage too then (a portal in place of the host); a status such as 404, a redirect elsewhere
   and another file under the name still end it at once.
 - A request runs on a **thread of its own** that hands over what comes, so a stop ends a wait, a connect or a read

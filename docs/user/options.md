@@ -65,7 +65,9 @@ GGUF files of the model. Files that are not in the models directory are fetched 
   there; in a preset file the other models are served meanwhile, and a request for this one waits. The
   free space is checked first: too little is refused with the numbers.
 - **Interrupted.** Once a byte is there, an outage is waited out: it tries again after 1 s up to every
-  60 s, and gives up after 30 minutes without a new byte. A stop, giving up, a kill or a loss of power keeps
+  60 s, and gives up after 30 minutes without a new byte. A drafter (and the self-check's 0.8B) waits so
+  only once a byte of it came since the start: a part of it from an earlier start alone does not hold the
+  model back when the network is gone. A stop, giving up, a kill or a loss of power keeps
   what came (a `.part` file; after a kill or a loss of power all but the last 256 MiB or 30 s of it, since the
   rest may not have reached the drive), and the same command goes on from there: `continuing at 7.20 GiB of
   13.4 GiB`. A file of a split model that is done is never fetched again. A file that arrives with a wrong

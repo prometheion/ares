@@ -390,6 +390,12 @@ fn an_outage_too_long_ends_it_and_says_what_is_kept() {
     assert!(matches!(error, FetchError::NoNetwork { .. }), "{error}");
     assert!(begun.elapsed() >= Duration::from_millis(400));
     assert_eq!(said.unwrap().0, 2200);
+    // An optional file is given up on after its tries, as one that never began, and the part stays.
+    server.requests();
+    let (error, said) = kept(&server, &dir, &files, Pace { patient_with_a_part: false, ..pace() });
+    assert!(matches!(error, FetchError::NoNetwork { .. }), "{error}");
+    assert_eq!(server.requests().len(), pace().tries as usize);
+    assert_eq!(said.unwrap().0, 2200);
     server.requests();
     // The file that was whole is never asked for again.
     server.always(Act::Serve);

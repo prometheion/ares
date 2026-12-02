@@ -618,7 +618,10 @@ fn get(
             files.dir.display(),
         );
     }
-    super::fetch::get(hub, &downloads, source, std::slice::from_ref(file), stop).map_err(
+    // Optional: without the network the model loads without it, and is not held back by a part
+    // an earlier start left.
+    let hub = hub.optional();
+    super::fetch::get(&hub, &downloads, source, std::slice::from_ref(file), stop).map_err(
         |error| match error {
             FetchError::Space { .. } => Unfetched::NoRoom(error.to_string()),
             error => failed(error.to_string()),

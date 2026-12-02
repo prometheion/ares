@@ -153,7 +153,10 @@ fn choose<'a>(
                     quant.name,
                     Bytes(*have),
                     Bytes(quant.bytes())
-                )
+                );
+                if let Err(why) = begun_runs(offer, quant) {
+                    text += &format!("     but it does not run here: {why}\n");
+                }
             }
             Entry::Model(offer) => {
                 let named = offer.named;
@@ -167,7 +170,7 @@ fn choose<'a>(
                 );
                 let said = match found.quant {
                     Some(quant) => format!("recommended here: {quant}"),
-                    None if found.quants.is_empty() => format!("does not run here: {}", found.why),
+                    None if !runs_here(offer) => format!("does not run here: {}", found.why),
                     None => format!("no quant is recommended here: {}", found.why),
                 };
                 text += &format!("     {:width$}  {said}\n", "");
@@ -175,15 +178,33 @@ fn choose<'a>(
         }
     }
     terminal.write(&text);
+    // Enter is the first answer that runs here: a begun download that would, else a model.
+    let default = entries.iter().position(|entry| match entry {
+        Entry::Begun(offer, quant, _) => begun_runs(offer, quant).is_ok(),
+        Entry::Model(offer) => runs_here(offer),
+    });
     loop {
-        let at = number(terminal, "Model", entries.len(), Some(0))?;
+        let at = number(terminal, "Model", entries.len(), default)?;
         match &entries[at] {
-            Entry::Begun(offer, quant, _) => return Ok((*offer, *quant)),
+            Entry::Begun(offer, quant, _) => match begun_runs(offer, quant) {
+                Ok(()) => return Ok((*offer, *quant)),
+                Err(why) => terminal.write(&format!("{why}. Choose another.\n")),
+            },
             Entry::Model(offer) if !runs_here(offer) => terminal.write(&format!(
                 "{} does not run here: {}. Choose another.\n",
                 offer.named.title, offer.recommendation.why
             )),
             Entry::Model(offer) => return Ok((offer, quant(terminal, offer)?)),
+        }
+    }
+}
+
+/// Whether the quant of a begun download runs here, by the plan, as a quant chosen in the list would.
+fn begun_runs(offer: &Offer, quant: &Quant) -> Result<(), String> {
+    match offer.recommendation.quants.iter().find(|view| view.quant == quant.name) {
+        Some(view) => runs(view),
+        None => {
+            Err(format!("{} {} was not judged for this machine", offer.named.title, quant.name))
         }
     }
 }

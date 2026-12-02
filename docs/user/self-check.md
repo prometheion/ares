@@ -71,7 +71,9 @@ Of several files of one model, the files of this table come first, in its
 order, then any other, the largest first; the first that loads with the check's
 context is the one measured. A file that does not fit is named in the report
 with the reason the server gave. Flash-Next's MTP block is any file of
-architecture `qwen4exp-mtp` in the same places.
+architecture `qwen4exp-mtp` in the same places, and any file of `qwen4exp` that
+holds the block alone (`mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`, and the drafters
+Ares writes of it into `drafters/` of the models directory).
 
 ## What it does
 

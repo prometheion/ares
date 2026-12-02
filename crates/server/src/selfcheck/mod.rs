@@ -330,14 +330,11 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
         .map_err(|e| format!("the search for models failed: {e}"))?;
     progress.report.models = models_found(&found);
     progress.report.passed_over = found.passed_over.clone();
+    // The 0.8B is fetched below where a device would run it and there is where to keep it.
+    let fetches =
+        hub.is_some() && models_dir.is_some() && runs_somewhere(options, &progress.report.machine);
     for model in &progress.report.models {
-        match model.files.first() {
-            Some(file) => say(&format!("{}: {}", model.name, file.path.display())),
-            None => say(&format!(
-                "{}: not found; it is skipped (download {} from {})",
-                model.name, model.download, model.source
-            )),
-        }
+        say(&found_line(model, fetches));
     }
 
     progress.report.drive = drive_test(options, &found, &mut progress).await;
@@ -346,28 +343,8 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     kernel_checks(options, &mut progress).await;
 
     // The 0.8B, where it is missing and a device would run it.
-    let mut missing = None;
-    if found.of(Role::Small).is_empty() && runs_somewhere(options, &progress.report.machine) {
-        progress.at("the 0.8B: it is missing, and fetched into the models directory".into());
-        let reference = ares_hub::table::reference();
-        let dir = models_dir.clone();
-        let fetched = tokio::task::spawn_blocking(move || {
-            found::small(&Found::default(), reference, dir.as_ref(), hub.as_ref())
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("the fetch of the 0.8B failed: {e}")));
-        match fetched {
-            Ok(path) => {
-                say(&format!("Qwen3.5 0.8B: fetched to {}", path.display()));
-                found.candidates.extend(found::search(&[path]).candidates);
-                progress.report.models = models_found(&found);
-            }
-            Err(why) => {
-                say(&why);
-                missing = Some(why);
-            }
-        }
-    }
+    let reference = ares_hub::table::reference();
+    let missing = small_step(options, &mut found, reference, models_dir, hub, &mut progress).await;
     correctness(options, &found, missing, &mut progress).await;
 
     for role in [Role::Small, Role::Dense, Role::FlashNext] {
@@ -381,6 +358,56 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     print!("{}", report::summary(&progress.report));
     say(&format!("wrote {} and {}", options.out.display(), summary_path(&options.out).display()));
     Ok(progress.report)
+}
+
+/// What the terminal says of a model after the search: its first file, or that it is missing.
+/// `fetches`: a missing 0.8B is fetched before the correctness run.
+fn found_line(model: &ModelFound, fetches: bool) -> String {
+    match model.files.first() {
+        Some(file) => format!("{}: {}", model.name, file.path.display()),
+        None if model.role == Role::Small && fetches => format!(
+            "{}: not found; it is fetched into the models directory before the correctness run",
+            model.name
+        ),
+        None => format!(
+            "{}: not found; it is skipped (download {} from {})",
+            model.name, model.download, model.source
+        ),
+    }
+}
+
+/// The 0.8B where the search found none and a device of the correctness run would run it: `reference`
+/// fetched with `hub` into the models directory, where it is kept, and then one of `found` and of the
+/// report's models. Returns why the correctness run goes without it, where it is still missing.
+async fn small_step(
+    options: &Options,
+    found: &mut Found,
+    reference: &'static ares_hub::Single,
+    models_dir: Option<ares_hub::Dir>,
+    hub: Option<ares_hub::Hub>,
+    progress: &mut Progress<'_>,
+) -> Option<String> {
+    if !found.of(Role::Small).is_empty() || !runs_somewhere(options, &progress.report.machine) {
+        return None;
+    }
+    progress.at("the 0.8B: it is missing, and fetched into the models directory".into());
+    let fetched = tokio::task::spawn_blocking(move || {
+        found::small(&Found::default(), reference, models_dir.as_ref(), hub.as_ref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("the fetch of the 0.8B failed: {e}")));
+    match fetched {
+        Ok(path) => {
+            say(&format!("Qwen3.5 0.8B: fetched to {}", path.display()));
+            found.candidates.extend(found::search(&[path]).candidates);
+            progress.report.models = models_found(found);
+            None
+        }
+        Err(why) => {
+            say(&why);
+            Some(why)
+        }
+    }
 }
 
 /// What was found of each model, with where to get it.
@@ -1061,5 +1088,183 @@ mod tests {
         // A place that is not there keeps its name, and has no file to read.
         let (dir, file) = drive_place(Path::new("/no/such/dir/m.gguf"), &[]);
         assert_eq!((dir, file), (PathBuf::from("/no/such/dir"), None));
+    }
+
+    /// The fetch of a missing 0.8B as `run` does it, against the local test server.
+    mod small_step {
+        use ares_gguf::GgufBuilder;
+        use ares_hub::{Dir, Hub, Single};
+
+        use super::super::*;
+        use super::blank_report;
+        use crate::load::hub_server::{SOURCE, Server, file_of, pace, scratch};
+
+        fn card(ordinal: u32) -> machine::CudaDevice {
+            machine::CudaDevice {
+                ordinal,
+                name: "a card".into(),
+                compute_capability: "8.9".into(),
+                class: "Ada",
+                runs: true,
+                refused: None,
+                vram_bytes: 12 << 30,
+                multiprocessors: 40,
+                memory_bus_bits: 192,
+                memory_clock_mhz: 10_500,
+                l2_cache_bytes: 32 << 20,
+                pci: "0000:01:00.0".into(),
+                pcie: None,
+                display: None,
+                others_bytes: None,
+            }
+        }
+
+        struct World {
+            server: Server,
+            reference: &'static Single,
+            dir: Dir,
+            hub: Hub,
+            here: PathBuf,
+        }
+
+        /// A local hub that serves a 0.8B the search knows by its metadata.
+        fn world(name: &str) -> World {
+            let here = scratch(name);
+            let made = here.join("made.gguf");
+            GgufBuilder::new()
+                .str("general.architecture", "qwen35")
+                .u32("qwen35.block_count", 24)
+                .u32("qwen35.embedding_length", 1024)
+                .tensor_f32("x", &[4], &[0.0; 4])
+                .write(&made)
+                .unwrap();
+            let data = std::fs::read(&made).unwrap();
+            std::fs::remove_file(&made).unwrap();
+            let file = file_of("Small-Q4_K_M.gguf", &data);
+            let server = Server::start();
+            server.add(&SOURCE, &file, &data);
+            let reference: &'static Single = Box::leak(Box::new(Single { source: SOURCE, file }));
+            let hub = Hub::at(&server.origin, pace());
+            World { server, reference, dir: Dir::new(here.join("models")), hub, here }
+        }
+
+        fn options(world: &World, devices: Option<Vec<u32>>) -> Options {
+            Options {
+                mode: Mode::Quick,
+                places: Vec::new(),
+                models_dir: Some(world.dir.root().to_owned()),
+                out: world.here.join("report.json"),
+                ram: None,
+                vram: None,
+                devices,
+            }
+        }
+
+        fn report(cards: u32) -> Report {
+            let mut report = blank_report();
+            report.machine.cuda.devices = (0..cards).map(card).collect();
+            report.models = models_found(&Found::default());
+            report
+        }
+
+        #[tokio::test]
+        async fn a_missing_0_8b_is_fetched_and_becomes_one_of_the_models() {
+            let world = world("step-fetched");
+            let options = options(&world, None);
+            let mut progress =
+                Progress { out: &options.out, begun: Instant::now(), report: report(1) };
+            let mut found = Found::default();
+            let dir = Some(world.dir.clone());
+            let hub = Some(world.hub.clone());
+            let missing =
+                small_step(&options, &mut found, world.reference, dir, hub, &mut progress).await;
+            assert_eq!(missing, None);
+            let path = world.dir.path(&SOURCE, &world.reference.file);
+            assert_eq!(found.of(Role::Small)[0].path, path);
+            let small = progress.report.models.iter().find(|m| m.role == Role::Small).unwrap();
+            assert_eq!(small.files[0].path, path);
+            assert!(!world.server.requests().is_empty());
+            let _ = std::fs::remove_dir_all(&world.here);
+        }
+
+        #[tokio::test]
+        async fn without_the_network_the_correctness_run_is_skipped_with_the_reason() {
+            let world = world("step-offline");
+            world.server.leave();
+            let options = options(&world, None);
+            let mut progress =
+                Progress { out: &options.out, begun: Instant::now(), report: report(2) };
+            let mut found = Found::default();
+            let dir = Some(world.dir.clone());
+            let hub = Some(world.hub.clone());
+            let missing =
+                small_step(&options, &mut found, world.reference, dir, hub, &mut progress).await;
+            let why = missing.clone().unwrap();
+            assert!(why.starts_with("the 0.8B is missing and was not fetched: "), "{why}");
+            let place = world.dir.path(&SOURCE, &world.reference.file);
+            assert!(why.contains(&format!("place the file by hand as {}", place.display())));
+            assert!(found.of(Role::Small).is_empty());
+
+            correctness(&options, &found, missing, &mut progress).await;
+            let [check] = progress.report.correctness.as_slice() else {
+                panic!("{:?}", progress.report.correctness)
+            };
+            assert_eq!((check.status, check.devices.as_slice()), ("skipped", &[0, 1][..]));
+            assert_eq!(check.reason.as_deref(), Some(why.as_str()));
+            let _ = std::fs::remove_dir_all(&world.here);
+        }
+
+        #[tokio::test]
+        async fn nothing_is_fetched_where_a_0_8b_was_found_or_no_device_would_run_it() {
+            let world = world("step-none");
+            let dir = || Some(world.dir.clone());
+            let hub = || Some(world.hub.clone());
+            // No device; and the one device there is left out by --devices.
+            for (cards, devices) in [(0, None), (1, Some(vec![1]))] {
+                let options = options(&world, devices);
+                let mut progress =
+                    Progress { out: &options.out, begun: Instant::now(), report: report(cards) };
+                let mut found = Found::default();
+                let missing =
+                    small_step(&options, &mut found, world.reference, dir(), hub(), &mut progress)
+                        .await;
+                assert_eq!(missing, None);
+                assert!(found.candidates.is_empty());
+            }
+            // A 0.8B that was found.
+            let options = options(&world, None);
+            let mut progress =
+                Progress { out: &options.out, begun: Instant::now(), report: report(1) };
+            let candidate = Candidate {
+                role: Role::Small,
+                path: PathBuf::from("/m/small.gguf"),
+                bytes: 1,
+                file_type: None,
+                known: false,
+            };
+            let mut found = Found { candidates: vec![candidate], passed_over: Vec::new() };
+            let missing =
+                small_step(&options, &mut found, world.reference, dir(), hub(), &mut progress)
+                    .await;
+            assert_eq!(missing, None);
+            assert_eq!(found.candidates.len(), 1);
+            assert!(world.server.requests().is_empty(), "nothing is asked");
+            assert!(!world.dir.path(&SOURCE, &world.reference.file).exists());
+            let _ = std::fs::remove_dir_all(&world.here);
+        }
+
+        #[test]
+        fn a_0_8b_that_is_fetched_is_not_said_to_be_skipped() {
+            let models = models_found(&Found::default());
+            let small = models.iter().find(|m| m.role == Role::Small).unwrap();
+            let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
+            assert_eq!(
+                found_line(small, true),
+                "Qwen3.5 0.8B: not found; it is fetched into the models directory before the \
+                 correctness run"
+            );
+            assert!(found_line(small, false).starts_with("Qwen3.5 0.8B: not found; it is skipped"));
+            assert!(found_line(dense, true).starts_with("Qwen3.8 27B: not found; it is skipped"));
+        }
     }
 }

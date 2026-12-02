@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 
 use ares_core::units::Bytes;
 use ares_hub::{Dir, FetchError, Hub, Single};
+use ares_model::qwen4exp::MtpWeights;
 use serde::Serialize;
 
 /// How far below a directory that is named the search looks: as deep as the models directory keeps
@@ -35,7 +36,9 @@ pub enum Role {
     Dense,
     /// Qwen3.8 Flash-Next: `qwen4exp`.
     FlashNext,
-    /// Flash-Next's MTP block in a file of its own: `qwen4exp-mtp`.
+    /// Flash-Next's MTP block in a file of its own: `qwen4exp-mtp` as Strata packs it, or
+    /// `qwen4exp` with the block alone as its last layer (unsloth's MTP file, and the drafters Ares
+    /// writes of it).
     FlashNextDrafter,
 }
 
@@ -263,7 +266,9 @@ pub(crate) fn small(
         path.display()
     );
     let files = std::slice::from_ref(&reference.file);
-    match crate::load::fetch_files(hub, dir, &reference.source, files, &AtomicBool::new(false)) {
+    // Optional: without the network the check goes on, also where an earlier check left a part.
+    let hub = hub.optional();
+    match crate::load::fetch_files(&hub, dir, &reference.source, files, &AtomicBool::new(false)) {
         Ok(()) => Ok(path),
         Err(error @ (FetchError::NoNetwork { .. } | FetchError::Status { .. })) => {
             Err(format!("the 0.8B is missing and was not fetched: {error}"))
@@ -282,7 +287,13 @@ fn look(file: &Path) -> Result<Option<Candidate>, String> {
     let nextn = gguf.u64(&format!("{architecture}.nextn_predict_layers")).unwrap_or(0);
     let blocks = gguf.u64(&format!("{architecture}.block_count")).map(|n| n.saturating_sub(nextn));
     let width = gguf.u64(&format!("{architecture}.embedding_length"));
-    let Some(role) = Role::of(&architecture, blocks, width) else { return Ok(None) };
+    // Flash-Next's MTP block alone under the model's own architecture (unsloth's MTP file, and the
+    // drafters Ares writes of it into `<models-dir>/drafters/`) is the drafter, not the model.
+    let role = match Role::of(&architecture, blocks, width) {
+        Some(Role::FlashNext) if MtpWeights::is_block_file(&gguf) => Role::FlashNextDrafter,
+        Some(role) => role,
+        None => return Ok(None),
+    };
     let bytes = (0..gguf.n_parts())
         .map(|part| std::fs::metadata(gguf.path(part as u16)).map_or(0, |m| m.len()))
         .sum();
@@ -331,6 +342,27 @@ mod tests {
             .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
             .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
+        // Flash-Next, and its MTP block alone under the model's architecture (as unsloth ships it
+        // and as Ares writes its drafters), and as Strata packs it.
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 40)
+            .tensor_f32("blk.0.ffn_gate_inp.weight", &[4], &[0.0; 4])
+            .write(dir.join("flash.gguf"))
+            .unwrap();
+        std::fs::create_dir_all(dir.join("drafters")).unwrap();
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 41)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor_f32("blk.40.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("drafters/0123-mtp-unsloth-q4.gguf"))
+            .unwrap();
+        Builder::new()
+            .str("general.architecture", "qwen4exp-mtp")
+            .tensor_f32("mtp.fc_embedding.weight", &[4], &[0.0; 4])
+            .write(dir.join("packed.gguf"))
+            .unwrap();
         std::fs::write(dir.join("broken.gguf"), b"not a gguf").unwrap();
         std::fs::write(dir.join("notes.txt"), b"").unwrap();
 
@@ -348,7 +380,10 @@ mod tests {
             names(Role::Dense),
             ["Qwen3.8-27B-UD-Q4_K_S.gguf", "Qwen3.8-27B-UD-IQ2_XXS.gguf", "other-27b.gguf"]
         );
-        assert!(names(Role::FlashNext).is_empty());
+        assert_eq!(names(Role::FlashNext), ["flash.gguf"]);
+        let mut drafters = names(Role::FlashNextDrafter);
+        drafters.sort();
+        assert_eq!(drafters, ["0123-mtp-unsloth-q4.gguf", "packed.gguf"]);
         assert_eq!(found.passed_over.len(), 3, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
     }
@@ -390,7 +425,7 @@ mod tests {
         use ares_hub::{Dir, Hub, Single};
 
         use super::super::*;
-        use crate::load::hub_server::{SOURCE, Server, file, pace, scratch};
+        use crate::load::hub_server::{Act, SOURCE, Server, file, leave_part, pace, scratch};
 
         fn world(name: &str) -> (Server, &'static Single, Dir, Hub, Vec<u8>) {
             let server = Server::start();
@@ -449,6 +484,18 @@ mod tests {
             );
             let error = small(&Found::default(), reference, None, Some(&hub)).unwrap_err();
             assert!(error.contains("into a directory of --self-check-models"), "{error}");
+        }
+
+        #[test]
+        fn a_part_an_earlier_check_left_is_no_reason_to_wait_out_an_outage() {
+            let (server, reference, dir, hub, data) = world("small-part");
+            leave_part(&dir, &reference.file, &data[..1000], 1000);
+            server.always(Act::Cut(0));
+            let error = small(&Found::default(), reference, Some(&dir), Some(&hub)).unwrap_err();
+            assert!(error.starts_with("the 0.8B is missing and was not fetched: "), "{error}");
+            // As many tries as a download that never began, not the patience of a model.
+            assert_eq!(server.requests().len(), pace().tries as usize);
+            assert!(dir.part(&SOURCE, &reference.file).exists(), "the part stays");
         }
     }
 }
