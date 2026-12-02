@@ -19,7 +19,8 @@ pub struct DeviceReport {
     /// (`VK_EXT_subgroup_size_control`), when the device has one.
     pub subgroup_size: u32,
     pub subgroup_range: Option<(u32, u32)>,
-    /// The width the engine's pipelines require, when it is not the device's own.
+    /// The width the engine's pipelines require, when one is required: where the device's own
+    /// is not 32 or a multiple, or where its compiler would pick one per pipeline.
     pub required_subgroup: Option<u32>,
     /// `shaderFloat16`, `shaderFloat64`.
     pub shader_float16: bool,

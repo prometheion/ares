@@ -429,7 +429,8 @@ before are the debug lines `request` and `request finished`. Every refusal and
 failure that a client gets is written by one layer over all routes
 (`tell_refusals`, from the error the response carries, `error::Refused`): the
 method and path, the status, the code, the request's id when the engine had it,
-and the message, a warning (a 500 an error); a failure inside a stream is
+and the message, a warning (a 500 an error; a path no route has, the fallback's 404, is debug,
+marked by `routes::Unrouted`); a failure inside a stream is
 written where the stream writes it (`ApiError::tell`). An unload after an
 engine failure is an error with the cause. `--log-text` adds the prompt and the reply,
 which a log otherwise never holds. `--log-format json` writes every line as a
@@ -613,7 +614,10 @@ loaded, and is then the reason of a failed load.
 
 *A request and its model* (`crates/server/src/models.rs`). The `model` of a
 request is an id or an alias; anything else is a 404 `model_not_found` that
-lists the ids. The request takes a hold on the model for as long as it runs.
+lists the ids. A request that names none (the field missing, null or empty) gets
+the one model of the server, and with several it is a 400 that lists the ids: one
+rule, `routes::wanted`, for every route (the chat reader leaves the name empty,
+`routes::model_of` and the routes that read `?model=` apply the rule). The request takes a hold on the model for as long as it runs.
 If the model is not loaded the request waits until it is, behind a load that
 already runs, and the answer names the model by its id whatever alias the
 request used. A client that goes away while it waits gives its place up: a

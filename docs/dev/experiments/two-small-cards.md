@@ -491,6 +491,136 @@ shared-Q8_0, `--kv q5 --ram 30G`, greedy, each session started below load 1.5:
 the block varies more between two sessions of the same build (375 to 519) than between the
 builds: no speed claim. VRAM and the load's time are the same (35 to 36 s to ready).
 
+## The pass that stood still on a split by layers (#122)
+
+2026-11-30 evening, branch `fix/q8-layer-split`, the local RTX 3060 x4 + RTX 4070 x16, Swift
+IQ2_XS, `--ram 16G --parallel 4 --context 131072 --kv q8 --split layer --drafters none`, every
+start with an empty cache directory, so that it reads the warm-up text (564 rows) as one pass;
+each start below load 5 but the first (load 20).
+
+| Start | Build | Cards, peer access | Outcome |
+| --- | --- | --- | --- |
+| r2 | main 192928b8 | `1,0`, none | stood still at layer 1 of the first card (`[2, 0]` enqueued, `[1, 0]` handled), GPUs at 0 % |
+| r3 | main 192928b8 | `1,0`, `ARES_LIBCUDA` | the same: not the host route |
+| r1 | main + prints, no LTO | `1,0`, none | loaded, the warm-up's pass in 249 s (rounds of 22 experts every 5 to 23 s) |
+| r4 | main + prints after 25 s | `1,0`, none | stood still at layer 0; 66 experts of 419 in 67 s |
+| r5 | main + lock timers | `1,0`, none | stood still at layer 0; waits for the store's lock of 7.4, 20.5 and 26.0 s |
+| r6 | the same binary, helpers yield | `1,0`, none | loaded in 37 s, the warm-up's pass in 22.2 s, no wait over 50 ms |
+
+The first device's rounds of a layer's missed experts take the store's lock and wait for it; the
+second device waits for the pass's rows serving the store, with `try_lock` in a tight loop. In r5
+the helper took the store 30.3 million times (32 s of holds, none over 50 ms) while the first
+device waited for it seconds at a time: std's mutex is not fair. A lent step on the split (`q5`)
+waits for its rows in the link without serving the store, and one card has no second thread: so
+only the passes stood still. The fix (`device/yielding.rs`): a thread that only serves the store
+takes its lock only while no thread waits for it.
+
+What guards it is a host test: in `yielding.rs`, two helpers spin on the lock while a thread
+takes it 2000 times, and no wait may see a helper take it more than once (with a plain
+`try_lock` it failed 20 runs in 20). The GPU test of the placement
+(`flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access`) passes on main too:
+the review ran it there (the test profile, `--ram 8G`), and the warm-up's pass took 51.6 s
+against 22 s with the fix, but it did not stand still. It checks that the split runs without
+peer access and answers, not the stall.
+
+With the fix (346443a7, release build), each start loaded:
+
+| Start | Load at start | Cards, peer access, K and V | Ready | Warm-up pass | A prompt of 5465 tokens |
+| --- | --- | --- | --- | --- | --- |
+| r7 | 3.54 | `1,0`, none, q8 | 39.8 s | 24.2 s | |
+| r8 | 3.17 | `0,1`, none, q8 | 36.2 s | 23.0 s | |
+| r9 | 3.50 | `1,0`, `ARES_LIBCUDA`, q8 | 37.4 s | 24.0 s | |
+| r10 | 3.45 | `1,0`, none, q8, Unsloth's shared-Q8_0 | 38.1 s | 21.8 s | |
+| r11 | 4.16 | `1,0`, none, q5 (lent steps) | 50.7 s | 31.5 s | |
+| r12 | 18.52 | `1,0`, none, q8 | 68.9 s | 44.6 s | 205.7 tokens/s |
+| r13 | 19.17 | `1,0`, none, q8, Unsloth's shared-Q8_0 | 62.1 s | 28.4 s | 406.2 tokens/s |
+| r14 | 10.84 | `1,0`, none, q5 (lent steps) | 42.5 s | 24.6 s | 316.6 tokens/s |
+
+Single starts in a row, the tiers cold, r12 to r14 beside other work: no speed claim. The
+alternating comparisons are owed.
+
+Does the rule slow a pass where peer access works? On the split by layers main's pass did not run
+at all, so the check is the tensor split (both devices on every layer, the patched driver), main
+against the fix in turn, `--devices 0,1 --split tensor --kv q8 --ram 16G`, a prompt of 17 761
+tokens read alone (one pass), each start from an empty cache directory, alone on the machine
+(`quiet.sh exclusive`):
+
+| Start | Build | Load at start | Ready | Warm-up pass | Prompt | Decode, 60 tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | main 192928b8 | 5.83 | 140.9 s | 117.1 s | 394.6 tokens/s | 16.0 |
+| 2 | fix 346443a7 | 2.69 | 110.6 s | 87.7 s | 471.2 tokens/s | 14.9 |
+| 3 | main 192928b8 | 2.33 | 146.5 s | 123.6 s | 361.5 tokens/s | 15.5 |
+| 4 | fix 346443a7 | 2.93 | 123.8 s | 100.9 s | 461.7 tokens/s | 15.4 |
+
+The prompt +17 to +30 % and the warm-up 15 to 29 % shorter with the rule, probably because
+the two devices of every layer took the store from each other too. Decode within 4 % over 60
+tokens, too few to say; an A/B of decode is owed. The tensor split's warm-up pass (564 rows)
+took 88 to 124 s against 22 to 24 s on the split by layers, both from cold tiers: not looked
+into.
+
+## The pass that stood still with both devices on every layer (#135)
+
+2026-12-01 and 02, the local RTX 4070 + RTX 3060 (both on every layer, the patched driver), Swift
+IQ2_XS, `--ram 8G --drafters mtp-q2_0.gguf`, every start with an empty cache directory, beside the
+other agents' builds (load 3 to 35) unless said.
+
+**On main** (87de7a55, test wave 1, lane api): fresh prompts of 190 to 900 tokens one after
+another (`stall-main.py`: cycles in the thinking, eight passes of 364 tokens, six of 150 to 860)
+stood still after 98 and 196 requests, with `per part [2, 1] layers are enqueued and [1, 0] have
+their route record handled`, and the engine kept 11.29 + 11.14 GiB, its threads and a hung
+reload. A build with prints of the picks' count stood still after about 220 requests and said
+why, for 31 s: the worker waited for count 1 while the count was 2 (it had missed it), and the
+mixer for count 2, whose copies wait on its device for the worker's output of layer 0.
+
+**The fix** (`Enqueued` in `device/misses.rs`: a count beyond the layer says its picks have
+arrived), on two cards:
+
+- `a_pass_whose_worker_comes_late_to_every_layer_answers` holds the worker until the mixer has
+  enqueued the next layer's copies. With main's rule its first pass (20 rows) stands still with
+  the field's message; with the fix every pass of 2, 3 and 4 micro-batches answers.
+- A checksum of the picks each part read, for every layer of 12 passes of 20, 40 and 64 rows, with
+  the worker in time and late: the worker's were the mixer's in every layer. The tokens were the
+  same in time and late (one in-time run of 40 rows flipped a near tie at token 6; the tiers fill
+  during the first request).
+- The stress of main on the fix (`ares` 99057d3c), holds of 12 minutes:
+
+| Hold | Load | Requests | Answered | Slowest |
+| --- | --- | --- | --- | --- |
+| 1 | 8 to 35 | 240 | 240 | 29.0 s (a pass of 364 tokens at load 26.8, the next 3.4 s) |
+| 2 | 5 to 29 | 272 | 272 | 11.5 s |
+| 3 | 3 to 7 | 256 | 256 | 11.3 s |
+| 4 | 4 to 8 | 272 | 272 | 11.5 s |
+| 5 | 4 to 8 | 320 | 320 | 11.2 s |
+
+An hour, 1360 requests, none stood still. Main stood still within 6 and 10 minutes.
+
+**The take-down.** A forced stall in the server: ptrace held the mixer's thread 1.5 s into a
+prompt of about 900 tokens, 45 s long. The step stood still (`44s ... [13, 13] enqueued,
+[12, 13] handled`), and 1 s later the engine had no thread left and held nothing on either card
+(4 MiB used); the next request loaded the model again and answered in 27.7 s, a pass after it
+too. Main kept both cards' memory and could not load again. Holding the worker's thread the same
+way did not fail the step: the request answered 45 s late. The mixer's thread slept meanwhile,
+most likely on the store's lock, which the held thread then had; a wait on a lock does not count
+toward the limit. In the tests (`an_engine_that_failed_gives_its_threads_and_its_memory_back`: a
+pass that stands still at layer 0 and 2, an error and a panic on either device in a pass and
+between tokens) every engine stopped in 0.12 to 0.18 s; with main's drains the first case
+stopped after the 10 s patience, a thread and 394 MiB left.
+
+**Not slower**, `ab.py`: four prompts each of 398, 896, 1752 and 4324 tokens and 96 tokens of
+decode, a start per arm, alone on the machine (`quiet.sh exclusive`), load below 1.5 at each start
+(2.5 to 6.8 during, the server's own); medians in tokens/s, main / fix:
+
+| Pair, order | Load at start | 398 | 896 | 1752 | 4324 | Decode (398 to 4324) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1, main first | 1.48 / 1.47 | 32.9 / 46.2 | 74.0 / 99.2 | 144.2 / 168.1 | 302.7 / 342.5 | 36.6-40.7 / 39.3-42.6 |
+| 2, fix first | 1.40 / 1.43 | 44.4 / 48.5 | 96.7 / 88.4 | 140.1 / 153.9 | 300.5 / 327.1 | 34.5-39.5 / 35.6-42.4 |
+
+Not slower: the fix is ahead in 7 of 8 prompt medians, in both orders, and behind once (896
+tokens in pair 2, 9 %); main's own medians differ by up to 35 % between the pairs, so no gain is
+claimed (perhaps the MTP block that follows a pass, which now serves the store while it waits for
+the micro-batch before, where it waited in the driver). Decode goes with the drafts accepted
+(0.37 to 0.64 a draft) on both.
+
 ## Proposals (not built)
 
 Ranked by what they would give the colleague's setup:
@@ -498,6 +628,8 @@ Ranked by what they would give the colleague's setup:
 0. **The pass on a split by layers without peer access stands still** (a bug, on main too): with
    `kv = q8` the first card stops after two layers of the warm-up's pass and the second gives up
    after 30 s waiting for its rows. Until it is found, the passes below help one card only.
+   Found and fixed the same evening (#122, "The pass that stood still on a split by layers"
+   below): the store's lock, with peer access too.
 1. **Passes layer by layer with the tile formats of K and V** (`q7` to `q4`). They are off
    because the exact tiles convert per step for every layer at once; a pass would have to
    convert per micro-batch and layer. With them, `kv = q5` would read a long prompt as `q8`

@@ -277,14 +277,34 @@ wider than the parts' own scratch runs as a **pass**:
   `--batch-size` (32 768 by default).
 - *Two devices.* By layers, each device runs its layers for every micro-batch, and the first
   hands the residual over per micro-batch in the lane's two parcels (the second waits on the
-  host for them, or for the first to pause). With both devices on every layer, the exchanges of
+  host for them, or for the first to pause, serving the store meanwhile). A thread that only
+  serves the store takes its lock only while no thread waits for it (`device/yielding.rs`):
+  std's mutex is not fair, and until 2026-11-30 the second device's wait took the store about
+  30 million times in half a minute while the first device's experts of a layer waited up to
+  26 s for it at a round, so the warm-up's pass stood still on every split by layers, with peer
+  access or without (#122; the same binary loaded with the rule in 37 s, its warm-up pass
+  of 564 rows in 22 s). With both devices on every layer, the exchanges of
   a piece are numbered by the pieces in the order they run, a block of eight each (the output of
   a layer's experts crosses in the next layer's piece of the same micro-batch, first, and is
   numbered again when a paused pass goes on), so that every flag only grows; the mixer decides
   for both whether a piece runs; the worker folds its shared expert's gated output into its
   experts' output, keeps its experts' input per row, and takes the mixer's picks of every row
-  (with their weights) from the host, tagged by layer so that its thread never takes the layer
-  before's.
+  (with their weights) from the host. One page-locked buffer and one event serve every layer,
+  and a count of the layers whose copies the mixer's thread has enqueued says whose they are
+  (`Enqueued` in `device/misses.rs`): a count behind a layer says its picks are still to come,
+  its own that the event says, and one beyond it that they have arrived, since the mixer's
+  thread enqueues a layer's copies only once it has seen the layer before's arrive. The buffer
+  holds a layer's picks until both parts are done with them: the next layer's copies run behind
+  its routers, which take the worker's output of the layer first. The worker's thread may look
+  late. The mixer's goes on without it, up to the next layer's copies in a pass of at most four
+  micro-batches (its ring of inboxes holds four); in a longer one it waits for its device, which
+  waits for the worker. Until 2026-12-01 the worker asked for the count of its layer alone, so
+  a worker that came later than the next layer's count waited for ever, and the engine with it:
+  prompts of 190 to 900 rows on two cards stood still within minutes (#135).
+  (`no_order_of_the_two_threads_steps_makes_a_pass_stand_still`, which tries every order of the
+  steps of the two threads and the mixer's device;
+  `a_pass_whose_worker_comes_late_to_every_layer_answers`, which holds the worker back on two
+  cards.)
 - *Interruptible.* Before every micro-batch but the first of a step, the pass may **pause**
   (`DeviceModel::paused`, `StepOutput::paused`): when the engine was asked something since the
   conductor last took its commands (`StepContext::asks`, which the runtime raises on every
@@ -302,8 +322,12 @@ wider than the parts' own scratch runs as a **pass**:
   request arrives. The model goes on where it stopped; its sequence never gives way, neither to a shortage
   of pages nor to a request of a better priority (`Claims::keep`: its state is neither before
   nor after its rows), and when it is cancelled nothing of it is kept and the next record gives
-  the step up (`RecordView::gives_up_paused`). A request that arrives therefore waits for at
-  most a layer's experts of the pass in flight and a micro-batch, then runs its own steps.
+  the step up (`RecordView::gives_up_paused`). Each part gives up the loan of the pass it kept,
+  by the pass's number (`Flow::pass_done`, which marks no loan without one): the first part to begin that step may have lent
+  to a new pass already, which a later part's give-up marked done until 2026-12-01, so that the
+  new pass began again from its first layer once it paused. A request that arrives therefore
+  waits for at most a layer's experts of the pass in flight and a micro-batch, then runs its own
+  steps.
 - *How far it has got.* After every micro-batch the part raises the step's share
   (`StepContext::share`: the micro-batches of the model's layers done, of all of them, the
   layers before a part's own counted), which the conductor reads about once a second while the

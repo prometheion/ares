@@ -31,6 +31,7 @@ use super::super::feed::Feed;
 use super::super::flow::{Flow, Routing, Turn};
 use super::super::invalid;
 use super::super::misses::{Misses, SpanPicks};
+use super::super::options::WorkerLag;
 use super::super::part::{
     MicroPlan, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
     micro_batches_at,
@@ -68,6 +69,34 @@ pub(in super::super) struct PassLoan {
     at: Vec<PassAt>,
     /// The pass has read its rows: the loan may serve the next pass or go back.
     done: bool,
+}
+
+impl PassLoan {
+    /// The pass numbered `generation` has read its rows or is given up: the loan may serve
+    /// the next pass or go back, if it is still that pass's. Every part gives a paused pass
+    /// up in its own time, and a later part may find that an earlier one has begun the step
+    /// and lent to its pass already. There is no way to mark the loan done without the
+    /// pass's number.
+    fn end(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.done = true;
+        }
+    }
+
+    /// The loan of a pass that is done serves the pass `key`, numbered `generation`, whose
+    /// rows lie at `at`.
+    fn lend_to(&mut self, key: &PassKey, at: Vec<PassAt>, generation: u64) {
+        self.key = key.clone();
+        self.at = at;
+        self.done = false;
+        self.generation = generation;
+    }
+
+    /// Whether the pass `key` numbered `generation` holds the loan and has not read all its
+    /// rows.
+    fn live(&self, key: &PassKey, generation: u64) -> bool {
+        self.key.same(key) && self.generation == generation && !self.done
+    }
 }
 
 /// The parcels a split by layers hands the residual over in (`Model::links`).
@@ -158,10 +187,7 @@ impl Flow {
             && loan.done
             && let Some(at) = self.place_pass(feed, key, &loan.held, false, far_slots)?
         {
-            loan.key = key.clone();
-            loan.at = at;
-            loan.done = false;
-            loan.generation = self.pass_count.fetch_add(1, Ordering::AcqRel) + 1;
+            loan.lend_to(key, at, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
             self.pass_sent.store(0, Ordering::Release);
             self.pass_released.store(0, Ordering::Release);
             self.pass_go.store(0, Ordering::Release);
@@ -303,7 +329,7 @@ impl Flow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|loan| loan.key.same(key) && loan.generation == generation && !loan.done)
+            .is_some_and(|loan| loan.live(key, generation))
     }
 
     /// The number of the pass that holds the loan now (0: none).
@@ -374,10 +400,37 @@ impl Flow {
         Ok(())
     }
 
-    /// The pass of the step has read its rows (by the last part to end the step).
-    pub(in super::super) fn pass_done(&self) {
+    /// For tests: holds the worker's thread back as `lag` says before the experts of layer
+    /// `layer` of `n_layers`, while the pass does not pause.
+    fn hold_worker(
+        &self,
+        lag: WorkerLag,
+        layer: usize,
+        n_layers: usize,
+        picks: &SpanPicks,
+    ) -> Result<(), ModelError> {
+        let started = Instant::now();
+        while match lag {
+            WorkerLag::Overtaken => {
+                layer + 1 < n_layers
+                    && !picks.overtook(layer)
+                    && !self.pass_paused.load(Ordering::Acquire)
+            }
+            WorkerLag::Stuck(from) => layer >= from,
+        } {
+            self.check(started, "a test held the worker's thread back")?;
+            self.pump()?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// The pass numbered `generation` has read its rows (by the last part to end the step)
+    /// or is given up (by each part, in its own time): its loan, if it still has it, may
+    /// serve the next pass or go back ([`PassLoan::end`]).
+    pub(in super::super) fn pass_done(&self, generation: u64) {
         if let Some(loan) = self.pass.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            loan.done = true;
+            loan.end(generation);
         }
     }
 
@@ -515,10 +568,10 @@ impl Qwen4ExpDevice {
     /// The record says the paused pass is given up: what this part keeps of it goes, and
     /// its loan with the next step that is no pass.
     pub(super) fn give_up_pass(&mut self) {
-        if self.pass_run.take().is_some() {
+        if let Some(run) = self.pass_run.take() {
             self.part.pass_close();
+            self.flow.pass_done(run.generation);
         }
-        self.flow.pass_done();
     }
 
     /// Waits until the device has read the inbox buffer the next micro-batch takes, serving
@@ -669,9 +722,10 @@ impl Qwen4ExpDevice {
             self.part.pass_routed(stream, i)?;
             if !follows {
                 let (host, copied) = run.picks.target();
-                // SAFETY: the buffer holds the picks of the pass's rows and the host reads it
-                // only after `copied`, until the next layer's copies are enqueued (after this
-                // layer is done).
+                // SAFETY: the buffer holds the picks of the pass's rows. The copies run behind
+                // this layer's routers, which the device runs once the worker has sent its
+                // output of the layer before: until then the buffer holds that layer's picks,
+                // and no thread reads them any more (`SpanPicks`).
                 unsafe { self.part.pass_record_to_host(i, host, copied)? };
                 run.picks.mark(i);
             }
@@ -741,7 +795,7 @@ impl Qwen4ExpDevice {
                     // The block sends its records from page-locked buffers that a step's
                     // following and its newest cells use once each: the micro-batch before
                     // has to have taken them.
-                    stream.synchronize()?;
+                    self.flow.wait_until_idle(stream, "the MTP block followed a pass's rows")?;
                     block.follow(stream, &direct, self.part.pass_residual(m - 1)?)?;
                     // A checkpoint where the micro-batch before ends: the block's state there.
                     if let Some(&(_, place)) = run.saves.iter().find(|(row, _)| *row == micro.first)
@@ -775,7 +829,7 @@ impl Qwen4ExpDevice {
             return Ok(None);
         }
         self.part.pass_close();
-        self.flow.pass_completed.store(true, Ordering::Release);
+        self.flow.pass_completed.store(run.generation, Ordering::Release);
         Ok((n_out > 0 && self.part.has_head()).then(|| Logits {
             ptr: self.part.head_logits(),
             stride: self.n_vocab,
@@ -939,6 +993,9 @@ fn pass_experts(
 ) -> Result<(), ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
+    if let Some(lag) = flow.worker_lag.filter(|_| relay) {
+        flow.hold_worker(lag, layer, part.n_layers(), picks)?;
+    }
     let misses = {
         let feed = flow.lock_feed();
         let owned = |expert: u32| routing.owns(layer, expert);
@@ -951,6 +1008,42 @@ fn pass_experts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step gives a paused pass up and reads another prompt as a pass. Each part gives the
+    /// old pass up in its own time, and the first to begin the step lends the loan to the new
+    /// pass (`Flow::lend_pass` takes a done loan that the new rows fit in). In either order the
+    /// new pass keeps a live loan. Until 2026-12-01 a part that came late marked whatever loan
+    /// there was done, the new pass's too: once it paused, it began again from its first
+    /// layer. That `Flow::pass_done` now takes the pass's number keeps the call from going
+    /// back to marking any loan.
+    #[test]
+    fn a_part_that_gives_a_pass_up_late_leaves_the_loan_to_the_pass_that_has_it_now() {
+        let key = |pos0| PassKey { slot: 0, pos0, rows: 100, cuts: Vec::new() };
+        let (old, new) = (key(0), key(100));
+        let paused = || PassLoan {
+            key: old.clone(),
+            generation: 1,
+            held: Vec::new(),
+            at: Vec::new(),
+            done: false,
+        };
+        // The second part gives up after the first has begun the step and lent.
+        let mut loan = paused();
+        loan.end(1);
+        assert!(loan.done && !loan.live(&old, 1));
+        loan.lend_to(&new, Vec::new(), 2);
+        loan.end(1);
+        assert!(loan.live(&new, 2));
+        // Both give up before the step begins.
+        let mut loan = paused();
+        loan.end(1);
+        loan.end(1);
+        loan.lend_to(&new, Vec::new(), 2);
+        assert!(loan.live(&new, 2));
+        // The new pass, once it has read its rows, lets its loan go.
+        loan.end(2);
+        assert!(!loan.live(&new, 2));
+    }
 
     #[test]
     fn a_pass_spans_the_most_rows_that_fit() {

@@ -1129,6 +1129,12 @@ impl Part {
         })
     }
 
+    /// The flags this part's kernels wait for (those a peer's kernels write, the record's
+    /// among them) and how many they are; `None` for a part that holds whole layers.
+    pub(super) fn exchange_flags(&self) -> Option<(DevicePtr, u32)> {
+        self.exchange.as_ref().map(|exchange| (exchange.ptr(), self.f.x_flags))
+    }
+
     /// Tells a mixer or a worker about its peer: the peer's ports (memory of
     /// a device this one has peer access to), and per layer whether the peer
     /// computes a share of the recurrent or attention half.

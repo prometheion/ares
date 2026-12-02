@@ -602,9 +602,13 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
     /// This part's step failed, also where the part did not see it fail (a
     /// panic in it, or an error around it): a model whose parts wait for each
     /// other inside a step lets the others give up now, instead of when their
-    /// own patience runs out. Called on the part's thread before the waits of
-    /// the other devices are released. The default does nothing.
-    fn step_failed(&mut self) {}
+    /// own patience runs out, and lets the kernels go that wait for what the
+    /// step no longer brings, its own devices' and the others', until what is
+    /// enqueued on `stream` (this part's) has run. Called on the part's thread
+    /// before the waits of the other devices are released. The default does
+    /// nothing; a part that wraps another must pass it on, or a failed step
+    /// leaves the wrapped part's threads waiting (#135).
+    fn step_failed(&mut self, _stream: &B::Stream) {}
 }
 
 /// An architecture.

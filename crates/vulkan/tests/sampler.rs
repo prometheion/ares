@@ -66,8 +66,24 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: the switches leave no device (the reasons are above)");
             return None;
         }
-        let opened: Vec<Device> =
-            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
+        // A device that refuses the sampler (without `shaderFloat64`, or with too little shared
+        // memory: lavapipe's 32768 bytes) is skipped, with its reason.
+        let reports = ares_vulkan::device_reports().expect("the devices' reports");
+        let opened: Vec<Device> = ordinals
+            .into_iter()
+            .filter_map(|i| {
+                let device = Device::open(i).expect("open device");
+                if let Some(reason) = &reports[i as usize].sampler_unsupported {
+                    eprintln!("skipped on {}: {reason}", device.info().name);
+                    return None;
+                }
+                Some(device)
+            })
+            .collect();
+        if opened.is_empty() {
+            eprintln!("skipped: no device runs the sampler (the reasons are above)");
+            return None;
+        }
         leave_at_exit();
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })

@@ -93,8 +93,18 @@ fn gpus() -> Option<&'static [Gpu]> {
             eprintln!("skipped: the switches leave no device (the reasons are above)");
             return None;
         }
+        // A device that refuses the weight kernels (lavapipe: its subgroups are narrower than
+        // 32) is skipped, with its reason.
+        let reports = ares_vulkan::device_reports().expect("the Vulkan loader");
         let opened: Vec<Gpu> = ordinals
             .into_iter()
+            .filter(|&i| match &reports[i as usize].quantized_unsupported {
+                Some(reason) => {
+                    eprintln!("skipped on {}: {reason}", reports[i as usize].driver_name);
+                    false
+                }
+                None => true,
+            })
             .map(|i| {
                 let device = Device::open(i).expect("open device");
                 let kernels = Kernels::load(&device).expect("load kernels");
@@ -102,6 +112,9 @@ fn gpus() -> Option<&'static [Gpu]> {
             })
             .collect();
         leave_at_exit();
+        if opened.is_empty() {
+            return None;
+        }
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Gpu])
     })
 }

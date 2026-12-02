@@ -616,7 +616,6 @@ async fn what_the_engine_cannot_do_is_a_400_in_the_shape_of_the_api() {
         (body(json!({"mcp_servers": []})), "mcp_servers is not supported"),
         (body(json!({"max_tokens": null})), "max_tokens is required"),
         (body(json!({"temperature": "hot"})), "temperature must be a number"),
-        (body(json!({"model": null})), "model is required"),
         ("{".to_owned(), "not valid JSON"),
         ("[1]".to_owned(), "must be a JSON object"),
     ];

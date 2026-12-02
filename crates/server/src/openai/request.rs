@@ -321,11 +321,9 @@ pub(crate) fn from_json(
 ) -> Result<Parsed, ApiError> {
     let fields = Fields(members(json)?);
 
-    let model = fields
-        .string("model")?
-        .filter(|m| !m.is_empty())
-        .ok_or_else(|| ApiError::invalid_param("model", "model is required"))?
-        .to_owned();
+    // A request without a name (or with an empty one) is left to the route's
+    // rule, which gives it the one model of the server (`routes::wanted`).
+    let model = fields.string("model")?.unwrap_or_default().to_owned();
 
     let mut prompt = match endpoint {
         Endpoint::Chat => chat_prompt(&fields)?,

@@ -72,9 +72,24 @@ fn gpus() -> Option<&'static [Device]> {
             eprintln!("skipped: the switches leave no device (the reasons are above)");
             return None;
         }
-        let opened: Vec<Device> =
-            ordinals.into_iter().map(|i| Device::open(i).expect("open device")).collect();
+        // A device that refuses the attention kernels (lavapipe: its subgroups are narrower than 32) is
+        // skipped, with its reason.
+        let reports = ares_vulkan::device_reports().expect("the Vulkan loader");
+        let opened: Vec<Device> = ordinals
+            .into_iter()
+            .filter(|&i| match &reports[i as usize].attention_unsupported {
+                Some(reason) => {
+                    eprintln!("skipped on {}: {reason}", reports[i as usize].driver_name);
+                    false
+                }
+                None => true,
+            })
+            .map(|i| Device::open(i).expect("open device"))
+            .collect();
         leave_at_exit();
+        if opened.is_empty() {
+            return None;
+        }
         Some(Box::leak(opened.into_boxed_slice()) as &'static [Device])
     })
 }

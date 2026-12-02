@@ -570,12 +570,21 @@ tells the model (`Model::abandon`) so that the parts that wait for its
 measurements (`qwen35`'s layout choice, which waited two minutes) go on at
 once, and a part whose step failed tells its model too (`DeviceModel::step_failed`,
 also for a panic the model did not see), so that Flash-Next's other part gives
-its waits up at once. A host thread of a step never waits in the driver for
+its waits up at once. With both devices on every layer, Flash-Next's kernels
+wait for each other's flags too, in exchanges of its own that the links do not
+know: the mixer's for the worker's outputs, the worker's for its inputs and the
+route records. A part whose step failed therefore writes both devices' flags
+ahead in the same way (`Flow::drain`, `ares_cuda::Escape`) until its own stream
+is idle, serving the store meanwhile. Until 2026-12-01 nobody did, so an engine
+that failed there kept its threads, its devices at 100 % and their memory, the
+next load hung, and only a SIGKILL ended the process (#135).
+A host thread of a step never waits in the driver for
 work that may wait for another device: Flash-Next's pass waited for the inbox of
 its next micro-batch so, with both devices on every layer, and after the other
 device failed it stood there for good, its device at 100 % (the hang after a
 failed test, #67); it now waits where a failed part or a step that stands still
-ends the wait (`Flow::wait_for`). A thread that has not stopped ten seconds
+ends the wait (`Flow::wait_for`, and `Flow::wait_until_idle` where the MTP
+block follows a pass's micro-batches). A thread that has not stopped ten seconds
 after it was told to is left behind and the shutdown ends. `ares_runtime::testing::Faulty` makes a model
 fail on purpose, and `qwen35_failure` runs it on two cards.
 
