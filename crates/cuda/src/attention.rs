@@ -127,7 +127,9 @@
 
 mod plan;
 
-pub use plan::{AttnItem, AttnShape, Plan, PlanConfig, Planner};
+pub use plan::{
+    AttnItem, AttnShape, PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanConfig, Planner,
+};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -313,6 +315,9 @@ pub struct AttentionKernels {
     convert: Function,
     /// The blocks of the conversion kernel the device holds at once.
     convert_blocks: u32,
+    /// The blocks of the prompt kernel ([`AttnShape::Prompt128`]) the device holds at once,
+    /// measured at load: [`AttentionKernels::plan_config`].
+    prompt_blocks: u32,
     encode_tile_f32: Function,
     /// The attention kernels by head size and shape.
     attend: Vec<(u32, AttnShape, Function)>,
@@ -520,6 +525,29 @@ impl AttentionKernels {
             f.allow_dynamic_shared(AttnShape::Prompt128.smem_bytes(d))?;
             prompt_int.push((d, f));
         }
+        // The blocks of the prompt kernel that run at once (`PlanConfig::prompt_blocks`), from
+        // this device's registers and shared memory: the fewest any of its variants holds on a
+        // multiprocessor. None is a device the prompt kernel cannot run on.
+        let mut prompt_per_sm = u32::MAX;
+        let prompts = attend.iter().filter(|(_, s, _)| *s == AttnShape::Prompt128);
+        for (d, f) in prompts.map(|(d, _, f)| (d, f)).chain(prompt_int.iter().map(|(d, f)| (d, f)))
+        {
+            let held = f.blocks_per_multiprocessor(
+                AttnShape::Prompt128.threads(),
+                AttnShape::Prompt128.smem_bytes(*d),
+            )?;
+            if held == 0 {
+                return Err(Error::Invalid {
+                    what: "attention",
+                    detail: format!(
+                        "{}: a multiprocessor holds no block of the prompt kernel of head size {d}",
+                        device.info().name
+                    ),
+                });
+            }
+            prompt_per_sm = prompt_per_sm.min(held);
+        }
+        let prompt_blocks = prompt_per_sm * device.info().multiprocessors;
         let mut direct = Vec::new();
         for d in [256u32, 128] {
             for nv in DIRECT_VECS {
@@ -535,6 +563,7 @@ impl AttentionKernels {
             append: module.function("ares_attn_append")?,
             convert,
             convert_blocks,
+            prompt_blocks,
             encode_tile_f32: module.function("ares_attn_encode_tile_f32")?,
             attend,
             prompt_int,
@@ -681,6 +710,20 @@ impl AttentionKernels {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// The configuration of the planner for this device: [`PlanConfig::for_multiprocessors`]
+    /// with the blocks of the prompt kernel that run at once as measured at load (its
+    /// occupancy of this device's registers and shared memory), where `for_multiprocessors`
+    /// counts [`PROMPT_BLOCKS_PER_MULTIPROCESSOR`] a multiprocessor, the count of every class
+    /// built. A plan of either is correct and only cut for other waves where they differ; the
+    /// partial states reserved for the plans ([`PlanConfig::state_slots_bound`]) must come from
+    /// the configuration the plans are made with.
+    pub fn plan_config(&self) -> PlanConfig {
+        PlanConfig {
+            prompt_blocks: self.prompt_blocks,
+            ..PlanConfig::for_multiprocessors(self.device.info().multiprocessors)
+        }
     }
 
     /// Appends the K and V rows of a step. `rows[i]` says where row `i` goes;

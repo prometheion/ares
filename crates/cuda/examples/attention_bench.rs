@@ -1,5 +1,6 @@
 //! Times the attention kernels (`AttentionKernels::attend`) on each device, with
-//! the shape of Qwen3.8-27B: head size 256, 4 KV heads, 6 query heads per KV head.
+//! the shape of Qwen3.8-27B: head size 256, 4 KV heads, 6 query heads per KV head
+//! (`--kv 2 --g 12`: Flash-Next's, 2 KV heads of 12).
 //!
 //! Decode steps: 1, 4 and 8 query rows of 1 and 4 sequences against histories of
 //! 4k, 32k and 262k cells, per pair of K and V formats. Prompt steps: 1024 and
@@ -9,10 +10,14 @@
 //! when the pools allow it). The bytes of K and V read per second are the bytes
 //! the blocks load, per item, against the memory bandwidth of the card.
 //!
+//! Draft windows (`--windows 1,8,16`): a window of that many rows of one sequence planned
+//! as the rows alone (`Planner::window`) at the end of each `--hist`.
+//!
 //! ```sh
 //! cargo run --release -p ares-cuda --example attention_bench -- \
 //!     [--pairs q8/q8,f16/f16] [--hist 4096,32768,262144] [--rows 1,4,8] [--seqs 1,4] \
-//!     [--prompt 1024,2048] [--device N] [--iters N]
+//!     [--prompt 1024,2048] [--windows 1,8,16] [--device N] [--iters N] \
+//!     [--kv 4] [--g 6] [--heads N]
 //! ```
 //!
 //! Run it under `flock` when other work shares the GPUs.
@@ -21,7 +26,7 @@ use std::time::Instant;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    Event, PlanConfig, Planner, Result, Stream, Wait, devices,
+    Event, Planner, Result, Stream, Wait, devices,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -31,8 +36,6 @@ use common::{Rng, f32_bytes};
 const TILE: usize = 128;
 const CONVERTED: u32 = 0x8000_0000;
 const D: usize = 256;
-const KV: usize = 4;
-const G: usize = 6;
 
 fn u32_bytes(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -169,8 +172,9 @@ fn build(
 
     let mut rng = Rng(99);
     let step = 4096usize.min(len);
-    let k_host: Vec<f32> = (0..step * KV * D).map(|_| rng.normal()).collect();
-    let v_host: Vec<f32> = (0..step * KV * D).map(|_| rng.normal()).collect();
+    let kv = geo.kv_total as usize;
+    let k_host: Vec<f32> = (0..step * kv * D).map(|_| rng.normal()).collect();
+    let v_host: Vec<f32> = (0..step * kv * D).map(|_| rng.normal()).collect();
     let k_dev = upload(device, &f32_bytes(&k_host))?;
     let v_dev = upload(device, &f32_bytes(&v_host))?;
     let status = upload(device, &[0u8; 4])?;
@@ -235,6 +239,15 @@ struct Timing {
     pieces: usize,
 }
 
+/// How the rows of a step are planned.
+#[derive(Clone, Copy)]
+enum Rows {
+    /// As the rows of a prompt or of sequences without drafts (`Planner::dense`).
+    Dense,
+    /// As the rows of a draft window (`Planner::window`).
+    Window,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn time_step(
     device: &Device,
@@ -244,22 +257,25 @@ fn time_step(
     rows: usize,
     views: usize,
     iters: usize,
+    how: Rows,
 ) -> Result<Timing> {
     let geo = &setup.geo;
     // `views` > 1: the first sequence seen at that many lengths, 200 cells apart, as so many
     // sequences with a common prefix would be.
     let n_rows = rows * setup.seqs.len().max(views);
-    let q_total = KV * G;
+    let q_total = (geo.kv_total * geo.q_per_kv) as usize;
     let mut rng = Rng(7);
     let q: Vec<f32> = (0..n_rows * q_total * D).map(|_| rng.normal()).collect();
     let q_dev = upload(device, &f32_bytes(&q))?;
     let out = DeviceBuffer::new(device, (n_rows * q_total * D * 4) as u64)?;
-    let mut planner = Planner::new(
-        *geo,
-        PlanConfig::for_multiprocessors(device.info().multiprocessors),
-        n_rows as u32,
-    );
-    if views > 1 {
+    let mut planner = Planner::new(*geo, kernels.plan_config(), n_rows as u32);
+    if let Rows::Window = how {
+        for (s, &(off, len)) in setup.seqs.iter().enumerate() {
+            let entries = &setup.table[off as usize..off as usize + len.div_ceil(TILE)];
+            let (first, pos0) = ((s * rows) as u32, (len - rows) as u32);
+            planner.window(off, entries, first, rows as u32, pos0, None);
+        }
+    } else if views > 1 {
         let (off, len) = setup.seqs[0];
         for s in 0..views {
             let len = len - 200 * s;
@@ -342,8 +358,16 @@ fn main() -> Result<()> {
         .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_default();
     let step: usize = arg("--step").map_or(256, |x| x.parse().unwrap());
-    // `--heads N`: the KV heads this device holds (of 4), as a placement gives them.
-    let heads: usize = arg("--heads").map_or(KV, |x| x.parse().unwrap());
+    // `--windows R,..`: draft windows of R rows.
+    let windows: Vec<usize> = arg("--windows")
+        .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_default();
+    // `--kv N --g M`: the model's KV heads (4) and query heads per KV head (6), the 27B's;
+    // Flash-Next has 2 of 12.
+    let kv_total: usize = arg("--kv").map_or(4, |x| x.parse().unwrap());
+    let g: usize = arg("--g").map_or(6, |x| x.parse().unwrap());
+    // `--heads N`: the KV heads this device holds (of `--kv`), as a placement gives them.
+    let heads: usize = arg("--heads").map_or(kv_total, |x| x.parse().unwrap());
     // With `--long` only those steps run.
     let (hist, prompts) = if long.is_empty() { (hist, prompts) } else { (Vec::new(), Vec::new()) };
 
@@ -372,9 +396,9 @@ fn main() -> Result<()> {
                 v,
                 head_dim: D as u32,
                 kv_heads: heads as u32,
-                kv_total: KV as u32,
+                kv_total: kv_total as u32,
                 first_kv_head: 0,
-                q_per_kv: G as u32,
+                q_per_kv: g as u32,
             };
             for &n_seqs in &seqs {
                 for &h in &hist {
@@ -406,9 +430,40 @@ fn main() -> Result<()> {
                         name(v),
                         t0.elapsed().as_secs_f64()
                     );
+                    for &r in &windows {
+                        let t = time_step(
+                            &device,
+                            &kernels,
+                            &stream,
+                            &setup,
+                            r,
+                            1,
+                            iters,
+                            Rows::Window,
+                        )?;
+                        println!(
+                            "| window | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
+                            name(k),
+                            name(v),
+                            t.pieces,
+                            t.us,
+                            t.us * 16.0 / 1e3,
+                            t.gbps,
+                            100.0 * t.gbps / bandwidth
+                        );
+                    }
                     for &r in &rows {
                         if views > 1 && n_seqs == 1 {
-                            let t = time_step(&device, &kernels, &stream, &setup, r, views, iters)?;
+                            let t = time_step(
+                                &device,
+                                &kernels,
+                                &stream,
+                                &setup,
+                                r,
+                                views,
+                                iters,
+                                Rows::Dense,
+                            )?;
                             println!(
                                 "| shared x{views} | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
                                 name(k),
@@ -420,7 +475,16 @@ fn main() -> Result<()> {
                                 100.0 * t.gbps / bandwidth
                             );
                         }
-                        let t = time_step(&device, &kernels, &stream, &setup, r, 1, iters)?;
+                        let t = time_step(
+                            &device,
+                            &kernels,
+                            &stream,
+                            &setup,
+                            r,
+                            1,
+                            iters,
+                            Rows::Dense,
+                        )?;
                         println!(
                             "| decode | {}/{} | {r} | {n_seqs} | {h} | {} | {:.1} | {:.2} | {:.0} | {:.0} |",
                             name(k),
@@ -442,12 +506,21 @@ fn main() -> Result<()> {
                 let free = device.mem_info()?.free as f64 * 0.6;
                 let n_layers = ((free / per_layer).floor() as usize).clamp(1, 2);
                 let setup = build(&device, &kernels, &stream, geo, 1, len, n_layers, true)?;
-                let t = time_step(&device, &kernels, &stream, &setup, step, 1, iters.min(8))?;
+                let t = time_step(
+                    &device,
+                    &kernels,
+                    &stream,
+                    &setup,
+                    step,
+                    1,
+                    iters.min(8),
+                    Rows::Dense,
+                )?;
                 // Causal: row i sees h + i + 1 cells; 4 * D flops per cell and query head.
                 let flops = (0..step).map(|i| (h + i + 1) as f64).sum::<f64>()
                     * 4.0
                     * D as f64
-                    * (G * heads) as f64;
+                    * (g * heads) as f64;
                 println!(
                     "| long | {}/{} | {step} | {heads} heads | {h} | {} | {:.0} | {:.2} | {:.0} | {:.1} TFLOPS |",
                     name(k),
@@ -461,7 +534,8 @@ fn main() -> Result<()> {
             }
             for &p in &prompts {
                 let setup = build(&device, &kernels, &stream, geo, 1, p, 2, false)?;
-                let t = time_step(&device, &kernels, &stream, &setup, p, 1, iters.min(8))?;
+                let t =
+                    time_step(&device, &kernels, &stream, &setup, p, 1, iters.min(8), Rows::Dense)?;
                 println!(
                     "| prompt | {}/{} | {p} | 1 | 0 | {} | {:.0} | {:.2} | {:.0} | {:.0} |",
                     name(k),

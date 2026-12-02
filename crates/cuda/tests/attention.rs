@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    PlanConfig, Planner, Stream,
+    PROMPT_BLOCKS_PER_MULTIPROCESSOR, PlanConfig, Planner, Stream,
 };
 use ares_quant::{KvFormat, KvHead, KvPolicy, encode_row, encode_tile};
 use common::{Rng, download, f32_bytes, gpus, u32_bytes, upload};
@@ -1274,6 +1274,252 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
             }
         }
         println!("{}: {compared} rows of windows equal the rows alone", device.info().name);
+    }
+}
+
+/// The bound of the test that compares prompt steps of every pair of formats with the reference
+/// (`a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair`, every 16th row and
+/// the last, relative to the largest output element of a row and head): there the tensor-core
+/// kernels' error, from their f16 operands, reaches 8.96e-3 under either cut (2026-12-01, the
+/// RTX 4070, RTX 3060 and RTX 4060 Ti), where the tests of 16 rows a case stay below 8e-3. That
+/// the error is the data's and not the cut's rests on the same data under two cuts: they are
+/// within [`CUT_BOUND`] of each other and have the same error. This bound does not catch a
+/// missing or doubled cell: one cell of a few thousand moves a row by far less.
+const PROMPT_STEP_BOUND: f64 = 1.2e-2;
+
+/// The most two cuts of the same prompt step into pieces may differ (relative to the largest
+/// output element of a row and head of the one): the pieces round their probabilities to f16
+/// against their own running maximum, which moved a cut into one piece a tile and one into three
+/// up to 1.9e-3 apart (2026-11-30, both cards); this is twice that. A cut that loses or doubles
+/// cells shows only where that moves a row by more: a whole piece does, one cell of thousands
+/// does not (nor, in most rows, a chunk of 32), which only the planner's host tests (`check`
+/// of the ranges every row reads) rule out.
+const CUT_BOUND: f64 = 4e-3;
+
+/// The largest difference of the own heads' outputs of `n` rows of two runs of the same step
+/// (`[row][q_heads][D]`), relative to the largest element of each row and head of `b`.
+fn cut_difference(geo: &CacheGeometry, a: &[f32], b: &[f32], n: usize) -> f64 {
+    let (g, d) = (geo.q_per_kv as usize, geo.head_dim as usize);
+    let per_row = geo.kv_total as usize * g * d;
+    let mut worst = 0.0f64;
+    for r in 0..n {
+        for h in 0..geo.kv_heads as usize * g {
+            let at = r * per_row + (geo.first_kv_head as usize * g + h) * d;
+            let (x, y) = (&a[at..at + d], &b[at..at + d]);
+            let big = y.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs()))).max(1e-30);
+            let diff = x.iter().zip(y).fold(0.0f64, |m, (p, q)| m.max(f64::from((p - q).abs())));
+            worst = worst.max(diff / big);
+        }
+    }
+    worst
+}
+
+/// The error of the rows `pos0..pos0 + rows` of one sequence (`got`, `[row][q_heads][D]`)
+/// against `KvHead::attend` with the gate, as `attend_many_q` measures it: every `stride`-th
+/// row and the last.
+#[allow(clippy::too_many_arguments)]
+fn window_error(
+    geo: &CacheGeometry,
+    seq: &DevSeq,
+    q: &[f32],
+    gate: &[f32],
+    got: &[f32],
+    pos0: usize,
+    rows: usize,
+    stride: usize,
+) -> Error {
+    let (g, d) = (geo.q_per_kv as usize, geo.head_dim as usize);
+    let q_total = geo.kv_total as usize * g;
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut worst = Error::default();
+    for row in (0..rows).filter(|r| r % stride.max(1) == 0 || *r + 1 == rows) {
+        let visible: Vec<std::ops::Range<usize>> = std::iter::once(0..pos0 + row + 1).collect();
+        for kvh in 0..geo.kv_heads as usize {
+            for gi in 0..g {
+                let at = (row * q_total + (geo.first_kv_head as usize + kvh) * g + gi) * d;
+                let reference = seq.heads[kvh].attend(&q[at..at + d], scale, &visible).unwrap();
+                let want: Vec<f64> = reference
+                    .output
+                    .iter()
+                    .zip(&gate[at..at + d])
+                    .map(|(x, gt)| f64::from(*x) / (1.0 + (-f64::from(*gt)).exp()))
+                    .collect();
+                let big = want.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
+                let rms = (want.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt().max(1e-30);
+                let (mut max, mut sq) = (0.0f64, 0.0f64);
+                for (w, k) in want.iter().zip(&got[at..at + d]) {
+                    let diff = (w - f64::from(*k)).abs();
+                    max = max.max(diff);
+                    sq += diff * diff;
+                }
+                worst = worst
+                    .worse(Error { max_rel: max / big, rms_rel: (sq / d as f64).sqrt() / rms });
+            }
+        }
+    }
+    worst
+}
+
+/// A step of a prompt cut into pieces for several waves of the prompt kernel's blocks
+/// (`PlanConfig::prompt_budget`, issue #15) equals the reference, for every pair of formats
+/// at both head sizes: 256 rows (13 tiles of the prompt kernel) at the end of 6 000 cells,
+/// planned as for 16 multiprocessors, where every tile takes 3 pieces; the budget of the decode
+/// kernels alone gives 1. On the same queries that cut is run too: the two differ by less than
+/// [`CUT_BOUND`], so the error against the reference is the data's, not the cut's. The device
+/// holds the blocks of the prompt kernel the planner counts for the classes built
+/// (`AttentionKernels::plan_config`).
+#[test]
+fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
+    let Some(devices) = gpus() else { return };
+    let mut rng = Rng(0x15);
+    let cfg = PlanConfig::for_multiprocessors(16);
+    // Without waves the prompt budget is the budget of the decode kernels' pieces.
+    let one_cfg = PlanConfig { prompt_waves: 0, ..cfg };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let sm = device.info().multiprocessors;
+        assert_eq!(kernels.plan_config().prompt_blocks, sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR);
+        let (mut worst, mut worst_one, mut bad) = (Error::default(), Error::default(), Vec::new());
+        let mut diff = 0.0f64;
+        for k in KvFormat::ALL {
+            for v in KvFormat::ALL {
+                for d in [256usize, 128] {
+                    let geo = test_geometry(k, v, d);
+                    let (hist, rows) = (6000usize, 256usize);
+                    let case = Case { k, v, d, hist, rows };
+                    let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+                    let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
+                    let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+                    let gate: Vec<f32> =
+                        (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+                    let mut cut = Vec::new();
+                    let mut run = |cfg: PlanConfig| {
+                        attend_planned(
+                            &kernels,
+                            &stream,
+                            &geo,
+                            &pools,
+                            &seq.table,
+                            cfg,
+                            rows,
+                            &q,
+                            &gate,
+                            |p| {
+                                p.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                                // the same plan, to count the pieces of a tile
+                                let mut twin = Planner::new(geo, cfg, rows as u32);
+                                twin.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                                let plan = twin.finish();
+                                let first =
+                                    plan.items.iter().filter(|i| i.kv_head == 0 && i.row0 == 0);
+                                cut.push(first.filter(|i| i.flags & 1 != 0).count());
+                            },
+                        )
+                    };
+                    let got = run(cfg);
+                    let one_got = run(one_cfg);
+                    let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
+                    let err_one = window_error(&geo, &seq, &q, &gate, &one_got, hist, rows, 16);
+                    let apart = cut_difference(&geo, &got, &one_got, rows);
+                    if err.max_rel.max(err_one.max_rel) >= PROMPT_STEP_BOUND || apart >= CUT_BOUND {
+                        bad.push(format!(
+                            "{k}/{v} d {d}: {:.2e} (one piece {:.2e}), the cuts {apart:.2e} apart",
+                            err.max_rel, err_one.max_rel
+                        ));
+                    }
+                    assert_eq!(
+                        cut,
+                        [3, 1],
+                        "{k}/{v} d {d}: the converted pieces of the first tile, of the two cuts"
+                    );
+                    worst = worst.worse(err);
+                    worst_one = worst_one.worse(err_one);
+                    diff = diff.max(apart);
+                }
+            }
+        }
+        println!(
+            "{}: prompt steps in three pieces a tile, every pair: max {:.2e}, rms {:.2e}; in one \
+             max {:.2e}, rms {:.2e}; the cuts at most {diff:.2e} apart",
+            device.info().name,
+            worst.max_rel,
+            worst.rms_rel,
+            worst_one.max_rel,
+            worst_one.rms_rel
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+/// One planned step from the environment, for investigations:
+/// `ARES_ATTN_PLAN=k,v,hist,rows,d,g,sms,how`, `how` one of `dense` and `window` (the rows planned
+/// alone): `rows` rows after `hist` cells, planned as for `sms` multiprocessors, every row against
+/// the reference. Prints the worst error over all rows and the rows above 4e-3. The same
+/// specification gives the same rows and queries, so plans can be compared on the same data.
+#[test]
+fn one_planned_case_from_the_environment() {
+    let Some(devices) = gpus() else { return };
+    let Ok(spec) = std::env::var("ARES_ATTN_PLAN") else { return };
+    let f: Vec<&str> = spec.split(',').collect();
+    let (k, v): (KvFormat, KvFormat) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+    let [hist, rows, d, g, sms]: [usize; 5] = std::array::from_fn(|i| f[2 + i].parse().unwrap());
+    let how = f[7];
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = Rng(5);
+        let case = Case { k, v, d, hist, rows };
+        let mut geo = test_geometry(k, v, d);
+        geo.q_per_kv = g as u32;
+        let (pools, seq) = build(&kernels, &stream, &case, &geo, &mut rng);
+        let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
+        let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
+        let gate: Vec<f32> = (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
+        let cfg = PlanConfig::for_multiprocessors(sms as u32);
+        let got = attend_planned(
+            &kernels,
+            &stream,
+            &geo,
+            &pools,
+            &seq.table,
+            cfg,
+            rows,
+            &q,
+            &gate,
+            |p| {
+                if how == "dense" {
+                    p.dense(0, &seq.table, 0, rows as u32, hist as u32);
+                } else {
+                    p.window(0, &seq.table, 0, rows as u32, hist as u32, None);
+                }
+            },
+        );
+        let mut worst = Error::default();
+        let mut high = Vec::new();
+        for r in 0..rows {
+            let at = r * per_row..(r + 1) * per_row;
+            let err = window_error(
+                &geo,
+                &seq,
+                &q[at.clone()],
+                &gate[at.clone()],
+                &got[at],
+                hist + r,
+                1,
+                1,
+            );
+            if err.max_rel > 4e-3 {
+                high.push(format!("row {r}: {:.2e} / {:.2e}", err.max_rel, err.rms_rel));
+            }
+            worst = worst.worse(err);
+        }
+        println!(
+            "{} {spec}: max {:.2e} rms {:.2e}; rows above 4e-3: {high:?}",
+            device.info().name,
+            worst.max_rel,
+            worst.rms_rel
+        );
     }
 }
 
