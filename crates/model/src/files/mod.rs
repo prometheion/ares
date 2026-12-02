@@ -5,9 +5,10 @@
 //! taken is an error), the stored [`Matrix`], the [`FileError`] that names the
 //! key or tensor, and what a file is for the fingerprints of what is kept of
 //! it on disk (`identity`: the prompt cache's state, the usage profile of the
-//! experts). Each model keeps its own list of keys and tensors and its own
-//! checks of how the values fit together. Besides the GGUF files, a draft
-//! vocabulary ([`read_draft_vocabulary`]).
+//! experts; [`fingerprint`]: the drafters written for the model). Each model
+//! keeps its own list of keys and tensors and its own checks of how the values
+//! fit together. Besides the GGUF files, a draft vocabulary
+//! ([`read_draft_vocabulary`]).
 
 mod error;
 mod keys;
@@ -35,6 +36,12 @@ pub fn read_draft_vocabulary(path: &Path) -> Result<Vec<u32>, String> {
         tokens.push(token.map_err(|_| format!("line {}: '{line}' is not a token id", number + 1))?);
     }
     Ok(tokens)
+}
+
+/// The name of a model file, all parts of it, by what it is: 16 hexadecimal digits that are the same
+/// wherever the file lies.
+pub fn fingerprint(gguf: &ares_gguf::Gguf) -> String {
+    crate::drafters::digest(gguf, 16)
 }
 
 /// What of a model file goes into a fingerprint: its size, its first bytes

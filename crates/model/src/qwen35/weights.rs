@@ -131,6 +131,35 @@ pub struct NextnWeights<'g> {
 /// The architecture of a file that holds a `qwen35` model's MTP block alone.
 pub const MTP_ARCHITECTURE: &str = "qwen35-mtp";
 
+/// The layer of the MTP block that `gguf` holds, a model file or a file of the block alone, and its
+/// width; `None` when it holds none.
+pub(crate) fn mtp_layer(gguf: &Gguf) -> Option<(u32, u32)> {
+    let arch = gguf.architecture()?;
+    let key = |what: &str| gguf.u64(&format!("{arch}.{what}"));
+    let says = match arch {
+        MTP_ARCHITECTURE => true,
+        super::config::ARCHITECTURE => key("nextn_predict_layers") == Some(1),
+        _ => false,
+    };
+    let layer = u32::try_from(key("block_count")?.checked_sub(1)?).ok()?;
+    let width = u32::try_from(key("embedding_length")?).ok()?;
+    let there = gguf.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some();
+    (says && there).then_some((layer, width))
+}
+
+/// Whether `gguf` is a file of an MTP block alone: one of [`MTP_ARCHITECTURE`], or one of the model's
+/// architecture that holds the block as the layer after the model's and none of the model's (the
+/// model's own MTP files on Hugging Face, which carry a copy of the embedding and the head).
+pub fn is_mtp_file(gguf: &Gguf) -> bool {
+    match gguf.architecture() {
+        Some(MTP_ARCHITECTURE) => true,
+        Some(super::config::ARCHITECTURE) => {
+            mtp_layer(gguf).is_some() && gguf.tensor("blk.0.attn_norm.weight").is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Every weight of a `qwen35` model.
 #[derive(Clone, Debug)]
 pub struct Weights<'g> {
@@ -177,16 +206,16 @@ impl<'g> Weights<'g> {
     }
 
     /// The same weights with the MTP block of `file`, a file of its own
-    /// (architecture [`MTP_ARCHITECTURE`]: the block's tensors under the names
-    /// the model file gives them, `blk.<n_layer>.*`), in place of the model
-    /// file's own block if it has one.
+    /// ([`is_mtp_file`]: the block's tensors under the names the model file
+    /// gives them, `blk.<n_layer>.*`), in place of the model file's own block
+    /// if it has one. A copy of the model's embedding, head and last norm in
+    /// the file is left: the block uses the model's.
     pub fn with_mtp_file(mut self, file: &'g Gguf, c: &Config) -> Result<Self> {
-        if file.architecture() != Some(MTP_ARCHITECTURE) {
-            return Err(Error::NotAnMtpFile {
-                found: file.architecture().unwrap_or("none").to_owned(),
-            });
+        let arch = file.architecture().unwrap_or("none");
+        if !is_mtp_file(file) {
+            return Err(Error::NotAnMtpFile { found: arch.to_owned() });
         }
-        let key = |what: &str| file.u64(&format!("{MTP_ARCHITECTURE}.{what}"));
+        let key = |what: &str| file.u64(&format!("{arch}.{what}"));
         let (blocks, width) = (key("block_count"), key("embedding_length"));
         if blocks != Some(c.n_layer as u64 + 1) || width != Some(c.n_embd as u64) {
             return Err(Error::MtpFileShape {
@@ -198,6 +227,10 @@ impl<'g> Weights<'g> {
         }
         let mut table = Table::new(file);
         self.nextn = Some(nextn(&mut table, c, c.n_layer)?);
+        for copy in ["token_embd.weight", "output.weight"] {
+            table.find(copy, &[c.n_embd as u64, c.n_vocab as u64])?;
+        }
+        table.find("output_norm.weight", &[c.n_embd as u64])?;
         table.finish(OF, |_| true)?;
         Ok(self)
     }

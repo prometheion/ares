@@ -122,7 +122,7 @@ use crate::cache::Cache;
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
-use crate::model::{ContextSpec, Drafter, Model, TowerJob, Vision};
+use crate::model::{ContextSpec, Drafter, DrafterKind, Model, TowerJob, Vision};
 use crate::record::{self, Commit, ImageRun, RecordWriter, Row, TableUpdate};
 use crate::sampling::{Context, RequestSampler, StepRows, TokenFilter};
 use crate::timing::{Calibration, DRAFT_POSITIONS, Phase, RequestReport, Snapshot, Stats};
@@ -201,6 +201,9 @@ pub(crate) enum Command {
     /// The prices of steps and chains measured so far are old
     /// ([`crate::Runtime::age_prices`]).
     AgePrices,
+    /// The drafts of one of the model's drafters are measured from now on, in chains of so many, or
+    /// no more ([`crate::Runtime::measure_drafts`]).
+    MeasureDrafts(Option<(DrafterKind, u32)>),
     /// Ends the thinking of a request now ([`ares_api::Engine::end_thinking`]);
     /// the answer is whether the request was inside it.
     EndThinking {
@@ -790,6 +793,9 @@ pub(crate) struct Conductor {
     /// worth of a token.
     drafters: Vec<Drafter>,
     drafting: Drafting,
+    /// The drafter that is measured, by its place in the model's order, and the drafts of it that
+    /// every window carries ([`Command::MeasureDrafts`]).
+    measured: Option<(usize, u32)>,
     /// Whose turn it is, rounds of generation or pieces of prompt.
     share: Share,
     /// The rows of each prompt that has started and is not read yet, for the
@@ -959,6 +965,7 @@ impl Conductor {
             runs: Vec::with_capacity(max_rows as usize),
             commits: Vec::with_capacity(slots),
             pending_probe: None,
+            measured: None,
             calibration: None,
             scratch_tokens: Vec::with_capacity(64),
             model,
@@ -1144,6 +1151,10 @@ impl Conductor {
             Command::AgePrices => {
                 self.prices.age();
                 self.drafting.chains.iter_mut().for_each(ares_sched::Curve::age);
+            }
+            Command::MeasureDrafts(measured) => {
+                let place = |kind| self.drafters.iter().position(|drafter| drafter.kind == kind);
+                self.measured = measured.and_then(|(kind, links)| Some((place(kind)?, links)));
             }
             Command::EndThinking { id, reply } => {
                 let a = match self.by_id.get(&id) {

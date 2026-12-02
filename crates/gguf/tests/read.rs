@@ -1,9 +1,9 @@
 //! Reading files written by `GgufBuilder`, and refusing damaged ones.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ares_core::GgmlType;
-use ares_gguf::{Error, Gguf, GgufBuilder, ValueType};
+use ares_gguf::{Dims, Error, Gguf, GgufBuilder, Planned, ValueType, Writer};
 
 /// A fresh directory under the system temp dir, removed when dropped.
 struct TempDir(PathBuf);
@@ -227,4 +227,122 @@ fn opens_split_models_from_any_part() {
     let renamed = dir.file("renamed.gguf", &part1.build());
     let err = Gguf::open(renamed).unwrap_err();
     assert!(err.to_string().contains("does not end in"), "{err}");
+}
+
+#[test]
+fn a_hollow_model_has_the_header_of_its_file_and_zeros_for_its_data() {
+    let whole = sample().build();
+    let data = whole.len() - 32 - 288 - 32;
+    // The header of a model of 100 GiB: a matrix nothing holds, which takes no memory here.
+    let bytes = 100u64 << 30;
+    let gguf = Gguf::hollow(&whole[..data], whole.len() as u64).unwrap();
+    assert!(gguf.is_hollow());
+    assert_eq!(gguf.file_size(), whole.len() as u64);
+    assert_eq!(gguf.u64("testarch.block_count"), Some(3));
+    assert_eq!(gguf.tensors().len(), 3);
+    let tensor = gguf.tensor("blk.0.ffn.weight").unwrap();
+    assert_eq!((tensor.ty, tensor.size), (GgmlType::Q4_K, 288));
+    assert!(gguf.data(tensor).iter().all(|byte| *byte == 0));
+    let large = Gguf::hollow(&whole[..data], bytes).unwrap();
+    assert_eq!(large.file_size(), bytes);
+    // A header whose tensors end behind the file is refused as it is in a file.
+    assert!(matches!(
+        Gguf::hollow(&whole[..data], data as u64 + 10),
+        Err(Error::Truncated { what: "tensor data", .. })
+    ));
+    let dir = TempDir::new("hollow");
+    assert!(!Gguf::open(dir.file("model.gguf", &whole)).unwrap().is_hollow());
+}
+
+/// The tensors of [`sample`], as a writer is told of them.
+fn planned(gguf: &Gguf) -> Vec<Planned> {
+    let of = |t: &ares_gguf::TensorInfo| Planned { name: t.name.clone(), dims: t.dims, ty: t.ty };
+    gguf.tensors().iter().map(of).collect()
+}
+
+/// The metadata of `gguf`, each value as its file has it.
+fn same_metadata(gguf: &Gguf) -> GgufBuilder {
+    gguf.raw_metadata().fold(GgufBuilder::new(), |meta, (key, ty, bytes)| meta.raw(key, ty, bytes))
+}
+
+fn names(dir: &TempDir) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_writer_writes_a_file_of_the_same_bytes_a_piece_at_a_time() {
+    let dir = TempDir::new("writer");
+    let built = sample().build();
+    let gguf = Gguf::open(dir.file("model.gguf", &built)).unwrap();
+    let path = dir.0.join("copy.gguf");
+    let planned = planned(&gguf);
+    let mut writer = Writer::create(&path, &same_metadata(&gguf), &planned).unwrap();
+    for tensor in gguf.tensors() {
+        for piece in gguf.data(tensor).chunks(7) {
+            writer.write(piece).unwrap();
+        }
+    }
+    assert!(!path.exists(), "nothing is under its name before it is whole");
+    let mut checked = false;
+    let check = |new: &Path| {
+        checked = true;
+        assert!(Gguf::open(new).is_ok_and(|g| g.tensors().len() == planned.len()));
+        Ok::<(), std::io::Error>(())
+    };
+    writer.finish(check).unwrap();
+    assert!(checked);
+    assert_eq!(std::fs::read(&path).unwrap(), built, "values of every type, unchanged");
+    assert_eq!(names(&dir), ["copy.gguf", "model.gguf"]);
+    let copy = Gguf::open(&path).unwrap();
+    assert!(planned.iter().zip(copy.tensors()).all(|(planned, info)| planned.is(info)));
+}
+
+#[test]
+fn a_writer_that_does_not_end_leaves_nothing() {
+    let dir = TempDir::new("writer-ends");
+    let gguf = Gguf::open(dir.file("model.gguf", &sample().build())).unwrap();
+    let (meta, planned) = (same_metadata(&gguf), planned(&gguf));
+    let create = || Writer::create(&dir.0.join("copy.gguf"), &meta, &planned).unwrap();
+    let all = |writer: &mut Writer| {
+        for tensor in gguf.tensors() {
+            writer.write(gguf.data(tensor)).unwrap();
+        }
+    };
+    // Dropped in the middle, too little, too much, and refused by whoever checks it.
+    let mut writer = create();
+    writer.write(&[0; 16]).unwrap();
+    assert_eq!(names(&dir).len(), 2);
+    drop(writer);
+    assert_eq!(names(&dir), ["model.gguf"]);
+
+    let mut writer = create();
+    assert!(writer.write(&[0; 17]).is_err(), "more than the first tensor has");
+    writer.write(&[0; 16]).unwrap();
+    let fine = |_: &Path| Ok::<(), std::io::Error>(());
+    assert!(writer.finish(fine).is_err());
+
+    let mut writer = create();
+    all(&mut writer);
+    assert!(writer.write(&[0]).is_err());
+    let refused = writer.finish(|_| Err(std::io::Error::other("not this one")));
+    assert_eq!(refused.unwrap_err().to_string(), "not this one");
+    assert_eq!(names(&dir), ["model.gguf"]);
+
+    // What a crash leaves is nobody's; what is being written stays.
+    dir.file("copy.gguf.1-2f.new", b"half");
+    let mut writer = create();
+    Writer::sweep(&dir.0);
+    assert_eq!(names(&dir).len(), 2, "{:?}", names(&dir));
+    all(&mut writer);
+    writer.finish(fine).unwrap();
+    assert_eq!(names(&dir), ["copy.gguf", "model.gguf"]);
+
+    let dims = Dims::new(&[100]).unwrap();
+    let odd = Planned { name: "odd".to_owned(), dims, ty: GgmlType::Q4_K };
+    assert!(Writer::create(&dir.0.join("odd.gguf"), &meta, &[odd]).is_err());
 }

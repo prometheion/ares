@@ -12,9 +12,11 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
 
 ## What Ares is
 
-- A server. There are no command-line tools beside it and no GUI. The one exception, by the
-  owner's decision (#111), is its self-check (`ares --self-check`): a mode of the server that runs
-  its own load and request paths to describe a machine for a hardware report.
+- A server. There are no command-line tools beside it and no GUI. The exceptions, by the owner's
+  decisions, are two modes of the server: its self-check (#111, `ares --self-check`), which runs
+  its own load and request paths to describe a machine for a hardware report, and its setup
+  (#125, `ares setup`), which asks for a model, fetches it with the server's own loader and writes
+  a preset.
 - It runs GGUF models of the newest architectures only: recurrent hybrids, with dense or sparse
   attention. An architecture, tokenizer or format it does not support is refused by name.
 - It runs on CUDA 13 on the GPU classes that are tested (`TESTED` in `crates/cuda/build.rs`).

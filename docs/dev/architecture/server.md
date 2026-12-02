@@ -85,7 +85,9 @@ with `plan.rs` loads one onto the devices: `load/qwen35.rs` the dense model and
 refused before a device is touched, the devices and the split, the shares or
 the role of the second device, the context, the rows of a step, the plan in
 the log, the model built, the engine started, what it took), sharing
-`load/files.rs` (the drafters, the draft vocabulary, the projector, the chat
+`load/drafters.rs` (which file each drafter is, how it is fetched, written smaller and
+chosen, with `load/acceptance.rs`; see [models-by-name.md](models-by-name.md#the-drafters)),
+`load/files.rs` (the drafters' files, the draft vocabulary, the projector, the chat
 template), `load/devices.rs` (the devices and their links), `load/ram.rs` (one
 budget of host RAM for both: the limit, what the engine needs to run, the
 plan's line of the RAM, the machine's memory the engines follow) and
@@ -625,6 +627,10 @@ loaded and idle. One task does every load and every unload, one at a time, so
 that what the devices report as free is what the next load is planned
 against.
 
+A model by name may have to be downloaded first. That is a step of its own beside the manager, which
+loads and unloads the other models meanwhile ([`models-by-name.md`](models-by-name.md), "Fetching beside
+the manager").
+
 *Making room.* Nothing counts models. The loader plans a model as on the
 command line, against what the devices report as free and what the server's
 RAM limit has left, and says "no room" before it reads the weights when the
@@ -763,8 +769,9 @@ the VRAM cap as for a server, sends the log beside the report and runs
   Vulkan device beyond `DeviceInfo` (its driver by name, subgroup range, f16 and f64,
   and why the engine cannot use it).
 - `found.rs` tells the models apart by their metadata (`qwen35` with 24 or 64
-  blocks, `qwen4exp`, `qwen4exp-mtp`); the files the user documentation names
-  are tried first.
+  blocks, `qwen4exp`, and Flash-Next's MTP block alone: `qwen4exp-mtp`, or
+  `qwen4exp` that `MtpWeights::is_block_file` takes); the files the user
+  documentation names are tried first.
 - `correct.rs` serves the 0.8B on each device and in both splits, asks
   `/v1/completions` for a greedy continuation with `n_probs`, and reads the
   prompt and that continuation through `ares_model::qwen35::Reference` in one

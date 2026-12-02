@@ -4,7 +4,7 @@
 one to check the machine instead:
 
 ```sh
-ares --model <PATH> [OPTIONS]          # one model
+ares --model <PATH or NAME> [OPTIONS]  # one model
 ares --models-preset <FILE> [OPTIONS]  # several models from a preset file
 ares --config <FILE> [OPTIONS]         # options from a file (which names the model)
 ares --self-check <quick|full> [...]   # check the machine instead (see self-check.md)
@@ -37,11 +37,53 @@ stand in a section of a preset file; all other options are options of a model.
 | `--config <FILE>` | A file of options, one on each line (see [The config file](#the-config-file)). Command line only. | `ARES_CONFIG`, else none |
 | `-h`, `--help` | Print the help and exit. | |
 | `-V`, `--version` | Print what the binary is and exit: `ares <version> (<commit>, <date of the build>)`. The log's first line and `build_info` of `/props` say the same. | |
-| `--model <PATH>` | The GGUF model file to serve; any part of a split model. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
+| `--model <PATH or NAME>` | The GGUF model file to serve (any part of a split model), or a model by name: `qwen3.8-27b` or `qwen3.8-flash-next`, in any case of letters (see [A model by name](#a-model-by-name)). A file of such a name is `./qwen3.8-27b`. Not with `--models-preset`. | none: `--model` or `--models-preset` is needed |
+| `--quant <NAME>` | The quant of a model by name, any that unsloth has of it, in any case of letters (`UD-Q4_K_XL`). With a file it is an error: the file is the quant. | the one Ares recommends for the machine, chosen once and kept |
+| `--models-dir <DIR>` | Where models by name and drafters are kept. | `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models`; with neither variable the option is needed |
 | `--models-preset <FILE>` | Server option. Serve several models from a preset file (see [The preset file](#the-preset-file)). | none |
 | `--host <ADDR>` | Server option. Address to listen on. | `127.0.0.1` |
 | `--port <PORT>` | Server option. Port to listen on; `0` picks a free one. | `8000` |
 | `--timeout <SECONDS>` | Server option. How long a client may take to send a request, and to take what one write of an answer sent; then the connection is closed and its request ended. A reply the engine takes long for is never cut. At least 1. | `600` |
+
+### A model by name
+
+`--model qwen3.8-27b` (or `model = qwen3.8-27b` in a section of a preset file) serves unsloth's
+GGUF files of the model. Files that are not in the models directory are fetched first:
+
+- **From where.** `unsloth/Qwen3.8-27B-GGUF` and `unsloth/Qwen3.8-Flash-Next-GGUF` on Hugging Face, at
+  the revision this version of Ares names, over TLS with the certificate verified. Each file must
+  have the size and the sha256 of Ares's table before it gets its name; a download with another one
+  is deleted after a second try. The requests carry a generic user agent and nothing else: no token,
+  no name, no version. These files and the drafters named by their kind
+  ([models.md](models.md#drafters)) are all that is ever fetched by itself, and nothing is sent.
+- **Which quant.** `--quant`, or else the one Ares recommends: the planner of the loader is asked
+  about every quant, and the log says why this one. [models.md](models.md#models-by-name) has the rule.
+  The choice is kept (`recommended` beside the files), so a later start fetches nothing new; delete that
+  file to have it chosen again.
+- **How it goes.** The log says what is fetched, from where, how large, where it goes and the model's
+  licence, then a line every 10 seconds. With `ares --model` the server answers when the model is
+  there; in a preset file the other models are served meanwhile, and a request for this one waits. The
+  free space is checked first: too little is refused with the numbers.
+- **Interrupted.** Once a byte is there, an outage is waited out: it tries again after 1 s up to every
+  60 s, and gives up after 30 minutes without a new byte. A drafter (and the self-check's 0.8B) waits so
+  only once a byte of it came since the start: a part of it from an earlier start alone does not hold the
+  model back when the network is gone. A stop, giving up, a kill or a loss of power keeps
+  what came (a `.part` file; after a kill or a loss of power all but the last 256 MiB or 30 s of it, since the
+  rest may not have reached the drive), and the same command goes on from there: `continuing at 7.20 GiB of
+  13.4 GiB`. A file of a split model that is done is never fetched again. A file that arrives with a wrong
+  sha256 is fetched once more from the start by itself.
+- **Without the network** (and nothing there yet) the load fails within seconds and names the file and
+  where to place it by hand. A file placed there is checked once (its bytes are read) and then used
+  like a fetched one; one that is not the table's file is refused and left alone.
+- **Afterwards** it is a normal file: the next load reads none of it to check it, and makes no request.
+
+```sh
+ares --model qwen3.8-27b                        # the recommended quant
+ares --model qwen3.8-flash-next --quant UD-IQ2_XS --ram 24G
+```
+
+A system that inspects TLS with a certificate of its own cannot be fetched through, and neither can
+an HTTP proxy (its variables are not read): place the files by hand there.
 
 ## Who may use the server
 
@@ -96,7 +138,7 @@ What is left out is decided from the devices and the model, and the log says how
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--drafters <LIST>` | The model drafters, separated by commas: `mtp` (the MTP block in the model file), a file (an MTP block or a DFlash2 drafter, told apart by the architecture the file names), or `none` (no speculation at all). The n-gram drafter takes part with them, never alone. See [models.md](models.md). | 27B: `mtp` if the model file has an MTP block. Flash-Next: none; name `mtp` or a file |
+| `--drafters <LIST>` | The model drafters, separated by commas: by their kind, `mtp` (the model's MTP block, from the model file or fetched) and `dflash` (the model's DFlash2 drafter, fetched), or a file (an MTP block or a DFlash2 drafter, told apart by the architecture the file names; a file called `dflash` is `./dflash`), or `none` (no speculation at all). The first load writes each in 4 and in 2 bits and chooses what is kept. The n-gram drafter takes part with them, never alone. See [models.md](models.md#drafters). | a model by name: `mtp`. A file of the 27B: `mtp` if it has an MTP block. A file of Flash-Next: none |
 | `-b`, `--batch-size <ROWS>` | Most rows of prompt in one step while a prompt is read alone. Above `--ubatch-size` only for Flash-Next, whose expert slots in VRAM lend the room for the step. At least 8. | 27B: `--ubatch-size`. Flash-Next: 32768 when a prompt is read layer by layer (K and V in `f16` or `q8`, no DFlash drafter), else 8192; as far as the slots can lend the room |
 | `-ub`, `--ubatch-size <ROWS>` | Most rows of a step in the memory the model keeps for good, and of a piece of prompt while another request waits. At least 8. | 27B: `512`. Flash-Next: the most rows, a power of two from 8 to 4096, whose step scratch fits in a thirty-second of the smaller device's memory |
 | `--window <ROWS>` | Most rows of one sequence's window: its newest token and the drafts verified with it. The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). At least 2; Flash-Next at most 8. Only with a model drafter. | 27B: `8`. Flash-Next: `4` |
@@ -207,9 +249,19 @@ the command line only.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
-| `--self-check-models <LIST>` | Directories and model files to find the models in, separated by commas. Only with `--self-check`. | the current directory |
+| `--self-check <quick\|full>` | Run the self-check: `quick` in a few minutes, `full` with 32k contexts and repeats. Besides the two below it takes only `--models-dir`, `--ram`, `--vram`, `--devices`, `--log-format` and `--log-file`; any other option, also from the environment or a config file, is refused. | |
+| `--self-check-models <LIST>` | Directories (and what is below them) and model files to find the models in, separated by commas; the models directory is searched besides them, and a missing 0.8B is fetched into it. Only with `--self-check`. | the current directory |
 | `--self-check-out <FILE>` | The JSON report; the summary goes beside it with `.md`, the log with `.log` unless `--log-file` names another. Only with `--self-check`. | `ares-self-check-<date>-<time>.json` |
+
+## Setup
+
+`ares setup` asks for a model and a quant, fetches them, loads the model once and writes a preset file
+([quickstart.md](quickstart.md#set-it-up)). `setup` is the first word; besides it, it takes only
+`--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and `--log-file`, and any other option, also
+from the environment or a config file, is refused. `--models-dir`, `--ram` and `--devices` go into the
+preset (`ram` into `[*]`, the most RAM of the server); `--vram` is in the command it prints. The log goes to
+`ares-setup.log` unless `--log-file` names another. Without a terminal on standard input and output it is
+refused with exit code 2; it ends with 0 when it wrote a preset and with 1 when it did not.
 
 ## The environment
 
@@ -306,7 +358,7 @@ load-on-startup = true
 
 [flash-next]
 model = Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf
-drafters = mtp-q2_0.gguf
+drafters = mtp
 ```
 
 | Section | Holds |
@@ -327,7 +379,8 @@ an unknown key, a server option (`host`, `port`, `api-key`, `log-file`, ...), a
 value the option does not take, a key before the first section, a key or a
 section that stands twice, a section without `model`, a model file that does not
 exist, an id or alias that two sections answer to, a model's `ram` above the
-server's, and a `max-tokens` above the `max-tokens-limit` of the same model. A
+server's, a `quant` for a file or one the model does not have, and a `max-tokens`
+above the `max-tokens-limit` of the same model. A
 file without a model section is an error too. Paths are taken as in the config
 file.
 
@@ -344,6 +397,7 @@ unload models.
 | `ARES_CONFIG` | the config file, when `--config` is not given |
 | `ARES_LIBCUDA` | the driver library to load instead of the system's `libcuda.so.1`, for example a driver build with peer access on consumer cards (see [hardware.md](hardware.md)) |
 | `XDG_CACHE_HOME`, `HOME` | without `--cache`, Flash-Next's expert usage profiles go to `$XDG_CACHE_HOME/ares` (an absolute path only), else `~/.cache/ares`; without either, none is kept |
+| `XDG_DATA_HOME`, `HOME` | without `--models-dir`, models by name are kept in `$XDG_DATA_HOME/ares/models` (an absolute path only), else `~/.local/share/ares/models` |
 | `ARES_ATTENTION_FATBIN` | kernel development only: the attention kernels are loaded from this file instead of the built-in ones |
 
 The build reads `ARES_CUDA_ARCHS`, `NVCC` (with `CUDA_PATH`, `CUDA_HOME`) and

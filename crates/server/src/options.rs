@@ -39,6 +39,7 @@ impl ModelOptions {
     /// Whether the options hold together, each being a value its option
     /// takes: [`set`] checks one value, this the combinations.
     pub fn check(&self) -> Result<(), Conflict> {
+        crate::names::check(&self.load)?;
         self.defaults.check()
     }
 }
@@ -210,8 +211,23 @@ pub const OPTIONS: &[Opt] = &[
     .switch(None),
     Opt::model(
         "--model",
-        "<PATH>",
-        "GGUF model file to load and serve (any part of a split model)",
+        "<PATH or NAME>",
+        "The model to load and serve: a GGUF file (any part of a split model), or a model by \
+         name, qwen3.8-27b or qwen3.8-flash-next, which is fetched from Hugging Face (unsloth's \
+         files at the revision this version of Ares names, sha256 checked) if it is not in the \
+         models directory yet. Nothing else is fetched, and nothing is sent",
+    ),
+    Opt::model(
+        "--quant",
+        "<NAME>",
+        "The quant of a model by name, any that unsloth has of it (UD-Q4_K_XL) [default: the \
+         one Ares recommends for this machine, chosen once and kept in the models directory]",
+    ),
+    Opt::model(
+        "--models-dir",
+        "<DIR>",
+        "Where models by name are kept [default: $XDG_DATA_HOME/ares/models, else \
+         ~/.local/share/ares/models]",
     ),
     Opt::server(
         "--models-preset",
@@ -374,13 +390,16 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--drafters",
         "<LIST>",
-        "The model drafters that take part, such as mtp (the MTP block in the model file) \
-         or none; a file name is a drafter from a file of its own, an MTP block or a DFlash2 \
-         drafter, by the architecture the file names. The n-gram drafter takes part with \
-         them and never alone; with none the server does not speculate. The length of a \
-         draft and whose it is are chosen for every step from the price of a step and the \
-         acceptance measured [default: for the 27B all it has, mtp if its file has an MTP \
-         block; for Qwen3.8-Flash-Next none, it speculates only with a drafter named here]",
+        "The model drafters that take part, by their kind: mtp (the model's MTP block, from \
+         the model file or fetched), dflash (the model's DFlash2 drafter, fetched) or none; a \
+         file name is a drafter from a file of its own, an MTP block or a DFlash2 drafter, by \
+         the architecture the file names. A drafter is written in 4 and in 2 bits at its first \
+         load, the one that is kept is chosen by the acceptance measured, and kept in \
+         --models-dir. The n-gram drafter takes part with them and never alone; with none the \
+         server does not speculate. The length of a draft and whose it is are chosen for every \
+         step from the price of a step and the acceptance measured [default: for a model by \
+         name mtp; for a file of the 27B mtp if it has an MTP block; for a file of \
+         Qwen3.8-Flash-Next none]",
     )
     .heading("Drafts and steps."),
     Opt::model(
@@ -904,6 +923,10 @@ pub fn other_name(name: &str) -> Option<&'static str> {
         "dev" | "device" => "the devices are 'devices', by the driver's numbers (0,1)",
         "sm" | "split-mode" => "the split is 'split' (single, tensor or layer)",
         "ts" | "tensor-split" => "the shares of a split are 'shares'",
+        "hf" | "hfr" | "hf-repo" | "hff" | "hf-file" | "mu" | "model-url" => {
+            "a model by name is 'model' (qwen3.8-27b, qwen3.8-flash-next), and its quant 'quant'; \
+             another file is downloaded by hand and named by its path"
+        }
         "ctk" | "ctv" | "cache-type-k" | "cache-type-v" => {
             "the formats of K and V are 'kv' (one name, or two for K and V: q5,q5)"
         }
@@ -991,10 +1014,10 @@ fn list<T: std::str::FromStr>(
 }
 
 /// The model drafters of `--drafters`: names separated by commas. `mtp` is
-/// the model's MTP block, `none` (alone) is no drafter, anything else is
-/// the file of a block drafter.
+/// the model's MTP block, `dflash` its DFlash drafter, `none` (alone) is no
+/// drafter, anything else is the file of a drafter.
 fn drafters(value: &str) -> Result<Vec<Drafter>, Invalid> {
-    let expected = "mtp, none, or a drafter file; several separated by commas";
+    let expected = "mtp, dflash, none, or a drafter file; several separated by commas";
     if value.trim() == "none" {
         return Ok(Vec::new());
     }
@@ -1003,6 +1026,7 @@ fn drafters(value: &str) -> Result<Vec<Drafter>, Invalid> {
         let drafter = match name {
             "" | "none" => return Err(invalid("--drafters", value, expected)),
             "mtp" => Drafter::Mtp,
+            "dflash" => Drafter::Dflash,
             file => Drafter::File(PathBuf::from(file)),
         };
         if list.contains(&drafter) {
@@ -1062,7 +1086,22 @@ fn set_chat_variable(load: &mut LoadOptions, name: &str, value: Json) {
 pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Result<(), Invalid> {
     let load = &mut options.load;
     match flag {
-        "--model" => load.model = PathBuf::from(value),
+        "--model" => {
+            load.model = PathBuf::from(value);
+            load.named = ares_hub::table::named(value);
+        }
+        "--quant" => {
+            if value.trim().is_empty() {
+                return Err(invalid("--quant", value, "the name of a quant"));
+            }
+            load.quant = Some(value.trim().to_owned());
+        }
+        "--models-dir" => {
+            if value.trim().is_empty() {
+                return Err(invalid("--models-dir", value, "a directory"));
+            }
+            load.models_dir = Some(PathBuf::from(value));
+        }
         "--devices" => {
             load.devices = Some(list("--devices", value, "a list of device numbers (0,1)")?);
         }

@@ -27,16 +27,18 @@ use ares_cuda::{CacheFormat, Device};
 use ares_gguf::Gguf;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
-    ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory, Spread,
-    TensorChoice, batch_rows, drafter_bytes, page_parts, place, profile_key, reads_layer_by_layer,
-    slot_floors, step_rows,
+    DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
+    Spread, TensorChoice, batch_rows, drafter_bytes, page_parts, page_parts_for, place, place_for,
+    profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
 use ares_runtime::expert_store::ExpertNeighbours;
 use ares_tokenizer::Tokenizer;
 
-use super::devices::{Held, backend, describe_links, hold_devices_on, ordinals, tower_of};
+use super::devices::{
+    DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
+};
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, products_line};
 use super::ram::{Budget, Rest};
@@ -100,7 +102,7 @@ pub(super) fn load(
         config.n_vocab,
         config.n_ctx,
     );
-    let asked = Asked::read(&gguf, &config, options)?;
+    let asked = Asked::read(&gguf, &config, options, false)?;
     let parallel = asked.parallel;
 
     // The devices, and how the model is spread over them.
@@ -267,8 +269,14 @@ struct Asked {
 }
 
 impl Asked {
-    /// Reads and checks what `options` ask of the model of `gguf`.
-    fn read(gguf: &Gguf, config: &Config, options: &LoadOptions) -> Result<Self, LoadError> {
+    /// Reads and checks what `options` ask of the model of `gguf`, where a
+    /// drafter takes part that is not there yet (`promised`) with that one.
+    fn read(
+        gguf: &Gguf,
+        config: &Config,
+        options: &LoadOptions,
+        promised: bool,
+    ) -> Result<Self, LoadError> {
         let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
         if options.shares.is_some() {
             return Err(refuse(
@@ -285,7 +293,7 @@ impl Asked {
         }
         // The model's MTP block: in the model file (`--drafters mtp`, a file
         // that carries the `mtp.*` tensors) or a file of its own, which
-        // --drafters names by its path (architecture `qwen4exp-mtp`). A DFlash
+        // --drafters names by its path or `super::drafters` found. A DFlash
         // drafter (a file of architecture `dflash`) may come with it. Without a
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
@@ -306,8 +314,8 @@ impl Asked {
                 let path = gguf.path(0).to_owned();
                 if !MtpWeights::in_model_file(gguf) {
                     return Err(refuse(
-                        "--drafters mtp: this model file carries no MTP block; a file of the \
-                         block is named by its path",
+                        "--drafters mtp: this model file carries no MTP block; the server \
+                         fetches the official one, and a file of one is named by its path",
                     ));
                 }
                 let file = Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
@@ -322,7 +330,7 @@ impl Asked {
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
         let window = options.window.unwrap_or(DRAFT_WINDOW);
-        let drafts = mtp.is_some() || dflash.is_some();
+        let drafts = mtp.is_some() || dflash.is_some() || promised;
         if options.window.is_some() && !drafts {
             return Err(refuse("--window without a model drafter does nothing"));
         }
@@ -742,6 +750,122 @@ impl Planning<'_> {
     }
 }
 
+/// What a load of a model would come to on devices that are not open.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Outlook {
+    /// The bytes of expert slots on each device that keep experts, and of all experts of the model.
+    pub(crate) slots: Vec<u64>,
+    pub(crate) experts: u64,
+    /// The bytes of one expert.
+    pub(crate) expert: u64,
+}
+
+/// What a load with `options` would do with the model of `gguf` on `devices` (CUDA devices, of
+/// which two can write each other's memory or not: `peers`), by the same placement and the same
+/// rule for the context, with `drafter_bytes` for the drafters. Nothing is measured: where a load
+/// measures how two devices share the layers, a nominal choice stands in.
+pub(super) fn outlook(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    devices: &[DeviceFacts],
+    peers: bool,
+    drafter_bytes: u64,
+) -> Result<Outlook, LoadError> {
+    let failed = |e: OpenError| match e.is_no_room() {
+        true => LoadError::NoRoom(e.to_string()),
+        false => LoadError::Model(e.to_string()),
+    };
+    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
+    let model_context = config.n_ctx as u32;
+    let memory: Vec<DeviceMemory> = devices
+        .iter()
+        .map(|device| DeviceMemory {
+            budget: device.room.saturating_sub(VRAM_HEADROOM),
+            multiprocessors: device.multiprocessors,
+        })
+        .collect();
+    let sms: Vec<u32> = devices.iter().map(|device| device.multiprocessors).collect();
+    let faster = usize::from(devices.len() > 1 && devices[1].bandwidth > devices[0].bandwidth);
+    let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
+    let base = Options {
+        kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
+        logit_rows: window_rows.max(parallel),
+        window_rows,
+        max_slots: parallel,
+        drafter_bytes,
+        ..Options::default()
+    };
+    let total: Vec<u64> = devices.iter().map(|device| device.total).collect();
+    let rows = match options.ubatch {
+        Some(rows) => rows,
+        None => step_rows_for(&config, &total, &base).map_err(failed)?,
+    };
+    let base = Options { max_rows: rows, own_rows: rows, ..base };
+    let place = |opts: &Options| {
+        let peers = peers && options.split != Some(SplitKind::Layer);
+        place_for(gguf, &config, opts, &memory, peers, faster).map_err(failed)
+    };
+
+    let trial_tokens = TRIAL_CONTEXT.min(model_context);
+    let trial_pages = plan::pool_pages(trial_tokens, parallel);
+    let trial = Options { cells: trial_tokens, pool_pages: trial_pages, ..base.clone() };
+    let placement = place(&trial)?;
+    let parts = page_parts_for(&config, &sms, &trial, &placement).map_err(failed)?;
+    let slots: Vec<u64> = placement
+        .devices
+        .iter()
+        .zip(&parts)
+        .map(|(device, (kv, keys))| device.slots + (kv + keys) * u64::from(trial_pages))
+        .collect();
+    let floors = slot_floors(&config, &placement);
+    let all = plan::pool_pages(options.context.unwrap_or(model_context), parallel);
+    let near = plan::near_pages(&slots, &floors, &parts, all).ok_or_else(|| {
+        LoadError::NoRoom(
+            "the devices have no room for the indexer's keys next to the experts' slots".to_owned(),
+        )
+    })?;
+    let opts = Options {
+        cells: options.context.unwrap_or(model_context).min(model_context),
+        pool_pages: all,
+        near_pages: (near < all).then_some(near),
+        ..base
+    };
+    let placement = place(&opts)?;
+    let experts: u64 = placement.devices.iter().map(|device| device.experts).sum();
+    let expert = experts / (config.n_layer * config.experts.count).max(1) as u64;
+    // What a step uploads its misses through is taken out of the slots, as the store plans it
+    // (`plan_transit` in `ares-model`): half of the experts of a layer that have no slot, at least
+    // two rows' picks, at most an eighth of the slots.
+    let slots = || placement.devices.iter().map(|device| device.slots);
+    let outside = 1.0 - (slots().sum::<u64>() as f64 / experts.max(1) as f64).min(1.0);
+    let sharing = if placement.tensor.is_some() { 2.0 } else { 1.0 };
+    let batch = (config.experts.count as f64 / sharing * outside / 2.0).ceil() as u64;
+    let transit = batch.max(2 * config.experts.used as u64) * expert;
+    Ok(Outlook {
+        slots: slots().map(|bytes| bytes - transit.min(bytes / 8)).collect(),
+        experts,
+        expert,
+    })
+}
+
+/// What the MTP block keeps on the device with the head besides its own tensors: the rows of the
+/// model's embedding table, its pools and its buffers.
+pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
+    drafter_bytes(gguf, Some(gguf), None, None) - MtpWeights::file_bytes(gguf)
+}
+
+/// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
+/// touched and before the file is there; with a drafter that is not there either when one is
+/// `promised`.
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
+    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    // A table of the experts is kept for a model file by its own data, which is not there yet.
+    let prune = options.expert_prune.filter(|prune| prune.rule != ares_cuda::PruneRule::Similar);
+    let options = LoadOptions { expert_prune: prune, ..options.clone() };
+    Asked::read(gguf, &config, &options, promised).map(drop)
+}
+
 /// The plan's line of the split: where the layers go.
 fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
     tracing::info!(
@@ -788,10 +912,10 @@ fn log_drafting(asked: &Asked) {
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
         match (&asked.mtp, &asked.dflash) {
-            (None, None) => "no speculation: the model drafts with an MTP block from a file \
-                             of its own (--drafters <file>), and earlier text alone is not a \
-                             drafter"
-                .to_owned(),
+            (None, None) =>
+                "no speculation: the model drafts with its MTP block (--drafters mtp), \
+                             and earlier text alone is not a drafter"
+                    .to_owned(),
             (block, dflash) => format!(
                 "{}{}{} draft{}, on the device that holds the output head: windows of up to \
                  {window} rows a sequence, {MAX_ROWS} rows a step, as long as they pay; the \

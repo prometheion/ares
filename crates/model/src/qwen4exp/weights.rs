@@ -412,7 +412,7 @@ const MTP_PREFIX: &str = "mtp.";
 
 /// How a file holds the MTP block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MtpForm {
+pub(crate) enum MtpForm {
     /// As Strata packs it: a file of the architecture [`MTP_ARCHITECTURE`],
     /// or (`in_model`) a model file with the same tensors among the model's.
     Packed { in_model: bool },
@@ -427,7 +427,7 @@ enum MtpForm {
 impl MtpForm {
     /// How `gguf` holds the block; `None` when it is no file of a block or of
     /// the model.
-    fn of(gguf: &Gguf) -> Option<Self> {
+    pub(crate) fn of(gguf: &Gguf) -> Option<Self> {
         let model = super::config::ARCHITECTURE;
         match gguf.architecture()? {
             MTP_ARCHITECTURE => Some(Self::Packed { in_model: false }),
@@ -448,7 +448,7 @@ impl MtpForm {
     }
 
     /// Whether a tensor of the file is one of the block's.
-    fn holds(self, name: &str) -> bool {
+    pub(crate) fn holds(self, name: &str) -> bool {
         match self {
             Self::Packed { in_model } => !in_model || name.starts_with(MTP_PREFIX),
             Self::Named { layer } => {

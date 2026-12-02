@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Makes the source table of ares-hub again: crates/hub/src/table/sources.rs and crates/hub/data/.
+
+Run by hand at a release, after the revisions below were set to the ones Ares is to name. It asks
+Hugging Face's API for the files of every repository at its revision (path, bytes, sha256 of the LFS
+object), reads the header of every model file and the norms of one quant with range requests, and
+writes what it got: no value of the table is typed by hand.
+
+    python3 tools/hub-table.py [--headers DIR] [--check]
+
+--headers keeps the headers read in DIR (JSON, a file each) and takes those that are there.
+--check writes nothing and fails where the files in the tree differ from what it would write.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+import urllib.request
+
+BASE = "https://huggingface.co"
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "hub")
+
+MODELS = [
+    {
+        "name": "qwen3.8-27b",
+        "title": "Qwen3.8 27B",
+        "repository": "unsloth/Qwen3.8-27B-GGUF",
+        "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+        "prefix": "Qwen3.8-27B-",
+        "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE"),
+        "mtp": "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+        "dflash": (
+            "incoai/Qwen3.8-27B-DFlash2-GGUF",
+            "144eb06583b4fb0b6e54bc814b16a206a240f4d2",
+            "Qwen3.8-27B-DFlash2-Q8_0.gguf",
+        ),
+        # The tensors of the family's fingerprint, and the quant they are read from.
+        "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ssm_a"],
+        "family_quant": "UD-Q4_K_S",
+    },
+    {
+        "name": "qwen3.8-flash-next",
+        "title": "Qwen3.8 Flash-Next",
+        "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+        "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+        "prefix": "Qwen3.8-Flash-Next-",
+        "licence": ("Qwen Community 1.0", "https://huggingface.co/Qwen/Qwen3.8-Flash-Next"),
+        "mtp": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "dflash": (
+            "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
+            "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
+            "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+        ),
+        "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
+        "family_quant": "UD-IQ2_XS",
+    },
+]
+
+# The small model the self-check needs.
+REFERENCE = (
+    "unsloth/Qwen3.5-0.8B-GGUF",
+    "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "Qwen3.5-0.8B-Q4_K_M.gguf",
+)
+
+# ggml's types by number, as ares-core names them, and their blocks (values, bytes).
+TYPES = {
+    0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24), 8: ("Q8_0", 32, 34), 10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210), 16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 98), 19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82), 23: ("IQ4_XS", 256, 136),
+    29: ("IQ1_M", 256, 56), 30: ("BF16", 1, 2), 34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17), 40: ("NVFP4", 64, 36), 41: ("Q1_0", 128, 18), 42: ("Q2_0", 64, 18),
+}
+NUMBERS = {name: number for number, (name, _, _) in TYPES.items()}
+SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q",
+           11: "<q", 12: "<d"}
+
+
+def get(url, first=None, last=None):
+    headers = {"User-Agent": "ares"}
+    if first is not None:
+        headers["Range"] = f"bytes={first}-{last}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=600) as answer:
+        return answer.read()
+
+
+class Short(Exception):
+    """The bytes read end inside the header."""
+
+
+class Cursor:
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, n):
+        if self.at + n > len(self.data):
+            raise Short()
+        self.at += n
+        return self.data[self.at - n:self.at]
+
+    def u32(self):
+        return struct.unpack("<I", self.take(4))[0]
+
+    def u64(self):
+        return struct.unpack("<Q", self.take(8))[0]
+
+    def text(self):
+        return self.take(self.u64()).decode("utf-8", "replace")
+
+    def value(self, kind):
+        if kind == 8:
+            return self.text()
+        if kind == 9:
+            of, n = self.u32(), self.u64()
+            if of == 8:
+                for _ in range(n):
+                    self.take(self.u64())
+                return {"array_of": "str", "len": n}
+            size = struct.calcsize(SCALARS[of])
+            raw = self.take(size * n)
+            if n > 256:
+                return {"array_of": of, "len": n}
+            return [struct.unpack_from(SCALARS[of], raw, i * size)[0] for i in range(n)]
+        return struct.unpack(SCALARS[kind], self.take(struct.calcsize(SCALARS[kind])))[0]
+
+
+def parse(data):
+    c = Cursor(data)
+    if c.take(4) != b"GGUF":
+        raise SystemExit("not a GGUF file")
+    version, n_tensors, n_meta = c.u32(), c.u64(), c.u64()
+    meta, tensors = {}, []
+    for _ in range(n_meta):
+        key = c.text()
+        meta[key] = c.value(c.u32())
+    for _ in range(n_tensors):
+        name = c.text()
+        dims = [c.u64() for _ in range(c.u32())]
+        kind, offset = c.u32(), c.u64()
+        tensors.append([name, dims, TYPES[kind][0], offset])
+    return {"version": version, "meta": meta, "tensors": tensors, "header_bytes": c.at}
+
+
+def header(url, path, keep):
+    kept = os.path.join(keep, os.path.basename(path) + ".json") if keep else None
+    if kept and os.path.exists(kept):
+        with open(kept) as file:
+            return json.load(file)
+    # Only the first part of a split file holds the metadata with the tokenizer.
+    n = 256 << 10 if re.search(r"-0000[2-9]-of-", path) else 12 << 20
+    while True:
+        try:
+            found = parse(get(url, 0, n - 1))
+            break
+        except Short:
+            n *= 2
+            if n > 1 << 28:
+                raise
+    if kept:
+        with open(kept, "w") as file:
+            json.dump(found, file)
+    return found
+
+
+def tensor_bytes(dims, kind):
+    _, values, size = TYPES[NUMBERS[kind]]
+    n = 1
+    for dim in dims:
+        n *= dim
+    return n // values * size
+
+
+def files(repository, revision):
+    found = json.loads(get(f"{BASE}/api/models/{repository}/revision/{revision}?blobs=true"))
+    if found["sha"] != revision:
+        raise SystemExit(f"{repository}: asked for {revision}, answered {found['sha']}")
+    return {
+        s["rfilename"]: (s["size"], s["lfs"]["sha256"])
+        for s in found["siblings"]
+        if s.get("lfs") and s["rfilename"].endswith(".gguf")
+    }
+
+
+def meta_line(key, value):
+    if isinstance(value, bool):
+        return f"= {key} bool {str(value).lower()}"
+    if isinstance(value, int):
+        return f"= {key} uint {value}"
+    if isinstance(value, float):
+        # The float32 the file holds, so that its bits come back.
+        return f"= {key} float 0x{struct.unpack('<I', struct.pack('<f', value))[0]:08x}"
+    if isinstance(value, str):
+        return f"= {key} str {value}"
+    if isinstance(value, list) and all(isinstance(v, int) for v in value):
+        return f"= {key} uints {','.join(str(v) for v in value)}"
+    raise SystemExit(f"a metadata key of a kind the shape has no line for: {key} = {value!r}")
+
+
+def runs(kinds):
+    out = []
+    for kind in kinds:
+        if out and out[-1][0] == kind:
+            out[-1][1] += 1
+        else:
+            out.append([kind, 1])
+    return ",".join(kind if n == 1 else f"{kind}*{n}" for kind, n in out)
+
+
+def rust_file(indent, path, size, sha):
+    pad = " " * indent
+    return (f"{pad}File {{\n{pad}    path: \"{path}\",\n{pad}    bytes: {size},\n"
+            f"{pad}    sha256: \"{sha}\",\n{pad}}}")
+
+
+def model(entry, keep, written):
+    repository, revision = entry["repository"], entry["revision"]
+    listed = files(repository, revision)
+    quants = {}
+    for path in sorted(listed):
+        base = os.path.basename(path)
+        match = re.fullmatch(re.escape(entry["prefix"]) + r"(.+?)(-\d{5}-of-\d{5})?\.gguf", base)
+        if match and not path.startswith("MTP/"):
+            quants.setdefault(match.group(1), []).append(path)
+    order = sorted(quants, key=lambda q: sum(listed[p][0] for p in quants[q]))
+
+    url = lambda path: f"{BASE}/{repository}/resolve/{revision}/{path}"
+    # The shape is the full model's: BF16, whose file has every tensor.
+    whole = [header(url(path), path, keep) for path in quants["BF16"]]
+    shape = [(name, dims) for part in whole for name, dims, _, _ in part["tensors"]]
+    dims_of = dict(shape)
+    architecture = whole[0]["meta"]["general.architecture"]
+    lines = [f"# {entry['name']}: what every quant of {repository} holds, by tools/hub-table.py"]
+    for key, value in sorted(whole[0]["meta"].items()):
+        if key in ("general.architecture", "general.name") or key.startswith(architecture + "."):
+            lines.append(meta_line(key, value))
+    lines += [f"{name} {'x'.join(str(d) for d in dims)}" for name, dims in shape]
+    written[f"data/{entry['name']}.shape"] = "\n".join(lines) + "\n"
+
+    lines = [f"# {entry['name']}: the tensors' types of every quant, by tools/hub-table.py"]
+    parts_of = {}
+    for quant in order:
+        kinds, parts_of[quant] = {}, []
+        # From the last part on: the first one of a split file holds the metadata, and where the
+        # others have every tensor it is not read.
+        for path in reversed(quants[quant]):
+            if len(kinds) == len(shape):
+                break
+            found = header(url(path), path, keep)
+            parts_of[quant].append((path, found))
+            for name, dims, kind, _ in found["tensors"]:
+                if dims_of.get(name) != dims:
+                    raise SystemExit(f"{path}: {name} is {dims}, not {dims_of.get(name)}")
+                kinds[name] = kind
+        lines.append(f"{quant} {runs(kinds.get(name, '-') for name, _ in shape)}")
+    written[f"data/{entry['name']}.types"] = "\n".join(lines) + "\n"
+
+    family = []
+    for name in entry["family"]:
+        for path, found in parts_of[entry["family_quant"]]:
+            for tensor, dims, kind, offset in found["tensors"]:
+                if tensor == name:
+                    if kind != "F32":
+                        raise SystemExit(f"{path}: {name} is {kind}")
+                    align = found["meta"].get("general.alignment", 32)
+                    start = (found["header_bytes"] + align - 1) // align * align + offset
+                    data = get(url(path), start, start + tensor_bytes(dims, kind) - 1)
+                    family.append((name, hashlib.sha256(data).hexdigest()))
+    if len(family) != len(entry["family"]):
+        raise SystemExit(f"{entry['name']}: not every tensor of the family was found")
+
+    dflash_repository, dflash_revision, dflash = entry["dflash"]
+    dflash_files = files(dflash_repository, dflash_revision)
+    licence, link = entry["licence"]
+    out = ["    Named {"]
+    out.append(f"        name: \"{entry['name']}\",")
+    out.append(f"        title: \"{entry['title']}\",")
+    out.append(f"        architecture: \"{architecture}\",")
+    out.append(f"        licence: Licence {{\n            name: \"{licence}\",\n"
+               f"            link: \"{link}\",\n        }},")
+    out.append(f"        source: Source {{\n            repository: \"{repository}\",\n"
+               f"            revision: \"{revision}\",\n        }},")
+    out.append("        quants: &[")
+    for quant in order:
+        out.append(f"            Quant {{\n                name: \"{quant}\",\n"
+                   "                files: &[")
+        for path in quants[quant]:
+            out.append(rust_file(20, path, *listed[path]) + ",")
+        out.append("                ],\n            },")
+    out.append("        ],")
+    out.append("        mtp: Single {")
+    out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
+               f"                revision: \"{revision}\",\n            }},")
+    out.append("            file: " + rust_file(12, entry["mtp"], *listed[entry["mtp"]]).lstrip()
+               + ",\n        },")
+    out.append("        dflash: Single {")
+    out.append(f"            source: Source {{\n                repository: \"{dflash_repository}\""
+               f",\n                revision: \"{dflash_revision}\",\n            }},")
+    out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
+               + ",\n        },")
+    out.append("        family: &[")
+    for name, sha in family:
+        out.append(f"            Norm {{\n                tensor: \"{name}\",\n"
+                   f"                sha256: \"{sha}\",\n            }},")
+    out.append("        ],")
+    out.append(f"        shape: include_str!(\"../../data/{entry['name']}.shape\"),")
+    out.append(f"        types: include_str!(\"../../data/{entry['name']}.types\"),")
+    out.append("    },")
+    print(f"{entry['name']}: {len(order)} quants, {len(shape)} tensors")
+    return "\n".join(out)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--headers")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    written = {}
+    entries = [model(entry, args.headers, written) for entry in MODELS]
+    repository, revision, path = REFERENCE
+    reference = rust_file(4, path, *files(repository, revision)[path]).lstrip()
+    written["src/table/sources.rs"] = (
+        "//! Written by tools/hub-table.py from what Hugging Face answered: do not edit. Every path, "
+        "size\n//! and sha256 is the API's at the revision named beside it.\n\n"
+        "use super::{Single, File, Licence, Named, Norm, Quant, Source};\n\n"
+        "#[rustfmt::skip]\npub(super) static MODELS: &[Named] = &[\n" + "\n".join(entries) + "\n];\n\n"
+        "#[rustfmt::skip]\npub(super) static REFERENCE: Single = Single {\n"
+        f"    source: Source {{\n        repository: \"{repository}\",\n"
+        f"        revision: \"{revision}\",\n    }},\n    file: {reference},\n}};\n")
+    differ = []
+    for name, text in written.items():
+        path = os.path.join(ROOT, name)
+        if args.check:
+            with open(path) as file:
+                if file.read() != text:
+                    differ.append(name)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as file:
+                file.write(text)
+    if differ:
+        sys.exit(f"not what Hugging Face answers: {', '.join(differ)}")
+
+
+if __name__ == "__main__":
+    main()

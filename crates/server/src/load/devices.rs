@@ -116,14 +116,19 @@ pub(crate) struct Held {
 /// The backend a load runs on ([`default_backend`] unless the operator named one), said in the
 /// log with the reason.
 pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
+    let (backend, why) = backend_of(options)?;
+    tracing::info!("backend: {}, {why}", backend_name(backend));
+    Ok(backend)
+}
+
+/// [`backend`], and why.
+pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), LoadError> {
     if let Some(backend) = options.backend {
-        tracing::info!("backend: {}, as --backend names", backend_name(backend));
-        return Ok(backend);
+        return Ok((backend, "as --backend names".to_owned()));
     }
     let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
     let (backend, why) = default_backend(ares_cuda::devices(), library_named).map_err(refuse)?;
-    tracing::info!("backend: {}, since {why}", backend_name(backend));
-    Ok(backend)
+    Ok((backend, format!("since {why}")))
 }
 
 fn backend_name(backend: Backend) -> &'static str {
@@ -140,7 +145,7 @@ fn backend_name(backend: Backend) -> &'static str {
 /// toolkit runs none). Any other failure of the driver refuses the load with its error: a CUDA
 /// driver that is there and fails (cuInit, a library that does not match the kernel module, a
 /// named library that does not load) is not turned into the slower backend in silence.
-fn default_backend(
+pub(crate) fn default_backend(
     cuda: ares_cuda::Result<Vec<DeviceInfo>>,
     library_named: bool,
 ) -> Result<(Backend, String), String> {
@@ -240,7 +245,7 @@ fn named(options: &LoadOptions, known: &[u32]) -> Result<Vec<u32>, LoadError> {
 /// The devices of `ordinals` (all in `known`) a load without `--devices` takes on Vulkan: the
 /// discrete GPUs when there is one, since an integrated GPU next to it (the one in most desktop
 /// processors) shares the system's memory and is slower; every device when there is none, or
-/// when the operator named them. The others are said in the log.
+/// when the operator named them.
 fn preferred(known: &[ares_vulkan::DeviceInfo], ordinals: &[u32], named: bool) -> Vec<u32> {
     let discrete = |ordinal: &u32| {
         known.iter().any(|info| {
@@ -250,16 +255,45 @@ fn preferred(known: &[ares_vulkan::DeviceInfo], ordinals: &[u32], named: bool) -
     if named || !ordinals.iter().any(discrete) {
         return ordinals.to_vec();
     }
-    for ordinal in ordinals.iter().filter(|o| !discrete(o)) {
-        let info = known.iter().find(|info| info.ordinal == *ordinal).expect("a known device");
-        tracing::info!(
-            "skipped: Vulkan device {ordinal} ({}, {:?}): a discrete GPU is there; --devices \
-             names it to use it",
-            info.name,
-            info.device_type
-        );
-    }
     ordinals.iter().copied().filter(discrete).collect()
+}
+
+/// The CUDA devices a load with `options` would use: those it names, or all, of
+/// the classes this build runs. The same rule as the load's own, without opening
+/// a device and without a word in the log.
+pub(crate) fn usable_cuda(options: &LoadOptions) -> Result<Vec<DeviceInfo>, LoadError> {
+    let known = ares_cuda::devices()?;
+    if known.is_empty() {
+        return Err(refuse("the driver reports no CUDA device"));
+    }
+    let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
+    let mut used = Vec::new();
+    let mut refused = Vec::new();
+    // In the order they are named, as a load takes them.
+    for ordinal in &ordinals {
+        let info = known.iter().find(|info| info.ordinal == *ordinal).expect("a known device");
+        match info.check_class() {
+            Ok(()) => used.push(info.clone()),
+            Err(error) => refused.push(error.to_string()),
+        }
+    }
+    if used.is_empty() {
+        return Err(refuse(refused.join("\n")));
+    }
+    Ok(used)
+}
+
+/// The Vulkan devices a load with `options` would use, as [`usable_cuda`].
+pub(crate) fn usable_vulkan(
+    options: &LoadOptions,
+) -> Result<Vec<ares_vulkan::DeviceInfo>, LoadError> {
+    let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
+    if known.is_empty() {
+        return Err(refuse("the Vulkan loader reports no device"));
+    }
+    let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
+    let used = preferred(&known, &ordinals, options.devices.is_some());
+    Ok(known.into_iter().filter(|info| used.contains(&info.ordinal)).collect())
 }
 
 /// What of `tried` (a device each, or why it cannot run the model) the load keeps: those that
@@ -301,7 +335,20 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     }
     tracing::info!("Vulkan: {} device(s); the devices run through the Vulkan backend", known.len());
     let ordinals = named(options, &known.iter().map(|info| info.ordinal).collect::<Vec<_>>())?;
-    let ordinals = preferred(&known, &ordinals, options.devices.is_some());
+    let preferred = preferred(&known, &ordinals, options.devices.is_some());
+    for info in known
+        .iter()
+        .filter(|info| ordinals.contains(&info.ordinal) && !preferred.contains(&info.ordinal))
+    {
+        tracing::info!(
+            "skipped: Vulkan device {} ({}, {:?}): a discrete GPU is there; --devices names it \
+             to use it",
+            info.ordinal,
+            info.name,
+            info.device_type
+        );
+    }
+    let ordinals = preferred;
     // What the attention's planner aims for on a device is measured when its kernels load
     // (Vulkan reports no count of multiprocessors): the plan reads it as CUDA's
     // multiprocessors, which its planner aims three blocks at.
@@ -527,14 +574,33 @@ pub(crate) fn ordinals(held: &[Held]) -> String {
     join(held.iter().map(|h| h.device.ordinal()), ", ")
 }
 
-/// What a plan may take of each of `held`, in their order.
-pub(crate) fn room_of(held: &[Held]) -> Vec<u64> {
-    held.iter().map(|h| h.room).collect()
+/// What a plan goes by of one device: an open one ([`facts`]), or one that is only known by what
+/// the driver and NVML report of it (`crate::recommend`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DeviceFacts {
+    pub(crate) ordinal: u32,
+    /// What a plan may take of it.
+    pub(crate) room: u64,
+    pub(crate) multiprocessors: u32,
+    /// The bound on its memory bandwidth ([`bandwidth`]).
+    pub(crate) bandwidth: f64,
+    /// All the memory it has.
+    pub(crate) total: u64,
 }
 
-/// The multiprocessors of each of `held`, in their order.
-pub(crate) fn multiprocessors_of(held: &[Held]) -> Vec<u32> {
-    held.iter().map(|h| h.device.info().multiprocessors).collect()
+/// The facts of each of `held`, in their order.
+pub(crate) fn facts(held: &[Held]) -> Vec<DeviceFacts> {
+    let of = |h: &Held| {
+        let info = h.device.info();
+        DeviceFacts {
+            ordinal: info.ordinal,
+            room: h.room,
+            multiprocessors: info.multiprocessors,
+            bandwidth: bandwidth(info),
+            total: info.total_memory,
+        }
+    };
+    held.iter().map(of).collect()
 }
 
 #[cfg(test)]

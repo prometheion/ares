@@ -73,8 +73,11 @@ impl SplitKind {
 /// A model drafter, as the operator names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drafter {
-    /// `mtp`: the MTP block (multi-token prediction) in the model file.
+    /// `mtp`: the model's MTP block (multi-token prediction), from the model
+    /// file or, where that carries none, the official one of the model.
     Mtp,
+    /// `dflash`: the model's official DFlash drafter.
+    Dflash,
     /// A drafter from a file of its own: a DFlash2 drafter (architecture
     /// `dflash`), or the MTP block of a model whose file carries none.
     File(PathBuf),
@@ -99,8 +102,17 @@ pub const DEFAULT_CACHE_SIZE: u64 = 32 << 30;
 /// the model".
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadOptions {
-    /// The GGUF file (any part of a split model).
+    /// The GGUF file (any part of a split model). For a model by name its
+    /// name, until the loader looks up where its file is (`crate::names`).
     pub model: PathBuf,
+    /// The model of the table `--model` names, where it is no file.
+    pub named: Option<&'static ares_hub::Named>,
+    /// The quant of a model by name; `None`: the one recommended for the
+    /// machine.
+    pub quant: Option<String>,
+    /// Where models by name are kept. `None`: `ares/models` in the user's
+    /// data directory.
+    pub models_dir: Option<PathBuf>,
     /// The id the model is served under: the name of its section in a preset
     /// file. `None`: the file's name without its extension.
     pub name: Option<String>,
@@ -133,9 +145,10 @@ pub struct LoadOptions {
     /// ([`DEFAULT_CACHE_SIZE`]).
     pub cache_size: Option<u64>,
     /// The model drafters that take part. `None`: every one that is
-    /// available (the model's MTP block, if the file has one). An empty
-    /// list: none, and with none the engine does not speculate at all. The
-    /// n-gram drafter takes part with them and never alone.
+    /// available (the model's MTP block, if the file has one; for a model by
+    /// name the official one where it has none). An empty list: none, and with
+    /// none the engine does not speculate at all. The n-gram drafter takes part
+    /// with them and never alone.
     pub drafters: Option<Vec<Drafter>>,
     /// The most rows of one sequence's window ([`DEFAULT_WINDOW`]).
     pub window: Option<u32>,
@@ -199,6 +212,9 @@ impl LoadOptions {
     pub fn new(model: impl Into<PathBuf>) -> Self {
         Self {
             model: model.into(),
+            named: None,
+            quant: None,
+            models_dir: None,
             name: None,
             backend: None,
             devices: None,

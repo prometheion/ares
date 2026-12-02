@@ -37,10 +37,16 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
         out.to_str().unwrap(),
         "--ram",
         "4G",
+        "--models-dir",
+        dir.join("by-name").to_str().unwrap(),
     ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("self-check: Qwen3.5 0.8B: not found"), "{stderr}");
+    // A models directory that is not there is not searched, and without a device nothing is fetched.
+    assert!(stderr.contains(&format!("self-check: looking in {} and below", models.display())));
+    assert!(!stderr.contains("fetched into the models directory"), "{stderr}");
+    assert!(!dir.join("by-name").exists());
 
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).expect("a JSON report");
@@ -50,12 +56,19 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert_eq!(report["result"], "incomplete");
     assert!(report["step"].is_null(), "{}", report["step"]);
     assert_eq!(report["settings"]["ram_bytes"], 4u64 << 30);
+    assert!(report["settings"]["models_dir"].as_str().unwrap().ends_with("by-name"));
     assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
     assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
     assert!(report["machine"]["ram"]["total_bytes"].as_u64().unwrap() > 0);
     assert_eq!(report["models"].as_array().unwrap().len(), 4);
     assert_eq!(report["models"][0]["role"], "small");
     assert_eq!(report["models"][0]["download"], "Qwen3.5-0.8B-Q4_K_M.gguf");
+    // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
+    let recommended = report["recommendations"].as_array().unwrap();
+    assert_eq!(recommended.len(), 2);
+    assert_eq!(recommended[0]["model"], "qwen3.8-27b");
+    assert!(recommended.iter().all(|found| found["quant"].is_null()), "{recommended:?}");
+    assert!(recommended.iter().all(|found| found["why"].is_string()), "{recommended:?}");
     assert!(report["passed_over"][0].as_str().unwrap().contains("notes.gguf"));
     let correctness = report["correctness"].as_array().unwrap();
     assert!(correctness.iter().all(|c| c["status"] == "skipped"), "{correctness:?}");
@@ -69,6 +82,7 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     let summary = std::fs::read_to_string(out.with_extension("md")).unwrap();
     assert_eq!(summary, stdout);
     assert!(summary.contains("| CUDA | not available: "), "{summary}");
+    assert!(summary.contains("| qwen3.8-27b | none | "), "{summary}");
     assert!(Path::new(&out.with_extension("log")).is_file());
 }
 

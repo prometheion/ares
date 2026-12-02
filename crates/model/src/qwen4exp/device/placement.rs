@@ -628,6 +628,18 @@ pub fn read_time(device: &Device, c: &Config, w: &Weights<'_>) -> Result<Duratio
     Ok(started.elapsed() / 64)
 }
 
+/// Whether the stream mixers of the model run as fused reads, which two devices that share every
+/// layer need.
+pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
+    let mixer = &w.layers[0].attn_mixer;
+    Q4Kernels::reads_fused(
+        c.n_stream as u32,
+        c.n_embd as u32,
+        c.mixer_rank as u32,
+        &[mixer.down.ty(), mixer.up.ty()],
+    )
+}
+
 /// What [`choose`] decided and measured.
 pub(super) struct Chosen {
     pub placement: Placement,
@@ -665,13 +677,7 @@ pub(super) fn choose(
     let peers = devices.len() == 2
         && peer_access(devices[0].ordinal(), devices[1].ordinal())?.0
         && peer_access(devices[1].ordinal(), devices[0].ordinal())?.0;
-    let mixer = &w.layers[0].attn_mixer;
-    let fused = Q4Kernels::reads_fused(
-        c.n_stream as u32,
-        c.n_embd as u32,
-        c.mixer_rank as u32,
-        &[mixer.down.ty(), mixer.up.ty()],
-    );
+    let fused = reads_fused(c, w);
     let shared = match opts.spread {
         Spread::Layers => None,
         Spread::Auto if bounds.is_some() || !peers || !fused => None,

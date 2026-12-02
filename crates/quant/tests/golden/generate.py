@@ -13,6 +13,10 @@ library behaves differently):
 
     python3 -I crates/quant/tests/golden/generate.py <llama.cpp>
 
+quantize_q2_0.bin is not ggml's: the encoder is Strata's, so its fixture is made by Strata's own
+function, when the environment variable STRATA_DIR names a tree of it (the function `q2_0` of
+tools/mtp_pack.py is run; nothing else of the tree is). Without it that file stays as it is.
+
 <llama.cpp> is a llama.cpp tree built with CMake into its `build/` directory: the
 argument, else the LLAMA_CPP_DIR environment variable; there is no default. Build
 it from a fresh clone, on the CPU (the library is all this needs):
@@ -22,7 +26,9 @@ it from a fresh clone, on the CPU (the library is all this needs):
     cmake --build $LLAMA_CPP_DIR/build --target ggml-base -j 6
 
 The fixtures checked in came from the llama.cpp fork
-(https://github.com/Piggidragon/llama.cpp) at f8f346786. Needs numpy.
+(https://github.com/Piggidragon/llama.cpp) at f8f346786, and quantize_q4_K.bin and
+quantize_q2_K.bin from llama.cpp at d92ea9bb1; quantize_q2_0.bin from Strata
+(https://github.com/Niko1221/Strata) at 504b1433. Needs numpy.
 
 Files (all little endian), written next to this script:
 
@@ -76,6 +82,7 @@ Raw random blocks:
     delta bits, the other index fields) stays random.
 """
 
+import ast
 import ctypes
 import os
 import struct
@@ -97,7 +104,7 @@ DEQUANT_IDS = [
     39, 40, 41, 42,  # mxfp4 nvfp4 q1_0 q2_0
 ]
 # ggml_type ids that have an encoder fixture.
-QUANT_IDS = [1, 30, 2, 3, 6, 7, 8]
+QUANT_IDS = [1, 30, 2, 3, 6, 7, 8, 12, 10]
 Q8_K = 15
 
 # (blocks made by the quantizer, raw random blocks) per type. The codebook types
@@ -117,7 +124,9 @@ COUNTS = {
 }
 # Blocks (= rows of one block) per encoder fixture; the last 64 of the legacy ones are
 # rounding-boundary rows. f16 and bf16 take whatever their input builders produce.
-QUANT_COUNTS = {"q4_0": 160, "q4_1": 160, "q5_0": 160, "q5_1": 160, "q8_0": 160}
+# The K-quants have none of those: their scales come out of a search.
+QUANT_COUNTS = {"q4_0": 160, "q4_1": 160, "q5_0": 160, "q5_1": 160, "q8_0": 160,
+                "q4_K": 85, "q2_K": 85}
 
 # Offsets of the f16 scale fields inside one block (see block_* in ggml-common.h).
 F16_SCALES = {
@@ -679,6 +688,8 @@ def quant_fixture(g, ty, rng):
         x = f16_inputs(rng)
     elif ty == 30:
         x = bf16_inputs(rng)
+    elif ty in (10, 12):
+        x = data_rows(rng, QUANT_COUNTS[name], values).reshape(-1)
     else:
         count = QUANT_COUNTS[name]
         kind, bound = {2: ("sym", 8), 6: ("sym", 16), 8: ("sym", 127),
@@ -693,6 +704,24 @@ def quant_fixture(g, ty, rng):
     path = os.path.join(HERE, f"quantize_{name}.bin")
     n_blocks = x.size // values
     return name, write_fixture(path, b"EQGQ", ty, values, size, n_blocks, 0, x, expected)
+
+
+def strata_fixture(g, tree, rng):
+    """The fixture of Q2_0, from the function `q2_0` of Strata's tools/mtp_pack.py."""
+    with open(os.path.join(tree, "tools", "mtp_pack.py"), encoding="utf-8") as f:
+        source = ast.parse(f.read())
+    wanted = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == "q2_0"]
+    scope = {"np": np}
+    exec(compile(ast.Module(wanted, []), "mtp_pack.py", "exec"), scope)
+    values, size = g.geometry(42)
+    rows = data_rows(rng, 102, values)
+    # Values that are levels of a scale, or exactly between two.
+    levels = np.asarray([rng.integers(-2, 5, values) * 0.5 * 2.0 ** (i % 7 - 3) for i in range(26)])
+    x = np.concatenate([rows, levels.astype(np.float32)]).reshape(-1)
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    expected = scope["q2_0"](x)
+    path = os.path.join(HERE, "quantize_q2_0.bin")
+    return write_fixture(path, b"EQGQ", 42, values, size, x.size // values, 0, x, expected)
 
 
 def llama_cpp_tree():
@@ -721,6 +750,10 @@ def main():
         name, size = quant_fixture(g, ty, rng)
         total += size
         print(f"quantize_{name}.bin {size:>8} bytes")
+    if strata := os.environ.get("STRATA_DIR"):
+        size = strata_fixture(g, strata, np.random.default_rng([SEED, 42, 2]))
+        total += size
+        print(f"quantize_q2_0.bin {size:>8} bytes")
     print(f"total {total} bytes ({total / 1024 / 1024:.2f} MiB)")
 
 

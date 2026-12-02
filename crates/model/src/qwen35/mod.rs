@@ -13,4 +13,4 @@ pub use error::{Error, Result};
 pub use reference::{
     Inputs, LogitRows, MtpDraft, MtpRows, MtpState, Reference, SequenceState, StateStorage, Window,
 };
-pub use weights::{MTP_ARCHITECTURE, Weights};
+pub use weights::{MTP_ARCHITECTURE, Weights, is_mtp_file};

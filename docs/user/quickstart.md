@@ -52,9 +52,44 @@ The build environment:
 | `ARES_BUILD_COMMIT` | The commit `ares --version` names when the source is no git checkout (a `git archive` snapshot, a copy without `.git`). In a checkout git says it. Default: `unknown`. |
 | `SOURCE_DATE_EPOCH` | The date of the build `ares --version` names, in seconds since 1970, for a build that is to come out the same twice. Default: the day of the build. |
 
+## Set it up
+
+`ares setup` asks two questions and leaves a preset file that serves the answer:
+
+```sh
+target/release/ares setup
+```
+
+It says what the machine has, asks for the model (Qwen3.8 27B or Flash-Next) and then for its quant, each
+with its download and what it would be here (the devices and the context, or the share of the experts in
+VRAM and RAM). The quant Ares recommends is the default, so Enter at every question is a served model. It
+fetches the files from Hugging Face (sha256 checked, into `~/.local/share/ares/models` or `--models-dir`),
+writes the model's MTP drafter in four and in two bits, loads the model once to choose between them and to
+see that it runs, and writes `ares.ini` (`ares-2.ini` where that is there: a file that is there is never
+changed). Then:
+
+```sh
+target/release/ares --models-preset ares.ini
+```
+
+Besides its answers it takes only `--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and
+`--log-file`; the engine's log goes to `ares-setup.log`. It needs a terminal (`ssh -t`, `docker run -it`): a
+script writes the preset itself, as below. Ctrl-C in the download keeps what came, and the next
+`ares setup` offers first to go on with it.
+
 ## Run a model
 
-Qwen3.8 27B, with everything left to the server:
+Qwen3.8 27B by its name: Ares recommends a quant for the machine, fetches it from
+unsloth's repository on Hugging Face (6 to 51 GiB, checked by sha256, into
+`~/.local/share/ares/models`) and serves it. The next start finds it there.
+
+```sh
+target/release/ares --model qwen3.8-27b
+```
+
+[options.md](options.md#a-model-by-name) says what is fetched and how,
+[models.md](models.md#models-by-name) how the quant is chosen. A file of your own, with everything left
+to the server:
 
 ```sh
 target/release/ares --model ~/models/Qwen3.8-27B-UD-Q4_K_S.gguf
@@ -64,12 +99,12 @@ The server picks the devices, the split and the context from what the GPUs
 report, and the log says what it chose. It answers on `127.0.0.1:8000` once
 the model is loaded; a model that fails to load ends the start.
 
-Qwen3.8 Flash-Next, a split GGUF file, with its MTP block from a file of its own,
+Qwen3.8 Flash-Next, a split GGUF file, with its MTP block, which is fetched,
 40 GiB of RAM for the experts and the prompt cache, and the prompt cache on the SSD:
 
 ```sh
 target/release/ares --model ~/models/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf \
-  --drafters ~/models/mtp-q2_0.gguf --ram 40G --cache ~/.cache/ares-prompts
+  --drafters mtp --ram 40G --cache ~/.cache/ares-prompts
 ```
 
 Name any part of a split model. [models.md](models.md) has the measured setups.

@@ -1,0 +1,927 @@
+//! The drafters of a load: which file each of them is, the files that are written of it in four and
+//! in two bits, and which of those is kept.
+//!
+//! `--drafters` names a kind (`mtp`, `dflash`) or a file. A kind is the block of the model file, or
+//! the model's official drafter, which [`fetch`] brings. Of every drafter two smaller files are
+//! written into the models directory (`ares_model::drafters`); the first load of a model with it
+//! loads the model with each in turn and counts the drafts that are accepted ([`super::acceptance`]),
+//! and the smallest that drafts as well as the drafter as it is is kept ([`decide`]). Every load after
+//! that takes the kept file without looking further.
+//!
+//! What a drafter decides is how many drafts are accepted, never what the model says. So a drafter
+//! that cannot be had is no failure of a load: the model is loaded without it, and the log says so.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use ares_core::units::Bytes;
+use ares_gguf::{Gguf, Writer};
+use ares_hub::dir::write_whole;
+use ares_hub::{Dir, FetchError, Hub, Kept, Named, Single};
+use ares_model::drafters::{About, ENCODER, Full, Kind, Level, Work, is_written};
+use ares_model::files::fingerprint;
+
+use super::acceptance::Measured;
+use super::{LoadError, Loaded, acceptance, refuse};
+use crate::names;
+use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
+
+/// The directory of the drafters in the models directory, and in it the one of their downloads.
+const DRAFTERS: &str = "drafters";
+const DOWNLOADS: &str = "drafters/download";
+
+/// What was chosen of the drafters of the models directory `dir` since `since`, a line each:
+/// `mtp: q4 kept (Q4: 1.13 drafts of three are right, ...)`.
+pub(crate) fn chosen_since(dir: &Dir, since: std::time::SystemTime) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.root().join(DRAFTERS)) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".choice") else { continue };
+        let fresh = entry.metadata().and_then(|found| found.modified()).is_ok_and(|at| at >= since);
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        if !fresh {
+            continue;
+        }
+        // `<model>-<kind>-<source>`, and the choice, the encoder and what was measured.
+        let kind = stem.split('-').nth(1).unwrap_or("drafter");
+        let mut said = text.lines();
+        let (choice, why) = (said.next().unwrap_or_default(), said.nth(1).unwrap_or_default());
+        let choice = if choice == "file" { "the drafter as it is" } else { choice };
+        lines.push(format!("{kind}: {choice} kept ({why})"));
+    }
+    lines.sort();
+    lines
+}
+
+/// What a loader does about a drafter that was not chosen yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// It is written smaller and chosen: the server's loader.
+    Decide,
+    /// One that was chosen is used, any other as it is, and nothing is written.
+    #[default]
+    UseKept,
+}
+
+/// A drafter that takes part in a load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    kind: Kind,
+    origin: Origin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origin {
+    /// Among the tensors of the model file.
+    InModel,
+    /// A file the operator named.
+    File(PathBuf),
+    /// The model's official one, which is fetched.
+    Official(&'static Single),
+}
+
+impl Wanted {
+    /// The drafter as the model's loader takes it when it is used as it is.
+    fn as_it_is(&self) -> Option<Drafter> {
+        match &self.origin {
+            Origin::InModel => Some(Drafter::Mtp),
+            Origin::File(path) => Some(Drafter::File(path.clone())),
+            Origin::Official(_) => None,
+        }
+    }
+
+    /// What it is, for the log.
+    fn title(&self) -> String {
+        match &self.origin {
+            Origin::InModel => "the model file's MTP block".to_owned(),
+            Origin::File(path) => path.display().to_string(),
+            Origin::Official(single) => {
+                format!("{} of {}", single.file.path, single.source.repository)
+            }
+        }
+    }
+}
+
+/// The table's model of the same norms as the file `gguf`.
+fn family(gguf: &Gguf) -> Option<&'static Named> {
+    let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
+    ares_hub::table::family(gguf.architecture()?, &data)
+}
+
+/// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
+/// is no drafter at all is left to the load, which says what it is: it is in the second list.
+fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
+    let block = Full::mtp(gguf).is_some();
+    let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
+    let list = match &options.drafters {
+        Some(list) => list.clone(),
+        None if options.named.is_some() || (dense && block) => vec![Drafter::Mtp],
+        None => Vec::new(),
+    };
+    let official = |kind: Kind| {
+        let named = options.named.or_else(|| family(gguf).filter(|_| !gguf.is_hollow()));
+        let Some(named) = named else {
+            return Err(refuse(match kind {
+                Kind::Mtp => {
+                    "--drafters mtp: this model file carries no MTP block, and Ares knows no \
+                     official one of this model; a file of the block is named by its path"
+                }
+                Kind::Dflash => {
+                    "--drafters dflash: Ares knows no official DFlash drafter of this model; a file \
+                     of one is named by its path"
+                }
+            }));
+        };
+        Ok(Origin::Official(match kind {
+            Kind::Mtp => &named.mtp,
+            Kind::Dflash => &named.dflash,
+        }))
+    };
+    // One of a kind, whichever way it is named, before anything else is said of them.
+    let mut kinds = Vec::new();
+    for drafter in &list {
+        kinds.push(match drafter {
+            Drafter::Mtp => Some(Kind::Mtp),
+            Drafter::Dflash => Some(Kind::Dflash),
+            Drafter::File(path) => {
+                let file = Gguf::open(path)
+                    .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
+                Full::of(&file).map(|full| full.kind())
+            }
+        });
+    }
+    let of = |kind: Kind| kinds.iter().filter(|found| **found == Some(kind)).count();
+    if of(Kind::Mtp) > 1 && list.contains(&Drafter::Mtp) {
+        return Err(refuse(
+            "--drafters: mtp names the MTP block of the model and a file names another; the model \
+             drafts with one",
+        ));
+    }
+    if of(Kind::Mtp) > 1 || of(Kind::Dflash) > 1 {
+        return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
+    }
+    // A layer split has no place for the 27B's block: nothing is fetched or chosen for it, and what is
+    // there is left to the load, which says so.
+    let placeless = dense && options.split == Some(SplitKind::Layer);
+    let (mut found, mut others) = (Vec::new(), Vec::new());
+    for (drafter, kind) in list.into_iter().zip(kinds) {
+        let Some(kind) = kind else {
+            others.push(drafter);
+            continue;
+        };
+        if placeless && kind == Kind::Mtp {
+            match drafter {
+                Drafter::Mtp if !block && options.drafters.is_some() => {
+                    return Err(refuse(
+                        "--drafters mtp: this model file carries no MTP block, and none is fetched for \
+                         a layer split, for which it is not built; use a single device or a tensor split",
+                    ));
+                }
+                Drafter::Mtp if !block => {}
+                drafter => others.push(drafter),
+            }
+            continue;
+        }
+        let origin = match drafter {
+            Drafter::Mtp if block => Origin::InModel,
+            Drafter::Mtp | Drafter::Dflash => official(kind)?,
+            Drafter::File(path) => Origin::File(path),
+        };
+        found.push(Wanted { kind, origin });
+    }
+    Ok((found, others))
+}
+
+/// Refuses what `options` ask of the model of `gguf` (which may be a header alone) that no load would
+/// do, before a byte of a drafter is fetched.
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
+    let (found, others) = wanted(options, gguf)?;
+    let official = |wanted: &&Wanted| matches!(wanted.origin, Origin::Official(_));
+    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash) {
+        if options.split == Some(SplitKind::Layer) {
+            return Err(refuse(
+                "--drafters dflash: the DFlash drafter is not built for a layer split; use a \
+                 single device or a tensor split",
+            ));
+        }
+        // A driver that fails is the load's to report.
+        if super::devices::backend_of(options).is_ok_and(|(found, _)| found == Backend::Vulkan) {
+            return Err(refuse("--drafters dflash: the DFlash drafter is not built on Vulkan"));
+        }
+    }
+    let there = found.iter().filter_map(Wanted::as_it_is).chain(others).collect();
+    let promised = found.iter().any(|wanted| official(&wanted));
+    super::outlook::check(gguf, &with(options, there), promised)
+}
+
+/// `options` with the drafters `list`.
+fn with(options: &LoadOptions, list: Vec<Drafter>) -> LoadOptions {
+    LoadOptions { drafters: Some(list), ..options.clone() }
+}
+
+/// Where the files written of one drafter for one model file are, and what they say of themselves.
+#[derive(Debug, Clone)]
+struct Files {
+    dir: PathBuf,
+    stem: String,
+    about: About,
+}
+
+/// What was kept of a drafter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    AsItIs,
+    Level(Level),
+}
+
+impl Choice {
+    fn name(self) -> &'static str {
+        match self {
+            Choice::AsItIs => "file",
+            Choice::Level(level) => level.name(),
+        }
+    }
+
+    fn of(name: &str) -> Option<Self> {
+        let all = [Choice::AsItIs, Choice::Level(Level::Q4), Choice::Level(Level::Q2)];
+        all.into_iter().find(|choice| choice.name() == name)
+    }
+}
+
+impl Files {
+    fn of(dir: &Dir, gguf: &Gguf, wanted: &Wanted) -> Result<Self, LoadError> {
+        let model = fingerprint(gguf);
+        let source = match &wanted.origin {
+            Origin::Official(single) => single.file.short().to_owned(),
+            Origin::InModel => model[..12].to_owned(),
+            Origin::File(path) => {
+                let file = Gguf::open(path)
+                    .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
+                fingerprint(&file)[..12].to_owned()
+            }
+        };
+        Ok(Self {
+            dir: dir.root().join(DRAFTERS),
+            stem: format!("{model}-{}-{source}", wanted.kind.name()),
+            about: About { model, source },
+        })
+    }
+
+    fn level(&self, level: Level) -> PathBuf {
+        self.dir.join(format!("{}-{}.gguf", self.stem, level.name()))
+    }
+
+    fn choice(&self) -> PathBuf {
+        self.dir.join(format!("{}.choice", self.stem))
+    }
+
+    /// Whether the file of `level` is there, as this build writes it.
+    fn has(&self, level: Level) -> bool {
+        Gguf::open(self.level(level)).is_ok_and(|file| is_written(&file, level, &self.about))
+    }
+
+    /// What was chosen by the encoders of this build. Its file may be gone: made again it is the same.
+    fn chosen(&self) -> Option<Choice> {
+        let text = fs::read_to_string(self.choice()).ok()?;
+        let encoder = format!("encoder {ENCODER}");
+        let choice = Choice::of(text.lines().next()?.trim())?;
+        text.lines().any(|line| line == encoder).then_some(choice)
+    }
+
+    /// What was chosen, where it is there.
+    fn kept(&self) -> Option<Choice> {
+        self.chosen().filter(|choice| match choice {
+            Choice::AsItIs => true,
+            Choice::Level(level) => self.has(*level),
+        })
+    }
+
+    /// The levels of `full` that are written: the chosen one, and while nothing is chosen all that are
+    /// worth a file.
+    fn levels(&self, full: &Full<'_>, download: bool) -> Vec<Level> {
+        match self.chosen() {
+            Some(Choice::Level(level)) => vec![level],
+            _ => worth(full, download),
+        }
+    }
+
+    /// Keeps `choice` with what it was made by, and removes what it was chosen from.
+    fn keep(&self, choice: Choice, why: &str) -> std::io::Result<()> {
+        let text = format!("{}\nencoder {ENCODER}\n{why}\n", choice.name());
+        write_whole(&self.choice(), text.as_bytes())?;
+        for level in Level::ALL {
+            if choice != Choice::Level(level) {
+                match fs::remove_file(self.level(level)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A load of a drafter that may be kept.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Candidate {
+    choice: Choice,
+    drafter: Drafter,
+    bytes: u64,
+}
+
+impl Candidate {
+    fn title(&self) -> &'static str {
+        match self.choice {
+            Choice::AsItIs => "the drafter as it is",
+            Choice::Level(Level::Q4) => "Q4",
+            Choice::Level(Level::Q2) => "Q2",
+        }
+    }
+}
+
+/// What a load does about one drafter.
+#[derive(Debug, Clone, PartialEq)]
+enum State {
+    /// This is the one, and nothing is to be chosen.
+    Settled(Drafter),
+    /// One of these is chosen, of which the first is what the others are held against.
+    Open(Vec<Candidate>),
+    /// It is not there, and why.
+    Missing(String),
+}
+
+/// The levels of `full` that are worth a file: each smaller by a tenth than what is there before it.
+/// Q4 of an official drafter always is (`download`): the download is not kept.
+fn worth(full: &Full<'_>, download: bool) -> Vec<Level> {
+    let mut levels = Vec::new();
+    let mut before = full.bytes();
+    for level in Level::ALL {
+        let bytes = full.bytes_at(level);
+        if (download && level == Level::Q4) || bytes.saturating_mul(10) <= before.saturating_mul(9)
+        {
+            levels.push(level);
+            before = bytes;
+        }
+    }
+    levels
+}
+
+/// Where a drafter that is there without a download is.
+fn open_source(wanted: &Wanted, gguf: &Gguf) -> Result<Gguf, LoadError> {
+    let path = match &wanted.origin {
+        Origin::File(path) => path.as_path(),
+        _ => gguf.path(0),
+    };
+    Ok(Gguf::open(path)?)
+}
+
+/// The threads that write a drafter, at the lowest priority (`quiet`) while a model may be served.
+fn work(stop: &AtomicBool, quiet: bool) -> Work<'_> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Work { threads, begins: if quiet { &lowest_priority } else { &|| {} }, stop }
+}
+
+/// Puts the calling thread behind everything else that runs.
+fn lowest_priority() {
+    // SAFETY: the call reads its three numbers; 0 is the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+}
+
+/// Writes the `levels` of `full` that are not there.
+fn make(
+    full: &Full<'_>,
+    files: &Files,
+    levels: &[Level],
+    title: &str,
+    work: Work<'_>,
+) -> Result<(), String> {
+    fs::create_dir_all(&files.dir).map_err(|e| format!("{}: {e}", files.dir.display()))?;
+    Writer::sweep(&files.dir);
+    for level in levels.iter().filter(|level| !files.has(**level)) {
+        let path = files.level(*level);
+        let written = full
+            .write(*level, &files.about, &path, work)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        tracing::info!(
+            "drafter {}: {title} ({}) is written in {} of {} as {} in {:.1} s; its values are off by \
+             {:.1} %",
+            full.kind().name(),
+            Bytes(full.bytes()),
+            level.name().to_uppercase(),
+            Bytes(written.bytes),
+            path.display(),
+            written.seconds,
+            100.0 * written.error,
+        );
+    }
+    Ok(())
+}
+
+/// What is done about `wanted` in a load of the model of `gguf`. With [`Mode::Decide`] what is to be
+/// chosen from is written, where it is not there.
+fn state(
+    options: &LoadOptions,
+    gguf: &Gguf,
+    wanted: &Wanted,
+    mode: Mode,
+    stop: &AtomicBool,
+) -> Result<State, LoadError> {
+    let as_it_is = wanted.as_it_is().map(State::Settled);
+    let unkept = |why: String, as_it_is: Option<State>| {
+        tracing::warn!("drafter {}: {why}", wanted.kind.name());
+        as_it_is.unwrap_or(State::Missing(why))
+    };
+    let dir = match names::dir(options) {
+        Ok(dir) => dir,
+        Err(LoadError::Options(why)) if as_it_is.is_some() && mode == Mode::Decide => {
+            return Ok(unkept(format!("it is used as it is: {why}"), as_it_is));
+        }
+        Err(_) if as_it_is.is_some() => return Ok(as_it_is.expect("just looked")),
+        Err(error) => return Err(error),
+    };
+    let files = Files::of(&dir, gguf, wanted)?;
+    match files.kept() {
+        Some(Choice::Level(level)) => {
+            return Ok(State::Settled(Drafter::File(files.level(level))));
+        }
+        Some(Choice::AsItIs) if as_it_is.is_some() => {
+            return Ok(as_it_is.expect("just looked"));
+        }
+        _ => {}
+    }
+    let candidate = |level: Level| Candidate {
+        choice: Choice::Level(level),
+        drafter: Drafter::File(files.level(level)),
+        bytes: fs::metadata(files.level(level)).map_or(0, |file| file.len()),
+    };
+    let Origin::Official(single) = &wanted.origin else {
+        if mode == Mode::UseKept {
+            return Ok(as_it_is.expect("a drafter that is there"));
+        }
+        let source = open_source(wanted, gguf)?;
+        let Some(full) = Full::of(&source) else {
+            return Ok(as_it_is.expect("a drafter that is there"));
+        };
+        let levels = files.levels(&full, false);
+        if levels.is_empty() {
+            return Ok(as_it_is.expect("a drafter that is there"));
+        }
+        let missing = levels.iter().filter(|level| !files.has(**level));
+        let need = missing.map(|level| full.bytes_at(*level)).sum();
+        let made = ares_hub::fetch::has_room(&dir, need)
+            .map_err(|e| e.to_string())
+            .and_then(|()| make(&full, &files, &levels, &wanted.title(), work(stop, false)));
+        if let Err(why) = made {
+            return Ok(unkept(
+                format!("it is used as it is, since no smaller file of it is kept: {why}"),
+                as_it_is,
+            ));
+        }
+        if let Some(Choice::Level(level)) = files.kept() {
+            return Ok(State::Settled(Drafter::File(files.level(level))));
+        }
+        let drafter = wanted.as_it_is().expect("a drafter that is there");
+        let baseline = Candidate { choice: Choice::AsItIs, drafter, bytes: full.bytes() };
+        let smaller = levels.iter().rev().map(|level| candidate(*level));
+        return Ok(State::Open(std::iter::once(baseline).chain(smaller).collect()));
+    };
+    // Q4 is to a download what the drafter as it is is to one that was there.
+    if files.has(Level::Q4) {
+        return Ok(match mode == Mode::Decide && files.has(Level::Q2) {
+            true => State::Open(vec![candidate(Level::Q4), candidate(Level::Q2)]),
+            false => State::Settled(Drafter::File(files.level(Level::Q4))),
+        });
+    }
+    let place = dir.below(DOWNLOADS).path(&single.source, &single.file);
+    Ok(State::Missing(format!(
+        "{} is not there. Without the network, place the file by hand as {}",
+        wanted.title(),
+        place.display()
+    )))
+}
+
+/// The drafters of `options` (a model whose files are there) that are fetched, with their files,
+/// where nothing of them is kept.
+fn to_fetch(
+    dir: &Dir,
+    options: &LoadOptions,
+    gguf: &Gguf,
+) -> Result<Vec<(Wanted, &'static Single, Files)>, LoadError> {
+    let mut missing = Vec::new();
+    for wanted in wanted(options, gguf)?.0 {
+        let Origin::Official(single) = wanted.origin else { continue };
+        let files = Files::of(dir, gguf, &wanted)?;
+        let there = files.has(Level::Q4) && files.has(Level::Q2);
+        if files.kept().is_none_or(|choice| choice == Choice::AsItIs) && !there {
+            missing.push((wanted, single, files));
+        }
+    }
+    Ok(missing)
+}
+
+/// What of the drafters of `options` is still to be fetched, in words; `None` where nothing is, and
+/// where that cannot be said (which the load then does). Looks at the disk alone.
+pub(super) fn missing(options: &LoadOptions) -> Option<String> {
+    let options = names::resolve(options).ok()?;
+    let gguf = Gguf::open(&options.model).ok()?;
+    let missing = to_fetch(&names::dir(&options).ok()?, &options, &gguf).ok()?;
+    let (wanted, single, _) = missing.first()?;
+    Some(format!("the drafter {} ({})", wanted.title(), Bytes(single.file.bytes)))
+}
+
+/// Fetches the drafters of `options` (a model whose files are there) that are not there, writes them
+/// in four and in two bits and removes what was fetched. One that cannot be had is no failure, and
+/// the log says why; only one that the drive has no room for is.
+pub(super) fn fetch(hub: &Hub, options: &LoadOptions, stop: &AtomicBool) -> Result<(), LoadError> {
+    if options.drafters.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    let gguf = super::open(options)?;
+    let official = |wanted: &Wanted| matches!(wanted.origin, Origin::Official(_));
+    if !wanted(options, &gguf)?.0.iter().any(official) {
+        return Ok(());
+    }
+    fetch_into(hub, &names::dir(options)?, options, &gguf, stop)
+}
+
+fn fetch_into(
+    hub: &Hub,
+    dir: &Dir,
+    options: &LoadOptions,
+    gguf: &Gguf,
+    stop: &AtomicBool,
+) -> Result<(), LoadError> {
+    let missing = to_fetch(dir, options, gguf)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    check(gguf, options)?;
+    for (wanted, single, files) in missing {
+        match get(hub, dir, &wanted, single, &files, stop) {
+            Ok(()) => {}
+            Err(Unfetched::NoRoom(why)) => {
+                return Err(refuse(format!(
+                    "--drafters {}: {why}; --drafters none loads the model without one",
+                    wanted.kind.name()
+                )));
+            }
+            // The server stops, and nothing is loaded without it either.
+            Err(Unfetched::Failed(why)) if stop.load(Ordering::Acquire) => {
+                return Err(refuse(format!("drafter {}: {why}", wanted.kind.name())));
+            }
+            Err(Unfetched::Failed(why)) => {
+                tracing::error!("drafter {}: {why}", wanted.kind.name());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a drafter was not had.
+enum Unfetched {
+    NoRoom(String),
+    Failed(String),
+}
+
+fn get(
+    hub: &Hub,
+    dir: &Dir,
+    wanted: &Wanted,
+    single: &'static Single,
+    files: &Files,
+    stop: &AtomicBool,
+) -> Result<(), Unfetched> {
+    let failed = |why: String| Unfetched::Failed(why);
+    let downloads = dir.below(DOWNLOADS);
+    let Single { source, file } = single;
+    let there = downloads.there(source, file);
+    // The download, and what is written of it while it is there: less than it again.
+    ares_hub::fetch::has_room(&downloads, (file.bytes - there).saturating_add(file.bytes))
+        .map_err(|e| Unfetched::NoRoom(e.to_string()))?;
+    if downloads.kept(source, file) != Kept::Ready {
+        tracing::info!(
+            "drafter {}: {} ({}) of {} at {}, sha256 checked, into {}; it is written in 4 and in 2 \
+             bits into {}, and the download is removed then",
+            wanted.kind.name(),
+            file.path,
+            Bytes(file.bytes),
+            source.repository,
+            source.revision,
+            downloads.root().display(),
+            files.dir.display(),
+        );
+    }
+    // Optional: without the network the model loads without it, and is not held back by a part
+    // an earlier start left.
+    let hub = hub.optional();
+    super::fetch::get(&hub, &downloads, source, std::slice::from_ref(file), stop).map_err(
+        |error| match error {
+            FetchError::Space { .. } => Unfetched::NoRoom(error.to_string()),
+            error => failed(error.to_string()),
+        },
+    )?;
+    let path = downloads.path(source, file);
+    {
+        let gguf = Gguf::open(&path).map_err(|e| failed(e.to_string()))?;
+        let full = match wanted.kind {
+            Kind::Mtp => Full::mtp(&gguf),
+            Kind::Dflash => Full::dflash(&gguf),
+        };
+        let full = full.ok_or_else(|| failed(format!("{} is no drafter", path.display())))?;
+        let levels = files.levels(&full, true);
+        make(&full, files, &levels, &wanted.title(), work(stop, true)).map_err(failed)?;
+        if levels == [Level::Q4] && files.chosen().is_none() {
+            let why = "Q2 is not smaller by a tenth, so nothing was measured";
+            files.keep(Choice::Level(Level::Q4), why).map_err(|e| failed(e.to_string()))?;
+        }
+    }
+    // What was written was compared with the download: that has done its part.
+    match downloads.remove(source, file) {
+        Ok(()) => {
+            // Where nothing else is in it.
+            let _ = fs::remove_dir(downloads.root());
+            tracing::info!("the download {} is removed", path.display());
+        }
+        Err(error) => tracing::warn!("the download {} stays: {error}", path.display()),
+    }
+    Ok(())
+}
+
+/// What a load does about its drafters.
+#[derive(Debug)]
+struct Plan {
+    /// The options, without those of drafting where nothing drafts.
+    options: LoadOptions,
+    settled: Vec<Drafter>,
+    open: Vec<(Wanted, Files, Vec<Candidate>)>,
+}
+
+/// The plan of a load with `options`, whose model file is there; `None` where they name no drafter.
+fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<Plan>, LoadError> {
+    let gguf = super::open(options)?;
+    let implemented = gguf.architecture().is_some_and(|a| super::IMPLEMENTED.contains(&a));
+    if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    let (found, others) = wanted(options, &gguf)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    if mode == Mode::Decide {
+        check(&gguf, options)?;
+    }
+    let mut plan = Plan { options: options.clone(), settled: others, open: Vec::new() };
+    let mut left_out = false;
+    for wanted in found {
+        match state(options, &gguf, &wanted, mode, stop)? {
+            State::Settled(drafter) => plan.settled.push(drafter),
+            State::Open(candidates) => {
+                let files = Files::of(&names::dir(options)?, &gguf, &wanted)?;
+                plan.open.push((wanted, files, candidates));
+            }
+            State::Missing(why) => {
+                let kind = wanted.kind.name();
+                tracing::warn!("the model is loaded without the drafter {kind}: {why}");
+                left_out = true;
+            }
+        }
+    }
+    if mode == Mode::Decide && stop.load(Ordering::Acquire) {
+        return Err(refuse("stopped before the model was loaded"));
+    }
+    if left_out && plan.settled.is_empty() && plan.open.is_empty() {
+        // Options of drafting are no mistake of the operator's when there is nothing to draft with.
+        for (name, named) in [
+            ("--window", plan.options.window.take().is_some()),
+            ("--draft-vocab", plan.options.draft_vocabulary.take().is_some()),
+        ] {
+            if named {
+                tracing::warn!("{name} is left out of this load, which has no drafter");
+            }
+        }
+    }
+    Ok(Some(plan))
+}
+
+/// Loads a model with each of its drafters as chosen before, or chosen now; `one` loads it as its
+/// options say.
+pub(super) fn load(
+    options: &LoadOptions,
+    mode: Mode,
+    stop: &AtomicBool,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> Result<Loaded, LoadError> {
+    let Some(Plan { options, mut settled, open }) = plan(options, mode, stop)? else {
+        return one(options);
+    };
+    let mut loaded: Option<(Loaded, Drafter)> = None;
+    for (wanted, files, candidates) in open {
+        if let Some((before, _)) = loaded.take() {
+            before.unload();
+        }
+        let kind = wanted.kind;
+        let mut trial = Real { options: &options, kind, stop, one: &mut *one, texts: None };
+        let found = choose(&wanted, &files, &candidates, &mut trial)?;
+        settled.push(found.1.clone());
+        loaded = Some(found);
+    }
+    match loaded {
+        // It is loaded with all of its drafters.
+        Some((loaded, drafter)) if settled == [drafter.clone()] => Ok(loaded),
+        before => {
+            if let Some((before, _)) = before {
+                before.unload();
+            }
+            one(&with(&options, settled))
+        }
+    }
+}
+
+/// Chooses one of `candidates` by `trial`, keeps it, and says so; returns what is loaded and the
+/// drafter it is loaded with.
+fn choose<T: Trial>(
+    wanted: &Wanted,
+    files: &Files,
+    candidates: &[Candidate],
+    trial: &mut T,
+) -> Result<(T::Loaded, Drafter), LoadError> {
+    let kind = wanted.kind.name();
+    tracing::info!(
+        "drafter {kind}: {} is loaded and measured with {}, to choose what is kept: {} loads at most, \
+         at this first load alone",
+        wanted.title(),
+        super::join(candidates.iter().map(|c| format!("{} ({})", c.title(), Bytes(c.bytes))), ", "),
+        candidates.len() + 1,
+    );
+    let begun = Instant::now();
+    let outcome = decide(candidates, trial)?;
+    let chosen = &candidates[outcome.loaded_with];
+    let seconds = begun.elapsed().as_secs_f64();
+    if let Some(why) = &outcome.undecided {
+        tracing::warn!(
+            "drafter {kind}: nothing is decided, and the next load measures again: {why}; loaded \
+             with {}",
+            chosen.title()
+        );
+        return Ok((outcome.loaded, chosen.drafter.clone()));
+    }
+    let measured = super::join(
+        outcome.measured.iter().map(|(at, measured)| {
+            format!("{}: {measured} ({})", candidates[*at].title(), Bytes(candidates[*at].bytes))
+        }),
+        "; ",
+    );
+    tracing::info!(
+        "drafter {kind}: {} is kept ({}), chosen in {seconds:.1} s. {measured}",
+        chosen.title(),
+        Bytes(chosen.bytes),
+    );
+    let why = format!(
+        "{measured}\nmodel {} and drafter {}, measured by ares {}. Without this file Ares measures \
+         again.",
+        files.about.model,
+        files.about.source,
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Err(error) = files.keep(chosen.choice, &why) {
+        tracing::warn!("{}: {error}: the next load measures again", files.choice().display());
+    }
+    Ok((outcome.loaded, chosen.drafter.clone()))
+}
+
+/// What [`decide`] needs of a model: that it is loaded with a drafter, measured and unloaded.
+pub(super) trait Trial {
+    type Loaded;
+
+    fn load(&mut self, candidate: &Candidate) -> Result<Self::Loaded, LoadError>;
+
+    /// What the drafter it is loaded with gets right; `None` when a stop ended it.
+    fn measure(&mut self, loaded: &Self::Loaded) -> Result<Option<Measured>, LoadError>;
+
+    fn unload(&mut self, loaded: Self::Loaded);
+}
+
+/// How a choice ended: what is loaded, with which of the candidates, what was measured of which, and
+/// why nothing was decided where nothing was.
+struct Outcome<L> {
+    loaded: L,
+    loaded_with: usize,
+    measured: Vec<(usize, Measured)>,
+    undecided: Option<String>,
+}
+
+/// Chooses among `candidates` the first that drafts as well as the first of all, the baseline: it is
+/// loaded and measured, then each of the others in turn until one is as good. Where none is it is the
+/// baseline, which is loaded again. A baseline that does not load, a candidate that does not load and
+/// a stop leave it undecided.
+fn decide<T: Trial>(
+    candidates: &[Candidate],
+    trial: &mut T,
+) -> Result<Outcome<T::Loaded>, LoadError> {
+    let undecided = |loaded, loaded_with, measured, why: String| Outcome {
+        loaded,
+        loaded_with,
+        measured,
+        undecided: Some(why),
+    };
+    let baseline = match trial.load(&candidates[0]) {
+        Ok(loaded) => loaded,
+        // Another model of this server makes room.
+        Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
+        Err(error) => {
+            // Smaller, it may fit: the largest that does, without a comparison.
+            for (at, candidate) in candidates.iter().enumerate().skip(1).rev() {
+                if let Ok(loaded) = trial.load(candidate) {
+                    let why = format!("{} does not load: {error}", candidates[0].title());
+                    return Ok(undecided(loaded, at, Vec::new(), why));
+                }
+            }
+            return Err(error);
+        }
+    };
+    let stopped = || "it was stopped".to_owned();
+    let mut measured = Vec::new();
+    match trial.measure(&baseline) {
+        Ok(Some(found)) => measured.push((0, found)),
+        Ok(None) => return Ok(undecided(baseline, 0, measured, stopped())),
+        Err(error) => return Ok(undecided(baseline, 0, measured, error.to_string())),
+    }
+    let base = measured[0].1;
+    if base.tested[0] == 0 {
+        let why = "nothing was drafted with it as the model is loaded".to_owned();
+        return Ok(undecided(baseline, 0, measured, why));
+    }
+    if !base.counts() || candidates.len() == 1 {
+        return Ok(Outcome { loaded: baseline, loaded_with: 0, measured, undecided: None });
+    }
+    let mut loaded = baseline;
+    for (at, candidate) in candidates.iter().enumerate().skip(1) {
+        trial.unload(loaded);
+        loaded = match trial.load(candidate) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let why = format!("{} does not load: {error}", candidate.title());
+                return Ok(undecided(trial.load(&candidates[0])?, 0, measured, why));
+            }
+        };
+        match trial.measure(&loaded) {
+            Ok(Some(found)) => {
+                measured.push((at, found));
+                if found.is_as_good_as(&base) {
+                    return Ok(Outcome { loaded, loaded_with: at, measured, undecided: None });
+                }
+            }
+            Ok(None) => return Ok(undecided(loaded, at, measured, stopped())),
+            Err(error) => return Ok(undecided(loaded, at, measured, error.to_string())),
+        }
+    }
+    trial.unload(loaded);
+    let loaded = trial.load(&candidates[0])?;
+    Ok(Outcome { loaded, loaded_with: 0, measured, undecided: None })
+}
+
+/// The trial of a real load.
+struct Real<'a> {
+    options: &'a LoadOptions,
+    kind: Kind,
+    stop: &'a AtomicBool,
+    one: &'a mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+    /// The texts the baseline was measured on, which the others are measured on too.
+    texts: Option<usize>,
+}
+
+impl Trial for Real<'_> {
+    type Loaded = Loaded;
+
+    fn load(&mut self, candidate: &Candidate) -> Result<Loaded, LoadError> {
+        (self.one)(&with(self.options, vec![candidate.drafter.clone()]))
+    }
+
+    fn measure(&mut self, loaded: &Loaded) -> Result<Option<Measured>, LoadError> {
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let begun = Instant::now();
+        let found = acceptance::measure(loaded, self.kind, self.options, self.texts, self.stop)?;
+        if let Some(found) = found {
+            let seconds = begun.elapsed().as_secs_f64();
+            tracing::info!("drafter {}: {found}, in {seconds:.1} s", self.kind.name());
+        }
+        self.texts = self.texts.or(found.map(|found| found.texts));
+        Ok(found)
+    }
+
+    fn unload(&mut self, loaded: Loaded) {
+        loaded.unload();
+    }
+}
+
+#[cfg(test)]
+mod tests;

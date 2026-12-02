@@ -1,0 +1,27 @@
+[package]
+name = "ares-hub"
+description = "Models and drafters by name: the table of what Ares can fetch, the client that fetches it, the files on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The weight types of the headers the table knows.
+ares-core.workspace = true
+# The free space of a directory (`statvfs`).
+libc.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+# The HTTP client: blocking, as a load is, with rustls and the compiled-in roots of `webpki-roots`.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# The server of the test of certificates, and the model files a test reads back.
+ares-gguf.workspace = true
+ares-model = { path = "../model" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true

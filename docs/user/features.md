@@ -26,6 +26,7 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | Feature | In one line |
 | --- | --- |
 | Speculative decoding | model drafts and the n-gram drafter; a step verifies as many drafts as pay, by their probability and the measured price of a step |
+| Drafters by kind | `--drafters mtp` or `dflash`: fetched from the official source where the model file carries none, written in 4 and 2 bits, the one that drafts as well in the fewest bits kept ([models.md](models.md#drafters)) |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists (prose, code, shell) for the models' tokenizer, and an example that makes and checks one on your own text, in any language ([draft-vocab.md](draft-vocab.md)) |
 | Prompts beside generation | prompts are read in pieces between rounds; each generating request keeps `--generation-floor` tokens/s (20) |
@@ -74,6 +75,8 @@ tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
 | --- | --- |
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
+| Models by name | `--model qwen3.8-27b` or `qwen3.8-flash-next`, `--quant`: the quant recommended for the machine or any of unsloth's, fetched once, checked by sha256, continued after an outage, a stop or a crash ([options.md](options.md#a-model-by-name)) |
+| Setup | `ares setup`: two questions (the model, its quant with what each would be on the machine), the download, the drafter chosen by one load, and a preset file that serves it ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes |
 | The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients |
 | Watchdog | a step that runs longer than 600 s fails its engine; its requests end with the reason |

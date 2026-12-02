@@ -34,6 +34,7 @@ repository and are not needed to build, run or test Ares.
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
+| [`models-by-name.md`](architecture/models-by-name.md) | Models and drafters by name: the source table, the client, the models directory, fetching beside the manager, the recommendation, the drafters written smaller and chosen by measurement |
 | [`api.md`](architecture/api.md) | Request defaults, thinking, conversations that continue from the cache, JSON values, tool calls, the Messages and Responses APIs |
 
 ## Experiments
@@ -110,6 +111,7 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
+| `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |
 
 `git grep ARES_TEST_` lists the others (directories of captures, devices,
@@ -120,7 +122,7 @@ ports, limits).
 | Path | Contents |
 | --- | --- |
 | `crates/core` | Tensor element types, byte units, memory ledgers, the host memory limit |
-| `crates/gguf` | GGUF reader |
+| `crates/gguf` | GGUF reader, and the writer of files too large for memory |
 | `crates/quant` | CPU reference for every quantization type; the K/V formats |
 | `crates/cuda` | CUDA device layer and kernels |
 | `crates/vulkan` | Vulkan device layer and shaders |

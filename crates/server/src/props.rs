@@ -202,6 +202,18 @@ fn body_of(
 async fn unloaded(app: &App, name: &str, router: bool) -> Result<Json, ApiError> {
     let preset = app.models.preset(name).ok_or_else(|| ApiError::not_found(name))?;
     let options = preset.options.load.clone();
+    let looked_at = options.clone();
+    let absent = tokio::task::spawn_blocking(move || crate::names::missing(&looked_at));
+    if let Ok(Some(what)) = absent.await {
+        // A model by name: there is no file to read yet.
+        let vision = options.mmproj.is_some();
+        let slots = slots_of(app, name);
+        let defaults = &preset.options.defaults;
+        let mut body = body_of(&preset.id, defaults, None, vision, slots, router);
+        body.insert("loaded", false.into());
+        body.insert("not_downloaded", format!("{what} is not downloaded yet").into());
+        return Ok(body);
+    }
     let described = tokio::task::spawn_blocking(move || crate::load::read_described(&options))
         .await
         .map_err(|e| ApiError::internal(format!("the description was lost: {e}")))?

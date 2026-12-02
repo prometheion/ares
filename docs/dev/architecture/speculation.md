@@ -315,7 +315,9 @@ last one (the 27B drafts there too since 2026-11-17), whose final hidden states
 it follows; the table on the host is shared by the parts that stage rows from
 it. Its weights come from the model file (`--drafters mtp`) or a file of its
 own (`--drafters FILE`: `qwen35-mtp` for the 27B, the block's tensors under the
-model file's names `blk.<n_layer>.*`; `qwen4exp-mtp` for Flash-Next).
+model file's names `blk.<n_layer>.*`, or unsloth's `MTP/mtp-Qwen3.8-27B-*.gguf` of the
+model's architecture, whose copies of embedding and head are left; `qwen4exp-mtp` for
+Flash-Next).
 
 Measured 2026-11-10 on Qwen3.8-27B (tensor split 0.625 / 0.375, RTX 4070 and
 RTX 3060, at most three drafts, the fork's draft vocabulary of 66 343 tokens,
@@ -412,10 +414,14 @@ model drafts (`DeviceModel::model_drafts`). Two kinds of model drafter exist:
   that reads taps of the model; one pass makes every draft of a window, so a
   draft more costs no device time once the pass runs.
 
-`--drafters` names them comma-separated: `mtp`, or a file name, which the
-server takes as an MTP block or a DFlash drafter by the architecture the file
-names (and refuses otherwise); `--draft-vocab` is the head view of every model
-drafter.
+`--drafters` names them comma-separated: by their kind (`mtp`, `dflash`), or a
+file name, which the server takes as an MTP block or a DFlash drafter by the
+architecture the file names (and refuses otherwise); `--draft-vocab` is the head
+view of every model drafter. A kind is fetched when the model file does not carry
+it, every drafter is written in Q4 and in Q2 at its first load, and which is kept
+is chosen by the drafts that are right ([models-by-name.md](models-by-name.md#the-drafters)).
+`Runtime::measure_drafts` counts them: every window carries so many drafts of one
+drafter, whatever they cost, and no other drafter's.
 
 A window whose drafts a model drafter makes has the model-drafts flag in its
 segment and the drafter's id in word 6. The conductor keeps per drafter a curve

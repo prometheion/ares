@@ -10,7 +10,9 @@ use ares_runtime::expert_store::StoreConfig;
 use super::super::feed::Layout;
 use super::super::options::ModelOptions;
 use super::super::part::{Frame, Options, PartShape};
-use super::super::placement::{Chosen, PartPlan, Placement, choose};
+use super::super::placement::{
+    Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
+};
 use super::OpenError;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
@@ -27,14 +29,19 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 /// a row for Flash-Next; `opts` supplies the other choices of the part, whose `max_rows` is
 /// ignored.
 pub fn step_rows(gguf: &Gguf, devices: &[Device], opts: &Options) -> Result<u32, OpenError> {
-    let config = Config::from_gguf(gguf)?;
-    let room = devices.iter().map(|d| d.info().total_memory / 32).min().unwrap_or(0);
+    let total: Vec<u64> = devices.iter().map(|d| d.info().total_memory).collect();
+    step_rows_for(&Config::from_gguf(gguf)?, &total, opts)
+}
+
+/// [`step_rows`] on devices that are not open: `total` is the memory each has.
+pub fn step_rows_for(config: &Config, total: &[u64], opts: &Options) -> Result<u32, OpenError> {
+    let room = total.iter().map(|bytes| bytes / 32).min().unwrap_or(0);
     let mut rows = WIDE_ROWS;
     while rows > MAX_BATCH {
         let opts = Options { max_rows: rows, ..opts.clone() };
         // The scratch of the part with everything: the widest a part is.
-        let shape = PartShape::whole(&config, 0..config.n_layer, true);
-        let frame = Frame::new(&config, &opts, &shape, 1)?;
+        let shape = PartShape::whole(config, 0..config.n_layer, true);
+        let frame = Frame::new(config, &opts, &shape, 1)?;
         if frame.step_bytes(&opts) <= room {
             break;
         }
@@ -250,15 +257,47 @@ pub fn page_parts(
     opts: &ModelOptions,
     placement: &Placement,
 ) -> Result<Vec<(u64, u64)>, OpenError> {
-    let config = Config::from_gguf(gguf)?;
-    let mut parts = Vec::with_capacity(devices.len());
-    for (index, device) in devices.iter().enumerate() {
-        let PartPlan { role, first, shares, head } = placement.part(&config, index);
+    let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
+    page_parts_for(&Config::from_gguf(gguf)?, &multiprocessors, &opts.part, placement)
+}
+
+/// [`page_parts`] on devices that are not open, of which the multiprocessors
+/// are known.
+pub fn page_parts_for(
+    config: &Config,
+    multiprocessors: &[u32],
+    opts: &Options,
+    placement: &Placement,
+) -> Result<Vec<(u64, u64)>, OpenError> {
+    let mut parts = Vec::with_capacity(multiprocessors.len());
+    for (index, multiprocessors) in multiprocessors.iter().enumerate() {
+        let PartPlan { role, first, shares, head } = placement.part(config, index);
         let shape = PartShape { role, first, shares, head };
-        let frame = Frame::new(&config, &opts.part, &shape, device.info().multiprocessors)?;
-        parts.push(frame.page_parts());
+        parts.push(Frame::new(config, opts, &shape, *multiprocessors)?.page_parts());
     }
     Ok(parts)
+}
+
+/// Where the model of `gguf` would go on devices that are not open, by what
+/// is known of them: their `memory`, whether each of two can write the
+/// other's (`peers`), and which is the faster. A plan by numbers: two devices
+/// that share every layer are given a nominal choice, the faster one the
+/// mixer with half the recurrent heads, where a load measures it.
+pub fn place_for(
+    gguf: &Gguf,
+    config: &Config,
+    opts: &Options,
+    memory: &[DeviceMemory],
+    peers: bool,
+    faster: usize,
+) -> Result<Placement, OpenError> {
+    let weights = Weights::load(gguf, config)?;
+    Ok(if memory.len() == 2 && peers && reads_fused(config, &weights) {
+        let choice = TensorChoice { mixer: faster.min(1), core_share: 0.5, shared_on_mixer: false };
+        Placement::tensor(config, &weights, opts, memory, &choice)?
+    } else {
+        Placement::plan(config, &weights, opts, memory)?
+    })
 }
 
 pub(super) fn place_in(

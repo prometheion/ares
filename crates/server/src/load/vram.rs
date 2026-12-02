@@ -58,6 +58,19 @@ fn cap_of(ordinal: u32) -> Option<u64> {
     CAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|cap| cap.of(ordinal))
 }
 
+/// What a plan may take of the device `info` when nothing of this process is
+/// on it, by what NVML reports and without opening it: under the cap, or
+/// beside the reserve its state asks for now. Without NVML all the driver says
+/// it has.
+pub(crate) fn room_before(info: &ares_cuda::DeviceInfo) -> u64 {
+    let (reserve, seen) = ares_cuda::vram::reserve_of(info.pci, info.total_memory);
+    let free = seen.map_or(info.total_memory, |u| u.free + u.own).min(info.total_memory);
+    match cap_of(info.ordinal) {
+        Some(cap) => free.min(cap),
+        None => free.saturating_sub(reserve.bytes),
+    }
+}
+
 /// Sets what the engine leaves on `device`, its cap or the reserve its state
 /// asks for now, and returns the words of the log for it.
 pub(crate) fn limit(device: &Device) -> Result<String, ares_cuda::Error> {

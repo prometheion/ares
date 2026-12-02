@@ -20,6 +20,7 @@ ares-store = { path = "crates/store" }
 ares-tokenizer = { path = "crates/tokenizer" }
 ares-sampler = { path = "crates/sampler" }
 ares-grammar = { path = "crates/grammar" }
+ares-hub = { path = "crates/hub" }
 
 # The grammar engine behind structured output (MIT): an Earley parser with a
 # lexer built on derivatives, which gives the tokens a grammar allows next. The

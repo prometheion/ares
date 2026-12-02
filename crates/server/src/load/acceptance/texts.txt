@@ -1,0 +1,15 @@
+Schreibe einen zusammenhängenden Text von etwa zwanzig Sätzen darüber, wie sich der Alltag in einer Hafenstadt im Laufe eines Jahres verändert: die Fischer am Morgen, der Markt, die Touristen im Sommer, die Stürme im Herbst und die Stille im Winter. Keine Überschriften und keine Listen.
+---
+Write about twenty sentences of continuous prose that explain to a curious reader how a letter travelled across Europe before the railway: who carried it, how the post stations changed horses, what it cost, and why it could take a week from one capital to the next. Use no headings and no lists.
+---
+Write a Rust module with a ring buffer of a fixed capacity that is generic over its element type: `new`, `push` (which drops the oldest element when it is full), `pop`, `len`, `is_empty`, an iterator from the oldest to the newest element, and unit tests for the wrap-around. Explain nothing, give the code alone.
+---
+You plan a journey with these tools: `search_trains(from, to, date)`, `search_hotels(city, nights)`, `book(id)`. Answer with a JSON array of eight calls in their order, each an object with `tool`, `arguments` and `reason`, for a traveller who goes from Munich to Copenhagen on 14 March, stays three nights in a quiet hotel and comes back by day. JSON alone, indented by two spaces.
+---
+Erkläre Schritt für Schritt, warum die Summe der ersten n ungeraden Zahlen immer eine Quadratzahl ist: erst an drei Beispielen, dann mit einem Bild aus Punkten, dann mit vollständiger Induktion. Sage am Ende in zwei Sätzen, wozu man diese Einsicht brauchen kann.
+---
+A shop sells notebooks in packs of 6 for 4.50 and in packs of 10 for 6.90, and single ones for 0.85. A school needs 157 notebooks. Work out the cheapest way to buy at least that many, check the alternatives that come close, and show the calculation of each.
+---
+Write a Python function `merge_intervals(intervals)` that merges overlapping closed intervals given as pairs of numbers, keeps the input unchanged and returns them sorted; then a second function `free_slots(busy, start, end, minutes)` that uses it to list the free times of a day. Add type hints, docstrings and five assertions that cover the edge cases.
+---
+Answer this email politely, in German and in about 150 words: a customer writes that the coffee grinder she ordered twelve days ago has not arrived, that the tracking page has shown the same place for a week, that it was meant as a birthday present for Saturday, and that she would like either a replacement by then or her money back.
