@@ -1360,6 +1360,9 @@ impl DeviceModel for Towered {
     fn paused(&self) -> bool {
         self.part.paused()
     }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
 }
 
 /// The greedy tokens of the CPU reference after `prompt`, whose rows `inputs.rows` are an

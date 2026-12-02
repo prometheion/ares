@@ -606,7 +606,8 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
     /// step no longer brings, its own devices' and the others', until what is
     /// enqueued on `stream` (this part's) has run. Called on the part's thread
     /// before the waits of the other devices are released. The default does
-    /// nothing.
+    /// nothing; a part that wraps another must pass it on, or a failed step
+    /// leaves the wrapped part's threads waiting (#135).
     fn step_failed(&mut self, _stream: &B::Stream) {}
 }
 
