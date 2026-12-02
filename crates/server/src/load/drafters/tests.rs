@@ -131,6 +131,11 @@ fn a_drafter_by_kind_is_fetched_written_in_both_levels_and_not_fetched_again() {
         assert_eq!((block.layer.moe.gate.ty(), block.layer.moe.down.ty()), (ty, ty));
     }
 
+    // While nothing is chosen, a loader that chooses nothing takes the one Q2 is held against.
+    let unchosen = plan_of(&w.options, Mode::UseKept);
+    assert!(unchosen.open.is_empty());
+    assert_eq!(unchosen.settled, [Drafter::File(files.level(Level::Q4))]);
+
     // A second fetch and a second plan ask for nothing.
     w.fetch().unwrap();
     w.plan();
@@ -397,7 +402,7 @@ fn a_block_that_is_there_is_held_against_itself() {
         // What is kept is what it was: the file of the operator stays in every case.
         files.keep(FILE, "it is better").unwrap();
         for mode in [Mode::Decide, Mode::UseKept] {
-            assert_eq!(plan_of(&options, mode).settled, [drafter.clone()]);
+            assert_eq!(plan_of(&options, mode).settled, std::slice::from_ref(&drafter));
         }
         assert!(source.exists() && !files.has(Level::Q4) && !files.has(Level::Q2));
         fs::remove_dir_all(root.join(DRAFTERS)).unwrap();

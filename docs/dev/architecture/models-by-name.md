@@ -175,12 +175,15 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
   192 tokens each, the most probable token, no prompt cache; until 500 chains are tested or 45 s are over.
   The text does not depend on the drafter, so the candidates are compared on the same texts: those the baseline
   was measured on.
+- A row of a window that the model left (an expert that is on the drive) tests no draft: with Flash-Next and little RAM
+  the second and the third draft are tested by fewer chains, and the number is less sure; the log says how many.
 - Fewer than 100 chains say nothing: the baseline is kept, so that it is not tried at every start. A baseline that
   does not load (too large for the cards), a candidate that does not load, and a stop leave it undecided: the
   model is served with what loaded, and the next load measures.
 
 With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and
-`ares_server::load` (tests, examples) use what was kept and write and measure nothing (`Mode::UseKept`, none).
+`ares_server::load` (tests, examples) use what was kept (of a download that
+nothing was chosen of yet, Q4) and write and measure nothing (`Mode::UseKept`, none).
 
 **When it cannot be had.** No network, a wrong checksum, a source with another file: the model is loaded without
 that drafter, with the reason and the place for the file in the log, and `--window` and `--draft-vocab` are left out
@@ -188,6 +191,11 @@ of that load when nothing drafts. Too little disk is refused with the numbers (t
 for what is written of it). A block that is there and cannot be written smaller (no directory, no room) is used as
 it is. A stop ends the fetch, the writing and the choice, and no load follows; the part of a download stays, and the
 next start goes on from it. What the options ask that no load would do is refused before anything is fetched or
-written (`drafters::check`: the loader's own check, with a drafter that is only promised).
+written (`drafters::check`: the loader's own check, with a drafter that is only promised); what depends on the
+devices, such as one that is not there, is refused by the load behind it.
+
+A trial is the operator's whole load, its store of the prompt cache on SSD included (the questions are asked with
+`cache: false`, so nothing is written to it): the chosen drafter's trial is the load that stays.
 
 Not built: the files are kept for one model file, so another quant of the same model fetches the drafter again.
+What it took is in [experiments/speculation.md](../experiments/speculation.md#the-drafters-in-four-and-two-bits-chosen-at-load-measured-2026-12-01).

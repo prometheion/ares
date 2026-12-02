@@ -468,8 +468,12 @@ fn state(
         let smaller = levels.iter().rev().map(|level| candidate(*level));
         return Ok(State::Open(std::iter::once(baseline).chain(smaller).collect()));
     };
-    if files.has(Level::Q4) && files.has(Level::Q2) && mode == Mode::Decide {
-        return Ok(State::Open(vec![candidate(Level::Q4), candidate(Level::Q2)]));
+    // Q4 is to a download what the drafter as it is is to one that was there.
+    if files.has(Level::Q4) {
+        return Ok(match mode == Mode::Decide && files.has(Level::Q2) {
+            true => State::Open(vec![candidate(Level::Q4), candidate(Level::Q2)]),
+            false => State::Settled(Drafter::File(files.level(Level::Q4))),
+        });
     }
     let place = dir.below(DOWNLOADS).path(&single.source, &single.file);
     Ok(State::Missing(format!(
