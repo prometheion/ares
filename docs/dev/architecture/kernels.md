@@ -1150,17 +1150,19 @@ budget where it is more (`PlanConfig::prompt_budget`, 2026-11-30, issue #15). Of
 the one of the fewest pieces is looked for that costs at most 5 % more than the cheapest, and it is
 taken only if it is clearly cheaper than the cut to beat (`prompt_pieces`): by 5 % with more
 pieces, by 10 % with fewer. The waves are a model, and a cut that is not clearly cheaper in it was
-measured as often slower as faster. A cut of several waves is worth it at the end of a long history
-and for a wide step; a short one's it can slow down by half (blocks of several waves drift apart,
-and probably share less of their cells in the L2 cache). An RTX 3060 with three of the 27B's heads
-takes 2 pieces a tile of a group of 256 rows up to 74 000 cells and 5 (7.0 waves) beyond, the RTX
-4070 with one head 3 up to 4600 cells and 7 beyond (7 at 4096 cells was 13 % slower than 3), and
-one card with all four heads 1 up to 2500, 2 up to 21 000 and 3 beyond in a step of 512 rows, where
-the budget gives 1 (`experiments/kernel-profile.md`, "Lever 5: the pieces of a prompt's tiles").
-The partial states the prompt budget allows cost VRAM (`PlanConfig::state_slots_bound`): for the
-27B at the owner's settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070. Flash-Next
-keeps the decode kernels' budget (`PlanConfig::prompt_waves` is 0): its dense steps end at 2051
-cells, later ones are lists of cells, and the states would cost it expert slots.
+measured as often slower as faster. Never are there fewer pieces than the budget's where the
+longest tile has more than 1.5 times the mean's cells: the few blocks would wait for it. A cut of
+several waves is worth it at the end of a long history and for a wide step; a short one's it can
+slow down by half (blocks of several waves drift apart, and probably share less of their cells in
+the L2 cache). An RTX 3060 with three of the 27B's heads takes 2 pieces a tile of a group of 256
+rows up to 74 000 cells and 5 (7.0 waves) beyond, the RTX 4070 with one head 3 up to 4600 cells and
+7 beyond (7 at 4096 cells was 13 % slower than 3), and one card with all four heads 1 up to 2500, 2
+up to 21 000 and 3 beyond in a step of 512 rows, where the budget gives 1
+(`experiments/kernel-profile.md`, "Lever 5: the pieces of a prompt's tiles"). The partial states
+the prompt budget allows cost VRAM (`PlanConfig::state_slots_bound`): for the 27B at the owner's
+settings 14 MB more on the RTX 3060 and 24 MB more on the RTX 4070. Flash-Next keeps the decode
+kernels' budget (`PlanConfig::prompt_waves` is 0): its dense steps end at 2051 cells, later ones
+are lists of cells, and the states would cost it expert slots.
 The items run piece by piece and KV head, so the blocks that run at once read the same cells and
 the L2 cache serves them all. (Sharing the cells out evenly over one wave instead, blocks reading
 several pieces one after the other, was built and measured: 15 % slower on both cards, because the

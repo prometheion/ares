@@ -778,3 +778,82 @@ are +4 %) and on the RTX 4070 only from 32 832 (+49 and +66 % at 1 088, +1 to +1
 Not done: the Nsight Compute of the kernel, and end-to-end sessions, since the shape is out. A
 window of 9 to 16 rows of the 27B that has the 48 shape twice has the cost the profile names, 3.3
 and 4.8 ms a step at 32 768 cells.
+
+## Lever 5: the pieces of a prompt's tiles (2026-12-01, #15)
+
+The prompt kernel's tiles had pieces for the decode kernels' budget (three blocks per
+multiprocessor over the KV heads); #15 asked for more, to fill the last wave of blocks on the RTX
+3060. **As first built (seven waves wherever the model of the waves has them cheaper) it was wrong:
+it is slower at short histories and narrow steps. The rule was measured anew and leaves main's cut
+only where it wins.**
+
+*The measurement.* One attention layer with every number of pieces a tile forced (RTX 4070 and
+RTX 3060, 6 and 12 query heads per KV head, 1 to 4 heads, steps of 64 to 1 024 rows, 1 024 to
+98 304 cells, `q8`, `q5`, `q4`, `f16`; 453 cases, start loads 0.1 to 1.5). The first rule is slower than
+the budget's cut by more than 0.5 % in 129 of them (mean of all +2.2 %, up to +49 %), because it
+took a piece to cost 64 cells besides its own: 384 to 512 (192 to 256 over `f16`) fit both cards.
+The rule now: 448 (224) cells a piece, the fewest pieces within 5 % of the cheapest cut, taken only
+if the model has them 5 % (more pieces) or 10 % (fewer) cheaper than the budget's cut, and never
+fewer where the step's tiles are unlike (the longest more than 1.5 times the mean). In the 453
+cases: -3.0 % on average, 1 slower by more than 0.5 % (+1.6 %, a step that no model plans).
+An overhead of 384 cells and the 5 % were chosen on the RTX 4070's numbers alone and held on the
+RTX 3060's; the final constants, the two margins and the guard for unlike tiles come from both
+local cards (the guard from the RTX 4070 with one head: one piece a tile was 6 to 10 % slower at 64
+to 192 cells and 512 rows). The RTX 4060 Ti took no part in choosing them.
+
+*The layer, main (192928b8) against the branch* (`attention_bench --long`, the same recipe for both
+builds, 2 or 3 alternating rounds, start loads 0.1 to 1.5 on the local cards and 0.1 to 0.4 on the
+RTX 4060 Ti; percent of the time, negative is faster; "cases" are pairs of formats, a step's rows
+and a history length):
+
+| Card, KV heads of the card | Cases | Fewer pieces: cases, mean (range) | More pieces: cases, mean (range) | Same cut: mean |
+|---|---|---|---|---|
+| RTX 3060, 27B, 3 heads | 154 | 22, -34.7 (-52.4 to -14.3) | 1, -4.8 | 0.0 |
+| RTX 3060, 27B, 4 heads | 2 | | | -0.1 |
+| RTX 3060, Flash-Next, 2 heads | 32 | | | +0.2 |
+| RTX 4070, 27B, 1 head | 101 | 20, -12.7 (-22.3 to -5.7) | | 0.0 |
+| RTX 4070, 27B, 4 heads | 152 | 31, -20.9 (-43.0 to +0.9) | 9, -7.2 (-14.6 to -2.6) | -0.1 |
+| RTX 4070, Flash-Next, 2 heads | 32 | 10, -22.6 (-37.3 to -13.9) | | 0.0 |
+| RTX 4060 Ti, 27B, 1 head | 81 | 20, -18.4 (-30.9 to -7.2) | | 0.0 |
+| RTX 4060 Ti, 27B, 4 heads | 108 | | 7, -9.7 (-14.1 to -2.6) | +0.1 |
+| RTX 4060 Ti, Flash-Next, 2 heads | 12 | | | 0.0 |
+
+One case of the changed cuts is slower: the RTX 4070 with 4 heads at `q4`, 64 rows and 1 024 cells,
++0.9 % (174 to 175 us). The fewest pieces win most at short histories; at 32 768 and 98 304 cells
+the RTX 4070 with all four heads and 512 rows gains 12.3 and 14.6 %, the RTX 3060 with three
+heads and 256 rows 4.8 % at 98 304. At the RTX 4070's 1 head nothing changes there.
+
+The bench at 32 768 and 98 304 cells with Flash-Next's heads is of plans the model never makes: a
+dense step of it ends at 2 051 cells, and lists of cells are not cut by this rule. Its planner
+keeps the decode kernels' budget (`prompt_waves` 0); the larger one's partial states would have
+cost 22 MiB and 48 expert slots on the RTX 4070.
+
+*End to end, the 27B* at the owner's settings (RTX 4070 + RTX 3060, `q5`, two rounds each in turn,
+start loads 1.4 to 1.5; tokens per second of the prompt; the branch's rule without the guard, which
+does not touch these steps):
+
+| Prompt | Main | Branch |
+|---|---|---|
+| 8 063 tokens | 1 189, 1 188 | 1 190, 1 187 |
+| 32 137 | 1 015, 1 015 | 1 016, 1 014 |
+| 96 319 | 718.8, 719.2 | 723.9, 722.6 |
+
+Step scratch and small buffers: 439.2 to 461.9 MiB (RTX 4070) and 388.8 to 402.6 MiB (RTX 3060).
+Loading takes 8.8 s and stopping 0.30 to 0.31 s on both sides (file cached, 4 runs each).
+*End to end, Flash-Next* on both cards (`qwen4exp_run --ram-gib 8`, steps of 512 rows, main and
+the branch in turn, start loads below 1.5; seconds, median and range):
+
+| Prompt, pass | Runs a side | Main | Branch |
+|---|---|---|---|
+| 8 192 tokens, first | 8 | 49.9 (44.4 to 95.8) | 49.9 (44.4 to 97.4) |
+| 8 192 tokens, second | 8 | 14.6 (14.1 to 14.9) | 14.7 (14.2 to 16.8) |
+| 2 048 tokens, first | 24 | 26.5 (25.5 to 80.9) | 26.5 (25.3 to 31.5) |
+| 2 048 tokens, second | 24 | 3.58 (3.54 to 3.78) | 3.59 (3.53 to 3.84) |
+
+Loading takes 9.8 to 18.3 s on main and 9.0 to 11.1 s on the branch, stopping 0.16 to 0.88 s (3
+runs each). What scatters these runs is the expert store, on both sides: a first pass at about
+twice the time (main 3 of 32 runs, the branch 1), and the split of a step's outside experts
+between the CPU and the upload settles on one of two (about 780 or 880 on the CPU in the first
+pass of 2 048 tokens: main 8 of 24 runs at 880, the branch 5, the same time either way) or, in a
+second pass, on one of the two alone (main 1 of 32 runs, the branch 2). Why the store settles as
+it does is not this branch's and is open.
