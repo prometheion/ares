@@ -415,9 +415,16 @@ async fn the_model_is_named_or_is_the_one_served() {
         assert_eq!(engine.decided()[0].model, "only");
     }
 
-    // Two models and none named: Flide's 404, which lists what is served.
-    let engine = MockEngine::with_models(two, refuses(), decides());
+    // Two models and none named: the one rule of every route (issue 132), in this route's shape:
+    // a 422 that lists what is served. `jev-latest` names none of them: Flide's 404.
+    let engine = MockEngine::with_models(two.clone(), refuses(), decides());
     let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &unnamed).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    let detail = value["detail"][0]["msg"].as_str().unwrap();
+    assert!(detail.contains("mock, mock-2"), "{detail}");
+    assert!(engine.decided().is_empty());
+    let default = decision_body(json!({"model": "jev-latest"}));
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &default).await).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
     let detail = value["detail"].as_str().unwrap();
     assert!(

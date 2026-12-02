@@ -506,8 +506,6 @@ async fn bad_requests_are_refused_before_the_engine_sees_them() {
         (CHAT, "{not json".into(), None, "not valid JSON"),
         (CHAT, String::new(), None, "not valid JSON"),
         (CHAT, "[1, 2]".into(), None, "must be a JSON object"),
-        (CHAT, r#"{"messages": [{"role": "user", "content": "x"}]}"#.into(), Some("model"), "model is required"),
-        (CHAT, r#"{"model": "", "messages": [{"role": "user", "content": "x"}]}"#.into(), Some("model"), "model is required"),
         (CHAT, r#"{"model": 5, "messages": []}"#.into(), Some("model"), "model must be a string"),
         (CHAT, r#"{"model": "mock"}"#.into(), Some("messages"), "messages is required"),
         (CHAT, r#"{"model": "mock", "messages": "hi"}"#.into(), Some("messages"), "must be an array"),

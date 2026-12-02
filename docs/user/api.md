@@ -30,12 +30,25 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `GET` | `/models/sse` | Server-Sent Events: the state of every model, then every change (`{"model", "event": "model_status", "data": {"status", "reason"}}`) |
 | `POST` | `/v1/systemone` | decisions (Jev mode): questions about a state answered by choosing among options, see [Decisions](#decisions) |
 
-Every generating request names its `model`: an id or an alias. An unknown model
-is a 404 `model_not_found` that lists the ids. A model that is not loaded is
-loaded, and the request waits; with a preset file the model idle the longest
-makes room, and a model that serves requests is never unloaded under them.
-`/props`, `/metrics`, `/tokenize` and `/detokenize` may leave the model out when
-the server has one.
+Every request that needs a model names it in `model`: an id or an alias. One rule
+holds on every route (chat, completions, Responses, Messages, `count_tokens` and
+`input_tokens`, decisions, `/tokenize`, `/detokenize`, and `/props`, `/slots` and `/metrics`
+with `?model=<id>`):
+
+- **One model served** (a preset file with one model is one): a request without `model`, or
+  with an empty one, is that model. Clients that never send a name, such as the llama.cpp web
+  UI against a single model, work as they are.
+- **Several models served:** a request without a name is a 400 (`invalid_request`, param
+  `model`) that lists the ids to choose from (the decisions route answers in its own error
+  shape, a 422 with `detail`).
+- **A name no model has** is a 404 `model_not_found` that lists the ids.
+
+A model that is not loaded is loaded, and the request waits; with a preset file the model idle
+the longest makes room, and a model that serves requests is never unloaded under them.
+`/tokenize` and `/detokenize` without a name use the one model if it is loaded (503
+`model_not_loaded` if not); with a name they load it. A path the server does not have is a 404
+`not_found`, written to the log at debug level only (the stored-response routes under `/v1/responses/{id}`
+refuse with the same code and are logged as refusals, a warning).
 
 | Status | When |
 | --- | --- |
@@ -44,7 +57,7 @@ the server has one.
 | 403 | a `Host` or a web page's `Origin` the server does not answer to (see [Keys and access](#keys-and-access)) |
 | 404 / 405 | an unknown route or model / a wrong method |
 | 408 / 413 | the body did not arrive within `--timeout` / the body is larger than 64 MiB |
-| 503 | `overloaded` with `Retry-After: 1` (the `--queue` is full), `model_load_failed`, `model_not_loaded` (`/tokenize` and `/detokenize` without a `model`), the server is stopping, `restarting` with `Retry-After: 10` (an engine was stuck in a step and the server restarts in place, `--watchdog`) |
+| 503 | `overloaded` with `Retry-After: 1` (the `--queue` is full), `model_load_failed`, `model_not_loaded` (`/tokenize` and `/detokenize` without a `model`, when the model is not loaded), the server is stopping, `restarting` with `Retry-After: 10` (an engine was stuck in a step and the server restarts in place, `--watchdog`) |
 | 507 | `insufficient_memory` with `Retry-After: 1`: the RAM limit (`--ram`) had no room for the request's state beyond VRAM while it ran, with the prompt cache given up; the request ended (in a stream, as an error event), the model serves on |
 
 Errors have OpenAI's shape `{"error": {"message", "type", "param", "code"}}`,
@@ -118,7 +131,7 @@ limit, and its response the header `x-ares-max-tokens-limit` with it.
 
 | Field | Notes |
 | --- | --- |
-| `model`, `max_tokens` | both required (`max_tokens` not on `count_tokens`); `max_tokens` at least 1 |
+| `model`, `max_tokens` | `max_tokens` is required (not on `count_tokens`) and at least 1; `model` as on every route (above) |
 | `temperature`, `top_p`, `top_k`, `stream` | as on the chat route; other sampling fields are refused |
 | `system` | a string or text blocks |
 | `messages` | `user`, `assistant` and `system` turns, a string or blocks. User: `text`, `image`, `tool_result` (text and images; `is_error` puts `Error: ` before the text). Assistant: `text`, `thinking`, `redacted_thinking` (kept out of the prompt), `tool_use`. A later `system` turn becomes a user turn for templates that take the system message first only. A last assistant turn is a prefill, which the reply continues |
@@ -330,7 +343,7 @@ Flide works unchanged.
 | Field | Meaning |
 | --- | --- |
 | `state` | what the questions are about: text, or any JSON (written into the prompt as Python's `json.dumps` writes it); null when left out |
-| `model` | the model's id or an alias; `jev-latest` or none: the one model the server serves |
+| `model` | the model's id or an alias; `jev-latest` or none: the one model the server serves (with several, none is a 422 that lists the ids, and `jev-latest` a 404) |
 | `questions` | a map of question id to `{"type", "instructions", "criteria"}`: `choice` with `criteria` a map of option to description (1 to 256 options), `score` with a list of levels (1 to 256), `noul` with `{"true", "false"}` descriptions (optional); `instructions` (any JSON) optional |
 | `requests` | instead of `state` and `questions`: a list of up to 1024 such requests, answered together; one that fails fails them all |
 
@@ -418,6 +431,15 @@ model list. Ares does not serve the page. Run it apart from the server, for inst
 `--cors-origins <the page's address>` (and `--api-key` when the network is not yours). Every route the
 page calls, and what Ares answers, is in
 [`docs/dev/studies/llama-webui-routes.md`](../dev/studies/llama-webui-routes.md).
+
+- **Same origin.** `llama-chat --server` sends its chat, stream and slots calls to the origin that
+  served the page, and its own static server answers them with a 405 (it is not Ares). Put a
+  same-origin reverse proxy in front: it serves the page's files, passes `/v1/`, `/props`,
+  `/slots`, `/tools` and `/models` to Ares, and you open the page at the proxy's address (no
+  `--cors-origins` is needed then).
+- **No `model`.** With one model served the page sends no `model` (its `/props` says role
+  `model`), and Ares takes it for that one model; with several models it sends the name it
+  picked from the list.
 
 - **The stream that goes on.** A streamed `/v1/chat/completions` whose request has the header
   `X-Conversation-Id: <id>` is kept going when its connection ends (a page that is reloaded or closed), also

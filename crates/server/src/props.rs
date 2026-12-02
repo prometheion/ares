@@ -280,7 +280,11 @@ async fn chat_prompt(
     app: &App,
     mut members: Vec<(String, Json)>,
 ) -> Result<(Lease, Prompt, String), ApiError> {
-    if !members.iter().any(|(key, _)| key == "model") {
+    // A name that is missing, null or empty is no name: the model that is loaded (503 if none),
+    // as `named` takes it for the other forms.
+    let unnamed = Fields(&members).string("model")?.is_none_or(str::is_empty);
+    if unnamed {
+        members.retain(|(key, _)| key != "model");
         let (_, id) = loaded(app, None).await?;
         members.push(("model".to_owned(), Json::String(id)));
     }
@@ -354,7 +358,7 @@ async fn try_detokenize(app: App, request: Request) -> Result<Response, ApiError
 /// The model of a body's `model`, or the only one of the server: loaded if it
 /// is not, as for a request that generates.
 async fn named(app: &App, fields: &Fields<'_>) -> Result<(Lease, String), ApiError> {
-    match fields.string("model")? {
+    match fields.string("model")?.filter(|name| !name.is_empty()) {
         Some(name) => {
             let mut model = name.to_owned();
             let lease = crate::routes::model_of(app, &mut model).await?;
