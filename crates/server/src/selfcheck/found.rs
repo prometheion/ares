@@ -1,7 +1,7 @@
 //! The models of the self-check: found in the directories and files the user
 //! names and in the models directory, below them too, told apart by what their
 //! GGUF metadata says, not by their names. The 0.8B the correctness run needs is
-//! fetched into the models directory when none is found ([`small`]).
+//! fetched into the models directory when none is found (`small`).
 //!
 //! The check knows three models (the small Qwen3.5 0.8B, Qwen3.8 27B and
 //! Qwen3.8 Flash-Next) and Flash-Next's MTP block in a file of its own. Of
@@ -141,7 +141,7 @@ fn later_part(name: &str) -> bool {
 }
 
 /// Looks at every `.gguf` in `places`: files, and directories with what is
-/// below them ([`DEPTH`] levels; hidden directories are passed over, and each
+/// below them (four levels; hidden directories are passed over, and each
 /// directory is searched once, however it is reached).
 pub fn search(places: &[PathBuf]) -> Found {
     let mut found = Found::default();

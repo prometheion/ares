@@ -44,7 +44,7 @@ pub fn run(
         terminal.write(&format!("Ares runs no model here: {why}\n"));
         return Err(Ended::Machine);
     }
-    if survey.models.iter().all(|offer| offer.recommendation.quants.is_empty()) {
+    if !survey.models.iter().any(runs_here) {
         for offer in &survey.models {
             let title = offer.named.title;
             terminal.write(&format!("{title} does not run here: {}\n", offer.recommendation.why));
@@ -179,15 +179,18 @@ fn choose<'a>(
         let at = number(terminal, "Model", entries.len(), Some(0))?;
         match &entries[at] {
             Entry::Begun(offer, quant, _) => return Ok((*offer, *quant)),
-            Entry::Model(offer) if offer.recommendation.quants.is_empty() => {
-                terminal.write(&format!(
-                    "{} does not run here: {}. Choose another.\n",
-                    offer.named.title, offer.recommendation.why
-                ))
-            }
+            Entry::Model(offer) if !runs_here(offer) => terminal.write(&format!(
+                "{} does not run here: {}. Choose another.\n",
+                offer.named.title, offer.recommendation.why
+            )),
             Entry::Model(offer) => return Ok((offer, quant(terminal, offer)?)),
         }
     }
+}
+
+/// Whether a quant of the model runs here, by the plan.
+fn runs_here(offer: &Offer) -> bool {
+    offer.recommendation.quants.iter().any(|view| runs(view).is_ok())
 }
 
 /// What a model is, in a few words.
@@ -205,8 +208,13 @@ fn quant(terminal: &mut dyn Terminal, offer: &Offer) -> Result<&'static Quant, E
     let views = &offer.recommendation.quants;
     let recommended = offer.recommendation.quant;
     let width = views.iter().map(|view| view.quant.len()).max().unwrap_or(0);
-    let mut text =
-        format!("\nWhich quant of {}?{:pad$}download   here\n", named.title, "", pad = 4);
+    // The heads stand over the column of the sizes and the one of what each would be here.
+    let mut text = format!(
+        "\nWhich quant of {}?\n{:>pad$}   here\n",
+        named.title,
+        "download",
+        pad = 2 + 2 + 2 + width + 2 + 10
+    );
     for (at, view) in views.iter().enumerate() {
         let size = match offer.here.contains(&view.quant) {
             true => "here".to_owned(),
