@@ -21,7 +21,7 @@
 //!   `$CUDA_HOME/bin/nvcc`, `nvcc` on `PATH`, `/opt/cuda/bin/nvcc`,
 //!   `/usr/local/cuda/bin/nvcc`).
 //! - `ARES_CUDA_ARCHS`: comma-separated compute capabilities to build
-//!   machine code for, for example `86,89,120` (default: `TESTED`). A
+//!   machine code for, for example `89` (default: `TESTED`). A
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
 //!   does not list, or one below Ampere (`AMPERE`), is an error.
@@ -37,11 +37,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The compute capabilities the engine was run and tuned on, and the default
-/// build: 86 is Ampere (RTX 30), 89 is Ada (RTX 40). Machine code runs only on
+/// build: 86 is Ampere (RTX 30), 89 is Ada (RTX 40), 120 is Blackwell (RTX 50,
+/// tested on an RTX 5060 Ti). Machine code runs only on
 /// the class it was built for here: the crate refuses a device whose compute
 /// capability is not one of the built classes exactly, so 8.7 (Jetson Orin),
 /// which could run 8.6 code, is refused too.
-const TESTED: &[u32] = &[86, 89];
+const TESTED: &[u32] = &[86, 89, 120];
 
 /// The lowest compute capability the kernels compile for: the tensor-core
 /// kernels use the integer and f16 `mma` shapes, `cp.async` and `ldmatrix` of

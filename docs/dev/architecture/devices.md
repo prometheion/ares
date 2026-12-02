@@ -7,11 +7,11 @@ machine code for the GPU classes the engine was tested and tuned on and for
 nothing else.
 
 **GPU classes.** CUDA runs only on tested classes (the owner, 2026-11-23):
-today Ampere (8.6, RTX 30) and Ada (8.9, RTX 40); Blackwell (12.0, RTX 50)
-joins after the RTX 5060 Ti's tests. Every other GPU is to run through the
+Ampere (8.6, RTX 30), Ada (8.9, RTX 40) and Blackwell (12.0, RTX 50; tested on
+an RTX 5060 Ti since 2026-12-02, #25). Every other GPU is to run through the
 Vulkan backend. A build has machine code for its classes only and no PTX, so
 no other GPU compiles the kernels on its first load and runs code nobody ran.
-`ARES_CUDA_ARCHS` (for example `86,89,120`) builds other classes on purpose:
+`ARES_CUDA_ARCHS` (for example `89`, or `80`) builds other classes on purpose:
 each named class is built, the build warns about every untested one, and a
 class below 8.0 (the kernels use the `mma` shapes, `cp.async` and `ldmatrix`
 of Ampere) or one the toolkit does not list is a build error. The classes a

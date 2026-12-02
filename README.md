@@ -36,7 +36,7 @@ There is no release. What runs on `main`:
 | | |
 | --- | --- |
 | Models | Qwen3.8 27B (`qwen35`, dense) and Qwen3.8 Flash-Next (`qwen4exp`, a mixture of experts whose experts live in VRAM, RAM and on the SSD), as GGUF files in any of the 28 GGUF weight types; images through the model's projector ([models](docs/user/models.md)) |
-| GPUs | CUDA on NVIDIA Ampere (8.6, RTX 30) and Ada (8.9, RTX 40), one card or two; other GPUs are refused and are meant to run through the Vulkan backend later ([hardware](docs/user/hardware.md)) |
+| GPUs | CUDA on NVIDIA Ampere (8.6, RTX 30), Ada (8.9, RTX 40) and Blackwell (12.0, RTX 50), one card or two (a Blackwell card alone so far); other GPUs are refused and are meant to run through the Vulkan backend later ([hardware](docs/user/hardware.md)) |
 | System | Linux only |
 | APIs | OpenAI chat, completions and Responses; Anthropic Messages, so Claude Code works against Ares; Prometheus metrics ([API](docs/user/api.md)) |
 

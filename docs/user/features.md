@@ -1,7 +1,7 @@
 # Features
 
 What Ares does today on `main`, one line each. Everything here runs on CUDA and was
-tested on an RTX 4070 with an RTX 3060 and on an RTX 4060 Ti (see
+tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti (see
 [hardware.md](hardware.md)). The long form of this list, as of 2026-11-23, is
 [`../dev/features-in-detail.md`](../dev/features-in-detail.md); what is missing is in
 [`../OPEN.md`](../OPEN.md).

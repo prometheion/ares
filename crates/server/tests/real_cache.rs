@@ -12,7 +12,8 @@
 //! stores are made in (default: the tests' directory under the build's). The
 //! test over two devices needs `ARES_TEST_QWEN38_27B_IQ2` (Qwen3.8-27B
 //! IQ2_XXS), which it splits over devices 0 and 1 with K and V in `q5`, the
-//! formats that keep new pages in another form than old ones. The test of
+//! formats that keep new pages in another form than old ones; with one device
+//! it skips. The test of
 //! Qwen3.8-Flash-Next needs `ARES_TEST_FLASH_NEXT` (the first of its two
 //! files) and both devices.
 //!
@@ -230,6 +231,10 @@ fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
     else {
         return;
     };
+    if ares_cuda::devices().map_or(0, |devices| devices.len()) < 2 {
+        eprintln!("skipped: needs two devices");
+        return;
+    }
     let flags = [
         "--devices",
         "0,1",
