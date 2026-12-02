@@ -16,8 +16,9 @@ that made 12.0 a tested class (GitHub issue #25; the classes: "GPU classes" in
 ## The GPU suite on sm_120
 
 Every test binary that opens a GPU or reads a real model (62 runs of `cargo test`, `--test-threads=1`,
-`ARES_TEST_CUDA=1`, `ARES_TEST_DEVICES=0`), with the 0.8B, the 27B UD-IQ2_XXS and UD-Q4_K_S,
-Flash-Next Swift IQ2_XS with its MTP block, the 0.8B's captures and the 27B's: every kernel test of
+`ARES_TEST_CUDA=1`, `ARES_TEST_DEVICES=0`), with the 0.8B, the 27B UD-IQ2_XXS (and UD-Q4_K_S,
+whose tests want two cards and skipped), Flash-Next Swift IQ2_XS with its MTP block, the 0.8B's
+captures and the 27B's: every kernel test of
 `ares-cuda` (attention, the many-row and decode expert kernels, layouts, prefill, the Q4 paths,
 the sampler, the image tower, the merges) and every device test of `ares-model`, `ares-runtime`
 and `ares-server` passed, with three exceptions, none of them the class:
@@ -27,12 +28,22 @@ and `ares-server` passed, with three exceptions, none of them the class:
 - Four server tests that opened device 1 on a one-card machine instead of skipping (the prompt
   cache's split over two devices, three of `real_sampling` and one of `real_tools` with the 27B
   Q4_K_S): fixed in the tests, they skip now.
-- `qwen35_mtp_device` before the 27B's captures were copied over; run again below.
+- `qwen35_mtp_device` before the 27B's captures were copied over: it passed once they were.
+
+A second pass on the same day: the kernel tests of `ares-cuda` again with their output shown
+(nothing skipped but the tests of two devices, and the expert kernels on real tensors, which want
+a file with experts); `experts_on_real_tensors` of both expert-kernel binaries on Flash-Next
+UD-Q4_K_XL (q4_K / q5_1 and q5_K / q8_0, 1, 5 and 12 rows, output within 1.2e-3 rms of the CPU)
+and Swift IQ2_XS: passed; the image tower of both projectors (Unsloth's `mmproj-F16` of the 27B,
+`mmproj-BF16` of Flash-Next) against the exact CPU reference, `qwen3vl_device`: passed, the
+closest image at 78 % (27B) and 39 % (Flash-Next) of its tolerance; `qwen3vl_real`: the 27B's
+projector against llama.cpp's rows fails as on the other cards (#139, the CPU reference, not
+the device), Flash-Next's passes. The four server tests from the tree with their fix: they skip
+on one card and the rest of their binaries pass.
 
 What one card cannot run was skipped and is owed: the 27B's tests on two cards, the second
 device's role and the placements across Ada and Blackwell (once the 4060 Ti joins through the
-splitter), the DFlash and DSpark drafters (no files there), and the image tower against
-llama.cpp's rows.
+splitter), and the DFlash and DSpark drafters (no files there).
 
 No kernel needed a change: every built shape fits sm_120's limits (99 KiB of shared memory a
 block, 64k registers, 1536 threads a multiprocessor, as on Ada), the inline PTX (`mma.sync` of
@@ -60,6 +71,31 @@ From the log of a load of each model (`ares --model <file>`), 2026-12-02.
   85.9 at 16, 163.1 at 128, 498.6 at 512; Flash-Next UD-Q4_K_XL (`--ram 40G`, most experts
   outside VRAM) 23.0 at 1 and about 200 at 2 (the misses of a second row; the 4060 Ti measured
   28.0 and 171), 1138-1197 at 512.
+
+## The prefill path per weight type (2026-12-02)
+
+`prefill_bench` (the FFN of the 27B, 17408 x 5120, 10 launches over copies larger than L2) on the
+final tree, quiet machine (load 1.2-1.4), twice; the two runs agree within 1 %. f16 products into
+f32 run at half rate here, so the f32-sum path (`f16`) is never the fastest: at 1024 rows it
+gives 37-42 TOPS for every type. The path the load measures (`*`) against the other, TOPS at
+256 / 1024 rows:
+
+| Type | Chosen (probe ms: int8 / f16 / f16 sums) | int8 | f16 with f16 sums |
+| --- | --- | --- | --- |
+| q4_K | f16 sums (1.35 / 1.80 / 1.21) | 54.5 / 56.2 | 60.3 / 63.3 |
+| q5_K | f16 sums (1.46 / 1.83 / 1.30) | 51.2 / 52.9 | 55.1 / 58.6 |
+| q6_K | f16 sums (1.29 / 1.56 / 1.24) | 41.8 / 43.4 | 43.7 / 45.9 |
+| q3_K | f16 sums (1.54 / 1.98 / 1.58: within 5 % of int8, the more exact path) | 46.1 / 48.2 | 44.4 / 46.2 |
+| iq2_s | f16 sums (1.70 / 1.89 / 1.32) | 43.3 / 44.8 | 57.5 / 59.4 |
+| iq2_xs | f16 sums (1.57 / 1.89 / 1.26) | 45.7 / 47.5 | 57.0 / 59.4 |
+| q8_0 | int8 (1.00 / 1.47 / 1.11) | 54.8 / 60.7 | 49.3 / 53.9 |
+
+The other types of the first run (which timed int8 and the f32-sum path): int8 for iq4_xs
+(67-69 TOPS at 256 / 1024 rows), iq4_nl (61-67), iq3_s and iq3_xxs (59-63); f16 sums for the
+types without an int8 kernel (q2_K, q4_0, q4_1, q5_0, q5_1, iq2_xxs, iq1_s, iq1_m, q2_0, tq1_0,
+tq2_0, mxfp4, nvfp4, q1_0, bf16, f16), where the probe takes 22-36 % less time with it than with f32 sums; f32 sums
+for f32 (0.628 against 0.614 ms, within 5 %). The choice is the faster path everywhere but q3_K,
+where it is the more exact one 4 % behind, by the rule (`AS_FAST_WITHIN`).
 
 ## `ares --self-check quick` (2026-12-02)
 
@@ -92,3 +128,14 @@ Flash-Next's file is larger than RAM here: 1488-1824 expert slots in VRAM (6-7 %
 RAM tier (53 %), 9 600-10 000 experts (29-30 GiB) read from the drive when a step picks them; its
 decode moves with how many of a reply's experts are outside VRAM, and its prompt of 2k is bound
 by reading them.
+
+## The default build on the card (2026-12-02)
+
+The tree with 12.0 in `TESTED` (449bdc20), built there without `ARES_CUDA_ARCHS` (machine code
+for 8.6, 8.9 and 12.0; the release build took 304 s with four jobs), ran `ares --self-check
+quick` again: passed in 233 s, the report names the build's classes "8.6, 8.9, 12.0", kernels
+21/21, correctness 24/24. Its numbers match the first run's for the 0.8B and the 27B (43.4
+tokens/s, 976 / 962 prompt); Flash-Next's decode came out at 7.0 (6.1 with drafts) against 12.5
+before, from the same file and `--ram`: one run each, not an A/B, and its decode moves with how
+many of a reply's experts are outside VRAM. On the local RTX 4070 and RTX 3060 the default build passed
+`ares-cuda`'s `gpu`, `attention`, `layers` and `prefill` tests.
