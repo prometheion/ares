@@ -1277,15 +1277,15 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
     }
 }
 
-/// The bound of the test that compares the rows of prompt steps of every pair of formats with
-/// the reference (relative to the largest output element of a row and head): there the
-/// tensor-core kernels' error, from their f16 operands, has a tail up to 9e-3 (2026-11-30; on
-/// windows of every pair it reached 1.49e-2 at a head size of 256 and 1.2e-2 at 128, the same
-/// bits on both cards), where the tests of 16 rows a case stay below 8e-3. That the tail is the
-/// data's and not the cut's rests on the same data under two cuts: they are within [`CUT_BOUND`]
-/// of each other and have the same error. This bound does not catch a missing or doubled cell:
-/// one cell of a few thousand moves a row by far less.
-const EVERY_ROW_BOUND: f64 = 1.5e-2;
+/// The bound of the test that compares prompt steps of every pair of formats with the reference
+/// (`a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair`, every 16th row and
+/// the last, relative to the largest output element of a row and head): there the tensor-core
+/// kernels' error, from their f16 operands, reaches 8.96e-3 under either cut (2026-12-01, the
+/// RTX 4070, RTX 3060 and RTX 4060 Ti), where the tests of 16 rows a case stay below 8e-3. That
+/// the error is the data's and not the cut's rests on the same data under two cuts: they are
+/// within [`CUT_BOUND`] of each other and have the same error. This bound does not catch a
+/// missing or doubled cell: one cell of a few thousand moves a row by far less.
+const PROMPT_STEP_BOUND: f64 = 1.2e-2;
 
 /// The most two cuts of the same prompt step into pieces may differ (relative to the largest
 /// output element of a row and head of the one): the pieces round their probabilities to f16
@@ -1422,7 +1422,7 @@ fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
                     let err = window_error(&geo, &seq, &q, &gate, &got, hist, rows, 16);
                     let err_one = window_error(&geo, &seq, &q, &gate, &one_got, hist, rows, 16);
                     let apart = cut_difference(&geo, &got, &one_got, rows);
-                    if err.max_rel >= EVERY_ROW_BOUND || apart >= CUT_BOUND {
+                    if err.max_rel.max(err_one.max_rel) >= PROMPT_STEP_BOUND || apart >= CUT_BOUND {
                         bad.push(format!(
                             "{k}/{v} d {d}: {:.2e} (one piece {:.2e}), the cuts {apart:.2e} apart",
                             err.max_rel, err_one.max_rel

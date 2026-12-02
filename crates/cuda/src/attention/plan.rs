@@ -1367,6 +1367,54 @@ mod tests {
         assert_eq!(prompt_pieces(wide(511), 3, 3, PIECE_OVERHEAD_CELLS), 2);
     }
 
+    /// The planner gives `prompt_pieces` the longest of a step's tiles: on 46 multiprocessors
+    /// with one KV head, the 24 tiles of the prompt kernel of 512 rows after a short history read
+    /// 149 to 632 cells at 128, the longest more than 1.5 times the mean, so they keep the budget's
+    /// 3 pieces (a tile as many as its entries allow), where the cost alone takes 1 (measured 6 to
+    /// 10 % slower on the RTX 4070).
+    #[test]
+    fn a_wide_step_after_a_short_history_keeps_the_pieces_of_the_budget() {
+        for format in [CacheFormat::Q5, CacheFormat::Q8] {
+            for hist in [64u32, 128, 192] {
+                let geo = CacheGeometry {
+                    k: format,
+                    v: format,
+                    kv_heads: 1,
+                    first_kv_head: 0,
+                    ..geometry()
+                };
+                let rows = 512;
+                // a history this short is all exact (the newest 256 cells are)
+                let entries: Vec<u32> = (0..(hist + rows).div_ceil(ENTRY_CELLS)).collect();
+                let mut planner = Planner::new(geo, PlanConfig::for_multiprocessors(46), rows);
+                planner.dense(0, &entries, 0, rows, hist);
+                let plan = planner.finish();
+                let want_rows: Vec<Want> = (0..rows).map(|i| window(0, hist + i)).collect();
+                check(&plan, &geo, &entries, &want_rows);
+                // pieces and cells of each tile of the prompt kernel
+                let mut tiles = std::collections::BTreeMap::<u32, (u32, u32)>::new();
+                for (shape, range) in &plan.groups {
+                    let items = plan.items[range.clone()].iter();
+                    for item in items.filter(|i| i.kv_head == 0) {
+                        if *shape == AttnShape::Prompt128 {
+                            let tile = tiles.entry(item.row0).or_default();
+                            tile.0 += 1;
+                            tile.1 += item.total;
+                        }
+                    }
+                }
+                assert_eq!(tiles.len(), 24, "{format:?} at {hist} cells");
+                for (pieces, cells) in tiles.values() {
+                    assert_eq!(
+                        *pieces,
+                        cells.div_ceil(ENTRY_CELLS).min(3),
+                        "{format:?} at {hist} cells: {tiles:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_window_names_the_tile_it_reads_from_another_entry() {
         let geo = CacheGeometry { k: CacheFormat::Q4, v: CacheFormat::Q4, ..geometry() };
