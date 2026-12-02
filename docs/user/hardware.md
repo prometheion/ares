@@ -70,6 +70,16 @@ buffers. A cap replaces the reserve on its device: what is left is the
 operator's choice. Without NVML (`libnvidia-ml.so.1`, which comes with the
 driver) a cap is refused and only DRM tells of a display.
 
+On Vulkan the log says where the memory went: the device's memory heaps and
+types when it opens, and after the load what its driver counts per heap and,
+on Linux, what the kernel counts per region of the card (`vram`, `gtt` on AMD).
+A driver may put memory the engine allocated for the card in system memory
+(RADV does when the card has no room at that instant), where every step reads
+it over the bus and decode is many times slower; the log warns of it by name
+("lives elsewhere"). `RUST_LOG=info,ares_server::load::placement=debug` adds a
+line for every large allocation: its size, memory type, heap and where the
+kernel put it.
+
 ## Peer access between cards
 
 At load the log names every link between two devices: `peer access` or `no
