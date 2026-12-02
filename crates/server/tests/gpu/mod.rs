@@ -63,9 +63,14 @@ pub fn small() -> Option<PathBuf> {
 }
 
 /// The 27B in Q4_K_S with its MTP block (`ARES_TEST_QWEN38_27B`), which needs
-/// both cards.
+/// both cards: `None` (the test skips) on a machine with one.
 pub fn large() -> Option<PathBuf> {
-    model_file("ARES_TEST_QWEN38_27B", "the 27B Q4_K_S file (two GPUs)")
+    let path = model_file("ARES_TEST_QWEN38_27B", "the 27B Q4_K_S file (two GPUs)")?;
+    if ares_cuda::devices().map_or(0, |devices| devices.len()) < 2 {
+        eprintln!("skipped: the 27B Q4_K_S file needs two devices");
+        return None;
+    }
+    Some(path)
 }
 
 /// The 0.8B on the test device as the suites run it: exact products (see the
