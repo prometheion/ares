@@ -96,6 +96,7 @@ mod layers;
 mod memory;
 mod mesh;
 mod module;
+mod placement;
 mod prefill;
 mod report;
 mod sampler;
@@ -128,6 +129,10 @@ pub use layers::{
 pub use memory::{DeviceBuffer, DevicePtr, HostPages, ShareKind, SharedMemory, StagingBuffer};
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};
+pub use placement::{
+    HeapUse, KernelMemory, LARGE_ALLOCATION, LargeAllocation, MemoryLayout, MemoryTypeInfo, Region,
+    on_large_allocation,
+};
 pub use prefill::{Precision, PrefillPath};
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{

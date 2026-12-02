@@ -25,6 +25,9 @@
 //!   run, and the machine it follows (`Budget`).
 //! - `vram.rs` is what the engine leaves on each device: the cap of `--vram`,
 //!   or a reserve for other programs where the device shows the need.
+//! - `placement.rs` says where the memory of a Vulkan device went: its heaps and
+//!   memory types, every large allocation, and after the load what the driver and
+//!   the kernel count, with a warning where it lives in system memory.
 //! - `start.rs` is the tail both share: the runtime's settings, the start,
 //!   what the engine found when it started.
 
@@ -34,6 +37,7 @@ mod drafters;
 mod fetch;
 mod files;
 mod host;
+mod placement;
 mod products;
 mod qwen35;
 mod qwen4exp;

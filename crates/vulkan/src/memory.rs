@@ -18,6 +18,7 @@ use ash::vk;
 use crate::device::Device;
 use crate::error::{Check, Error, Result};
 use crate::instance::{BUFFER_USAGE, Physical};
+use crate::placement::{LARGE_ALLOCATION, Watch};
 use crate::transfer;
 
 /// An address in device memory (`VK_KHR_buffer_device_address`).
@@ -87,19 +88,33 @@ fn check_fits_heap(
 }
 
 const DEVICE_LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-const HOST_VISIBLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_VISIBLE;
-const NONE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::empty();
+
+/// What no buffer of this crate takes: protected memory (for protected buffers only) and AMD's
+/// memory that bypasses the device's caches (`VK_AMD_device_coherent_memory`, which this crate
+/// does not enable; RADV lists such types after the plain ones).
+const NEVER: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::PROTECTED.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD.as_raw(),
+);
 
 /// Video memory the CPU cannot see if there is any; otherwise (a GPU that
 /// shares system memory) the device-local type the CPU can see too.
-const DEVICE_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] =
-    &[(DEVICE_LOCAL, HOST_VISIBLE), (DEVICE_LOCAL, NONE)];
+pub(crate) const DEVICE_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] = &[
+    (
+        DEVICE_LOCAL,
+        vk::MemoryPropertyFlags::from_raw(
+            NEVER.as_raw() | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw(),
+        ),
+    ),
+    (DEVICE_LOCAL, NEVER),
+];
 
 /// System memory the CPU can read and write without cache maintenance, cached
 /// when possible (the CPU reads results back from it, and reading
 /// write-combined memory is very slow), and never video memory: a window of the
 /// card's memory is not what a staging buffer is for.
-const HOST_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] = {
+pub(crate) const HOST_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] = {
     const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
         vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
             | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
@@ -107,7 +122,9 @@ const HOST_RULES: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] = {
     const CACHED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
         COHERENT.as_raw() | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
     );
-    &[(CACHED, DEVICE_LOCAL), (COHERENT, DEVICE_LOCAL), (CACHED, NONE), (COHERENT, NONE)]
+    const LOCAL_OR_NEVER: vk::MemoryPropertyFlags =
+        vk::MemoryPropertyFlags::from_raw(DEVICE_LOCAL.as_raw() | NEVER.as_raw());
+    &[(CACHED, LOCAL_OR_NEVER), (COHERENT, LOCAL_OR_NEVER), (CACHED, NEVER), (COHERENT, NEVER)]
 };
 
 /// How memory of one device is handed to another one.
@@ -462,6 +479,10 @@ impl DeviceBuffer {
             destroy_buffer();
             return Err(error);
         }
+        // A large allocation of fresh memory waits for memory the driver is still giving back
+        // and is described afterwards (`placement`).
+        let mut watch = (!imported && requirements.size >= LARGE_ALLOCATION)
+            .then(|| Watch::begin(device, memory_type, requirements.size));
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
@@ -505,15 +526,26 @@ impl DeviceBuffer {
         if let Some(import) = import_host.as_mut() {
             allocate = allocate.push_next(import);
         }
-        // SAFETY: valid allocation info; the memory type came from the buffer's
-        // own requirements, restricted by what the import allows.
-        let memory = match unsafe { raw.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(code) => {
+        let allocate_memory = || {
+            // SAFETY: valid allocation info; the memory type came from the buffer's
+            // own requirements, restricted by what the import allows.
+            unsafe { raw.allocate_memory(&allocate, None) }.map_err(|code| {
                 destroy_buffer();
-                return Err(Error::vk("vkAllocateMemory", code));
-            }
+                Error::vk("vkAllocateMemory", code)
+            })
         };
+        let mut memory = allocate_memory()?;
+        // Fresh memory the kernel placed elsewhere is made once more, after memory still on its
+        // way back has come (`placement`). Only fresh memory is watched: an import is never
+        // made twice.
+        if let Some(watch) = watch.as_mut()
+            && watch.should_retry()
+        {
+            // SAFETY: the memory was allocated just above and is neither bound nor exported.
+            unsafe { raw.free_memory(memory, None) };
+            watch.retry();
+            memory = allocate_memory()?;
+        }
         let (export, pages) = match source {
             Source::Export(kind) => (Some(kind), None),
             Source::ImportHost { pages, .. } => (None, pages),
@@ -540,6 +572,9 @@ impl DeviceBuffer {
         let reserved = if imported { 0 } else { requirements.size };
         device.register_buffer(ptr, buffer, len);
         device.count_allocation(reserved);
+        if let Some(watch) = watch {
+            watch.finish();
+        }
         Ok(Self {
             device: device.clone(),
             buffer,
@@ -854,6 +889,93 @@ mod tests {
         let memory = properties(&[(0, all)]);
         assert_eq!(pick_memory_type(&memory, 1, DEVICE_RULES), Some(0));
         assert_eq!(pick_memory_type(&memory, 1, HOST_RULES), Some(0));
+    }
+
+    /// RADV's memory on a discrete AMD GPU, written from Mesa's
+    /// `radv_physical_device_init_mem_types` (027a31c, 2026-12-02) for the RX 9070 XT of #134
+    /// (16,304 MiB of video memory, 62.7 GiB of RAM): with resizable BAR all video memory is
+    /// one heap the CPU can map, behind the GTT heap; without it a heap of the video memory the
+    /// CPU cannot see comes first and a window of 256 MiB last. RADV rounds the size of video
+    /// memory up to 256 MiB (`fix_vram_size` in `ac_gpu_info.c`) before it takes the window
+    /// off, so that heap is 16,384 - 256 = 16,128 MiB, 80 MiB more than the card has outside
+    /// the window. The types are the same in both:
+    /// video memory without and with CPU access, GTT write-combined and cached, each also in a
+    /// 32-bit variant, then (where the driver enables `VK_AMD_device_coherent_memory`) the
+    /// uncached copies of the plain ones.
+    fn radv(rebar: bool) -> vk::PhysicalDeviceMemoryProperties {
+        use vk::MemoryPropertyFlags as F;
+        let (vram, gtt, window) = if rebar { (1, 0, 1) } else { (0, 1, 2) };
+        let coherent = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let amd = F::DEVICE_COHERENT_AMD | F::DEVICE_UNCACHED_AMD;
+        let mut memory = properties(&[
+            (vram, F::DEVICE_LOCAL),
+            (vram, F::DEVICE_LOCAL),
+            (gtt, coherent),
+            (window, F::DEVICE_LOCAL | coherent),
+            (window, F::DEVICE_LOCAL | coherent),
+            (gtt, coherent | F::HOST_CACHED),
+            (gtt, coherent | F::HOST_CACHED),
+            (vram, F::DEVICE_LOCAL | amd),
+            (gtt, coherent | amd),
+            (window, F::DEVICE_LOCAL | coherent | amd),
+            (gtt, coherent | F::HOST_CACHED | amd),
+        ]);
+        let mib = 1u64 << 20;
+        let heaps: &[(u64, vk::MemoryHeapFlags)] = if rebar {
+            &[
+                (31 << 30, vk::MemoryHeapFlags::empty()),
+                (16304 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
+            ]
+        } else {
+            &[
+                (16128 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
+                (31 << 30, vk::MemoryHeapFlags::empty()),
+                (256 * mib, vk::MemoryHeapFlags::DEVICE_LOCAL),
+            ]
+        };
+        memory.memory_heap_count = heaps.len() as u32;
+        for (slot, (size, flags)) in memory.memory_heaps.iter_mut().zip(heaps) {
+            slot.size = *size;
+            slot.flags = *flags;
+        }
+        memory
+    }
+
+    /// The types RADV allows a buffer (`radv_get_buffer_memory_requirements`): every type but
+    /// the 32-bit ones, and the uncached ones only where `deviceCoherentMemory` is enabled
+    /// (this crate never enables it).
+    const RADV_BUFFER: u32 = 0b000_0010_1101;
+    /// The types RADV allows an import of host memory (`radv_GetMemoryHostPointerPropertiesEXT`):
+    /// the first GTT type that is not write-combined.
+    const RADV_HOST_POINTER: u32 = 1 << 5;
+
+    #[test]
+    fn radv_buffers_take_the_video_memory_type_with_and_without_resizable_bar() {
+        for rebar in [true, false] {
+            let memory = radv(rebar);
+            let ty = pick_memory_type(&memory, RADV_BUFFER, DEVICE_RULES);
+            assert_eq!(ty, Some(0), "resizable BAR {rebar}");
+            let heap = memory.memory_types[0].heap_index as usize;
+            assert!(memory.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+            assert!(memory.memory_heaps[heap].size >= 15 << 30, "the large heap, not the window");
+            // Staging and imports of host memory take cached GTT.
+            assert_eq!(pick_memory_type(&memory, RADV_BUFFER, HOST_RULES), Some(5));
+            assert_eq!(pick_memory_type(&memory, RADV_HOST_POINTER, HOST_RULES), Some(5));
+            // Were the uncached types allowed, they would still not be taken.
+            assert_eq!(pick_memory_type(&memory, (1 << 11) - 1, DEVICE_RULES), Some(0));
+            assert_eq!(pick_memory_type(&memory, 0b111_1000_0000, DEVICE_RULES), None);
+            assert_eq!(pick_memory_type(&memory, 0b111_1000_0000, HOST_RULES), None);
+        }
+    }
+
+    #[test]
+    fn protected_memory_is_never_taken() {
+        use vk::MemoryPropertyFlags as F;
+        // RADV lists its protected types after the others when TMZ is on, and does not take
+        // them out of the bits of a buffer that is not protected.
+        let memory = properties(&[(0, F::DEVICE_LOCAL | F::PROTECTED), (1, F::PROTECTED)]);
+        assert_eq!(pick_memory_type(&memory, 0b11, DEVICE_RULES), None);
+        assert_eq!(pick_memory_type(&memory, 0b11, HOST_RULES), None);
     }
 
     #[test]

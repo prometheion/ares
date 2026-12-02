@@ -11,6 +11,7 @@ use ash::vk;
 use crate::error::{Check, Error, Result};
 use crate::instance::{Instance, PUSH_CONSTANT_BYTES, Physical, SHARING_EXTENSIONS, instance};
 use crate::memory::DevicePtr;
+use crate::placement::KernelMemory;
 use crate::stream::StreamInner;
 use crate::transfer::Transfer;
 
@@ -220,6 +221,8 @@ pub(crate) struct Inner {
     /// Bytes of device memory allocated through this crate, for `mem_info`
     /// on a device without `VK_EXT_memory_budget`.
     allocated: AtomicU64,
+    /// Taken by a large allocation while it is made (`placement::Watch`).
+    pub(crate) large: Mutex<()>,
     /// The compiler statistics of pipelines (`ARES_VK_PIPELINE_STATS`), when asked for.
     pub(crate) pipeline_stats: Option<ash::khr::pipeline_executable_properties::Device>,
     /// File descriptors of memory (`VK_KHR_external_memory_fd`), when the device has them.
@@ -407,6 +410,7 @@ impl Device {
             streams: Mutex::new(Vec::new()),
             transfer: Mutex::new(None),
             allocated: AtomicU64::new(0),
+            large: Mutex::new(()),
             pipeline_stats,
             memory_fd,
             host_memory,
@@ -462,20 +466,45 @@ impl Device {
     pub fn mem_info(&self) -> Result<MemInfo> {
         let physical = self.0.physical;
         let total = physical.info.total_memory;
-        let free = if physical.memory_budget {
-            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-            // SAFETY: the extension is supported (and was enabled when the
-            // device was opened); the physical device belongs to the instance.
-            unsafe {
-                self.0.instance.raw.get_physical_device_memory_properties2(physical.raw, &mut props)
-            };
-            let heap = physical.device_heap;
-            budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap])
-        } else {
-            total.saturating_sub(self.0.allocated.load(Ordering::Relaxed))
+        let free = match self.heap_free(physical.device_heap as u32) {
+            Some(free) => free,
+            None => total.saturating_sub(self.0.allocated.load(Ordering::Relaxed)),
         };
         Ok(MemInfo { free: free.min(total), total })
+    }
+
+    /// The driver's budget and this process's usage of every heap, in the heaps' order
+    /// (`VK_EXT_memory_budget`); `None` without the extension.
+    pub(crate) fn budget(&self) -> Option<(Vec<u64>, Vec<u64>)> {
+        let physical = self.0.physical;
+        if !physical.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the extension is supported (and was enabled when the device was opened); the
+        // physical device belongs to the instance.
+        unsafe {
+            self.0.instance.raw.get_physical_device_memory_properties2(physical.raw, &mut props)
+        };
+        let count = physical.memory.memory_heap_count as usize;
+        Some((budget.heap_budget[..count].to_vec(), budget.heap_usage[..count].to_vec()))
+    }
+
+    /// What the driver's budget leaves free in heap `heap` now: the budget less this process's
+    /// usage, where other processes count against the budget; `None` without
+    /// `VK_EXT_memory_budget`.
+    pub(crate) fn heap_free(&self, heap: u32) -> Option<u64> {
+        let (budget, usage) = self.budget()?;
+        let heap = heap as usize;
+        Some(budget.get(heap)?.saturating_sub(*usage.get(heap)?))
+    }
+
+    /// What the kernel counts of this process's memory on the device, per region of the kernel
+    /// driver, where Linux reports it (`placement::kernel_memory`): with it, memory allocated
+    /// for the device that the kernel placed in system memory shows.
+    pub fn kernel_memory(&self) -> Option<KernelMemory> {
+        crate::placement::kernel_memory(&self.info().pci?.to_string())
     }
 
     pub(crate) fn count_allocation(&self, bytes: u64) {
