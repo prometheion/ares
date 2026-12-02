@@ -348,3 +348,42 @@ the file in the page cache). Measured again after the rebase onto the shared mod
 twelve requests each, gave 13 % more with them on the mean (German 8, English 5, code 30);
 single requests ranged from 46 % slower to 157 % faster, and servers started one after the
 other differed more by the load than by the drafts.
+
+## The drafters in four and two bits, chosen at load, measured (2026-12-01)
+
+What the first load of a drafter took and chose, one run of each kind (RTX 4070 and RTX 3060, `--context 8192`; the
+load average is in brackets). The drafters were fetched whole by range requests beforehand except for their last 40 to
+48 MiB, which the server fetched (so the resume, the checksum and the redirects were the server's, the whole download was
+not). It is a check of the path, not a comparison of builds.
+
+| Model and drafter | Written Q4, Q2 (time, off by) | Right drafts of three: first candidate, Q2, Q4 (chains) | Kept | First start | Second start |
+| --- | --- | --- | --- | --- | --- |
+| 27B UD-Q4_K_S by path, both cards, its own block (0.7) | 228 MiB (6.6 s, 7.6 %), 133 MiB (11.7 s, 31.3 %) | as it is 1.17 (528); 1.03 (564); 1.15 (533) | Q4, 228 of 335 MiB | 68 s of trials and 19 s of writing | 22 to 23 s (page cache cold) |
+| 27B UD-IQ2_XXS by name, RTX 3060, `mtp` fetched (1.4) | 228 MiB, 133 MiB (27 s and 12 s, with the machine at work) | Q4 1.13 (537); Q2 1.02 (565) | Q4, download removed | 150 s | 18 s |
+| the same with `dflash` fetched (0.3) | 1.01 GiB (57 s), 603 MiB (77 s) | Q4 1.70 (566); Q2 1.46 (621) | Q4 | 307 s | 26 s |
+| Flash-Next Swift IQ2_XS by path, both cards, `--ram 8G`, `mtp` fetched (0.5) | 1.41 GiB (47.7 s, 8.8 %), 772 MiB (13.8 s, 43.2 %) | Q4 1.83 (603); Q2 1.80 (460) | Q2, 772 of 2647 MiB | 269 s, of which 42 s fill the tiers | 44 s |
+| the same with `dflash` fetched (2.2) | 324 MiB (28.6 s, 7.8 %), 189 MiB (39.1 s, 31.9 %) | Q4 0.99 (229); Q2 0.47 (288) | Q4 | 185 s | 35 s |
+
+What "off by" is: the root of the mean square of the difference over that of the values, the worst matrix, over
+64 rows of each. The times to write are of a machine with other builds and runs on it.
+
+- **Every block of every kind that was compared is ggml's, byte for byte**: the Q4_K matrices of the 27B's block and
+  Flash-Next's gate and up, its down in Q4_0, and (for the blocks of the Q2 files) Strata's `q2_0` and ggml's `Q2_K`
+  (`crosscheck.py` of the branch's scratch directory; the golden fixtures in `crates/quant/tests/golden` are
+  made from the same encoders).
+- **The choice for the 27B**: Q4 of its own block is within 2 % of the block as it is, Q2 loses an eighth of the right
+  drafts. Both DFlash drafters lose in Q2 (1.46 against 1.70, and 0.47 against 0.99); Flash-Next's block of experts does
+  not: 1.80 against 1.83. With 229 to 603 chains the standard error is 3 to 5 % of the number, and on Flash-Next fewer
+  chains test the second and the third draft, since a window loses its later rows when an expert is on the drive: for
+  DFlash 110 and 31 of 229 (Q4), 79 and 10 of 288 (Q2). Where that decides is owed a measurement.
+- **Right drafts of three** is of windows with three drafts whatever they cost; a server takes as many as pay, and those
+  are the sure ones: Flash-Next's DFlash drafts, which are right for a third to a half of the chains as measured,
+  gave in an answer 84 of 98 accepted.
+- **The text**: the 27B writes with the kept block what it writes without drafts (German and code, both models, both
+  starts). Flash-Next's differ, with drafts and without: two answers to the same German question without drafts differ
+  from the first token or at 269 of 585 characters, since the CPU computes its misses (`architecture/flash-next.md`); the
+  code answers were the same in every one of sixteen.
+- **Loads and unloads**: a later load spends 8 to 16 ms on which file is kept (from "loading" to "opened the model
+  file"), and exits after 0.3 to 1.1 s as before.
+- **VRAM**: of the 27B's block 335 MiB become 228 (9796 MiB on the first device, as the baseline); of
+  Flash-Next's 512 experts 2.49 GiB become 0.66 GiB, which are slots of the model's. Nothing else of the plan changes.
