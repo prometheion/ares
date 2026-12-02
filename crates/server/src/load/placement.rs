@@ -18,13 +18,14 @@ use ares_vulkan::{Device, KernelMemory, LargeAllocation, MemoryLayout};
 const DISPLACED_WARNING: u64 = 64 * MIB;
 
 /// Logs every large allocation of fresh memory on a Vulkan device from now on: at debug level,
-/// and as a warning where the kernel placed it in system memory.
+/// and as a warning where the kernel placed it in system memory or the driver's budget had too
+/// little room for it.
 pub(crate) fn watch_allocations() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         ares_vulkan::on_large_allocation(|allocation| {
             let line = allocation_line(allocation);
-            if displaced_most(allocation) {
+            if displaced_most(allocation) || short(allocation) {
                 tracing::warn!("{line}");
             } else {
                 tracing::debug!("{line}");
@@ -36,6 +37,12 @@ pub(crate) fn watch_allocations() {
 /// Whether the kernel placed most of `allocation` outside the region it was allocated for.
 fn displaced_most(allocation: &LargeAllocation) -> bool {
     allocation.displaced.is_some_and(|bytes| bytes >= allocation.bytes / 2)
+}
+
+/// Whether the driver's budget left less free in the heap than `allocation` took, after the
+/// wait: a driver may then place it in system memory (RADV does), or the next one.
+fn short(allocation: &LargeAllocation) -> bool {
+    allocation.free_at_allocation.is_some_and(|free| free < allocation.bytes)
 }
 
 /// The line of one large allocation.
@@ -53,6 +60,10 @@ fn allocation_line(a: &LargeAllocation) -> String {
         }
         _ => String::new(),
     };
+    let short = match short(a) {
+        true => ", less than it needs: the driver may place it in system memory",
+        false => "",
+    };
     let kernel = match a.displaced {
         None => "; the kernel does not say where it lives".to_owned(),
         Some(0) => "; the kernel counts it where it was allocated".to_owned(),
@@ -63,7 +74,7 @@ fn allocation_line(a: &LargeAllocation) -> String {
         Some(bytes) => format!("; the kernel counts {} more outside their region", Bytes(bytes)),
     };
     format!(
-        "device {}: allocated {} of memory type {} ({}) in heap {} ({}, {}){free}{kernel}",
+        "device {}: allocated {} of memory type {} ({}) in heap {} ({}, {}){free}{short}{kernel}",
         a.device,
         Bytes(a.bytes),
         a.memory_type,
@@ -75,8 +86,28 @@ fn allocation_line(a: &LargeAllocation) -> String {
 }
 
 /// Logs the heaps and memory types of `device` and the types the engine's buffers take there.
+/// With it, what the kernel counts this process to hold there already: memory a load before
+/// this one left behind, or that is not given back yet, shows.
 pub(crate) fn describe_memory(device: &Device) {
-    tracing::info!("device {}: {}", device.ordinal(), layout_line(&device.memory_layout()));
+    let held = match device.kernel_memory() {
+        Some(kernel) => format!("; this process holds there now: {}", regions_line(&kernel)),
+        None => String::new(),
+    };
+    tracing::info!("device {}: {}{held}", device.ordinal(), layout_line(&device.memory_layout()));
+}
+
+/// What the kernel counts per region: allocated for it, and resident there.
+fn regions_line(kernel: &KernelMemory) -> String {
+    let regions: Vec<String> = kernel
+        .regions
+        .iter()
+        .map(|r| {
+            let total = r.total.map_or("?".to_owned(), |b| Bytes(b).to_string());
+            let resident = r.resident.map_or("?".to_owned(), |b| Bytes(b).to_string());
+            format!("{} allocated {total}, resident {resident}", r.name)
+        })
+        .collect();
+    format!("{} ({}, DRM fdinfo)", regions.join("; "), kernel.driver)
 }
 
 fn layout_line(layout: &MemoryLayout) -> String {
@@ -155,20 +186,7 @@ fn placement_report(
         ));
         return PlacementReport { lines, warning: None };
     };
-    let regions: Vec<String> = kernel
-        .regions
-        .iter()
-        .map(|r| {
-            let total = r.total.map_or("?".to_owned(), |b| Bytes(b).to_string());
-            let resident = r.resident.map_or("?".to_owned(), |b| Bytes(b).to_string());
-            format!("{} allocated {total}, resident {resident}", r.name)
-        })
-        .collect();
-    lines.push(format!(
-        "device {ordinal}: by the kernel's count ({}, DRM fdinfo): {}",
-        kernel.driver,
-        regions.join("; ")
-    ));
+    lines.push(format!("device {ordinal}: by the kernel's count: {}", regions_line(kernel)));
     let warning = kernel.displaced().filter(|&bytes| bytes >= DISPLACED_WARNING).map(|bytes| {
         let elsewhere: Vec<String> = kernel
             .regions
@@ -255,7 +273,8 @@ mod tests {
         assert!(warning.starts_with("device 0: 9.63 GiB of the memory the engine allocated"));
         assert!(warning.contains("(9.63 GiB in gtt)"), "{warning}");
         assert!(report.lines[0].contains("heap 1 (15.92 GiB, DEVICE_LOCAL) holds 14.46 GiB"));
-        assert!(report.lines[1].contains("vram allocated 14.46 GiB, resident 4.83 GiB"));
+        assert!(report.lines[1].contains("vram allocated 14.46 GiB, resident 4.83 GiB; gtt"));
+        assert!(report.lines[1].ends_with("(amdgpu, DRM fdinfo)"));
     }
 
     #[test]
@@ -293,6 +312,12 @@ mod tests {
         arena.displaced = Some(9800 * MIB);
         assert!(displaced_most(&arena));
         assert!(allocation_line(&arena).contains("placed 9.57 GiB of it in system memory"));
+        // Too little room after the wait, where the kernel does not tell: said as well.
+        arena.displaced = None;
+        arena.free_at_allocation = Some(9 << 30);
+        assert!(short(&arena));
+        let line = allocation_line(&arena);
+        assert!(line.contains("9.00 GiB after waiting 7 ms for memory it was still giving back, less than it needs: the driver may place it in system memory; the kernel does not say"), "{line}");
     }
 
     #[test]

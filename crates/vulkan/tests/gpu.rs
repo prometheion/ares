@@ -15,14 +15,14 @@
 //! environment turns them on (`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`);
 //! then run with `-- --nocapture` to see what they say.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
     Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
-    HostRegistration, Kernels, MAX_BATCH, Module, PinnedBuffer, Result, StagingBuffer, Stream,
-    Wait, device_count, devices, test_devices,
+    HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module, PinnedBuffer,
+    Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
 };
 
 struct Gpu {
@@ -387,6 +387,41 @@ fn an_allocation_that_cannot_fit_is_reported_as_out_of_memory() {
     let Some(gpus) = gpus() else { return };
     let error = DeviceBuffer::new(&gpus[0].device, 1 << 40).unwrap_err();
     assert!(error.is_out_of_memory(), "{error}");
+}
+
+#[test]
+fn large_allocations_take_device_memory_and_are_described() {
+    let Some(gpus) = gpus() else { return };
+    static SEEN: Mutex<Vec<LargeAllocation>> = Mutex::new(Vec::new());
+    ares_vulkan::on_large_allocation(|a| SEEN.lock().unwrap().push(a.clone()));
+    for gpu in gpus {
+        let device = &gpu.device;
+        let name = &device.info().name;
+        let layout = device.memory_layout();
+        let ty = layout.device_buffers.expect("a memory type for device buffers");
+        let heap = &layout.heaps[layout.types[ty as usize].heap as usize];
+        assert!(heap.device_local, "{name}: device buffers take a type of heap {heap:?}");
+        let staging = layout.staging.expect("a memory type for staging buffers");
+        assert!(layout.types[staging as usize].flags.contains("HOST_VISIBLE"), "{name}");
+        // A large buffer is described; a small one is not.
+        let bytes = LARGE_ALLOCATION * 2;
+        let before = SEEN.lock().unwrap().len();
+        let large = DeviceBuffer::new(device, bytes).unwrap();
+        let small = DeviceBuffer::new(device, 1 << 20).unwrap();
+        let seen: Vec<LargeAllocation> = SEEN.lock().unwrap()[before..].to_vec();
+        assert_eq!(seen.len(), 1, "{name}: {seen:?}");
+        let a = &seen[0];
+        assert_eq!((a.device, a.memory_type), (device.ordinal(), ty), "{name}");
+        assert!(a.bytes >= bytes && a.type_flags.contains("DEVICE_LOCAL"), "{name}: {a:?}");
+        assert!(a.heap_flags.contains("DEVICE_LOCAL"), "{name}: {a:?}");
+        // Memory that is free is not waited for, and lives where it was allocated.
+        assert!(a.waited < std::time::Duration::from_millis(100), "{name}: {a:?}");
+        assert_eq!(a.displaced.unwrap_or(0), 0, "{name}: {a:?}");
+        let kernel = device.kernel_memory();
+        eprintln!("{name}: {a:?}; the kernel's count {kernel:?}");
+        assert!(kernel.and_then(|k| k.displaced()).unwrap_or(0) < bytes, "{name}");
+        drop((large, small));
+    }
 }
 
 #[test]
