@@ -30,26 +30,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Wo
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer CopyOut { vec4 v[]; };
 
-// round-half-away-from-zero, as roundf: x - trunc(x) is exact, so a half is seen
-// as one (adding 0.5 and flooring would round 0.49999997 up).
-float round_away(float x) {
-    const float t = trunc(x);
-    return abs(x - t) >= 0.5 ? t + sign(x) : t;
-}
-
-// a / b correctly rounded, as CUDA's and the CPU's division are. GLSL only promises
-// 2.5 ulp for `/`, and the driver here is off by one ulp for some operands, which
-// would change `d` and, now and then, a code. This is the usual sequence: a reciprocal
-// improved by one Newton step, the quotient from it, and the quotient corrected
-// by its own remainder (computed exactly by fma).
-float div_rn(float a, float b) {
-    precise float r = 1.0 / b;
-    precise float e = fma(-b, r, 1.0);
-    r = fma(e, r, r);
-    precise float q = a * r;
-    precise float rem = fma(-q, b, a);
-    return fma(rem, r, q);
-}
+// `round_away` and `div_rn` (a correctly rounded division) are in common.glsl.
 
 void main() {
     const uint64_t index = ares_group() * 256 + gl_LocalInvocationID.x;

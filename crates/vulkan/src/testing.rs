@@ -2,9 +2,18 @@
 //! in the shapes of other devices on the cards there are.
 //!
 //! - `ARES_TEST_VULKAN_DEVICE=<text>`: only the devices whose name holds `text` (any case),
-//!   for example `llvmpipe` for Mesa's CPU device (lavapipe).
+//!   for example `llvmpipe` for Mesa's CPU device (lavapipe). With this switch the processor
+//!   devices are listed too ([`crate::with_processor_devices`]), which the engine never uses.
+//!   Lavapipe runs one subgroup width, a quarter of the bits of its vectors: 8 by default (256
+//!   bits), 4 or 16 with `LP_NATIVE_VECTOR_WIDTH=128` or `512`, never 32, so it runs the
+//!   first kernels, which take any width, and refuses the others by name, which the tests then
+//!   skip. It refuses the sampler too: its workgroups have 32768 bytes of shared memory, less
+//!   than the histograms need.
 //! - `ARES_TEST_VULKAN_SUBGROUP=<n>`: every pipeline requires subgroups of `n` invocations
-//!   ([`crate::require_subgroup_size`]); a device that cannot run them is skipped by name.
+//!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline
+//!   and on one whose only width is `n` (32 on NVIDIA: the path of a required width and full
+//!   subgroups then runs there); a device that cannot run them in every pipeline is skipped by
+//!   name.
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
 
 use crate::error::{Error, Result};
@@ -32,6 +41,9 @@ pub fn test_devices() -> Result<Vec<u32>> {
             if std::env::var_os("ARES_TEST_VULKAN_PLAIN").is_some() {
                 crate::without_cooperative_matrices()?;
             }
+            if std::env::var_os("ARES_TEST_VULKAN_DEVICE").is_some() {
+                crate::with_processor_devices()?;
+            }
             *applied = true;
         }
     }
@@ -45,12 +57,19 @@ pub fn test_devices() -> Result<Vec<u32>> {
         if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
             continue;
         }
+        let fixed = crate::instance::instance()?
+            .physical
+            .get(info.ordinal as usize)
+            .is_some_and(|physical| physical.width_fixed);
         if let Some(n) = subgroup
-            && info.subgroup_size != n
+            && (info.subgroup_size != n || !fixed)
         {
             eprintln!(
-                "skipped on {}: it cannot run subgroups of {n} invocations (its own: {})",
-                info.name, info.subgroup_size
+                "skipped on {}: it cannot run subgroups of {n} invocations in every pipeline \
+                 (its kernels' width: {}{})",
+                info.name,
+                info.subgroup_size,
+                if fixed { "" } else { ", picked by its compiler per pipeline" }
             );
             continue;
         }

@@ -331,15 +331,14 @@ impl Device {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             features = features.push_next(&mut coop_features);
         }
-        // A subgroup width of the engine's own, where the device's default is not the one the
-        // kernels are written for (`Physical::required_subgroup`) or the tile kernels need 32
-        // (`Physical::runs_32`). The extension is enabled whenever it is used: the instance is
-        // made for Vulkan 1.2, where it is not core (`Physical` uses it only where it is listed).
+        // A subgroup width of the engine's own, where the kernels need one required
+        // (`Physical::required_subgroup`) or the tile kernels need 32 (`Physical::runs_32`).
+        // The extension is enabled whenever it is used: the instance is made for Vulkan 1.2,
+        // where it is not core (`Physical` uses it only where it is listed).
         let mut size_features = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(physical.full_subgroups);
-        if physical.required_subgroup.is_some()
-            || (physical.runs_32 && physical.info.subgroup_size != 32)
+        if physical.required_subgroup.is_some() || (physical.runs_32 && physical.tiles_require_32())
         {
             extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
             features = features.push_next(&mut size_features);

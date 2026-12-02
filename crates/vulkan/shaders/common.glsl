@@ -40,3 +40,81 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Fl
 uint64_t ares_group() {
     return uint64_t(gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
 }
+
+// --- correctly rounded division ---------------------------------------------------------------
+//
+// The quotient a / b rounded to the nearest float, as the CPU's and CUDA's division: GLSL's `/`
+// may be 2.5 ulp off. This used to be corrected by fused multiply-adds, but a shader cannot ask
+// for one: GLSL's `fma` is a `GLSL.std.450 Fma`, which glslang never marks `NoContraction`, and
+// whose precision Vulkan defines as a multiplication followed by an addition. Mesa splits such
+// an `fma` into the two (`ffma_weak` with contraction allowed) unless the driver keeps it, and
+// may or may not fuse them again; split, the correction rounds twice and about one quotient in
+// eight comes out an ulp off. So the remainder is computed exactly from `precise`
+// multiplications and additions alone, which Vulkan rounds correctly (Dekker's product: a
+// float split into two halves of 12 bits, whose products are exact). The operands are first
+// brought to [0.5, 1) by their exponents (exact), so that nothing overflows or underflows; the
+// quotient is scaled back at the end, exactly unless it is below the normal floats.
+
+// x = hi + lo, each of at most 12 significant bits (Veltkamp's split).
+void ares_split(float x, out float hi, out float lo) {
+    precise float c = 4097.0 * x;
+    precise float h = c - (c - x);
+    precise float l = x - h;
+    hi = h;
+    lo = l;
+}
+
+// a - q * b for a and b in [0.5, 1): exact where q is one of the two floats around a / b (the
+// remainder is then a float, and so is a - p by Sterbenz's lemma), close to it where q is a
+// few ulp further.
+float ares_remainder(float a, float q, float b) {
+    float qh, ql, bh, bl;
+    ares_split(q, qh, ql);
+    ares_split(b, bh, bl);
+    precise float p = q * b;
+    // q * b = p + e exactly.
+    precise float e = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl;
+    precise float r = (a - p) - e;
+    return r;
+}
+
+float div_rn(float a, float b) {
+    if (a == 0.0 || isinf(a) || isnan(a) || b == 0.0 || isinf(b) || isnan(b)) {
+        precise float plain = a / b;
+        return plain;
+    }
+    int ea, eb;
+    const float ma = frexp(a, ea);
+    const float mb = frexp(b, eb);
+    precise float r = 1.0 / mb;
+    precise float q0 = ma * r;
+    // A few ulp from ma / mb; one step by the remainder brings it within an ulp.
+    precise float step = ares_remainder(ma, q0, mb) * r;
+    precise float q = q0 + step;
+    // q is one of the two floats around ma / mb (which is in (0.5, 2), so q is not 0). The
+    // other one, `next`, is the nearer where the remainder is more than half the gap times mb
+    // (both exact: the gap is a power of two). A quotient of two floats is never exactly
+    // halfway between two floats.
+    const float rem = ares_remainder(ma, q, mb);
+    if (rem != 0.0) {
+        const bool above = (rem > 0.0) == (mb > 0.0);
+        const uint bits = floatBitsToUint(q);
+        const float next = uintBitsToFloat(above == (q > 0.0) ? bits + 1u : bits - 1u);
+        precise float gap = next - q;
+        precise float twice = rem + rem;
+        precise float limit = gap * mb;
+        if (abs(twice) > abs(limit)) {
+            q = next;
+        }
+    }
+    return ldexp(q, ea - eb);
+}
+
+// round-half-away-from-zero, as roundf: x - trunc(x) is exact, so a half is seen as one (adding
+// 0.5 and flooring would round 0.49999997 up).
+float round_away(float x) {
+    precise float t = trunc(x);
+    precise float f = x - t;
+    precise float s = t + sign(x);
+    return abs(f) >= 0.5 ? s : t;
+}
