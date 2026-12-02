@@ -112,6 +112,12 @@ fit beside the display), Flash-Next UD-Q4_K_XL with the MTP block in Q8_0. Passe
 
 The check recommends UD-IQ3_XXS for both models on this card.
 
+`ares --self-check full` (the same build and models): passed in 1 030 s, kernels
+21/21, correctness 24/24 (worst 0.05 nats). At 32k: the 27B decodes 36.3 tokens/s and reads a
+prompt of 32k at 836 tokens/s, its agent turn after 16k takes 173 ms from the cache (18.1 s
+without); Flash-Next decodes 9.8 (9.3 with drafts) and reads 32k at 931; at 1k its decode was
+19.7 (15.4 with drafts) this time, medians of three.
+
 ## Decode and prompt through the server (2026-12-02)
 
 `bench.py` of the test passes (one server, streamed requests; decode: German, English and code
@@ -139,3 +145,16 @@ tokens/s, 976 / 962 prompt); Flash-Next's decode came out at 7.0 (6.1 with draft
 before, from the same file and `--ram`: one run each, not an A/B, and its decode moves with how
 many of a reply's experts are outside VRAM. On the local RTX 4070 and RTX 3060 the default build passed
 `ares-cuda`'s `gpu`, `attention`, `layers` and `prefill` tests.
+
+Load time and VRAM, the 27B UD-IQ2_XXS (warm page cache, `--drafters none`), the build for 12.0
+alone (0cf6f166) against the default build, A B A B: loaded in 6.1 and 6.3 s against 6.2 and
+6.2 s, 14 270 MiB on the card for both. A device loads its own class's machine code from the
+module's fat binary; the other classes cost the file's size, not the load.
+
+## Vulkan on the card (2026-12-02)
+
+The Vulkan device tests of `ares-vulkan`, `ares-gpu`'s `backends` and the `qwen35` device tests of
+`ares-model` on the 5060 Ti through the Vulkan backend (`ARES_TEST_VULKAN=1`): all passed but
+`gpu::copies_and_fills_refuse_what_vulkan_cannot_do`, which expects the address past the end of a
+buffer to be in no buffer: on this driver the test's second buffer starts right there, so the
+fill is (rightly) accepted. A test assumption, not the card.
