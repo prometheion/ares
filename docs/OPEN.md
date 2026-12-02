@@ -623,17 +623,17 @@ Pieces of real work, days each, in the order of work where the owner placed them
 - [ ] Blackwell (the owner, 2026-11-22: an RTX 5060 Ti is ordered for the test machine, next to
       its RTX 4060 Ti; an MCIO Gen5 splitter makes the x16 slot two x8: the 5060 Ti at Gen5 x8, the
       4060 Ti at Gen4 x8, twice the link it has today, so the link-bound numbers measured there at
-      x4 must be taken again). Two cards of two generations there: placements across Ada and
-      Blackwell, peer access only if that machine's driver allows it. Both in place in about a
-      month; until then the owner can swap the 5060 Ti in for the 4060 Ti for a while to test. A
-      default build has no sm_120 code and refuses the card (only tested classes, 2026-11-23). When
-      the card is in: a build with `ARES_CUDA_ARCHS=89,120` there and the whole GPU suite on it;
-      when it passes, 120 joins `TESTED` in `crates/cuda/build.rs` (and the names in
-      `dev/architecture/devices.md` "GPU classes", `user/features.md`, `README.md`); then Blackwell's own paths
-      where they pay, measured: FP4 tensor cores
-      for NVFP4 and MXFP4 weights (Strata 0.1.65 names `dense_fp4_tc` and `moe_fp4_tc`), FP8; the
-      prefill path per type measured there as on every card; and Ares against Basalt (Blackwell
-      only, so the first chance to compare; `dev/studies/engines-survey.md`) and Strata on the same card.
+      x4 must be taken again). Done (2026-12-02, #25): the whole GPU suite on the RTX 5060 Ti alone
+      (sm_120, PCIe 4.0 x4), no kernel needed a change; 120 is in `TESTED`, so a default build runs
+      RTX 50 cards (`dev/architecture/devices.md` "GPU classes", `user/hardware.md`); the choices
+      at load and `--self-check` pass there (`dev/experiments/blackwell.md`). Open, in #25 and
+      that file: two cards of two generations (placements and splits across Ada and Blackwell,
+      the 27B's two-card tests, peer access only if that machine's driver allows it; until then
+      `user/hardware.md` says two cards with a Blackwell card are not tested); the link-bound
+      numbers again at x8; Blackwell's own paths where they pay, measured: FP4 tensor cores for
+      NVFP4 and MXFP4 weights (Strata 0.1.65 names `dense_fp4_tc` and `moe_fp4_tc`), FP8; and Ares
+      against Basalt (Blackwell only, so the first chance to compare;
+      `dev/studies/engines-survey.md`) and Strata on the same card.
 
 ### The pass over all kernels (item 5 of the order)
 - [ ] Few-row kernels for windows and trees, so that a step of 8 to 16 rows costs little more than

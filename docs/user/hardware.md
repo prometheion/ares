@@ -40,7 +40,10 @@ an error, and so is a class the installed `nvcc` does not list.
 
 ## One card or two
 
-Ares was tested with one card and with two.
+Ares was tested with one card and with two Ampere and Ada cards. A Blackwell card
+was tested alone so far: two cards with a Blackwell card among them (two RTX 50, or
+an RTX 50 beside an RTX 30 or 40) have not run yet, splits and placements over them
+included ([#25](https://github.com/prometheion/ares/issues/25)).
 
 | Option | What it does |
 | --- | --- |
