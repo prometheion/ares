@@ -749,6 +749,11 @@ impl Cache {
         self.transfers
     }
 
+    /// Whether saves wait for the next record.
+    pub(crate) fn has_saves(&self) -> bool {
+        !self.saves.is_empty()
+    }
+
     /// Writes the copies for this record and starts the next ones afresh.
     /// What is leaving must have left before ([`Cache::settle_leaving`]).
     pub(crate) fn write_copies(&mut self, writer: &mut RecordWriter<'_>) -> Result<(), RecordFull> {

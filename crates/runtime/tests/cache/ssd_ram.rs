@@ -200,13 +200,14 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     assert!(e.peak.load(Ordering::SeqCst) <= 2 * CHECKPOINT, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
     // And they reach the drive when they leave the place, or when the engine
-    // ends (280 cells are 17 full pages, 13 of which the store had, and the
-    // tails of both prompts' anchors): a third turn resumes behind them, on
-    // the same machine without room.
+    // ends (280 cells are 17 full pages, 13 of which the store had, the
+    // tails of both prompts' anchors, and the tail of the second request's
+    // end): a third turn resumes behind them, on the same machine without
+    // room.
     let s = e.written();
     assert_eq!(s.counters.ssd.states_skipped, 0, "{s}");
     drop(e);
-    assert_eq!(stored(&model, &dir.0).store_pages, 19);
+    assert_eq!(stored(&model, &dir.0).store_pages, 20);
     let third = format!("{second}{}{}", b.run.text, text_of(13, 40));
     let e = engine(&model, config(Some(store(&dir.0))), memory.machine(), None);
     let c = e.ask(&third, 20);

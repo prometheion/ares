@@ -644,9 +644,10 @@ impl Cache {
         let cards = self.index.cached_pages();
         let left_behind = self.left_behind();
         // Checkpoints: of RAM, and of the devices' pages, as far as they are
-        // due at the stop ([`Cache::stop_out`]). One whose save
-        // waits for a record that will not run (a request's end state, saved
-        // with the next record) is not in its place yet: it is not written.
+        // due at the stop ([`Cache::stop_out`]). One whose save waits for a
+        // record is not in its place yet and is not written; the conductor
+        // runs the saves that wait (a request's end state) in a record of
+        // their own before the drain (#81), so none waits here.
         let saved = |cache: &Self, place: u32| !cache.saves.iter().any(|copy| copy.place == place);
         for hash in &order {
             let due = self.in_ram.as_ref().and_then(|ram| ram.get(*hash)).is_some_and(|entry| {
@@ -676,7 +677,15 @@ impl Cache {
         // And the states at the ends of the devices' tails (an anchor at the
         // end of a message, a request's end), one deeper than their pages.
         let tails = self.index.cached_tails();
+        let min_cells = self.ssd.as_ref().map_or(0, |ssd| ssd.min_cells());
         for tail in &tails {
+            // A tail of a text shorter than the level's least, counted by its
+            // cells and not by its page's number (a request's end state, which
+            // reaches the drive since #81, of a short conversation).
+            let cells = u64::from(tail.depth) * u64::from(self.cells_per_page);
+            if cells + tail.tokens.len() as u64 <= min_cells.saturating_sub(1) {
+                continue;
+            }
             let place = tail.checkpoint.0 as u32;
             if !saved(self, place) {
                 if let Some(ssd) = &mut self.ssd {

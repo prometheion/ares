@@ -208,6 +208,32 @@ impl Conductor {
         self.run_record(began, used, turn, generating, 0.0, false);
     }
 
+    /// Runs a record without rows when the cache has saves that wait for the
+    /// next record, as the engine ends: the request's end state is saved with
+    /// the record after its last step (after the commit of that step's
+    /// windows, which the record carries too), and when the engine ends that
+    /// record never came, so the drain left the state out and the next turn of
+    /// the last conversation resumed at its prompt's anchor after a restart
+    /// (#81). The record carries the commit of the step before and the copies;
+    /// a device part runs nothing of the model for it. It costs one round trip
+    /// and the copies, a few milliseconds before the drain.
+    pub(super) fn copies_alone(&mut self) {
+        if !self.cache.as_ref().is_some_and(Cache::has_saves) {
+            return;
+        }
+        self.parts.clear();
+        self.inner.clear();
+        let used = match self.write_record(RecordKind::Round { pause_ms: 0 }) {
+            Ok(used) => used,
+            Err(message) => return self.fail(message),
+        };
+        match self.run_on_devices(used) {
+            // The windows of the last step are committed now.
+            Ok(_) => self.commits.clear(),
+            Err(error) => self.fail(error.to_string()),
+        }
+    }
+
     /// Writes the step record for the parts in `self.parts`, of the `kind`
     /// it is (see [`RecordKind`]). Returns its length in bytes. The commit of
     /// the step before goes with whichever comes first.
