@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// How a free place ranks for a new checkpoint, the least first: whether the
+/// allowance has no room for what it adds, whether its memory must be locked,
+/// what it adds, and how long ago it was freed.
+type Rank = (bool, bool, u64, usize);
+
 impl Cache {
     /// The place of a new checkpoint, with room made for it, and how many
     /// checkpoints that cost. What goes for nothing makes room first; then,
@@ -92,23 +97,20 @@ impl Cache {
         loop {
             let mut in_use = self.places_in_use();
             let held = self.held();
-            let now = books.places_held(&in_use);
+            let now = self.held_of(&in_use);
             let room = self.allowance().saturating_sub(held);
             let pending = self.pending_places();
             let unbooked = books.unbooked();
             let unused = (self.next_place < self.capacity).then_some(self.next_place);
             // (outside the allowance, needs a lock, what it adds, the newer
             // free place first), and where it is.
-            let mut best: Option<((bool, bool, u64, usize), Option<usize>, u32)> = None;
+            let mut best: Option<(Rank, Option<usize>, u32)> = None;
             let candidates = (self.free_places.iter().copied().enumerate())
                 .map(|(at, place)| (Some(at), place))
                 .chain(unused.map(|place| (None, place)));
             for (at, place) in candidates {
                 in_use.push(place);
-                let adds = match now {
-                    Some(now) => books.places_held(&in_use).unwrap_or(now).saturating_sub(now),
-                    None => self.bytes,
-                };
+                let adds = self.held_of(&in_use).saturating_sub(now);
                 in_use.pop();
                 let lock = books.place_lock(place);
                 if lock > 0 {
@@ -139,14 +141,13 @@ impl Cache {
     /// holds as the books count it: nothing for a place whose chunk holds a
     /// place in use already, else its chunk; a place without books.
     pub(super) fn least_adds(&self) -> u64 {
-        let Some(books) = &self.books else { return self.bytes };
         let mut in_use = self.places_in_use();
-        let Some(now) = books.places_held(&in_use) else { return self.bytes };
+        let now = self.held_of(&in_use);
         let unused = (self.next_place < self.capacity).then_some(self.next_place);
         let mut least = None;
         for place in self.free_places.iter().copied().chain(unused) {
             in_use.push(place);
-            let adds = books.places_held(&in_use).unwrap_or(now).saturating_sub(now);
+            let adds = self.held_of(&in_use).saturating_sub(now);
             in_use.pop();
             least = Some(least.map_or(adds, |least: u64| least.min(adds)));
             if adds == 0 {

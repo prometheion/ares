@@ -468,8 +468,7 @@ impl Cache {
             (false, _) => 0,
             (true, Some(books)) => (0..self.capacity.min(2))
                 .filter_map(|place| books.places_held(&[place]))
-                .max()
-                .unwrap_or(self.bytes),
+                .fold(self.bytes, u64::max),
             (true, None) => self.bytes,
         };
         self.place_floor = place;
@@ -515,9 +514,17 @@ impl Cache {
     /// books chunks, so a chunk of four stayed locked for the one place of the
     /// floor while the cache believed it held one).
     pub(super) fn places_held(&self) -> u64 {
-        let places = self.places_in_use();
-        let books = self.books.as_ref().and_then(|books| books.places_held(&places));
-        books.unwrap_or(places.len() as u64 * self.bytes)
+        self.held_of(&self.places_in_use())
+    }
+
+    /// The bytes `places` hold as the books count them, and never less than a
+    /// place each: a model may book a place in chunks of a little less than the
+    /// bytes it names for a checkpoint (or none on a part), and the cache's
+    /// budget is in those bytes.
+    pub(super) fn held_of(&self, places: &[u32]) -> u64 {
+        let each = places.len() as u64 * self.bytes;
+        let books = self.books.as_ref().and_then(|books| books.places_held(places));
+        books.map_or(each, |books| books.max(each))
     }
 
     /// Counts the far pages only the index holds and tells the books.
@@ -572,12 +579,10 @@ impl Cache {
         // As many places as the budget holds as the books count them: place 0
         // alone, then whole chunks where places share one (#78).
         let budget = match self.books.as_ref() {
-            Some(books) if self.bytes > 0 => {
+            Some(_) if self.bytes > 0 => {
                 let most = (budget / self.bytes).min(u64::from(self.capacity)) as u32;
                 let mut fit = most;
-                while fit > 0
-                    && books.places_held(&(0..fit).collect::<Vec<_>>()).unwrap_or(0) > budget
-                {
+                while fit > 0 && self.held_of(&(0..fit).collect::<Vec<_>>()) > budget {
                     fit -= 1;
                 }
                 u64::from(fit) * self.bytes
