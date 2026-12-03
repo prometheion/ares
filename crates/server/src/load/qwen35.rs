@@ -672,13 +672,16 @@ impl Planning<'_> {
     }
 }
 
-/// What other programs hold of device `h`, for a refusal, where the driver says and it is
-/// enough to matter: the room of a plan is what they leave (#133).
+/// What other programs and this process already hold of device `h`, for a refusal, where the
+/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
 fn others_note(h: &DeviceFacts) -> String {
     match h.others {
-        Some(bytes) if bytes >= OTHERS_WORTH_SAYING => {
-            format!(" (held elsewhere: {} of device {})", Bytes(bytes), h.ordinal)
-        }
+        Some(e) if e.others.max(e.process) >= OTHERS_WORTH_SAYING => format!(
+            " (held elsewhere: {} of device {}, by this process already: {})",
+            Bytes(e.others),
+            h.ordinal,
+            Bytes(e.process)
+        ),
         _ => String::new(),
     }
 }
@@ -937,5 +940,41 @@ fn embedding_note(e: &EmbeddingReport) -> String {
             Bytes(host),
             Bytes(e.staged_bytes)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::devices::Elsewhere;
+    use super::*;
+
+    fn device(others: Option<Elsewhere>) -> DeviceFacts {
+        DeviceFacts {
+            ordinal: 0,
+            room: 9 << 30,
+            multiprocessors: 32,
+            bandwidth: 1.0,
+            total: 16 << 30,
+            others,
+        }
+    }
+
+    /// #133: a refusal for room says what other programs and this process held of the device
+    /// once either comes to a GiB, and nothing below that or where the driver does not say.
+    #[test]
+    fn a_refusal_for_room_names_what_is_held_elsewhere_from_a_gib() {
+        const MIB: u64 = 1 << 20;
+        let held = |others, process| device(Some(Elsewhere { others, process }));
+        assert_eq!(
+            others_note(&held(2 << 30, 300 * MIB)),
+            " (held elsewhere: 2.00 GiB of device 0, by this process already: 300.0 MiB)"
+        );
+        assert_eq!(
+            others_note(&held(300 * MIB, 6 << 30)),
+            " (held elsewhere: 300.0 MiB of device 0, by this process already: 6.00 GiB)"
+        );
+        assert!(others_note(&held(1 << 30, 0)).contains("held elsewhere"));
+        assert_eq!(others_note(&held((1 << 30) - 1, (1 << 30) - 1)), "");
+        assert_eq!(others_note(&device(None)), "");
     }
 }

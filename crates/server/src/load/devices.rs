@@ -114,9 +114,21 @@ pub(crate) struct Held {
     /// On Vulkan, what the process held in the device's heap by the driver's count
     /// (`ares_vulkan::Device::own_usage`) when it was opened, where the driver says.
     pub(crate) usage: Option<u64>,
-    /// What other programs held of the device when it was opened, where the driver says
-    /// ([`held_by_others`]).
-    pub(crate) others: Option<u64>,
+    /// What was held of the device's heap when it was opened, by other programs and by this
+    /// process, where the driver says ([`Elsewhere`]).
+    pub(crate) others: Option<Elsewhere>,
+}
+
+/// What was held of a device's heap when it was opened, by the driver's count (#133).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Elsewhere {
+    /// What other programs held, and this process's CUDA contexts ([`held_by_others`]).
+    pub(crate) others: u64,
+    /// What this process already held of the heap. `VK_EXT_memory_budget` counts a process's
+    /// usage, not one logical device's, so this is what its other Vulkan devices on the card
+    /// still held: a load before this one, the self-check's correctness loads and the device of
+    /// its kernel check.
+    pub(crate) process: u64,
 }
 
 impl Held {
@@ -154,9 +166,10 @@ pub(crate) fn taken(
 }
 
 /// What is held elsewhere of a device that has `total`, where the driver's budget leaves `free`
-/// and counts `own` for this logical device: the rest, which is other programs' and this
-/// process's other contexts (a CUDA context, a device of the self-check's kernel check; about
-/// 370 MiB on an RTX 3060 after the self-check's CUDA rows). A plan takes only what the budget leaves free,
+/// and counts `own` for this process (all its Vulkan devices on the card, not one logical
+/// device): the rest, which is other programs' and this process's CUDA contexts (about 370 MiB
+/// on an RTX 3060 after the self-check's CUDA rows, with what the process held besides).
+/// What the process holds itself is `own` ([`Elsewhere::process`]). A plan takes only what the budget leaves free,
 /// since a buffer the kernel finds no room for in video memory goes to system memory for good
 /// (`docs/dev/architecture/vulkan.md`), so this is what a refusal names beside what a plan may
 /// take.
@@ -445,7 +458,10 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             Opened::Vulkan(device, _) => device.own_usage(),
             Opened::Cuda(_) => None,
         };
-        let others = usage.map(|own| held_by_others(memory.total, memory.free, own));
+        let others = usage.map(|own| Elsewhere {
+            others: held_by_others(memory.total, memory.free, own),
+            process: own,
+        });
         held.push(Held { device, free: memory.free, room, limit, own: None, usage, others });
         describe(&held[held.len() - 1]);
     }
@@ -571,7 +587,13 @@ pub(crate) fn describe(held: &Held) {
             held.device.backend(),
             Bytes(held.free),
             Bytes(info.total_memory),
-            held.others.map(|b| format!(" (held elsewhere: {})", Bytes(b))).unwrap_or_default(),
+            held.others
+                .map(|e| format!(
+                    " (held elsewhere: {}; by this process already: {})",
+                    Bytes(e.others),
+                    Bytes(e.process)
+                ))
+                .unwrap_or_default(),
             info.multiprocessors,
             info.pci,
             pci_link(info).map(|link| format!(" ({link})")).unwrap_or_default(),
@@ -655,8 +677,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) bandwidth: f64,
     /// All the memory it has.
     pub(crate) total: u64,
-    /// What other programs hold of it, where the driver says ([`Held::others`]).
-    pub(crate) others: Option<u64>,
+    /// What other programs and this process held of it, where the driver says ([`Held::others`]).
+    pub(crate) others: Option<Elsewhere>,
 }
 
 /// The facts of each of `held`, in their order.

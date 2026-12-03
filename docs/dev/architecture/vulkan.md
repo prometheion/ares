@@ -314,7 +314,10 @@ GPU that CUDA 13 does not run on.
   the driver's budget, without CUDA's reserve or cap. Other programs count against that
   budget (RADV's budget of a heap is the heap less the larger of the process's own count and
   the kernel's count of the whole card), so the log of the device and a refusal for room say
-  what is held elsewhere (other programs, and this process's other contexts) (#133: a self-check refused the 27B on an RX 9070 XT where it could take only
+  what is held elsewhere (other programs, and this process's CUDA contexts) and what this
+  process already holds of the heap (`VK_EXT_memory_budget` counts a process's usage, so
+  that is what its other Vulkan devices on the card still hold, such as the self-check's
+  earlier loads) (#133: a self-check refused the 27B on an RX 9070 XT where it could take only
   9.89 of 15.8 GiB). What a load took is the growth of the process's own count of the heap,
   not the fall of the free memory: once a buffer lives in system memory the process's count is
   the larger one, and what other programs hold drops out of the difference. A build without the CUDA
