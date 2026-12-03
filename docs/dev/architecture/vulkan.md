@@ -92,7 +92,13 @@ GPU that CUDA 13 does not run on.
   the kernels that need 32 skip it with the reason).
   `ARES_TEST_VULKAN_SUBGROUP` requires its width also on a device of that
   one width (32 on NVIDIA), so that the path of a required width and full
-  subgroups runs there.
+  subgroups runs there. The server takes the same switch (a warning in the
+  log says it is on), so that a tester compares 32 and 64 on AMD in the
+  engine itself; the log names every Vulkan device's driver, the width its
+  pipelines require, the range a pipeline may require, whether the tile
+  kernels require 32 apart, and its cooperative matrices. Which width is
+  faster on RDNA is not measured yet (#134); until it is, the rule above
+  stands and the width is no measurement at load.
 - Divisions whose result must be the CPU's bit for bit (the scales of the
   quantized activations, the codec of the attention rows, the sampler) are
   `div_rn` in `common.glsl`: the quotient corrected to the nearest float by

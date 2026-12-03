@@ -81,6 +81,10 @@ async fn main() -> ExitCode {
     // The first line of the log names the binary.
     tracing::info!("{}", ares_server::BUILD_INFO);
     log_panics();
+    if let Err(error) = test_switches() {
+        tracing::error!("{error}");
+        return ExitCode::from(2);
+    }
 
     let code = match run(&host, port, timeout, log.text, &access, presets, single).await {
         Ok(()) => 0,
@@ -99,6 +103,24 @@ async fn main() -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     exit_now(code)
+}
+
+/// The switches for a tester, which are no options: `ARES_TEST_VULKAN_SUBGROUP=<n>` makes every
+/// pipeline of the Vulkan devices require subgroups of `n` invocations where the device can run
+/// them (`ares_vulkan::require_subgroup_size`; the tile kernels keep 32), so that a tester can
+/// compare the widths of a device whose range has several (AMD's 32 and 64, #134). A device
+/// that cannot run it keeps its own width, and the log says so when it is opened.
+fn test_switches() -> Result<(), String> {
+    const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
+    let Some(text) = std::env::var_os(SUBGROUP) else { return Ok(()) };
+    let text = text.to_string_lossy();
+    let lanes: u32 = text.trim().parse().map_err(|_| format!("{SUBGROUP}={text}: not a number"))?;
+    ares_vulkan::require_subgroup_size(lanes).map_err(|e| format!("{SUBGROUP}={text}: {e}"))?;
+    tracing::warn!(
+        "{SUBGROUP}={lanes}: every pipeline of the Vulkan devices requires subgroups of {lanes} \
+         invocations where the device can run them (a test switch, not for serving)"
+    );
+    Ok(())
 }
 
 /// `ares --self-check`: checks the machine, writes the report and its
@@ -122,6 +144,11 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     tracing::info!("{}", ares_server::BUILD_INFO);
     tracing::info!("self-check: {check:?}");
     log_panics();
+    if let Err(error) = test_switches() {
+        tracing::error!("{error}");
+        eprintln!("error: {error}");
+        return ExitCode::from(2);
+    }
     // The one client there is: what it may fetch is the 0.8B of the correctness run.
     let hub = Some(ares_hub::Hub::hugging_face());
     let code = match ares_server::selfcheck::run(&check, hub).await {

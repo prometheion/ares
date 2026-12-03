@@ -22,6 +22,9 @@ pub struct DeviceReport {
     /// The width the engine's pipelines require, when one is required: where the device's own
     /// is not 32 or a multiple, or where its compiler would pick one per pipeline.
     pub required_subgroup: Option<u32>,
+    /// Whether the tile kernels (cooperative matrices, written for exactly 32) require 32 apart
+    /// from the other pipelines.
+    pub tiles_at_32: bool,
     /// `shaderFloat16`, `shaderFloat64`.
     pub shader_float16: bool,
     pub shader_float64: bool,
@@ -76,6 +79,7 @@ pub fn device_reports() -> Result<Vec<DeviceReport>> {
                 subgroup_range: size_control
                     .then_some((range.min_subgroup_size, range.max_subgroup_size)),
                 required_subgroup: physical.required_subgroup,
+                tiles_at_32: physical.runs_32 && physical.tiles_require_32(),
                 shader_float16: v12.shader_float16 == vk::TRUE,
                 shader_float64: physical.shader_float64,
                 cooperative_matrix: info
