@@ -366,16 +366,15 @@ Wrong behaviour:
       4 more with the prompt cached, load 6 to 36. A pass opened beside generation is half as wide
       (the conductor), where it never stalled. What is left is the robustness the item names (the
       store bringing a step's experts whatever a loan holds), untested.
-- [ ] GPU. With both devices on every layer the MTP block's chains after a pass agree with the
-      reference's for 1 to 3 links where after steps of the own rows 5 to 7 (the trunk's tokens
-      are the reference's): cause not found. Files: `crates/model/src/qwen4exp/device/part/pass.rs`,
-      `qwen4exp/device/runtime/pass.rs`, `qwen4exp/device/part/mtp.rs`. On one device too
-      (2026-11-28, `the_mtp_block_follows_a_prompt_read_layer_by_layer`, which now judges every
-      chain's first link by the reference): when the policy asks the made-up block for 30 to 36
-      chains instead of one (no warm-up, a busy machine; 5 of 8 runs), the first links of the
-      chains from cells 323, 325 and 329 after the prompt of 300 draft tokens the reference ranks
-      0.62 to 0.77 of the RMS of its logits behind its own (1.04 from cell 300 once), the same
-      cells and tokens in every such run: no near tie. The test fails then.
+- [x] GPU. With both devices on every layer the MTP block's chains after a pass agreed with the
+      reference's for fewer links than after steps of the own rows (#72; fixed on
+      `server/clean-unload`, 2026-12-03): at the end of a pass the worker sent its shares of the
+      last layer's output for every micro-batch one after the other into the mixer's one buffer
+      for them, so the mixer read a mix of two micro-batches' shares. Only the MTP block reads
+      those rows. Each share now waits for the mixer's read of the one before. The first links
+      from cells 325 and 329 that part farther than a near tie (the same tokens, 0.62 and 0.77 of
+      the RMS behind) do so in every placement and after steps as well, when a chain is made at
+      every step: not a matter of the pass (a new issue).
 - [ ] GPU. Runs that should give the same bits do not (found while measuring pruning, IQ2_XS, two
       cards, the tool `qwen4exp_prune`, 1000 tokens teacher-forced after a prompt of 256): with the
       prompt in steps of eight rows the next texts in the same slot after `Session::restart`

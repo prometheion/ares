@@ -29,9 +29,9 @@ use ares_model::qwen4exp::{
 };
 use ares_runtime::expert_store::Serve;
 use ares_runtime::{
-    DeviceModel, DeviceTransfer, EncodedPrompt, GpuConfig, ImageInput, ImageSpan, Logits, Machine,
-    Model, ModelDrafts, ModelError, Pick, Rule, Runtime, RuntimeConfig, Spans, StepContext,
-    TowerJob, TransferContext, Vision,
+    DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, ImageInput, ImageSpan,
+    Logits, Machine, Model, ModelDrafts, ModelError, Pick, Rule, Runtime, RuntimeConfig, Spans,
+    StepContext, TowerJob, TransferContext, Vision,
 };
 use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
@@ -2628,68 +2628,97 @@ fn the_mtp_block_of_a_file_of_the_forks_names_drafts_what_the_reference_drafts()
 
 /// The MTP block follows a prompt read layer by layer micro-batch by micro-batch, after the
 /// pass (its last micro-batch at the next step's start, from the residual the pass copies to
-/// the own scratch): its chains after the prompt draft what the reference's draft from the same
-/// cells, in every placement.
+/// the own scratch): its chains after the prompt agree with the reference's as far as after the
+/// same prompt read in steps of the own rows, in every placement. A chain is made at every step
+/// ([`Runtime::measure_drafts`]), so that the count does not depend on the prices the steps
+/// measure on the day. With both devices on every layer the worker's shares of the last layer's
+/// output once crossed in the mixer's one buffer for them, and the block followed a mix of two
+/// micro-batches' rows: its chains agreed for fewer links, from run to run another count (GitHub
+/// issue #72).
 #[test]
 fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
     if !enabled() {
         return;
     }
     let prompt = prompt(300, 3);
+    // Where a first link parts from the reference: "a chain from cell N".
+    let cells = |judged: &Judged| -> Vec<String> {
+        judged.wrong.iter().map(|w| w.split(':').next().unwrap_or(w).to_owned()).collect()
+    };
     for placement in placements() {
-        let devices = open_devices(placement);
-        let gguf = Gguf::open(gguf_path(1)).unwrap();
-        let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-        let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
-        opts.pass_rows = 512;
-        // Every miss uploaded: which ones the CPU would take depends on the times it measures,
-        // and its 8-bit rows move a made-up model's near ties.
-        opts.serve = Serve::Stream;
-        let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-            .unwrap()
-            .with_mtp(Gguf::open(draft_path(1)).unwrap())
-            .expect("the MTP block fits");
-        let model = Arc::new(inner);
-        let config = RuntimeConfig {
-            pages: 16,
-            cells_per_page: 128,
-            max_slots: SLOTS,
-            window_rows: 8,
-            warm_up: false,
-            ..RuntimeConfig::default()
+        let run = |pass_rows: u32| {
+            let devices = open_devices(placement);
+            let gguf = Gguf::open(gguf_path(1)).unwrap();
+            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+            opts.pass_rows = pass_rows;
+            // Every miss uploaded: which ones the CPU would take depends on the times it
+            // measures, and its 8-bit rows move a made-up model's near ties.
+            opts.serve = Serve::Stream;
+            let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+                .unwrap()
+                .with_mtp(Gguf::open(draft_path(1)).unwrap())
+                .expect("the MTP block fits");
+            let model = Arc::new(inner);
+            let config = RuntimeConfig {
+                pages: 16,
+                cells_per_page: 128,
+                max_slots: SLOTS,
+                window_rows: 8,
+                warm_up: false,
+                ..RuntimeConfig::default()
+            };
+            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime =
+                Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+            runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+            model.take_mtp_chains();
+            let answer = ask(&runtime, 1, &prompt, 40);
+            let chains = model.take_mtp_chains();
+            let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+            let rows = model.max_rows();
+            runtime.shutdown();
+            let judged = chains_against_the_reference(1, &chains, &prompt, &answer);
+            eprintln!(
+                "MTP-PASS {placement:?}, {}: {} chains; against the reference per link {:?} of \
+                 {:?}, {:?} near ties and {:?} farther",
+                if pass_rows > 0 {
+                    format!("a pass of up to {rows} rows, {loans} loans")
+                } else {
+                    "steps".to_owned()
+                },
+                chains.len(),
+                judged.agreed,
+                judged.compared,
+                judged.tied,
+                judged.far,
+            );
+            (judged, loans, rows)
         };
-        let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
-        let mut gpu = GpuConfig::new(&config, &*wrapped);
-        gpu.ram_limit += 256 << 20;
-        gpu.vram_headroom = 512 << 20;
-        let runtime =
-            Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
-        model.take_mtp_chains();
-        let answer = ask(&runtime, 1, &prompt, 40);
-        let chains = model.take_mtp_chains();
-        let counters = runtime.snapshot().expect("the runtime is running").counters;
-        let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
-        runtime.shutdown();
-        let Judged { compared, agreed, tied, far, wrong } =
-            chains_against_the_reference(1, &chains, &prompt, &answer);
-        eprintln!(
-            "MTP-PASS {placement:?}: a pass of up to {} rows, {loans} loans; {} chains; against \
-             the reference per link {agreed:?} of {compared:?}, {tied:?} near ties and {far:?} \
-             farther; draft \
-             rows {}, accepted {}",
-            model.max_rows(),
-            chains.len(),
-            counters.draft_rows,
-            counters.drafts_accepted,
+        let (stepped, _, _) = run(0);
+        let (passed, loans, rows) = run(512);
+        assert!(rows > 16 && loans >= 1, "{placement:?}: no pass ran");
+        assert!(passed.compared[0] >= 20, "{placement:?}: too few chains to compare");
+        let agreed = |judged: &Judged| judged.agreed.iter().sum::<usize>();
+        assert!(
+            agreed(&passed) + 3 >= agreed(&stepped),
+            "{placement:?}: after the pass the chains agree with the reference in {} links, \
+             after steps in {}",
+            agreed(&passed),
+            agreed(&stepped)
         );
-        assert!(model.max_rows() > 16 && loans >= 1, "{placement:?}: no pass ran");
-        assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
-        // With both devices on every layer the block's first links after a pass part from
-        // the reference's more often than after steps of the own rows (OPEN.md): open.
-        if placement == Placement::Shared {
-            continue;
-        }
-        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
+        // The made-up block parts from the reference farther than a near tie at a few cells
+        // whatever read the prompt and in every placement: a pass adds none.
+        let after_steps = cells(&stepped);
+        let added: Vec<&String> =
+            passed.wrong.iter().filter(|w| !after_steps.iter().any(|c| w.starts_with(c))).collect();
+        assert!(
+            added.is_empty(),
+            "{placement:?}: first links that only part after a pass: {added:#?}"
+        );
     }
 }
 

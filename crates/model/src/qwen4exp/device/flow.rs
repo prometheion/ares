@@ -156,6 +156,9 @@ pub(super) struct Flow {
     pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
+    /// Both devices on every layer, at the end of a pass (its number): per micro-batch, what
+    /// happens once the mixer has read the worker's share of the last layer's output.
+    pub(super) pass_reads: Mutex<(u64, Vec<Arc<ares_cuda::Event>>)>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
@@ -265,6 +268,7 @@ impl Flow {
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
+            pass_reads: Mutex::new((0, Vec::new())),
             worker_lag: None,
             far: Vec::new(),
             far_live: Mutex::new(Vec::new()),
