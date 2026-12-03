@@ -572,6 +572,8 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The heat as the RAM tier sees it: nothing for experts VRAM holds.
     ram_worth: ExpertHeat,
     worth_stale: Vec<bool>,
+    /// Whether the steps teach the heat ([`ExpertStore::learn`]).
+    learning: bool,
     guesses: GuessQueue,
     /// Per RAM pool and slot: where each matrix's bytes start in its buffer.
     ram_skip: Vec<Vec<[u32; 3]>>,
@@ -993,6 +995,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut store = Self {
             ram_worth: ExpertHeat::new(layers.len(), n_experts, 1.0),
             worth_stale: vec![true; layers.len()],
+            learning: true,
             guesses: GuessQueue::new(),
             ram_skip,
             step: 0,
@@ -1182,7 +1185,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             *phase = Phase::Passed;
         }
         self.phase[layer] = Phase::Open;
-        self.heat.record(layer, picks);
+        if self.learning {
+            self.heat.record(layer, picks);
+        }
         self.guesses.forget_layer(layer);
         self.ahead_routed(layer, picks);
         self.worth_stale[layer] = true;
@@ -1236,8 +1241,10 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Adds routing to the heat: `counts[e]` rows of `layer` went to expert
     /// `e`, each weighing `weight`.
     pub fn record_counts(&mut self, layer: usize, counts: &[u32], weight: f32) {
-        self.heat.record_counts(layer, counts, weight);
-        self.worth_stale[layer] = true;
+        if self.learning {
+            self.heat.record_counts(layer, counts, weight);
+            self.worth_stale[layer] = true;
+        }
     }
 
     /// The running step has ended on the devices. Guesses for it are over,
@@ -1265,7 +1272,10 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
             self.shrink_vram(device, elastic::STEP_WAIT)?;
         }
-        if self.config.decay_every > 0 && self.step.is_multiple_of(self.config.decay_every) {
+        if self.learning
+            && self.config.decay_every > 0
+            && self.step.is_multiple_of(self.config.decay_every)
+        {
             self.heat.decay();
             self.worth_stale.fill(true);
         }

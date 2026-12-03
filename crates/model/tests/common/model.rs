@@ -204,8 +204,8 @@ impl Model for Wrapped {
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         self.inner.before_step(record)
     }
-    fn measured(&self) {
-        self.inner.measured();
+    fn measuring(&self, on: bool) {
+        self.inner.measuring(on);
     }
     fn idle(&self) {
         self.inner.idle();

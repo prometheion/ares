@@ -119,6 +119,12 @@ pub struct RuntimeConfig {
     /// chain), where drafts and the pieces of a prompt are decided from. The
     /// measurements are kept up to date by every step that runs.
     pub warm_up: bool,
+    /// Whether the warm-up measures the price of a step (`true`), or runs only
+    /// its first steps and leaves the measurement to
+    /// [`crate::Runtime::measure_prices`], which the owner calls once the model
+    /// serves as it will: a mixture of experts whose tiers are filled after the
+    /// start would otherwise be measured while its steps wait for the drive.
+    pub warm_up_prices: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -147,6 +153,7 @@ impl Default for RuntimeConfig {
             stats_window: crate::timing::DEFAULT_WINDOW,
             watchdog: Some(Duration::from_secs(600)),
             warm_up: true,
+            warm_up_prices: true,
         }
     }
 }

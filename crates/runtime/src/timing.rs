@@ -448,17 +448,24 @@ impl Stats {
     }
 }
 
-/// What the warm-up measured before the first request: the price of a step by
-/// its rows and the time of the model's own draft chain by its links, with
-/// no context to speak of, and what the measuring cost. The tables the
-/// conductor decides drafts and pieces of prompt from start as these.
+/// What was measured before the first request (by the warm-up, or by
+/// [`Runtime::measure_prices`](crate::Runtime::measure_prices)): the price of
+/// a step by its rows and the time of the model's own draft chain by its
+/// links, with no context to speak of, and what the measuring cost. The
+/// tables the conductor decides drafts and pieces of prompt from start as
+/// these.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Calibration {
-    /// Steps run, the warm-up's first three included.
+    /// Steps the measurement ran.
     pub steps: u32,
     pub seconds: f64,
-    /// `(rows, milliseconds)` of the steps measured.
+    /// `(rows, milliseconds)` of the steps measured: the prices set.
     pub step_ms: Vec<(u32, f64)>,
+    /// `(rows, milliseconds)` of the sizes that measured more than a size of
+    /// more rows, and whose price was held to that one's: a step of more rows
+    /// does the work of one of fewer, so the smaller one waited for something
+    /// else (an expert from the drive).
+    pub held: Vec<(u32, f64)>,
     /// Per drafter of the model ([`Model::drafters`](crate::Model::drafters)),
     /// `(drafts, milliseconds)` of the steps that only draft measured: empty
     /// for a model without drafters.

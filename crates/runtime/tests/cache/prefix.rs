@@ -1599,3 +1599,20 @@ fn a_long_step_reports_its_share_while_it_runs() {
     assert!(elapsed[1] >= 2000 && elapsed[2] >= 3000 && elapsed[3] >= 3600, "{elapsed:?}");
     e.consistent();
 }
+
+/// The steps that measure the price of a step after the start ([`Runtime::measure_prices`],
+/// #70) take pages of the pool that nobody holds, and give them back: what the cache holds of a
+/// prompt read before them is found after them, whole.
+#[test]
+fn the_steps_that_measure_the_prices_leave_what_the_cache_holds() {
+    let prompt = Rng(11).prompt(100);
+    let model = model(Some(CHECKPOINT), |_| {});
+    let e = engine(&model, config(256, 16));
+    let first = e.ask(&prompt, 40);
+    e.rt.measure_prices().unwrap();
+    assert!(e.snapshot().calibration.is_some());
+    let second = e.ask(&prompt, 40);
+    assert_eq!(second.run.usage.cached_prompt_tokens, 99);
+    assert_eq!(second.run.text, first.run.text);
+    e.consistent();
+}

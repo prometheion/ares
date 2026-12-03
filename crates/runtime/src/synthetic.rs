@@ -432,7 +432,8 @@ impl SyntheticModel {
         Ok(Self { config: Arc::new(config), seen: Arc::default(), measured: Default::default() })
     }
 
-    /// How often [`Model::measured`] was called.
+    /// How often a measurement of the price of a step ended
+    /// ([`Model::measuring`] with `false`).
     pub fn measured_calls(&self) -> u32 {
         self.measured.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -548,8 +549,10 @@ impl SyntheticModel {
 }
 
 impl Model for SyntheticModel {
-    fn measured(&self) {
-        self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn measuring(&self, on: bool) {
+        if !on {
+            self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn card(&self) -> ModelCard {

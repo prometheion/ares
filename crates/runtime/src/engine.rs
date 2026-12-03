@@ -506,6 +506,40 @@ impl Runtime {
         }
     }
 
+    /// Measures the price of a step and of the drafters' chains now, as the
+    /// warm-up does, and returns when it is done: the tables that drafts and
+    /// the pieces of prompts are decided from start again from what the steps
+    /// cost now. For an engine that started without that measurement
+    /// ([`RuntimeConfig::warm_up_prices`]): a server calls it when the model
+    /// serves as it will, after the tiers of a mixture of experts are filled,
+    /// so that a step of a few rows is not priced by what it waited for the
+    /// drive. Refused while a request runs or waits; a device that fails in it
+    /// fails the engine, as in any step.
+    pub fn measure_prices(&self) -> Result<(), RuntimeError> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let sent = match self.commands.lock().expect("commands").as_ref() {
+            Some(sender) => sender.send(Command::MeasurePrices { reply }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            return Err(RuntimeError::Thread("the engine has stopped".into()));
+        }
+        // A step that never ends is the watchdog's, as in the warm-up.
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(measured) => return measured,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stuck.load(Ordering::Acquire) => {
+                    let why = self.failure.get().cloned().unwrap_or_default();
+                    return Err(RuntimeError::Thread(format!("the measurement stopped: {why}")));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RuntimeError::Thread("the conductor ended while measuring".into()));
+                }
+            }
+        }
+    }
+
     /// From now on every window that may carry drafts carries `links` of the drafter of `kind`,
     /// whatever they cost and however sure the drafter is of them, and no others; `None` ends that.
     /// How many of them are accepted is then a fact about the drafter alone, and two drafters that

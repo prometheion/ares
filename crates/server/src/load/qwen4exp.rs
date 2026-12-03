@@ -42,7 +42,7 @@ use super::devices::{
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, products_line};
 use super::ram::{Budget, Rest};
-use super::start::{self, Engine, log_started};
+use super::start::{self, Engine, log_prices, log_started};
 use super::{LoadError, Loaded, VRAM_HEADROOM, join, log_context, model_error, refuse, short};
 use crate::models::Site;
 use crate::plan::{
@@ -224,15 +224,21 @@ pub(super) fn load(
         window: if drafts { window } else { 1 },
         max_rows: 0,
         context: context.tokens,
+        prices_later: true,
     };
     let runtime = start::start(&model, devices, options, site, &budget, engine, template, begun)?;
     log_steps_taken(&model, own_rows, max_rows, pass_rows);
     log_started(&runtime, budget.ssd.as_ref(), &model.drafters());
     fill_tiers(&runtime, &model, &name, stop)?;
-    // The warm-up measured the prices of steps while the tiers were cold, which makes every
-    // window dear (one row 30.9 ms, two rows 114.8 ms on two cards, 2026-11-27): they are tried
-    // again from the first steps on, on the filled tiers.
-    runtime.age_prices();
+    // The price of a step is measured on the tiers the fill left: measured before it, a step of
+    // a few rows waited for the drive and every window looked dear (one row 22.9 ms, two rows
+    // 118.7 on two cards, 2026-11-25; #70). A server that stops measures nothing more.
+    if !stop.load(std::sync::atomic::Ordering::Acquire) {
+        runtime
+            .measure_prices()
+            .map_err(|e| LoadError::Start(format!("measuring the price of a step: {e}")))?;
+        log_prices(&runtime, &model.drafters());
+    }
     log_expert_costs(&model);
     log_taken(&model, &config, &held, options.ram)?;
     match near {

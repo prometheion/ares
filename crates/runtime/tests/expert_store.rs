@@ -136,6 +136,28 @@ fn an_entry_appears_only_after_the_bytes() {
     rig.assert_usable(1, 2);
 }
 
+/// The steps that measure what a step costs route token 0 at every position, and they run
+/// after the tiers were filled from the usage profile (#70): with the store told so
+/// ([`ExpertStore::learn`]), they leave the heat as it was, and it does not age with them.
+#[test]
+fn steps_that_teach_nothing_leave_the_heat_as_it_was() {
+    let mut rig = rig(4, 8, recent_first);
+    rig.step(&[&[1, 2][..], &[3, 4][..], &[5, 6][..]]);
+    let heat = |rig: &Rig| -> Vec<Vec<f32>> {
+        (0..LAYERS).map(|l| rig.store.heat().layer(l).to_vec()).collect()
+    };
+    let before = heat(&rig);
+    rig.store.learn(false);
+    for _ in 0..3 {
+        rig.step(&[&[7, 8][..], &[9, 10][..], &[11, 12][..]]);
+    }
+    assert_eq!(heat(&rig), before, "the steps that measure taught the heat");
+    rig.store.learn(true);
+    rig.step(&[&[7, 8][..], &[9, 10][..], &[11, 12][..]]);
+    let after = heat(&rig);
+    assert!(after[0][7] > 0.0 && after[0][1] < before[0][1], "{after:?}");
+}
+
 #[test]
 fn an_evicted_expert_goes_down_to_ram_and_comes_back_without_a_read() {
     // 3 slots per layer in VRAM (2 for a step, 1 free), 6 in RAM.
