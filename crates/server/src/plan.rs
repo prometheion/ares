@@ -177,6 +177,9 @@ pub struct LoadOptions {
     /// The longest one step may take, in seconds (`RuntimeConfig::watchdog`;
     /// 0: no watch). `None`: the runtime's default.
     pub watchdog: Option<u64>,
+    /// Log a profile of the steps every this many steps of a device
+    /// (`ares_runtime::ProfileLog`; on Vulkan with the device's timestamps). `None`: none.
+    pub step_profile: Option<u32>,
     /// Pruning of the picks of a mixture of experts that only the SSD holds.
     /// `None`: none, the output as the model gives it.
     pub expert_prune: Option<ExpertPrune>,
@@ -237,6 +240,7 @@ impl LoadOptions {
             queue: None,
             generation_floor: None,
             watchdog: None,
+            step_profile: None,
             expert_prune: None,
             mmproj: None,
             mmproj_weights: ProjectorWeights::Ram,

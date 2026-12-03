@@ -64,6 +64,7 @@ mod guard;
 mod image;
 mod links;
 mod model;
+mod profile;
 mod ram;
 mod record;
 mod sampling;
@@ -94,6 +95,7 @@ pub use model::{
     Durable, EncodedPrompt, FarPages, GraphCounts, LinkSpec, Logits, Model, ModelDrafts,
     ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext, Vision, share_of,
 };
+pub use profile::ProfileLog;
 pub use ram::{
     CacheBuffer, ContextLock, ContextRegion, ContextShort, LockedChunk, Look, Machine, Meminfo,
     MemorySource, PinnedRam, PlaceChunks, Rule, Verdict,

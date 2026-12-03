@@ -44,6 +44,7 @@ use crate::model::{
     Backend, DeviceContext, DeviceModel, DeviceTransfer, Model, ModelError, Split, StepContext,
     TowerJob, TransferContext,
 };
+use crate::profile::{ProfileLog, StepProfile};
 use crate::ram::{Machine, PinnedRam};
 use crate::record::{self, RecordView};
 use crate::sync::{Bell, WakeCounts, Woke};
@@ -76,6 +77,10 @@ pub struct GpuConfig {
     pub page_bytes: Vec<u64>,
     /// The cells of a page, which the model lays its pages out for.
     pub cells_per_page: u32,
+    /// Where the device threads log a profile of their steps, and how often; `None` logs
+    /// none. The device's own side of it (the time of every command, from timestamps) needs
+    /// a device whose streams take a profile (`ares_vulkan::Device::profile_streams`).
+    pub profile: Option<ProfileLog>,
     /// The places for checkpoints of recurrent state on each device: as many
     /// as the conductor uses, which follow from its checkpoint budget.
     pub checkpoints: u32,
@@ -128,6 +133,7 @@ impl GpuConfig {
                     .collect()
             },
             cells_per_page: config.cells_per_page,
+            profile: None,
         }
     }
 }
@@ -820,6 +826,8 @@ struct Worker<B: Backend> {
     draft_probs: Vec<f32>,
     draft_ms: f64,
     inexact: Vec<u32>,
+    /// The step profile, when the configuration asks for one.
+    profile: Option<StepProfile>,
 }
 
 /// A device in an error message: its name and the driver's number for it.
@@ -1128,6 +1136,10 @@ impl<B: Backend> Worker<B> {
             draft_probs: Vec::with_capacity(max_rows as usize),
             draft_ms: 0.0,
             inexact: Vec::with_capacity(max_rows as usize),
+            profile: config
+                .profile
+                .clone()
+                .map(|log| StepProfile::new(log, device_text::<B>(&device))),
             device,
             stream,
             kernels,
@@ -1355,6 +1367,17 @@ impl<B: Backend> Worker<B> {
         self.model.wait(end)?;
         times.readback_ns = wait_begun.elapsed().as_nanos() as u64;
 
+        if let Some(profile) = &mut self.profile {
+            let work = stream.take_profile()?;
+            profile.add(
+                begun,
+                meta.after_idle,
+                view.rows(),
+                times.enqueue_ns + times.upload_ns,
+                times.readback_ns,
+                work,
+            );
+        }
         times.device_ns = (f64::from(end.elapsed_ms_since(&self.start)?) * 1e6) as u64;
         if self.have_previous && !meta.after_idle {
             let previous = &self.ends[1 - self.next_end];

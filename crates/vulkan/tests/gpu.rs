@@ -988,6 +988,54 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
     }
 }
 
+/// On a device whose streams take a profile, the profile counts every launch by its kernel,
+/// and what was taken is gone.
+#[test]
+fn a_profiled_stream_counts_every_launch_by_its_kernel() {
+    if gpus().is_none() {
+        return;
+    }
+    const ROUNDS: u32 = 300;
+    for Gpu { device, kernels } in &isolated() {
+        let n = 4096u32;
+        device.profile_streams(true).unwrap();
+        let stream = Stream::new(device).unwrap();
+        device.profile_streams(false).unwrap();
+        let x = upload_f32(device, &vec![1.0; n as usize]);
+        let [a, b, c] = [(); 3].map(|()| upload_f32(device, &vec![0.0; n as usize]));
+        for _ in 0..ROUNDS {
+            // SAFETY: every buffer holds `n` values on this device and outlives the
+            // synchronisation below.
+            unsafe {
+                kernels.add_f32(&stream, b.ptr(), x.ptr(), n).unwrap();
+                kernels.add_f32(&stream, c.ptr(), x.ptr(), n).unwrap();
+                kernels.add_f32(&stream, a.ptr(), b.ptr(), n).unwrap();
+                kernels.add_f32(&stream, a.ptr(), c.ptr(), n).unwrap();
+            }
+        }
+        stream.synchronize().unwrap();
+        let k = ROUNDS as f32;
+        assert!(read_f32(&b, n as usize).iter().all(|v| *v == k));
+        assert!(read_f32(&c, n as usize).iter().all(|v| *v == k));
+        let sums = read_f32(&a, n as usize);
+        assert!(
+            sums.iter().all(|v| *v == k * (k + 1.0)),
+            "{} of {n} sums are not {}",
+            sums.iter().filter(|v| **v != k * (k + 1.0)).count(),
+            k * (k + 1.0)
+        );
+        let profile = stream.take_profile().unwrap().expect("a profiled stream");
+        eprintln!("{device:?}: {}", profile.summary(u64::from(ROUNDS), 3));
+        assert_eq!(profile.dispatches, u64::from(4 * ROUNDS));
+        assert_eq!(profile.kernels[&std::sync::Arc::from("add_f32")].count, u64::from(4 * ROUNDS));
+        assert!(profile.busy_ns > 0.0 && profile.unread == 0, "{profile:?}");
+        assert!(profile.submits >= 1 && profile.host_waits <= 2 * u64::from(ROUNDS));
+        // What was taken is gone; a stream of an unprofiled device has none.
+        assert_eq!(stream.take_profile().unwrap().map(|p| p.dispatches), Some(0));
+        assert!(Stream::new(device).unwrap().take_profile().unwrap().is_none());
+    }
+}
+
 /// Launches of different kernels in a row, so the pipeline changes between
 /// commands (and is rebound), checked against the CPU.
 #[test]

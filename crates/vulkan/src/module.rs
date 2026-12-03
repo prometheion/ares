@@ -25,6 +25,8 @@ struct ModuleInner {
     exactly_32: bool,
     /// The invocations of its workgroup along x, as the SPIR-V declares them.
     workgroup: Workgroup,
+    /// The shader's name, for a profile: the crate's name of the image, else `shader`.
+    name: Arc<str>,
 }
 
 impl Drop for ModuleInner {
@@ -227,12 +229,14 @@ impl Module {
         // length it declares; the driver copies it.
         let raw = unsafe { device.raw().create_shader_module(&info, None) }
             .check("vkCreateShaderModule")?;
+        let name = crate::weights::image_name(spirv).unwrap_or_else(|| "shader".to_owned());
         Ok(Self(Arc::new(ModuleInner {
             device: device.clone(),
             raw,
             entries,
             exactly_32,
             workgroup,
+            name: Arc::from(name),
         })))
     }
 
@@ -312,7 +316,21 @@ impl Module {
         if let Some(stats) = &device.0.pipeline_stats {
             print_pipeline_stats(stats, pipelines[0], name);
         }
-        Ok(Function(Arc::new(FunctionInner { module: self.clone(), raw: pipelines[0] })))
+        // The kernel's name in a profile: the shader's, its entry point where that is not
+        // `main`, and its constants.
+        let mut label = self.0.name.to_string();
+        if name != "main" {
+            label = format!("{label}:{name}");
+        }
+        if !constants.is_empty() {
+            let values: Vec<String> = constants.iter().map(|(_, v)| v.to_string()).collect();
+            label = format!("{label}[{}]", values.join(","));
+        }
+        Ok(Function(Arc::new(FunctionInner {
+            module: self.clone(),
+            raw: pipelines[0],
+            name: Arc::from(label),
+        })))
     }
 }
 
@@ -359,6 +377,8 @@ fn print_pipeline_stats(
 struct FunctionInner {
     module: Module,
     raw: vk::Pipeline,
+    /// The kernel's name in a profile.
+    name: Arc<str>,
 }
 
 impl Drop for FunctionInner {
@@ -459,6 +479,12 @@ impl Function {
 
     pub(crate) fn raw(&self) -> vk::Pipeline {
         self.0.raw
+    }
+
+    /// The kernel's name: its shader's, the entry point where it is not `main`, and the values
+    /// of its specialization constants.
+    pub fn name(&self) -> Arc<str> {
+        self.0.name.clone()
     }
 
     /// Enqueues one launch of the kernel on `stream`: `grid` is the number of

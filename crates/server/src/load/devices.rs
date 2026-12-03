@@ -356,6 +356,8 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     let open = |ordinal: u32| -> ares_vulkan::Result<(ares_vulkan::Device, u32)> {
         let device = ares_vulkan::Device::open(ordinal)?;
         let attention = ares_vulkan::AttentionKernels::load(&device)?;
+        // The streams of the steps take the timestamps of the step profile (`--step-profile`).
+        device.profile_streams(options.step_profile.is_some())?;
         Ok((device, attention.plan_config().target_blocks))
     };
     let opened = survivors(

@@ -11,6 +11,19 @@ GPU that CUDA 13 does not run on.
 - A stream records commands into a command buffer and submits them in
   batches. Recording a launch costs under a microsecond; submitting every
   launch on its own would cost about ten.
+- **The step profile** (#134, `src/profile.rs`, the server's `--step-profile
+  <STEPS>`). On a device whose streams take a profile
+  (`Device::profile_streams`), every command is framed by a timestamp at the
+  top of the pipe after its barrier and one at the bottom; a stream's profile
+  (`Stream::take_profile`) is the commands' own time by kernel, the device's
+  time between two commands of a batch (the barrier and the launch), between
+  two batches of one take (the device waiting for the host to submit) and
+  before the take's first command (between steps, where the runtime takes it
+  once a step), and the device's submissions and host waits. The runtime's
+  device threads add the host's time recording and waiting a step and log a
+  line every `STEPS` steps. A kernel is named by its shader (the image's name
+  in `shader_images.rs`, its variant after `#`), its entry point where that is
+  not `main`, and its specialization constants.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.

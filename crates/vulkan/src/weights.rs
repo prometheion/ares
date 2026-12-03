@@ -32,6 +32,23 @@ pub(crate) fn image(name: &str) -> Result<&'static [u8]> {
         .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
 }
 
+/// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
+/// it has several that differ), for a profile; `None` for a binary of no shader of this crate.
+pub(crate) fn image_name(spirv: &[u8]) -> Option<String> {
+    let same = |a: &[u8], b: &[u8]| a.as_ptr() == b.as_ptr() && a.len() == b.len();
+    let named = |image: &Image, at: usize| match at {
+        0 => image.name.to_owned(),
+        at if image.variants[at] == image.variants[0] => image.name.to_owned(),
+        at => format!("{}#{}", image.name, at + 1),
+    };
+    let find = |equal: &dyn Fn(&[u8], &[u8]) -> bool| {
+        IMAGES.iter().find_map(|image| {
+            image.variants.iter().position(|v| equal(v, spirv)).map(|at| named(image, at))
+        })
+    };
+    find(&same).or_else(|| find(&|a: &[u8], b: &[u8]| a == b))
+}
+
 macro_rules! spv {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8]

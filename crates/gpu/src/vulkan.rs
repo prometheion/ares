@@ -114,6 +114,10 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
         Ok(ares_vulkan::Stream::wait_event(self, event)?)
     }
 
+    fn take_profile(&self) -> Result<Option<crate::WorkProfile>> {
+        Ok(ares_vulkan::Stream::take_profile(self)?)
+    }
+
     unsafe fn copy_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe { ares_vulkan::Stream::copy_from_host(self, vk(dst), src, len) }?)

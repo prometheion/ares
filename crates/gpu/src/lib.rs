@@ -52,6 +52,9 @@ pub use ares_cuda::{
 /// step that reads it).
 pub use ares_cuda::gate;
 
+/// A profile of a stream's work on the device (Vulkan's, `ares_vulkan::WorkProfile`).
+pub use ares_vulkan::{KernelTime, WorkProfile};
+
 /// A table of the kernels of a device layout as a report and the log show it, for either
 /// backend: per bucket of rows the kernel of each precision and its probe's time.
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +297,12 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     ///
     /// As `ares_cuda::Stream::fill`.
     unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()>;
+    /// What the stream's finished work measured since the last call, on a device whose streams
+    /// take a profile (`ares_vulkan::Device::profile_streams`); `None` elsewhere, and always on
+    /// CUDA, whose steps run as graphs.
+    fn take_profile(&self) -> Result<Option<WorkProfile>> {
+        Ok(None)
+    }
 }
 
 /// A point in a stream.
