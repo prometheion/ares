@@ -36,7 +36,7 @@ use ares_api::{
     Engine as _, Event, EventSink, FinishReason, GenerateRequest, Message, Prompt, RequestId, Role,
     Sampling, Usage,
 };
-use ares_cuda::{Device, Precision, Wait, device_count};
+use ares_cuda::{CacheFormat, Device, Precision, Wait, device_count};
 use ares_model::qwen35::device::{Options, Qwen35, Rows, Session, Spread, Wanted};
 use ares_runtime::{
     Clock, ExecError, Executor, GpuConfig, GpuExecutor, Model, Pick, Runtime, RuntimeConfig,
@@ -179,6 +179,28 @@ fn rig_following(
     tweak: Tweak<'_>,
     machine: Option<Arc<ares_runtime::Machine>>,
 ) -> Rig {
+    rig_built(path, layout, cached, tweak, machine, None)
+}
+
+/// [`rig`] with the formats of K and V given, whatever the environment says.
+fn rig_kv(
+    path: &PathBuf,
+    layout: Layout,
+    cached: bool,
+    tweak: Tweak<'_>,
+    kv: (CacheFormat, CacheFormat),
+) -> Rig {
+    rig_built(path, layout, cached, tweak, None, Some(kv))
+}
+
+fn rig_built(
+    path: &PathBuf,
+    layout: Layout,
+    cached: bool,
+    tweak: Tweak<'_>,
+    machine: Option<Arc<ares_runtime::Machine>>,
+    kv: Option<(CacheFormat, CacheFormat)>,
+) -> Rig {
     let options = kv_env::with_env(Options {
         precision: Precision::Exact,
         max_rows: 128,
@@ -187,6 +209,7 @@ fn rig_following(
         pipeline_rows: 32,
         ..Options::default()
     });
+    let options = Options { kv: kv.unwrap_or(options.kv), ..options };
     // The model answers at once, without thinking aloud: a text to copy has
     // words that follow with a wide margin, which the rounding of a row does
     // not tip.
@@ -246,6 +269,17 @@ struct Answer {
 
 impl Rig {
     fn submit(&self, messages: &[Message], max_tokens: u32) -> mpsc::Receiver<Answer> {
+        self.submit_with(messages, max_tokens, false)
+    }
+
+    /// [`Rig::submit`]; with `whole` the reply goes on past the end token, to
+    /// `max_tokens`.
+    fn submit_with(
+        &self,
+        messages: &[Message],
+        max_tokens: u32,
+        whole: bool,
+    ) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
         let text = Arc::new(Mutex::new(String::new()));
         let sink = EventSink::new(move |event| {
@@ -270,7 +304,11 @@ impl Rig {
                         variables: Vec::new(),
                         continue_final: false,
                     },
-                    sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+                    sampling: Sampling {
+                        temperature: Some(0.0),
+                        ignore_eos: whole,
+                        ..Sampling::default()
+                    },
                     max_tokens: Some(max_tokens),
                     stop: Vec::new(),
                     draft: true,
@@ -632,6 +670,47 @@ fn the_picks_of_a_request_that_starts_from_the_cache_have_the_logits_they_have_w
         // Rounding, not state: a state that was not restored changes the
         // first logit by a good part of itself.
         assert!(widest < 5e-3, "{layout:?}: the logits part by {widest:.1e}");
+    }
+}
+
+/// The same short prompt three times with the cache, greedy and without
+/// drafts, with K and V in `q5`, whose tiles are converted once they leave the
+/// newest cells: each request computes its whole prompt and reply, and all
+/// three have the picks of an engine without a cache, bit for bit. Until
+/// #140 the second and the third took, for every page of the reply that the
+/// first had generated, the first's page in place of their own: converted
+/// already where their own was still exact, so the rows after it read other
+/// bits.
+#[test]
+fn a_request_that_computes_everything_has_the_picks_it_has_without_the_cache() {
+    let Some(path) = model_path() else { return };
+    // Shorter than a page, so that no request starts from the cache; a reply
+    // that goes past the newest cells of `q5` (256 to 383) by several pages.
+    let prompt = vec![user("Count from 1 to 1000, one number per line, and nothing else.")];
+    let reply = 6 * PAGE;
+    let kv = (CacheFormat::Q5, CacheFormat::Q5);
+    for layout in layouts() {
+        let cold = rig_kv(&path, layout, false, &no_drafts, kv);
+        let want_answer = cold.submit_with(&prompt, reply, true).recv().unwrap();
+        let want = picks_since(&cold, 0);
+        drop(cold);
+        let cached = rig_kv(&path, layout, true, &no_drafts, kv);
+        for run in 0..3 {
+            let before = cached.picks.lock().unwrap().len();
+            let answer = cached.submit_with(&prompt, reply, true).recv().unwrap();
+            let got = picks_since(&cached, before);
+            report(&format!("run {run}"), layout, &answer);
+            assert_eq!(answer.usage.cached_prompt_tokens, 0, "{layout:?}: run {run}");
+            assert_eq!(answer.usage.completion_tokens, reply, "{layout:?}: run {run}");
+            let (same, widest) = compare_picks(&format!("run {run}"), &want, &got);
+            eprintln!(
+                "RES {layout:?} run {run}: {same} of {} logits bit for bit those of the engine \
+                 without a cache, widest difference {widest:.1e}",
+                want.len()
+            );
+            assert_eq!(same, want.len(), "{layout:?}: run {run} reads other bits");
+            assert_eq!(answer.text, want_answer.text, "{layout:?}: run {run}");
+        }
     }
 }
 
