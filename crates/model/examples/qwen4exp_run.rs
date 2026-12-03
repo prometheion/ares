@@ -817,7 +817,7 @@ fn run() -> Result<(), AnyError> {
         for (shape, choice) in &part.experts {
             println!(
                 "    experts {} / {}: measured {}, gate and up in the second shape at 1/2/4/8 \
-                 rows {:?} ({:?} us), down in rows {} ({:?} us)",
+                 rows {:?} ({:?} us), down in rows {:?} ({:?} us)",
                 shape.gate_ty,
                 shape.down_ty,
                 choice.measured,

@@ -90,9 +90,9 @@ const WHOLE_ROW_GATE_UP: [GgmlType; 2] = [GgmlType::IQ2_XXS, GgmlType::IQ1_M];
 const GATE_UP_SHAPED: [GgmlType; 3] = [GgmlType::IQ2_S, GgmlType::Q4_K, GgmlType::Q5_K];
 
 /// The down types that have a kernel in rows (`ares_expert_down_rows_*`: a warp takes 4 output
-/// rows whole, 2 warps a block): those of blocks of 32 values in the UD files. It sums in
-/// another order than the template's kernel, so one of the two runs for every number of rows of
-/// a shape on a device; which is measured ([`ExpertKernels::measure`]).
+/// rows whole, 2 warps a block): those of blocks of 32 values in the UD files. It gives the bits
+/// of the template's kernel; which of the two runs for each number of rows is measured
+/// ([`ExpertKernels::measure`]).
 const DOWN_IN_ROWS: [GgmlType; 2] = [GgmlType::Q5_1, GgmlType::Q8_0];
 
 /// Threads of a block of the second shape of gate and up, and output rows of a block of the
@@ -102,15 +102,15 @@ const DOWN_ROWS_THREADS: u32 = 64;
 const DOWN_ROWS_PER_BLOCK: u32 = 8;
 
 /// How the decode kernels of the experts run the layers of one shape on one device
-/// ([`ExpertKernels::measure`]). Every choice gives a row the same bits alone and in a batch:
-/// the two shapes of gate and up the same bits, and down one form for every number of rows.
+/// ([`ExpertKernels::measure`]). Every choice gives the same bits: the two shapes of gate and up
+/// give the same hidden values, and the two down kernels the same sums.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExpertChoice {
     /// For steps of up to 1, 2, 4 and 8 rows: whether gate and up take the second shape of the
     /// plain form.
     pub gate_up_w4: [bool; 4],
-    /// Whether down takes the kernel in rows.
-    pub down_rows: bool,
+    /// For steps of up to 1, 2, 4 and 8 rows: whether down takes the kernel in rows.
+    pub down_rows: [bool; 4],
     /// Whether this was measured on the device; otherwise the kernels of the first shape and of
     /// the template run.
     pub measured: bool,
@@ -126,7 +126,7 @@ impl ExpertChoice {
     /// The kernels a shape runs that was not measured.
     pub const DEFAULT: Self = Self {
         gate_up_w4: [false; 4],
-        down_rows: false,
+        down_rows: [false; 4],
         measured: false,
         gate_up_us: [[0.0; 2]; 4],
         down_us: [[0.0; 2]; 4],
@@ -1277,7 +1277,7 @@ impl ExpertKernels {
         let gate_up_w4 = other_kernel(&self.gate_up_w4, shape.gate_ty, choice.gate_up_w4[rows])
             .map(|f| &f[rows]);
         let down_rows =
-            other_kernel(&self.down_rows, shape.down_ty, choice.down_rows).map(|f| &f[rows]);
+            other_kernel(&self.down_rows, shape.down_ty, choice.down_rows[rows]).map(|f| &f[rows]);
         check_align("expert pool", pool, 16)?;
         check_align("slot table", slot_table, 4)?;
         check_align("route record", record, 4)?;

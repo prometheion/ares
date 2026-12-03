@@ -1374,7 +1374,8 @@ fn expert_types_match_the_reference(part: usize) {
 #[test]
 fn the_kernels_a_probe_may_choose_match_the_reference_in_a_model() {
     let Some(devices) = devices() else { return };
-    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let other =
+        ExpertChoice { gate_up_w4: [true; 4], down_rows: [true; 4], ..ExpertChoice::DEFAULT };
     for (gate_ty, down_ty) in [(GgmlType::IQ2_S, GgmlType::Q5_1), (GgmlType::IQ2_S, GgmlType::Q8_0)]
     {
         check_expert_types(&devices, gate_ty, down_ty, Some(other));
