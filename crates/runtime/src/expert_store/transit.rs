@@ -815,6 +815,12 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.stats.transit_ahead_done += 1;
             }
             entry.state = State::Staged { stage };
+            let skips = self.transit.stage_skip[stage as usize];
+            let parts = [0, 1, 2].map(|part| {
+                // SAFETY: the staging slot's read buffer of the part, past its skip.
+                unsafe { self.stage_part(key.0, stage, part).add(skips[part] as usize) }
+            });
+            self.check_read(key.0, key.1, parts.map(|p| p.cast_const()));
         }
         true
     }

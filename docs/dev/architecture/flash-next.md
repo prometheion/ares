@@ -378,6 +378,16 @@ product with them decodes each weight as ggml does and sums in f32
   Q5_K).
 - *Wide steps.* The tile kernel of the matrix's type with the rows converted to f16, as the
   float matrices of a wide step have it (`Part::wide_float`).
+- *Experts in a float type* (F32, BF16): the decode kernels multiply their weights as stored,
+  in f32, and so does the CPU; the many-row kernels of a wide step hold them as f16, where a
+  weight beyond 65504 would be an infinity. A file's experts are not read at load (a
+  streamed model's would all have to be), so the store looks at the bytes of such an expert
+  when it reads one (`ExpertStore::check_values`, one pass over a read's bytes, set up in
+  `feed.rs`), and a wide step whose rows pick an expert found beyond f16 fails with an error
+  that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
+  where it computed infinities before (#76). A path that computes it in a wide step (the
+  decode kernels eight rows at a time, or the CPU) is not built; no file in use has float
+  experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the

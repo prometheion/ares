@@ -158,6 +158,11 @@ pub struct LayerSpec {
     pub resident: bool,
 }
 
+/// What looks at the bytes of an expert read from the file ([`ExpertStore::check_values`]):
+/// given its layer and its three matrices, the largest magnitude of a weight when the expert
+/// is beyond the range it checks.
+pub type ValueCheck = Box<dyn Fn(usize, [&[u8]; 3]) -> Option<f32> + Send + Sync>;
+
 /// The budgets and rules of a store.
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
@@ -585,6 +590,10 @@ pub struct ExpertStore<D: SlotDevice> {
     reads: HashMap<u64, ReadOp>,
     next_read: u64,
     completions: Vec<Completion>,
+    /// What looks at the bytes of every expert read from the file ([`ExpertStore::check_values`]),
+    /// and the experts it found beyond the range it checks, with their largest magnitude.
+    values: Option<ValueCheck>,
+    beyond: HashMap<(usize, u32), f32>,
     /// Per device: the uploads and the copies down that are on their way,
     /// each in the order of its stream.
     device_ops: Vec<[VecDeque<(u64, DeviceOp)>; 2]>,
@@ -1002,6 +1011,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             reads: HashMap::new(),
             next_read: 0,
             completions: Vec::new(),
+            values: None,
+            beyond: HashMap::new(),
             device_ops: devices.iter().map(|_| [VecDeque::new(), VecDeque::new()]).collect(),
             wants: Vec::new(),
             waits: Vec::new(),
@@ -1320,6 +1331,15 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.ram.sets[op.layer].abort(&op.swap);
             } else {
                 self.ram.sets[op.layer].commit(&op.swap);
+                let (pool, slot) =
+                    (self.ram.pool_of[op.layer], self.ram.slot(op.layer, op.swap.slot));
+                let skips = self.ram_skip[pool][slot as usize];
+                let parts = [0, 1, 2].map(|part| {
+                    // SAFETY: the read buffer of the part, past its skip, in the region.
+                    unsafe { self.ram_part(op.layer, op.swap.slot, part).add(skips[part] as usize) }
+                        .cast_const()
+                });
+                self.check_read(op.layer, op.expert, parts);
                 if op.demand {
                     let ms = op.since.elapsed().as_secs_f64() * 1e3;
                     self.stats.demand_read_ms += ms;
@@ -1476,6 +1496,40 @@ impl<D: SlotDevice> ExpertStore<D> {
         // SAFETY: the offset is inside the region: the plan sized the pools
         // and `new` checked the region against it.
         unsafe { self.region.ptr().as_ptr().add(at) }
+    }
+
+    /// Has every expert read from the file from now on looked at by `check` (its layer and
+    /// the bytes of its three matrices, in the order of the [`ExpertMap`]'s tensors), which
+    /// returns the largest magnitude of a weight when the expert is beyond a range a kernel
+    /// holds (#76: the many-row kernels hold a float expert's weights as f16).
+    /// [`ExpertStore::beyond_range`] says what it found. One pass over the bytes of each read,
+    /// for the layers whose experts `check` looks at; the others return at once.
+    pub fn check_values(&mut self, check: ValueCheck) {
+        self.values = Some(check);
+    }
+
+    /// The largest magnitude of a weight of `expert` of `layer` when [`ExpertStore::check_values`]
+    /// found it beyond its range when the expert was read; `None` otherwise, and for an
+    /// expert that has not been read.
+    pub fn beyond_range(&self, layer: usize, expert: u32) -> Option<f32> {
+        self.beyond.get(&(layer, expert)).copied()
+    }
+
+    /// Looks at the bytes of an expert that a read brought, at `parts` (its three matrices).
+    fn check_read(&mut self, layer: usize, expert: u32, parts: [*const u8; 3]) {
+        let Some(check) = &self.values else { return };
+        let Some(ranges) = self.map.ranges(layer, expert as usize) else { return };
+        let lens: Vec<usize> = ranges.map(|range| range.len).collect();
+        if lens.len() != 3 {
+            return;
+        }
+        // SAFETY: each part holds its matrix's bytes, which the read just brought and nothing
+        // writes until the slot is given to another read.
+        let bytes =
+            [0, 1, 2].map(|part| unsafe { std::slice::from_raw_parts(parts[part], lens[part]) });
+        if let Some(largest) = check(layer, bytes) {
+            self.beyond.insert((layer, expert), largest);
+        }
     }
 
     /// Submits the read of `expert` of `layer` from the file, as `class`: its
