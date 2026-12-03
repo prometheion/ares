@@ -689,6 +689,93 @@ mod hybrid {
         );
     }
 
+    /// A loan that holds every slot it can give leaves a layer its top-k in VRAM, and a
+    /// generating step beside it (a window of four rows) then picks more distinct experts of
+    /// the layer than that: the two the loan left, and six that RAM holds or only the file,
+    /// with a RAM tier as small as it may be. Whatever the split gives the link or the CPU,
+    /// the store brings every one of them, through the link into a slot or through the CPU,
+    /// and the step ends (#71).
+    #[test]
+    fn a_step_beside_a_loan_that_holds_every_slot_it_can_give_ends() {
+        for serve in [Serve::Measured, Serve::Cpu] {
+            let mut rig = rig(8, 2, serve);
+            fast_link(&mut rig);
+            let act = rig.act.clone();
+            // Steps that use eight experts of every layer, two at a time: they are the
+            // members.
+            for step in 0..8u32 {
+                rig.store.begin_step();
+                for layer in 0..LAYERS {
+                    let a = (step * 2) % 8;
+                    let groups = [group(a, 0.5), group(a + 1, 0.5)];
+                    rig.store.routed_rows(layer, step, 1, &groups, &act).unwrap();
+                    rig.until("served", |store| {
+                        store.waiting() == 0 && store.device(0).waiting() == 0
+                    });
+                }
+                rig.store.end_step().unwrap();
+                rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
+            }
+            // The loan takes all it can: each layer keeps its top-k.
+            let lendable = rig.store.lendable_pieces(0)[0];
+            let loan = lend_one(&mut rig.store, lendable).unwrap().expect("a loan");
+            rig.until("lent", |store| store.is_settled() && store.device(0).waiting() == 0);
+            assert!(rig.store.scratch_ready(0).unwrap(), "{loan:?}");
+            for layer in 0..LAYERS {
+                assert_eq!(rig.store.slots(layer).0, 2, "layer {layer} beside the loan");
+            }
+            // Four rows of two picks each, eight experts of every layer, each for one row:
+            // what VRAM kept first, so that no slot is left that the step did not pick.
+            let x: Vec<f32> =
+                (0..4 * 256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+            let act4 = quantize_activations(&x, 256);
+            let token = 100;
+            rig.store.begin_step();
+            for layer in 0..LAYERS {
+                let mut experts: Vec<u32> =
+                    (0..EXPERTS).filter(|e| rig.store.in_vram(layer, *e)).collect();
+                assert_eq!(experts.len(), 2, "layer {layer} keeps its top-k");
+                let others: Vec<u32> =
+                    (0..EXPERTS).rev().filter(|e| !experts.contains(e)).take(6).collect();
+                experts.extend(others);
+                let groups: Vec<RouteGroup> = experts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, expert)| {
+                        let row = i / 2;
+                        let mut weight = [0.0; 8];
+                        weight[row] = 0.5;
+                        RouteGroup { expert: *expert, slot: None, rows: 1 << row, weight }
+                    })
+                    .collect();
+                assert_eq!(rig.store.routed_rows(layer, token, 4, &groups, &act4).unwrap(), 6);
+                rig.until("the layer's experts", |store| {
+                    store.waiting() == 0 && store.device(0).waiting() == 0
+                });
+                // What the CPU computed is what the kernels would; the others have slots.
+                let claimed = match &rig.store.device(0).share(layer).claimed {
+                    Some((t, claimed)) if *t == token => claimed.clone(),
+                    _ => Vec::new(),
+                };
+                if !claimed.is_empty() {
+                    let sums = rig.delivered(layer, token);
+                    let claimed: Vec<RouteGroup> =
+                        claimed.iter().map(|g| groups[*g as usize]).collect();
+                    assert_close(&sums, &reference_rows(layer, &act4, &claimed, 4));
+                }
+                for (g, group) in groups.iter().enumerate() {
+                    if !claimed.contains(&(g as u32)) {
+                        let entry = rig.store.device(0).entry(layer, group.expert);
+                        assert!(entry >= 0, "{serve:?}: layer {layer} expert {}", group.expert);
+                    }
+                }
+            }
+            rig.store.end_step().unwrap();
+            rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
+            rig.store.return_scratch(0).unwrap();
+        }
+    }
+
     #[test]
     fn the_cpu_computes_what_a_step_misses() {
         let mut rig = rig(4, 4, Serve::Cpu);

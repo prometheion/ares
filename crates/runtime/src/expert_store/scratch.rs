@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::tier::Move;
-use super::{ExpertStore, SlotDevice, StoreError};
+use super::{ExpertStore, Serve, SlotDevice, StoreError};
 
 /// Slots of a device's pool that are lent: `slots` slots from `first` on, the
 /// last of the pool.
@@ -76,11 +76,18 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// wide steps go through transit, not into the tier's slots; the steps that run beside a
     /// loan (a generating sequence's while a prompt read layer by layer is paused, or before
     /// a loan has gone back) upload where a slot their rows did not pick is free and leave the
-    /// others to the CPU, as any step on a layer with fewer slots than it picks does. Every
-    /// slot above that is VRAM a prompt's step can be wider by, and each step reads again from
-    /// the file what the tiers do not hold.
+    /// others to the CPU, as any step on a layer with fewer slots than it picks does, however
+    /// many that are (#71). Every slot above that is VRAM a prompt's step can be wider by, and
+    /// each step reads again from the file what the tiers do not hold.
+    ///
+    /// Where every miss is uploaded ([`Serve::Stream`]) nothing could take the misses a layer
+    /// has no slot for: it keeps the picks of a step of the most rows.
     pub fn scratch_floor(&self, layer: usize) -> usize {
-        (self.config.top_k as usize).min(self.vram.floor[layer])
+        let keeps = match self.serve() {
+            Serve::Stream => self.config.max_rows * self.config.top_k,
+            Serve::Cpu | Serve::Measured => self.config.top_k,
+        };
+        (keeps as usize).min(self.vram.floor[layer])
     }
 
     /// The pools of the tier a loan of `device` takes its slots from, with the

@@ -197,6 +197,17 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   `ExpertStore::lend_pieces`, `StoreStats::scratch_loans`.) The first part to begin a wide step lends on every device, waits
   until nothing touches the slots of the device (no read, upload or adoption on its way) and
   the moves and copies down have run, and only then does the step begin for the store.
+- *Steps beside a loan.* A step that runs while the slots are lent (a generating sequence's
+  rounds between the pieces of a pass, or the first step after a wide one) finds a layer with
+  a row's picks in VRAM, below the floor its RAM slots were planned beside (`Floors`: the two
+  together hold a step's picks). Its misses go up where a slot the step did not pick is free,
+  and the CPU computes all the others, whatever RAM holds: an expert the CPU computes keeps its
+  RAM slot only until its job has run (`poll_cpu`), so the experts still to be read take the
+  slots of those done, one after the other if they must. Until 2026-12-03 the CPU claimed no
+  more than the RAM slots kept at once and the rest waited for an upload into VRAM that had no
+  slot for them, and the step stood still (#71; seen 2026-11-23, "the store waits for 7 to 9
+  experts"; test `a_step_beside_a_loan_that_holds_every_slot_it_can_give_ends`). A store
+  without the CPU half (`Serve::Stream`) keeps a step's picks in VRAM beside a loan.
 - *The way back.* The slots go back, empty, at the end of the first step that does not run
   on them: that step's start still reads what the last wide step left there (the MTP block
   follows the rows of the step before from the part's residual). When the engine idles

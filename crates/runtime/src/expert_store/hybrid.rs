@@ -60,8 +60,10 @@ pub use wide::{WideCpu, WidePick};
 pub enum Serve {
     /// Every miss is uploaded and the device waits for it.
     Stream,
-    /// Every miss is computed on the CPU, as far as the layer's RAM slots
-    /// can keep the experts of one step; what is beyond that is uploaded.
+    /// Every miss is computed on the CPU. What is beyond the experts of one
+    /// step that the layer's RAM slots can keep at once is uploaded where
+    /// VRAM has a slot the step did not pick, and otherwise computed too, as
+    /// the slots of the experts computed before it come free.
     Cpu,
     /// Per layer and step, whichever the cost model says is sooner.
     Measured,
@@ -321,8 +323,8 @@ struct Claims {
     late: Vec<Late>,
     read: bool,
     jobs: Vec<Arc<LayerJob>>,
-    /// Experts held in RAM for the jobs.
-    held: Vec<u32>,
+    /// The experts each job reads, held in their RAM slots until it has run.
+    held: Vec<Vec<u32>>,
     since: Instant,
 }
 
@@ -625,22 +627,23 @@ impl<D: SlotDevice> ExpertStore<D> {
         let shape = hybrid.shapes[layer];
         let device = self.layers[layer].device;
         let candidates = &routed.candidates;
-        // What the CPU claims stays in its RAM slot until the layer's sums
-        // are delivered, and the sums wait for every claimed expert. So the
-        // CPU may claim only as many experts that are yet to be read as the
-        // layer has RAM slots beside what is kept there anyway: the claimed
-        // experts that are in RAM and the promotions on their way. An expert
-        // beyond that is uploaded, like a miss the cost model gives to the
-        // link; claimed, it would wait for a slot that only its own
-        // delivery frees, and the layer would never end.
+        // What the CPU claims stays in its RAM slot until its job has run.
+        // The experts that are yet to be read take the slots of those whose
+        // jobs have run (`poll_cpu`), so the CPU computes the misses of a
+        // layer one RAM slot after the other if it has to. Where the link can
+        // take them, the experts beyond the layer's RAM slots (beside the
+        // claimed experts that are in RAM and the promotions on their way)
+        // are uploaded instead, like a miss the cost model gives to the link.
         let in_ram = |c: &(usize, Miss, Source)| c.2 == Source::Ram;
         let kept = candidates.iter().zip(&on_cpu).filter(|(c, cpu)| **cpu && in_ram(c)).count()
             + hybrid.promoting.iter().filter(|(l, _)| *l == layer).count();
         let mut room = self.ram.sets[layer].n_slots().saturating_sub(kept);
         // An upload takes a slot whose expert the step did not pick (the VRAM tier never
         // evicts a pick: its kernels are about to read it). A layer with fewer slots than its
-        // step picks has room for only some of the misses; the CPU takes the others, which the
-        // floor of the layer's RAM slots leaves it room for (`Floors`).
+        // step picks has room for only some of the misses, and the CPU takes all the others,
+        // whatever RAM holds: a loan of VRAM leaves a layer a row's picks
+        // (`ExpertStore::scratch_floor`), below the floor its RAM slots were planned beside
+        // (`Floors`), and an upload with no slot to go to would wait for ever (#71).
         let mut vram_room = self.vram.sets[layer].room(self.step);
 
         let mut claimed: Vec<u32> = Vec::new();
@@ -651,9 +654,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         for (((g, _, source), cpu), joins) in candidates.iter().zip(&on_cpu).zip(joins) {
             let group = &groups[*g];
             self.wants.retain(|w| w.layer != layer || w.expert != group.expert);
-            let cpu = (*cpu || vram_room == 0) && (*source == Source::Ram || room > 0);
+            let cpu = vram_room == 0 || (*cpu && (*source == Source::Ram || room > 0));
             if cpu && *source != Source::Ram {
-                room -= 1;
+                room = room.saturating_sub(1);
             }
             if !cpu {
                 vram_room = vram_room.saturating_sub(1);
@@ -709,13 +712,14 @@ impl<D: SlotDevice> ExpertStore<D> {
                 read: !late.is_empty(),
                 late,
                 jobs: Vec::new(),
-                held,
+                held: Vec::new(),
                 since: now,
             };
             if let Some(hybrid) = self.hybrid.as_mut() {
                 hybrid.claimed.extend(claimed_experts.into_iter().map(|e| (layer, e)));
                 if !ready.is_empty() {
                     claims.jobs.push(start_job(hybrid, &claims, &ready)?);
+                    claims.held.push(held);
                 }
                 hybrid.open.push(claims);
             }
@@ -767,7 +771,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         if let Some(hybrid) = self.hybrid.as_mut() {
             let job = start_job(hybrid, &hybrid.open[at], &[ready])?;
             let claims = &mut hybrid.open[at];
-            claims.held.push(expert);
+            claims.held.push(vec![expert]);
             claims.jobs.push(job);
         }
         Ok(true)
@@ -777,6 +781,17 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// writes the entries of promotions that have arrived.
     pub(super) fn poll_cpu(&mut self) -> Result<(), StoreError> {
         let Some(hybrid) = self.hybrid.as_mut() else { return Ok(()) };
+        // A job that has run reads its experts no more: their RAM slots may
+        // take the reads of the layer's other claimed experts.
+        for claims in &mut hybrid.open {
+            for (job, held) in claims.jobs.iter().zip(&mut claims.held) {
+                if job.is_done() {
+                    for expert in held.drain(..) {
+                        self.ram.sets[claims.layer].release(expert);
+                    }
+                }
+            }
+        }
         let mut at = 0;
         while at < hybrid.open.len() {
             let claims = &hybrid.open[at];
@@ -814,7 +829,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 wait.2 = if claims.read { WAITED_FILE } else { WAITED_CPU };
             }
             hybrid.sums = sums;
-            for expert in &claims.held {
+            for expert in claims.held.iter().flatten() {
                 self.ram.sets[claims.layer].release(*expert);
             }
             self.stats.cpu_ms.push(claims.since.elapsed().as_secs_f32() * 1e3);
@@ -1000,7 +1015,7 @@ impl<D: SlotDevice> ExpertStore<D> {
 
     /// Experts of the running step whose sums the CPU is computing.
     pub(super) fn cpu_waiting(&self) -> usize {
-        self.hybrid.as_ref().map_or(0, |h| h.open.iter().map(|c| c.held.len()).sum())
+        self.hybrid.as_ref().map_or(0, |h| h.open.iter().flat_map(|c| &c.held).map(Vec::len).sum())
     }
 
     /// Whether the CPU half has nothing open.
@@ -1210,8 +1225,7 @@ fn start_job(
     let shape = &hybrid.shapes[claims.layer];
     // SAFETY: the matrices are whole experts of the layer's shape in the RAM
     // tier (the store read or copied them there), and the store holds each
-    // of them in its slot until the layer's sums have been delivered, which
-    // is after the job has run.
+    // of them in its slot until the job has run (`poll_cpu`).
     let job = unsafe {
         LayerJob::new(hybrid.pool.features(), shape, claims.n_rows, &claims.act, experts)
     }
