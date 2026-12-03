@@ -973,6 +973,66 @@ fn experts_uploaded_for_a_step_change_nothing() {
     assert_eq!(worst, 0.0);
 }
 
+/// What a run of a text computes does not depend on what ran before it in the session (#73): on
+/// a session where half of every layer's experts have a slot, with every miss uploaded, a text
+/// read in steps of eight rows and then a token a step gives the same logits, bit for bit,
+/// read first, read again after `Session::restart` in the same slot, and read after another
+/// text there (whose experts the tiers then hold instead of its own).
+#[test]
+fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(31);
+    let gguf =
+        open("after-another", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let shape = ExpertShape {
+        n_embd: c.n_embd as u32,
+        n_ff: c.experts.ff as u32,
+        n_experts: c.experts.count as u32,
+        top_k: c.experts.used as u32,
+        gate_ty: GgmlType::IQ2_S,
+        down_ty: GgmlType::Q2_0,
+    };
+    let slots = c.experts.used * 8 * layers_per_device(c.n_layer, devices.len());
+    let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
+    opts.model.serve = Serve::Stream;
+    let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    let n_expert = c.experts.count as u32;
+    session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+    let texts = [synthetic.shape.tokens(56, 29), synthetic.shape.tokens(56, 30)];
+    let mut run = |text: &[u32]| -> Vec<Vec<f32>> {
+        session.restart(0).unwrap();
+        let mut logits = Vec::new();
+        for tokens in text[..40].chunks(8).chain(text[40..].chunks(1)) {
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }]).unwrap();
+            logits.push(session.logits(0).unwrap().to_vec());
+        }
+        logits
+    };
+    let first = run(&texts[0]);
+    let again = run(&texts[0]);
+    let other = run(&texts[1]);
+    let after = run(&texts[0]);
+    let stats = session.take_store_stats();
+    let differ = |got: &[Vec<f32>]| got.iter().zip(&first).filter(|(g, f)| g != f).count();
+    eprintln!(
+        "  {} device(s): of {} steps, {} differ read again and {} read after another text; \
+         {} of {} picks had no slot",
+        devices.len(),
+        first.len(),
+        differ(&again),
+        differ(&after),
+        stats.picks - stats.hits,
+        stats.picks,
+    );
+    assert_ne!(other, first, "the two texts differ");
+    assert!(stats.picks - stats.hits > 100, "the runs were to miss experts");
+    assert_eq!(differ(&again), 0, "the text read again");
+    assert_eq!(differ(&after), 0, "the text read after another");
+}
+
 /// The routers of the next layers predict the picks of a step of eight rows and the store
 /// reads ahead what no tier holds where such reads are picked more often than not: the
 /// logits are, to the bit, those of a run with every expert in its slot, with the

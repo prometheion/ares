@@ -159,6 +159,38 @@ server runs, two runs of the same request differ at near ties without any draft,
 so nothing can be said there beyond the first sentence of an answer, which the
 server's test pins.
 
+**Which runs give the same bits** (#73, measured 2026-12-03 on the local cards with
+`examples/qwen4exp_bits.rs`: IQ2_XS, the tiers filled from the usage profile, a prompt of 256
+tokens in steps of eight rows and 150 tokens one a step, the logits of every step hashed).
+
+- *The same bits*: steps of up to eight rows (the decode kernels) with every miss uploaded
+  (`Serve::Stream`). A text gives the logits of its first run when it is read again after
+  `Session::restart` in the same slot, after other texts there (whose experts the tiers then
+  hold instead of its own), and in another process; split by layers and with both cards on
+  every layer (in four processes each, the texts in several orders). What a run reads that depends on the run (which tier holds an
+  expert, when an upload lands, what a slot held before) changes no sum: the decode
+  kernels add a row's experts in the order of the expert numbers and wait for one that is
+  not there; a sequence that starts in a slot starts from zeros (`Arena::clear_starting`);
+  the expert-kernel probe's choices are a matter of speed only (since #147). A GPU test holds
+  a text after another in the same slot to the bits of the text alone on a made-up model
+  (`tests/qwen4exp_device.rs`, `a_text_after_another_in_the_same_slot_gives_the_same_bits`).
+  Until the store's fix of 2026-12-03 a second text in a `Session` with every miss uploaded
+  crashed the process (an upload into a slot number with no memory, `experts.md`, "Slots
+  between layers"), which is how `qwen4exp_prune` met its texts read one after the other.
+- *Other bits, accepted* (the owner's rule of 2026-11-23): the CPU computing misses (its sums
+  are not the device's: two runs differ by KL 0.006, top-1 96.8 %, on 1000 tokens), and a wide
+  step, whose rounds of experts add into the rows with `red.add` in the order the experts
+  arrive (KL 0.0065). In a wide step the routers' picks then differ by one or two experts
+  from run to run, and another expert in a layer of a prompt changes the state that later
+  tokens read by more than a near tie of the logits: the runtime tests judge the first two
+  tokens of such an answer by the reference (`WIDE_JUDGED` in `tests/qwen4exp_runtime.rs`).
+- *Other bits between loads* with both cards on every layer: a device owns the share of the
+  experts its slots are of both (`Placement::owner`), and the slots follow the free VRAM at
+  load, so two loads divide the experts a little differently (the share moved in its seventh
+  digit between processes here); an expert that changes owner is summed into the other
+  device's partial, and the merge adds the partials in another grouping. Split by layers
+  there is no such division.
+
 **A step that has to wait for experts.** The experts a layer needs are known
 when its router has run, so a step cannot be enqueued whole and left alone:
 an expert that is in no slot is brought (uploaded, or computed by the CPU)
