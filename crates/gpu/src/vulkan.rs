@@ -114,6 +114,10 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
         Ok(ares_vulkan::Stream::wait_event(self, event)?)
     }
 
+    fn next_independent(&self) {
+        ares_vulkan::Stream::next_independent(self);
+    }
+
     fn take_profile(&self) -> Result<Option<crate::WorkProfile>> {
         Ok(ares_vulkan::Stream::take_profile(self)?)
     }

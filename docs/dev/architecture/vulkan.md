@@ -24,7 +24,13 @@ GPU that CUDA 13 does not run on.
   the colour and depth caches through an end-of-pipe event (Mesa,
   `radv_src_access_flush`, `radv_stage_flush`); every barrier on RADV also waits
   for the device to drain and writes back and invalidates its L2 cache (a
-  global barrier names no buffer whose coherence it could rely on).
+  global barrier names no buffer whose coherence it could rely on). A caller
+  that knows a command does not depend on the ones since the last barrier says
+  so (`Stream::next_independent`, a no-op on CUDA): the command gets no barrier
+  and runs beside them. The products of one input into several outputs (a
+  recurrent block's four, an attention block's three, the gate and up
+  products) are marked so: 4 barriers fewer a recurrent block, 3 an
+  attention block.
 - **The step profile** (#134, `src/profile.rs`, the server's `--step-profile
   <STEPS>`). On a device whose streams take a profile
   (`Device::profile_streams`), every command is framed by a timestamp at the
@@ -37,7 +43,9 @@ GPU that CUDA 13 does not run on.
   device threads add the host's time recording and waiting a step and log a
   line every `STEPS` steps. A kernel is named by its shader (the image's name
   in `shader_images.rs`, its variant after `#`), its entry point where that is
-  not `main`, and its specialization constants.
+  not `main`, and its specialization constants. Commands without a barrier
+  between them overlap, so their own times can add up to more than the time
+  they span.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.

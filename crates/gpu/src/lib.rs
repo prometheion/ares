@@ -297,6 +297,12 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     ///
     /// As `ares_cuda::Stream::fill`.
     unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()>;
+    /// The next command enqueued does not depend on the commands enqueued since the last one
+    /// without this mark, nor do they on it: it reads nothing they write and writes nothing
+    /// they read or write (the products of one input into separate outputs). On Vulkan it gets
+    /// no barrier and runs beside them (`ares_vulkan::Stream::next_independent`); a CUDA stream
+    /// runs its kernels in order, and nothing changes there.
+    fn next_independent(&self) {}
     /// What the stream's finished work measured since the last call, on a device whose streams
     /// take a profile (`ares_vulkan::Device::profile_streams`); `None` elsewhere, and always on
     /// CUDA, whose steps run as graphs.

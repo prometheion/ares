@@ -57,6 +57,13 @@
 //! kernels it needs only to wait for the first and to write back and invalidate
 //! the caches (Mesa, `radv_src_access_flush`, `radv_stage_flush`; #134).
 //!
+//! A caller that knows a command does not depend on the ones before it since the
+//! last barrier (the products of one input into separate outputs) says so with
+//! [`Stream::next_independent`]: the command then gets no barrier and runs
+//! beside them. Every barrier on RADV waits for the device to drain and writes
+//! back and invalidates its L2 cache, and a product of a few output rows leaves
+//! most of the device idle, so such products are cheaper side by side.
+//!
 //! **Streams share one queue.** The device is opened with one queue (see
 //! [`Device`]), so streams are separate recording and waiting contexts, not
 //! concurrent execution: batches run in the order they are submitted, and the
@@ -138,6 +145,9 @@ struct State {
     /// What the commands of the open buffer since its last barrier were, for the barrier
     /// before the next.
     since: Since,
+    /// The next command does not depend on the commands since the last barrier
+    /// ([`Stream::next_independent`]).
+    independent: bool,
 }
 
 /// What a command does, for the barrier that orders the next one behind it.
@@ -291,6 +301,7 @@ impl StreamInner {
                 linked: Vec::new(),
                 profile,
                 since: Since::default(),
+                independent: false,
             }),
         })
     }
@@ -402,21 +413,26 @@ impl StreamInner {
             Some(cb) => cb,
             None => self.begin(state)?,
         };
-        let (after, barrier) = state.since.barrier();
-        // SAFETY: the command buffer is recording and only this thread, under
-        // the state lock, records into it.
-        unsafe {
-            raw.cmd_pipeline_barrier(
-                cb,
-                after,
-                WORK_STAGES,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+        // A command that does not depend on the ones since the last barrier, in the same
+        // buffer, runs beside them; any other waits for everything before it.
+        let independent = std::mem::take(&mut state.independent) && state.commands > 0;
+        if !independent {
+            let (after, barrier) = state.since.barrier();
+            // SAFETY: the command buffer is recording and only this thread, under
+            // the state lock, records into it.
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    cb,
+                    after,
+                    WORK_STAGES,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+            state.since = Since { known: true, ..Since::default() };
         }
-        state.since = Since { known: true, ..Since::default() };
         // The command's timestamps on a profiled stream: after the barrier, and when it has
         // finished.
         let timed = state.profile.as_ref().and_then(|profile| {
@@ -685,6 +701,15 @@ impl Stream {
     /// never become idle for a caller that polls).
     pub fn is_idle(&self) -> Result<bool> {
         self.inner.is_idle()
+    }
+
+    /// The next command recorded does not depend on the commands recorded since the last
+    /// command without this mark, nor do they on it: it reads nothing they write and writes
+    /// nothing they read or write. It gets no barrier and may run beside them, as the
+    /// products of one input into separate outputs do; the command after it waits for all of
+    /// them again. The first command of a batch gets its barrier all the same.
+    pub fn next_independent(&self) {
+        lock(&self.inner.state).independent = true;
     }
 
     /// Commands recorded since the last submission.

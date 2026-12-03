@@ -994,10 +994,11 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
     }
 }
 
-/// On a device whose streams take a profile, the profile counts every launch by its kernel,
-/// and what was taken is gone.
+/// Commands marked independent (`Stream::next_independent`) run without a barrier between
+/// them and still give the right answers, and the command after them sees all their writes.
+/// On a device whose streams take a profile, the profile counts every launch by its kernel.
 #[test]
-fn a_profiled_stream_counts_every_launch_by_its_kernel() {
+fn independent_commands_run_side_by_side_and_the_profile_counts_them() {
     if gpus().is_none() {
         return;
     }
@@ -1011,9 +1012,10 @@ fn a_profiled_stream_counts_every_launch_by_its_kernel() {
         let [a, b, c] = [(); 3].map(|()| upload_f32(device, &vec![0.0; n as usize]));
         for _ in 0..ROUNDS {
             // SAFETY: every buffer holds `n` values on this device and outlives the
-            // synchronisation below.
+            // synchronisation below; `b += x` and `c += x` touch separate buffers.
             unsafe {
                 kernels.add_f32(&stream, b.ptr(), x.ptr(), n).unwrap();
+                stream.next_independent();
                 kernels.add_f32(&stream, c.ptr(), x.ptr(), n).unwrap();
                 kernels.add_f32(&stream, a.ptr(), b.ptr(), n).unwrap();
                 kernels.add_f32(&stream, a.ptr(), c.ptr(), n).unwrap();
