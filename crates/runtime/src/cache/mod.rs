@@ -294,6 +294,9 @@ pub(crate) struct Cache {
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
+    /// The checkpoints' part of the floor: one place as the books lock it
+    /// ([`Cache::with_ram`]).
+    place_floor: u64,
     /// The pool pages the model keeps in host memory ([`Model::far_pages`]),
     /// and the bytes of host memory that those only the index holds take:
     /// they rank as prompt cache (the owner's rule of 2026-11-22).
@@ -385,6 +388,7 @@ impl Cache {
             next_import: 0,
             draining: false,
             page_floor: 0,
+            place_floor: 0,
             capacity,
             policy,
             next_place: 0,
@@ -456,7 +460,19 @@ impl Cache {
     /// are kept as well: state passes through them to the drive and back.
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
-        let place = if self.recurrent && self.capacity > 0 { self.bytes } else { 0 };
+        // One place as the books lock it: where places share a chunk of locked
+        // memory, the chunk, so that the one checkpoint the floor keeps may lie
+        // in any place (#78: it lay in a chunk of four, which the books held
+        // beyond the allowance of one place).
+        let place = match (self.recurrent && self.capacity > 0, &books) {
+            (false, _) => 0,
+            (true, Some(books)) => (0..self.capacity.min(2))
+                .filter_map(|place| books.places_held(&[place]))
+                .max()
+                .unwrap_or(self.bytes),
+            (true, None) => self.bytes,
+        };
+        self.place_floor = place;
         let pages = match (through, &self.durable) {
             (true, Some(durable)) => SsdConfig::floor_pages(durable),
             _ => 0,
@@ -489,9 +505,19 @@ impl Cache {
     /// buffers of pages, at least their floor, which is the pages' whether
     /// they use it or not.
     fn held(&self) -> u64 {
-        let places = u64::from(self.next_place) - self.free_places.len() as u64;
         let pages = self.in_ram.as_ref().map_or(0, RamLevel::bytes);
-        places * self.bytes + pages.max(self.page_floor) + self.far_held
+        self.places_held() + pages.max(self.page_floor) + self.far_held
+    }
+
+    /// The bytes of the places in use as the books count them: the chunks of
+    /// locked memory they lie in on every device part, a chunk once however
+    /// many of its places are in use (#78: the cache counted places and the
+    /// books chunks, so a chunk of four stayed locked for the one place of the
+    /// floor while the cache believed it held one).
+    pub(super) fn places_held(&self) -> u64 {
+        let places = self.places_in_use();
+        let books = self.books.as_ref().and_then(|books| books.places_held(&places));
+        books.unwrap_or(places.len() as u64 * self.bytes)
     }
 
     /// Counts the far pages only the index holds and tells the books.
@@ -542,7 +568,23 @@ impl Cache {
     fn policy_now(&self) -> CheckpointPolicy {
         let far = self.far_held.min(self.far_keep);
         let allowed = self.allowance().saturating_sub(self.page_floor).saturating_sub(far);
-        CheckpointPolicy { budget_bytes: self.policy.budget_bytes.min(allowed), ..self.policy }
+        let budget = self.policy.budget_bytes.min(allowed);
+        // As many places as the budget holds as the books count them: place 0
+        // alone, then whole chunks where places share one (#78).
+        let budget = match self.books.as_ref() {
+            Some(books) if self.bytes > 0 => {
+                let most = (budget / self.bytes).min(u64::from(self.capacity)) as u32;
+                let mut fit = most;
+                while fit > 0
+                    && books.places_held(&(0..fit).collect::<Vec<_>>()).unwrap_or(0) > budget
+                {
+                    fit -= 1;
+                }
+                u64::from(fit) * self.bytes
+            }
+            _ => budget,
+        };
+        CheckpointPolicy { budget_bytes: budget, ..self.policy }
     }
 
     fn mark(&self, place: u32, live: bool) {

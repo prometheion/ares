@@ -387,7 +387,21 @@ impl Cache {
             }
         }
         self.release_places(pool, exec);
+        self.sweep();
         dropped
+    }
+
+    /// The chunks of the places that are unused now go back to the system,
+    /// where the books hold more than the allowance: here, between steps, as
+    /// the conductor gives places up, and not only at the next look of the
+    /// machine (#78: a chunk given back waited for a look that a machine
+    /// whose memory had settled never made).
+    fn sweep(&self) {
+        if let Some(books) = &self.books
+            && books.prompt_cache() > books.cache_allowance()
+        {
+            books.sweep_checkpoints();
+        }
     }
 
     /// The checkpoints that went are copied out of their places for the drive,
@@ -453,12 +467,14 @@ impl Cache {
             ram.shed();
             gone = true;
         }
-        let in_use = |cache: &Self| u64::from(cache.next_place) - cache.free_places.len() as u64;
-        while in_use(self) > 1 && self.give_up_toward_floor() {
+        // The floor: one place, as the books count it (a place that shares a
+        // chunk holds the chunk, #78).
+        while self.places_held() > self.place_floor && self.give_up_toward_floor() {
             dropped += 1;
             gone = true;
         }
         self.release_places(pool, exec);
+        self.sweep();
         self.yielding = false;
         (dropped, gone)
     }
