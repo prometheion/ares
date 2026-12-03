@@ -127,3 +127,24 @@ after an engine failure, two under gdb): every unload took 0.6 to 0.9 s and gave
 then is not known; a device thread that does not end within `STOP_PATIENCE` (10 s) is left behind
 by `GpuExecutor::shutdown` without a word, with all it holds, which would fit both the time and
 the memory (`crates/runtime/src/gpu.rs`).
+
+## The memory an unload left behind (GitHub issues #157 and #68, 2026-12-03)
+
+A tester's log (#157, one RTX 4080, `ram = 50G`) caught a Flash-Next unload, 10 ms after a request
+ended, that took 1.26 s instead of 1.9 to 2.7 s and counted 8.01 GiB of VRAM and about 43 GiB of RAM
+as not given back; a sampler saw both come back about a second later. That is the tier of experts
+freed on another thread: the watches of the machine's and the devices' memory hold the model's flow
+for the length of each look (a weak handle they upgrade every 50 ms), and the RAM watch grows the
+tier for up to 40 ms of it while no step runs. The unload now waits for the flow and the model to
+be dropped, wherever that happens (`DropLatch`, `crates/runtime/src/gone.rs`), and logs the thread
+when it was not its own. #68's unload of 35.5 s after which neither VRAM nor RAM came back (PR #64)
+fits the same holder or a device thread left behind by `GpuExecutor::shutdown`; the unload now
+says which ("... went on thread ...", or "... is still held ... s after the engine's last handle
+went").
+
+On the development machine (RTX 4070 + RTX 3060, Flash-Next IQ2_XS at `--ram 8G`, the branch
+`server/clean-unload`, load 3 to 29): 12 rounds of a load, one request and an unload at once
+(`/var/tmp/ares-stop/repro.sh`) gave back all the memory every time, in 0.8 to 1.2 s (3.7 s the
+first); the race did not come up, so no line named another thread. The test that stops Flash-Next
+during the fill of its tiers from the profile (`flash_next_starts_from_the_usage_profile_of_its_experts`)
+stopped 0.9 s after the signal and left the process at 0.33 GiB of RAM, 9.85 GiB before the unload.

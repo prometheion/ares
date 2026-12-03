@@ -85,6 +85,27 @@ fn tiers_of(log: &str) -> Option<(u64, u64)> {
 }
 
 /// Whether `text` says one of `words`, in any case.
+/// What the process held in RAM after an unload and before it, in GiB, from its line: "...,
+/// 181.8 MiB of the process in RAM (8.15 GiB before)".
+fn resident_in(line: &str) -> Option<(f64, f64)> {
+    let gib = |text: &str| {
+        let mut words = text.split_whitespace();
+        let value: f64 = words.next()?.parse().ok()?;
+        let unit = match words.next()? {
+            "GiB" => 1.0,
+            "MiB" => 1.0 / 1024.0,
+            "KiB" => 1.0 / (1024.0 * 1024.0),
+            "B" => 0.0,
+            _ => return None,
+        };
+        Some(value * unit)
+    };
+    let (head, tail) = line.split_once(" of the process in RAM (")?;
+    let after = gib(head.rsplit(", ").next()?)?;
+    let before = gib(tail.split(" before)").next()?)?;
+    Some((after, before))
+}
+
 fn mentions(text: &str, words: &[&str]) -> bool {
     let text = text.to_lowercase();
     words.iter().any(|w| text.contains(w))
@@ -487,6 +508,17 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
     assert!(line.is_some_and(|line| line.contains("cut short: the server stops")), "{log:#?}");
     assert!(log.iter().any(|line| line.contains("released of the")), "{log:#?}");
     assert!(!log.iter().any(|line| line.contains("did not come back")), "{log:#?}");
+    assert!(!log.iter().any(|line| line.contains("is still held")), "{log:#?}");
+    // The RAM tier went with the engine (#68 saw 11.71 GiB before and after): the process
+    // keeps a small part of what it held.
+    let stopped = log.iter().find(|line| line.contains("threads joined, devices released"));
+    let (after, before) = stopped
+        .and_then(|line| resident_in(line))
+        .unwrap_or_else(|| panic!("the unload says what the process holds in RAM: {log:#?}"));
+    eprintln!(
+        "RES profile: {after:.2} GiB of the process in RAM after the unload, {before:.2} before"
+    );
+    assert!(after < before / 2.0, "the RAM did not come back: {log:#?}");
     assert!(took < 30.0, "the stop waited {took:.1} s: {log:#?}");
 
     // A damaged profile is ignored with a line that says so, and written anew.
