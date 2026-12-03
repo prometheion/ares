@@ -677,7 +677,7 @@ impl Planning<'_> {
 fn others_note(h: &DeviceFacts) -> String {
     match h.others {
         Some(bytes) if bytes >= OTHERS_WORTH_SAYING => {
-            format!(" (other programs hold {} of device {})", Bytes(bytes), h.ordinal)
+            format!(" (held elsewhere: {} of device {})", Bytes(bytes), h.ordinal)
         }
         _ => String::new(),
     }

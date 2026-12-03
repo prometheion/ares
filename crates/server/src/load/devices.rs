@@ -153,8 +153,10 @@ pub(crate) fn taken(
     }
 }
 
-/// What other programs hold of a device that has `total`, where the driver's budget leaves `free`
-/// and counts `own` for this process: the rest. A plan takes only what the budget leaves free,
+/// What is held elsewhere of a device that has `total`, where the driver's budget leaves `free`
+/// and counts `own` for this logical device: the rest, which is other programs' and this
+/// process's other contexts (a CUDA context, a device of the self-check's kernel check; about
+/// 370 MiB on an RTX 3060 after the self-check's CUDA rows). A plan takes only what the budget leaves free,
 /// since a buffer the kernel finds no room for in video memory goes to system memory for good
 /// (`docs/dev/architecture/vulkan.md`), so this is what a refusal names beside what a plan may
 /// take.
@@ -569,7 +571,7 @@ pub(crate) fn describe(held: &Held) {
             held.device.backend(),
             Bytes(held.free),
             Bytes(info.total_memory),
-            held.others.map(|b| format!(" (other programs hold {})", Bytes(b))).unwrap_or_default(),
+            held.others.map(|b| format!(" (held elsewhere: {})", Bytes(b))).unwrap_or_default(),
             info.multiprocessors,
             info.pci,
             pci_link(info).map(|link| format!(" ({link})")).unwrap_or_default(),
