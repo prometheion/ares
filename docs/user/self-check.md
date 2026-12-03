@@ -99,14 +99,17 @@ Ares writes of it into `drafters/` of the models directory).
    runs there; a device whose driver lacks what the kernels need is named with
    what it lacks.
 4. **Correctness.** The 0.8B is loaded on each CUDA device the build runs, and
-   on two or more devices also in a tensor split and in a layer split. Each
+   on two or more devices also in a tensor split and in a layer split, and on
+   each Vulkan device the server would choose, through the Vulkan backend (as
+   `--backend vulkan` loads it; a GPU that CUDA also runs gets both rows). Each
    writes 24 tokens of a fixed prompt, greedy, with the probability of each
    token. The CPU reference of the engine then reads the same tokens, and each
    token must be the reference's most probable one or lie at most 0.5 nats below
    it (a near tie), and its log-probability must be within 0.5 nats of the
    reference's. A broken driver or kernel shows here as a failure, not as a slow
-   number. The loader of this build serves models on CUDA only: the Vulkan
-   devices are listed here as skipped, with that reason. Without a placement
+   number. A Vulkan device is skipped with the reason where the engine cannot
+   use it or its kernels cannot run there, and an integrated GPU beside a
+   discrete one is skipped as the server passes it over. Without a placement
    that passed here the result is `incomplete`, whatever the kernels gave: no
    model ran on the machine.
 5. **The scenarios**, on each model found, loaded as `ares --model` loads it
@@ -147,7 +150,7 @@ milliseconds as named.
 | `schema`, `kind` | `1`, `"ares-self-check"` |
 | `mode` | `"quick"` or `"full"` |
 | `started`, `seconds` | when the check began (UTC) and how long it took (until the file was written) |
-| `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (the 0.8B is missing, or no device the loader serves it on: in this build every Vulkan device), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
+| `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (the 0.8B is missing, or no device the loader serves it on), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
 | `step` | the step the check was in when it wrote the file, as it printed it: in a finished report `null`, in a `"running"` one where it stopped |
 | `problems` | what failed, a line each |
 | `ares` | `info` (as `ares --version`), `version`, `commit` |
