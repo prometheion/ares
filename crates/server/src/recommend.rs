@@ -123,6 +123,7 @@ fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
         multiprocessors: info.multiprocessors,
         bandwidth: crate::load::bandwidth(info),
         total: info.total_memory,
+        others: None,
     };
     Ok(crate::load::usable_cuda(options)?.iter().map(of).collect())
 }
@@ -140,6 +141,7 @@ fn vulkan(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
         multiprocessors: UNKNOWN_MULTIPROCESSORS,
         bandwidth: 0.0,
         total: largest.total_memory,
+        others: None,
     }])
 }
 
@@ -469,6 +471,7 @@ mod tests {
             multiprocessors: sms,
             bandwidth: f64::from(bus) * f64::from(mhz) * 1e6,
             total: total * GIB,
+            others: None,
         }
     }
 

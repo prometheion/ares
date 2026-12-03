@@ -111,6 +111,55 @@ pub(crate) struct Held {
     /// unload checks against it what came back, since the expert slots give
     /// and take VRAM while the model runs.
     pub(crate) own: Option<u64>,
+    /// On Vulkan, what the process held in the device's heap by the driver's count
+    /// (`ares_vulkan::Device::own_usage`) when it was opened, where the driver says.
+    pub(crate) usage: Option<u64>,
+    /// What other programs held of the device when it was opened, where the driver says
+    /// ([`held_by_others`]).
+    pub(crate) others: Option<u64>,
+}
+
+impl Held {
+    /// What the process took on the device since it was opened: on Vulkan by the driver's
+    /// count of the process's own usage, which other programs do not move, else by what the
+    /// device has free now ([`taken`]).
+    pub(crate) fn taken(&self) -> Result<(u64, u64), ares_gpu::Error> {
+        let free = self.device.mem_info()?.free;
+        let usage = match &self.device {
+            Opened::Vulkan(device, _) => device.own_usage(),
+            Opened::Cuda(_) => None,
+        };
+        Ok((taken(self.free, free, self.usage, usage), free))
+    }
+}
+
+/// What a process took on a device between two readings: the growth of its own usage where the
+/// driver counts it at both (`usage_*`), else what the device has free less (`free_*`).
+///
+/// The free memory is no measure on RADV: its budget of a heap is the heap less the larger of
+/// the process's own count and the kernel's count of the whole card, and the process's count
+/// takes in a buffer the kernel placed in system memory, the kernel's does not. Once the
+/// process's count is the larger, what other programs hold drops out of the difference (an
+/// RX 9070 XT whose weights had gone to system memory said 9.81 GiB taken for 11.02 GiB; #133).
+pub(crate) fn taken(
+    free_then: u64,
+    free_now: u64,
+    usage_then: Option<u64>,
+    usage_now: Option<u64>,
+) -> u64 {
+    match (usage_then, usage_now) {
+        (Some(then), Some(now)) => now.saturating_sub(then),
+        _ => free_then.saturating_sub(free_now),
+    }
+}
+
+/// What other programs hold of a device that has `total`, where the driver's budget leaves `free`
+/// and counts `own` for this process: the rest. A plan takes only what the budget leaves free,
+/// since a buffer the kernel finds no room for in video memory goes to system memory for good
+/// (`docs/dev/architecture/vulkan.md`), so this is what a refusal names beside what a plan may
+/// take.
+pub(crate) fn held_by_others(total: u64, free: u64, own: u64) -> u64 {
+    total.saturating_sub(free).saturating_sub(own)
 }
 
 /// The backend a load runs on ([`default_backend`] unless the operator named one), said in the
@@ -390,7 +439,12 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
         let room = device.room()?;
         let limit =
             "all it has free by the driver's budget (Vulkan: no reserve and no cap yet)".to_owned();
-        held.push(Held { device, free: memory.free, room, limit, own: None });
+        let usage = match &device {
+            Opened::Vulkan(device, _) => device.own_usage(),
+            Opened::Cuda(_) => None,
+        };
+        let others = usage.map(|own| held_by_others(memory.total, memory.free, own));
+        held.push(Held { device, free: memory.free, room, limit, own: None, usage, others });
         describe(&held[held.len() - 1]);
     }
     Ok((ordinals, held))
@@ -422,7 +476,15 @@ fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), Loa
         let free = device.mem_info()?.free;
         let room = device.room()?;
         let own = ares_cuda::device_use(device.info().pci).ok().map(|u| u.own);
-        held.push(Held { device: Opened::Cuda(device), free, room, limit, own });
+        held.push(Held {
+            device: Opened::Cuda(device),
+            free,
+            room,
+            limit,
+            own,
+            usage: None,
+            others: None,
+        });
         describe(&held[held.len() - 1]);
     }
     Ok((ordinals, held))
@@ -500,13 +562,14 @@ pub(crate) fn describe(held: &Held) {
     let info = held.device.info();
     if held.device.cuda().is_none() {
         tracing::info!(
-            "device {}: {} on {}, {} of {} free, {} work-groups at once (measured), PCI {}{}; \
-             {}: a plan may take {}",
+            "device {}: {} on {}, {} of {} free{}, {} work-groups at once (measured), PCI \
+             {}{}; {}: a plan may take {}",
             info.ordinal,
             info.name,
             held.device.backend(),
             Bytes(held.free),
             Bytes(info.total_memory),
+            held.others.map(|b| format!(" (other programs hold {})", Bytes(b))).unwrap_or_default(),
             info.multiprocessors,
             info.pci,
             pci_link(info).map(|link| format!(" ({link})")).unwrap_or_default(),
@@ -590,6 +653,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) bandwidth: f64,
     /// All the memory it has.
     pub(crate) total: u64,
+    /// What other programs hold of it, where the driver says ([`Held::others`]).
+    pub(crate) others: Option<u64>,
 }
 
 /// The facts of each of `held`, in their order.
@@ -602,6 +667,7 @@ pub(crate) fn facts(held: &[Held]) -> Vec<DeviceFacts> {
             multiprocessors: info.multiprocessors,
             bandwidth: bandwidth(info),
             total: info.total_memory,
+            others: h.others,
         }
     };
     held.iter().map(of).collect()
@@ -610,6 +676,38 @@ pub(crate) fn facts(held: &[Held]) -> Vec<DeviceFacts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RADV's budget of the video memory heap of a discrete card (Mesa's
+    /// `radv_get_memory_budget_properties`): the heap less the larger of the process's own count
+    /// and the kernel's count of the whole card, plus the process's own count. What the
+    /// engine reads as free is that less the process's own count.
+    fn radv_free(heap: u64, own: u64, card: u64) -> u64 {
+        heap - own.max(card).min(heap)
+    }
+
+    /// #133, on the RX 9070 XT's numbers before #154: other programs held 1.21 GiB, and the
+    /// model's 11.02 GiB went partly to system memory (the kernel's count of the card holds only
+    /// what lives there). The free memory said 9.81 GiB taken; the process's own count says
+    /// what was taken.
+    #[test]
+    fn what_a_load_took_on_vulkan_is_the_growth_of_its_own_usage() {
+        const MIB: u64 = 1 << 20;
+        let heap = 16_128 * MIB;
+        let others = 1_239 * MIB;
+        let model = 11_284 * MIB;
+        let in_vram = 8_000 * MIB;
+        let free_then = radv_free(heap, 0, others);
+        let free_now = radv_free(heap, model, others + in_vram);
+        assert_eq!(taken(free_then, free_now, None, None), model - others);
+        assert_eq!(taken(free_then, free_now, Some(0), Some(model)), model);
+        // Without the driver's count of the process, the free memory is all there is.
+        assert_eq!(taken(free_then, free_now, Some(0), None), model - others);
+        // What other programs hold, from the same readings at the open.
+        assert_eq!(held_by_others(heap, free_then, 0), others);
+        // Once everything lives in video memory the two measures agree.
+        let free_now = radv_free(heap, model, others + model);
+        assert_eq!(taken(free_then, free_now, None, None), model);
+    }
 
     fn cuda_card(ordinal: u32, compute_capability: (u32, u32)) -> DeviceInfo {
         DeviceInfo {

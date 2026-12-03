@@ -271,6 +271,7 @@ mod tests {
             multiprocessors: 40,
             bandwidth: 1.5e12,
             total: 12 << 30,
+            others: None,
         };
         Machine {
             backend: Backend::Cuda,
