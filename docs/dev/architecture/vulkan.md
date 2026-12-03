@@ -16,7 +16,7 @@ GPU that CUDA 13 does not run on.
   and each one after it after twice as many, so at the start of a step the
   device waits for 16 commands to be recorded, not for 256 (#134; on the RTX
   4070 the device's wait for the host inside a decode step of the 27B fell from
-  0.35 to 0.15 ms).
+  0.35 to 0.15 ms, `docs/dev/experiments/vulkan-step.md`).
 - **Barriers.** Kernels take addresses, so a stream cannot see which commands
   depend on which: it puts a barrier before every command. Its source is the
   stages and writes of the commands since the last barrier (kernels, copies or
