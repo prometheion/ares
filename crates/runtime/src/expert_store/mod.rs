@@ -1749,7 +1749,12 @@ impl<D: SlotDevice> ExpertStore<D> {
                 evicted.push((layer, expert, self.vram.slot(layer, slot.slot)));
             }
         }
-        self.vram.sets[layer].take(given.len());
+        // The freed slots are taken again as they lie: a plain take hands out the lowest
+        // numbers given back, and one of them may be a number whose slot went to another
+        // layer (`rebalance`), with no memory behind it (an upload into it went to slot
+        // `u32::MAX` of the pool).
+        let slots: Vec<u32> = given.iter().map(|slot| self.vram.slot(layer, slot.slot)).collect();
+        self.vram.retake(layer, &slots);
         self.worth_stale[layer] = true;
         Ok(())
     }
