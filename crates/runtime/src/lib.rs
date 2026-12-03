@@ -59,6 +59,7 @@ mod engine;
 mod error;
 mod exec;
 pub mod expert_store;
+mod gone;
 mod gpu;
 mod guard;
 mod image;
@@ -86,6 +87,7 @@ pub use exec::{
     Clock, ExecError, Executor, HostBytes, Pick, StepMeta, StepOutput, Transfer, TransferKind,
     TransitPart,
 };
+pub use gone::{DropLatch, DropWatch, Dropped};
 pub use gpu::{GpuConfig, GpuExecutor, required_ram};
 pub use image::{ImageInput, ImageName, ImageSpan, Spans, cell_name};
 pub use links::{Links, MAX_DEVICES};

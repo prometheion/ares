@@ -248,7 +248,8 @@ pub(super) fn load(
             context.tokens
         ),
     }
-    Ok(Loaded::new(runtime, name, held, budget.ram))
+    let gone = model.gone();
+    Ok(Loaded::new(runtime, name, held, budget.ram).waiting_for(gone))
 }
 
 /// What the operator asked for, read and checked before a device is touched.

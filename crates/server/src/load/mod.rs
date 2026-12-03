@@ -53,7 +53,7 @@ use ares_api::Engine;
 use ares_core::units::{Bytes, MIB};
 use ares_gguf::Gguf;
 use ares_hub::Hub;
-use ares_runtime::Runtime;
+use ares_runtime::{DropWatch, Runtime};
 
 pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
@@ -142,7 +142,16 @@ pub struct Loaded {
     ram: u64,
     /// What every device had free when the model was on it, after the load.
     free_loaded: Vec<u64>,
+    /// What says when the parts of the model that hold memory beside the runtime have been
+    /// dropped, by name ([`Loaded::waiting_for`]).
+    gone: Vec<(&'static str, DropWatch)>,
 }
+
+/// How long an unload waits, after the runtime's last handle has gone, for what of the model
+/// other threads still hold ([`Loaded::waiting_for`]): its memory comes back when they let go,
+/// which takes the length of a look of the watch over the machine's memory, and freeing the
+/// tier of experts on their thread.
+const MEMORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What an unload gave back.
 #[derive(Debug, Clone, PartialEq)]
@@ -197,7 +206,15 @@ impl Loaded {
         for h in watched(&held) {
             watch.hold(h.device.info());
         }
-        Self { runtime: Arc::new(runtime), name, held, ram, free_loaded }
+        Self { runtime: Arc::new(runtime), name, held, ram, free_loaded, gone: Vec::new() }
+    }
+
+    /// The unload waits for these, by name, before it counts what came back: parts of the model
+    /// that hold memory and that other threads can hold a moment longer than the runtime
+    /// (`Qwen4Exp::gone`).
+    pub(crate) fn waiting_for(mut self, gone: Vec<(&'static str, DropWatch)>) -> Self {
+        self.gone = gone;
+        self
     }
 
     /// The engine to serve.
@@ -220,11 +237,12 @@ impl Loaded {
         let free_before: Vec<_> = self.held.iter().map(|h| h.device.mem_info().ok()).collect();
         self.runtime.shutdown();
         let running = self.runtime.is_running();
+        let here = std::thread::current().name().unwrap_or("unnamed").to_owned();
         // The device threads have ended and dropped what they held. A model
         // that holds device memory of its own (the slots of experts) frees it
         // with the runtime, whose last handle this is once the requests that
         // ended have let go of theirs.
-        let Self { mut runtime, held, name, free_loaded, .. } = self;
+        let Self { mut runtime, held, name, free_loaded, gone, .. } = self;
         let patience = Instant::now();
         let runtime = loop {
             match Arc::try_unwrap(runtime) {
@@ -246,6 +264,29 @@ impl Loaded {
             }
         };
         drop(runtime);
+        // What another thread held is freed there when it lets go: the memory is counted after
+        // that. An engine whose conductor was left in a step that never ended keeps its devices'
+        // threads, and what they hold, until the process ends: nothing to wait for.
+        let went = Instant::now();
+        let patience = if running { std::time::Duration::ZERO } else { MEMORY_PATIENCE };
+        for (what, watch) in &gone {
+            let patience = patience.saturating_sub(went.elapsed());
+            match watch.wait(patience) {
+                Some(dropped) if dropped.thread != here => tracing::info!(
+                    model = %name,
+                    "{what} went on thread {}, {:.0} ms after the engine's last handle",
+                    dropped.thread,
+                    dropped.at.saturating_duration_since(went).as_secs_f64() * 1e3,
+                ),
+                Some(_) => {}
+                None => tracing::warn!(
+                    model = %name,
+                    "{what} is still held {:.0} s after the engine's last handle went: its memory \
+                     comes back when the thread that holds it lets go",
+                    went.elapsed().as_secs_f64()
+                ),
+            }
+        }
         let mut devices = Vec::new();
         let mut checks = Vec::new();
         for ((held, before), loaded) in held.iter().zip(free_before).zip(free_loaded) {
@@ -563,4 +604,49 @@ fn log_context(
         if parallel == 1 { "" } else { "s" },
         if options.parallel.is_some() { "as asked" } else { "the default" },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use ares_runtime::DropLatch;
+
+    use super::*;
+
+    /// Memory of a model that another thread holds a moment after the runtime's last handle:
+    /// set to freed by its drop, before its latch says it is gone.
+    struct Tier {
+        freed: Arc<Mutex<Option<Instant>>>,
+        gone: DropLatch,
+    }
+
+    impl Drop for Tier {
+        fn drop(&mut self) {
+            *self.freed.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    /// GitHub issue #157: the unload counts what came back only once what another thread held
+    /// of the model (the watch of the machine's memory, for one of its looks) is freed there.
+    #[test]
+    fn an_unload_returns_after_what_another_thread_held_is_freed() {
+        let options = LoadOptions::new("host.gguf");
+        let loaded = host::load(&options, Instant::now()).expect("the host's model starts");
+        let freed = Arc::new(Mutex::new(None));
+        let tier = Arc::new(Tier { freed: freed.clone(), gone: DropLatch::new() });
+        let loaded = loaded.waiting_for(vec![("the tiers of experts", tier.gone.watch())]);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(tier);
+        });
+        let begun = Instant::now();
+        loaded.unload();
+        let returned = Instant::now();
+        let freed = freed.lock().unwrap().expect("the tier was freed before the unload returned");
+        assert!(freed <= returned);
+        assert!(returned - begun >= Duration::from_millis(250), "{:?}", returned - begun);
+        holder.join().unwrap();
+    }
 }

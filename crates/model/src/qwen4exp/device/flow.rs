@@ -23,7 +23,7 @@ use ares_api::ExpertStats;
 use ares_core::units::Bytes;
 use ares_cuda::{Device, DevicePtr, Escape, Event, Stream};
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{ModelError, PinnedRam, RecordView};
+use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView};
 
 use super::feed::Feed;
 use super::invalid;
@@ -182,6 +182,9 @@ pub(super) struct Flow {
     pub(super) exits: Vec<Mutex<Option<Exit>>>,
     /// Where the host's time went.
     pub(super) host: HostClock,
+    /// Says when everything above has been dropped: the slots in VRAM, the RAM tier and the
+    /// far pools. It stays the last field.
+    pub(super) gone: DropLatch,
 }
 
 /// What lets the kernels of a part go that wait on its device for the flags the other part's
@@ -273,6 +276,7 @@ impl Flow {
             vram_seen: Mutex::new(Vec::new()),
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
+            gone: DropLatch::new(),
         }
     }
 
