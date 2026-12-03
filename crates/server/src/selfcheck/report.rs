@@ -174,7 +174,9 @@ pub(super) fn summary(report: &Report) -> String {
                 {
                     let runs = if d.unusable.is_some() {
                         "no"
-                    } else if d.quantized_unsupported.is_some() || d.attention_unsupported.is_some()
+                    } else if d.quantized_unsupported.is_some()
+                        || d.attention_unsupported.is_some()
+                        || d.sampler_unsupported.is_some()
                     {
                         "refused"
                     } else {

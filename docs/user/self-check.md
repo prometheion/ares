@@ -108,8 +108,10 @@ Ares writes of it into `drafters/` of the models directory).
    it (a near tie), and its log-probability must be within 0.5 nats of the
    reference's. A broken driver or kernel shows here as a failure, not as a slow
    number. A Vulkan device is skipped with the reason where the engine cannot
-   use it or its kernels cannot run there, and an integrated GPU beside a
-   discrete one is skipped as the server passes it over. Without a placement
+   use it or its kernels or sampler cannot run there (an Intel Xe GPU lacks
+   `shaderFloat64`, which the sampler needs), and an integrated GPU beside a
+   discrete one is skipped as the server passes it over, also with
+   `--devices`, which names CUDA devices. Without a placement
    that passed here the result is `incomplete`, whatever the kernels gave: no
    model ran on the machine.
 5. **The scenarios**, on each model found, loaded as `ares --model` loads it

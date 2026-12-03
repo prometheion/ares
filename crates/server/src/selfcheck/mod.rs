@@ -679,10 +679,12 @@ fn on_backend(model: &mut ModelOptions, backend: &str) {
 }
 
 /// The Vulkan devices of the correctness run, of `devices` (those `--devices` leaves), each with
-/// why it is skipped where it is: a device the engine cannot open or whose weight kernels or
-/// attention cannot run there, with that reason, and an integrated GPU beside a discrete one,
-/// which the server passes over unless devices are named (`load::devices::preferred`).
-fn vulkan_placements(devices: &[&VulkanDevice], named: bool) -> Vec<(u32, Option<String>)> {
+/// why it is skipped where it is: a device the engine cannot open or whose weight kernels,
+/// attention or sampler cannot run there (every load builds the sampler), with that reason, and
+/// an integrated GPU beside a discrete one, which the server passes over unless devices are
+/// named (`load::devices::preferred`). The self-check's `--devices` names CUDA ordinals, so it
+/// never names an integrated GPU: that rule holds here whether `--devices` was given or not.
+fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
     let discrete = devices.iter().any(|d| d.kind == "discrete");
     devices
         .iter()
@@ -697,7 +699,12 @@ fn vulkan_placements(devices: &[&VulkanDevice], named: bool) -> Vec<(u32, Option
                     lacks.map(|why| format!("the engine's kernels do not run here: {why}"))
                 })
                 .or_else(|| {
-                    (!named && discrete && d.kind != "discrete").then(|| {
+                    d.sampler_unsupported
+                        .as_ref()
+                        .map(|why| format!("the engine's sampler does not run here: {why}"))
+                })
+                .or_else(|| {
+                    (discrete && d.kind != "discrete").then(|| {
                         "the server passes it over for the discrete GPU beside it".to_owned()
                     })
                 });
@@ -744,7 +751,7 @@ async fn correctness(
     let listed: Vec<&VulkanDevice> =
         machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect();
     let mut vulkan = Vec::new();
-    for (ordinal, why) in vulkan_placements(&listed, options.devices.is_some()) {
+    for (ordinal, why) in vulkan_placements(&listed) {
         match why {
             Some(why) => checks.push(skipped("vulkan", vec![ordinal], why)),
             None => vulkan.push(ordinal),
@@ -1036,16 +1043,20 @@ mod tests {
         old.quantized_unsupported = Some("it lacks the integer dot product".into());
         let mut closed = vulkan_device(3, "discrete");
         closed.unusable = Some("it implements Vulkan 1.1".into());
-        let all = [&amd, &igpu, &old, &closed];
-        let placed = vulkan_placements(&all, false);
+        let mut no_f64 = vulkan_device(4, "discrete");
+        no_f64.sampler_unsupported = Some("it lacks shaderFloat64".into());
+        let all = [&amd, &igpu, &old, &closed, &no_f64];
+        let placed = vulkan_placements(&all);
         assert_eq!(placed[0], (0, None));
         assert!(placed[1].1.as_deref().unwrap().contains("discrete GPU beside it"));
         assert!(placed[2].1.as_deref().unwrap().contains("integer dot product"));
         assert!(placed[3].1.as_deref().unwrap().contains("Vulkan 1.1"));
-        // Named devices, or an integrated GPU alone, are taken.
-        assert_eq!(vulkan_placements(&all, true)[1], (1, None));
+        assert!(placed[4].1.as_deref().unwrap().contains("sampler does not run here"));
+        // An integrated GPU alone is taken, unless its sampler cannot run (an Intel Xe iGPU).
         igpu.ordinal = 0;
-        assert_eq!(vulkan_placements(&[&igpu], false), vec![(0, None)]);
+        assert_eq!(vulkan_placements(&[&igpu]), vec![(0, None)]);
+        igpu.sampler_unsupported = Some("it lacks shaderFloat64".into());
+        assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
     }
 
     fn blank_report() -> Report {
