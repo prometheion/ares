@@ -17,7 +17,7 @@
 //! ([`PrefixIndex::publish`], called from the commit): two requests that
 //! start with the same prompt at the same time share from the first full
 //! page, as in vLLM and SGLang. A sequence that finds its page cached already
-//! gives up its own copy.
+//! keeps its own copy, which reads the bits it computed (#140).
 //!
 //! **A prompt waits for a page that is being computed.** A sequence
 //! announces the pages its prompt will fill ([`PrefixIndex::announce`]). A
@@ -749,6 +749,17 @@ impl PrefixIndex {
         None
     }
 
+    /// The entry `hash` holds `page` from now on, in place of the page it
+    /// held, which nobody else holds and which is freed.
+    fn swap_page(&mut self, pool: &mut PagePool, hash: ChainHash, page: PageId) {
+        let entry = self.entries.get_mut(&hash).expect("the entry is there");
+        let old = std::mem::replace(&mut entry.page, page);
+        pool.retain(page);
+        pool.set_cached(page, true);
+        pool.set_cached(old, false);
+        pool.release(old);
+    }
+
     /// Publishes the pages of `seq` that are full and not in the index yet,
     /// up to `settled` cells (the cells that are committed: draft cells of a
     /// step in flight are not). `tokens` is the sequence's text from its
@@ -757,10 +768,18 @@ impl PrefixIndex {
     /// enter the index when it fills.
     ///
     /// Where a page is cached already (another sequence computed the same
-    /// text), the sequence takes the cached page and lets go of its own, so
-    /// the content is held once; its page table changes at that entry
-    /// ([`Sequence::take_dirty`]). Either way the sequence afterwards holds
-    /// the index's page for each of its full pages.
+    /// text, or an earlier request generated it), the sequence keeps its own
+    /// page: it goes on computing from what it computed itself. The cached
+    /// page may hold the same text in other bits, rounded by steps of other
+    /// shapes (drafts, a prompt read in other pieces) or converted earlier,
+    /// since the sequence that computed it went on (#140: the greedy text of
+    /// a request depended on whether the cache had seen it before, when the
+    /// sequence took the cached page in place of its own). When nobody but
+    /// the index holds the cached page, the index takes the sequence's page in
+    /// its place and frees the other; else the sequence holds the cached page
+    /// too ([`Sequence::hold`]) until it ends, so that the chain it goes on
+    /// from stays in the index. Either way the index holds every full page of
+    /// the sequence under its name.
     ///
     /// Returns the range of page-table entries that were published, for
     /// whoever writes full pages to disk or attaches checkpoints.
@@ -780,16 +799,15 @@ impl PrefixIndex {
         let first = chain.published.min(full);
         for i in first..full {
             let page_tokens = &tokens[i * per_page..(i + 1) * per_page];
-            let known = self.insert_page(
-                pool,
-                chain.before(i),
-                chain.hashes[i],
-                seq.pages()[i],
-                class,
-                page_tokens,
-            );
-            if let Some(known) = known {
-                seq.adopt(pool, i, known);
+            let own = seq.pages()[i];
+            let known =
+                self.insert_page(pool, chain.before(i), chain.hashes[i], own, class, page_tokens);
+            match known {
+                Some(known) if known != own && pool.refcount(known) == 1 => {
+                    self.swap_page(pool, chain.hashes[i], own)
+                }
+                Some(known) if known != own => seq.hold(pool, known),
+                _ => {}
             }
         }
         chain.published = chain.published.max(full);
@@ -1378,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_gives_up_its_own_copy_of_a_page_that_is_cached() {
+    fn a_sequence_keeps_its_own_page_where_the_index_has_one_already() {
         let mut pool = PagePool::new(16, PER_PAGE);
         let mut index = PrefixIndex::new();
         let root = ChainHash::root(b"m");
@@ -1392,16 +1410,59 @@ mod tests {
         a.step(&mut pool, &mut index, &text);
         assert_eq!(pool.free_pages(), 16 - 6);
         b.seq.take_dirty();
+        let own = b.seq.pages().to_vec();
 
+        // b goes on from what it computed: the index has a's pages under the
+        // same names, which may hold the text in other bits (#140).
         let published =
             index.publish(&mut pool, &mut b.seq, &mut b.chain, &b.tokens, 9, Priority::NORMAL);
         assert_eq!(published, 0..2);
-        assert_eq!(b.seq.pages()[..2], a.seq.pages()[..2], "b reads a's pages now");
-        assert_eq!(pool.free_pages(), 16 - 4, "and b's two copies are free");
-        assert_eq!(b.seq.take_dirty(), 0..3, "its table changed from the first entry");
+        assert_eq!(b.seq.pages(), own, "b reads its own pages");
+        assert_eq!(b.seq.take_dirty(), 3..3, "and its table is as it was");
         assert_eq!(index.len(), 2);
-
+        for i in 0..2 {
+            let (page, _, _) = index.page(b.chain.hashes()[i]).expect("cached");
+            assert_eq!(page, a.seq.pages()[i], "the index keeps a's page {i}");
+        }
+        assert!(!pool.is_cached(own[0]) && !pool.is_cached(own[1]));
+        assert_eq!(pool.free_pages(), 16 - 6, "both copies are held while b runs");
+        // a reads the cached copies: b holds them too, so that they stay in the
+        // index when a ends before b.
         a.seq.release(&mut pool);
+        assert_eq!(index.evictable(&pool), 0, "b's chain stays whole");
+
+        // b's copies go with it; the index's stay.
+        b.seq.release(&mut pool);
+        assert_eq!(pool.free_pages(), 16 - 2);
+        index.clear(&mut pool);
+        assert_eq!(pool.free_pages(), 16);
+    }
+
+    #[test]
+    fn the_index_takes_a_sequence_s_own_page_in_place_of_one_nobody_reads() {
+        let mut pool = PagePool::new(16, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"m");
+        let text: Vec<u64> = (0..9).collect();
+        let mut a = Running::start(&mut pool, &mut index, root, &text);
+        let mut b = Running::start(&mut pool, &mut index, root, &text);
+        b.seq.append(&mut pool, 9).unwrap();
+        b.tokens.extend_from_slice(&text);
+        a.step(&mut pool, &mut index, &text);
+        // a has ended: only the index holds its pages when b publishes the same
+        // text (an earlier request generated what b generates now).
+        let old = a.seq.pages()[..2].to_vec();
+        a.seq.release(&mut pool);
+        let own = b.seq.pages().to_vec();
+        index.publish(&mut pool, &mut b.seq, &mut b.chain, &b.tokens, 9, Priority::NORMAL);
+        assert_eq!(b.seq.pages(), own);
+        for i in 0..2 {
+            let (page, _, _) = index.page(b.chain.hashes()[i]).expect("cached");
+            assert_eq!(page, own[i], "the index holds b's page {i}");
+            assert!(pool.is_cached(own[i]) && !pool.is_cached(old[i]));
+            assert_eq!(pool.refcount(old[i]), 0, "and a's copy is free");
+        }
+        assert_eq!(pool.free_pages(), 16 - 3);
         b.seq.release(&mut pool);
         index.clear(&mut pool);
         assert_eq!(pool.free_pages(), 16);
@@ -1665,11 +1726,12 @@ mod tests {
         let mut b = Running::start(&mut pool, &mut index, root, &other);
         b.step(&mut pool, &mut index, &other);
         // A second sequence computed the same page and publishes it in the
-        // higher class: the cached page is kept in that class from now on.
+        // higher class: the cached page is kept in that class from now on,
+        // and the sequence keeps its own.
         let mut c = Sequence::new();
         c.append(&mut pool, 4).unwrap();
         index.publish(&mut pool, &mut c, &mut Chain::new(root, PER_PAGE), &other, 4, keep);
-        assert_eq!(c.pages(), b.seq.pages());
+        assert_ne!(c.pages(), b.seq.pages());
         let (pages_of_a, page_of_b) = (a.seq.pages().to_vec(), b.seq.pages()[0]);
         a.seq.release(&mut pool);
         b.seq.release(&mut pool);

@@ -44,6 +44,10 @@ pub struct OutOfPages {
 #[derive(Debug, Default)]
 pub struct Sequence {
     pages: Vec<PageId>,
+    /// Pages the sequence holds besides its table: cached copies of pages it
+    /// computed itself, which stay in the index while it runs
+    /// ([`Sequence::hold`]).
+    held: Vec<PageId>,
     len: u64,
     /// The device copies of the page table are current for `pages[..clean]`.
     clean: usize,
@@ -67,7 +71,7 @@ impl Sequence {
         for page in pages {
             pool.retain(*page);
         }
-        Self { pages: pages.to_vec(), len, clean: 0 }
+        Self { pages: pages.to_vec(), held: Vec::new(), len, clean: 0 }
     }
 
     /// The length in cells.
@@ -128,25 +132,6 @@ impl Sequence {
             .iter()
             .filter(|page| pool.refcount(**page) == 1 + u32::from(pool.is_cached(**page)))
             .count() as u32
-    }
-
-    /// Replaces page-table entry `index` by `page`, which holds the same
-    /// content and gains a holder; the page that was there loses one. This is
-    /// how a sequence gives up its own copy of a page that turned out to be
-    /// cached already.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `index` is not a full page of this sequence.
-    pub fn adopt(&mut self, pool: &mut PagePool, index: usize, page: PageId) {
-        let full = (self.len / u64::from(pool.cells_per_page())) as usize;
-        assert!(index < full, "page {index} of a sequence with {full} full pages");
-        if self.pages[index] == page {
-            return;
-        }
-        pool.retain(page);
-        pool.release(std::mem::replace(&mut self.pages[index], page));
-        self.clean = self.clean.min(index);
     }
 
     /// Adds `n` cells at the end. Either everything needed is allocated or
@@ -226,9 +211,19 @@ impl Sequence {
         dirty
     }
 
+    /// Holds `page`, which is not in the page table, until the sequence is
+    /// released: the copy the prefix index has of a page the sequence
+    /// computed itself, which another sequence reads, so that it does not
+    /// leave the index (and cut the chain the sequence goes on from) when that
+    /// one ends ([`crate::PrefixIndex::publish`]).
+    pub fn hold(&mut self, pool: &mut PagePool, page: PageId) {
+        pool.retain(page);
+        self.held.push(page);
+    }
+
     /// Gives every page back to the pool.
     pub fn release(mut self, pool: &mut PagePool) {
-        for page in self.pages.drain(..) {
+        for page in self.pages.drain(..).chain(self.held.drain(..)) {
             pool.release(page);
         }
         self.len = 0;
@@ -238,7 +233,7 @@ impl Sequence {
 impl Drop for Sequence {
     fn drop(&mut self) {
         debug_assert!(
-            self.pages.is_empty() || std::thread::panicking(),
+            (self.pages.is_empty() && self.held.is_empty()) || std::thread::panicking(),
             "a sequence holding {} pages was dropped without Sequence::release",
             self.pages.len()
         );
@@ -344,26 +339,6 @@ mod tests {
         assert_eq!(a.releasable(&pool), 1);
         a.release(&mut pool);
         assert_eq!(b.releasable(&pool), b.pages().len() as u32);
-        b.release(&mut pool);
-        assert_eq!(pool.free_pages(), 8);
-    }
-
-    #[test]
-    fn adopting_a_page_swaps_one_table_entry() {
-        let mut pool = PagePool::new(8, 4);
-        let (mut a, mut b) = (Sequence::new(), Sequence::new());
-        a.append(&mut pool, 9).unwrap();
-        b.append(&mut pool, 9).unwrap();
-        b.take_dirty();
-        // b computed the same first page as a: it reads a's from now on.
-        let own = b.pages()[0];
-        b.adopt(&mut pool, 0, a.pages()[0]);
-        assert_eq!(b.pages()[0], a.pages()[0]);
-        assert_eq!((pool.refcount(a.pages()[0]), pool.refcount(own)), (2, 0));
-        assert_eq!(b.take_dirty(), 0..3, "the table is uploaded again from the swapped entry");
-        b.adopt(&mut pool, 0, a.pages()[0]);
-        assert_eq!(pool.refcount(a.pages()[0]), 2, "adopting the page it has changes nothing");
-        a.release(&mut pool);
         b.release(&mut pool);
         assert_eq!(pool.free_pages(), 8);
     }
