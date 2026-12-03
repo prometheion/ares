@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
+    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
     HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module, PinnedBuffer,
     Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
 };
@@ -975,9 +975,15 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
                 recorded / LAUNCHES,
                 total
             );
-            // Every `batch` commands one submission, and one more on
-            // `synchronize` for the remainder.
-            assert_eq!(stream.submissions(), u64::from(LAUNCHES.div_ceil(batch)));
+            // Every `batch` commands one submission, and one more on `synchronize` for the
+            // remainder; batches of `FIRST_BATCH` and growing where the device caught up.
+            let least = u64::from(LAUNCHES.div_ceil(batch));
+            let most = u64::from(LAUNCHES.div_ceil(batch.min(FIRST_BATCH)));
+            assert!(
+                (least..=most).contains(&stream.submissions()),
+                "{} submissions, not {least} to {most}",
+                stream.submissions()
+            );
             let got = read_f32(&y, n as usize);
             assert!(
                 got.iter().all(|v| *v == LAUNCHES as f32),

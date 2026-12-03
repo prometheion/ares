@@ -10,7 +10,21 @@ GPU that CUDA 13 does not run on.
   no pipeline and no descriptor write: shapes are data here too.
 - A stream records commands into a command buffer and submits them in
   batches. Recording a launch costs under a microsecond; submitting every
-  launch on its own would cost about ten.
+  launch on its own would cost about ten. A batch is submitted after 256
+  commands, and sooner where the device has caught up with the stream: the
+  batch after one that found the device idle is submitted after 16 commands,
+  and each one after it after twice as many, so at the start of a step the
+  device waits for 16 commands to be recorded, not for 256 (#134; on the RTX
+  4070 the device's wait for the host inside a decode step of the 27B fell from
+  0.35 to 0.15 ms).
+- **Barriers.** Kernels take addresses, so a stream cannot see which commands
+  depend on which: it puts a barrier before every command. Its source is the
+  stages and writes of the commands since the last barrier (kernels, copies or
+  both), not every kind, because RADV turns a source of copies into a flush of
+  the colour and depth caches through an end-of-pipe event (Mesa,
+  `radv_src_access_flush`, `radv_stage_flush`); every barrier on RADV also waits
+  for the device to drain and writes back and invalidates its L2 cache (a
+  global barrier names no buffer whose coherence it could rely on).
 - **The step profile** (#134, `src/profile.rs`, the server's `--step-profile
   <STEPS>`). On a device whose streams take a profile
   (`Device::profile_streams`), every command is framed by a timestamp at the
