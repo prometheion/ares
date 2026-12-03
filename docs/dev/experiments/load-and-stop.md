@@ -148,3 +148,7 @@ On the development machine (RTX 4070 + RTX 3060, Flash-Next IQ2_XS at `--ram 8G`
 first); the race did not come up, so no line named another thread. The test that stops Flash-Next
 during the fill of its tiers from the profile (`flash_next_starts_from_the_usage_profile_of_its_experts`)
 stopped 0.9 s after the signal and left the process at 0.33 GiB of RAM, 9.85 GiB before the unload.
+`real_router::flash_next_is_loaded_again_after_an_unload_and_after_the_27b`, the test #157 failed
+once in, passed 20 times in a row on the branch (2026-12-03 22:35 to 23:59, load 3 to 8, 102 to 306
+s a run): its 60 unloads of Flash-Next took 0.76 to 0.93 s (2.6 and 3.1 s two first ones after a
+start), the 27B's 0.26 to 0.29 s, and every one gave back all; none waited for another thread.
