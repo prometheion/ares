@@ -88,6 +88,17 @@ fn table_text(table: &LayoutSummary) -> String {
     format!("{} {}{measured}", table.ty.name(), join(rows, ", "))
 }
 
+/// The numbers of rows (of 1, 2, 4 and 8) at which a choice takes the other kernel, or "none".
+fn rows_taking(other: [bool; 4]) -> String {
+    let rows: Vec<String> = [1, 2, 4, 8]
+        .iter()
+        .zip(other)
+        .filter(|(_, other)| *other)
+        .map(|(rows, _)| rows.to_string())
+        .collect();
+    if rows.is_empty() { "none".to_owned() } else { rows.join(", ") }
+}
+
 /// The log's line of the experts' decode kernels of one device, without its number: per shape
 /// of its layers with two kernels to choose from, which one each number of rows takes and the
 /// probe's times (microseconds a layer at 1, 2, 4 and 8 rows); `None` when no shape has two.
@@ -104,21 +115,18 @@ pub(crate) fn experts_line(choices: &[(ExpertShape, ExpertChoice)]) -> Option<St
                 |us: &[[f32; 2]; 4]| join(us.iter().map(|[a, b]| format!("{a:.1} / {b:.1}")), ", ");
             let mut parts = Vec::new();
             if c.gate_up_us[0][1] > 0.0 {
-                let rows: Vec<String> = [1, 2, 4, 8]
-                    .iter()
-                    .zip(c.gate_up_w4)
-                    .filter(|(_, w4)| *w4)
-                    .map(|(rows, _)| rows.to_string())
-                    .collect();
-                let second = if rows.is_empty() { "none".to_owned() } else { rows.join(", ") };
+                let second = rows_taking(c.gate_up_w4);
                 parts.push(format!(
                     "gate and up in the second shape at rows {second} (first / second: {})",
                     times(&c.gate_up_us)
                 ));
             }
             if c.down_us[0][1] > 0.0 {
-                let form = if c.down_rows { "in rows" } else { "by the template" };
-                parts.push(format!("down {form} (template / rows: {})", times(&c.down_us)));
+                let rows = rows_taking(c.down_rows);
+                parts.push(format!(
+                    "down in rows at rows {rows} (template / rows: {})",
+                    times(&c.down_us)
+                ));
             }
             format!("{name}: {}", parts.join(", "))
         })
@@ -194,7 +202,7 @@ mod tests {
         let us = [[40.0, 38.0], [80.0, 79.5], [150.0, 160.0], [300.0, 310.0]];
         let both = ExpertChoice {
             gate_up_w4: [true, false, false, false],
-            down_rows: true,
+            down_rows: [true, true, true, false],
             measured: true,
             gate_up_us: us,
             down_us: [[50.0, 45.0], [100.0, 90.0], [180.0, 170.0], [330.0, 330.0]],
@@ -209,8 +217,8 @@ mod tests {
             experts_line(&choices).unwrap(),
             "experts' decode kernels measured (us a layer at 1, 2, 4 and 8 rows): q4_K / q5_1: \
              gate and up in the second shape at rows 1 (first / second: 40.0 / 38.0, 80.0 / \
-             79.5, 150.0 / 160.0, 300.0 / 310.0), down in rows (template / rows: 50.0 / 45.0, \
-             100.0 / 90.0, 180.0 / 170.0, 330.0 / 330.0); iq2_s / q2_0 not measured (the probe \
+             79.5, 150.0 / 160.0, 300.0 / 310.0), down in rows at rows 1, 2, 4 (template / rows: \
+             50.0 / 45.0, 100.0 / 90.0, 180.0 / 170.0, 330.0 / 330.0); iq2_s / q2_0 not measured (the probe \
              failed): the first kernels"
         );
         assert_eq!(experts_line(&choices[1..2]), None);

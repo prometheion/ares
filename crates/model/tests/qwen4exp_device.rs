@@ -973,6 +973,66 @@ fn experts_uploaded_for_a_step_change_nothing() {
     assert_eq!(worst, 0.0);
 }
 
+/// What a run of a text computes does not depend on what ran before it in the session (#73): on
+/// a session where half of every layer's experts have a slot, with every miss uploaded, a text
+/// read in steps of eight rows and then a token a step gives the same logits, bit for bit,
+/// read first, read again after `Session::restart` in the same slot, and read after another
+/// text there (whose experts the tiers then hold instead of its own).
+#[test]
+fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(31);
+    let gguf =
+        open("after-another", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let shape = ExpertShape {
+        n_embd: c.n_embd as u32,
+        n_ff: c.experts.ff as u32,
+        n_experts: c.experts.count as u32,
+        top_k: c.experts.used as u32,
+        gate_ty: GgmlType::IQ2_S,
+        down_ty: GgmlType::Q2_0,
+    };
+    let slots = c.experts.used * 8 * layers_per_device(c.n_layer, devices.len());
+    let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
+    opts.model.serve = Serve::Stream;
+    let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    let n_expert = c.experts.count as u32;
+    session.fill(&mut |_| (0..n_expert).collect()).unwrap();
+    let texts = [synthetic.shape.tokens(56, 29), synthetic.shape.tokens(56, 30)];
+    let mut run = |text: &[u32]| -> Vec<Vec<f32>> {
+        session.restart(0).unwrap();
+        let mut logits = Vec::new();
+        for tokens in text[..40].chunks(8).chain(text[40..].chunks(1)) {
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }]).unwrap();
+            logits.push(session.logits(0).unwrap().to_vec());
+        }
+        logits
+    };
+    let first = run(&texts[0]);
+    let again = run(&texts[0]);
+    let other = run(&texts[1]);
+    let after = run(&texts[0]);
+    let stats = session.take_store_stats();
+    let differ = |got: &[Vec<f32>]| got.iter().zip(&first).filter(|(g, f)| g != f).count();
+    eprintln!(
+        "  {} device(s): of {} steps, {} differ read again and {} read after another text; \
+         {} of {} picks had no slot",
+        devices.len(),
+        first.len(),
+        differ(&again),
+        differ(&after),
+        stats.picks - stats.hits,
+        stats.picks,
+    );
+    assert_ne!(other, first, "the two texts differ");
+    assert!(stats.picks - stats.hits > 100, "the runs were to miss experts");
+    assert_eq!(differ(&again), 0, "the text read again");
+    assert_eq!(differ(&after), 0, "the text read after another");
+}
+
 /// The routers of the next layers predict the picks of a step of eight rows and the store
 /// reads ahead what no tier holds where such reads are picked more often than not: the
 /// logits are, to the bit, those of a run with every expert in its slot, with the
@@ -1374,7 +1434,8 @@ fn expert_types_match_the_reference(part: usize) {
 #[test]
 fn the_kernels_a_probe_may_choose_match_the_reference_in_a_model() {
     let Some(devices) = devices() else { return };
-    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let other =
+        ExpertChoice { gate_up_w4: [true; 4], down_rows: [true; 4], ..ExpertChoice::DEFAULT };
     for (gate_ty, down_ty) in [(GgmlType::IQ2_S, GgmlType::Q5_1), (GgmlType::IQ2_S, GgmlType::Q8_0)]
     {
         check_expert_types(&devices, gate_ty, down_ty, Some(other));
@@ -1505,6 +1566,81 @@ fn check_expert_types(
         assert!(worst[wide][1] < *residual, "{what}: residual {:.2e}", worst[wide][1]);
     }
     assert!(compared * 100 >= rows * 97, "{compared} of {rows} rows could be compared");
+}
+
+/// A float expert with a weight beyond the range of f16 (#76): the many-row kernels hold a
+/// float expert's weights as f16, where it would be an infinity. The store finds such an
+/// expert when it reads it, steps of up to eight rows compute it as stored (the decode kernels
+/// multiply the weights in f32: the most likely tokens are the reference's, up to near ties),
+/// and a wide step that picks it is refused with an error that names it, where it computed
+/// infinities before. Every expert of layer 0 has a down weight of 70144 (BF16 0x4789).
+#[test]
+fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model_of(41, GgmlType::BF16);
+    let mut bytes = synthetic.bytes_with_experts(GgmlType::BF16, GgmlType::BF16);
+    {
+        let gguf = open("beyond-plain", &bytes);
+        let c = Config::from_gguf(&gguf).unwrap();
+        let info = gguf.tensor("blk.0.ffn_down_exps.weight").expect("layer 0 has experts");
+        assert_eq!(info.ty, GgmlType::BF16);
+        let per_expert = (info.size as usize) / c.experts.count;
+        for expert in 0..c.experts.count {
+            let at = info.offset as usize + expert * per_expert;
+            bytes[at..at + 2].copy_from_slice(&0x4789u16.to_le_bytes());
+        }
+    }
+    let gguf = open("beyond", &bytes);
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let n_expert = c.experts.count as u32;
+    let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    opts.model.part.max_rows = 64;
+    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
+    session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+    {
+        let held = session.store();
+        let store = &*held;
+        let found: Vec<f32> = (0..store.n_layers())
+            .flat_map(|at| (0..n_expert).filter_map(move |e| store.beyond_range(at, e)))
+            .collect();
+        // Layer 0's experts, on the devices that own them.
+        assert!(!found.is_empty(), "the store found no expert beyond f16");
+        assert!(found.len() <= c.experts.count, "{} experts found", found.len());
+        assert!(found.iter().all(|largest| *largest == 70144.0), "{found:?}");
+    }
+    let prompt = synthetic.shape.tokens(40, 3);
+    let mut state = SequenceState::new(&c);
+    let mut worst = 0.0f64;
+    for tokens in prompt[..24].chunks(8).chain(prompt[24..].chunks(1)) {
+        let picks = session
+            .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])
+            .expect("a step of up to eight rows")
+            .to_vec();
+        let window = reference.window(&state, tokens, LogitRows::All).unwrap();
+        let want = window.logits_of(tokens.len() - 1).unwrap();
+        let got = session.logits(0).unwrap();
+        let error = rel_rms(got, want);
+        assert!(error.is_finite() && got.iter().all(|v| v.is_finite()), "logits {error:.2e}");
+        assert!(is_near_best(picks[0], want, error), "the most likely token ({error:.2e})");
+        worst = worst.max(error);
+        reference.commit(&mut state, &window, tokens.len()).unwrap();
+    }
+    session.restart(0).unwrap();
+    let refused = session.step(&[Rows {
+        slot: 0,
+        tokens: &prompt[..20],
+        direct: true,
+        wanted: Wanted::Last,
+    }]);
+    let error = refused.expect_err("a wide step that picks the expert is refused").to_string();
+    eprintln!(
+        "  BEYOND {} device(s): the logits of steps of up to eight rows differ from the \
+         reference's by at most {worst:.2e} (relative RMS); a wide step: {error}",
+        devices.len()
+    );
+    assert!(error.contains("of layer 0") && error.contains("beyond the range of f16"), "{error}");
 }
 
 /// The matrices the device multiplies unquantized (the stream mixers' down, up and inject,

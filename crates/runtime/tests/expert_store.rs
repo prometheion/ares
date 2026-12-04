@@ -458,6 +458,30 @@ fn slots_follow_the_heat_between_layers() {
     rig.step(&[&[14, 15][..], &[3, 2][..], &[5, 6][..]]);
 }
 
+/// A slot that a layer gave to another (`rebalance`) leaves the number it had with no memory
+/// behind it, and the refill of the free slots a step with every miss uploaded keeps
+/// (`refill_reserve`) takes numbers back after it frees members: it used to take the lowest
+/// given-back numbers, that one among them, and the next upload into it went to slot
+/// `u32::MAX` of the pool (a general protection fault in the driver's copy on the device,
+/// found by #73's runs of Flash-Next). Slots move from layer 2 to layer 0 and back while
+/// both refill their free slots at every step; every pick stays usable.
+#[test]
+fn a_layer_that_gave_a_slot_away_refills_its_free_slots_with_memory() {
+    let mut rig = rig(5, 16, |config| {
+        config.rebalance_every = 1;
+        config.vram_reserve = 1;
+        recent_first(config);
+    });
+    for step in 0..24u32 {
+        // Layer 0 uses many experts first and layer 2 few, then the other way round.
+        let (many, few) = ([step % 16, (step * 7 + 3) % 16], [1, 2]);
+        let (zero, two) = if step < 12 { (many, few) } else { (few, many) };
+        rig.step(&[&zero[..], &[1, 2][..], &two[..]]);
+    }
+    let stats = rig.store.take_stats();
+    assert!(stats.moved_slots > 0, "{stats:?}");
+}
+
 impl Rig {
     /// Brings `experts` of `layer` into the tiers as a model's fill from a
     /// list does ([`ExpertStore::plan_listed_fill`]), and lets the store

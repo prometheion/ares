@@ -209,7 +209,7 @@ fn main() -> Result<()> {
             };
             println!(
                 "    {name}: measured in {:.1} ms: gate and up in the second shape at 1/2/4/8 \
-                 rows {:?} ({:?} us), down in rows {} ({:?} us)",
+                 rows {:?} ({:?} us), down in rows at 1/2/4/8 rows {:?} ({:?} us)",
                 started.elapsed().as_secs_f64() * 1e3,
                 choice.gate_up_w4,
                 choice.gate_up_us,
@@ -302,10 +302,13 @@ fn forms_of(choice: &ExpertChoice) -> Vec<(&'static str, ExpertChoice)> {
         forms.push(("w4", ExpertChoice { gate_up_w4: [true; 4], ..first }));
     }
     if in_rows {
-        forms.push(("rows", ExpertChoice { down_rows: true, ..first }));
+        forms.push(("rows", ExpertChoice { down_rows: [true; 4], ..first }));
     }
     if shaped && in_rows {
-        forms.push(("w4+rows", ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..first }));
+        forms.push((
+            "w4+rows",
+            ExpertChoice { gate_up_w4: [true; 4], down_rows: [true; 4], ..first },
+        ));
     }
     forms
 }

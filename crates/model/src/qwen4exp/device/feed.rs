@@ -10,8 +10,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ares_core::Ledger;
-use ares_cuda::{Device, ExpertShape, MAX_BATCH, PredictedList, RouteGroup, RouteRecord};
+use ares_core::{GgmlType, Ledger};
+use ares_cuda::{
+    Device, ExpertShape, MAX_BATCH, PredictedList, RouteGroup, RouteRecord, WeightRange,
+};
 use ares_gguf::Gguf;
 use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
@@ -955,6 +957,24 @@ pub(super) fn build_store(
         reader.run_on(pool.free_cpus())?;
     }
     let mut store = ExpertStore::new(plan, map, reader, slots, region)?;
+    // The many-row kernels hold a float expert's weights as f16: an expert with a weight
+    // beyond its range is found when it is read (#76), and a wide step refuses it by name
+    // (`misses.rs`). The decode kernels and the CPU compute it as stored.
+    let shapes: Vec<ExpertShape> = layout.shapes.clone();
+    let floats = |ty: GgmlType| matches!(ty, GgmlType::F32 | GgmlType::BF16);
+    if shapes.iter().any(|s| floats(s.gate_ty) || floats(s.down_ty)) {
+        store.check_values(Box::new(move |layer: usize, bytes: [&[u8]; 3]| {
+            let shape = shapes.get(layer)?;
+            let types = [shape.gate_ty, shape.gate_ty, shape.down_ty];
+            let largest = types
+                .iter()
+                .zip(bytes)
+                .filter(|(ty, _)| floats(**ty))
+                .filter_map(|(ty, bytes)| WeightRange::largest(*ty, bytes))
+                .fold(0.0f32, |m, v| if v.is_nan() { f32::INFINITY } else { m.max(v) });
+            (WeightRange::of_largest(largest) == WeightRange::Beyond).then_some(largest)
+        }));
+    }
     if let Some((pool, serve)) = cpu {
         store.enable_cpu(pool, layout.shapes.clone(), serve)?;
     }

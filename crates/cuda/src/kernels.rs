@@ -193,9 +193,15 @@ impl WeightRange {
     /// The range of a matrix of `ty` stored in `bytes`: the largest magnitude decides.
     /// Bytes beyond the last whole value are ignored.
     pub fn of(ty: GgmlType, bytes: &[u8]) -> Self {
+        Self::largest(ty, bytes).map_or(Self::Any, Self::of_largest)
+    }
+
+    /// The largest magnitude of a weight of a float matrix of `ty` (F32, F16, BF16) stored in
+    /// `bytes` (an infinity for an infinity or a NaN); `None` for another type.
+    pub fn largest(ty: GgmlType, bytes: &[u8]) -> Option<f32> {
         // The bits of a float without its sign order as its magnitude does, and those of an
         // infinity or a NaN are above every finite number's.
-        let largest = match ty {
+        Some(match ty {
             GgmlType::F32 => {
                 let bits = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b));
                 f32::from_bits(bits.fold(0, |m, b| m.max(b & 0x7FFF_FFFF)))
@@ -213,11 +219,13 @@ impl WeightRange {
             }
             GgmlType::BF16 => {
                 let bits = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
-                f32::from_bits(u32::from(bits.fold(0, |m, b| m.max(b & 0x7FFF))) << 16)
+                match bits.fold(0, |m, b| m.max(b & 0x7FFF)) {
+                    0x7F80.. => f32::INFINITY,
+                    bits => f32::from_bits(u32::from(bits) << 16),
+                }
             }
-            _ => return Self::Any,
-        };
-        Self::of_largest(largest)
+            _ => return None,
+        })
     }
 
     /// The range of a float matrix whose largest magnitude is `largest`.
