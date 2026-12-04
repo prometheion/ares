@@ -263,22 +263,23 @@ impl Loaded {
                 }
             }
         };
-        drop(runtime);
         // What another thread held is freed there when it lets go: the memory is counted after
-        // that. An engine whose conductor was left in a step that never ended keeps its devices'
-        // threads, and what they hold, until the process ends: nothing to wait for.
+        // that. Nothing to wait for when the engine's last handle did not go: requests that still
+        // hold it (they said so above), or a conductor left in a step that never ended, which
+        // keeps its devices' threads and what they hold until the process ends.
+        let last = runtime.is_some() && !running;
+        drop(runtime);
         let went = Instant::now();
-        let patience = if running { std::time::Duration::ZERO } else { MEMORY_PATIENCE };
-        for (what, watch) in &gone {
-            let patience = patience.saturating_sub(went.elapsed());
+        for (what, watch) in gone.iter().filter(|_| last) {
+            let patience = MEMORY_PATIENCE.saturating_sub(went.elapsed());
             match watch.wait(patience) {
-                Some(dropped) if dropped.thread != here => tracing::info!(
+                Some(dropped) => tracing::info!(
                     model = %name,
-                    "{what} went on thread {}, {:.0} ms after the engine's last handle",
+                    "{what} went on thread {}{}, {:.0} ms after the engine's last handle",
                     dropped.thread,
+                    if dropped.thread == here { " (the unload's own)" } else { "" },
                     dropped.at.saturating_duration_since(went).as_secs_f64() * 1e3,
                 ),
-                Some(_) => {}
                 None => tracing::warn!(
                     model = %name,
                     "{what} is still held {:.0} s after the engine's last handle went: its memory \
@@ -648,5 +649,25 @@ mod tests {
         assert!(freed <= returned);
         assert!(returned - begun >= Duration::from_millis(250), "{:?}", returned - begun);
         holder.join().unwrap();
+    }
+
+    /// When a request still holds the engine past the unload's patience for requests, what the
+    /// model holds cannot go before it lets go: the unload does not wait for it as well (it took
+    /// 35 s instead of 5 s, and said a thread held the model when a request did).
+    #[test]
+    fn an_unload_does_not_wait_for_the_models_memory_while_a_request_holds_the_engine() {
+        let options = LoadOptions::new("host.gguf");
+        let loaded = host::load(&options, Instant::now()).expect("the host's model starts");
+        let freed = Arc::new(Mutex::new(None));
+        let tier = Tier { freed: freed.clone(), gone: DropLatch::new() };
+        let loaded = loaded.waiting_for(vec![("the tiers of experts", tier.gone.watch())]);
+        let request = loaded.engine();
+        let begun = Instant::now();
+        loaded.unload();
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(10), "the unload took {took:?}");
+        assert!(freed.lock().unwrap().is_none());
+        drop(request);
+        drop(tier);
     }
 }

@@ -137,7 +137,7 @@ freed on another thread: the watches of the machine's and the devices' memory ho
 for the length of each look (a weak handle they upgrade every 50 ms), and the RAM watch grows the
 tier for up to 40 ms of it while no step runs. The unload now waits for the flow and the model to
 be dropped, wherever that happens (`DropLatch`, `crates/runtime/src/gone.rs`), and logs the thread
-when it was not its own. #68's unload of 35.5 s after which neither VRAM nor RAM came back (PR #64)
+it went on ("(the unload's own)" when no other thread held it). #68's unload of 35.5 s after which neither VRAM nor RAM came back (PR #64)
 fits the same holder or a device thread left behind by `GpuExecutor::shutdown`; the unload now
 says which ("... went on thread ...", or "... is still held ... s after the engine's last handle
 went").

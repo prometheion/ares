@@ -84,7 +84,6 @@ fn tiers_of(log: &str) -> Option<(u64, u64)> {
     Some((all, vram + ram))
 }
 
-/// Whether `text` says one of `words`, in any case.
 /// What the process held in RAM after an unload and before it, in GiB, from its line: "...,
 /// 181.8 MiB of the process in RAM (8.15 GiB before)".
 fn resident_in(line: &str) -> Option<(f64, f64)> {
@@ -106,6 +105,7 @@ fn resident_in(line: &str) -> Option<(f64, f64)> {
     Some((after, before))
 }
 
+/// Whether `text` says one of `words`, in any case.
 fn mentions(text: &str, words: &[&str]) -> bool {
     let text = text.to_lowercase();
     words.iter().any(|w| text.contains(w))
@@ -509,6 +509,10 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
     assert!(log.iter().any(|line| line.contains("released of the")), "{log:#?}");
     assert!(!log.iter().any(|line| line.contains("did not come back")), "{log:#?}");
     assert!(!log.iter().any(|line| line.contains("is still held")), "{log:#?}");
+    // The unload counted after the model and its tiers were gone, wherever they went (#157).
+    for what in ["the model went on thread", "the tiers of experts went on thread"] {
+        assert!(log.iter().any(|line| line.contains(what)), "no \"{what}\": {log:#?}");
+    }
     // The RAM tier went with the engine (#68 saw 11.71 GiB before and after): the process
     // keeps a small part of what it held.
     let stopped = log.iter().find(|line| line.contains("threads joined, devices released"));
