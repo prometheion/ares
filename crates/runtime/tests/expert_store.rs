@@ -2601,6 +2601,54 @@ fn a_loan_of_vram_takes_the_last_slots_of_the_pool_and_gives_them_back_empty() {
     assert!(stats.scratch_moves > 0, "what stayed in the lent slots moved");
 }
 
+/// A store without the CPU half (`Serve::Stream`) uploads every miss, so a loan of all it can
+/// give leaves each layer the picks of a step of the most rows, not a row's: a step of four
+/// rows beside it, eight distinct experts of every layer, gets every one into a slot and
+/// ends. With a row's picks left (the floor of a store with the CPU half) the six it misses
+/// would wait for ever for slots the step picked (#71).
+#[test]
+fn a_streaming_step_of_many_rows_beside_a_loan_of_all_it_can_give_ends() {
+    // Steps of up to four rows of two picks: the floor is nine slots per layer, the tier
+    // twelve.
+    let mut rig = rig(12, 16, |config| config.max_rows = 4);
+    for step in 0..2 {
+        let picks: Vec<Vec<u32>> = (0..LAYERS)
+            .map(|l| (0..8).map(|e| (e + step * 3 + l as u32) % EXPERTS).collect())
+            .collect();
+        let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+        rig.step(&picks);
+    }
+    assert_eq!(rig.store.lendable_pieces(0), [(3 * (12 - 8)) as u64 * SLOT_BYTES]);
+    let lendable = rig.store.lendable_pieces(0)[0];
+    let loan = lend_one(&mut rig.store, lendable).unwrap().expect("a loan");
+    rig.settle();
+    assert!(rig.store.scratch_ready(0).unwrap(), "{loan:?}");
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.slots(layer).0, 8, "layer {layer} beside the loan");
+    }
+    // Eight distinct experts of every layer, two that VRAM holds and six it does not: no slot
+    // is left that the step did not pick.
+    let picks: Vec<Vec<u32>> = (0..LAYERS)
+        .map(|layer| {
+            let mut picks: Vec<u32> =
+                (0..EXPERTS).filter(|e| rig.store.in_vram(layer, *e)).take(2).collect();
+            let others: Vec<u32> =
+                (0..EXPERTS).rev().filter(|e| !rig.store.in_vram(layer, *e)).take(6).collect();
+            picks.extend(others);
+            picks
+        })
+        .collect();
+    let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+    rig.step(&picks);
+    for (layer, picks) in picks.iter().enumerate() {
+        for expert in *picks {
+            let entry = rig.store.device(0).entry(layer, *expert);
+            assert!(entry < loan.first as i32, "layer {layer} expert {expert} in {entry}");
+        }
+    }
+    rig.store.return_scratch(0).unwrap();
+}
+
 /// Every expert whose table entry names a slot is usable there, and no entry names a slot
 /// below `dead`; returns how many experts VRAM holds.
 fn entries_above(rig: &Rig, dead: u32) -> usize {
