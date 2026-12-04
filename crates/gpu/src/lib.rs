@@ -52,6 +52,9 @@ pub use ares_cuda::{
 /// step that reads it).
 pub use ares_cuda::gate;
 
+/// A profile of a stream's work on the device (Vulkan's, `ares_vulkan::WorkProfile`).
+pub use ares_vulkan::{KernelTime, WorkProfile};
+
 /// A table of the kernels of a device layout as a report and the log show it, for either
 /// backend: per bucket of rows the kernel of each precision and its probe's time.
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +297,18 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     ///
     /// As `ares_cuda::Stream::fill`.
     unsafe fn fill(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()>;
+    /// The next command enqueued does not depend on the commands enqueued since the last one
+    /// without this mark, nor do they on it: it reads nothing they write and writes nothing
+    /// they read or write (the products of one input into separate outputs). On Vulkan it gets
+    /// no barrier and runs beside them (`ares_vulkan::Stream::next_independent`); a CUDA stream
+    /// runs its kernels in order, and nothing changes there.
+    fn next_independent(&self) {}
+    /// What the stream's finished work measured since the last call, on a device whose streams
+    /// take a profile (`ares_vulkan::Device::profile_streams`); `None` elsewhere, and always on
+    /// CUDA, whose steps run as graphs.
+    fn take_profile(&self) -> Result<Option<WorkProfile>> {
+        Ok(None)
+    }
 }
 
 /// A point in a stream.

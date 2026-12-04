@@ -2443,9 +2443,14 @@ impl<B: Gpu> Part<B> {
         // kept buffers hold `window_rows` rows, which bounds a deferred step.
         unsafe {
             self.normed_input(env, self.w.at(block.attn_norm), &[&r.qkv, &r.z, &r.beta, &r.alpha])?;
+            // The products of one input into separate outputs run side by side where the
+            // backend can (Vulkan: no barrier between them, `Stream::next_independent`).
             self.product(stream, &r.qkv, n, io.qkv)?;
+            stream.next_independent();
             self.product(stream, &r.z, n, z)?;
+            stream.next_independent();
             self.product(stream, &r.beta, n, io.beta)?;
+            stream.next_independent();
             self.product(stream, &r.alpha, n, io.alpha)?;
             self.mark(stream, Phase::Weights)?;
             self.rec.window(
@@ -2494,7 +2499,9 @@ impl<B: Gpu> Part<B> {
         unsafe {
             self.normed_input(env, self.w.at(block.attn_norm), &[&a.q, &a.k, &a.v])?;
             self.product(stream, &a.q, n, qg)?;
+            stream.next_independent();
             self.product(stream, &a.k, n, k_raw)?;
+            stream.next_independent();
             self.product(stream, &a.v, n, v)?;
             self.mark(stream, Phase::Weights)?;
             self.layers.attn_prep(
@@ -2565,6 +2572,7 @@ impl<B: Gpu> Part<B> {
         unsafe {
             self.normed_input(env, self.w.at(block.post_norm), &[&f.gate, &f.up])?;
             self.product(stream, &f.gate, n, gate)?;
+            stream.next_independent();
             self.product(stream, &f.up, n, up)?;
             self.mark(stream, Phase::Weights)?;
             self.swiglu(stream, gate, up, inner, n, &f.down)?;

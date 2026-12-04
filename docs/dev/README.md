@@ -53,6 +53,7 @@ repository and are not needed to build, run or test Ares.
 | [`images.md`](experiments/images.md) | the image tower and images in a prompt |
 | [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back |
 | [`kernel-profile.md`](experiments/kernel-profile.md) | where the steps of both models go by kernel family on both cards, the price of a step by its rows, the ranked levers of the pass over all kernels |
+| [`vulkan-step.md`](experiments/vulkan-step.md) | where a decode step of the 27B on Vulkan goes on the RTX 4070 (the step profile): the device's time in commands and between them, the host's, the lighter barriers, sooner batches and independent products against main (#134) |
 | [`merge-bits.md`](experiments/merge-bits.md) | the tensor split's merges in f32, f16, bf16, fp8 and int8 on the link: quality against the exact sum and speed |
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, the expert slots giving VRAM to a program that grows on the card, plans and speed without a cap |
 | [`server.md`](experiments/server.md) | priorities of requests |

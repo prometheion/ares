@@ -98,6 +98,7 @@ mod mesh;
 mod module;
 mod placement;
 mod prefill;
+mod profile;
 mod report;
 mod sampler;
 mod stream;
@@ -134,10 +135,11 @@ pub use placement::{
     on_large_allocation,
 };
 pub use prefill::{Precision, PrefillPath};
+pub use profile::{KernelTime, WorkProfile};
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
-pub use stream::{DEFAULT_BATCH, Event, MAX_IN_FLIGHT, Stream};
+pub use stream::{DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, Stream, turn_off_step_levers};
 pub use testing::test_devices;
 pub use timeline::SharedTimeline;

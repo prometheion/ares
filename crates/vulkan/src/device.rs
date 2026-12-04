@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use ash::vk;
@@ -231,6 +231,13 @@ pub(crate) struct Inner {
     pub(crate) host_memory: Option<ash::ext::external_memory_host::Device>,
     /// File descriptors of semaphores (`VK_KHR_external_semaphore_fd`).
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// Whether streams made from now on take a profile of their commands
+    /// ([`Device::profile_streams`]).
+    profiled: AtomicBool,
+    /// Submissions to the queue, host waits for a timeline, and the nanoseconds they took.
+    submits: AtomicU64,
+    host_waits: AtomicU64,
+    host_wait_ns: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -415,6 +422,10 @@ impl Device {
             memory_fd,
             host_memory,
             semaphore_fd,
+            profiled: AtomicBool::new(false),
+            submits: AtomicU64::new(0),
+            host_waits: AtomicU64::new(0),
+            host_wait_ns: AtomicU64::new(0),
         }));
         let mut open = lock(&OPEN);
         open.retain(|d| d.strong_count() > 0);
@@ -427,6 +438,37 @@ impl Device {
     /// that every one copies from it, as CUDA's portable memory.
     pub(crate) fn open_devices() -> Vec<Device> {
         lock(&OPEN).iter().filter_map(Weak::upgrade).map(Device).collect()
+    }
+
+    /// Whether the streams made on this device from now on take a profile of their commands
+    /// (`crate::profile`): a timestamp after every barrier and one at the end of every batch,
+    /// read by [`crate::Stream::take_profile`]. It costs the device the writes of the timestamps
+    /// and the host their reading, so it is off unless asked for. A device whose queue writes no
+    /// timestamps is refused (its streams stay unprofiled).
+    pub fn profile_streams(&self, on: bool) -> Result<()> {
+        if on && self.0.physical.timestamp_valid_bits == 0 {
+            return Err(Error::Unsupported {
+                device: self.info().name.clone(),
+                reason: "its queue does not support timestamps, which a profile needs".into(),
+            });
+        }
+        self.0.profiled.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether streams made now take a profile ([`Device::profile_streams`]).
+    pub(crate) fn profiled(&self) -> bool {
+        self.0.profiled.load(Ordering::Relaxed)
+    }
+
+    /// The device's submissions to its queue, host waits for a timeline and nanoseconds
+    /// waited, since it was opened.
+    pub(crate) fn counts(&self) -> [u64; 3] {
+        [
+            self.0.submits.load(Ordering::Relaxed),
+            self.0.host_waits.load(Ordering::Relaxed),
+            self.0.host_wait_ns.load(Ordering::Relaxed),
+        ]
     }
 
     pub fn info(&self) -> &DeviceInfo {
@@ -550,6 +592,7 @@ impl Device {
             .signal_semaphores(&signal_semaphores)
             .push_next(&mut timeline);
         let queue = lock(&self.0.queue);
+        self.0.submits.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the queue is externally synchronised by the lock; every
         // handle in the batch is alive, and the caller keeps the command
         // buffers and semaphores alive until the batch has finished.
@@ -562,6 +605,18 @@ impl Device {
         if value == 0 {
             return Ok(());
         }
+        // A wait for a value the timeline has reached is no wait.
+        if self.timeline_value(semaphore)? >= value {
+            return Ok(());
+        }
+        let begun = std::time::Instant::now();
+        let waited = self.wait_timeline_in(semaphore, value);
+        self.0.host_waits.fetch_add(1, Ordering::Relaxed);
+        self.0.host_wait_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        waited
+    }
+
+    fn wait_timeline_in(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
         match self.0.wait {
             Wait::Block => {
                 let semaphores = [semaphore];

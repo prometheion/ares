@@ -14,7 +14,15 @@
 //!
 //! - after [`DEFAULT_BATCH`] commands (or the count given to
 //!   [`Stream::with_batch`]), so the device starts working on the first part of
-//!   a long step while the host is still recording the rest;
+//!   a long step while the host is still recording the rest; and sooner at the
+//!   start of a run of work: a batch opened after a submission the host asked
+//!   for (a flush, an event, a wait: the end of a step), while the device has
+//!   finished everything the stream submitted, is submitted after
+//!   [`FIRST_BATCH`] commands, and each batch after it after twice as many as
+//!   the one before, up to the stream's size, whether or not the device keeps
+//!   up. At the start of a step the device then waits for the host to record
+//!   16 commands, not 256 (#134), for at most four submissions more a step
+//!   (16, 32, 64 and 128 commands where one batch of 256 was);
 //! - when [`flush`](Stream::flush), [`synchronize`](Stream::synchronize),
 //!   [`is_idle`](Stream::is_idle), [`Event::record`] or
 //!   [`wait_event`](Stream::wait_event) is called, or the stream is dropped.
@@ -39,6 +47,30 @@
 //! earlier command of the stream and of everything submitted before it. That
 //! is exactly what a CUDA stream guarantees for kernels. The barrier is one
 //! recorded command and costs the dispatch no extra submission.
+//!
+//! The barrier names as its source only the stages and the writes of the
+//! commands since the last barrier (kernels', copies' or both), and every stage
+//! and access as its destination; the first command of a batch, which follows
+//! other batches and other streams, names both kinds of source. That is enough:
+//! the barrier after a command makes its writes visible to every later command,
+//! and the chain of barriers orders every command after all earlier ones. It
+//! asks a driver for no more than the work needs, which matters where the
+//! driver acts on the source: AMD's RADV on a queue that can draw turns a source
+//! of copies into a flush of the colour and depth caches through an end-of-pipe
+//! event (Mesa, `radv_src_access_flush`). The engine opens a family that
+//! computes and does not draw where the device has one, and on RADV's compute
+//! queue those flushes are dropped from every barrier anyway
+//! (`ac_get_reduced_barrier_flags`): there the narrower source emits the same
+//! packets as a full one, a wait for the compute work and a write-back and
+//! invalidation of L2. It changes what RADV does only on a device whose only
+//! family that computes also draws. Other drivers are not checked (#134).
+//!
+//! A caller that knows a command does not depend on the ones before it since the
+//! last barrier (the products of one input into separate outputs) says so with
+//! [`Stream::next_independent`]: the command then gets no barrier and runs
+//! beside them. Every barrier on RADV waits for the device to drain and writes
+//! back and invalidates its L2 cache, and a product of a few output rows leaves
+//! most of the device idle, so such products are cheaper side by side.
 //!
 //! **Streams share one queue.** The device is opened with one queue (see
 //! [`Device`]), so streams are separate recording and waiting contexts, not
@@ -70,7 +102,7 @@
 //! of them submitted on its own, so a device never waits for a batch the host
 //! has not sent yet.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
@@ -79,19 +111,92 @@ use crate::device::{Device, lock};
 use crate::error::{Check, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
+use crate::profile::{self, Label, Stamp, WorkProfile};
 use crate::transfer::{WORK_STAGES, full_barrier};
 
 /// Commands a stream records before it submits the batch on its own.
 pub const DEFAULT_BATCH: u32 = 256;
 
+/// Commands of the first batch of a run of work: after a submission the host asked for, on a
+/// device that has finished the stream's work (the module's documentation).
+pub const FIRST_BATCH: u32 = 16;
+
 /// Submitted batches of a stream that may be unfinished at once.
 pub const MAX_IN_FLIGHT: usize = 32;
+
+/// The levers of a step that [`turn_off_step_levers`] has turned off, for the streams made
+/// after it: bits of [`NARROW_BARRIERS`], [`GROWING_BATCHES`] and [`INDEPENDENT`].
+static LEVERS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Barriers whose source is the work since the last one; off: every barrier names every source.
+const NARROW_BARRIERS: u8 = 1;
+/// Batches of [`FIRST_BATCH`] and growing at the start of a run; off: every batch is the
+/// stream's size.
+const GROWING_BATCHES: u8 = 2;
+/// [`Stream::next_independent`]; off: it does nothing.
+const INDEPENDENT: u8 = 4;
+
+/// The levers named in `text`, a list separated by commas: `barriers`, `batches`,
+/// `independent`, or `all` for the three.
+fn parse_levers(text: &str) -> Result<u8> {
+    let mut off = 0;
+    for name in text.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        off |= match name {
+            "barriers" => NARROW_BARRIERS,
+            "batches" => GROWING_BATCHES,
+            "independent" => INDEPENDENT,
+            "all" => NARROW_BARRIERS | GROWING_BATCHES | INDEPENDENT,
+            other => {
+                return Err(Error::invalid(
+                    "turn_off_step_levers",
+                    format!(
+                        "{other} is no lever of a step (barriers, batches, independent or all)"
+                    ),
+                ));
+            }
+        };
+    }
+    if off == 0 {
+        return Err(Error::invalid("turn_off_step_levers", "no lever named"));
+    }
+    Ok(off)
+}
+
+/// A switch for tests (#134): the streams made after this call record a step as main did
+/// before #134 in the levers named in `levers` (separated by commas): `barriers`, every
+/// barrier names every source; `batches`, every batch is the stream's size;
+/// `independent`, [`Stream::next_independent`] does nothing; `all`, the three. So a tester
+/// can time each lever against main's behaviour with one build. The streams' results are the
+/// same either way.
+pub fn turn_off_step_levers(levers: &str) -> Result<()> {
+    let off = parse_levers(levers)?;
+    LEVERS_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// The commands after which the next batch is submitted, after a batch whose limit was
+/// `previous`: [`FIRST_BATCH`] where the last submission was not one of a full batch (the host
+/// asked for it: the end of a step) and the device has finished all of the stream's work
+/// (`idle`), else twice `previous`; at most `batch`. With `growing` off, `batch`.
+fn next_limit(previous: u32, batch: u32, filled: bool, idle: bool, growing: bool) -> u32 {
+    if !growing {
+        batch
+    } else if !filled && idle {
+        FIRST_BATCH.min(batch)
+    } else {
+        previous.saturating_mul(2).min(batch)
+    }
+}
 
 struct State {
     /// The command buffer being recorded, if any.
     open: Option<vk::CommandBuffer>,
     /// Commands in the open buffer.
     commands: u32,
+    /// The commands after which the open buffer is submitted ([`next_limit`]).
+    limit: u32,
+    /// Whether the last submission was of a batch that reached its limit.
+    filled: bool,
     /// The pipeline bound in the open buffer, to skip rebinding it.
     bound: vk::Pipeline,
     /// Command buffers whose batches have finished.
@@ -108,6 +213,89 @@ struct State {
     signals: Vec<(vk::Semaphore, u64)>,
     /// Streams on other devices that this one waits for or is waited for by.
     linked: Vec<Weak<StreamInner>>,
+    /// The timestamps of every command, on a device whose streams are profiled.
+    profile: Option<Profiling>,
+    /// What the commands of the open buffer since its last barrier were, for the barrier
+    /// before the next.
+    since: Since,
+    /// The next command does not depend on the commands since the last barrier
+    /// ([`Stream::next_independent`]).
+    independent: bool,
+}
+
+/// What a command does, for the barrier that orders the next one behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// A kernel: it reads and writes in the compute stage.
+    Kernel,
+    /// A copy or a fill.
+    Transfer,
+    /// A timestamp: it touches no buffer, and the barrier after it covers what came before it.
+    Mark,
+}
+
+/// The kinds of the commands of the open buffer since its last barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Since {
+    /// False at the start of a buffer, after other batches of any kind.
+    known: bool,
+    kernels: bool,
+    transfers: bool,
+}
+
+impl Since {
+    /// Adds a command of `work` to the commands since the last barrier.
+    fn add(&mut self, work: Work) {
+        match work {
+            Work::Kernel => self.kernels = true,
+            Work::Transfer => self.transfers = true,
+            Work::Mark => {}
+        }
+    }
+
+    /// The source of the barrier after these commands: the stages and writes of their kinds,
+    /// or every kind at the start of a buffer or without `narrow`.
+    fn barrier(self, narrow: bool) -> (vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
+        if !self.known || !narrow {
+            return (WORK_STAGES, full_barrier());
+        }
+        let mut stages = vk::PipelineStageFlags::empty();
+        let mut access = vk::AccessFlags::empty();
+        // Only timestamps since the last barrier: it covers what came before them; a
+        // barrier needs a stage all the same.
+        if self.kernels || !self.transfers {
+            stages |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if self.transfers {
+            stages |= vk::PipelineStageFlags::TRANSFER;
+            access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        (stages, full_barrier().src_access_mask(access))
+    }
+}
+
+/// The most timestamps of one batch after its barriers; the commands after them in a batch of
+/// more count under the last one.
+const MOST_TIMED: u32 = 1024;
+
+/// What a profiled stream keeps ([`crate::profile`]).
+struct Profiling {
+    /// A pool of a timestamp per barrier and one for the end, for each command buffer.
+    pools: HashMap<vk::CommandBuffer, vk::QueryPool>,
+    /// The timestamps written in the open buffer, after its barriers.
+    stamps: Vec<Stamp>,
+    /// Submitted buffers whose timestamps are not read yet, with the timeline value that marks
+    /// each done.
+    pending: VecDeque<(u64, vk::CommandBuffer, Vec<Stamp>)>,
+    /// What the batches read since the last take measured.
+    read: WorkProfile,
+    /// The tick at which the last measured batch ended.
+    end: Option<u64>,
+    /// Whether the next batch read is the first since a take.
+    first_of_take: bool,
+    /// The device's counts of submissions, waits and nanoseconds waited at the last take.
+    seen: [u64; 3],
 }
 
 /// One thing a submission waits for.
@@ -124,6 +312,10 @@ pub(crate) struct StreamInner {
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
     batch: u32,
+    /// The barriers of a batch that get timestamps, on a profiled stream.
+    timed: u32,
+    /// The levers of a step turned off for this stream ([`turn_off_step_levers`]).
+    off: u8,
     state: Mutex<State>,
 }
 
@@ -155,14 +347,28 @@ impl StreamInner {
                 return Err(Error::vk("vkCreateSemaphore", code));
             }
         };
+        let batch = batch.max(1);
+        let profile = device.profiled().then(|| Profiling {
+            pools: HashMap::new(),
+            stamps: Vec::new(),
+            pending: VecDeque::new(),
+            read: WorkProfile::default(),
+            end: None,
+            first_of_take: true,
+            seen: device.counts(),
+        });
         Ok(Self {
             device: device.clone(),
             pool,
             timeline,
-            batch: batch.max(1),
+            batch,
+            timed: batch.min(MOST_TIMED),
+            off: LEVERS_OFF.load(std::sync::atomic::Ordering::Relaxed),
             state: Mutex::new(State {
                 open: None,
                 commands: 0,
+                limit: FIRST_BATCH.min(batch),
+                filled: false,
                 bound: vk::Pipeline::null(),
                 free: Vec::new(),
                 in_flight: VecDeque::new(),
@@ -170,6 +376,9 @@ impl StreamInner {
                 waits: Vec::new(),
                 signals: Vec::new(),
                 linked: Vec::new(),
+                profile,
+                since: Since::default(),
+                independent: false,
             }),
         })
     }
@@ -186,6 +395,11 @@ impl StreamInner {
             self.device.wait_timeline(self.timeline, *value)?;
         }
         let done = self.device.timeline_value(self.timeline)?;
+        // A buffer's timestamps are read before it is recorded again.
+        self.read_timestamps(state, done);
+        let growing = self.off & GROWING_BATCHES == 0;
+        state.limit =
+            next_limit(state.limit, self.batch, state.filled, done >= state.submitted, growing);
         while let Some((cb, value)) = state.in_flight.front().copied() {
             if value > done {
                 break;
@@ -218,9 +432,37 @@ impl StreamInner {
             state.free.push(cb);
             return Err(Error::vk("vkBeginCommandBuffer", code));
         }
+        if let Some(profile) = &mut state.profile {
+            let pool = match profile.pools.get(&cb) {
+                Some(pool) => *pool,
+                None => {
+                    let info = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(self.timed + 1);
+                    // SAFETY: the device is alive and its queue writes timestamps (checked
+                    // when its streams were set to be profiled).
+                    let pool = match unsafe { raw.create_query_pool(&info, None) } {
+                        Ok(pool) => pool,
+                        Err(code) => {
+                            // SAFETY: the buffer is recording and owned by this stream.
+                            let _ = unsafe { raw.end_command_buffer(cb) };
+                            state.free.push(cb);
+                            return Err(Error::vk("vkCreateQueryPool", code));
+                        }
+                    };
+                    profile.pools.insert(cb, pool);
+                    pool
+                }
+            };
+            // SAFETY: the buffer is recording; the pool's earlier timestamps were read (its
+            // batch finished and `read_timestamps` ran above).
+            unsafe { raw.cmd_reset_query_pool(cb, pool, 0, self.timed + 1) };
+            profile.stamps.clear();
+        }
         state.open = Some(cb);
         state.commands = 0;
         state.bound = vk::Pipeline::null();
+        state.since = Since::default();
         Ok(cb)
     }
 
@@ -229,15 +471,21 @@ impl StreamInner {
     /// recorded for it then. The batch is submitted when it reaches its size.
     fn record(
         &self,
+        work: Work,
+        label: impl FnOnce() -> Label,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer, &mut vk::Pipeline) -> Result<()>,
     ) -> Result<()> {
         let mut state = lock(&self.state);
-        self.record_in(&mut state, record)
+        self.record_in(&mut state, work, label, record)
     }
 
+    /// As [`StreamInner::record`]; `work` says what the command does (for the barrier after
+    /// it), `label` names it for a profile.
     fn record_in(
         &self,
         state: &mut State,
+        work: Work,
+        label: impl FnOnce() -> Label,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer, &mut vk::Pipeline) -> Result<()>,
     ) -> Result<()> {
         let raw = self.device.raw();
@@ -245,23 +493,62 @@ impl StreamInner {
             Some(cb) => cb,
             None => self.begin(state)?,
         };
-        // SAFETY: the command buffer is recording and only this thread, under
-        // the state lock, records into it.
-        unsafe {
-            raw.cmd_pipeline_barrier(
-                cb,
-                WORK_STAGES,
-                WORK_STAGES,
-                vk::DependencyFlags::empty(),
-                &[full_barrier()],
-                &[],
-                &[],
-            );
+        // A command that does not depend on the ones since the last barrier, in the same
+        // buffer, runs beside them; any other waits for everything before it.
+        let independent = std::mem::take(&mut state.independent)
+            && state.commands > 0
+            && self.off & INDEPENDENT == 0;
+        if !independent {
+            let (after, barrier) = state.since.barrier(self.off & NARROW_BARRIERS == 0);
+            // SAFETY: the command buffer is recording and only this thread, under
+            // the state lock, records into it.
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    cb,
+                    after,
+                    WORK_STAGES,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+            state.since = Since { known: true, ..Since::default() };
         }
-        record(raw, cb, &mut state.bound)?;
+        // A timestamp after the barrier on a profiled stream, at the top of the pipe (one at the
+        // bottom would make RADV's next barrier wait for an end-of-pipe event: `crate::profile`).
+        // A command without a barrier counts under the timestamp before it.
+        let timed = state.profile.as_ref().and_then(|profile| {
+            let at = profile.stamps.len() as u32;
+            (!independent && at < self.timed).then(|| (profile.pools[&cb], at))
+        });
+        if let Some((pool, at)) = timed {
+            // SAFETY: the buffer is recording; the query was reset when the buffer was begun.
+            unsafe { raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, at) };
+        }
+        let recorded = record(raw, cb, &mut state.bound);
+        if let Some(profile) = &mut state.profile {
+            if timed.is_some() {
+                profile.stamps.push(Stamp::new(if recorded.is_ok() {
+                    label()
+                } else {
+                    Label::Mark
+                }));
+            }
+            if let (Ok(()), Some(stamp)) = (&recorded, profile.stamps.last_mut()) {
+                match work {
+                    Work::Kernel => stamp.kernels += 1,
+                    Work::Transfer => stamp.transfers += 1,
+                    Work::Mark => {}
+                }
+            }
+        }
+        recorded?;
+        state.since.add(work);
         state.commands += 1;
-        if state.commands >= self.batch {
+        if state.commands >= state.limit {
             self.flush_in(state, false)?;
+            state.filled = true;
         }
         Ok(())
     }
@@ -284,7 +571,14 @@ impl StreamInner {
             let to_host = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);
-            // SAFETY: the buffer is recording and owned by this stream.
+            // The end of a profiled batch, at the bottom of the pipe: nothing in the buffer
+            // comes after it to wait for it.
+            let end = state.profile.as_ref().and_then(|profile| {
+                let at = profile.stamps.len() as u32;
+                (at > 0).then(|| (profile.pools[&cb], at))
+            });
+            // SAFETY: the buffer is recording and owned by this stream; the query was reset
+            // when the buffer was begun.
             let ended = unsafe {
                 raw.cmd_pipeline_barrier(
                     cb,
@@ -295,6 +589,9 @@ impl StreamInner {
                     &[],
                     &[],
                 );
+                if let Some((pool, at)) = end {
+                    raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, at);
+                }
                 raw.end_command_buffer(cb)
             };
             if let Err(code) = ended {
@@ -322,9 +619,83 @@ impl StreamInner {
         state.waits.clear();
         state.signals.clear();
         if let Some(cb) = cb {
+            // Whether the batch reached its limit is said by the caller that submitted it for
+            // that ([`StreamInner::record_in`]); the next batch's size follows when it is opened.
+            state.filled = false;
             state.in_flight.push_back((cb, value));
+            if let Some(profile) = &mut state.profile {
+                let stamps = std::mem::take(&mut profile.stamps);
+                profile.pending.push_back((value, cb, stamps));
+            }
         }
         Ok(())
+    }
+
+    /// Reads the timestamps of the profiled batches that have finished (the timeline is at
+    /// `done`) into the stream's profile. Nothing on a stream that is not profiled.
+    fn read_timestamps(&self, state: &mut State, done: u64) {
+        let Some(profile) = &mut state.profile else { return };
+        let physical = self.device.physical();
+        let mask = match physical.timestamp_valid_bits {
+            bits if bits >= 64 => u64::MAX,
+            bits => (1u64 << bits) - 1,
+        };
+        let period = f64::from(physical.timestamp_period);
+        while let Some((value, cb, _)) = profile.pending.front() {
+            if *value > done {
+                break;
+            }
+            let pool = profile.pools[cb];
+            let (_, _, stamps) = profile.pending.pop_front().expect("a pending batch");
+            if stamps.is_empty() {
+                continue;
+            }
+            let mut ticks = vec![0u64; stamps.len() + 1];
+            // SAFETY: the pool is alive and the batch that wrote these queries has finished;
+            // without the wait flag the call does not block.
+            let read = unsafe {
+                self.device.raw().get_query_pool_results(
+                    pool,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            if read.is_err() {
+                profile.read.unread += 1;
+                profile.end = None;
+                continue;
+            }
+            let first = std::mem::replace(&mut profile.first_of_take, false);
+            profile::add_batch(
+                &mut profile.read,
+                &stamps,
+                &ticks,
+                period,
+                mask,
+                &mut profile.end,
+                first,
+            );
+        }
+    }
+
+    /// What the finished batches measured since the last take, on a profiled stream.
+    fn take_profile(&self) -> Result<Option<WorkProfile>> {
+        let mut state = lock(&self.state);
+        if state.profile.is_none() {
+            return Ok(None);
+        }
+        let done = self.device.timeline_value(self.timeline)?;
+        self.read_timestamps(&mut state, done);
+        let counts = self.device.counts();
+        let profile = state.profile.as_mut().expect("a profiled stream");
+        let mut taken = std::mem::take(&mut profile.read);
+        taken.submits = counts[0].saturating_sub(profile.seen[0]);
+        taken.host_waits = counts[1].saturating_sub(profile.seen[1]);
+        taken.host_wait_ns = counts[2].saturating_sub(profile.seen[2]);
+        profile.seen = counts;
+        profile.first_of_take = true;
+        Ok(Some(taken))
     }
 
     pub(crate) fn flush(&self, force: bool) -> Result<()> {
@@ -351,6 +722,8 @@ impl StreamInner {
         let (value, linked) = {
             let mut state = lock(&self.state);
             self.flush_in(&mut state, true)?;
+            // The host asked for this submission, also where the last batch was full.
+            state.filled = false;
             state.linked.retain(|stream| stream.strong_count() > 0);
             (state.submitted, state.linked.iter().filter_map(Weak::upgrade).collect::<Vec<_>>())
         };
@@ -368,10 +741,16 @@ impl Drop for StreamInner {
     fn drop(&mut self) {
         let _ = self.drain();
         let raw = self.device.raw();
+        let state = self.state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pools: Vec<vk::QueryPool> =
+            state.profile.as_ref().map_or_else(Vec::new, |p| p.pools.values().copied().collect());
         // SAFETY: everything submitted has finished (or the device is lost);
         // the objects are destroyed once, and destroying the pool frees the
         // command buffers allocated from it.
         unsafe {
+            for pool in pools {
+                raw.destroy_query_pool(pool, None);
+            }
             raw.destroy_semaphore(self.timeline, None);
             raw.destroy_command_pool(self.pool, None);
         }
@@ -423,6 +802,15 @@ impl Stream {
         self.inner.is_idle()
     }
 
+    /// The next command recorded does not depend on the commands recorded since the last
+    /// command without this mark, nor do they on it: it reads nothing they write and writes
+    /// nothing they read or write. It gets no barrier and may run beside them, as the
+    /// products of one input into separate outputs do; the command after it waits for all of
+    /// them again. The first command of a batch gets its barrier all the same.
+    pub fn next_independent(&self) {
+        lock(&self.inner.state).independent = true;
+    }
+
     /// Commands recorded since the last submission.
     pub fn pending_commands(&self) -> u32 {
         lock(&self.inner.state).commands
@@ -431,6 +819,14 @@ impl Stream {
     /// Batches submitted so far.
     pub fn submissions(&self) -> u64 {
         lock(&self.inner.state).submitted
+    }
+
+    /// What the stream's batches that have finished since the last call measured, on a device
+    /// whose streams are profiled ([`Device::profile_streams`]); `None` on another. Batches
+    /// still running are left for the next call: a caller that takes it after waiting for the
+    /// stream gets everything enqueued before the wait.
+    pub fn take_profile(&self) -> Result<Option<WorkProfile>> {
+        self.inner.take_profile()
     }
 
     /// Makes work enqueued after this call wait until `event` has happened.
@@ -528,18 +924,22 @@ impl Stream {
             return Ok(());
         }
         let device = &self.inner.device;
-        self.inner.record(|raw, cb, _| {
-            let (buffer, offset) = device.resolve(dst, len as u64)?;
-            let region = vk::BufferCopy::default()
-                .src_offset(src_offset as u64)
-                .dst_offset(offset)
-                .size(len as u64);
-            // SAFETY: both buffers are alive (the destination was just looked
-            // up in the table of live buffers, and dropping a buffer drains
-            // the stream first) and the ranges were checked.
-            unsafe { raw.cmd_copy_buffer(cb, src.buffer(), buffer, &[region]) };
-            Ok(())
-        })
+        self.inner.record(
+            Work::Transfer,
+            || Label::Copy,
+            |raw, cb, _| {
+                let (buffer, offset) = device.resolve(dst, len as u64)?;
+                let region = vk::BufferCopy::default()
+                    .src_offset(src_offset as u64)
+                    .dst_offset(offset)
+                    .size(len as u64);
+                // SAFETY: both buffers are alive (the destination was just looked
+                // up in the table of live buffers, and dropping a buffer drains
+                // the stream first) and the ranges were checked.
+                unsafe { raw.cmd_copy_buffer(cb, src.buffer(), buffer, &[region]) };
+                Ok(())
+            },
+        )
     }
 
     /// Enqueues a copy from the device to a staging buffer: the counterpart of
@@ -563,16 +963,20 @@ impl Stream {
             return Ok(());
         }
         let device = &self.inner.device;
-        self.inner.record(|raw, cb, _| {
-            let (buffer, offset) = device.resolve(src, len as u64)?;
-            let region = vk::BufferCopy::default()
-                .src_offset(offset)
-                .dst_offset(dst_offset as u64)
-                .size(len as u64);
-            // SAFETY: as in `copy_from_staging`.
-            unsafe { raw.cmd_copy_buffer(cb, buffer, dst.buffer(), &[region]) };
-            Ok(())
-        })
+        self.inner.record(
+            Work::Transfer,
+            || Label::Copy,
+            |raw, cb, _| {
+                let (buffer, offset) = device.resolve(src, len as u64)?;
+                let region = vk::BufferCopy::default()
+                    .src_offset(offset)
+                    .dst_offset(dst_offset as u64)
+                    .size(len as u64);
+                // SAFETY: as in `copy_from_staging`.
+                unsafe { raw.cmd_copy_buffer(cb, buffer, dst.buffer(), &[region]) };
+                Ok(())
+            },
+        )
     }
 
     /// Enqueues a copy from page-locked host memory ([`crate::PinnedBuffer`],
@@ -621,23 +1025,27 @@ impl Stream {
             return Ok(());
         }
         let device = &self.inner.device;
-        self.inner.record(|raw, cb, _| {
-            let (dst_buffer, dst_offset) = device.resolve(dst, len as u64)?;
-            let (src_buffer, src_offset) = device.resolve(src, len as u64)?;
-            let overlap = dst_buffer == src_buffer
-                && dst_offset < src_offset + len as u64
-                && src_offset < dst_offset + len as u64;
-            if overlap {
-                return Err(Error::invalid("device copy", "the ranges overlap"));
-            }
-            let region = vk::BufferCopy::default()
-                .src_offset(src_offset)
-                .dst_offset(dst_offset)
-                .size(len as u64);
-            // SAFETY: as in `copy_from_staging`.
-            unsafe { raw.cmd_copy_buffer(cb, src_buffer, dst_buffer, &[region]) };
-            Ok(())
-        })
+        self.inner.record(
+            Work::Transfer,
+            || Label::Copy,
+            |raw, cb, _| {
+                let (dst_buffer, dst_offset) = device.resolve(dst, len as u64)?;
+                let (src_buffer, src_offset) = device.resolve(src, len as u64)?;
+                let overlap = dst_buffer == src_buffer
+                    && dst_offset < src_offset + len as u64
+                    && src_offset < dst_offset + len as u64;
+                if overlap {
+                    return Err(Error::invalid("device copy", "the ranges overlap"));
+                }
+                let region = vk::BufferCopy::default()
+                    .src_offset(src_offset)
+                    .dst_offset(dst_offset)
+                    .size(len as u64);
+                // SAFETY: as in `copy_from_staging`.
+                unsafe { raw.cmd_copy_buffer(cb, src_buffer, dst_buffer, &[region]) };
+                Ok(())
+            },
+        )
     }
 
     /// Enqueues filling `len` bytes at `dst` with `value`.
@@ -655,19 +1063,23 @@ impl Stream {
             return Ok(());
         }
         let device = &self.inner.device;
-        self.inner.record(|raw, cb, _| {
-            let (buffer, offset) = device.resolve(dst, len as u64)?;
-            if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
-                return Err(Error::invalid(
-                    "device fill",
-                    format!("{len} bytes at offset {offset} are not 4-byte aligned"),
-                ));
-            }
-            let word = u32::from_ne_bytes([value; 4]);
-            // SAFETY: as in `copy_from_staging`; the alignment was checked.
-            unsafe { raw.cmd_fill_buffer(cb, buffer, offset, len as u64, word) };
-            Ok(())
-        })
+        self.inner.record(
+            Work::Transfer,
+            || Label::Fill,
+            |raw, cb, _| {
+                let (buffer, offset) = device.resolve(dst, len as u64)?;
+                if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
+                    return Err(Error::invalid(
+                        "device fill",
+                        format!("{len} bytes at offset {offset} are not 4-byte aligned"),
+                    ));
+                }
+                let word = u32::from_ne_bytes([value; 4]);
+                // SAFETY: as in `copy_from_staging`; the alignment was checked.
+                unsafe { raw.cmd_fill_buffer(cb, buffer, offset, len as u64, word) };
+                Ok(())
+            },
+        )
     }
 
     /// Records one dispatch of `function` (see [`Function::launch`]).
@@ -691,26 +1103,30 @@ impl Stream {
         }
         let pipeline = function.raw();
         let layout = device.0.layout;
-        self.inner.record(|raw, cb, bound| {
-            // SAFETY: the buffer is recording; the pipeline is alive (the
-            // caller holds the function) and uses the device's layout, whose
-            // push constant range covers `args`.
-            unsafe {
-                if *bound != pipeline {
-                    raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    *bound = pipeline;
+        self.inner.record(
+            Work::Kernel,
+            || Label::Kernel(function.name()),
+            |raw, cb, bound| {
+                // SAFETY: the buffer is recording; the pipeline is alive (the
+                // caller holds the function) and uses the device's layout, whose
+                // push constant range covers `args`.
+                unsafe {
+                    if *bound != pipeline {
+                        raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        *bound = pipeline;
+                    }
+                    raw.cmd_push_constants(
+                        cb,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        args.as_bytes(),
+                    );
+                    raw.cmd_dispatch(cb, grid[0], grid[1], grid[2]);
                 }
-                raw.cmd_push_constants(
-                    cb,
-                    layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    args.as_bytes(),
-                );
-                raw.cmd_dispatch(cb, grid[0], grid[1], grid[2]);
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     fn check_staging(&self, staging: &StagingBuffer, offset: usize, len: usize) -> Result<()> {
@@ -793,19 +1209,31 @@ impl Event {
         }
         let mut state = lock(&inner.state);
         if let Some(pool) = self.query {
-            inner.record_in(&mut state, |raw, cb, _| {
-                // SAFETY: the buffer is recording; the pool has one query,
-                // which is reset before it is written. A recording from before
-                // is ordered ahead of the reset by the barrier every command
-                // starts with.
-                unsafe {
-                    raw.cmd_reset_query_pool(cb, pool, 0, 1);
-                    raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
-                }
-                Ok(())
-            })?;
+            inner.record_in(
+                &mut state,
+                Work::Mark,
+                || Label::Mark,
+                |raw, cb, _| {
+                    // SAFETY: the buffer is recording; the pool has one query,
+                    // which is reset before it is written. A recording from before
+                    // is ordered ahead of the reset by the barrier every command
+                    // starts with.
+                    unsafe {
+                        raw.cmd_reset_query_pool(cb, pool, 0, 1);
+                        raw.cmd_write_timestamp(
+                            cb,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            pool,
+                            0,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
         }
         inner.flush_in(&mut state, true)?;
+        // The host asked for this submission, also where the mark filled the batch.
+        state.filled = false;
         let value = state.submitted;
         drop(state);
         *lock(&self.recorded) = Some(Recorded { stream: inner.clone(), value });
@@ -879,5 +1307,79 @@ impl Drop for Event {
             // the batch that wrote it has finished.
             unsafe { self.device.raw().destroy_query_pool(pool, None) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_barrier_names_the_kinds_of_commands_since_the_last_one() {
+        let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        // The first command of a buffer follows batches of any kind.
+        let (stages, barrier) = Since::default().barrier(true);
+        assert_eq!(stages, WORK_STAGES);
+        assert_eq!(barrier.src_access_mask, full_barrier().src_access_mask);
+        let after = |works: &[Work]| {
+            let mut since = Since { known: true, ..Since::default() };
+            works.iter().for_each(|w| since.add(*w));
+            since.barrier(true)
+        };
+        // After kernels, no copy is waited for.
+        let (stages, barrier) = after(&[Work::Kernel, Work::Kernel]);
+        assert_eq!((stages, barrier.src_access_mask), (compute, vk::AccessFlags::SHADER_WRITE));
+        let (stages, barrier) = after(&[Work::Transfer]);
+        assert_eq!((stages, barrier.src_access_mask), (transfer, vk::AccessFlags::TRANSFER_WRITE));
+        // Independent commands of both kinds: both.
+        let (stages, barrier) = after(&[Work::Kernel, Work::Transfer]);
+        assert_eq!(stages, compute | transfer);
+        assert_eq!(
+            barrier.src_access_mask,
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+        );
+        // Only a timestamp since the last barrier: a stage is needed all the same.
+        let (stages, _) = after(&[Work::Mark]);
+        assert_eq!(stages, compute);
+        // The destination is always every later command.
+        assert_eq!(after(&[Work::Kernel]).1.dst_access_mask, full_barrier().dst_access_mask);
+        // With the lever off, every barrier names every source.
+        let since = Since { known: true, kernels: true, transfers: false };
+        let (stages, barrier) = since.barrier(false);
+        assert_eq!(
+            (stages, barrier.src_access_mask),
+            (WORK_STAGES, full_barrier().src_access_mask)
+        );
+    }
+
+    #[test]
+    fn batches_start_small_after_the_host_submitted_to_an_idle_device_and_then_double() {
+        let next = |previous, filled, idle| next_limit(previous, DEFAULT_BATCH, filled, idle, true);
+        // The first batch of a run, after the end of a step on an idle device.
+        assert_eq!(next(256, false, true), FIRST_BATCH);
+        // Each full batch is followed by one twice its size, up to the stream's, also where
+        // the device has caught up (a device faster than the host): a run of work costs at
+        // most four submissions more than batches of 256.
+        let mut sizes = vec![next(256, false, true)];
+        for idle in [true, false, true, true, true, true] {
+            sizes.push(next(*sizes.last().unwrap(), true, idle));
+        }
+        assert_eq!(sizes, [16, 32, 64, 128, 256, 256, 256]);
+        // The host submitted while the device was still busy: no restart at the start.
+        assert_eq!(next(64, false, false), 128);
+        // A stream smaller than the first batch, and batches that do not grow.
+        assert_eq!(next_limit(256, 7, false, true, true), 7);
+        assert_eq!(next_limit(7, 7, true, false, true), 7);
+        assert_eq!(next_limit(16, DEFAULT_BATCH, false, true, false), DEFAULT_BATCH);
+    }
+
+    #[test]
+    fn the_levers_of_a_step_are_named_in_a_list() {
+        assert_eq!(parse_levers("barriers").unwrap(), NARROW_BARRIERS);
+        assert_eq!(parse_levers(" batches, independent ").unwrap(), GROWING_BATCHES | INDEPENDENT);
+        assert_eq!(parse_levers("all").unwrap(), NARROW_BARRIERS | GROWING_BATCHES | INDEPENDENT);
+        assert!(parse_levers("barrier").is_err());
+        assert!(parse_levers(" , ").is_err());
     }
 }

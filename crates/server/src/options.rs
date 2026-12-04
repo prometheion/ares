@@ -509,6 +509,14 @@ pub const OPTIONS: &[Opt] = &[
          nothing [default: 600]",
     ),
     Opt::model(
+        "--step-profile",
+        "<STEPS>",
+        "Log a profile of the steps every STEPS steps of a device: the host's time recording \
+         and waiting; on Vulkan also the device's time in commands and between them, the \
+         submissions and the longest kernels. It costs the device a little time between \
+         commands [default: none]",
+    ),
+    Opt::model(
         "--reasoning",
         "<on|off|auto>",
         "Whether the model thinks before it answers: auto leaves it to the chat template \
@@ -1235,6 +1243,14 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         "--watchdog" => {
             let expected = "a number of seconds, 0 or more (0 watches nothing)";
             load.watchdog = Some(number("--watchdog", value, expected)?);
+        }
+        "--step-profile" => {
+            let expected = "a number of steps, 1 or more";
+            let steps: u32 = number("--step-profile", value, expected)?;
+            if steps == 0 {
+                return Err(invalid("--step-profile", value, expected));
+            }
+            load.step_profile = Some(steps);
         }
         "--expert-prune" => load.expert_prune = expert_prune(value)?,
         "--chat-var" => {

@@ -126,6 +126,7 @@ impl Session {
             // A session steps by hand, without a conductor that takes
             // checkpoints.
             checkpoints: 0,
+            profile: None,
         };
         let exec = Box::new(GpuExecutor::<D::Gpu>::start(model.clone(), devices, config)?);
         Ok(Self {

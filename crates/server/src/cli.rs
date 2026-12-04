@@ -860,6 +860,10 @@ mod tests {
         assert_eq!(run(&["--model=m"]).model.load.watchdog, None);
         assert_eq!(run(&["--model=m", "--watchdog", "1200"]).model.load.watchdog, Some(1200));
         assert_eq!(run(&["--model=m", "--watchdog=0"]).model.load.watchdog, Some(0));
+        // The step profile: none unless named, and never every 0 steps.
+        assert_eq!(run(&["--model=m"]).model.load.step_profile, None);
+        assert_eq!(run(&["--model=m", "--step-profile", "64"]).model.load.step_profile, Some(64));
+        assert!(parse_strs(&["--model=m", "--step-profile=0"]).is_err());
         // The formats that keep exact cells are accepted, for K and V apart.
         let load = run(&["--model=m", "--kv", "q5,q4"]).model.load;
         assert_eq!(load.kv, Some((CacheFormat::Q5, CacheFormat::Q4)));

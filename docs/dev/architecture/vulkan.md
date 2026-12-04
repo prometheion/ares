@@ -10,7 +10,65 @@ GPU that CUDA 13 does not run on.
   no pipeline and no descriptor write: shapes are data here too.
 - A stream records commands into a command buffer and submits them in
   batches. Recording a launch costs under a microsecond; submitting every
-  launch on its own would cost about ten.
+  launch on its own would cost about ten. A batch is submitted after 256
+  commands, and sooner at the start of a run of work: a batch opened after a
+  submission the host asked for (the end of a step: an event, a flush, a wait)
+  while the device has finished all of the stream's work is submitted after 16
+  commands, and each one after it after twice as many up to 256, whether or not
+  the device keeps up. At the start of a step the device then waits for 16
+  commands to be recorded, not for 256, for at most four submissions more a
+  step (#134; on the RTX 4070 the device's wait for the host inside a decode
+  step of the 27B fell from 0.35 to 0.15 ms, measured with the profile on and
+  an earlier rule that restarted at 16 whenever the device had caught up,
+  `docs/dev/experiments/vulkan-step.md`).
+- **Barriers.** Kernels take addresses, so a stream cannot see which commands
+  depend on which: it puts a barrier before every command. Its source is the
+  stages and writes of the commands since the last barrier (kernels, copies or
+  both), not every kind: a driver that acts on the source then does no more
+  than the work needs. RADV acts on it only on a queue that can draw, where a
+  source of copies adds a flush of the colour and depth caches through an
+  end-of-pipe event (Mesa, `radv_src_access_flush`); the engine opens a family
+  that computes and does not draw where there is one, and on RADV's compute
+  queue those flushes are dropped from every barrier anyway
+  (`ac_get_reduced_barrier_flags`, `AC_BARRIER_ALL_COMPUTE`). So on an AMD card
+  with a compute queue the narrower source emits the same packets as before;
+  other drivers are not checked. Every barrier on RADV waits for the compute
+  work to finish and writes back and invalidates its L2 cache (a global barrier
+  names no buffer whose coherence it could rely on). A caller
+  that knows a command does not depend on the ones since the last barrier says
+  so (`Stream::next_independent`, a no-op on CUDA): the command gets no barrier
+  and runs beside them. The products of one input into several outputs (a
+  recurrent block's four, an attention block's three, the gate and up
+  products) are marked so: 4 barriers fewer a recurrent block, 3 an
+  attention block.
+- **The step profile** (#134, `src/profile.rs`, the server's `--step-profile
+  <STEPS>`). On a device whose streams take a profile
+  (`Device::profile_streams`), a timestamp at the top of the pipe follows every
+  barrier and one at the bottom of the pipe ends every batch. A stream's profile
+  (`Stream::take_profile`) is the time from each barrier to the next by the
+  kernel after it (the command, the barrier after it and the next launch, with
+  the commands that ran beside it), the time between two batches of one take
+  (the device waiting for the host to submit) and before the take's first
+  command (between steps, where the runtime takes it once a step), and the
+  device's submissions and host waits. The barriers' own time is not split
+  out: the shortest kind of command bounds it from above. No timestamp sits at
+  the bottom of the pipe inside a batch, because RADV writes one through an
+  end-of-pipe event and makes the next barrier wait for that event
+  (`radv_CmdWriteTimestamp2`, `pending_timestamp_flush_bits`), which an
+  unprofiled step does not do; a top timestamp RADV writes after it has
+  flushed what the barrier asked for. The first version of the profile framed
+  every command with a bottom timestamp too; its numbers in
+  `docs/dev/experiments/vulkan-step.md` are of that version. The runtime's
+  device threads add the host's time recording and waiting a step and log a
+  line every `STEPS` steps. A kernel is named by its shader (the image's name
+  in `shader_images.rs`, its variant after `#`), its entry point where that is
+  not `main`, and its specialization constants.
+- **Test switch of the step's levers.** `ARES_TEST_VULKAN_STEP=<levers>` (the
+  server's, `ares_vulkan::turn_off_step_levers`) records steps as main did
+  before #134 in the levers named: `barriers` (every source in every barrier),
+  `batches` (every batch 256 commands), `independent` (no command runs beside
+  another), or `all`. The results are the same either way; it lets a tester
+  time each lever with one build.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.
@@ -57,7 +115,13 @@ GPU that CUDA 13 does not run on.
   the kernels that need 32 skip it with the reason).
   `ARES_TEST_VULKAN_SUBGROUP` requires its width also on a device of that
   one width (32 on NVIDIA), so that the path of a required width and full
-  subgroups runs there.
+  subgroups runs there. The server takes the same switch (a warning in the
+  log says it is on), so that a tester compares 32 and 64 on AMD in the
+  engine itself; the log names every Vulkan device's driver, the width its
+  pipelines require, the range a pipeline may require, whether the tile
+  kernels require 32 apart, and its cooperative matrices. Which width is
+  faster on RDNA is not measured yet (#134); until it is, the rule above
+  stands and the width is no measurement at load.
 - Divisions whose result must be the CPU's bit for bit (the scales of the
   quantized activations, the codec of the attention rows, the sampler) are
   `div_rn` in `common.glsl`: the quotient corrected to the nearest float by

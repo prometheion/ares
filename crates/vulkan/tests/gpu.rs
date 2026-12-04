@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event,
+    Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
     HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module, PinnedBuffer,
     Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
 };
@@ -975,16 +975,88 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
                 recorded / LAUNCHES,
                 total
             );
-            // Every `batch` commands one submission, and one more on
-            // `synchronize` for the remainder.
-            assert_eq!(stream.submissions(), u64::from(LAUNCHES.div_ceil(batch)));
+            // A new stream's batches are `FIRST_BATCH` commands, then twice as many each, up
+            // to `batch`, however fast the device keeps up; one more on `synchronize` for the
+            // remainder.
+            let (mut expected, mut limit, mut left) = (0u64, FIRST_BATCH.min(batch), LAUNCHES);
+            while left > 0 {
+                left -= limit.min(left);
+                expected += 1;
+                limit = limit.saturating_mul(2).min(batch);
+            }
+            assert_eq!(stream.submissions(), expected, "batch {batch}");
+            // After the host waited, the device is idle: the next batch is `FIRST_BATCH`
+            // commands again and goes out without a flush.
+            let before = stream.submissions();
+            for _ in 0..FIRST_BATCH.min(batch) {
+                // SAFETY: as above.
+                unsafe { kernels.add_f32(&stream, y.ptr(), x.ptr(), n).unwrap() };
+            }
+            assert_eq!(stream.submissions(), before + 1, "batch {batch}");
+            assert_eq!(stream.pending_commands(), 0);
+            stream.synchronize().unwrap();
+            let total_launches = LAUNCHES + FIRST_BATCH.min(batch);
             let got = read_f32(&y, n as usize);
             assert!(
-                got.iter().all(|v| *v == LAUNCHES as f32),
-                "batch {batch}: {} of {n} sums are not {LAUNCHES}",
-                got.iter().filter(|v| **v != LAUNCHES as f32).count()
+                got.iter().all(|v| *v == total_launches as f32),
+                "batch {batch}: {} of {n} sums are not {total_launches}",
+                got.iter().filter(|v| **v != total_launches as f32).count()
             );
         }
+    }
+}
+
+/// Commands marked independent (`Stream::next_independent`) run without a barrier between
+/// them and still give the right answers, and the command after them sees all their writes.
+/// On a device whose streams take a profile, the profile counts every launch, and every
+/// barrier by the kernel after it.
+#[test]
+fn independent_commands_run_side_by_side_and_the_profile_counts_them() {
+    if gpus().is_none() {
+        return;
+    }
+    const ROUNDS: u32 = 300;
+    for Gpu { device, kernels } in &isolated() {
+        let n = 4096u32;
+        device.profile_streams(true).unwrap();
+        let stream = Stream::new(device).unwrap();
+        device.profile_streams(false).unwrap();
+        let x = upload_f32(device, &vec![1.0; n as usize]);
+        let [a, b, c] = [(); 3].map(|()| upload_f32(device, &vec![0.0; n as usize]));
+        for _ in 0..ROUNDS {
+            // SAFETY: every buffer holds `n` values on this device and outlives the
+            // synchronisation below; `b += x` and `c += x` touch separate buffers.
+            unsafe {
+                kernels.add_f32(&stream, b.ptr(), x.ptr(), n).unwrap();
+                stream.next_independent();
+                kernels.add_f32(&stream, c.ptr(), x.ptr(), n).unwrap();
+                kernels.add_f32(&stream, a.ptr(), b.ptr(), n).unwrap();
+                kernels.add_f32(&stream, a.ptr(), c.ptr(), n).unwrap();
+            }
+        }
+        stream.synchronize().unwrap();
+        let k = ROUNDS as f32;
+        assert!(read_f32(&b, n as usize).iter().all(|v| *v == k));
+        assert!(read_f32(&c, n as usize).iter().all(|v| *v == k));
+        let sums = read_f32(&a, n as usize);
+        assert!(
+            sums.iter().all(|v| *v == k * (k + 1.0)),
+            "{} of {n} sums are not {}",
+            sums.iter().filter(|v| **v != k * (k + 1.0)).count(),
+            k * (k + 1.0)
+        );
+        let profile = stream.take_profile().unwrap().expect("a profiled stream");
+        eprintln!("{device:?}: {}", profile.summary(u64::from(ROUNDS), 3));
+        assert_eq!(profile.dispatches, u64::from(4 * ROUNDS));
+        // The second launch of a round has no barrier and counts under the first's (the
+        // batches of 16, 32, ... start at a round, so it is never the first of a batch).
+        assert_eq!(profile.barriers, u64::from(3 * ROUNDS));
+        assert_eq!(profile.kernels[&std::sync::Arc::from("add_f32")].count, u64::from(3 * ROUNDS));
+        assert!(profile.busy_ns > 0.0 && profile.unread == 0, "{profile:?}");
+        assert!(profile.submits >= 1 && profile.host_waits <= 2 * u64::from(ROUNDS));
+        // What was taken is gone; a stream of an unprofiled device has none.
+        assert_eq!(stream.take_profile().unwrap().map(|p| p.dispatches), Some(0));
+        assert!(Stream::new(device).unwrap().take_profile().unwrap().is_none());
     }
 }
 

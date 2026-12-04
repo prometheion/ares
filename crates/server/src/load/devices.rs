@@ -420,6 +420,14 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     let open = |ordinal: u32| -> ares_vulkan::Result<(ares_vulkan::Device, u32)> {
         let device = ares_vulkan::Device::open(ordinal)?;
         let attention = ares_vulkan::AttentionKernels::load(&device)?;
+        // The streams of the steps take the timestamps of the step profile (`--step-profile`).
+        // A device whose queue writes no timestamps serves all the same: its profile lines
+        // have the host's side only.
+        if let Err(error) = device.profile_streams(options.step_profile.is_some()) {
+            tracing::warn!(
+                "Vulkan device {ordinal}: the step profile has no device times for it: {error}"
+            );
+        }
         Ok((device, attention.plan_config().target_blocks))
     };
     let opened = survivors(
@@ -431,8 +439,12 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             .collect(),
     )?;
     let ordinals = opened.iter().map(|(device, _)| device.info().ordinal).collect();
+    let reports = ares_vulkan::device_reports().unwrap_or_default();
     let mut held = Vec::new();
     for (device, target_blocks) in opened {
+        if let Some(report) = reports.get(device.info().ordinal as usize) {
+            tracing::info!("device {}: {}", device.info().ordinal, kernel_widths(report));
+        }
         let info = device.info();
         let facts = DeviceInfo {
             ordinal: info.ordinal,
@@ -466,6 +478,28 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
         describe(&held[held.len() - 1]);
     }
     Ok((ordinals, held))
+}
+
+/// What a Vulkan device's driver is and how its kernels run: the width of their subgroups
+/// (required by every pipeline, or picked by the driver), the range a pipeline may require,
+/// whether the tile kernels require 32 apart from the rest, and its cooperative matrices.
+fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
+    let width = match report.required_subgroup {
+        Some(n) => format!("subgroups of {n} required by every pipeline"),
+        None => format!("subgroups of {} (the driver's own)", report.subgroup_size),
+    };
+    let range = match report.subgroup_range {
+        Some((least, most)) if least < most => {
+            format!(", a pipeline may require {least} to {most}")
+        }
+        _ => String::new(),
+    };
+    let tiles = if report.tiles_at_32 { ", the tile kernels 32" } else { "" };
+    let matrices = match report.cooperative_matrix.len() {
+        0 => "no cooperative matrices".to_owned(),
+        _ => format!("cooperative matrices {}", report.cooperative_matrix.join(", ")),
+    };
+    format!("{} {}; {width}{range}{tiles}; {matrices}", report.driver_name, report.driver_info)
 }
 
 /// [`hold_devices`] on CUDA.
@@ -813,6 +847,46 @@ mod tests {
             cooperative_matrix: Vec::new(),
             integer_dot_product: true,
         }
+    }
+
+    /// The log's line of a Vulkan device's widths: a required width with the range and the
+    /// tile kernels apart (RADV on RDNA), or the driver's own width alone (NVIDIA).
+    #[test]
+    fn the_widths_of_a_vulkan_device_are_named_in_the_log() {
+        let report = ares_vulkan::DeviceReport {
+            driver_name: "radv".into(),
+            driver_info: "Mesa 25.2.4".into(),
+            subgroup_size: 64,
+            subgroup_range: Some((32, 64)),
+            required_subgroup: Some(64),
+            tiles_at_32: true,
+            shader_float16: true,
+            shader_float64: true,
+            cooperative_matrix: vec!["16x16x16 F16*F16+F32=F32".into()],
+            unusable: None,
+            quantized_unsupported: None,
+            attention_unsupported: None,
+            sampler_unsupported: None,
+        };
+        assert_eq!(
+            kernel_widths(&report),
+            "radv Mesa 25.2.4; subgroups of 64 required by every pipeline, a pipeline may \
+             require 32 to 64, the tile kernels 32; cooperative matrices 16x16x16 F16*F16+F32=F32"
+        );
+        let nvidia = ares_vulkan::DeviceReport {
+            driver_name: "NVIDIA".into(),
+            driver_info: "615.78".into(),
+            subgroup_size: 32,
+            subgroup_range: Some((32, 32)),
+            required_subgroup: None,
+            tiles_at_32: false,
+            cooperative_matrix: Vec::new(),
+            ..report
+        };
+        assert_eq!(
+            kernel_widths(&nvidia),
+            "NVIDIA 615.78; subgroups of 32 (the driver's own); no cooperative matrices"
+        );
     }
 
     /// Without `--devices`, an integrated or virtual GPU next to a discrete one is left out;

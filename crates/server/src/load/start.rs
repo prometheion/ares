@@ -82,6 +82,11 @@ where
     let gpu = GpuConfig {
         vram_headroom: VRAM_HEADROOM,
         ram_limit: budget.lockable(),
+        profile: options.step_profile.map(|steps| ares_runtime::ProfileLog {
+            steps,
+            top: 8,
+            log: std::sync::Arc::new(|line| tracing::info!("{line}")),
+        }),
         ..GpuConfig::new(&runtime_config, &**model)
     };
     tracing::info!("loading the weights");
