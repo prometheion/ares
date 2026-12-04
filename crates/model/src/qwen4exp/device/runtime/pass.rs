@@ -354,6 +354,40 @@ impl Flow {
         }
     }
 
+    /// Both devices on every layer, at the end of the pass numbered `generation`: the mixer has
+    /// enqueued its read of the worker's share of micro-batch `m`, behind which `read` happens.
+    fn mark_pass_read(&self, generation: u64, m: usize, read: ares_cuda::Event) {
+        let mut reads = self.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
+        if reads.0 != generation {
+            *reads = (generation, Vec::new());
+        }
+        debug_assert_eq!(reads.1.len(), m, "the reads are marked in order");
+        reads.1.push(Arc::new(read));
+    }
+
+    /// Waits, serving the store, until the mixer has enqueued its read of the worker's share of
+    /// micro-batch `m` at the end of the pass numbered `generation`: what happens behind it.
+    fn await_pass_read(
+        &self,
+        generation: u64,
+        m: usize,
+    ) -> Result<Arc<ares_cuda::Event>, ModelError> {
+        let started = Instant::now();
+        loop {
+            {
+                let reads = self.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
+                if reads.0 == generation
+                    && let Some(read) = reads.1.get(m)
+                {
+                    return Ok(read.clone());
+                }
+            }
+            self.check(started, "the mixer read the last layer's share of a micro-batch")?;
+            self.pump()?;
+            std::hint::spin_loop();
+        }
+    }
+
     /// Both devices on every layer: waits, serving the store, until the mixer has decided
     /// whether piece `piece` of the pass runs (`true`) or the pass pauses before it.
     fn await_go(&self, piece: u64) -> Result<bool, ModelError> {
@@ -766,6 +800,7 @@ impl Qwen4ExpDevice {
         // The last layer's output into every micro-batch's streams, and the logits of the
         // rows that are wanted.
         let mut n_out = 0;
+        let micro_count = run.micro.len();
         for (m, micro) in run.micro.iter_mut().enumerate() {
             if shared {
                 self.part.pass_renumber(m, block(n_layers, m));
@@ -783,7 +818,21 @@ impl Qwen4ExpDevice {
                 replay: &micro.replay,
             };
             self.wait_for_the_inbox()?;
+            // Both devices on every layer: the mixer has one buffer for the worker's shares
+            // that arrive, and the shares of the last layer's output follow each other with
+            // nothing in between, so each waits until the mixer has read the one before
+            // (GitHub issue #72: only the MTP block reads those rows, and it followed a mix of
+            // two micro-batches' outputs).
+            if shared && follows && m > 0 {
+                let read = self.flow.await_pass_read(run.generation, m - 1)?;
+                stream.wait_event(&read)?;
+            }
             n_out += self.part.pass_end(&env, m, &mut micro.plan)?;
+            if shared && !follows && m + 1 < micro_count {
+                let read = ares_cuda::Event::new(self.part.device())?;
+                read.record(stream)?;
+                self.flow.mark_pass_read(run.generation, m, read);
+            }
         }
         // The MTP block follows the rows micro-batch by micro-batch, as it follows steps;
         // the next step follows the last one, whose residual is copied to the own scratch.

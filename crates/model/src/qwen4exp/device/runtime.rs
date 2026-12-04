@@ -31,8 +31,8 @@ use ares_cuda::{Device, ENTRY_CELLS, MAX_BATCH};
 use ares_gguf::Gguf;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, FarPages, LinkSpec, Model,
-    ModelError, PrefixCache, RecordView, Split, Vision,
+    ContextSpec, DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages,
+    LinkSpec, Model, ModelError, PrefixCache, RecordView, Split, Vision,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -158,6 +158,8 @@ pub struct Qwen4Exp {
     /// The order of the output head's rows and the draft head's rows, which
     /// every drafter reads (`blocks/head.rs`).
     view: HeadView,
+    /// Says when everything above has been dropped. It stays the last field.
+    gone: DropLatch,
 }
 
 impl std::fmt::Debug for Qwen4Exp {
@@ -266,6 +268,7 @@ impl Qwen4Exp {
             lone_rows: OnceLock::new(),
             pass_span: OnceLock::new(),
             view: HeadView::new(config_vocab, config_vocab, None).map_err(OpenError::Choice)?,
+            gone: DropLatch::new(),
         })
     }
 
@@ -360,6 +363,28 @@ impl Qwen4Exp {
     /// nothing to write.
     pub fn save_profile(&self) -> Option<Result<std::path::PathBuf, String>> {
         self.usage.save()
+    }
+
+    /// For tests: a handle that keeps the model's flow (the slots of experts in VRAM, the RAM
+    /// tier and the far pools) until it is dropped, as a look of a watch of the memory does
+    /// through its weak handle. `None` before the parts are open.
+    pub fn hold_tiers(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let flow = self.flow.get()?.clone();
+        Some(Box::new(flow))
+    }
+
+    /// What says when the model's memory is free: the model itself (its usage profile is
+    /// written then) and, once the parts are open, its flow, which holds the slots of
+    /// experts in VRAM, the RAM tier and the far pools. Other threads can hold either a moment
+    /// after the runtime's last handle has gone (a watch of the memory upgrades a weak handle of
+    /// the flow for each look, the threads that log upgrade one of the model); the owner of the
+    /// runtime waits on these before it gives the memory to another model.
+    pub fn gone(&self) -> Vec<(&'static str, DropWatch)> {
+        let mut watches = vec![("the model", self.gone.watch())];
+        if let Some(flow) = self.flow.get() {
+            watches.push(("the tiers of experts", flow.gone.watch()));
+        }
+        watches
     }
 
     /// Fills the tiers from the heat the steps so far left, in one sweep

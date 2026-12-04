@@ -303,7 +303,10 @@ wider than the parts' own scratch runs as a **pass**:
   of 564 rows in 22 s). With both devices on every layer, the exchanges of
   a piece are numbered by the pieces in the order they run, a block of eight each (the output of
   a layer's experts crosses in the next layer's piece of the same micro-batch, first, and is
-  numbered again when a paused pass goes on), so that every flag only grows; the mixer decides
+  numbered again when a paused pass goes on), so that every flag only grows; at the pass's end the
+worker's shares of the last layer's output, which nothing on the worker waits for, go one by one,
+each behind an event the mixer records once it has read the one before, since the mixer has one
+buffer for them (#72: they crossed there, and the MTP block followed a mix); the mixer decides
   for both whether a piece runs; the worker folds its shared expert's gated output into its
   experts' output, keeps its experts' input per row, and takes the mixer's picks of every row
   (with their weights) from the host. One page-locked buffer and one event serve every layer,

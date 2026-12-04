@@ -667,7 +667,20 @@ preset, with `[*]` as the default for all (open decision 19).
 requests ended, its threads joined) and dropped, with the pages of sequence
 state, the weights and the page-locked RAM it holds; a device that no other
 model is on is closed with its driver context, so that a server with nothing
-loaded holds no device memory. The unload compares what every device reports
+loaded holds no device memory. What of a model other threads can hold a moment
+longer than the engine (Flash-Next's tiers of experts, which the watches of the
+machine's and the devices' memory reach for each look through a weak handle, and
+the model itself, which the threads that log reach the same way) carries a latch
+that says when it has been dropped (`ares_runtime::DropLatch`): the unload waits
+for it, 30 s at most, and logs the thread it went on ("... went on thread ..."),
+so that the memory is back before the next model is planned (GitHub issue #157;
+`qwen4exp_runtime`'s `the_models_memory_is_back_when_its_watches_say_it_is_gone`
+holds the tiers on another thread after the model has gone, as a look of a
+watch does, and checks that the devices' memory is back when the latch says so).
+It does not wait when the engine's last handle did not go: a request that still
+holds it after the 5 s the unload gives requests (it says so), or a conductor
+left in a step that never ended.
+The unload compares what every device reports
 as free before and after with what the model had taken at its load, logs
 both, and warns when less came back than was taken.
 

@@ -23,7 +23,7 @@ use ares_api::ExpertStats;
 use ares_core::units::Bytes;
 use ares_cuda::{Device, DevicePtr, Escape, Event, Stream};
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{ModelError, PinnedRam, RecordView};
+use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView};
 
 use super::feed::Feed;
 use super::invalid;
@@ -156,6 +156,9 @@ pub(super) struct Flow {
     pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
+    /// Both devices on every layer, at the end of a pass (its number): per micro-batch, what
+    /// happens once the mixer has read the worker's share of the last layer's output.
+    pub(super) pass_reads: Mutex<(u64, Vec<Arc<ares_cuda::Event>>)>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
@@ -182,6 +185,9 @@ pub(super) struct Flow {
     pub(super) exits: Vec<Mutex<Option<Exit>>>,
     /// Where the host's time went.
     pub(super) host: HostClock,
+    /// Says when everything above has been dropped: the slots in VRAM, the RAM tier and the
+    /// far pools. It stays the last field.
+    pub(super) gone: DropLatch,
 }
 
 /// What lets the kernels of a part go that wait on its device for the flags the other part's
@@ -262,6 +268,7 @@ impl Flow {
             pass_go: AtomicU64::new(0),
             pass_picks: Mutex::new(None),
             pass_count: AtomicU64::new(0),
+            pass_reads: Mutex::new((0, Vec::new())),
             worker_lag: None,
             far: Vec::new(),
             far_live: Mutex::new(Vec::new()),
@@ -273,6 +280,7 @@ impl Flow {
             vram_seen: Mutex::new(Vec::new()),
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
+            gone: DropLatch::new(),
         }
     }
 
