@@ -32,6 +32,9 @@ pub(crate) struct ModelText {
     pub projector: Option<(Arc<Projector>, usize)>,
     /// The values of a row of the model, which an image's rows must have.
     pub width: u32,
+    /// The control tokens of the tags `format` names (Qwen4's thinking and tool call tags):
+    /// written into a reply as their text, which the front end reads them by.
+    preserved: Vec<u32>,
 }
 
 impl ModelText {
@@ -43,13 +46,15 @@ impl ModelText {
             .map_or(0, |since| since.as_secs());
         let chat = ChatOptions::default();
         let format = chat_format(&tokenizer, &chat);
-        Self { name, context, created, tokenizer, chat, format, projector: None, width }
+        let preserved = preserved_tags(&tokenizer, &format);
+        Self { name, context, created, tokenizer, chat, format, projector: None, width, preserved }
     }
 
     /// Renders chat prompts with `options`: whether the model thinks, and
     /// the variables a server passes to the chat template.
     pub(crate) fn set_chat_options(&mut self, options: ChatOptions) {
         self.format = chat_format(&self.tokenizer, &options);
+        self.preserved = preserved_tags(&self.tokenizer, &self.format);
         self.chat = options;
     }
 
@@ -114,6 +119,10 @@ impl ModelText {
     }
 
     pub(crate) fn piece(&self, token: u32, text: &mut Vec<u8>) {
+        if self.preserved.contains(&token) {
+            text.extend_from_slice(self.tokenizer.piece(token, true).unwrap_or_default());
+            return;
+        }
         piece(&self.tokenizer, token, text);
     }
 
@@ -578,6 +587,37 @@ fn continued(
     }
 }
 
+/// The tokens of the tags in `format` (the thinking's opening and closing tags, the tags of a
+/// tool call) that are control tokens, which a reply would leave out of its text: llama.cpp's
+/// "preserved tokens". Qwen4's vocabulary makes `<think>`, `</think>`, `<tool_call>` and
+/// `</tool_call>` control tokens, where Qwen3.5's makes them user defined ones, which a reply
+/// writes anyway.
+fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(thinking) = &format.thinking {
+        texts.extend([thinking.start.as_str(), thinking.end.as_str()]);
+    }
+    if let Some(tools) = &format.tools {
+        texts.extend([
+            tools.call_open.as_str(),
+            tools.name_close.as_str(),
+            tools.param_open.as_str(),
+            tools.key_close.as_str(),
+            tools.param_close.as_str(),
+            tools.call_close.as_str(),
+        ]);
+    }
+    let mut ids: Vec<u32> = texts
+        .iter()
+        .flat_map(|text| text.split_ascii_whitespace())
+        .filter_map(|tag| tokenizer.special_token_id(tag))
+        .filter(|&id| tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Appends the bytes of the text of `token` to `text`.
 pub(crate) fn piece(tokenizer: &Tokenizer, token: u32, text: &mut Vec<u8>) {
     if let Ok(bytes) = tokenizer.piece(token, false) {
@@ -592,7 +632,43 @@ mod tests {
     /// A byte-level tokenizer of its own, written as a model file: every byte
     /// a token, `he` and `llo` merged (so that a token can span a place the
     /// tests look for), and the two tags of a turn as control tokens.
+    #[test]
+    fn a_reply_writes_the_tags_of_thinking_even_where_they_are_control_tokens() {
+        // Qwen4: <think> and </think> are control tokens, which a reply leaves out otherwise.
+        let tokenizer = tiny_tokenizer_with(&["<think>", "</think>"]);
+        let think = tokenizer.special_token_id("<think>").unwrap();
+        let end_think = tokenizer.special_token_id("</think>").unwrap();
+        let im_end = tokenizer.special_token_id("<|im_end|>").unwrap();
+        let mut text = ModelText::new("tiny".into(), 64, tokenizer, 8);
+        let reply = |text: &ModelText| {
+            let mut out = Vec::new();
+            for token in [think, u32::from(b'x'), end_think, u32::from(b'y'), im_end] {
+                text.piece(token, &mut out);
+            }
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(reply(&text), "xy", "the template names no tags of thinking");
+        let thinking = ThinkingFormat {
+            start: "<think>\n".into(),
+            end: "\n</think>\n\n".into(),
+            prompt_on: "<think>".into(),
+            prompt_off: "<think></think>".into(),
+            on_by_default: true,
+            effort: true,
+            refused_efforts: Vec::new(),
+        };
+        text.format.thinking = Some(thinking);
+        text.preserved = preserved_tags(&text.tokenizer, &text.format);
+        assert_eq!(text.preserved, [think, end_think]);
+        assert_eq!(reply(&text), "<think>x</think>y", "the end of the turn stays out");
+    }
+
     fn tiny_tokenizer() -> Tokenizer {
+        tiny_tokenizer_with(&[])
+    }
+
+    /// [`tiny_tokenizer`] with more control tokens after its own.
+    fn tiny_tokenizer_with(control: &[&str]) -> Tokenizer {
         // GPT-2's byte-level alphabet.
         let char_of = |byte: u8| {
             if matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF) {
@@ -608,6 +684,8 @@ mod tests {
         tokens.extend(["<|im_start|>".to_owned(), "<|im_end|>".to_owned()]);
         let mut types = vec![1i32; tokens.len() - 2];
         types.extend([3, 3]);
+        tokens.extend(control.iter().map(|text| (*text).to_owned()));
+        types.extend(control.iter().map(|_| 3));
         let merges =
             [("h", "e"), ("l", "l"), ("ll", "o")].map(|(a, b)| format!("{} {}", text(a), text(b)));
         let file = ares_gguf::GgufBuilder::new()
