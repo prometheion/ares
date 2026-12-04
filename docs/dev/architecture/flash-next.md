@@ -159,6 +159,49 @@ server runs, two runs of the same request differ at near ties without any draft,
 so nothing can be said there beyond the first sentence of an answer, which the
 server's test pins.
 
+**Which runs give the same bits** (#73, measured 2026-12-03 on the local cards with
+`examples/qwen4exp_bits.rs`: IQ2_XS, the tiers filled from the usage profile, a prompt of 256
+tokens in steps of eight rows and 150 tokens one a step, the logits of every step hashed).
+
+- *The same bits*: steps of up to eight rows (the decode kernels) with every miss uploaded
+  (`Serve::Stream`). A text gives the logits of its first run when it is read again after
+  `Session::restart` in the same slot, after other texts there (whose experts the tiers then
+  hold instead of its own), and in another process; split by layers and with both cards on
+  every layer (in four processes each, the texts in several orders). What a run reads that depends on the run (which tier holds an
+  expert, when an upload lands, what a slot held before) changes no sum: the decode
+  kernels add a row's experts in the order of the expert numbers and wait for one that is
+  not there; a sequence that starts in a slot starts from zeros (`Arena::clear_starting`);
+  the expert-kernel probe's choices are a matter of speed only (since #147). A GPU test holds
+  a text after another in the same slot to the bits of the text alone on a made-up model
+  (`tests/qwen4exp_device.rs`, `a_text_after_another_in_the_same_slot_gives_the_same_bits`).
+  The differences #73 reported (KL 0.0097 to 0.042 for the texts after the first in one
+  process, 2026-11-16) came from the store: a layer that refilled its free slots between
+  steps (`refill_reserve`) took the lowest numbers it had given up, and from 2026-11-10 to
+  2026-11-22 a number whose slot `rebalance` had moved to another layer still named that
+  slot, so two layers wrote their experts into one slot and a step read the other layer's
+  expert. That happens when a second text moves heat, and with it slots, between layers.
+  From a36d379d (2026-11-22) the number had no memory behind it and the same path crashed
+  the process instead (an upload into slot `u32::MAX` of the pool, `experts.md`, "Slots
+  between layers"). `Tier::retake` (2026-12-03) fixes both: the layer takes back exactly
+  the slots it freed. (The mechanism is read from the code's history; a build of before
+  2026-11-22 was not run again.)
+- *Other bits, accepted* (the owner's rule of 2026-11-23): the CPU computing misses (its sums
+  are not the device's: two runs differ by KL 0.006, top-1 96.8 %, on 1000 tokens), and a wide
+  step, whose rounds of experts add into the rows with `red.add` in the order the experts
+  arrive (KL 0.0065). The runtime tests judge only the first two tokens of an answer whose
+  prompt ran in wide steps by the reference (`WIDE_JUDGED` in `tests/qwen4exp_runtime.rs`):
+  later tokens of the made-up models' answers fell beyond a near tie, in wide steps in some
+  runs and not in others, with and without the CPU's share, and with q4_K and q8_0 in steps
+  of eight rows too (there in every run, at the same token). Whether that is a near tie of
+  the routers that the bound of one layer does not cover or an error of a kernel is open
+  (#158).
+- *Other bits between loads* with both cards on every layer: a device owns the share of the
+  experts its slots are of both (`Placement::owner`), and the slots follow the free VRAM at
+  load, so two loads divide the experts a little differently (the share moved in its seventh
+  digit between processes here); an expert that changes owner is summed into the other
+  device's partial, and the merge adds the partials in another grouping. Split by layers
+  there is no such division.
+
 **A step that has to wait for experts.** The experts a layer needs are known
 when its router has run, so a step cannot be enqueued whole and left alone:
 an expert that is in no slot is brought (uploaded, or computed by the CPU)
@@ -378,6 +421,20 @@ product with them decodes each weight as ggml does and sums in f32
   Q5_K).
 - *Wide steps.* The tile kernel of the matrix's type with the rows converted to f16, as the
   float matrices of a wide step have it (`Part::wide_float`).
+- *Experts in a float type* (F32, BF16): the decode kernels multiply their weights as stored,
+  in f32, and so does the CPU; the many-row kernels of a wide step hold them as f16, where a
+  weight beyond 65504 would be an infinity. A file's experts are not read at load (a
+  streamed model's would all have to be), so the store looks at the bytes of such an expert
+  when it reads one (`ExpertStore::check_values`, one pass over a read's bytes, set up in
+  `feed.rs`), and a wide step whose rows pick an expert found beyond f16 fails with an error
+  that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
+  where it computed infinities before (#76). The refusal takes the engine down, not only the
+  request: the picks are known only on the device in the middle of the step, and the runtime
+  treats every error of a step as a failure of the devices (`Conductor::fail`: every running
+  and waiting request ends with the error, and every later request is refused with it until
+  the server is restarted). Before, the rows of that request got infinite or NaN logits and
+  the server served on. A path that computes such an expert in a wide step (the decode
+  kernels eight rows at a time, or the CPU) is not built; no file in use has float experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the

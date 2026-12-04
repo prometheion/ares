@@ -266,6 +266,33 @@ pub(super) struct Misses {
     rounds_ended: Option<Instant>,
 }
 
+/// Fails the step when one of `experts` of store layer `at` (model layer `layer`) has a weight
+/// the many-row kernels cannot hold: they hold a float expert's weights as f16, and a weight
+/// beyond 65504 would be an infinity there (#76). The store finds such an expert when it reads
+/// it ([`ares_runtime::expert_store::ExpertStore::check_values`]); steps of up to eight rows
+/// (the decode kernels) and the CPU compute it as stored. The runtime takes a step's error for
+/// a failure of the devices and stops serving (`docs/dev/architecture/flash-next.md`, "Experts
+/// in a float type"): a wide path for such an expert is a follow-up.
+fn refuse_beyond(
+    feed: &Feed,
+    at: usize,
+    layer: usize,
+    mut experts: impl Iterator<Item = u32>,
+) -> Result<(), Error> {
+    let Some((expert, largest)) =
+        experts.find_map(|e| feed.store.beyond_range(at, e).map(|largest| (e, largest)))
+    else {
+        return Ok(());
+    };
+    Err(Error::invalid(format!(
+        "expert {expert} of layer {layer} has a weight of magnitude {largest:e}, beyond the \
+         range of f16 (65504) in which the many-row kernels of a step of more than {} rows hold \
+         a float expert's weights; steps of up to {} rows compute it as stored",
+        ares_cuda::MAX_BATCH,
+        ares_cuda::MAX_BATCH,
+    )))
+}
+
 impl Misses {
     /// Starts layer `layer` of `part` (`index` among the parts) with the experts that are in
     /// a slot of the part's device now and that `owned` says the part computes: enqueues the
@@ -314,8 +341,11 @@ impl Misses {
     ) -> Result<Self, Error> {
         let at = feed.layout().store_layer(index, part.layer_range().start + layer);
         let n_experts = feed.layout().shapes[at].n_experts;
+        // An expert the many-row kernels cannot hold is in no round (#76): the record refuses
+        // it if the rows picked it.
         let resident: Vec<u64> = (0..n_experts)
             .map(|expert| match feed.store.vram_slot(at, expert).filter(|_| owned(expert)) {
+                Some(_) if feed.store.beyond_range(at, expert).is_some() => 0,
                 Some(slot) => part.slot_address(layer, slot),
                 None => 0,
             })
@@ -402,6 +432,8 @@ impl Misses {
                     feed.store.record_counts(self.at, &heat, 1.0);
                     let picked = |e: &u32| counts[*e as usize] > 0 && owned(*e);
                     let all = 0..counts.len() as u32;
+                    let model_layer = part.layer_range().start + self.layer;
+                    refuse_beyond(feed, self.at, model_layer, all.clone().filter(picked))?;
                     self.stats.layers = 1;
                     self.stats.picked = all.clone().filter(picked).count() as u64;
                     self.missing =
@@ -478,6 +510,8 @@ impl Misses {
                         return Ok(Progress::Waiting);
                     }
                     self.stats.bring_wait += self.since.elapsed();
+                    let model_layer = part.layer_range().start + self.layer;
+                    refuse_beyond(feed, self.at, model_layer, self.arrived.iter().map(|a| a.0))?;
                     let mut table = vec![0u64; self.resident.len()];
                     for (expert, slot) in self.arrived.drain(..) {
                         table[expert as usize] = feed.transit_address(self.at, slot);
@@ -502,6 +536,8 @@ impl Misses {
                         return Ok(Progress::Waiting);
                     }
                     self.stats.bring_wait += self.since.elapsed();
+                    let model_layer = part.layer_range().start + self.layer;
+                    refuse_beyond(feed, self.at, model_layer, batch.iter().copied())?;
                     let mut table = vec![0u64; self.resident.len()];
                     for expert in batch {
                         if let Some(slot) = feed.store.vram_slot(self.at, *expert) {

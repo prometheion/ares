@@ -16,7 +16,7 @@ fn cache(places: u64) -> Cache {
     };
     Cache::new(
         "m",
-        &PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None },
+        &PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 },
         None,
         &config,
     )
@@ -239,7 +239,7 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
 fn a_model_that_keeps_state_per_tail_limits_the_tails_per_slot() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, max_slots: 2, ..RuntimeConfig::default() };
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: Some(1) };
+    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: Some(1), chunk_bytes: 0 };
     let mut cache = Cache::new("m", &spec, None, &config);
     let mut pool = PagePool::new(16, PER_PAGE);
     let root = ChainHash::root(b"m");
@@ -261,7 +261,7 @@ fn a_model_that_keeps_state_per_tail_limits_the_tails_per_slot() {
     assert_eq!(dropped.iter().filter(|d| d.is_some()).count(), 1);
 
     // No limit without the model asking for one.
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None };
+    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
     let mut cache = Cache::new("m", &spec, None, &config);
     for i in 0..3u32 {
         let mut seq = Sequence::new();
@@ -354,7 +354,8 @@ impl Following {
             ssd: ssd.then(|| SsdConfig { min_cells: least, ..SsdConfig::new(&dir, 1 << 30) }),
             ..RuntimeConfig::default()
         };
-        let spec = PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None };
+        let spec =
+            PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
         let mut cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram.clone()));
         assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
         let mut pool = PagePool::new(64, PER_PAGE);
@@ -497,7 +498,7 @@ fn the_cache_keeps_its_floor_when_the_machine_has_no_room() {
     // takes the place over.
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 400, ..RuntimeConfig::default() };
-    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None };
+    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
     let mut plain = Cache::new("m", &spec, None, &config).with_ram(Some(f.ram.clone()));
     assert_eq!(f.ram.cache_allowance(), 100, "one place");
     let hashes = three_pages(&mut plain, &mut f.pool);
@@ -1159,4 +1160,72 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
     assert_eq!((ram.pages, ram.pages_dropped), (24, 0), "{ram:?}");
     let ssd = f.cache.ssd.as_ref().unwrap();
     assert!(f.hashes.iter().all(|hash| ssd.has_or_queued(Kind::Page, *hash)), "coldest first");
+}
+
+#[test]
+fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
+    // The server refuses a limit below the prompt cache's floor and names the floor at load:
+    // one checkpoint place as the devices lock it. Where places share a chunk, that is the
+    // chunk (#78 review: the plan named one place of the 0.8B split over two cards, about
+    // 19 MiB, while the cache kept a chunk of three places on each card).
+    const MIB: u64 = 1 << 20;
+    let spec = PrefixCache {
+        checkpoint_bytes: vec![10 * MIB, 9 * MIB],
+        tails_per_slot: None,
+        chunk_bytes: 32 * MIB,
+    };
+    assert_eq!(spec.floor_bytes(), 3 * 10 * MIB + 3 * 9 * MIB);
+    let ram = PinnedRam::new(1 << 30);
+    let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
+        .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
+        .collect();
+    let config = RuntimeConfig {
+        cells_per_page: PER_PAGE,
+        cache_ram: 64 * spec.bytes(),
+        ..RuntimeConfig::default()
+    };
+    let cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram));
+    assert_eq!(cache.place_floor, spec.floor_bytes());
+    // A place of more than half a chunk is locked alone, and so is every place without
+    // chunks.
+    let alone = PrefixCache { checkpoint_bytes: vec![17 * MIB, 0], ..spec.clone() };
+    assert_eq!(alone.floor_bytes(), 17 * MIB);
+    let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
+    assert_eq!(unchunked.floor_bytes(), 19 * MIB);
+}
+
+#[test]
+fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
+    // Counting the places in use, what one more adds and how many fit is linear in the
+    // places (#78 review: a search of the free places for every place, and a sort of the
+    // chunks of all places in use for every candidate, were about 10 ms of the conductor per
+    // new checkpoint with 1600 places). The counts agree with the books' own.
+    let ram = PinnedRam::new(1 << 30);
+    let _places = ram.place_chunks(None, 100, 64, 400);
+    let config =
+        RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
+    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
+    let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
+    // Places 0 to 9 taken, then 2, 5 and 6 given back: place 0 alone, chunks 1-4 and 5-8
+    // with places in use, and 9 in the next chunk.
+    for _ in 0..10 {
+        cache.unused_place().unwrap();
+    }
+    for place in [2, 5, 6] {
+        cache.free_places.push(place);
+    }
+    let in_use: Vec<u32> = cache.places_in_use().collect();
+    assert_eq!(in_use, [0, 1, 3, 4, 7, 8, 9]);
+    assert_eq!(cache.places_held(), ram.places_held(&in_use).unwrap());
+    assert_eq!(cache.places_held(), 100 + 3 * 400);
+    let (chunks, count) = cache.chunks_in_use();
+    assert_eq!(cache.adds(chunks.as_ref(), count, 2), 0, "its chunk is held already");
+    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 0);
+    assert_eq!(cache.adds(chunks.as_ref(), count, 13), 400, "a chunk nobody holds");
+    assert_eq!(cache.least_adds(), 0);
+    // The newest place given back goes first, and what is free is known at once.
+    assert_eq!(cache.free_places.pop(), Some(6));
+    assert!(cache.free_places.contains(5) && !cache.free_places.contains(6));
+    assert_eq!(cache.free_places.remove(0), 2);
+    assert_eq!(cache.free_places.iter().collect::<Vec<_>>(), [5]);
 }

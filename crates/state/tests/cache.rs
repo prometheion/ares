@@ -13,8 +13,8 @@
 //! that
 //!
 //! - every sequence reads, through its page table, exactly the cells its own
-//!   tokens produce, also after it gave up its own copy of a cached page or
-//!   continued in a copy of a tail;
+//!   tokens produce, also where the index had a page it computed (it keeps
+//!   its own, #140) or after it continued in a copy of a tail;
 //! - the recurrent state after restore and replay is the state of the cached
 //!   text: the policy named the right checkpoint and the right rows;
 //! - nothing is written into a page someone else holds, no page leaks, and no
@@ -119,7 +119,7 @@ struct Stats {
     page_hits: u64,
     replayed_rows: u64,
     restored: u64,
-    adopted: u64,
+    kept_own: u64,
     captured: u64,
     dropped: u64,
     evicted: u64,
@@ -321,7 +321,7 @@ impl World {
         // The commit: publish what filled, take the checkpoints that are due.
         let pages_before: Vec<PageId> = live.seq.pages().to_vec();
         let (class, settled) = (live.class, live.seq.len());
-        self.index.publish(
+        let published = self.index.publish(
             &mut self.pool,
             &mut live.seq,
             &mut live.chain,
@@ -329,8 +329,10 @@ impl World {
             settled,
             class,
         );
-        self.stats.adopted +=
-            pages_before.iter().zip(live.seq.pages()).filter(|(a, b)| a != b).count() as u64;
+        assert_eq!(live.seq.pages(), pages_before, "a sequence keeps the pages it computed");
+        // A page the index had already under its name stays the sequence's own.
+        self.stats.kept_own +=
+            published.filter(|i| !self.pool.is_cached(live.seq.pages()[*i])).count() as u64;
         self.advance(i, settled);
         true
     }
@@ -389,10 +391,17 @@ impl World {
             assert_eq!(live.state_at, len as u64);
             assert_eq!(live.state, recurrent_of(&live.tokens[..len]), "the recurrent state");
             referenced.extend(live.seq.pages().iter().copied());
-            // Every full page of a running sequence is the cached one.
+            // Every full page of a running sequence is cached under its name:
+            // the page itself, or another the index had already, beside which
+            // the sequence keeps its own (#140).
             for (page, hash) in live.seq.pages().iter().zip(live.chain.hashes()).take(len / 4) {
                 assert_eq!(self.index.state(*hash), PageState::Cached);
-                assert!(self.pool.is_cached(*page), "a full page that is not the cached one");
+                let cached = self.index.page(*hash).expect("cached").0;
+                assert!(
+                    cached == *page
+                        || (!self.pool.is_cached(*page) && self.pool.refcount(*page) == 1),
+                    "a full page that is neither the cached one nor the sequence's own"
+                );
             }
         }
         // Every announcement is a page that a running sequence still has to
@@ -603,7 +612,7 @@ fn run(seed: u64, budget: u64, stats: &mut Stats) {
     stats.page_hits += world.stats.page_hits;
     stats.replayed_rows += world.stats.replayed_rows;
     stats.restored += world.stats.restored;
-    stats.adopted += world.stats.adopted;
+    stats.kept_own += world.stats.kept_own;
     stats.captured += world.stats.captured;
     stats.dropped += world.stats.dropped;
     stats.evicted += world.stats.evicted;
@@ -624,7 +633,7 @@ fn the_cache_serves_running_sequences_and_keeps_its_books() {
     assert!(stats.page_hits > 1000, "{stats:?}");
     assert!(stats.restored > 200, "{stats:?}");
     assert!(stats.replayed_rows > 500, "{stats:?}");
-    assert!(stats.adopted > 5, "{stats:?}");
+    assert!(stats.kept_own > 5, "{stats:?}");
     assert!(stats.captured > 500, "{stats:?}");
     assert!(stats.dropped > 200, "{stats:?}");
     assert!(stats.evicted > 500, "{stats:?}");

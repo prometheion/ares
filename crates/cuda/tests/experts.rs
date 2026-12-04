@@ -1185,17 +1185,23 @@ fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
 
 /// The kernels a device may choose ([`ExpertKernels::measure`]) on the types that have two:
 /// gate and up of IQ2_S, Q4_K and Q5_K in the plain form's second shape and down of Q5_1 and
-/// Q8_0 in rows match the reference at the model's widths; the second shape gives the hidden
-/// values the bits of the first; and with down in rows a row has the same bits alone and in a
-/// step of 2, 3, 4 or 8 rows, whichever shape of gate and up each step takes.
+/// Q8_0 in rows match the reference at the model's widths and give the bits of the first
+/// kernels (the hidden values and the sums: which kernel the probe takes changes no reply,
+/// #147); and a row has the same bits alone and in a step of 2, 3, 4 or 8 rows, whichever
+/// kernels each step takes.
 #[test]
 fn the_kernels_a_device_chooses_match_the_reference_and_keep_the_bits() {
     let Some(gpus) = gpus() else { return };
-    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let other =
+        ExpertChoice { gate_up_w4: [true; 4], down_rows: [true; 4], ..ExpertChoice::DEFAULT };
     let shaped = ExpertChoice { gate_up_w4: [true; 4], ..ExpertChoice::DEFAULT };
-    // A step of one row in the second shape, larger ones in the first: what a measurement
-    // may choose.
-    let mixed = ExpertChoice { gate_up_w4: [true, false, false, false], down_rows: true, ..other };
+    // A step of one row in the second shape and down in rows, larger ones in the first
+    // kernels but down in rows at 4: what a measurement may choose.
+    let mixed = ExpertChoice {
+        gate_up_w4: [true, false, false, false],
+        down_rows: [true, false, true, false],
+        ..other
+    };
     let pairs = [
         (GgmlType::IQ2_S, GgmlType::Q2_0),
         (GgmlType::Q4_K, GgmlType::Q5_1),
@@ -1218,6 +1224,7 @@ fn the_kernels_a_device_chooses_match_the_reference_and_keep_the_bits() {
                 let first = run_layer(device, &layer, x, n_rows, false);
                 let second = run_layer_as(device, &layer, x, n_rows, false, shaped);
                 assert_eq!(first.hidden, second.hidden, "{}: {n_rows} rows", layer.name);
+                assert_eq!(first.out, run.out, "{}: {n_rows} rows, down in rows", layer.name);
             }
             for choice in [other, mixed] {
                 let alone: Vec<Vec<f32>> = (0..8)
@@ -1268,23 +1275,18 @@ fn the_kernels_of_a_shape_are_measured_once_per_device() {
         let one = kernels.measure(&single, &[]).unwrap();
         assert!(one.measured);
         assert_eq!(one.gate_up_w4, [false; 4]);
-        assert!(!one.down_rows);
+        assert_eq!(one.down_rows, [false; 4]);
         assert_eq!(one.gate_up_us, [[0.0; 2]; 4]);
     }
 }
 
-/// The probe's down: the whole layer with each down kernel at 8 rows, at fewer rows only until
-/// the kernel in rows is slower once, and taken only when it was timed at every number of rows
-/// and slower at none.
+/// The probe's down: the whole layer with each down kernel at every number of rows, the kernel
+/// in rows taken where it was faster by the margin.
 fn assert_down_timed(choice: &ExpertChoice) {
-    assert!(choice.down_us[3].iter().all(|us| *us > 0.0), "{choice:?}");
-    let slower = (0..4).rev().find(|&rows| choice.down_us[rows][1] > choice.down_us[rows][0]);
     for rows in 0..4 {
-        let timed = slower.is_none_or(|at| rows >= at);
-        assert_eq!(choice.down_us[rows].iter().all(|us| *us > 0.0), timed, "{choice:?}");
-    }
-    if choice.down_rows {
-        assert!(slower.is_none(), "{choice:?}");
+        let [first, in_rows] = choice.down_us[rows];
+        assert!(first > 0.0 && in_rows > 0.0, "{choice:?}");
+        assert_eq!(choice.down_rows[rows], in_rows < first * 0.98, "{choice:?}");
     }
 }
 
@@ -1521,7 +1523,8 @@ fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
 #[test]
 fn the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts() {
     let Some(gpus) = gpus() else { return };
-    let other = ExpertChoice { gate_up_w4: [true; 4], down_rows: true, ..ExpertChoice::DEFAULT };
+    let other =
+        ExpertChoice { gate_up_w4: [true; 4], down_rows: [true; 4], ..ExpertChoice::DEFAULT };
     let pairs = [
         (GgmlType::IQ2_S, GgmlType::Q5_1),
         (GgmlType::Q4_K, GgmlType::Q5_1),

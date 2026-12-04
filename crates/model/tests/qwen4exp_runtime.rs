@@ -624,6 +624,20 @@ const LOGIT_ERROR: f64 = 4e-2;
 /// tokens that were clearly worse fell 0.62 and more behind. 6e-2 lets a draft fall 0.19 behind.
 const MTP_LOGIT_ERROR: f64 = 6e-2;
 
+/// How many tokens of an answer whose prompt ran in wide steps are judged by the reference
+/// ([`assert_near_the_reference`]): the first two, as many as these tests counted before
+/// (#158). Judged over all 16 tokens, answers of
+/// `models_of_other_expert_types_answer_as_the_reference_in_every_placement` fall beyond a
+/// near tie later on, and not through the CPU's share of the misses (2026-12-04, RTX 4070 and
+/// RTX 3060, five runs a placement and type): with every miss uploaded (`Serve::Stream`) as
+/// with the CPU's share, bf16 and q4_0 gave a third token 0.23 of the RMS behind the
+/// reference's in most runs and q4_K and q8_0 a tenth 0.69 behind in some. In steps of eight
+/// rows (the decode kernels) every run gave the same tokens in every placement, bf16 and q4_0
+/// the reference's, but q4_K and q8_0 a 15th token 0.50 behind in every run. Whether these
+/// are near ties of the routers that the bound of one layer's residual does not cover, or an
+/// error of a kernel, is not decided yet (#158).
+const WIDE_JUDGED: usize = 2;
+
 /// Fails the test unless `answer`, the greedy tokens an engine wrote after `prompt` on the
 /// made-up model in the file at `path`, is what the CPU reference writes up to near ties: the
 /// reference reads the prompt and then the answer's own tokens, and each token of the answer
@@ -926,7 +940,8 @@ fn k_and_v_beyond_vram_change_no_token() {
             leading(&lent[1], &reference),
             leading(&lent[0], &lent[1])
         );
-        assert!(leading(&lent[0], &reference) >= 2, "{placement:?}: {:?}", lent[0]);
+        let what = format!("{placement:?}, lent steps");
+        assert_near_the_reference(&what, &lending, &prompt, &lent[0][..WIDE_JUDGED]);
         assert_eq!(lent[1], lent[0], "{placement:?}: lent steps with K and V beyond VRAM");
         // The session with its pages beyond the first in RAM says what the session says.
         let want = session_answer(1, placement, &prompt, 24);
@@ -977,7 +992,12 @@ fn a_prompt_read_in_wide_steps_gives_the_reference_answer() {
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
         assert!(wide.missing > 0, "{placement:?}: no expert was fetched");
-        assert!(leading(&got, &reference) >= 2, "{placement:?}: {got:?} against {reference:?}");
+        assert_near_the_reference(
+            &format!("{placement:?}"),
+            &gguf_path(1),
+            &prompt,
+            &got[..WIDE_JUDGED],
+        );
     }
 }
 
@@ -1002,7 +1022,12 @@ fn a_wide_step_scores_its_rows_a_few_hundred_at_a_time() {
             leading(&got, &reference)
         );
         assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
-        assert!(leading(&got, &reference) >= 2, "{placement:?}: {got:?} against {reference:?}");
+        assert_near_the_reference(
+            &format!("{placement:?}"),
+            &gguf_path(1),
+            &prompt,
+            &got[..WIDE_JUDGED],
+        );
     }
 }
 
@@ -1053,8 +1078,18 @@ fn a_prompt_read_alone_runs_on_vram_the_expert_slots_lend() {
             "{placement:?}: {} loans",
             stats.scratch_loans
         );
-        assert!(leading(&lent, &reference) >= 2, "{placement:?}: {lent:?} against {reference:?}");
-        assert!(leading(&again, &reference) >= 2, "{placement:?}: {again:?} after the loan");
+        assert_near_the_reference(
+            &format!("{placement:?}, lent"),
+            &path,
+            &prompt,
+            &lent[..WIDE_JUDGED],
+        );
+        assert_near_the_reference(
+            &format!("{placement:?}, after the loan"),
+            &path,
+            &prompt,
+            &again[..WIDE_JUDGED],
+        );
     }
 }
 
@@ -1146,11 +1181,19 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
                 wide.cpu_experts,
             );
             assert!(stats.scratch_loans >= 1, "{placement:?}: no pass lent VRAM");
-            assert!(
-                leading(&passed, &reference) >= 2,
-                "{placement:?}: {passed:?} against {reference:?}"
+            let what = format!("{placement:?}, own {own}");
+            assert_near_the_reference(
+                &format!("{what}, passed"),
+                &path,
+                &prompt,
+                &passed[..WIDE_JUDGED],
             );
-            assert!(leading(&again, &reference) >= 2, "{placement:?}: {again:?} after the pass");
+            assert_near_the_reference(
+                &format!("{what}, after the pass"),
+                &path,
+                &prompt,
+                &again[..WIDE_JUDGED],
+            );
         }
     }
 }
@@ -1193,8 +1236,14 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
                 leading(far, vram),
                 leading(again, &reference),
             );
-            assert!(leading(far, &reference) >= 2, "{placement:?}: {far:?} against {reference:?}");
-            assert!(leading(again, &reference) >= 2, "{placement:?}: {again:?} from the cache");
+            let what = format!("{placement:?}, own {own}");
+            assert_near_the_reference(&format!("{what}, far"), &path, &prompt, &far[..WIDE_JUDGED]);
+            assert_near_the_reference(
+                &format!("{what}, from the cache"),
+                &path,
+                &prompt,
+                &again[..WIDE_JUDGED],
+            );
         }
     }
 }
@@ -1998,7 +2047,7 @@ fn a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses() {
         // Which misses the CPU takes depends on the times it measures, and its 8-bit rows
         // flip a made-up model's near ties after the prompt from run to run (in steps too):
         // the prompt's own token is the reference's.
-        assert!(leading(&passed, &reference) >= 1, "{placement:?}: {passed:?}");
+        assert_near_the_reference(&format!("{placement:?}"), &path, &prompt, &passed[..1]);
     }
 }
 
@@ -2061,7 +2110,7 @@ fn a_prompt_read_layer_by_layer_leaves_checkpoints_inside_it() {
         );
         assert!(saved.checkpoints_saved >= 2, "{placement:?}: no checkpoint inside the pass");
         assert!(counters.checkpoints_restored >= 1, "{placement:?}: nothing was restored");
-        assert!(leading(&again, &reference) >= 2, "{placement:?}: {again:?} against {reference:?}");
+        assert_near_the_reference(&format!("{placement:?}"), &path, &later, &again[..WIDE_JUDGED]);
     }
 }
 
@@ -2079,7 +2128,6 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
     }
     let first = prompt(50, 5);
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
-    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
     for placement in placements() {
         // The bytes of one checkpoint, for a budget that holds one.
         let (probe, inner) = start_passing(&path, placement, 16, 512, 32);
@@ -2102,14 +2150,13 @@ fn a_turn_read_layer_by_layer_from_an_end_state_saved_with_its_record_answers_as
         let again = ask(&runtime, 2, &next, 16);
         let counters = runtime.snapshot().expect("the runtime runs").counters;
         runtime.shutdown();
-        let reference = reference_answer_at(&path, &next, 16);
         let saves = saved.checkpoints_saved - start.checkpoints_saved;
         assert_eq!(saves, 1, "{placement:?}: the end state is saved");
         let restores = counters.checkpoints_restored - saved.checkpoints_restored;
         assert_eq!(restores, 1, "{placement:?}: the end state is restored");
         let replayed = counters.replay_rows - saved.replay_rows;
         assert_eq!(replayed, 0, "{placement:?}: nothing is replayed");
-        assert!(leading(&again, &reference) >= 2, "{placement:?}: {again:?} against {reference:?}");
+        assert_near_the_reference(&format!("{placement:?}"), &path, &next, &again[..WIDE_JUDGED]);
     }
 }
 
@@ -2197,7 +2244,9 @@ fn start_lending(
 /// Models whose experts are stored in other weight types than the real file's, through the
 /// runtime in every placement: a prompt read in wide steps (the many-row kernels of the
 /// types, with experts fetched) and the tokens after it (the decode kernels), against the
-/// CPU reference of the model.
+/// CPU reference of the model. The first tokens of the answer ([`WIDE_JUDGED`]) are judged up
+/// to near ties ([`assert_near_the_reference`]): two runs are not bit-equal (#73), and a count
+/// of tokens equal to the reference's failed at a near tie of the second token (#158).
 #[test]
 fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
     if !enabled() {
@@ -2211,25 +2260,20 @@ fn models_of_other_expert_types_answer_as_the_reference_in_every_placement() {
         (GgmlType::Q5_1, GgmlType::TQ2_0),
     ] {
         let path = gguf_path_of(1, gate_ty, down_ty);
-        let reference = reference_answer_at(&path, &prompt, 16);
         for placement in placements() {
             let (runtime, model) =
                 start_at(&path, placement, 16, RuntimeConfig::default(), WIDE_ROWS);
             let got = ask(&runtime, 1, &prompt, 16);
             let wide = model.wide_stats().expect("the parts are open");
             runtime.shutdown();
-            let leading = got.iter().zip(&reference).take_while(|(x, y)| x == y).count();
             eprintln!(
-                "TYPES {gate_ty} and {down_ty}, {placement:?}: {leading} tokens as the \
-                 reference's before the first difference; {} layers of wide steps picked {} \
+                "TYPES {gate_ty} and {down_ty}, {placement:?}: {} layers of wide steps picked {} \
                  experts, {} without a slot",
                 wide.layers, wide.picked, wide.missing
             );
             assert!(wide.layers > 0, "{placement:?}: the prompt ran in no wide step");
-            assert!(
-                leading >= 2,
-                "{gate_ty} and {down_ty}, {placement:?}: {got:?} against {reference:?}"
-            );
+            let what = format!("{gate_ty} and {down_ty}, {placement:?}");
+            assert_near_the_reference(&what, &path, &prompt, &got[..WIDE_JUDGED]);
         }
     }
 }

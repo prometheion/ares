@@ -190,6 +190,7 @@ pub(super) fn load(
         window: if drafts { window } else { 1 },
         max_rows: options.batch.unwrap_or(0),
         context,
+        prices_later: false,
     };
     let runtime = match Devices::of(&held) {
         Devices::Cuda(devices) => {

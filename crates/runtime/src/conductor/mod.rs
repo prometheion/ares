@@ -201,6 +201,11 @@ pub(crate) enum Command {
     /// The prices of steps and chains measured so far are old
     /// ([`crate::Runtime::age_prices`]).
     AgePrices,
+    /// Measure the price of a step and of the chains now
+    /// ([`crate::Runtime::measure_prices`]); the answer says how it went.
+    MeasurePrices {
+        reply: SyncSender<Result<(), crate::RuntimeError>>,
+    },
     /// The drafts of one of the model's drafters are measured from now on, in chains of so many, or
     /// no more ([`crate::Runtime::measure_drafts`]).
     MeasureDrafts(Option<(DrafterKind, u32)>),
@@ -662,6 +667,15 @@ struct TowerPass {
     ms: f64,
 }
 
+/// The prompt the planner reads first ([`Conductor::first_prompt`]).
+#[derive(Clone, Copy, Debug)]
+struct FirstPrompt {
+    seq: SeqId,
+    /// The rows it has left to read (of a paused step, all of them).
+    rows: u32,
+    priority: i32,
+}
+
 /// What a step record is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordKind {
@@ -1082,7 +1096,12 @@ impl Conductor {
         }
         self.finish_everything(FinishReason::Cancelled);
         // What is worth keeping on SSD is written before the devices go: what
-        // only RAM holds, and the pages and checkpoints of the devices.
+        // only RAM holds, and the pages and checkpoints of the devices. The
+        // saves that wait for a record (the last request's end state) run in
+        // one of copies alone first.
+        if self.failed.is_none() {
+            self.copies_alone();
+        }
         if let (Some(cache), None) = (&mut self.cache, &self.failed) {
             cache.drain(&mut self.pool, &mut *self.exec);
         }
@@ -1151,6 +1170,9 @@ impl Conductor {
             Command::AgePrices => {
                 self.prices.age();
                 self.drafting.chains.iter_mut().for_each(ares_sched::Curve::age);
+            }
+            Command::MeasurePrices { reply } => {
+                let _ = reply.send(self.measure_now());
             }
             Command::MeasureDrafts(measured) => {
                 let place = |kind| self.drafters.iter().position(|drafter| drafter.kind == kind);
@@ -1369,11 +1391,18 @@ impl Conductor {
             }
         }
         // The paused step's turn for prompts, when no other prompt waits for a
-        // piece: it goes on for about the time of a piece. While nobody
-        // generates it goes on, without a bound in time, whenever it is the
-        // prompt the planner reads first: a prompt read layer by layer is
-        // read once for all its rows, and a request that arrives makes it
-        // pause again (a shorter one is then read in pieces beside it).
+        // piece: it goes on for about the time of a piece. When others wait, a
+        // prompt that one piece reads whole goes first, if it is the prompt the
+        // planner reads first (a short request is answered between the pieces of
+        // the pass), and so does a longer one of a better priority, in pieces; for
+        // every other the paused step goes on, and a longer prompt waits for a pass
+        // of its own. Each piece of a long prompt brings about as many experts as a
+        // pass brings for all its rows, and beside the paused pass it runs on the
+        // few slots its loan left (#165: two prompts of 8000 rows read at once ran
+        // at 37 tokens a second each on Flash-Next, against 1000 alone). While
+        // nobody generates the paused step goes on without a bound in time, until
+        // a request arrives; beside generation for about the time of a piece.
+        let mut first_long = None;
         if let (Some(p), Turn::Piece { .. }) = (paused, turn) {
             let others = self.slots.iter().enumerate().any(|(slot, a)| {
                 slot != p.slot as usize
@@ -1382,8 +1411,16 @@ impl Conductor {
             if !others {
                 return self.resume(began, self.config.piece_ms.max(1.0) as u32);
             }
-            if generating == 0 && self.first_prompt() == Some(SeqId(p.slot)) {
-                return self.resume(began, 0);
+            let own = self.slots[p.slot as usize].as_ref().map_or(i32::MAX, |a| a.priority);
+            match self.first_prompt() {
+                Some(first) if first.seq != SeqId(p.slot) && first.rows <= piece => {}
+                Some(first) if first.seq != SeqId(p.slot) && first.priority < own => {
+                    first_long = Some(first.seq);
+                }
+                _ => {
+                    let budget = if generating == 0 { 0.0 } else { self.config.piece_ms.max(1.0) };
+                    return self.resume(began, budget as u32);
+                }
             }
         }
         self.want(turn);
@@ -1458,6 +1495,25 @@ impl Conductor {
             };
         if pass {
             limits = wide;
+        } else if let Turn::Piece { .. } = turn
+            && wide_rows > piece
+            && self.model.pauses_wide_steps()
+        {
+            // No pass this step (another is paused, or the prompt the planner reads first
+            // is one a piece reads whole): a longer prompt waits for a pass of its own
+            // instead of going in pieces, each of which brings about as many experts as
+            // its pass would for all its rows. It counts the step as waited, so that one
+            // that starves comes first.
+            let long = |r: &Request| {
+                matches!(r.want, Want::Prefill { tokens } if tokens > piece)
+                    && Some(r.seq) != first_long
+            };
+            for r in self.requests.iter().filter(|r| long(r)) {
+                if let Some(a) = self.slots[r.seq.0 as usize].as_mut() {
+                    a.waited_steps = a.waited_steps.saturating_add(1);
+                }
+            }
+            self.requests.retain(|r| !long(r));
         }
         let planned = plan(&self.requests, &limits);
         for request in &self.requests {
@@ -1659,17 +1715,23 @@ impl Conductor {
     }
 
     /// The prompt the planner reads first of those that have rows to read (the
-    /// paused step's among them, with all it has left): by priority, then one
-    /// that has starved, then the fewest rows left.
-    fn first_prompt(&self) -> Option<SeqId> {
-        let paused = self.paused.map(|p| p.slot as usize);
+    /// paused step's among them, with all it has left: the step's rows, which
+    /// its cells already count, and those after it): by priority, then one that
+    /// has starved, then the fewest rows left. Returned as the planner's
+    /// request, with the rows it has to read.
+    fn first_prompt(&self) -> Option<FirstPrompt> {
+        let paused = self.paused;
         let prompts: Vec<Request> = (self.slots.iter().enumerate())
             .filter_map(|(slot, a)| {
-                let a = a.as_ref().filter(|a| !a.generating())?;
-                let rows = if Some(slot) == paused {
-                    a.prefill_left()
-                } else {
-                    a.ready_rows(a.state_pos(), a.prefill_left(), &self.images)
+                let a = a.as_ref()?;
+                // A paused step that holds the prompt's last rows leaves its sequence
+                // with every cell (it looks as if it generated); until 2026-12-04 it was
+                // left out here, and a prompt that came beside it was read first, in
+                // pieces (#165).
+                let rows = match paused {
+                    Some(p) if p.slot as usize == slot => p.rows + a.prefill_left(),
+                    _ if a.generating() => return None,
+                    _ => a.ready_rows(a.state_pos(), a.prefill_left(), &self.images),
                 };
                 (rows > 0).then_some(Request {
                     seq: SeqId(slot as u32),
@@ -1685,7 +1747,13 @@ impl Conductor {
             prefill_rows_with_windows: u32::MAX,
             starvation_steps: self.config.starvation_steps,
         };
-        plan(&prompts, &limits).parts.first().map(|p| p.seq)
+        let first = plan(&prompts, &limits).parts.first()?.seq;
+        let request = prompts.iter().find(|r| r.seq == first)?;
+        let rows = match request.want {
+            Want::Prefill { tokens } => tokens,
+            Want::Window { .. } => 0,
+        };
+        Some(FirstPrompt { seq: first, rows, priority: request.priority })
     }
 
     /// The sequences that generate, besides the one in slot `besides` (the

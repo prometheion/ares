@@ -1,22 +1,70 @@
-//! The warm-up: what a step costs by its rows and cells, and what a chain of
-//! a model's drafter takes, measured before the first request.
+//! The warm-up and the measurement: what a step costs by its rows and cells,
+//! and what a chain of a model's drafter takes, measured before the first
+//! request.
 
 use super::*;
 
 impl Conductor {
     /// Runs steps before the first request: a few of one row, so lazily
-    /// loaded kernels and first-use costs are paid, and then steps of every
-    /// row count a window can have and of the sizes a prompt's piece comes
-    /// in, which measure what a step costs on these devices (and, for a model
-    /// with an MTP block, what each length of its chain costs). The
-    /// measurements are the table that drafts and pieces are decided from;
-    /// every step that runs corrects it afterwards. The steps work in slot 0
-    /// on the first pages of the pool, which the first request overwrites.
+    /// loaded kernels and first-use costs are paid, and then, unless the owner
+    /// measures later ([`RuntimeConfig::warm_up_prices`]), the steps that
+    /// measure what a step costs ([`Conductor::measure`]).
     pub(crate) fn warm_up(&mut self) -> Result<(), ExecError> {
-        let (begun, first_step) = (Instant::now(), self.step_no);
-        for _ in 0..3 {
-            self.probe(1, Probe::Prompt)?;
+        let Some(pages) = self.probe_pages(1) else { return Ok(()) };
+        let first = (0..3).try_for_each(|_| self.probe(1, Probe::Prompt, &pages).map(|_| ()));
+        pages.release(&mut self.pool);
+        first?;
+        if self.config.warm_up_prices {
+            self.measure()?;
+        } else {
+            self.stats.reset();
         }
+        Ok(())
+    }
+
+    /// Runs steps of every row count a window can have and of the sizes a
+    /// prompt's piece comes in, which measure what a step costs on these
+    /// devices (and, for a model with an MTP block, what each length of its
+    /// chain costs). The measurements are the table that drafts and pieces are
+    /// decided from, in place of what it held; every step that runs corrects
+    /// it afterwards. The steps work in slot 0 on pages they take from the
+    /// pool and give back, and the model learns nothing from them
+    /// ([`Model::measuring`]). Call it while no request runs.
+    pub(crate) fn measure(&mut self) -> Result<(), ExecError> {
+        self.model.measuring(true);
+        let measured = self.measure_steps();
+        self.model.measuring(false);
+        measured
+    }
+
+    /// [`Conductor::measure`] when the owner asks
+    /// ([`crate::Runtime::measure_prices`]): refused while a request runs or
+    /// waits, and a device that fails in it fails the engine, as in any step.
+    pub(super) fn measure_now(&mut self) -> Result<(), crate::RuntimeError> {
+        if let Some(why) = &self.failed {
+            return Err(crate::RuntimeError::Thread(why.clone()));
+        }
+        if self.active > 0 || !self.waiting.is_empty() {
+            return Err(crate::RuntimeError::Config(
+                "requests run or wait: the price of a step is measured while none does".into(),
+            ));
+        }
+        match self.measure() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.fail(error.to_string());
+                Err(match error {
+                    ExecError::Device { device, message } => {
+                        crate::RuntimeError::Device { device, message }
+                    }
+                    other => crate::RuntimeError::Thread(other.to_string()),
+                })
+            }
+        }
+    }
+
+    fn measure_steps(&mut self) -> Result<(), ExecError> {
+        let (begun, first_step) = (Instant::now(), self.step_no);
         let window = if self.drafters.iter().any(|d| d.drafts > 0) {
             self.model.draft_rows().min(self.max_rows)
         } else {
@@ -26,8 +74,12 @@ impl Conductor {
         // sequences make up together, then the doublings up to a piece of
         // prompt. Prompts are read a piece at a time, so nothing above is run.
         let piece = self.model.prompt_rows().min(self.max_rows);
-        let capacity = self.config.pages.saturating_mul(self.config.cells_per_page);
-        let top = piece.min(capacity).min(self.context_length);
+        let free = self.pool.free_pages().saturating_mul(self.config.cells_per_page);
+        let top = piece.min(free).min(self.context_length);
+        if top == 0 {
+            return Ok(());
+        }
+        let Some(pages) = self.probe_pages(top) else { return Ok(()) };
         let mut sizes: Vec<u32> = (1..=window.max(self.config.max_slots.min(8)).min(top)).collect();
         let mut rows = 16;
         while rows < top {
@@ -39,18 +91,48 @@ impl Conductor {
         if top > *sizes.last().expect("one row at least") {
             sizes.push(top);
         }
+        let steps = self.measure_sizes(&sizes, window, top, &pages);
+        pages.release(&mut self.pool);
+        let held = steps?;
+        self.calibration = Some(Calibration {
+            steps: (self.step_no - first_step) as u32,
+            seconds: begun.elapsed().as_secs_f64(),
+            step_ms: self.prices.points().collect(),
+            held,
+            chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
+        });
+        self.stats.reset();
+        Ok(())
+    }
+
+    /// Measures a step of each of `sizes` rows (`window` of them a window
+    /// that verifies drafts, at most `top`) and the chains of each drafter on
+    /// `pages`, and sets the tables to them. Returns the sizes whose price was
+    /// held to that of a size of more rows, with what they measured.
+    fn measure_sizes(
+        &mut self,
+        sizes: &[u32],
+        window: u32,
+        top: u32,
+        pages: &Sequence,
+    ) -> Result<Vec<(u32, f64)>, ExecError> {
         // The fastest of two for the steps the policy chooses between, which
         // are short and many; the long ones are measured once. What other work
         // on the machine adds is not the price of a step, and the steps that
         // run correct the table anyway.
-        for rows in sizes {
+        let mut measured = Vec::with_capacity(sizes.len());
+        for &rows in sizes {
             let reps = if rows <= 24 { 2 } else { 1 };
             let shape = if rows <= window { Probe::Window } else { Probe::Prompt };
             let mut fastest = f64::INFINITY;
             for _ in 0..reps {
-                fastest = fastest.min(self.probe(rows, shape)?.0);
+                fastest = fastest.min(self.probe(rows, shape, pages)?.0);
             }
-            self.prices.measured(rows, fastest);
+            measured.push((rows, fastest));
+        }
+        let held = held_to_more_rows(&mut measured);
+        for (rows, ms) in measured {
+            self.prices.measured(rows, ms);
         }
         // Each drafter of the model: steps that only draft, for windows of 2
         // rows to the longest one sequence has, whose first row is the newest
@@ -61,33 +143,41 @@ impl Conductor {
             for links in 1..longest {
                 let mut fastest = f64::INFINITY;
                 for _ in 0..2 {
-                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d))?.0);
+                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?.0);
                 }
                 self.drafting.chains[d].set(links, fastest);
             }
         }
         // The last probe left a window that nothing has committed.
-        self.probe(1, Probe::Prompt)?;
-        self.calibration = Some(Calibration {
-            steps: (self.step_no - first_step) as u32,
-            seconds: begun.elapsed().as_secs_f64(),
-            step_ms: self.prices.points().collect(),
-            chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
-        });
-        self.stats.reset();
-        self.model.measured();
-        Ok(())
+        self.probe(1, Probe::Prompt, pages)?;
+        Ok(held)
     }
 
-    /// One step of `rows` rows of the sequence in slot 0, from position 0,
-    /// shaped as `shape` says (a chain is a step that only drafts, for a
-    /// window of `rows` rows). Returns the time of the step in milliseconds
-    /// and what the model's own draft chain took of it.
-    pub(super) fn probe(&mut self, rows: u32, shape: Probe) -> Result<(f64, f64), ExecError> {
+    /// Pages of the pool for the steps that measure, `rows` cells of them;
+    /// `None` when the pool has none free.
+    fn probe_pages(&mut self, rows: u32) -> Option<Sequence> {
+        let mut pages = Sequence::new();
+        pages.append(&mut self.pool, u64::from(rows.max(1))).ok()?;
+        Some(pages)
+    }
+
+    /// One step of `rows` rows of the sequence in slot 0, from position 0, on
+    /// `pages`, shaped as `shape` says (a chain is a step that only drafts,
+    /// for a window of `rows` rows). Returns the time of the step in
+    /// milliseconds and what the model's own draft chain took of it.
+    pub(super) fn probe(
+        &mut self,
+        rows: u32,
+        shape: Probe,
+        pages: &Sequence,
+    ) -> Result<(f64, f64), ExecError> {
         let cells = self.config.cells_per_page;
         let used = {
-            let pages = rows.div_ceil(cells);
-            let entries: Vec<u32> = (0..pages).map(|page| self.model.page_entry(page)).collect();
+            let count = rows.div_ceil(cells);
+            let entries: Vec<u32> = pages.pages()[..count as usize]
+                .iter()
+                .map(|page| self.model.page_entry(page.0))
+                .collect();
             let mut writer = RecordWriter::new(self.exec.record(), self.step_no + 1, 1, rows)
                 .expect("room for the rows");
             // A window of one row is certain, as it is in a round.
@@ -97,10 +187,13 @@ impl Conductor {
                 writer.drafts_only();
                 writer.model_drafts(drafter as u32 + 1).expect("room for the flag");
             }
+            // Token 0 at every position, with the context such a text has.
+            let zeros = vec![0; rows as usize];
+            let mut state = self.spec.start();
             for position in 0..rows {
-                writer
-                    .row(Row { slot: 0, position, token: 0, context: 0 })
-                    .expect("room for a row");
+                state = self.spec.advance(state, &zeros[..=position as usize]);
+                let context = self.spec.reduce(state, position);
+                writer.row(Row { slot: 0, position, token: 0, context }).expect("room for a row");
             }
             if deferred {
                 writer.runs(&[(0, rows)]).expect("room for a run");
@@ -116,7 +209,7 @@ impl Conductor {
             writer.commits(&previous).expect("room for a commit");
             writer
                 .updates(
-                    [TableUpdate { slot: 0, first: 0, count: pages }].into_iter(),
+                    [TableUpdate { slot: 0, first: 0, count }].into_iter(),
                     entries.into_iter(),
                 )
                 .expect("room for the page-table entries");
@@ -131,5 +224,44 @@ impl Conductor {
         self.after_idle = true;
         let ms = self.run_on_devices(used)?;
         Ok((ms, self.output.draft_ms))
+    }
+}
+
+/// Holds the price of each size in `measured` (rows and milliseconds, the
+/// rows rising) to the price of any size of more rows that measured less, and
+/// returns the sizes held, with what they measured. A step of more rows does
+/// the work of one of fewer and more: where it measured less, the step of
+/// fewer rows waited for something that was not its own work (an expert read
+/// from the drive that the larger step found in a tier), and the price of a
+/// step is what it costs when it does not.
+pub(super) fn held_to_more_rows(measured: &mut [(u32, f64)]) -> Vec<(u32, f64)> {
+    let mut held = Vec::new();
+    let mut least = f64::INFINITY;
+    for (rows, ms) in measured.iter_mut().rev() {
+        if *ms > least {
+            held.push((*rows, *ms));
+            *ms = least;
+        }
+        least = least.min(*ms);
+    }
+    held.reverse();
+    held
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held_to_more_rows;
+
+    #[test]
+    fn a_size_that_measured_more_than_a_larger_one_is_held_to_its_price() {
+        // Flash-Next on two cards with the tiers cold, 2026-11-25.
+        let mut measured =
+            vec![(1, 22.9), (2, 118.7), (3, 166.4), (4, 102.5), (8, 80.9), (16, 158.4)];
+        let held = held_to_more_rows(&mut measured);
+        assert_eq!(held, [(2, 118.7), (3, 166.4), (4, 102.5)]);
+        assert_eq!(measured, [(1, 22.9), (2, 80.9), (3, 80.9), (4, 80.9), (8, 80.9), (16, 158.4)]);
+        let mut rising = vec![(1, 15.0), (2, 15.5), (8, 16.0), (16, 30.0)];
+        assert!(held_to_more_rows(&mut rising).is_empty());
+        assert_eq!(rising, [(1, 15.0), (2, 15.5), (8, 16.0), (16, 30.0)]);
     }
 }

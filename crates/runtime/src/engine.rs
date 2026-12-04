@@ -495,14 +495,49 @@ impl Runtime {
 
     /// Makes the prices of steps and of chains measured so far old
     /// (`ares_sched::Curve::age`): something changed that the owner knows they
-    /// say little about now. A server calls it when the tiers of experts are
-    /// filled after the warm-up measured the prices on cold tiers, where every
-    /// window looks dear: each size is then tried again at the price of the
+    /// say little about now: each size is then tried again at the price of the
     /// nearest smaller one measured since, from the first steps on instead of
-    /// after 256, and the steps that run measure it.
+    /// after 256, and the steps that run measure it. A server calls it after it
+    /// measured the acceptance of drafts, whose steps ran with windows no policy
+    /// chose. (Flash-Next's prices are measured after its tiers are filled,
+    /// [`Runtime::measure_prices`], and are not aged.)
     pub fn age_prices(&self) {
         if let Some(sender) = self.commands.lock().expect("commands").as_ref() {
             let _ = sender.send(Command::AgePrices);
+        }
+    }
+
+    /// Measures the price of a step and of the drafters' chains now, as the
+    /// warm-up does, and returns when it is done: the tables that drafts and
+    /// the pieces of prompts are decided from start again from what the steps
+    /// cost now. For an engine that started without that measurement
+    /// ([`RuntimeConfig::warm_up_prices`]): a server calls it when the model
+    /// serves as it will, after the tiers of a mixture of experts are filled,
+    /// so that a step of a few rows is not priced by what it waited for the
+    /// drive. Refused while a request runs or waits; a device that fails in it
+    /// fails the engine, as in any step.
+    pub fn measure_prices(&self) -> Result<(), RuntimeError> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let sent = match self.commands.lock().expect("commands").as_ref() {
+            Some(sender) => sender.send(Command::MeasurePrices { reply }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            return Err(RuntimeError::Thread("the engine has stopped".into()));
+        }
+        // A step that never ends is the watchdog's, as in the warm-up.
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(measured) => return measured,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stuck.load(Ordering::Acquire) => {
+                    let why = self.failure.get().cloned().unwrap_or_default();
+                    return Err(RuntimeError::Thread(format!("the measurement stopped: {why}")));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RuntimeError::Thread("the conductor ended while measuring".into()));
+                }
+            }
         }
     }
 

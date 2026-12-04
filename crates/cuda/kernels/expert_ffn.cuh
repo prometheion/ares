@@ -594,10 +594,13 @@ static __device__ __forceinline__ void ares_expert_down(
 // the units (block, slot of the block's T::LANES) l, l + 32, ... of them, so that a load of the
 // warp reads neighbouring bytes and no lane idles (the layout of ares_expert_down spreads a row
 // over the warp: with Flash-Next's 640 hidden values a row of Q5_1 or Q8_0 is 20 blocks, 40 or
-// 80 units, which leaves lanes idle in a warp's last step of a row). A unit's product is weighted
-// as it is added to its row's sum, a row's sums are added over the warp at the end, so a row
-// depends on its own experts only and has the same bits alone and in a batch; they are not the
-// bits of ares_expert_down (another order of the sums).
+// 80 units, which leaves lanes idle in a warp's last step of a row). The arithmetic is that of
+// ares_expert_down, so the two give the same bits (#147: which of them runs is measured, and
+// the measurement must not change a reply): a lane sums the products of its units of a row for
+// one expert in the order of the units, weights that sum and adds it to the row's, and before
+// the sum over the warp the sums move to the lanes that hold the same units of the row in
+// ares_expert_down (unit j of a row is with lane j mod 32 there, here with lane
+// (r * units_per_row + j) mod 32, so a rotation of the warp by r * units_per_row).
 //
 // Grid: ceil(n_out / (WARPS * R)) blocks of WARPS warps. Arguments as ares_expert_down.
 template <class T, int NB, int R, int WARPS>
@@ -656,10 +659,14 @@ static __device__ __forceinline__ void ares_expert_down_rows(
         }
         const uint8_t* down = pool + static_cast<size_t>(slot) * stride + down_offset;
         const uint32_t first_pair = group.first_pair;
-        float weight[NB];
+        // The expert's products of this lane's units, by row.
+        float part[R][NB];
 #pragma unroll
-        for (int b = 0; b < NB; b++) {
-            weight[b] = group.weight[b];
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                part[r][b] = 0.0f;
+            }
         }
         for (uint32_t u = lane; u < units; u += 32) {
             const uint32_t r = u / units_per_row;
@@ -678,14 +685,21 @@ static __device__ __forceinline__ void ares_expert_down_rows(
                         hds + static_cast<size_t>(pair) * groups_per_row +
                             static_cast<size_t>(kb) * (T::BLOCK_VALUES / 32),
                         sub);
-                    float p = 0.0f;
-                    T::dot_acc(p, w, a);
 #pragma unroll
                     for (int rr = 0; rr < R; rr++) {
                         if (r == static_cast<uint32_t>(rr)) {
-                            acc[rr][b] = fmaf(weight[b], p, acc[rr][b]);
+                            T::dot_acc(part[rr][b], w, a);
                         }
                     }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                if ((mask >> b) & 1u) {
+                    acc[r][b] = fmaf(group.weight[b], part[r][b], acc[r][b]);
                 }
             }
         }
@@ -705,10 +719,12 @@ static __device__ __forceinline__ void ares_expert_down_rows(
 #pragma unroll
     for (int r = 0; r < R; r++) {
         const uint32_t o = row0 + r;
+        // The lane whose units of row r ares_expert_down gives this lane.
+        const uint32_t from = (lane + r * units_per_row) & 31u;
 #pragma unroll
         for (int b = 0; b < NB; b++) {
             if (b < static_cast<int>(n_rows)) {
-                float total = ares_warp_sum(acc[r][b]);
+                float total = ares_warp_sum(__shfl_sync(0xffffffffu, acc[r][b], from));
                 if (lane == 0 && o < n_out) {
                     if (host_sum != nullptr) {
                         total += host_lost ? __int_as_float(0x7fc00000) : host_sum[static_cast<size_t>(b) * n_out + o];

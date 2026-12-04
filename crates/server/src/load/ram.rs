@@ -62,7 +62,8 @@ pub(crate) struct Budget {
     /// One checkpoint of recurrent state over all devices.
     checkpoint: u64,
     /// What the prompt cache keeps whatever the machine has: a checkpoint
-    /// place, and with a store on SSD the pages that state passes through.
+    /// place as the devices lock it ([`ares_runtime::PrefixCache::floor_bytes`]), and with
+    /// a store on SSD the pages that state passes through.
     pub floor: u64,
     /// Ordinary memory for checkpoints in transit to the store on SSD and
     /// back, at their most.
@@ -89,7 +90,8 @@ impl Budget {
         rest: Rest,
     ) -> Result<Self, LoadError> {
         let required = required_ram(model, parallel);
-        let checkpoint = model.prefix_cache().map_or(0, |cache| cache.bytes());
+        let cache = model.prefix_cache();
+        let checkpoint = cache.as_ref().map_or(0, |cache| cache.bytes());
         // The prompt cache on SSD moves state through RAM on its way to the
         // drive and back: with a directory for it, a few pages join the
         // checkpoint place in the floor. And it copies checkpoints out of
@@ -103,7 +105,10 @@ impl Budget {
             .map(|dir| SsdConfig::new(dir, options.cache_size.unwrap_or(plan::DEFAULT_CACHE_SIZE)));
         let durable = ssd.as_ref().and_then(|_| model.durable(CELLS_PER_PAGE));
         let transit = durable.as_ref().map_or(0, SsdConfig::transit_ram);
-        let floor = checkpoint + durable.as_ref().map_or(0, SsdConfig::floor_pages);
+        // The one place the cache keeps whatever the machine has, as the
+        // devices lock it: a chunk of places where places share one (#78).
+        let place = cache.as_ref().map_or(0, |cache| cache.floor_bytes());
+        let floor = place + durable.as_ref().map_or(0, SsdConfig::floor_pages);
         let mut budget = Self {
             ram: 0,
             why: String::new(),
@@ -231,14 +236,15 @@ impl Budget {
                     (0, _) => String::new(),
                     (_, true) => format!(
                         ", down to {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, a checkpoint place and pages, which are kept \
-                         whatever the machine has; only what leaves RAM is written there, and \
+                         store on SSD and back, a checkpoint place as the devices lock it and \
+                         pages, which are kept whatever the machine has; only what leaves RAM is written there, and \
                          what is worth keeping when the model is unloaded",
                         Bytes(self.floor)
                     ),
                     (_, false) => format!(
-                        ", down to {}, one checkpoint place, which is kept whatever the machine \
-                         has",
+                        ", down to {}, one checkpoint place as the devices lock it (the chunk \
+                         of places it shares where places are small), which is kept whatever \
+                         the machine has",
                         Bytes(self.floor)
                     ),
                 }
@@ -259,13 +265,14 @@ impl Budget {
                     (0, _) => String::new(),
                     (bytes, true) => format!(
                         ", and {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, a checkpoint place and pages, which the cache \
-                         keeps whatever the tier holds",
+                         store on SSD and back, a checkpoint place as the devices lock it and \
+                         pages, which the cache keeps whatever the tier holds",
                         Bytes(bytes)
                     ),
                     (bytes, false) => format!(
-                        ", and {} for one checkpoint place, which the cache keeps whatever the \
-                         tier holds",
+                        ", and {} for one checkpoint place as the devices lock it (the chunk \
+                         of places it shares where places are small), which the cache keeps \
+                         whatever the tier holds",
                         Bytes(bytes)
                     ),
                 },

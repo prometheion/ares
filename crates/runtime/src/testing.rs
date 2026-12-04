@@ -145,7 +145,7 @@ const HOST_PLACES: u32 = 1 << 16;
 /// The places in one chunk of them after the first, which holds place 0
 /// alone: more than one, so that a chunk holds places the conductor calls
 /// unused beside places it uses, as a device part's chunks do.
-const HOST_PLACES_PER_CHUNK: u32 = 4;
+pub(crate) const HOST_PLACES_PER_CHUNK: u32 = 4;
 
 /// An executor that computes picks on the host.
 pub struct HostExecutor {

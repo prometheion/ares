@@ -432,7 +432,8 @@ impl SyntheticModel {
         Ok(Self { config: Arc::new(config), seen: Arc::default(), measured: Default::default() })
     }
 
-    /// How often [`Model::measured`] was called.
+    /// How often a measurement of the price of a step ended
+    /// ([`Model::measuring`] with `false`).
     pub fn measured_calls(&self) -> u32 {
         self.measured.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -548,8 +549,10 @@ impl SyntheticModel {
 }
 
 impl Model for SyntheticModel {
-    fn measured(&self) {
-        self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn measuring(&self, on: bool) {
+        if !on {
+            self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn card(&self) -> ModelCard {
@@ -697,6 +700,8 @@ impl Model for SyntheticModel {
         self.config.prefix_cache.map(|bytes| PrefixCache {
             checkpoint_bytes: vec![bytes; self.config.devices],
             tails_per_slot: None,
+            // As the host executor locks its places.
+            chunk_bytes: bytes * u64::from(crate::testing::HOST_PLACES_PER_CHUNK),
         })
     }
 

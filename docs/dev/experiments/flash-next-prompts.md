@@ -340,3 +340,33 @@ every miss it can and as the costs say, six fresh engines each, in every placeme
 1943 experts on the CPU per placement and mode). The debug code of this search (the reads, the checks, the forced split, the reference's
 injected int8 rows and turned decisions) is not in the tree; `fix/lent-cpu-share`'s notes say
 where it was kept.
+
+## Two prompts at once on one card (2026-12-04, #165)
+
+Flash-Next IQ2_XS on the RTX 4070 alone (`--devices 0 --ram 8G --parallel 2 --context 32768
+--drafters none`; 5088 expert slots in VRAM, 21.8 % of the experts, about 4800 in RAM), the base
+`794cd762` against `1d31caaf` (a long prompt waits for a paused pass; the binary measured was built before a rebase that changed no code of it), A B A B, each session
+started fresh from the usage profile, `/v1/completions` with `max_tokens` 8 and distinct slices of
+Rust and Markdown of about 3800 tokens (nothing from the cache). Load at the start 2.4, 13.4, 15.3
+and 8.1 (other agents' work beside, under the quiet lock held exclusively). The prompt eval time of
+each request, in seconds:
+
+| | before, 1 | after, 1 | before, 2 | after, 2 |
+| --- | --- | --- | --- | --- |
+| One alone (3614 tokens) | 19.0 | 18.6 | 34.3 | 17.8 |
+| Two, the second 1.5 s after the first (3756 and 3880 tokens) | 583.4, 566.1 | 17.5, 34.3 | 278.2, 259.9 | 17.2, 34.8 |
+| Two sent at the same instant (3976 and 3705 tokens) | 19.0, 74.0 | 17.8, 35.4 | 205.1, 222.1 | 17.5, 34.5 |
+
+Before, the prompt that came while the first's pass ran was read in pieces of 64 rows (the price of
+a step halves the piece from the own 256 rows until it fits 500 ms) beside the first's paused pass,
+6 to 19 tokens a second, and the first waited for it whenever its pass held its last row (it was
+then taken for a generating sequence). After, the first's pass goes on and the second is read in a
+pass of its own after it: the first's time is that of a prompt alone, the second's that of two.
+The two of the last row were sent at the same instant (no gap, `pair(3, 4, 0.0, ...)` in the
+client), so either can be read first: the 3976-token prompt, listed first, was read first in each
+session after the fix.
+
+Chat requests take the same path (the review's check, `/v1/chat/completions`, one user message of
+about 3800 tokens each, the second sent 1.5 s after the first, the same model and options, one
+session each under the shared quiet lock, load 2.4 and 14.0 at the start): before, 287.0 s and
+249.9 s of prompt eval; after, 24.8 s and 41.5 s.

@@ -71,6 +71,8 @@ pub(super) struct Qwen4ExpDevice {
     pub(super) paused: bool,
     /// The step being run only drafts.
     pub(super) only_drafts: bool,
+    /// The record being run has no rows: the commit and the copies alone.
+    pub(super) copies_only: bool,
     /// The checkpoints of the prefix cache on this device.
     pub(super) resume: Resume,
 }
@@ -114,6 +116,7 @@ impl Qwen4ExpDevice {
             pass_run: None,
             paused: false,
             only_drafts: false,
+            copies_only: false,
             drives_ngram: part.ngram_layer().is_some(),
             routing,
             part,
@@ -163,8 +166,9 @@ impl Qwen4ExpDevice {
         let record = &step.record;
         let stream = step.stream;
         let rows = record.rows();
+        self.copies_only = rows == 0;
         if rows == 0 {
-            return Err(invalid("a step without rows"));
+            return self.enqueue_copies_alone(step);
         }
         self.inputs.read(record, self.ids, self.n_vocab)?;
         // The rows' rotary positions where they are not their cells (a
@@ -429,9 +433,65 @@ impl Qwen4ExpDevice {
         }))
     }
 
+    /// A record without rows (the saves that wait for a record when the engine
+    /// ends, #81): the commit of the step before, the MTP block's following of
+    /// it, the pages freed, the tables and the copies of the prefix cache, in
+    /// the order of a step, and nothing of the model. It is no step of the
+    /// store.
+    fn enqueue_copies_alone(
+        &mut self,
+        step: &StepContext<'_>,
+    ) -> Result<Option<Logits>, ModelError> {
+        let (record, stream) = (&step.record, step.stream);
+        self.paused = false;
+        if self.part.has_deferred() {
+            self.accepted.clear();
+            for &(slot, row0) in &self.windows {
+                let accepted = step::accepted(record, slot, row0)
+                    .ok_or_else(|| invalid(format!("no outcome for the window of slot {slot}")))?;
+                self.accepted.push(accepted);
+            }
+            self.part.enqueue_commit(stream, &self.accepted)?;
+            if self.drives_ngram {
+                self.flow.lock_ngram().settle(&self.accepted)?;
+            }
+        }
+        self.windows.clear();
+        if let (Some(block), Some(residual)) = (&mut self.mtp, self.residual.take()) {
+            let outcome = |slot: u32, row0: u32| step::accepted(record, slot, row0);
+            block.follow(stream, &outcome, residual)?;
+        }
+        let freed: Vec<u32> = (0..record.freed()).map(|i| record.freed_page(i)).collect();
+        self.part.release_pages(freed.iter().copied());
+        if let Some(block) = &mut self.mtp {
+            block.release_pages(&freed);
+        }
+        for (slot, first, entries) in step::table_updates(record) {
+            if self.part.has_attention() {
+                let entries = entries.clone().map(|k| record.entry(k));
+                self.part.update_table(stream, slot, first, entries)?;
+            }
+            if let Some(block) = &mut self.mtp {
+                block.update_table(stream, slot, first, entries.map(|k| record.entry(k)))?;
+            }
+        }
+        self.resume.copies(
+            stream,
+            step.pages,
+            record,
+            &mut self.part,
+            self.mtp.as_mut(),
+            &self.flow,
+        )?;
+        Ok(None)
+    }
+
     fn wait_step(&mut self, end: &Event) -> Result<(), ModelError> {
         let flow = &self.flow;
         flow.wait_for(end, "a device ran the step")?;
+        if self.copies_only {
+            return Ok(());
+        }
         // Every route record of this part is with the store.
         flow.follow(self.index)?;
         // The MTP block's chains of a step that only drafts made their drafts
@@ -545,7 +605,7 @@ impl DeviceModel for Qwen4ExpDevice {
         // file held; every part reports what the store knows when it has
         // ended, and the last to end knows all of it. A step that only
         // drafted has no rows.
-        if self.only_drafts {
+        if self.only_drafts || self.copies_only {
             return;
         }
         let left = self.flow.lock_feed().store.rows_left();

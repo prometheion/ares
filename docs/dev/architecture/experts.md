@@ -34,13 +34,15 @@ model, as Strata's `expert_profile_save` and Run My AI's table of usage do
   minute while steps run (a thread of the model, `ares-expert-usage`, compares the
   store's count of steps with the one of the last write); and when the model is
   dropped, at an unload and at a clean stop.
-- *The measurement* (`Model::measured`, when the runtime has measured the price of a
-  step, with a profile or without): the heat is forgotten, so that the steps of the
-  measurement, which route token 0 a thousand times, enter neither the profile nor
-  what the tiers fill from.
+- *The measurement* (`Model::measuring`, while the runtime measures the price of a
+  step): the heat learns nothing from its steps and does not age with them
+  (`ExpertStore::learn`), so that the steps of the measurement, which route token 0
+  a thousand times, enter neither the profile nor what the tiers fill from. The
+  server measures after the fill below (#70; until 2026-12-03 before it, on cold
+  tiers, and the heat they left was forgotten).
 - *The start* (`Qwen4Exp::serving`, which the server calls where it read the
-  warm-up text, after the runtime measured the price of a step): the heat becomes
-  the profile's, and the tiers are filled from it
+  warm-up text, after the runtime's first steps and before it measures the price of
+  a step): the heat becomes the profile's, and the tiers are filled from it
   (`ExpertStore::plan_fill`, `advance_fill`). For every layer VRAM is made to hold
   the hottest experts: every free slot is filled, and a member gives way to an expert
   hotter than itself (the measurement's steps leave their experts in the slots, and
@@ -115,6 +117,14 @@ beside the CPU where that is sooner:
   local cards (2026-11-29, [`kernel-profile.md`](../experiments/kernel-profile.md), "Lever 6").
 - *At the start and while nothing runs* the fill makes VRAM the hottest of every layer
   without that margin (see the usage profile above): no step waits then.
+- *Slots between layers* (`ExpertStore::rebalance`, `Tier::move_slot`): the slots of a pool
+  pass from layer to layer by the heat, and the number a layer gave its slot up by has no
+  memory behind it until it takes one again. With every miss uploaded (`Serve::Stream`) a
+  layer keeps free slots between steps (`refill_reserve`): it frees its coldest members and
+  takes exactly those slots again (`Tier::retake`). Until 2026-12-03 it took the lowest
+  numbers given up, among them one with no memory, and the next upload into it went to slot
+  `u32::MAX` of the pool: a fault in the driver's copy as soon as a second text moved slots
+  between layers (seen with `Session` running texts one after the other, #73).
 
 **Where the CPU workers run** (`expert_store/cpu/pool.rs`, `Placement::for_machine`). The
 store's CPU workers are bound one to a core: to the first thread of every performance core but

@@ -60,30 +60,32 @@ fn a_text_resumes_from_ssd_in_another_engine_with_the_same_tokens() {
     e.consistent();
     // The engine ends: 220 cells are 13 full pages, and the checkpoints at
     // the page boundaries of the prompt that lie deep enough go along, with
-    // the tail of the prompt's anchor (192 to 199) and the state at its end.
-    // The request's end waits for a save with a record that does not come:
-    // it is not written.
+    // the tail of the prompt's anchor (192 to 199) and the state at its end,
+    // and the tail of the request's end (208 to 218) with its state: its save
+    // waited for the next record, which the engine runs alone as it ends
+    // (#81; before, the end state was not written).
     drop(e);
     let s = stored(&model, &dir.0);
-    assert_eq!(s.store_pages, 14, "{s:?}");
+    assert_eq!(s.store_pages, 15, "{s:?}");
     assert!(s.store_states >= 4, "{s:?}");
 
     // Another engine, whose devices hold nothing: the second turn of the
     // conversation finds the first on SSD.
     let second = format!("{first}{}{}", a.run.text, text_of(2, 40));
     let e = engine(&model, config(256, 8, Some(store(&dir.0))));
-    assert_eq!(e.snapshot().counters.ssd.store_pages, 14);
+    assert_eq!(e.snapshot().counters.ssd.store_pages, 15);
     let b = e.ask(&second, 20);
     assert_eq!(b.run.text, fresh(&second, 20));
     let s = e.snapshot();
-    // The run ends at the deepest checkpoint, the anchor's at 199: the pages
-    // before it and its tail come back, the state is restored; nothing is
-    // replayed, and the rest is computed.
-    assert_eq!(b.report.cached_tokens, 199, "{:?}", b.report);
+    // The run ends at the deepest checkpoint, the request's end at 219: the
+    // pages before it and its tail come back, the state is restored; nothing
+    // is replayed, and the rest is computed (#81: before, the run ended at the
+    // anchor's at 199, and the reply's rows were computed again).
+    assert_eq!(b.report.cached_tokens, 219, "{:?}", b.report);
     assert_eq!(b.report.replayed_rows, 0, "{:?}", b.report);
     assert_eq!(b.report.computed_rows + b.report.cached_tokens, b.report.prompt_tokens);
     let read = u64::from(b.report.cached_tokens).div_ceil(u64::from(PAGE));
-    assert_eq!(read, s.counters.ssd.pages_read, "12 pages and the tail: {s}");
+    assert_eq!(read, s.counters.ssd.pages_read, "13 pages and the tail: {s}");
     assert_eq!((s.counters.ssd.states_read, s.counters.checkpoints_restored), (1, 1), "{s}");
     assert_eq!(s.counters.ssd.imports, 1);
     e.consistent();
@@ -133,6 +135,43 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
 }
 
 #[test]
+fn only_an_engine_with_a_drive_runs_the_end_states_record_as_it_ends() {
+    // The rows and the state copies of every record the devices run.
+    let watched = || {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let adjust = move |host: HostExecutor| {
+            host.with_observer(move |record| {
+                log.lock().unwrap().push((record.rows(), record.state_copies()));
+            })
+        };
+        (seen, adjust)
+    };
+    let model = model(1, |_| {});
+    let text = text_of(5, 200);
+    // With a drive, the save of the request's end state waits for a record
+    // that never comes, and the engine runs one of its copies alone as it ends
+    // (#81).
+    let dir = TempDir::new("alone");
+    let (seen, adjust) = watched();
+    let e = engine_with(&model, config(256, 8, Some(store(&dir.0))), adjust);
+    e.ask(&text, 20);
+    drop(e);
+    let last = *seen.lock().unwrap().last().unwrap();
+    assert!(last.0 == 0 && last.1 > 0, "rows and state copies of the last record: {last:?}");
+    // Without one the drain writes nothing, and the end state stays in a
+    // place that goes with the engine: no record runs for it, so a stop (an
+    // unload, a swap of models) costs no round trip more.
+    let (seen, adjust) = watched();
+    let e = engine_with(&model, config(256, 8, None), adjust);
+    e.ask(&text, 20);
+    let before = seen.lock().unwrap().len();
+    drop(e);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), before, "records after the last request: {:?}", &seen[before..]);
+}
+
+#[test]
 fn a_short_text_is_not_written() {
     let dir = TempDir::new("short");
     let model = model(1, |_| {});
@@ -150,7 +189,11 @@ fn a_short_text_is_not_written() {
     e.consistent();
     drop(e);
     let pages = stored(&model, &dir.0).store_pages;
-    assert_eq!(pages, 7, "110 cells are 6 full pages, and the prompt's anchor (96 to 99) a tail");
+    assert_eq!(
+        pages, 8,
+        "110 cells are 6 full pages, and the prompt's anchor (96 to 99) and the request's end \
+         (96 to 108) tails"
+    );
 }
 
 #[test]
@@ -518,7 +561,7 @@ fn pages_that_settle_late_are_written_in_the_form_they_have() {
     let a = e.ask(&first, 20);
     drop(e);
     let pages = stored(&model, &dir.0).store_pages;
-    assert_eq!(pages, 14, "the end writes them all, and the tail of the anchor");
+    assert_eq!(pages, 15, "the end writes them all, the tail of the anchor and the request's end");
     let second = format!("{first}{}{}", a.run.text, text_of(61, 40));
     let e = engine(&model, config(256, 8, Some(store(&dir.0))));
     let b = e.ask(&second, 20);
@@ -587,7 +630,7 @@ fn requests_that_share_a_run_from_ssd_wait_for_it_together() {
     }
     let s = e.snapshot();
     assert_eq!(s.counters.ssd.imports, 1, "one run serves all four: {s}");
-    // 37 pages and the tail of the prompt's anchor (592 to 599).
-    assert_eq!(s.counters.ssd.pages_read, 38, "{s}");
+    // 38 pages and the tail of the request's end (608).
+    assert_eq!(s.counters.ssd.pages_read, 39, "{s}");
     e.consistent();
 }

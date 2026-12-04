@@ -10,9 +10,10 @@
 //!   and which shape fills the card's multiprocessors better depends on how many it has and
 //!   how many blocks it holds at once; with many rows the first shape is never slower.
 //! - Down of the types of blocks of 32 values in the UD files (Q5_1, Q8_0) has the template's
-//!   kernel and the kernel in rows (a warp takes 4 output rows whole), which sum in another
-//!   order: one of them runs for every number of rows, so that a row has the same bits alone
-//!   and in a batch.
+//!   kernel and the kernel in rows (a warp takes 4 output rows whole), which give the same
+//!   bits (#147: until 2026-12-03 they summed in another order, one of them ran for every
+//!   number of rows, and two loads of a file on the RTX 4060 Ti chose differently from a 4-row
+//!   time that came out 510 or 521 us, so the replies of two loads differed).
 //!
 //! The probe times each on the model's own experts ([`ExpertSample`]: how fast IQ2_S decodes
 //! depends on which rows of its codebook the weights name, and random bytes measured the second
@@ -26,10 +27,16 @@
 //! alone, a burst's down kernels find much of the step's down matrices in the L2 cache, which a
 //! model's gate and up read over in between: the kernel in rows then measured 3 to 10 % faster
 //! at 8 rows than in a layer, on the RTX 4070 and the RTX 4060 Ti), and the kernel in rows is
-//! taken only when the layer is faster with it over all numbers of rows and slower at none, not
-//! even within the probe's noise: its gains at 1 to 4 rows do not buy a loss at 8 (on the RTX
-//! 4060 Ti the bench measured it 0.4 to 0.6 % slower at 8 rows of the UD files' types, where the
-//! probe of down alone had it 2 to 4 % faster).
+//! taken for a number of rows where the layer is faster with it by the margin. These speeds
+//! are of the kernel in rows before #147, which summed in another order: on the RTX 4060 Ti
+//! the bench measured it 2 to 5 % faster at 1 and 2 rows of the UD files' types and 0.4 to
+//! 0.6 % slower at 8. The kernel of now keeps a partial sum per expert of a group (`R * NB`
+//! more registers a lane) and is not measured there yet; the probe takes it only where it
+//! measures it faster. The probe times both down kernels at every number of rows (before, it
+//! stopped at the first number of rows where the kernel in rows was slower).
+//!
+//! Every choice is a matter of speed only: the kernels of a choice give the bits the first
+//! kernels give, so two loads that measure differently still give the same replies.
 
 use std::sync::Mutex;
 
@@ -86,7 +93,9 @@ impl ExpertKernels {
     /// slots of the shape as a step of 8 rows picks experts (66 for a top 10; more on a card
     /// whose L2 cache holds a third of them) and a few MiB beside them, freed on return: 100
     /// MiB for Flash-Next's IQ2_XS file, 200 to 290 MiB for its UD files; fewer slots when that
-    /// much is not free. It takes 20 to 100 ms.
+    /// much is not free. It took 140 to 240 ms a shape of the UD files' types on the local
+    /// cards (random bytes, 2026-12-04), up to 75 ms more than before #147, when it stopped
+    /// timing down in rows at the first number of rows where that was slower.
     pub fn measure(
         &self,
         shape: &ExpertShape,
@@ -121,14 +130,9 @@ impl ExpertKernels {
             for (rows, us) in gate_up_us.iter().enumerate().take(SHAPED_ROWS) {
                 choice.gate_up_w4[rows] = shaped && us[1] < us[0] * AS_FAST_WITHIN;
             }
-            // One down kernel for every number of rows: the kernel in rows when it is faster by
-            // the margin over all of them and slower at none (the probe stops timing it at the
-            // first number of rows where it is slower, which leaves the others at 0).
-            let measured = down_us.iter().all(|us| us[0] > 0.0 && us[1] > 0.0);
-            let relative = down_us.map(|us| us[1] / us[0]);
-            let mean = relative.iter().sum::<f32>() / relative.len() as f32;
-            choice.down_rows =
-                in_rows && measured && mean < AS_FAST_WITHIN && relative.iter().all(|r| *r <= 1.0);
+            for (rows, us) in down_us.iter().enumerate() {
+                choice.down_rows[rows] = in_rows && us[1] > 0.0 && us[1] < us[0] * AS_FAST_WITHIN;
+            }
         }
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((ordinal, *shape, choice));
         self.keep_choice(shape, choice);
@@ -253,9 +257,6 @@ impl ExpertKernels {
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
         let mut gate_up_us = [[0.0f32; 2]; 4];
         let mut down_us = [[0.0f32; 2]; 4];
-        // From the most rows down: the kernel in rows is out at the first number of rows where
-        // the layer is slower with it, and the others need not time it.
-        let mut rows_out = !in_rows;
         for (index, &n_rows) in EXPERT_ROWS.iter().enumerate().rev() {
             // Each layer of a burst starts after the experts of the layer before
             // ([`probe_record`]), so that it reads none of them from the L2 cache.
@@ -309,8 +310,8 @@ impl ExpertKernels {
                     }
                 }
                 // The whole layer, gate and up in the first shape (module docs).
-                for other in [false, true].into_iter().filter(|_| !rows_out) {
-                    let choice = ExpertChoice { down_rows: other, ..ExpertChoice::DEFAULT };
+                for other in [false, true].into_iter().filter(|_| in_rows) {
+                    let choice = ExpertChoice { down_rows: [other; 4], ..ExpertChoice::DEFAULT };
                     let us = time(&choice, Launch::Both)?;
                     if round > 0 {
                         down_best[usize::from(other)] = down_best[usize::from(other)].min(us);
@@ -320,7 +321,6 @@ impl ExpertKernels {
             let finite = |us: f32| if us.is_finite() { us } else { 0.0 };
             gate_up_us[index] = gate_best.map(finite);
             down_us[index] = down_best.map(finite);
-            rows_out |= down_best[1] > down_best[0];
         }
         Ok((gate_up_us, down_us))
     }

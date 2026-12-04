@@ -201,9 +201,13 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     let config =
         RuntimeConfig { cache_ram: 8 * checkpoint + FLOOR, ..config(32, 0, Some(store(&dir.0))) };
     let e = engine_with(&model, config, move |host| host.with_ram(books));
-    let (one, two, three) = (text_of(30, 300), text_of(31, 300), text_of(33, 300));
+    // Five texts: what leaves the devices is more than the floor holds (one
+    // place as the books lock it, four checkpoints in the host executor's
+    // chunks, and the pages).
+    let one = text_of(30, 300);
+    let others: Vec<String> = [31, 33, 34, 35].into_iter().map(|seed| text_of(seed, 300)).collect();
     let a = e.ask(&one, 10);
-    for text in [&two, &three] {
+    for text in &others {
         assert_eq!(e.ask(text, 10).run.text, fresh(text, 10));
     }
     let s = e.written();
@@ -377,4 +381,73 @@ fn pages_in_ram_never_leave_a_checkpoint_without_memory_the_limit_can_lock() {
     let s = e.written();
     assert!(s.counters.checkpoints_saved > 0, "{s}");
     assert_eq!(s.counters.ram.pages_dropped, 0, "{s}");
+}
+
+#[test]
+fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
+    let dir = TempDir::new("chunk");
+    // Checkpoints of 32 pages each, in chunks of four places after the first
+    // (place 0 alone), as a device part locks places under half a chunk. The
+    // limit holds the floor (one place as the books lock it: a chunk of four),
+    // five places and 48 pages.
+    let mut config = SyntheticConfig::small(Split::Single, 1);
+    config.context_length = 2048;
+    config.prefix_cache = Some(32 * PAGE_BYTES);
+    config.durable = Some(1);
+    let model = Arc::new(SyntheticModel::new(config).unwrap());
+    let memory = TestMachine::new(PLENTY);
+    let budget = RuntimeConfig {
+        cache_ram: 64 * 32 * PAGE_BYTES + 256 * PAGE_BYTES,
+        ..self::config(32, 0, Some(store(&dir.0)))
+    };
+    let place = 32 * PAGE_BYTES;
+    let floor = 4 * place;
+    let limit = floor + FLOOR + 5 * place + 48 * PAGE_BYTES;
+    let (e, ram) = following(&model, budget, memory.machine(), limit);
+    let ask = |i: u64| {
+        let text = text_of(130 + i, 300);
+        let answer = e.ask(&text, 10);
+        assert_eq!(answer.run.text, fresh(&text, 10), "text {i}");
+        e.consistent();
+        assert!(ram.used() <= limit, "{} of {limit}", ram.used());
+    };
+    // The places' chunks are locked as the checkpoints come, and stay booked
+    // while the prompt cache is within its allowance.
+    ask(0);
+    ask(1);
+    assert!(ram.checkpoints() > floor, "place 0 and chunks of four: {}", ram.checkpoints());
+
+    // The machine runs short: the cache gives its checkpoints and pages up
+    // down to its floor, one place as the books count it (#78: the cache
+    // counted places and the books chunks, and a chunk of four stayed locked
+    // for the one place of the floor, above the allowance), and the chunks in
+    // which no place is in use go back as the conductor gives them up.
+    memory.has(0);
+    let deadline = std::time::Instant::now() + LIMIT;
+    while ram.checkpoints() > floor {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the places kept {} of the floor's {floor}",
+            ram.checkpoints()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // While memory is short, checkpoints keep to the floor.
+    ask(2);
+    assert!(ram.checkpoints() <= floor, "{} with a floor of {floor}", ram.checkpoints());
+    // Memory is free again, and once it has been for a while the allowance
+    // comes back.
+    for _ in 0..400 {
+        memory.has(PLENTY);
+        if ram.cache_allowance() > floor + FLOOR {
+            break;
+        }
+    }
+    assert!(ram.cache_allowance() > floor + FLOOR, "{}", ram.cache_allowance());
+
+    // With the memory back, the checkpoints take their chunks again.
+    for i in 3..8 {
+        ask(i);
+    }
+    assert!(ram.checkpoints() > floor, "{}", ram.checkpoints());
 }

@@ -197,6 +197,23 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   `ExpertStore::lend_pieces`, `StoreStats::scratch_loans`.) The first part to begin a wide step lends on every device, waits
   until nothing touches the slots of the device (no read, upload or adoption on its way) and
   the moves and copies down have run, and only then does the step begin for the store.
+- *Steps beside a loan.* A step that runs while the slots are lent (a generating sequence's
+  rounds between the pieces of a pass, or the first step after a wide one) finds a layer with
+  a row's picks in VRAM, below the floor its RAM slots were planned beside (`Floors`: the two
+  together hold a step's picks). Its misses go up where a slot the step did not pick is free,
+  and the CPU computes all the others, whatever RAM holds: an expert the CPU computes keeps its
+  RAM slot only until its job has run (`poll_cpu`), so the experts still to be read take the
+  slots of those done, one after the other if they must. Until 2026-12-03 the CPU claimed no
+  more than the RAM slots kept at once and the rest waited for an upload into VRAM that had no
+  slot for them, and the step stood still (#71; seen 2026-11-23, "the store waits for 7 to 9
+  experts"; test `a_step_beside_a_loan_that_holds_every_slot_it_can_give_ends`). A store
+  without the CPU half (`Serve::Stream`) keeps a step's picks in VRAM beside a loan
+  (`ExpertStore::scratch_floor`; test
+  `a_streaming_step_of_many_rows_beside_a_loan_of_all_it_can_give_ends`), so it lends
+  `(max_rows - 1) * top_k` slots per layer fewer than a store with the CPU half. The width
+  of a prompt's step (`batch_rows`, `qwen4exp/device/runtime/plan.rs`) still counts a row's
+  picks as the floor in every mode: under `Serve::Stream` (a measurement mode, not the
+  server's) it plans with more lendable VRAM than the store gives.
 - *The way back.* The slots go back, empty, at the end of the first step that does not run
   on them: that step's start still reads what the last wide step left there (the MTP block
   follows the rows of the step before from the part's residual). When the engine idles
@@ -314,15 +331,34 @@ buffer for them (#72: they crossed there, and the MTP block followed a mix); the
   request and cancellation; the record says what the conductor had seen), or when the record's
   time for the step has passed (`RecordView::pause_after`). Nothing of a paused step is
   committed. The conductor keeps its part, plans the other sequences without it, and writes its
-  rows again when it is its turn: alone when nothing else runs (no time bound), else as a piece
-  of prompt in the share's turns, after the other prompts' pieces, for about `piece_ms` (500
-  ms). While nothing generates it goes on, without a time bound, whenever it is the prompt the
-  planner reads first (by priority, then a starved one, then the fewest rows left), and the
-  other prompts wait for it; a shorter one that arrives is read in pieces of the own rows
-  meanwhile, since no other wide step runs while one is paused (the model keeps one paused
-  pass and its loan). Several prompts that wait while nothing generates are read so one at a
-  time: the planner's first alone, as wide as a prompt read alone, pausing only when a
-  request arrives. The model goes on where it stopped; its sequence never gives way, neither to a shortage
+  rows again when it is its turn: alone when nothing else runs (no time bound), else in the
+  share's turns for prompts, for about `piece_ms` (500 ms) beside generation and without a
+  time bound while nothing generates. In such a turn another prompt goes first only when it is
+  the one the planner reads first (by priority, then a starved one, then the fewest rows left)
+  and a piece of the own rows reads it whole (a short request is answered between the pieces of
+  the pass), or when it has a better priority than the paused one (it is then read in pieces);
+  every other prompt waits for the paused pass and is then read in a pass of its own
+  (`Conductor::step`, `first_prompt`). The paused prompt counts with the rows of its step and
+  those after it: a pass that holds a prompt's last row leaves its sequence with every cell,
+  and until 2026-12-04 `first_prompt` took it for one that generates and left it out, so that
+  a prompt that came beside it while nothing generated was the first and was read in pieces. No other wide step runs while one is paused (the model
+  keeps one paused pass and its loan), and a piece of a long prompt brings about as many
+  experts as its pass brings for all its rows, on the few slots the loan leaves: until
+  2026-12-04 a long prompt that came while another's pass was paused was read in pieces of the
+  own rows, and two prompts of 8000 rows read at once ran at 37 tokens a second each on an RTX
+  4080 with most experts of Flash-Next off the card, against 700 to 1300 alone (#165;
+  `tests/cache/prefix.rs`
+  `a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`,
+  `a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass`). The same holds
+  where no pass is paused: when the prompt the planner reads first is one a piece reads whole,
+  the step for prompts leaves the longer ones out, and they wait (counting the steps they wait,
+  so that a starved one comes first) for a pass. Several prompts that wait while nothing
+  generates are read so one at a time: the planner's first alone, as wide as a prompt read
+  alone, pausing only when a request arrives; the next after it, in a pass beside the first's
+  generation. One pass of two prompts together would bring fewer experts still (the union of
+  their picks, not the sum), but a pass holds the rows of one sequence: counted on the expert
+  rig (`tests/prompt_reads.rs`), two prompts in turn bring at most twice what one pass of both
+  would, and their pieces many times that. The model goes on where it stopped; its sequence never gives way, neither to a shortage
   of pages nor to a request of a better priority (`Claims::keep`: its state is neither before
   nor after its rows), and when it is cancelled nothing of it is kept and the next record gives
   the step up (`RecordView::gives_up_paused`). Each part gives up the loan of the pass it kept,

@@ -161,13 +161,11 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.worth_stale[layer] = true;
     }
 
-    /// Forgets the heat of every layer: the steps so far routed no text (the
-    /// ones that measured what a step costs).
-    pub fn forget_heat(&mut self) {
-        for layer in 0..self.heat.n_layers() {
-            self.heat.layer_mut(layer).fill(0.0);
-            self.worth_stale[layer] = true;
-        }
+    /// Whether the steps from now on teach the heat (`true`, as at the
+    /// start): steps that route no text (the ones that measure what a step
+    /// costs) leave it as it is, and it does not age with them.
+    pub fn learn(&mut self, on: bool) {
+        self.learning = on;
     }
 
     /// The slots of `layer` that stay free in VRAM for the misses of a step,

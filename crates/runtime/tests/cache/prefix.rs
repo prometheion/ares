@@ -1259,10 +1259,10 @@ fn a_long_prompt_beside_generation_is_read_in_wide_steps_that_pause() {
 /// prompt layer by layer (2026-11-25: the planner put two prompts into one step as wide as
 /// a prompt read alone, which such a model refuses, and the engine failed): the prompt the
 /// planner reads first is read alone in wide steps and the other after it, and a long
-/// prompt that comes while another's wide step is paused is read in pieces of the own rows
-/// until that step is done. No step wider than the own rows holds two prompts or runs
-/// beside a paused one (the executor notes both), and every request answers as it does
-/// alone.
+/// prompt that comes while another's wide step is paused waits for that step to be done
+/// (`a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`).
+/// No step wider than the own rows holds two prompts or runs beside a paused one (the
+/// executor notes both), and every request answers as it does alone.
 #[test]
 fn long_prompts_that_come_together_are_read_one_at_a_time() {
     let mut rng = Rng(15);
@@ -1301,6 +1301,153 @@ fn long_prompts_that_come_together_are_read_one_at_a_time() {
     let fourth = fourth.finish();
     assert_eq!(third.text, fresh_run(shape, &c, 20).text);
     assert_eq!(fourth.text, fresh_run(shape, &d, 20).text);
+    e.consistent();
+}
+
+/// The rows of the prompt in slot `slot` that the steps in `steps` read in pieces: segments
+/// of that slot of more than one row and at most `own` (a generating sequence's rounds have
+/// one row here, `window_rows` being 1).
+fn pieces_of(steps: &[Vec<(u32, u32)>], slot: u32, own: u32) -> Vec<u32> {
+    let segments = steps.iter().flatten();
+    segments.filter(|s| s.0 == slot && s.1 > 1 && s.1 <= own).map(|s| s.1).collect()
+}
+
+/// An engine on a model that reads a prompt wider than its 16 own rows layer by layer, in
+/// steps that pause after every fortieth of their rows (a step takes 80 ms or more, so a
+/// request sent while the first is held comes while it is paused, however busy the machine
+/// is), whose steps an observer notes (per step, the slot and rows of each segment) and whose
+/// first wide step is held behind a gate until the test opens it. `cache` is the model's
+/// prefix cache, as for [`model`].
+fn paused_pass_engine(
+    shape: Shape,
+    cache: Option<u64>,
+    seen: &Arc<Mutex<Steps>>,
+    gate: &Gate,
+) -> Rig {
+    let model = model(cache, shape);
+    let observed = seen.clone();
+    let closer = gate.clone();
+    engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 40)
+            .with_delay(Duration::from_millis(2))
+            .with_gate(gate.clone())
+            .with_observer(move |view| {
+                let segments: Vec<(u32, u32)> = (0..view.segments())
+                    .map(|i| view.segment(i))
+                    .map(|s| (s.slot, s.n_rows))
+                    .collect();
+                let mut steps = observed.lock().unwrap();
+                if !steps.iter().flatten().any(|s| s.1 > 16) && segments.iter().any(|s| s.1 > 16) {
+                    closer.close();
+                }
+                steps.push(segments);
+            })
+    })
+}
+
+/// #165: a long prompt that comes while nothing generates and another prompt's pass (a
+/// step read layer by layer) is paused waits for that pass, then is read in a pass of its
+/// own; it is not read in pieces of the own rows beside the paused pass, each of which
+/// brings about as many experts as a pass brings for all its rows (on Flash-Next with most
+/// experts off the card two prompts of 8000 rows ran at 37 tokens a second each so, against
+/// 1000 alone). Without a prefix cache the paused pass holds the prompt's last row too, so
+/// its sequence has every cell, and the conductor took it for one that generates and read
+/// the other prompt first. Both answer as they do alone.
+#[test]
+fn a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own() {
+    for cache in [Some(CHECKPOINT), None] {
+        let mut rng = Rng(17);
+        // The second is shorter: the planner reads it first.
+        let (long, second) = (rng.prompt(240), rng.prompt(200));
+        let shape: Shape = |c| {
+            c.own_rows = 16;
+            c.max_rows = 256;
+            c.pauses_wide_steps = true;
+        };
+        let seen: Arc<Mutex<Steps>> = Arc::default();
+        let gate = Gate::new();
+        let e = paused_pass_engine(shape, cache, &seen, &gate);
+        let first_run = start(&e.rt, request(&long, Some(10))).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while !seen.lock().unwrap().iter().flatten().any(|s| s.1 > 16) {
+            assert!(Instant::now() < deadline, "the long prompt's pass never began");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // The pass is held in its first piece: the request comes while it is paused.
+        let second_run = start(&e.rt, request(&second, Some(10))).unwrap();
+        gate.open();
+        let (first_done, second_done) = (first_run.finish(), second_run.finish());
+        assert_eq!(first_done.text, fresh_run(shape, &long, 10).text);
+        assert_eq!(second_done.text, fresh_run(shape, &second, 10).text);
+        let steps = seen.lock().unwrap().clone();
+        let first_slot = steps.iter().flatten().find(|s| s.1 > 16).unwrap().0;
+        let second_slot = steps.iter().flatten().map(|s| s.0).find(|&s| s != first_slot).unwrap();
+        // A pass of the second prompt's own; at most one step of the own rows (beside the
+        // first prompt's last row, or its tail after the last checkpoint).
+        assert!(
+            steps.iter().flatten().any(|s| s.0 == second_slot && s.1 > 16),
+            "cache {cache:?}: the second prompt had no pass: {steps:?}"
+        );
+        let pieces = pieces_of(&steps, second_slot, 16);
+        assert!(
+            pieces.len() <= 1,
+            "cache {cache:?}: the second prompt in pieces {pieces:?}: {steps:?}"
+        );
+        e.consistent();
+    }
+}
+
+/// #165 beside generation: a long prompt that comes while a generating sequence's rounds run
+/// between the pieces of another prompt's paused pass waits for that pass too, and is read
+/// in a pass of its own after it (until 2026-12-04 it was read in pieces of the own rows,
+/// and the paused pass went on only once it was done). The short prompt that generates and
+/// the two long ones answer as they do alone.
+#[test]
+fn a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass() {
+    let mut rng = Rng(18);
+    let (short, long, other) = (rng.prompt(10), rng.prompt(240), rng.prompt(200));
+    let shape: Shape = |c| {
+        c.own_rows = 16;
+        c.max_rows = 256;
+        c.pauses_wide_steps = true;
+    };
+    let seen: Arc<Mutex<Steps>> = Arc::default();
+    let gate = Gate::new();
+    let e = paused_pass_engine(shape, Some(CHECKPOINT), &seen, &gate);
+    let generating = start(&e.rt, request(&short, Some(400))).unwrap();
+    let head = generating.wait_for_text(5);
+    let long_run = start(&e.rt, request(&long, Some(10))).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while !seen.lock().unwrap().iter().flatten().any(|s| s.1 > 16) {
+        assert!(Instant::now() < deadline, "the long prompt's pass never began");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let other_run = start(&e.rt, request(&other, Some(10))).unwrap();
+    gate.open();
+    let (long_done, other_done) = (long_run.finish(), other_run.finish());
+    let generated = generating.finish();
+    assert_eq!(long_done.text, fresh_run(shape, &long, 10).text);
+    assert_eq!(other_done.text, fresh_run(shape, &other, 10).text);
+    assert_eq!(format!("{head}{}", generated.text), fresh_run(shape, &short, 400).text);
+    let steps = seen.lock().unwrap().clone();
+    // The slots in the order they first ran: the short prompt's, the long one's, the
+    // third's.
+    let mut order: Vec<u32> = Vec::new();
+    for s in steps.iter().flatten() {
+        if !order.contains(&s.0) {
+            order.push(s.0);
+        }
+    }
+    let long_slot = steps.iter().flatten().find(|s| s.1 > 16).unwrap().0;
+    assert_eq!(order.len(), 3, "{steps:?}");
+    assert_eq!(order[1], long_slot, "{steps:?}");
+    let other_slot = order[2];
+    assert!(
+        steps.iter().flatten().any(|s| s.0 == other_slot && s.1 > 16),
+        "the third prompt had no pass: {steps:?}"
+    );
+    let pieces = pieces_of(&steps, other_slot, 16);
+    assert!(pieces.len() <= 1, "the third prompt was read in pieces {pieces:?}: {steps:?}");
     e.consistent();
 }
 
@@ -1597,5 +1744,22 @@ fn a_long_step_reports_its_share_while_it_runs() {
     assert!((18..=25).contains(&said[1]) && (29..=36).contains(&said[2]), "{said:?}");
     let elapsed: Vec<u128> = progress.iter().map(|p| p.elapsed.as_millis()).collect();
     assert!(elapsed[1] >= 2000 && elapsed[2] >= 3000 && elapsed[3] >= 3600, "{elapsed:?}");
+    e.consistent();
+}
+
+/// The steps that measure the price of a step after the start ([`Runtime::measure_prices`],
+/// #70) take pages of the pool that nobody holds, and give them back: what the cache holds of a
+/// prompt read before them is found after them, whole.
+#[test]
+fn the_steps_that_measure_the_prices_leave_what_the_cache_holds() {
+    let prompt = Rng(11).prompt(100);
+    let model = model(Some(CHECKPOINT), |_| {});
+    let e = engine(&model, config(256, 16));
+    let first = e.ask(&prompt, 40);
+    e.rt.measure_prices().unwrap();
+    assert!(e.snapshot().calibration.is_some());
+    let second = e.ask(&prompt, 40);
+    assert_eq!(second.run.usage.cached_prompt_tokens, 99);
+    assert_eq!(second.run.text, first.run.text);
     e.consistent();
 }

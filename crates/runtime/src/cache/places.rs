@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// How a free place ranks for a new checkpoint, the least first: whether the
+/// allowance has no room for what it adds, whether its memory must be locked,
+/// what it adds, and how long ago it was freed.
+type Rank = (bool, bool, u64, usize);
+
 impl Cache {
     /// The place of a new checkpoint, with room made for it, and how many
     /// checkpoints that cost. What goes for nothing makes room first; then,
@@ -10,7 +15,9 @@ impl Cache {
     /// pages that left the devices go before those of the index.
     pub(super) fn new_place(&mut self) -> (Option<u32>, u32) {
         let mut dropped = 0;
-        while self.held() + self.bytes > self.allowance() && self.give_up_free(&mut dropped) {}
+        while self.held() + self.least_adds() > self.allowance() && self.give_up_free(&mut dropped)
+        {
+        }
         let capacity = self.policy_now().capacity();
         dropped += self.make_room_for_one();
         // No room for even one checkpoint now: none is taken.
@@ -73,32 +80,84 @@ impl Cache {
     /// share the limit with the places, so this is not given by the number
     /// of places alone. `None` when there is no such place. `dropped` counts
     /// the checkpoints that went to make room.
+    ///
+    /// Where several places share a chunk of locked memory (a device part
+    /// whose place is under half a chunk), a place adds its whole chunk to
+    /// what the cache holds unless a place in use lies in it already
+    /// ([`Cache::held`]). The place chosen is one whose chunk the allowance
+    /// has room for, if there is one (place 0, alone in its chunk, when the
+    /// cache is at its floor of one place), then one whose memory is locked,
+    /// then the one that adds least; among equals the one freed last (#78:
+    /// the one checkpoint of the floor lay in a chunk of four, which stayed
+    /// locked while the cache counted one place).
     pub(super) fn free_place(&mut self, dropped: &mut u32) -> Option<u32> {
         let Some(books) = self.books.clone() else {
             return self.free_places.pop().or_else(|| self.unused_place());
         };
         loop {
-            let locked = self.free_places.iter().rposition(|place| books.place_lock(*place) == 0);
-            if let Some(at) = locked {
-                return Some(self.free_places.remove(at));
+            let (chunks, count) = self.chunks_in_use();
+            let held = self.held();
+            let room = self.allowance().saturating_sub(held);
+            let pending = self.pending_places();
+            let pending_lock = books.places_lock(&pending);
+            let unbooked = books.unbooked();
+            let unused = (self.next_place < self.capacity).then_some(self.next_place);
+            // (outside the allowance, needs a lock, what it adds, the newer
+            // free place first), and where it is.
+            let mut best: Option<(Rank, Option<usize>, u32)> = None;
+            let candidates = (self.free_places.iter().enumerate())
+                .map(|(at, place)| (Some(at), place))
+                .chain(unused.map(|place| (None, place)));
+            for (at, place) in candidates {
+                let adds = self.adds(chunks.as_ref(), count, place);
+                let lock = chunks.as_ref().map_or(0, |chunks| chunks.place_lock(place));
+                // The saves' chunks and this place's, each once: the sum is
+                // never less, so only a place that might not fit is counted.
+                if lock > 0 && unbooked < pending_lock + lock {
+                    let mut places = pending.clone();
+                    places.push(place);
+                    if unbooked < books.places_lock(&places) {
+                        continue;
+                    }
+                }
+                let newer = at.map_or(usize::MAX, |at| self.free_places.len() - at);
+                let key = (adds > room, lock > 0, adds, newer);
+                if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+                    best = Some((key, at, place));
+                }
             }
-            let place = self
-                .free_places
-                .last()
-                .copied()
-                .or_else(|| (self.next_place < self.capacity).then_some(self.next_place))?;
-            let mut places = self.pending_places();
-            places.push(place);
-            if books.unbooked() >= books.places_lock(&places) {
-                return match self.free_places.last() == Some(&place) {
-                    true => self.free_places.pop(),
-                    false => self.unused_place(),
-                };
+            match best {
+                Some((_, Some(at), _)) => return Some(self.free_places.remove(at)),
+                Some((_, None, _)) => return self.unused_place(),
+                None => {}
             }
             if !self.give_up_free(dropped) {
                 return None;
             }
         }
+    }
+
+    /// The least a place that is free or never used adds to what the cache
+    /// holds as the books count it: nothing for a place whose chunk holds a
+    /// place in use already, else its chunk; a place without books.
+    pub(super) fn least_adds(&self) -> u64 {
+        let (chunks, count) = self.chunks_in_use();
+        let unused = (self.next_place < self.capacity).then_some(self.next_place);
+        let mut least = None;
+        for place in self.free_places.iter().chain(unused) {
+            let adds = self.adds(chunks.as_ref(), count, place);
+            least = Some(least.map_or(adds, |least: u64| least.min(adds)));
+            if adds == 0 {
+                break;
+            }
+        }
+        least.unwrap_or(self.bytes)
+    }
+
+    /// The places that hold a checkpoint or are taken for one, the first
+    /// first.
+    pub(super) fn places_in_use(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.next_place).filter(|place| !self.free_places.contains(*place))
     }
 
     /// The bytes the devices will lock for the saves of the next record and
