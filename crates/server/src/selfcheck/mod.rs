@@ -41,9 +41,9 @@ use self::correct::Judged;
 use self::drive::Drive;
 use self::found::{Candidate, Found, Role};
 use self::kernels::KernelCheck;
-use self::machine::Machine;
+use self::machine::{Machine, VulkanDevice};
 use crate::options::ModelOptions;
-use crate::plan::{Drafter, LoadOptions, SplitKind};
+use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 use crate::recommend::{DriveFacts, Machine as Surveyed, Recommendation, recommend};
 
 /// The version of the report's layout. It changes when a field changes its
@@ -669,19 +669,48 @@ fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
     placements
 }
 
-/// Sets `model` to load on `backend`, or says why the loader of this build
-/// cannot: it serves models on CUDA alone until the Vulkan wiring (#42) gives
-/// it a choice of backend, which then decides here, at the load, what it
-/// serves on Vulkan.
-fn on_backend(model: &mut ModelOptions, backend: &str) -> Result<(), String> {
-    let _ = model;
-    match backend {
-        "cuda" => Ok(()),
-        _ => Err(format!(
-            "the loader of this build serves models on CUDA only, not on {backend}; the kernel \
-             check covers the device"
-        )),
-    }
+/// Sets `model` to load on `backend` (`cuda` or `vulkan`), as `--backend` names it: the
+/// devices of a placement are that backend's ordinals.
+fn on_backend(model: &mut ModelOptions, backend: &str) {
+    model.load.backend = Some(match backend {
+        "cuda" => Backend::Cuda,
+        _ => Backend::Vulkan,
+    });
+}
+
+/// The Vulkan devices of the correctness run, of `devices` (those `--devices` leaves), each with
+/// why it is skipped where it is: a device the engine cannot open or whose weight kernels,
+/// attention or sampler cannot run there (every load builds the sampler), with that reason, and
+/// an integrated GPU beside a discrete one, which the server passes over unless devices are
+/// named (`load::devices::preferred`). The self-check's `--devices` names CUDA ordinals, so it
+/// never names an integrated GPU: that rule holds here whether `--devices` was given or not.
+fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
+    let discrete = devices.iter().any(|d| d.kind == "discrete");
+    devices
+        .iter()
+        .map(|d| {
+            let why = d
+                .unusable
+                .as_ref()
+                .map(|why| format!("the engine cannot use the device: {why}"))
+                .or_else(|| {
+                    let lacks =
+                        d.quantized_unsupported.as_ref().or(d.attention_unsupported.as_ref());
+                    lacks.map(|why| format!("the engine's kernels do not run here: {why}"))
+                })
+                .or_else(|| {
+                    d.sampler_unsupported
+                        .as_ref()
+                        .map(|why| format!("the engine's sampler does not run here: {why}"))
+                })
+                .or_else(|| {
+                    (discrete && d.kind != "discrete").then(|| {
+                        "the server passes it over for the discrete GPU beside it".to_owned()
+                    })
+                });
+            (d.ordinal, why)
+        })
+        .collect()
 }
 
 fn split_name(split: SplitKind) -> &'static str {
@@ -719,13 +748,15 @@ async fn correctness(
             None => runnable.push(device.ordinal),
         }
     }
-    let vulkan: Vec<u32> = machine
-        .vulkan
-        .devices
-        .iter()
-        .filter(|d| d.cuda_ordinal.is_none_or(wanted))
-        .map(|d| d.ordinal)
-        .collect();
+    let listed: Vec<&VulkanDevice> =
+        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect();
+    let mut vulkan = Vec::new();
+    for (ordinal, why) in vulkan_placements(&listed) {
+        match why {
+            Some(why) => checks.push(skipped("vulkan", vec![ordinal], why)),
+            None => vulkan.push(ordinal),
+        }
+    }
     let Some(small) = found.of(Role::Small).first().map(|c| c.path.clone()) else {
         let why = missing.unwrap_or_else(|| {
             format!(
@@ -734,7 +765,12 @@ async fn correctness(
                 Role::Small.source()
             )
         });
-        checks.push(skipped("cuda", runnable, why));
+        if !runnable.is_empty() || vulkan.is_empty() {
+            checks.push(skipped("cuda", runnable, why.clone()));
+        }
+        if !vulkan.is_empty() {
+            checks.push(skipped("vulkan", vulkan, why));
+        }
         progress.report.correctness = checks;
         return;
     };
@@ -757,12 +793,7 @@ async fn correctness(
             load_seconds: None,
             judged: None,
         };
-        if let Err(why) = on_backend(&mut model, backend) {
-            check.status = "skipped";
-            check.reason = Some(why);
-            progress.report.correctness.push(check);
-            continue;
-        }
+        on_backend(&mut model, backend);
         progress.at(format!(
             "correctness: the 0.8B on {backend} devices {devices:?}, {} placement",
             split_name(split)
@@ -968,8 +999,64 @@ mod tests {
         assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));
         assert_eq!(two[4], ("vulkan", vec![0], SplitKind::Single));
         let mut model = ModelOptions::default();
-        assert!(on_backend(&mut model, "cuda").is_ok());
-        assert!(on_backend(&mut model, "vulkan").unwrap_err().contains("CUDA only"));
+        on_backend(&mut model, "vulkan");
+        assert_eq!(model.load.backend, Some(Backend::Vulkan));
+        on_backend(&mut model, "cuda");
+        assert_eq!(model.load.backend, Some(Backend::Cuda));
+    }
+
+    pub(super) fn vulkan_device(ordinal: u32, kind: &'static str) -> VulkanDevice {
+        VulkanDevice {
+            ordinal,
+            name: format!("GPU {ordinal}"),
+            vendor: "AMD".into(),
+            device_id: "0x7550".into(),
+            kind,
+            api_version: "1.4.354".into(),
+            driver_version: "26.0.0".into(),
+            vram_bytes: 16 << 30,
+            pci: None,
+            cuda_ordinal: None,
+            driver_name: None,
+            driver_info: None,
+            subgroup_size: 64,
+            subgroup_range: Some([32, 64]),
+            required_subgroup: None,
+            shader_float16: Some(true),
+            shader_float64: Some(true),
+            cooperative_matrix: Vec::new(),
+            integer_dot_product: true,
+            unusable: None,
+            quantized_unsupported: None,
+            attention_unsupported: None,
+            sampler_unsupported: None,
+        }
+    }
+
+    /// #138: every Vulkan device the server would choose gets a correctness row; the others are
+    /// skipped with the true reason.
+    #[test]
+    fn the_correctness_run_takes_the_vulkan_devices_the_server_would() {
+        let amd = vulkan_device(0, "discrete");
+        let mut igpu = vulkan_device(1, "integrated");
+        let mut old = vulkan_device(2, "discrete");
+        old.quantized_unsupported = Some("it lacks the integer dot product".into());
+        let mut closed = vulkan_device(3, "discrete");
+        closed.unusable = Some("it implements Vulkan 1.1".into());
+        let mut no_f64 = vulkan_device(4, "discrete");
+        no_f64.sampler_unsupported = Some("it lacks shaderFloat64".into());
+        let all = [&amd, &igpu, &old, &closed, &no_f64];
+        let placed = vulkan_placements(&all);
+        assert_eq!(placed[0], (0, None));
+        assert!(placed[1].1.as_deref().unwrap().contains("discrete GPU beside it"));
+        assert!(placed[2].1.as_deref().unwrap().contains("integer dot product"));
+        assert!(placed[3].1.as_deref().unwrap().contains("Vulkan 1.1"));
+        assert!(placed[4].1.as_deref().unwrap().contains("sampler does not run here"));
+        // An integrated GPU alone is taken, unless its sampler cannot run (an Intel Xe iGPU).
+        igpu.ordinal = 0;
+        assert_eq!(vulkan_placements(&[&igpu]), vec![(0, None)]);
+        igpu.sampler_unsupported = Some("it lacks shaderFloat64".into());
+        assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
     }
 
     fn blank_report() -> Report {
@@ -1211,6 +1298,25 @@ mod tests {
             };
             assert_eq!((check.status, check.devices.as_slice()), ("skipped", &[0, 1][..]));
             assert_eq!(check.reason.as_deref(), Some(why.as_str()));
+            let _ = std::fs::remove_dir_all(&world.here);
+        }
+
+        /// #138 (and #129's report): on a machine with a Vulkan device and no CUDA, a missing
+        /// 0.8B is said of the Vulkan device, not of `cuda []`.
+        #[tokio::test]
+        async fn a_missing_0_8b_on_a_vulkan_machine_names_the_vulkan_device() {
+            let world = world("step-vulkan");
+            let options = options(&world, None);
+            let mut progress =
+                Progress { out: &options.out, begun: Instant::now(), report: report(0) };
+            progress.report.machine.vulkan.devices = vec![super::vulkan_device(0, "discrete")];
+            let why = "the 0.8B is missing".to_owned();
+            correctness(&options, &Found::default(), Some(why.clone()), &mut progress).await;
+            let [check] = progress.report.correctness.as_slice() else {
+                panic!("{:?}", progress.report.correctness)
+            };
+            assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
+            assert_eq!((check.status, check.reason.as_deref()), ("skipped", Some(why.as_str())));
             let _ = std::fs::remove_dir_all(&world.here);
         }
 

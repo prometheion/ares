@@ -473,6 +473,15 @@ impl Device {
         Ok(MemInfo { free: free.min(total), total })
     }
 
+    /// What this process holds in the device's memory heap by the driver's count
+    /// (`VK_EXT_memory_budget`'s usage, which counts a buffer in the heap of its memory type
+    /// wherever the kernel placed it); `None` without the extension. Other programs do not
+    /// count here, so a difference of two readings is what the process took in between.
+    pub fn own_usage(&self) -> Option<u64> {
+        let (_, usage) = self.budget()?;
+        usage.get(self.0.physical.device_heap).copied()
+    }
+
     /// The driver's budget and this process's usage of every heap, in the heaps' order
     /// (`VK_EXT_memory_budget`); `None` without the extension.
     pub(crate) fn budget(&self) -> Option<(Vec<u64>, Vec<u64>)> {

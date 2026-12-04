@@ -171,8 +171,19 @@ pub(super) fn summary(report: &Report) -> String {
                 d.kind,
                 gib(d.vram_bytes),
                 or_dash(d.pci.as_deref()),
-                d.cuda_ordinal
-                    .map_or("kernels only".to_owned(), |o| format!("kernels only; is CUDA {o}")),
+                {
+                    let runs = if d.unusable.is_some() {
+                        "no"
+                    } else if d.quantized_unsupported.is_some()
+                        || d.attention_unsupported.is_some()
+                        || d.sampler_unsupported.is_some()
+                    {
+                        "refused"
+                    } else {
+                        "yes"
+                    };
+                    d.cuda_ordinal.map_or(runs.to_owned(), |o| format!("{runs}; is CUDA {o}"))
+                },
             );
         }
         let links: Vec<String> = m

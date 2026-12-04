@@ -569,10 +569,11 @@ impl Planning<'_> {
             None => {
                 let error = refuse(format!(
                     "the model does not fit on the devices: it needs about {} with a context of \
-                     {} tokens, and a plan may take {} of them",
+                     {} tokens, and a plan may take {} of them{}",
                     Bytes(whole.shared + whole.per_device * devices.len() as u64),
                     self.smallest,
                     Bytes(devices.iter().map(|h| h.room.saturating_sub(VRAM_HEADROOM)).sum()),
+                    join(devices.iter().map(others_note), ""),
                 ));
                 Err(short(site, error))
             }
@@ -596,9 +597,11 @@ impl Planning<'_> {
             join(
                 devices.iter().zip(footprint).map(|(h, f)| {
                     format!(
-                        "a plan may take {} of device {} and the model takes {}{without_k_and_v}",
+                        "a plan may take {} of device {}{} and the model takes \
+                         {}{without_k_and_v}",
                         Bytes(h.room),
                         h.ordinal,
+                        others_note(h),
                         Bytes(f.fixed(parallel))
                     )
                 }),
@@ -669,6 +672,24 @@ impl Planning<'_> {
         }
     }
 }
+
+/// What other programs and this process already hold of device `h`, for a refusal, where the
+/// driver says and either is enough to matter: the room of a plan is what they leave (#133).
+fn others_note(h: &DeviceFacts) -> String {
+    match h.others {
+        Some(e) if e.others.max(e.process) >= OTHERS_WORTH_SAYING => format!(
+            " (held elsewhere: {} of device {}, by this process already: {})",
+            Bytes(e.others),
+            h.ordinal,
+            Bytes(e.process)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// What other programs hold of a device before a refusal names it: a desktop holds a few
+/// hundred MiB of a card that drives its display.
+const OTHERS_WORTH_SAYING: u64 = 1 << 30;
 
 /// What a load of a model would come to on devices that are not open.
 #[derive(Debug, Clone, PartialEq)]
@@ -829,8 +850,7 @@ fn log_taken(
             + report.scratch_bytes
             + report.kept_bytes
             + draft;
-        let free = h.device.mem_info()?.free;
-        let taken = h.free.saturating_sub(free);
+        let (taken, free) = h.taken()?;
         tracing::info!(
             "device {} ({}): weights {} in {:.1} s{}{}, recurrent state {} ({} per sequence), K \
              and V {} ({} per 1000 tokens), exact K/V entries {}, step scratch {}, inputs kept \
@@ -921,5 +941,41 @@ fn embedding_note(e: &EmbeddingReport) -> String {
             Bytes(host),
             Bytes(e.staged_bytes)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::devices::Elsewhere;
+    use super::*;
+
+    fn device(others: Option<Elsewhere>) -> DeviceFacts {
+        DeviceFacts {
+            ordinal: 0,
+            room: 9 << 30,
+            multiprocessors: 32,
+            bandwidth: 1.0,
+            total: 16 << 30,
+            others,
+        }
+    }
+
+    /// #133: a refusal for room says what other programs and this process held of the device
+    /// once either comes to a GiB, and nothing below that or where the driver does not say.
+    #[test]
+    fn a_refusal_for_room_names_what_is_held_elsewhere_from_a_gib() {
+        const MIB: u64 = 1 << 20;
+        let held = |others, process| device(Some(Elsewhere { others, process }));
+        assert_eq!(
+            others_note(&held(2 << 30, 300 * MIB)),
+            " (held elsewhere: 2.00 GiB of device 0, by this process already: 300.0 MiB)"
+        );
+        assert_eq!(
+            others_note(&held(300 * MIB, 6 << 30)),
+            " (held elsewhere: 300.0 MiB of device 0, by this process already: 6.00 GiB)"
+        );
+        assert!(others_note(&held(1 << 30, 0)).contains("held elsewhere"));
+        assert_eq!(others_note(&held((1 << 30) - 1, (1 << 30) - 1)), "");
+        assert_eq!(others_note(&device(None)), "");
     }
 }
