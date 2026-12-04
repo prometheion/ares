@@ -11,12 +11,16 @@ GPU that CUDA 13 does not run on.
 - A stream records commands into a command buffer and submits them in
   batches. Recording a launch costs under a microsecond; submitting every
   launch on its own would cost about ten. A batch is submitted after 256
-  commands, and sooner where the device has caught up with the stream: the
-  batch after one that found the device idle is submitted after 16 commands,
-  and each one after it after twice as many, so at the start of a step the
-  device waits for 16 commands to be recorded, not for 256 (#134; on the RTX
-  4070 the device's wait for the host inside a decode step of the 27B fell from
-  0.35 to 0.15 ms, `docs/dev/experiments/vulkan-step.md`).
+  commands, and sooner at the start of a run of work: a batch opened after a
+  submission the host asked for (the end of a step: an event, a flush, a wait)
+  while the device has finished all of the stream's work is submitted after 16
+  commands, and each one after it after twice as many up to 256, whether or not
+  the device keeps up. At the start of a step the device then waits for 16
+  commands to be recorded, not for 256, for at most four submissions more a
+  step (#134; on the RTX 4070 the device's wait for the host inside a decode
+  step of the 27B fell from 0.35 to 0.15 ms, measured with the profile on and
+  an earlier rule that restarted at 16 whenever the device had caught up,
+  `docs/dev/experiments/vulkan-step.md`).
 - **Barriers.** Kernels take addresses, so a stream cannot see which commands
   depend on which: it puts a barrier before every command. Its source is the
   stages and writes of the commands since the last barrier (kernels, copies or
@@ -52,9 +56,13 @@ GPU that CUDA 13 does not run on.
   device threads add the host's time recording and waiting a step and log a
   line every `STEPS` steps. A kernel is named by its shader (the image's name
   in `shader_images.rs`, its variant after `#`), its entry point where that is
-  not `main`, and its specialization constants. Commands without a barrier
-  between them overlap, so their own times can add up to more than the time
-  they span.
+  not `main`, and its specialization constants.
+- **Test switch of the step's levers.** `ARES_TEST_VULKAN_STEP=<levers>` (the
+  server's, `ares_vulkan::turn_off_step_levers`) records steps as main did
+  before #134 in the levers named: `barriers` (every source in every barrier),
+  `batches` (every batch 256 commands), `independent` (no command runs beside
+  another), or `all`. The results are the same either way; it lets a tester
+  time each lever with one build.
 - A device has one queue, so streams of one device do not run concurrently,
   and separate devices have no events between them: data between devices goes
   through the host.

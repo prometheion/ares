@@ -975,20 +975,32 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
                 recorded / LAUNCHES,
                 total
             );
-            // Every `batch` commands one submission, and one more on `synchronize` for the
-            // remainder; batches of `FIRST_BATCH` and growing where the device caught up.
-            let least = u64::from(LAUNCHES.div_ceil(batch));
-            let most = u64::from(LAUNCHES.div_ceil(batch.min(FIRST_BATCH)));
-            assert!(
-                (least..=most).contains(&stream.submissions()),
-                "{} submissions, not {least} to {most}",
-                stream.submissions()
-            );
+            // A new stream's batches are `FIRST_BATCH` commands, then twice as many each, up
+            // to `batch`, however fast the device keeps up; one more on `synchronize` for the
+            // remainder.
+            let (mut expected, mut limit, mut left) = (0u64, FIRST_BATCH.min(batch), LAUNCHES);
+            while left > 0 {
+                left -= limit.min(left);
+                expected += 1;
+                limit = limit.saturating_mul(2).min(batch);
+            }
+            assert_eq!(stream.submissions(), expected, "batch {batch}");
+            // After the host waited, the device is idle: the next batch is `FIRST_BATCH`
+            // commands again and goes out without a flush.
+            let before = stream.submissions();
+            for _ in 0..FIRST_BATCH.min(batch) {
+                // SAFETY: as above.
+                unsafe { kernels.add_f32(&stream, y.ptr(), x.ptr(), n).unwrap() };
+            }
+            assert_eq!(stream.submissions(), before + 1, "batch {batch}");
+            assert_eq!(stream.pending_commands(), 0);
+            stream.synchronize().unwrap();
+            let total_launches = LAUNCHES + FIRST_BATCH.min(batch);
             let got = read_f32(&y, n as usize);
             assert!(
-                got.iter().all(|v| *v == LAUNCHES as f32),
-                "batch {batch}: {} of {n} sums are not {LAUNCHES}",
-                got.iter().filter(|v| **v != LAUNCHES as f32).count()
+                got.iter().all(|v| *v == total_launches as f32),
+                "batch {batch}: {} of {n} sums are not {total_launches}",
+                got.iter().filter(|v| **v != total_launches as f32).count()
             );
         }
     }

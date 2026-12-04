@@ -105,21 +105,36 @@ async fn main() -> ExitCode {
     exit_now(code)
 }
 
-/// The switches for a tester, which are no options: `ARES_TEST_VULKAN_SUBGROUP=<n>` makes every
-/// pipeline of the Vulkan devices require subgroups of `n` invocations where the device can run
-/// them (`ares_vulkan::require_subgroup_size`; the tile kernels keep 32), so that a tester can
-/// compare the widths of a device whose range has several (AMD's 32 and 64, #134). A device
-/// that cannot run it keeps its own width, and the log says so when it is opened.
+/// The switches for a tester, which are no options:
+/// - `ARES_TEST_VULKAN_SUBGROUP=<n>` makes every pipeline of the Vulkan devices require subgroups
+///   of `n` invocations where the device can run them (`ares_vulkan::require_subgroup_size`; the
+///   tile kernels keep 32), so that a tester can compare the widths of a device whose range has
+///   several (AMD's 32 and 64, #134). A device that cannot run it keeps its own width, and the
+///   log says so when it is opened.
+/// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
+///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
+///   so that a tester can time each lever against main's behaviour with one build.
 fn test_switches() -> Result<(), String> {
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
-    let Some(text) = std::env::var_os(SUBGROUP) else { return Ok(()) };
-    let text = text.to_string_lossy();
-    let lanes: u32 = text.trim().parse().map_err(|_| format!("{SUBGROUP}={text}: not a number"))?;
-    ares_vulkan::require_subgroup_size(lanes).map_err(|e| format!("{SUBGROUP}={text}: {e}"))?;
-    tracing::warn!(
-        "{SUBGROUP}={lanes}: every pipeline of the Vulkan devices requires subgroups of {lanes} \
-         invocations where the device can run them (a test switch, not for serving)"
-    );
+    const STEP: &str = "ARES_TEST_VULKAN_STEP";
+    if let Some(text) = std::env::var_os(SUBGROUP) {
+        let text = text.to_string_lossy();
+        let lanes: u32 =
+            text.trim().parse().map_err(|_| format!("{SUBGROUP}={text}: not a number"))?;
+        ares_vulkan::require_subgroup_size(lanes).map_err(|e| format!("{SUBGROUP}={text}: {e}"))?;
+        tracing::warn!(
+            "{SUBGROUP}={lanes}: every pipeline of the Vulkan devices requires subgroups of \
+             {lanes} invocations where the device can run them (a test switch, not for serving)"
+        );
+    }
+    if let Some(text) = std::env::var_os(STEP) {
+        let text = text.to_string_lossy();
+        ares_vulkan::turn_off_step_levers(&text).map_err(|e| format!("{STEP}={text}: {e}"))?;
+        tracing::warn!(
+            "{STEP}={text}: the Vulkan steps are recorded as before #134 in these levers (a test \
+             switch, not for serving)"
+        );
+    }
     Ok(())
 }
 

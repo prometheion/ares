@@ -140,6 +140,6 @@ pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
-pub use stream::{DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, Stream};
+pub use stream::{DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, Stream, turn_off_step_levers};
 pub use testing::test_devices;
 pub use timeline::SharedTimeline;
