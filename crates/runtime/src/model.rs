@@ -239,12 +239,35 @@ pub struct PrefixCache {
     /// devices for each of them, which cannot be dropped without the page, sizes
     /// it for this.
     pub tails_per_slot: Option<u32>,
+    /// The least the devices lock checkpoint places in on each device part:
+    /// places of half of it or less share a chunk of it, which is locked
+    /// whole when the first of them is used
+    /// ([`PinnedRam::place_chunks`](crate::PinnedRam::place_chunks)). 0
+    /// where every place is locked alone.
+    pub chunk_bytes: u64,
 }
 
 impl PrefixCache {
     /// The bytes of one checkpoint on all devices together.
     pub fn bytes(&self) -> u64 {
         self.checkpoint_bytes.iter().sum()
+    }
+
+    /// The bytes the devices lock for the one checkpoint place the prompt
+    /// cache keeps whatever the machine has: on each device part the chunk
+    /// its places share where a place is half a chunk or less, else the
+    /// place. It is what the cache keeps as its floor once it has room for a
+    /// chunk of places (with fewer, the place's chunk holds fewer); the
+    /// server plans and names it (#78 review: the plan named one place, about
+    /// 19 MiB for the 0.8B split over two cards, while the cache kept a chunk
+    /// of three places on each, about 58 MiB).
+    pub fn floor_bytes(&self) -> u64 {
+        (self.checkpoint_bytes.iter())
+            .map(|&place| match self.chunk_bytes.checked_div(place) {
+                Some(per_chunk) if per_chunk > 1 => per_chunk * place,
+                _ => place,
+            })
+            .sum()
     }
 }
 

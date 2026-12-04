@@ -239,9 +239,17 @@ look by look. The users:
   recurrent state), with the prompt cache on SSD one place and 16 pages, and
   there the conductor gives checkpoints up only after they left their places
   for the drive (see "RAM" under "On SSD").
-  The cache counts the floor as one place and the pages; the first chunk of
-  every device part holds place 0 alone, so the floor is as large as what its
-  place locks even where a chunk holds several places (a small model);
+  The cache counts its places as the books do (`Cache::places_held`, since
+  #78): the chunks they lie in, a chunk once however many of its places are
+  in use, and its floor as one place as the books lock it, a whole chunk
+  where places share one (a small model; the first chunk of every device
+  part holds place 0 alone, which a new checkpoint takes when the allowance
+  has room for nothing larger). Until #78 it counted places, so the one
+  checkpoint the floor kept could lie in a chunk of four that stayed locked
+  above the allowance. A place whose chunk is not locked yet counts in the
+  sweep as locked (its save waits for the next record, which locks it), and
+  the conductor sweeps as it gives places up, not only at the machine's next
+  look (#101: a chunk of free places outlived the floor's own place);
 - the buffers that checkpoints pass through on their way to the drive and
   back (`--cache`): ordinary memory, aligned for direct I/O, allocated when
   first used and kept. They are not in the books; the server takes their

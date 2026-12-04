@@ -82,7 +82,7 @@ prompt and those marked "chat".
 | `logprobs`, `top_logprobs`; `n_probs`, `post_sampling_probs` | probabilities of the tokens, in OpenAI's or llama.cpp's form | chat: `logprobs: true` and 0 to 20 alternatives; completions: `logprobs` is the number; `n_probs` (`0` is none) with OpenAI's fields must ask for the same, and the answer is then llama.cpp's |
 | `priority` | the request's priority | see [Priorities](#priorities) |
 | `draft` | `false` turns drafting off for this request | default `true` |
-| `cache_prompt` | `false`: the request neither starts from the prompt cache nor leaves anything in it (llama.cpp's) | default `true` |
+| `cache_prompt` | `false`: the request neither starts from the prompt cache nor leaves anything in it (llama.cpp's) | default `true`; see [The same request again](#the-same-request-again) |
 | `continue_final_message`, `add_generation_prompt` | chat: continue the last assistant message, or begin a new turn | a last assistant message is continued by default, unless it calls tools |
 | `user`, `metadata`, `store`, `service_tier`, `prompt_cache_key`, `safety_identifier` | bookkeeping | accepted, without effect |
 
@@ -124,6 +124,29 @@ hash of the reply's token ids; `prompt_ms` runs from the request's start in the
 engine, after its wait in line, to its first token, as llama.cpp's does), and `stop_reason` with the stop string that ended
 the reply. A request that asked for more tokens than `--max-tokens-limit` gets the
 limit, and its response the header `x-ares-max-tokens-limit` with it.
+
+### The same request again
+
+At temperature 0 the same request gives the same text, with these limits of
+the prompt cache:
+
+- A request that computes its whole prompt itself (nothing of it is in the
+  cache, or `cache_prompt: false`) gives the same text every time, with the
+  cache or without. A page of its text that the cache holds already, because
+  an earlier request generated the same text, does not take the place of the
+  page the request computed (since #140): the cache keeps the request's page
+  instead, or, while another request reads its copy, both. Both cost one
+  page of K and V more while the request runs (about 3 MiB over the two
+  cards for the 27B at `--kv q5`), so identical requests at the same time
+  hold a copy of their shared text each.
+- A request that starts from the cache reads what the cache holds as it is
+  stored: the rows after a checkpoint are computed again in steps of other
+  sizes, which round differently, and with `--kv q7` to `q4` the newest cells
+  before the point where it resumes may be read in their converted form where
+  the request that computed them read them exact. Its text can part from the
+  text of a request that computed everything at a near tie, and since the
+  cells' form changes as later requests read on, so can the texts of two
+  requests that both start from the cache.
 
 ## Messages
 

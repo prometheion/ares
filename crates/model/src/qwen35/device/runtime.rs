@@ -606,9 +606,6 @@ impl<B: Gpu> DeviceModel<B> for Qwen35Device<B> {
             (commit.slot, commit.accepted)
         }));
         self.part.release_pages((0..record.freed()).map(|i| record.freed_page(i)));
-        if record.rows() == 0 {
-            return Ok(None);
-        }
         // The page tables as the device copy will be when the step runs.
         for (slot, first, entries) in step::table_updates(record) {
             self.part.update_table(slot, first, entries.map(|k| record.entry(k)))?;
@@ -623,6 +620,12 @@ impl<B: Gpu> DeviceModel<B> for Qwen35Device<B> {
         // the copies take its cells.
         self.part.mtp_follow(step.stream, step.tables, step.pages)?;
         self.part.enqueue_copies(step.stream, step.pages, record)?;
+        // A record without rows carries the commit and the copies alone (the
+        // saves that wait for a record when the engine ends): nothing of the
+        // model runs.
+        if record.rows() == 0 {
+            return Ok(None);
+        }
         self.inputs.read(record, self.ids, self.n_vocab)?;
         // The rotary positions: the records of the part's groups and the MTP
         // block's take them.

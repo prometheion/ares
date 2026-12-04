@@ -830,7 +830,11 @@ impl Declared {
 
 /// What a model whose device parts declare `parts` offers the prefix cache.
 pub(crate) fn prefix_cache(parts: &[Declared], tails_per_slot: Option<u32>) -> PrefixCache {
-    PrefixCache { checkpoint_bytes: parts.iter().map(|p| p.checkpoint).collect(), tails_per_slot }
+    PrefixCache {
+        checkpoint_bytes: parts.iter().map(|p| p.checkpoint).collect(),
+        tails_per_slot,
+        chunk_bytes: CHUNK_BYTES as u64,
+    }
 }
 
 /// What such a model offers the prefix cache's level on SSD, with the

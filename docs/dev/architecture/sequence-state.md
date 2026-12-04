@@ -18,8 +18,25 @@ one array per part, indexed by page number.
   - A page enters the index when it fills, not when its sequence ends
     (`publish`, called from the commit with the number of settled cells), so
     two requests that start with the same prompt at the same time share from
-    the first full page. A sequence that finds its page cached already takes
-    the cached one and frees its own.
+    the first full page. A sequence that finds its page cached already (an
+    earlier request generated the same text) keeps its own and goes on from
+    what it computed: the cached page holds the same text, but maybe in other
+    bits (rounded in steps of other shapes, or converted already where the
+    sequence's own is still exact). Until #140 it took the cached page and
+    freed its own, and the greedy text of a request depended on what the
+    cache had seen. When nobody else reads the cached copy, the index takes
+    the sequence's page in its place; else the sequence holds both until it
+    ends, so that the chain it goes on from stays in the index. That costs
+    VRAM: one pool page more for each full page of generated text that a
+    running sequence shares with a page another sequence reads, per such
+    sequence, while it runs (before #140 it freed its own). The cached copy
+    stays pinned until the holder ends, also after the sequence that
+    computed it is gone. A page is 128 cells of K and V of every attention
+    layer: on the 27B at `--kv q5` in the production split about 1.0 MiB on
+    the RTX 4070 and 1.9 MiB on the RTX 3060 (2.05 and 3.87 GiB for 2050
+    pages, the load log of 2026-12-04). So n identical greedy requests at once
+    hold n copies of their shared reply pages instead of one; those pages are
+    not there for admission to grant until the holders end.
   - A sequence announces the pages its prompt will fill. A second prompt
     whose first missing page is announced is told so and is held back until
     the page is published or the announcement withdrawn, instead of computing

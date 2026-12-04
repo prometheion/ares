@@ -226,6 +226,36 @@ fn a_conversation_resumes_from_ssd_after_a_restart_and_after_eviction() {
 }
 
 #[test]
+fn the_next_turn_after_a_restart_resumes_after_the_last_reply() {
+    let Some(small) = model_file("ARES_TEST_QWEN35_0_8B", "a small qwen35 model file") else {
+        return;
+    };
+    let dir = scratch("cache-last-reply");
+    let cache = dir.display().to_string();
+    let name = name_of(&small);
+    let device = test_device().to_string();
+    let flags = ["--devices", &device, "--context", "10240", "--cache", &cache];
+    // A conversation of two turns; the server stops after the second reply,
+    // whose end state is saved with a record that comes only because the
+    // engine runs it as it ends (#81).
+    let server = serve(&args(&small, &flags), port(4));
+    let (_, _, second, two) = turns(&server, &name, 9, 330);
+    let began = Instant::now();
+    server.stop();
+    eprintln!("the stop took {:.2?}", began.elapsed());
+
+    // The next turn after a restart resumes after the second reply, not at
+    // the second prompt's anchor, which computed the reply's rows again.
+    let server = serve(&args(&small, &flags), port(4));
+    let third = format!("{second}{}\n{}", two.text, question(100));
+    let three = complete(&server, &name, &third, 12);
+    eprintln!("the third turn: {three:?}, the second prompt had {} tokens", two.prompt_tokens);
+    assert!(three.text.contains(&code_of(9, 100).to_string()), "{three:?}");
+    assert!(three.cached_tokens > two.prompt_tokens, "{three:?} after {two:?}");
+    server.stop();
+}
+
+#[test]
 fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
     let Some(model) = model_file("ARES_TEST_QWEN38_27B_IQ2", "a qwen35 file two devices split")
     else {

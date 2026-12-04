@@ -227,11 +227,17 @@ and after a restart of the server. Nothing is written as it is computed.
   written again. A tail with the state at its end (a prompt's anchor at the
   end of its last message, a request's end) is written like a page: a page
   record under its tail hash, one deeper than the page it hangs under, and a
-  state record beside it; a tail whose state has gone is not. The drain
-  skips a state whose save still waits for a record, which at the end never
-  runs: a request's end state is saved with the next record, so the last
-  request's end is not written, and its next turn after a restart resumes at
-  its prompt's anchor and computes the reply's rows once.
+  state record beside it; a tail whose state has gone is not, nor one of a
+  text shorter than the level's least, counted by its cells. A request's end
+  state is saved with the record after its last step, which at the end never
+  came: the engine runs one more record of the copies alone before the drain
+  (`Conductor::copies_alone`; a device part runs nothing of the model for a
+  record without rows), so the last request's end is written and its next
+  turn after a restart resumes after the reply. Without `--cache` that record
+  does not run: the drain writes nothing, and a stop pays no round trip for a
+  copy that goes with the engine. Until #81 the drain skipped
+  that save, and the next turn resumed at its prompt's anchor and computed the
+  reply's rows once more.
 - **A hit.** `Cache::probe` asks the store for the pages after the ones the
   index (and RAM) have, and for a checkpoint the index lost on a page or a
   tail it still holds (`Cache::want_state`, since 2026-11-29): the deepest
@@ -322,6 +328,11 @@ and after a restart of the server. Nothing is written as it is computed.
     with recurrent state; the owner's decision of 2026-11-16): the same machine
     leaves the cache that place in RAM and no page, so a conversation still
     resumes from its last checkpoint instead of replaying every row it found.
+    The place is counted as the devices lock it: where places share a chunk
+    of 32 MiB (a place of 16 MiB or less on a device part, the 0.8B split
+    over two cards), the chunk. The cache's floor (`Cache::with_ram`) and the
+    server's plan and refusal of a limit (`PrefixCache::floor_bytes`) count
+    the same (#78).
   - *A checkpoint leaves its place before the place is called unused*: the
     trim copies what it gives up out of the places first, and a place whose
     copy has not run keeps its memory. A device part that is asked to read a
