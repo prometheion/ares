@@ -105,7 +105,7 @@ impl Tokenizer {
     ///
     /// The file has no vocabulary, or one this engine does not implement: a
     /// `tokenizer.ggml.model` other than `gpt2`, a `tokenizer.ggml.pre` other
-    /// than `qwen35`, a vocabulary with byte tokens, or merges that do not
+    /// than `qwen35` and `qwen4`, a vocabulary with byte tokens, or merges that do not
     /// produce tokens. The error names what it found.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let (vocab, pre) = Vocab::load(gguf)?;
@@ -248,7 +248,9 @@ impl Tokenizer {
         let text = sanitize(text.as_ref());
         let mut words = Vec::new();
         match self.pre {
-            Pre::Qwen35 => pretok::split(&text, classes(), |w| words.push(w.to_vec())),
+            Pre::Qwen35 | Pre::Qwen4 => {
+                pretok::split(&text, classes(), |w| words.push(w.to_vec()));
+            }
         }
         words
     }
@@ -257,13 +259,18 @@ impl Tokenizer {
     fn encode_text(&self, text: &[u8], out: &mut Vec<u32>) {
         let text = sanitize(text);
         let (merges, byte_token) = (&self.vocab.merges, &self.vocab.byte_token);
+        let whole = &self.vocab.whole_words;
+        // A word of the pre-tokenizer: with `Pre::Qwen4` a word that is a token is that
+        // token, else BPE builds it.
+        let word_tokens = |word: &[u8], out: &mut Vec<u32>| match whole.get(word) {
+            Some(&id) => out.push(id),
+            None => encode_word(merges, byte_token, word, out),
+        };
         // Short texts do not repeat enough to pay for filling a cache.
         if text.len() < CACHE_FROM {
             match self.pre {
-                Pre::Qwen35 => {
-                    pretok::split(&text, classes(), |word| {
-                        encode_word(merges, byte_token, word, out)
-                    });
+                Pre::Qwen35 | Pre::Qwen4 => {
+                    pretok::split(&text, classes(), |word| word_tokens(word, out));
                 }
             }
             return;
@@ -272,15 +279,15 @@ impl Tokenizer {
             let cache = cache.get_or_insert_with(|| WordCache::new(self.id));
             cache.belong_to(self.id);
             match self.pre {
-                Pre::Qwen35 => pretok::split(&text, classes(), |word| {
+                Pre::Qwen35 | Pre::Qwen4 => pretok::split(&text, classes(), |word| {
                     if word.len() > MAX_WORD {
-                        return encode_word(merges, byte_token, word, out);
+                        return word_tokens(word, out);
                     }
                     if let Some(tokens) = cache.get(word) {
                         return out.extend_from_slice(tokens);
                     }
                     let from = out.len();
-                    encode_word(merges, byte_token, word, out);
+                    word_tokens(word, out);
                     cache.put(word, &out[from..]);
                 }),
             }

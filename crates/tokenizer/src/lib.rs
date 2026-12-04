@@ -35,7 +35,8 @@
 //!
 //! - `tokenizer.ggml.model = gpt2`, byte-level BPE, with the pre-tokenizer
 //!   `tokenizer.ggml.pre = qwen35` (Qwen3.5, Qwen3.8 and the models built on
-//!   them). A model file that names another vocabulary type or pre-tokenizer
+//!   them) or `qwen4` (Qwen4: the same words, and a word that is a token is
+//!   that token, llama.cpp's `ignore_merges`). A model file that names another vocabulary type or pre-tokenizer
 //!   gets an [`Error`] that names it; nothing falls back to another one.
 //! - Chat templates in the dialect of Jinja that the templates of those models
 //!   are written in. A template that uses a filter, test, function, method or

@@ -42,6 +42,31 @@ fn applies_the_merges_in_the_order_of_the_file() {
 }
 
 #[test]
+fn qwen4_takes_a_word_that_is_a_token_whole() {
+    // A token for "hellll" that the merges cannot build: they make "hell" and "ll" of it.
+    let mut tokens = token_texts();
+    tokens.push(alphabet("hellll"));
+    tokens.push(alphabet(" wo"));
+    let mut types = token_types();
+    types.extend([1, 1]);
+    let (hellll, space_wo) = (N_TOKENS as u32, N_TOKENS as u32 + 1);
+    let qwen35 = tiny().tokens(tokens.clone()).types(types.clone()).load("whole35").expect("load");
+    let qwen4 = tiny().pre("qwen4").tokens(tokens).types(types).load("whole4").expect("load");
+    assert_eq!(qwen35.encode("hellll", plain()), [HELL, LL]);
+    assert_eq!(qwen4.encode("hellll", plain()), [hellll]);
+    // Only a whole word is looked up: " wo" is a token but no word of " world", which the
+    // merges build as before; a word that is no token goes through the merges.
+    assert_eq!(qwen4.encode("hellll world", plain()), [hellll, SPACE_WORLD]);
+    assert_eq!(qwen4.encode(" wo", plain()), [space_wo]);
+    assert_eq!(qwen4.encode("hellllo", plain()), qwen35.encode("hellllo", plain()));
+    // The same through the cache of words, which a long text fills.
+    let long = "hellll ".repeat(500);
+    let encoded = qwen4.encode(&long, plain());
+    assert_eq!(encoded.iter().filter(|&&id| id == hellll).count(), 1, "{:?}", &encoded[..4]);
+    assert_eq!(encoded[0], hellll);
+}
+
+#[test]
 fn cuts_the_text_into_words_before_merging() {
     let t = tiny_tokenizer("words");
     // "hello" and " world" never merge across the space, although "o" + " " ... exists as bytes.
