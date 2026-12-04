@@ -80,7 +80,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes |
 | The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients |
 | Watchdog | a step that runs longer than 600 s fails its engine; its requests end with the reason |
-| Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go (host and, on Vulkan, every command's device time and the gaps between them) ([options.md](options.md#the-line-of-requests)) |
+| Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go (host and, on Vulkan, the device's time from each barrier to the next and the gaps between batches) ([options.md](options.md#the-line-of-requests)) |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Version | `ares --version` names the version, the commit and the day of the build; so do the log's first line and `/props` |
 | Self-check | `ares --self-check quick\|full`: the machine, the 0.8B against the CPU reference on every device, fixed benchmarks of the models found; a JSON report and a summary for a hardware report, sent nowhere ([self-check.md](self-check.md)) |

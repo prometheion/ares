@@ -33,13 +33,22 @@ GPU that CUDA 13 does not run on.
   attention block.
 - **The step profile** (#134, `src/profile.rs`, the server's `--step-profile
   <STEPS>`). On a device whose streams take a profile
-  (`Device::profile_streams`), every command is framed by a timestamp at the
-  top of the pipe after its barrier and one at the bottom; a stream's profile
-  (`Stream::take_profile`) is the commands' own time by kernel, the device's
-  time between two commands of a batch (the barrier and the launch), between
-  two batches of one take (the device waiting for the host to submit) and
-  before the take's first command (between steps, where the runtime takes it
-  once a step), and the device's submissions and host waits. The runtime's
+  (`Device::profile_streams`), a timestamp at the top of the pipe follows every
+  barrier and one at the bottom of the pipe ends every batch. A stream's profile
+  (`Stream::take_profile`) is the time from each barrier to the next by the
+  kernel after it (the command, the barrier after it and the next launch, with
+  the commands that ran beside it), the time between two batches of one take
+  (the device waiting for the host to submit) and before the take's first
+  command (between steps, where the runtime takes it once a step), and the
+  device's submissions and host waits. The barriers' own time is not split
+  out: the shortest kind of command bounds it from above. No timestamp sits at
+  the bottom of the pipe inside a batch, because RADV writes one through an
+  end-of-pipe event and makes the next barrier wait for that event
+  (`radv_CmdWriteTimestamp2`, `pending_timestamp_flush_bits`), which an
+  unprofiled step does not do; a top timestamp RADV writes after it has
+  flushed what the barrier asked for. The first version of the profile framed
+  every command with a bottom timestamp too; its numbers in
+  `docs/dev/experiments/vulkan-step.md` are of that version. The runtime's
   device threads add the host's time recording and waiting a step and log a
   line every `STEPS` steps. A kernel is named by its shader (the image's name
   in `shader_images.rs`, its variant after `#`), its entry point where that is

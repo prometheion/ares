@@ -441,10 +441,10 @@ impl Device {
     }
 
     /// Whether the streams made on this device from now on take a profile of their commands
-    /// (`crate::profile`): two timestamps for every command, read by
-    /// [`crate::Stream::take_profile`]. It costs the device a little time between commands and
-    /// the host the reading of the timestamps, so it is off unless asked for. A device whose
-    /// queue writes no timestamps is refused.
+    /// (`crate::profile`): a timestamp after every barrier and one at the end of every batch,
+    /// read by [`crate::Stream::take_profile`]. It costs the device the writes of the timestamps
+    /// and the host their reading, so it is off unless asked for. A device whose queue writes no
+    /// timestamps is refused (its streams stay unprofiled).
     pub fn profile_streams(&self, on: bool) -> Result<()> {
         if on && self.0.physical.timestamp_valid_bits == 0 {
             return Err(Error::Unsupported {

@@ -103,7 +103,7 @@ use crate::device::{Device, lock};
 use crate::error::{Check, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
-use crate::profile::{self, Label, WorkProfile};
+use crate::profile::{self, Label, Stamp, WorkProfile};
 use crate::transfer::{WORK_STAGES, full_barrier};
 
 /// Commands a stream records before it submits the batch on its own.
@@ -202,22 +202,22 @@ impl Since {
     }
 }
 
-/// The most commands of one batch that get timestamps; a batch of more records the rest
-/// without them.
+/// The most timestamps of one batch after its barriers; the commands after them in a batch of
+/// more count under the last one.
 const MOST_TIMED: u32 = 1024;
 
 /// What a profiled stream keeps ([`crate::profile`]).
 struct Profiling {
-    /// A pool of two timestamps per command for each command buffer.
+    /// A pool of a timestamp per barrier and one for the end, for each command buffer.
     pools: HashMap<vk::CommandBuffer, vk::QueryPool>,
-    /// Commands of the open buffer whose timestamps are written.
-    labels: Vec<Label>,
+    /// The timestamps written in the open buffer, after its barriers.
+    stamps: Vec<Stamp>,
     /// Submitted buffers whose timestamps are not read yet, with the timeline value that marks
     /// each done.
-    pending: VecDeque<(u64, vk::CommandBuffer, Vec<Label>)>,
+    pending: VecDeque<(u64, vk::CommandBuffer, Vec<Stamp>)>,
     /// What the batches read since the last take measured.
     read: WorkProfile,
-    /// The tick at which the last measured command ended.
+    /// The tick at which the last measured batch ended.
     end: Option<u64>,
     /// Whether the next batch read is the first since a take.
     first_of_take: bool,
@@ -239,7 +239,7 @@ pub(crate) struct StreamInner {
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
     batch: u32,
-    /// The commands of a batch that get timestamps, on a profiled stream.
+    /// The barriers of a batch that get timestamps, on a profiled stream.
     timed: u32,
     state: Mutex<State>,
 }
@@ -275,7 +275,7 @@ impl StreamInner {
         let batch = batch.max(1);
         let profile = device.profiled().then(|| Profiling {
             pools: HashMap::new(),
-            labels: Vec::new(),
+            stamps: Vec::new(),
             pending: VecDeque::new(),
             read: WorkProfile::default(),
             end: None,
@@ -358,7 +358,7 @@ impl StreamInner {
                 None => {
                     let info = vk::QueryPoolCreateInfo::default()
                         .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(2 * self.timed);
+                        .query_count(self.timed + 1);
                     // SAFETY: the device is alive and its queue writes timestamps (checked
                     // when its streams were set to be profiled).
                     let pool = match unsafe { raw.create_query_pool(&info, None) } {
@@ -376,8 +376,8 @@ impl StreamInner {
             };
             // SAFETY: the buffer is recording; the pool's earlier timestamps were read (its
             // batch finished and `read_timestamps` ran above).
-            unsafe { raw.cmd_reset_query_pool(cb, pool, 0, 2 * self.timed) };
-            profile.labels.clear();
+            unsafe { raw.cmd_reset_query_pool(cb, pool, 0, self.timed + 1) };
+            profile.stamps.clear();
         }
         state.open = Some(cb);
         state.commands = 0;
@@ -433,23 +433,33 @@ impl StreamInner {
             }
             state.since = Since { known: true, ..Since::default() };
         }
-        // The command's timestamps on a profiled stream: after the barrier, and when it has
-        // finished.
+        // A timestamp after the barrier on a profiled stream, at the top of the pipe (one at the
+        // bottom would make RADV's next barrier wait for an end-of-pipe event: `crate::profile`).
+        // A command without a barrier counts under the timestamp before it.
         let timed = state.profile.as_ref().and_then(|profile| {
-            let at = profile.labels.len() as u32;
-            (at < self.timed).then(|| (profile.pools[&cb], 2 * at))
+            let at = profile.stamps.len() as u32;
+            (!independent && at < self.timed).then(|| (profile.pools[&cb], at))
         });
         if let Some((pool, at)) = timed {
             // SAFETY: the buffer is recording; the query was reset when the buffer was begun.
             unsafe { raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, at) };
         }
         let recorded = record(raw, cb, &mut state.bound);
-        if let (Some((pool, at)), Some(profile)) = (timed, &mut state.profile) {
-            // SAFETY: as above.
-            unsafe {
-                raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, at + 1);
+        if let Some(profile) = &mut state.profile {
+            if timed.is_some() {
+                profile.stamps.push(Stamp::new(if recorded.is_ok() {
+                    label()
+                } else {
+                    Label::Mark
+                }));
             }
-            profile.labels.push(if recorded.is_ok() { label() } else { Label::Mark });
+            if let (Ok(()), Some(stamp)) = (&recorded, profile.stamps.last_mut()) {
+                match work {
+                    Work::Kernel => stamp.kernels += 1,
+                    Work::Transfer => stamp.transfers += 1,
+                    Work::Mark => {}
+                }
+            }
         }
         recorded?;
         state.since.add(work);
@@ -478,7 +488,14 @@ impl StreamInner {
             let to_host = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);
-            // SAFETY: the buffer is recording and owned by this stream.
+            // The end of a profiled batch, at the bottom of the pipe: nothing in the buffer
+            // comes after it to wait for it.
+            let end = state.profile.as_ref().and_then(|profile| {
+                let at = profile.stamps.len() as u32;
+                (at > 0).then(|| (profile.pools[&cb], at))
+            });
+            // SAFETY: the buffer is recording and owned by this stream; the query was reset
+            // when the buffer was begun.
             let ended = unsafe {
                 raw.cmd_pipeline_barrier(
                     cb,
@@ -489,6 +506,9 @@ impl StreamInner {
                     &[],
                     &[],
                 );
+                if let Some((pool, at)) = end {
+                    raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, at);
+                }
                 raw.end_command_buffer(cb)
             };
             if let Err(code) = ended {
@@ -527,8 +547,8 @@ impl StreamInner {
             };
             state.in_flight.push_back((cb, value));
             if let Some(profile) = &mut state.profile {
-                let labels = std::mem::take(&mut profile.labels);
-                profile.pending.push_back((value, cb, labels));
+                let stamps = std::mem::take(&mut profile.stamps);
+                profile.pending.push_back((value, cb, stamps));
             }
         }
         Ok(())
@@ -549,11 +569,11 @@ impl StreamInner {
                 break;
             }
             let pool = profile.pools[cb];
-            let (_, _, labels) = profile.pending.pop_front().expect("a pending batch");
-            if labels.is_empty() {
+            let (_, _, stamps) = profile.pending.pop_front().expect("a pending batch");
+            if stamps.is_empty() {
                 continue;
             }
-            let mut ticks = vec![0u64; labels.len() * 2];
+            let mut ticks = vec![0u64; stamps.len() + 1];
             // SAFETY: the pool is alive and the batch that wrote these queries has finished;
             // without the wait flag the call does not block.
             let read = unsafe {
@@ -572,7 +592,7 @@ impl StreamInner {
             let first = std::mem::replace(&mut profile.first_of_take, false);
             profile::add_batch(
                 &mut profile.read,
-                &labels,
+                &stamps,
                 &ticks,
                 period,
                 mask,

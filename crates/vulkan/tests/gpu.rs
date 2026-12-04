@@ -996,7 +996,8 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
 
 /// Commands marked independent (`Stream::next_independent`) run without a barrier between
 /// them and still give the right answers, and the command after them sees all their writes.
-/// On a device whose streams take a profile, the profile counts every launch by its kernel.
+/// On a device whose streams take a profile, the profile counts every launch, and every
+/// barrier by the kernel after it.
 #[test]
 fn independent_commands_run_side_by_side_and_the_profile_counts_them() {
     if gpus().is_none() {
@@ -1035,7 +1036,10 @@ fn independent_commands_run_side_by_side_and_the_profile_counts_them() {
         let profile = stream.take_profile().unwrap().expect("a profiled stream");
         eprintln!("{device:?}: {}", profile.summary(u64::from(ROUNDS), 3));
         assert_eq!(profile.dispatches, u64::from(4 * ROUNDS));
-        assert_eq!(profile.kernels[&std::sync::Arc::from("add_f32")].count, u64::from(4 * ROUNDS));
+        // The second launch of a round has no barrier and counts under the first's (the
+        // batches of 16, 32, ... start at a round, so it is never the first of a batch).
+        assert_eq!(profile.barriers, u64::from(3 * ROUNDS));
+        assert_eq!(profile.kernels[&std::sync::Arc::from("add_f32")].count, u64::from(3 * ROUNDS));
         assert!(profile.busy_ns > 0.0 && profile.unread == 0, "{profile:?}");
         assert!(profile.submits >= 1 && profile.host_waits <= 2 * u64::from(ROUNDS));
         // What was taken is gone; a stream of an unprofiled device has none.
