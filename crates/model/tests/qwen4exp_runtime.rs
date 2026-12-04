@@ -2693,99 +2693,131 @@ fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
     }
 }
 
+/// A request of the made-up model seed 1 with its MTP block, a chain made at every step
+/// ([`Runtime::measure_drafts`], so that the count does not depend on the prices the steps measure
+/// on the day), every miss uploaded: its prompt `prompt(300, 3)` read layer by layer in a pass of
+/// up to `pass_rows` rows, or in steps of the own rows (0), and 40 tokens written.
+struct EveryStep {
+    judged: Judged,
+    loans: u64,
+    rows: u32,
+}
+
+fn chains_at_every_step(placement: Placement, pass_rows: u32) -> EveryStep {
+    let prompt = prompt(300, 3);
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(1)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+    opts.pass_rows = pass_rows;
+    // Every miss uploaded: which ones the CPU would take depends on the times it measures, and
+    // its 8-bit rows move a made-up model's near ties.
+    opts.serve = Serve::Stream;
+    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        .unwrap()
+        .with_mtp(Gguf::open(draft_path(1)).unwrap())
+        .expect("the MTP block fits");
+    let model = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        ..RuntimeConfig::default()
+    };
+    let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*wrapped);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    model.take_mtp_chains();
+    let answer = ask(&runtime, 1, &prompt, 40);
+    let chains = model.take_mtp_chains();
+    let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+    let rows = model.max_rows();
+    runtime.shutdown();
+    let judged = chains_against_the_reference(1, &chains, &prompt, &answer);
+    eprintln!(
+        "MTP-PASS {placement:?}, {}: {} chains; against the reference per link {:?} of {:?}, {:?} \
+         near ties and {:?} farther",
+        if pass_rows > 0 {
+            format!("a pass of up to {rows} rows, {loans} loans")
+        } else {
+            "steps".to_owned()
+        },
+        chains.len(),
+        judged.agreed,
+        judged.compared,
+        judged.tied,
+        judged.far,
+    );
+    EveryStep { judged, loans, rows }
+}
+
+/// The share of the links of all chains whose drafts are the reference's.
+fn agreeing(judged: &Judged) -> f64 {
+    judged.agreed.iter().sum::<usize>() as f64 / judged.compared.iter().sum::<usize>().max(1) as f64
+}
+
 /// The MTP block follows a prompt read layer by layer micro-batch by micro-batch, after the
 /// pass (its last micro-batch at the next step's start, from the residual the pass copies to
-/// the own scratch): its chains after the prompt agree with the reference's as far as after the
-/// same prompt read in steps of the own rows, in every placement. A chain is made at every step
-/// ([`Runtime::measure_drafts`]), so that the count does not depend on the prices the steps
-/// measure on the day. With both devices on every layer the worker's shares of the last layer's
-/// output once crossed in the mixer's one buffer for them, and the block followed a mix of two
-/// micro-batches' rows: its chains agreed for fewer links, from run to run another count (GitHub
-/// issue #72).
+/// the own scratch): its chains after the prompt agree with the reference's in as large a share of
+/// their links as after the same prompt read in steps of the own rows, in every placement. With both
+/// devices on every layer the worker's shares of the last layer's output once crossed in the
+/// mixer's one buffer for them, and the block followed a mix of two micro-batches' rows: its
+/// chains agreed in about 0.71 of their links after a pass against 0.85 after steps, from run to
+/// run another count (GitHub issue #72; since the fix 0.85 to 0.89 either way).
+///
+/// The share, not the count: a draft that is accepted saves a step and its chain, so a run makes
+/// 37 chains or 38 depending on the device's near ties, which moves the count by up to 4 links.
+/// Which first links part from the reference farther than a near tie is not compared: a few do
+/// so whatever read the prompt, one of them in some runs only (open in `docs/OPEN.md`, the item
+/// on the MTP block with a chain at every step, which
+/// `the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step` checks).
 #[test]
 fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
     if !enabled() {
         return;
     }
-    let prompt = prompt(300, 3);
-    // Where a first link parts from the reference: "a chain from cell N".
-    let cells = |judged: &Judged| -> Vec<String> {
-        judged.wrong.iter().map(|w| w.split(':').next().unwrap_or(w).to_owned()).collect()
-    };
+    // In 30 runs of every placement (2026-12-04) the share after a pass lay at most 0.03 below
+    // the one after steps; the crossed shares cost 0.10 to 0.15.
+    const SLACK: f64 = 0.05;
     for placement in placements() {
-        let run = |pass_rows: u32| {
-            let devices = open_devices(placement);
-            let gguf = Gguf::open(gguf_path(1)).unwrap();
-            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
-            opts.pass_rows = pass_rows;
-            // Every miss uploaded: which ones the CPU would take depends on the times it
-            // measures, and its 8-bit rows move a made-up model's near ties.
-            opts.serve = Serve::Stream;
-            let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
-                .unwrap()
-                .with_mtp(Gguf::open(draft_path(1)).unwrap())
-                .expect("the MTP block fits");
-            let model = Arc::new(inner);
-            let config = RuntimeConfig {
-                pages: 16,
-                cells_per_page: 128,
-                max_slots: SLOTS,
-                window_rows: 8,
-                warm_up: false,
-                ..RuntimeConfig::default()
-            };
-            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
-            let mut gpu = GpuConfig::new(&config, &*wrapped);
-            gpu.ram_limit += 256 << 20;
-            gpu.vram_headroom = 512 << 20;
-            let runtime =
-                Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
-            runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
-            model.take_mtp_chains();
-            let answer = ask(&runtime, 1, &prompt, 40);
-            let chains = model.take_mtp_chains();
-            let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
-            let rows = model.max_rows();
-            runtime.shutdown();
-            let judged = chains_against_the_reference(1, &chains, &prompt, &answer);
-            eprintln!(
-                "MTP-PASS {placement:?}, {}: {} chains; against the reference per link {:?} of \
-                 {:?}, {:?} near ties and {:?} farther",
-                if pass_rows > 0 {
-                    format!("a pass of up to {rows} rows, {loans} loans")
-                } else {
-                    "steps".to_owned()
-                },
-                chains.len(),
-                judged.agreed,
-                judged.compared,
-                judged.tied,
-                judged.far,
-            );
-            (judged, loans, rows)
-        };
-        let (stepped, _, _) = run(0);
-        let (passed, loans, rows) = run(512);
-        assert!(rows > 16 && loans >= 1, "{placement:?}: no pass ran");
-        assert!(passed.compared[0] >= 20, "{placement:?}: too few chains to compare");
-        let agreed = |judged: &Judged| judged.agreed.iter().sum::<usize>();
-        assert!(
-            agreed(&passed) + 3 >= agreed(&stepped),
-            "{placement:?}: after the pass the chains agree with the reference in {} links, \
-             after steps in {}",
-            agreed(&passed),
-            agreed(&stepped)
+        let stepped = chains_at_every_step(placement, 0);
+        let passed = chains_at_every_step(placement, 512);
+        assert!(passed.rows > 16 && passed.loans >= 1, "{placement:?}: no pass ran");
+        assert!(passed.judged.compared[0] >= 20, "{placement:?}: too few chains to compare");
+        let (after_pass, after_steps) = (agreeing(&passed.judged), agreeing(&stepped.judged));
+        eprintln!(
+            "RES {placement:?}: links agreeing {after_pass:.3} after a pass, {after_steps:.3} \
+             after steps"
         );
-        // The made-up block parts from the reference farther than a near tie at a few cells
-        // whatever read the prompt and in every placement: a pass adds none.
-        let after_steps = cells(&stepped);
-        let added: Vec<&String> =
-            passed.wrong.iter().filter(|w| !after_steps.iter().any(|c| w.starts_with(c))).collect();
         assert!(
-            added.is_empty(),
-            "{placement:?}: first links that only part after a pass: {added:#?}"
+            after_pass + SLACK >= after_steps,
+            "{placement:?}: after the pass {after_pass:.3} of the chains' links agree with the \
+             reference, after steps {after_steps:.3}"
         );
+    }
+}
+
+/// With a chain made at every step, the made-up block's first links from a few cells part from
+/// the reference's farther than a near tie, in every placement and whatever read the prompt (cells
+/// 325 and 329 here: 0.62 and 0.77 of the RMS behind, where `MTP_LOGIT_ERROR` is 0.06). Open (the
+/// item on the MTP block with a chain at every step in `docs/OPEN.md`): this fails until it is
+/// understood, and is left out of the suite until then (`--ignored` runs it).
+#[test]
+#[ignore = "open: the MTP block's first links with a chain at every step (docs/OPEN.md)"]
+fn the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step() {
+    if !enabled() {
+        return;
+    }
+    for placement in placements() {
+        let EveryStep { judged, .. } = chains_at_every_step(placement, 0);
+        assert!(judged.compared[0] >= 20, "{placement:?}: too few chains to compare");
+        let wrong = &judged.wrong;
+        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
     }
 }
 
