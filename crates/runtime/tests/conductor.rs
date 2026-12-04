@@ -945,7 +945,7 @@ fn the_ngram_drafter_joins_the_model_drafter_when_there_is_one() {
 
 #[test]
 fn the_model_hears_once_that_the_steps_that_measure_are_done() {
-    // Their picks are no text's: Flash-Next forgets the heat they left.
+    // Their picks are no text's: Flash-Next's heat learns nothing from them.
     let (rt, model) = drafting_runtime(&[0.5], 8, true, None);
     alone(&rt, "a text", Some(20));
     assert_eq!(model.measured_calls(), 1);
@@ -1234,6 +1234,85 @@ fn the_calibration_finds_the_edge_of_a_launch_and_the_cost_of_a_link() {
     assert_eq!(chain.len(), 7, "{chain:?}");
     assert!(chain.iter().all(|(links, ms)| (ms / f64::from(*links) - 0.3).abs() < 1e-9));
     assert!(calibration.steps > 30 && calibration.seconds > 0.0, "{calibration:?}");
+}
+
+/// An engine whose owner measures the price of a step later (#70): the warm-up runs its first
+/// steps only, and [`Runtime::measure_prices`] measures what a step costs then, on what the
+/// owner has made of the devices meanwhile (here a device that was slow at the start, as the
+/// tiers of a mixture of experts are cold before they are filled). A text read before the
+/// measurement is the same after it.
+#[test]
+fn the_owner_measures_the_prices_later_on_the_devices_as_they_are_then() {
+    let model = drafting_model(&[0.97], 64);
+    let filled = Arc::new(AtomicBool::new(false));
+    let config = RuntimeConfig {
+        window_rows: 8,
+        warm_up: true,
+        warm_up_prices: false,
+        ..config(true, 4096)
+    };
+    let rt = runtime_with(&model, config, |e| {
+        let filled = filled.clone();
+        e.with_step_cost(move |rows| match filled.load(Ordering::Relaxed) {
+            true => launches(rows),
+            false => launches(rows) * 20,
+        })
+        .with_link_cost(Duration::from_micros(300))
+        .without_sleeping()
+    });
+    assert_eq!(snapshot(&rt).calibration, None, "nothing measured at the start");
+    assert_eq!(model.measured_calls(), 0);
+    let before = alone(&rt, "a text read before the measurement", Some(40));
+    filled.store(true, Ordering::Relaxed);
+    rt.measure_prices().unwrap();
+    assert_eq!(model.measured_calls(), 1);
+    let calibration = snapshot(&rt).calibration.expect("measured");
+    assert!(calibration.step_ms.len() >= 24, "{:?}", calibration.step_ms);
+    for (rows, ms) in &calibration.step_ms {
+        assert!((ms - launches_ms(*rows)).abs() < 1e-9, "{rows} rows: {ms} ms");
+    }
+    assert!(calibration.held.is_empty(), "{:?}", calibration.held);
+    assert_eq!(calibration.chain_ms[0].len(), 7, "{:?}", calibration.chain_ms);
+    let after = alone(&rt, "a text read before the measurement", Some(40));
+    assert_eq!(after.text, before.text);
+    assert_eq!(after.usage.output_hash, before.usage.output_hash);
+}
+
+/// A size that measures more than a size of more rows waited for something that was not its
+/// work (on Flash-Next, an expert from the drive that the step of more rows then found in a
+/// tier): its price is held to that of the larger one, so the prices rise with the rows, and
+/// the calibration says what it measured.
+#[test]
+fn a_size_that_measures_more_than_a_larger_one_is_priced_as_that_one() {
+    let model = drafting_model(&[0.97], 64);
+    let config = RuntimeConfig { window_rows: 8, warm_up: true, ..config(true, 4096) };
+    let slow = |rows: u32| match rows {
+        2 => Duration::from_millis(40),
+        rows => launches(rows),
+    };
+    let rt = runtime_with(&model, config, |e| {
+        e.with_step_cost(slow).with_link_cost(Duration::from_micros(300)).without_sleeping()
+    });
+    let calibration = snapshot(&rt).calibration.expect("the warm-up measured");
+    assert_eq!(calibration.held, [(2, 40.0)]);
+    let step = |rows: u32| calibration.step_ms.iter().find(|(n, _)| *n == rows).unwrap().1;
+    assert!((step(2) - launches_ms(3)).abs() < 1e-9, "{:?}", calibration.step_ms);
+    assert!(calibration.step_ms.windows(2).all(|w| w[0].1 <= w[1].1), "{:?}", calibration.step_ms);
+}
+
+/// The measurement waits for no request: while one runs, it is refused, and the request is not
+/// disturbed.
+#[test]
+fn the_prices_are_not_measured_while_a_request_runs() {
+    let model = model(roomy);
+    let rt = runtime(&model, false);
+    let handle = start(&rt, request("a text that runs a while", None)).expect("accepted");
+    wait_until("the request runs", &rt, |s| !s.is_empty());
+    let error = rt.measure_prices().unwrap_err();
+    assert!(error.to_string().contains("requests run"), "{error}");
+    rt.cancel(handle.id);
+    let run = handle.finish();
+    assert_eq!(run.finish, FinishReason::Cancelled);
 }
 
 #[test]

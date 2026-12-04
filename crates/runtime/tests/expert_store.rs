@@ -136,6 +136,28 @@ fn an_entry_appears_only_after_the_bytes() {
     rig.assert_usable(1, 2);
 }
 
+/// The steps that measure what a step costs route token 0 at every position, and they run
+/// after the tiers were filled from the usage profile (#70): with the store told so
+/// ([`ExpertStore::learn`]), they leave the heat as it was, and it does not age with them.
+#[test]
+fn steps_that_teach_nothing_leave_the_heat_as_it_was() {
+    let mut rig = rig(4, 8, recent_first);
+    rig.step(&[&[1, 2][..], &[3, 4][..], &[5, 6][..]]);
+    let heat = |rig: &Rig| -> Vec<Vec<f32>> {
+        (0..LAYERS).map(|l| rig.store.heat().layer(l).to_vec()).collect()
+    };
+    let before = heat(&rig);
+    rig.store.learn(false);
+    for _ in 0..3 {
+        rig.step(&[&[7, 8][..], &[9, 10][..], &[11, 12][..]]);
+    }
+    assert_eq!(heat(&rig), before, "the steps that measure taught the heat");
+    rig.store.learn(true);
+    rig.step(&[&[7, 8][..], &[9, 10][..], &[11, 12][..]]);
+    let after = heat(&rig);
+    assert!(after[0][7] > 0.0 && after[0][1] < before[0][1], "{after:?}");
+}
+
 #[test]
 fn an_evicted_expert_goes_down_to_ram_and_comes_back_without_a_read() {
     // 3 slots per layer in VRAM (2 for a step, 1 free), 6 in RAM.
@@ -687,6 +709,93 @@ mod hybrid {
             "{promotions} promotions into {} slots given back",
             loan.slots
         );
+    }
+
+    /// A loan that holds every slot it can give leaves a layer its top-k in VRAM, and a
+    /// generating step beside it (a window of four rows) then picks more distinct experts of
+    /// the layer than that: the two the loan left, and six that RAM holds or only the file,
+    /// with a RAM tier as small as it may be. Whatever the split gives the link or the CPU,
+    /// the store brings every one of them, through the link into a slot or through the CPU,
+    /// and the step ends (#71).
+    #[test]
+    fn a_step_beside_a_loan_that_holds_every_slot_it_can_give_ends() {
+        for serve in [Serve::Measured, Serve::Cpu] {
+            let mut rig = rig(8, 2, serve);
+            fast_link(&mut rig);
+            let act = rig.act.clone();
+            // Steps that use eight experts of every layer, two at a time: they are the
+            // members.
+            for step in 0..8u32 {
+                rig.store.begin_step();
+                for layer in 0..LAYERS {
+                    let a = (step * 2) % 8;
+                    let groups = [group(a, 0.5), group(a + 1, 0.5)];
+                    rig.store.routed_rows(layer, step, 1, &groups, &act).unwrap();
+                    rig.until("served", |store| {
+                        store.waiting() == 0 && store.device(0).waiting() == 0
+                    });
+                }
+                rig.store.end_step().unwrap();
+                rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
+            }
+            // The loan takes all it can: each layer keeps its top-k.
+            let lendable = rig.store.lendable_pieces(0)[0];
+            let loan = lend_one(&mut rig.store, lendable).unwrap().expect("a loan");
+            rig.until("lent", |store| store.is_settled() && store.device(0).waiting() == 0);
+            assert!(rig.store.scratch_ready(0).unwrap(), "{loan:?}");
+            for layer in 0..LAYERS {
+                assert_eq!(rig.store.slots(layer).0, 2, "layer {layer} beside the loan");
+            }
+            // Four rows of two picks each, eight experts of every layer, each for one row:
+            // what VRAM kept first, so that no slot is left that the step did not pick.
+            let x: Vec<f32> =
+                (0..4 * 256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+            let act4 = quantize_activations(&x, 256);
+            let token = 100;
+            rig.store.begin_step();
+            for layer in 0..LAYERS {
+                let mut experts: Vec<u32> =
+                    (0..EXPERTS).filter(|e| rig.store.in_vram(layer, *e)).collect();
+                assert_eq!(experts.len(), 2, "layer {layer} keeps its top-k");
+                let others: Vec<u32> =
+                    (0..EXPERTS).rev().filter(|e| !experts.contains(e)).take(6).collect();
+                experts.extend(others);
+                let groups: Vec<RouteGroup> = experts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, expert)| {
+                        let row = i / 2;
+                        let mut weight = [0.0; 8];
+                        weight[row] = 0.5;
+                        RouteGroup { expert: *expert, slot: None, rows: 1 << row, weight }
+                    })
+                    .collect();
+                assert_eq!(rig.store.routed_rows(layer, token, 4, &groups, &act4).unwrap(), 6);
+                rig.until("the layer's experts", |store| {
+                    store.waiting() == 0 && store.device(0).waiting() == 0
+                });
+                // What the CPU computed is what the kernels would; the others have slots.
+                let claimed = match &rig.store.device(0).share(layer).claimed {
+                    Some((t, claimed)) if *t == token => claimed.clone(),
+                    _ => Vec::new(),
+                };
+                if !claimed.is_empty() {
+                    let sums = rig.delivered(layer, token);
+                    let claimed: Vec<RouteGroup> =
+                        claimed.iter().map(|g| groups[*g as usize]).collect();
+                    assert_close(&sums, &reference_rows(layer, &act4, &claimed, 4));
+                }
+                for (g, group) in groups.iter().enumerate() {
+                    if !claimed.contains(&(g as u32)) {
+                        let entry = rig.store.device(0).entry(layer, group.expert);
+                        assert!(entry >= 0, "{serve:?}: layer {layer} expert {}", group.expert);
+                    }
+                }
+            }
+            rig.store.end_step().unwrap();
+            rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
+            rig.store.return_scratch(0).unwrap();
+        }
     }
 
     #[test]
@@ -2490,6 +2599,54 @@ fn a_loan_of_vram_takes_the_last_slots_of_the_pool_and_gives_them_back_empty() {
     let stats = rig.store.take_stats();
     assert_eq!(stats.scratch_loans, 1);
     assert!(stats.scratch_moves > 0, "what stayed in the lent slots moved");
+}
+
+/// A store without the CPU half (`Serve::Stream`) uploads every miss, so a loan of all it can
+/// give leaves each layer the picks of a step of the most rows, not a row's: a step of four
+/// rows beside it, eight distinct experts of every layer, gets every one into a slot and
+/// ends. With a row's picks left (the floor of a store with the CPU half) the six it misses
+/// would wait for ever for slots the step picked (#71).
+#[test]
+fn a_streaming_step_of_many_rows_beside_a_loan_of_all_it_can_give_ends() {
+    // Steps of up to four rows of two picks: the floor is nine slots per layer, the tier
+    // twelve.
+    let mut rig = rig(12, 16, |config| config.max_rows = 4);
+    for step in 0..2 {
+        let picks: Vec<Vec<u32>> = (0..LAYERS)
+            .map(|l| (0..8).map(|e| (e + step * 3 + l as u32) % EXPERTS).collect())
+            .collect();
+        let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+        rig.step(&picks);
+    }
+    assert_eq!(rig.store.lendable_pieces(0), [(3 * (12 - 8)) as u64 * SLOT_BYTES]);
+    let lendable = rig.store.lendable_pieces(0)[0];
+    let loan = lend_one(&mut rig.store, lendable).unwrap().expect("a loan");
+    rig.settle();
+    assert!(rig.store.scratch_ready(0).unwrap(), "{loan:?}");
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.slots(layer).0, 8, "layer {layer} beside the loan");
+    }
+    // Eight distinct experts of every layer, two that VRAM holds and six it does not: no slot
+    // is left that the step did not pick.
+    let picks: Vec<Vec<u32>> = (0..LAYERS)
+        .map(|layer| {
+            let mut picks: Vec<u32> =
+                (0..EXPERTS).filter(|e| rig.store.in_vram(layer, *e)).take(2).collect();
+            let others: Vec<u32> =
+                (0..EXPERTS).rev().filter(|e| !rig.store.in_vram(layer, *e)).take(6).collect();
+            picks.extend(others);
+            picks
+        })
+        .collect();
+    let picks: Vec<&[u32]> = picks.iter().map(Vec::as_slice).collect();
+    rig.step(&picks);
+    for (layer, picks) in picks.iter().enumerate() {
+        for expert in *picks {
+            let entry = rig.store.device(0).entry(layer, *expert);
+            assert!(entry < loan.first as i32, "layer {layer} expert {expert} in {entry}");
+        }
+    }
+    rig.store.return_scratch(0).unwrap();
 }
 
 /// Every expert whose table entry names a slot is usable there, and no entry names a slot

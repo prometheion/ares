@@ -134,8 +134,8 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.abandon(part);
     }
 
-    fn measured(&self) {
-        self.inner.measured();
+    fn measuring(&self, on: bool) {
+        self.inner.measuring(on);
     }
 
     fn idle(&self) {

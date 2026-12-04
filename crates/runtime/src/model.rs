@@ -848,12 +848,16 @@ pub trait Model: Send + Sync + 'static {
         Ok(())
     }
 
-    /// The steps that measure what a step costs have run (the conductor's
-    /// warm-up, before the first request). They read a made-up text, token 0
-    /// at every position, so what a model learns from the text of its steps
-    /// (which experts a text picks) should forget them. Called once, on the
-    /// conductor's thread, while no step runs.
-    fn measured(&self) {}
+    /// The steps that measure what a step costs begin (`true`) or have ended
+    /// (`false`): the conductor's warm-up, or [`crate::Runtime::measure_prices`]
+    /// before the first request. They read a made-up text, token 0 at every
+    /// position, so what a model learns from the text of its steps (which
+    /// experts a text picks) does not learn from them, and what it learned
+    /// before stays as it was. Called on the conductor's thread while no step
+    /// runs, once each way.
+    fn measuring(&self, on: bool) {
+        let _ = on;
+    }
 
     /// Nothing runs and nobody waits: the conductor is about to sleep until a
     /// request comes. A model gives back here what it holds only for the

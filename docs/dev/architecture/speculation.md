@@ -117,17 +117,28 @@ turn.
 
 The measurement at load stays. It gives every size a price before the first
 request, taken together under the same conditions, which is the shape of the
-table (where a launch ends), and it pays the first use of every kernel. Its
-level is not trusted: on cold tiers it is too high for every size, the one row
-that runs comes down with its first steps, and the windows are tried again
-after 256 steps (`windows_priced_out_on_a_cold_start_are_tried_again_and_chosen_when_they_pay`
-in `crates/runtime/tests/conductor.rs` states exactly that device). The server
-of Flash-Next fills the tiers of experts after the warm-up and then makes every
-price old (`Runtime::age_prices`), so that the windows are tried again from the
-first steps on the filled tiers
-(`windows_priced_out_on_a_cold_start_are_tried_at_once_when_the_prices_are_aged`).
-Before, a warm-up that measured two rows at 114.8 ms and one at 30.9 left a
-session shorter than 256 steps without a single draft verified.
+table (where a launch ends), and the warm-up's first steps pay the first use of
+every kernel. A price is a step's own cost, and it rises with the rows: a size
+that measured more than a size of more rows waited for something that was not
+its work (an expert from the drive that the larger step then found in a tier),
+and is held to the price of the larger one; the log says which sizes were held
+and what they measured (`Calibration::held`,
+`a_size_that_measures_more_than_a_larger_one_is_priced_as_that_one`).
+
+The server of Flash-Next measures after the tiers of experts are filled from the
+usage profile (#70): its warm-up runs only the first steps
+(`RuntimeConfig::warm_up_prices`), and `Runtime::measure_prices` runs the
+measurement once the fill is done, on pages of the pool that nobody holds
+(`the_steps_that_measure_the_prices_leave_what_the_cache_holds`), while the heat
+of the experts learns nothing from its steps (`Model::measuring`). Measured
+before the fill, every step of a few rows waited for the drive: one row 22.9 ms,
+two rows 118.7, three 166.4 and eight 80.9 on the two local cards (2026-11-25),
+which priced every window out; the server then made every price old after the
+fill (`Runtime::age_prices`), so that the windows were tried again from the
+first steps, and before that a session shorter than 256 steps verified no draft
+at all. A price that is too high on a cold device still comes down as described
+above (`windows_priced_out_on_a_cold_start_are_tried_again_and_chosen_when_they_pay`,
+`windows_priced_out_on_a_cold_start_are_tried_at_once_when_the_prices_are_aged`).
 
 **The chain is cut by the drafter's own probability.** The acceptance per
 position is an average: it says that the third draft is right six times in

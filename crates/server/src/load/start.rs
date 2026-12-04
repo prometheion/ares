@@ -27,6 +27,10 @@ pub(crate) struct Engine {
     pub max_rows: u32,
     /// The tokens of context, for the advice when an estimate was too low.
     pub context: u32,
+    /// The loader measures the price of a step itself once the model serves
+    /// as it will ([`ares_runtime::Runtime::measure_prices`], [`log_prices`]):
+    /// the warm-up leaves it out.
+    pub prices_later: bool,
 }
 
 /// Starts the runtime over `model` on `devices` with `budget`: logs the
@@ -64,6 +68,7 @@ where
         cache_ram: budget.cache_ram(),
         ssd: budget.ssd.clone(),
         max_rows: engine.max_rows,
+        warm_up_prices: !engine.prices_later,
         generation_floor: options
             .generation_floor
             .unwrap_or(RuntimeConfig::default().generation_floor),
@@ -123,8 +128,7 @@ where
 
 /// What an engine found when it started: whether the prompt cache on SSD
 /// (`ssd`, when one was asked for) is in use and what its store holds, and
-/// the price of a step as the calibration measured it, by rows and for each
-/// of the model's `drafters` by drafts.
+/// the price of a step as the warm-up measured it ([`log_prices`]).
 pub(crate) fn log_started(
     runtime: &Runtime,
     ssd: Option<&SsdConfig>,
@@ -152,23 +156,40 @@ pub(crate) fn log_started(
             ),
         }
     }
-    if let Some(calibration) = snapshot.calibration {
-        let table = |points: &[(u32, f64)]| {
-            join(points.iter().map(|(n, ms)| format!("{n}: {ms:.1}")), ", ")
-        };
-        tracing::info!(
-            "the price of a step was measured in {:.1} s ({} steps), in ms by rows: {}{}",
-            calibration.seconds,
-            calibration.steps,
-            table(&calibration.step_ms),
-            calibration
-                .chain_ms
-                .iter()
-                .zip(drafters)
-                .map(|(chain, drafter)| {
-                    format!("; {} by drafts: {}", drafter.kind.name(), table(chain))
-                })
-                .collect::<String>()
-        );
-    }
+    log_prices(runtime, drafters);
+}
+
+/// The price of a step as it was measured, by rows and for each of the
+/// model's `drafters` by drafts, with the sizes whose price was held to that
+/// of a step of more rows; nothing before it was measured.
+pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) {
+    let Some(calibration) = runtime.snapshot().and_then(|snapshot| snapshot.calibration) else {
+        return;
+    };
+    let table =
+        |points: &[(u32, f64)]| join(points.iter().map(|(n, ms)| format!("{n}: {ms:.1}")), ", ");
+    let held = match calibration.held.is_empty() {
+        true => String::new(),
+        false => format!(
+            "; held to the price of a step of more rows, which measured less (what the smaller \
+             ones waited for, such as an expert from the drive, is not their work), measured: {}",
+            table(&calibration.held)
+        ),
+    };
+    tracing::info!(
+        "the price of a step was measured in {:.1} s ({} steps), in ms by rows: {}{held}{}",
+        calibration.seconds,
+        calibration.steps,
+        table(&calibration.step_ms),
+        calibration
+            .chain_ms
+            .iter()
+            .zip(drafters)
+            .map(|(chain, drafter)| format!(
+                "; {} by drafts: {}",
+                drafter.kind.name(),
+                table(chain)
+            ))
+            .collect::<String>()
+    );
 }

@@ -885,11 +885,11 @@ impl Model for Qwen4Exp {
         }
     }
 
-    fn measured(&self) {
-        // The measurement's picks are no text's: with a usage profile or
-        // without, the heat starts from what requests pick.
+    fn measuring(&self, on: bool) {
+        // The measurement's picks are no text's: the heat learns nothing from
+        // them, and keeps what the usage profile or the requests gave it.
         if let Some(flow) = self.flow.get() {
-            flow.lock_feed().store.forget_heat();
+            flow.lock_feed().store.learn(!on);
         }
     }
 

@@ -201,6 +201,11 @@ pub(crate) enum Command {
     /// The prices of steps and chains measured so far are old
     /// ([`crate::Runtime::age_prices`]).
     AgePrices,
+    /// Measure the price of a step and of the chains now
+    /// ([`crate::Runtime::measure_prices`]); the answer says how it went.
+    MeasurePrices {
+        reply: SyncSender<Result<(), crate::RuntimeError>>,
+    },
     /// The drafts of one of the model's drafters are measured from now on, in chains of so many, or
     /// no more ([`crate::Runtime::measure_drafts`]).
     MeasureDrafts(Option<(DrafterKind, u32)>),
@@ -1151,6 +1156,9 @@ impl Conductor {
             Command::AgePrices => {
                 self.prices.age();
                 self.drafting.chains.iter_mut().for_each(ares_sched::Curve::age);
+            }
+            Command::MeasurePrices { reply } => {
+                let _ = reply.send(self.measure_now());
             }
             Command::MeasureDrafts(measured) => {
                 let place = |kind| self.drafters.iter().position(|drafter| drafter.kind == kind);

@@ -387,3 +387,38 @@ What "off by" is: the root of the mean square of the difference over that of the
   file"), and exits after 0.3 to 1.1 s as before.
 - **VRAM**: of the 27B's block 335 MiB become 228 (9796 MiB on the first device, as the baseline); of
   Flash-Next's 512 experts 2.49 GiB become 0.66 GiB, which are slots of the model's. Nothing else of the plan changes.
+
+## The price of a step after the tiers are filled (2026-12-03, #70)
+
+Flash-Next Swift IQ2_XS with its MTP block (`mtp-q2_0.gguf` by path), the RTX 4070 and the RTX 3060, `--ram 8G`, the
+usage profile found (24470 experts with heat); then eight requests one after the other, 200 tokens each at
+temperature 0 without thinking (German, English, code). Main (cd4056fb) and `runtime/prices-after-fill` in turn,
+under the exclusive quiet lock; the load (`/proc/loadavg`) was 1.4 to 1.5 at every start and rose to 7 by the
+end of each run from work outside the lock. A first round (21:26 to 21:53) was disturbed by other work on the
+drive (a demand read of an expert took 5 to 18 ms against 3 in quiet runs) and is left out but for its prices.
+
+| run | measured | prices at load, ms by rows (1, 2, 3, 4, 8, 16, 256) | "loaded in" | fill | health | 8 requests |
+| --- | --- | --- | --- | --- | --- | --- |
+| main 1 | 7.1 s, 32 steps, cold | 15.0, 121.9, 142.8, 117.8, 66.0, 153.8, 742.3 | 12.5 s | 17.2 s, 20.30 GiB | 33.3 s | 50.0 s |
+| branch 1 | 3.3 s, 29 steps, after the fill | 29.5, 41.0, 50.9, 68.9, 75.9, 150.4, 528.3 | 3.8 s | 18.7 s, 22.94 GiB | 34.0 s | 50.9 s |
+| main 2 | 7.5 s, 32 steps, cold | 15.0, 123.1, 148.3, 147.3, 66.0, 152.2, 759.2 | 11.0 s | 17.8 s, 20.42 GiB | 29.6 s | 54.1 s |
+| branch 2 | 3.5 s, 29 steps, after the fill | 30.1, 40.5, 55.0, 57.7, 79.0, 160.0, 567.7 | 6.6 s | 19.0 s, 22.96 GiB | 30.0 s | 49.8 s |
+
+- **The prices rise with the rows** after the fill, where the cold ones fell and rose (2 rows eight times the price of
+  1, and 8 rows half that of 2). In branch 1 two sizes measured more than a larger one and were held to its price
+  (4 rows 75.2 ms, 7 rows 80.3). One row costs 24.8 to 30.1 ms instead of 15.0: on cold tiers the steps that measure
+  bring token 0's experts into empty VRAM slots and find them there; on the filled tiers they are not among the hot
+  ones and stay with the CPU and the slots on loan, as a text's misses do.
+- **Load**: the start of the engine is 5 to 9 s shorter (the cold measurement is gone); the fill reads 2.6 GiB more,
+  since no expert of the measurement is left in the slots, and takes 1.2 to 1.5 s longer; the measurement after it
+  takes 3.3 to 3.5 s. From the start to the first answer to `/health` both took 30 to 34 s.
+- **The requests** took the same time (49.8 to 54.1 s for the eight), and the first two drafted as the later ones
+  (accepted of proposed in the first request: 71 of 113 and 77 of 131 on the branch, 88 of 160 and 55 of 123 on main).
+  Main's first requests drafted here too: since 2026-11-27 its prices are aged after the fill. The replies differ from
+  run to run on both builds (the CPU computes misses, `architecture/flash-next.md`).
+
+The 27B UD-Q4_K_S at the production settings (both cards, tensor split, `--parallel 2`, `--kv q5`, `--drafters mtp`,
+`--ram 16G`), main and the branch in turn (00:00 to 00:20, load 1.4 at each start; the first load of main, which also
+measured the drafter for its models directory, left out): "loaded in" 16.4 and 16.8 s against 16.6, `/health` after
+18.7 and 19.5 s against 19.4, the prices the same to 0.4 ms (1 row 24.7 and 24.9 against 24.8, 16 rows 43.2 to 43.5), 2.1 s
+of measuring against 2.2 (the branch counts the 52 steps of the measurement, main the warm-up's first three as well).

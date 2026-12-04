@@ -177,7 +177,8 @@ pub fn batch_rows(
     let weights = Weights::load(gguf, &config)?;
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, None)?;
     let own = opts.part.own_rows();
-    // A layer keeps a row's picks while a loan runs (`ExpertStore::scratch_floor`).
+    // A layer keeps a row's picks while a loan runs (`ExpertStore::scratch_floor`); a store
+    // without the CPU half (`Serve::Stream`) keeps a step's, which this does not count.
     let floor = config.experts.used as u64;
     // Per device: the bytes of a slot of each of its layers, and of the
     // layers of each of its pools (slots of one size), the largest first: a
