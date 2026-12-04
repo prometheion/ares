@@ -313,6 +313,51 @@ impl Synthetic {
         copies: bool,
     ) -> Vec<u8> {
         let s = &self.shape;
+        let mut file = File::default();
+        let layer = s.n_layer;
+        file.put(|f| f.str("general.architecture", "qwen4exp"));
+        file.put(|f| f.str("general.name", "ares synthetic qwen4exp MTP block, the fork's names"));
+        file.put(|f| f.u32("qwen4exp.block_count", layer as u32 + 1));
+        file.put(|f| f.u32("qwen4exp.nextn_predict_layers", 1));
+        file.put(|f| f.u32("qwen4exp.embedding_length", s.n_embd as u32));
+        file.put(|f| f.bool("qwen4exp.nextn_shared_target_tensors", !copies));
+        self.named_block(&mut file, experts, false);
+        if copies {
+            for name in ["token_embd.weight", "output.weight"] {
+                let values = self.normal(&format!("copy {name}"), s.n_embd * s.n_vocab, 1.0, 0.0);
+                file.tensor(name, &[s.n_embd, s.n_vocab], GgmlType::F32, &values);
+            }
+        }
+        file.build()
+    }
+
+    /// The bytes of the model file of [`Synthetic::bytes_with_types`] (with `experts` and the
+    /// float path of the stream mixers as BF16) laid out as llama.cpp's converter writes
+    /// Qwen4-35B-A3B: the products that read one input in one tensor, the rows of the first
+    /// followed by those of the second (`attn_qkv_gate`: query, key and value, then the output
+    /// gate; `ssm_beta_alpha`: the write strength, then the decay; `hc_*_down_inject`: the
+    /// stream mixer's down projection, then its inject). The stored rows are those of the
+    /// separate tensors, so the model is the same. With `block` the file carries the MTP block
+    /// of [`Synthetic::draft_bytes_named`] as the layer after the model's
+    /// (`nextn_predict_layers` 1, the per-layer arrays one entry longer), its mixers merged as
+    /// the model's are.
+    pub fn bytes_merged(&self, experts: Option<(GgmlType, GgmlType)>, block: bool) -> Vec<u8> {
+        let mut kept = File::keeping();
+        self.tensors(&mut kept, experts, None);
+        let mut file = File::default();
+        self.metadata_with(&mut file, block);
+        write_merged(&mut file, kept.take_kept());
+        if block {
+            self.named_block(&mut file, experts, true);
+        }
+        file.build()
+    }
+
+    /// Writes the MTP block of [`Synthetic::draft_bytes`] into `file` under the fork's names,
+    /// as layer `n_layer`; `merged` merges its stream mixers' down and inject as
+    /// [`Synthetic::bytes_merged`] does.
+    fn named_block(&self, file: &mut File, experts: Option<(GgmlType, GgmlType)>, merged: bool) {
+        let s = &self.shape;
         let mut packed = File::keeping();
         self.mtp_tensors(&mut packed, experts);
         let mut tensors: std::collections::HashMap<String, (Vec<usize>, GgmlType, Vec<u8>)> =
@@ -322,14 +367,7 @@ impl Synthetic {
                 .map(|(name, dims, ty, data)| (name, (dims, ty, data)))
                 .collect();
         let mut take = |name: &str| tensors.remove(name).unwrap_or_else(|| panic!("no {name}"));
-        let mut file = File::default();
         let layer = s.n_layer;
-        file.put(|f| f.str("general.architecture", "qwen4exp"));
-        file.put(|f| f.str("general.name", "ares synthetic qwen4exp MTP block, the fork's names"));
-        file.put(|f| f.u32("qwen4exp.block_count", layer as u32 + 1));
-        file.put(|f| f.u32("qwen4exp.nextn_predict_layers", 1));
-        file.put(|f| f.u32("qwen4exp.embedding_length", s.n_embd as u32));
-        file.put(|f| f.bool("qwen4exp.nextn_shared_target_tensors", !copies));
         let named = |what: &str| format!("blk.{layer}.{what}");
         // Rows of `rows` stored rows each, as the first `first` rows of each group and the rest.
         let split = |data: &[u8], groups: usize, rows: usize, first: usize| {
@@ -396,13 +434,17 @@ impl Synthetic {
             let to = |what: &str| named(&format!("hc_{to}_{what}.weight"));
             let (dims, ty, data) = take(&from("hc_norm"));
             file.raw_tensor(&to("norm"), &dims, ty, plus_one(data));
-            for (a, b) in [
-                ("input_mix_weight_down", "down"),
-                ("input_mix_weight_up", "up"),
-                ("block_inject_weight", "inject"),
-            ] {
-                let (dims, ty, data) = take(&from(a));
-                file.raw_tensor(&to(b), &dims, ty, data);
+            let (dims, ty, data) = take(&from("input_mix_weight_up"));
+            file.raw_tensor(&to("up"), &dims, ty, data);
+            let down = take(&from("input_mix_weight_down"));
+            let inject = take(&from("block_inject_weight"));
+            if merged {
+                let (dims, ty, data) = merge_rows(down, inject);
+                file.raw_tensor(&to("down_inject"), &dims, ty, data);
+            } else {
+                for (what, (dims, ty, data)) in [("down", down), ("inject", inject)] {
+                    file.raw_tensor(&to(what), &dims, ty, data);
+                }
             }
         }
         let (dims, ty, data) = take("mtp.layers.0.mlp.shared_expert_gate.weight");
@@ -418,13 +460,6 @@ impl Synthetic {
         file.raw_tensor(&named("ffn_gate_exps.weight"), &one, ty, gate);
         file.raw_tensor(&named("ffn_up_exps.weight"), &one, ty, up);
         assert!(tensors.is_empty(), "every tensor of the block is renamed: {:?}", tensors.keys());
-        if copies {
-            for name in ["token_embd.weight", "output.weight"] {
-                let values = self.normal(&format!("copy {name}"), s.n_embd * s.n_vocab, 1.0, 0.0);
-                file.tensor(name, &[s.n_embd, s.n_vocab], GgmlType::F32, &values);
-            }
-        }
-        file.build()
     }
 
     /// The bytes of the model file with its MTP block in it: the model's
@@ -518,13 +553,22 @@ impl Synthetic {
     }
 
     fn metadata(&self, file: &mut File) {
+        self.metadata_with(file, false);
+    }
+
+    /// The metadata of the model, with `block` of a file that carries its MTP block as the
+    /// layer after the model's: one block more, its entries at the end of the arrays.
+    fn metadata_with(&self, file: &mut File, block: bool) {
         let s = &self.shape;
         file.put(|f| f.str("general.architecture", "qwen4exp"));
         file.put(|f| f.str("general.name", "ares synthetic qwen4exp"));
         let u = |file: &mut File, key: &str, value: usize| {
             file.put(|f| f.u32(&format!("qwen4exp.{key}"), value as u32));
         };
-        u(file, "block_count", s.n_layer);
+        u(file, "block_count", s.n_layer + usize::from(block));
+        if block {
+            u(file, "nextn_predict_layers", 1);
+        }
         u(file, "context_length", s.n_ctx);
         u(file, "embedding_length", s.n_embd);
         u(file, "attention.head_count", s.n_head);
@@ -536,7 +580,10 @@ impl Synthetic {
         file.put(|f| f.u32_array("qwen4exp.rope.dimension_sections", &s.rope_sections));
         file.put(|f| f.f32("qwen4exp.rope.freq_base", s.rope_base));
         u(file, "full_attention_interval", s.interval);
-        let attention: Vec<bool> = (0..s.n_layer).map(|l| s.is_attention(l)).collect();
+        let mut attention: Vec<bool> = (0..s.n_layer).map(|l| s.is_attention(l)).collect();
+        if block {
+            attention.push(true);
+        }
         let recurrent: Vec<bool> = attention.iter().map(|a| !a).collect();
         file.put(|f| f.bool_array("qwen4exp.attention.recurrent_layers", &recurrent));
         let ratios: Vec<u32> =
@@ -792,6 +839,49 @@ impl Synthetic {
                 mean + sum * 3.0f32.sqrt() * scale
             })
             .collect()
+    }
+}
+
+/// One tensor of the rows of `a` followed by those of `b`, which have rows of one width and
+/// one type.
+fn merge_rows(a: (Vec<usize>, GgmlType, Vec<u8>), b: (Vec<usize>, GgmlType, Vec<u8>)) -> Kept3 {
+    let ((dims_a, ty, mut data), (dims_b, ty_b, data_b)) = (a, b);
+    assert!(ty == ty_b && dims_a[0] == dims_b[0], "rows of one width and type are merged");
+    data.extend_from_slice(&data_b);
+    (vec![dims_a[0], dims_a[1] + dims_b[1]], ty, data)
+}
+
+/// A tensor's dimensions, type and stored bytes.
+type Kept3 = (Vec<usize>, GgmlType, Vec<u8>);
+
+/// Writes `tensors` into `file`, the pairs of a layer that newer files merge as one tensor
+/// ([`Synthetic::bytes_merged`]) in the place of the first of the two.
+fn write_merged(file: &mut File, tensors: Vec<Kept>) {
+    const PAIRS: [(&str, &str, &str); 4] = [
+        ("attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight"),
+        ("ssm_beta.weight", "ssm_alpha.weight", "ssm_beta_alpha.weight"),
+        ("hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight"),
+        ("hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_down_inject.weight"),
+    ];
+    let mut all: std::collections::HashMap<String, Kept3> = tensors
+        .iter()
+        .map(|(name, dims, ty, data)| (name.clone(), (dims.clone(), *ty, data.clone())))
+        .collect();
+    for (name, ..) in &tensors {
+        let Some(found) = all.remove(name) else { continue };
+        let (layer, what) =
+            name.strip_prefix("blk.").and_then(|rest| rest.split_once('.')).unwrap_or(("", ""));
+        let pair = PAIRS.iter().find(|(a, b, _)| *a == what || *b == what);
+        match pair {
+            Some(&(a, b, merged)) => {
+                let other = if what == a { b } else { a };
+                let other = all.remove(&format!("blk.{layer}.{other}")).expect("both of a pair");
+                let (first, second) = if what == a { (found, other) } else { (other, found) };
+                let (dims, ty, data) = merge_rows(first, second);
+                file.raw_tensor(&format!("blk.{layer}.{merged}"), &dims, ty, data);
+            }
+            _ => file.raw_tensor(name, &found.0, found.1, found.2),
+        }
     }
 }
 

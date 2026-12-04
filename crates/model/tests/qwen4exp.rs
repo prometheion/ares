@@ -99,6 +99,37 @@ fn a_file_that_does_not_describe_the_architecture_is_refused() {
 }
 
 #[test]
+fn a_file_with_merged_products_and_its_block_after_the_layers_is_the_same_model() {
+    // Qwen4-35B-A3B's files: query, key, value and gate in one tensor, write strength and
+    // decay in one, a stream mixer's down and inject in one, and the MTP block as the layer
+    // after the model's. The rows are the same bytes, so the model gives the same bits.
+    let model = Synthetic::small(21).types(Types::Shipped);
+    let split = open("merged-split", &model.bytes());
+    let config = Config::from_gguf(&split).expect("config");
+    let weights = Weights::load(&split, &config).expect("weights");
+    let toks = tokens(&model.shape, 29, 4);
+    let reference = Reference::new(&config, &weights);
+    let expected =
+        reference.window(&SequenceState::new(&config), &toks, LogitRows::All).expect("window");
+    for block in [false, true] {
+        let gguf = open(&format!("merged-{block}"), &model.bytes_merged(None, block));
+        assert!(gguf.tensor("blk.0.attn_qkv_gate.weight").is_some());
+        assert!(gguf.tensor("blk.0.attn_qkv.weight").is_none());
+        let merged = Config::from_gguf(&gguf).expect("config");
+        assert_eq!((merged.n_layer, merged.n_nextn), (config.n_layer, usize::from(block)));
+        assert_eq!(merged.attention_layers, config.attention_layers);
+        let weights = Weights::load(&gguf, &merged).expect("weights");
+        let mixer = &weights.layers[2].attn_mixer;
+        assert_eq!(mixer.down.rows(), config.mixer_rank);
+        assert_eq!(mixer.inject.as_ref().map(|m| m.rows()), Some(config.n_stream));
+        let reference = Reference::new(&merged, &weights);
+        let got =
+            reference.window(&SequenceState::new(&merged), &toks, LogitRows::All).expect("window");
+        assert_eq!(bits(&got.logits), bits(&expected.logits), "block {block}");
+    }
+}
+
+#[test]
 fn a_row_has_the_same_bits_alone_in_a_window_and_after_a_commit() {
     let model = Synthetic::small(2);
     let gguf = open("windows", &model.bytes());

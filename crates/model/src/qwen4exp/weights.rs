@@ -327,8 +327,12 @@ impl<'g> Weights<'g> {
         }
 
         // A file that carries the MTP block has its tensors besides the
-        // model's ([`MtpWeights`]).
-        table.finish(OF, |name| !name.starts_with(MTP_PREFIX))?;
+        // model's ([`MtpWeights`]): under `mtp.` as Strata packs it, or as the
+        // layer after the model's (`nextn_predict_layers`).
+        let block = MtpForm::Named { layer: c.n_layer, in_model: true };
+        table.finish(OF, |name| {
+            !name.starts_with(MTP_PREFIX) && !(c.n_nextn == 1 && block.holds(name))
+        })?;
         Ok(Self { token_embd, output, output_mixer, ngram_table, layers })
     }
 }
@@ -418,10 +422,11 @@ pub(crate) enum MtpForm {
     Packed { in_model: bool },
     /// Under the fork's names, the block as layer `layer` of a file of the
     /// model's architecture (`nextn_predict_layers` 1, `block_count` the
-    /// model's layers and one), alone: the model's own MTP files on Hugging
-    /// Face (`mtp-<model>-*.gguf`, made by llama.cpp's converter). Its norm
-    /// weights hold `1 + w`, as the model's do.
-    Named { layer: usize },
+    /// model's layers and one): alone (the model's own MTP files on Hugging
+    /// Face, `mtp-<model>-*.gguf`, made by llama.cpp's converter), or
+    /// (`in_model`) after the model's layers in a model file (Unsloth's files
+    /// of Qwen4-35B-A3B). Its norm weights hold `1 + w`, as the model's do.
+    Named { layer: usize, in_model: bool },
 }
 
 impl MtpForm {
@@ -440,9 +445,12 @@ impl MtpForm {
                 };
                 let named = layer.filter(|layer| {
                     gguf.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some()
-                        && gguf.tensor("blk.0.ffn_gate_inp.weight").is_none()
                 });
-                Some(named.map_or(Self::Packed { in_model: true }, |layer| Self::Named { layer }))
+                let in_model = gguf.tensor("blk.0.ffn_gate_inp.weight").is_some();
+                Some(match named {
+                    Some(layer) => Self::Named { layer, in_model },
+                    None => Self::Packed { in_model: true },
+                })
             }
         }
     }
@@ -451,7 +459,7 @@ impl MtpForm {
     pub(crate) fn holds(self, name: &str) -> bool {
         match self {
             Self::Packed { in_model } => !in_model || name.starts_with(MTP_PREFIX),
-            Self::Named { layer } => {
+            Self::Named { layer, .. } => {
                 name.strip_prefix("blk.").and_then(|rest| rest.split_once('.')).map(|(at, _)| at)
                     == Some(&*layer.to_string())
             }
@@ -460,9 +468,11 @@ impl MtpForm {
 }
 
 impl MtpWeights<'_> {
-    /// Whether the model file `gguf` carries the MTP block among its tensors.
+    /// Whether the model file `gguf` carries the MTP block among its tensors:
+    /// under `mtp.` as Strata packs it, or as the layer after the model's.
     pub fn in_model_file(gguf: &Gguf) -> bool {
         gguf.tensor("mtp.fc_embedding.weight").is_some()
+            || matches!(MtpForm::of(gguf), Some(MtpForm::Named { in_model: true, .. }))
     }
 
     /// Whether `gguf` is a file of an MTP block of this architecture alone:
@@ -472,7 +482,7 @@ impl MtpWeights<'_> {
     pub fn is_block_file(gguf: &Gguf) -> bool {
         matches!(
             MtpForm::of(gguf),
-            Some(MtpForm::Packed { in_model: false } | MtpForm::Named { .. })
+            Some(MtpForm::Packed { in_model: false } | MtpForm::Named { in_model: false, .. })
         )
     }
 
@@ -495,7 +505,9 @@ impl<'g> MtpWeights<'g> {
         let found = gguf.architecture().unwrap_or_default();
         let in_model = match MtpForm::of(gguf) {
             Some(MtpForm::Packed { in_model }) => in_model,
-            Some(MtpForm::Named { layer }) => return Self::load_named(gguf, config, layer),
+            Some(MtpForm::Named { layer, in_model }) => {
+                return Self::load_named(gguf, config, layer, in_model);
+            }
             None => {
                 return Err(Error::NotAnMtpBlock {
                     found: found.to_owned(),
@@ -586,8 +598,9 @@ impl<'g> MtpWeights<'g> {
     /// `nextn.eh_proj` (the embedding's first), its own final mixer is
     /// `nextn.hc_head_*`, and every norm weight holds `1 + w` already. A
     /// copy of the model's embedding and head in the file (the
-    /// self-contained variants) is left: the block uses the model's.
-    fn load_named(gguf: &'g Gguf, config: &Config, layer: usize) -> Result<Self> {
+    /// self-contained variants) is left: the block uses the model's. In a
+    /// model file (`in_model`) only the block's layer is the block's.
+    fn load_named(gguf: &'g Gguf, config: &Config, layer: usize, in_model: bool) -> Result<Self> {
         let c = config;
         if layer != c.n_layer {
             return Err(Error::Inconsistent {
@@ -632,6 +645,11 @@ impl<'g> MtpWeights<'g> {
             },
             expert_tensors: ["gate", "up", "down"].map(|m| name(&format!("ffn_{m}_exps.weight"))),
         };
+        if in_model {
+            let block = MtpForm::Named { layer, in_model };
+            table.finish(OF, |name| block.holds(name))?;
+            return Ok(weights);
+        }
         for copy in ["token_embd.weight", "output.weight"] {
             t.find(copy, &[n as u64, c.n_vocab as u64])?;
         }
@@ -738,11 +756,18 @@ fn stream_mixer<'g>(
 ) -> Result<StreamMixer<'g>> {
     let name = |what: &str| format!("blk.{layer}.hc_{which}_{what}.weight");
     let wide = c.wide();
+    // Down and inject read the same normed streams: one tensor in newer files.
+    let (down, inject) = t.matrix_pair(
+        &name("down_inject"),
+        [&name("down"), &name("inject")],
+        wide,
+        [c.mixer_rank, c.n_stream],
+    )?;
     Ok(StreamMixer {
         norm: t.vector(&name("norm"), wide)?,
-        down: t.matrix(&name("down"), wide, c.mixer_rank)?,
+        down,
         up: t.matrix(&name("up"), c.mixer_rank, wide)?,
-        inject: Some(t.matrix(&name("inject"), wide, c.n_stream)?),
+        inject: Some(inject),
     })
 }
 
@@ -783,14 +808,28 @@ fn recurrent<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Recurren
     let name = |what: &str| format!("blk.{layer}.{what}");
     let r = &c.recurrent;
     let (n, n_v) = (c.n_embd, r.n_v_heads);
+    // Pairs that read the same input are one tensor in newer files: query,
+    // key and value with the output gate, the write strength with the decay.
+    let (qkv, gate) = t.matrix_pair(
+        &name("attn_qkv_gate.weight"),
+        [&name("attn_qkv.weight"), &name("attn_gate.weight")],
+        n,
+        [r.conv_dim(), r.value_dim()],
+    )?;
+    let (beta, alpha) = t.matrix_pair(
+        &name("ssm_beta_alpha.weight"),
+        [&name("ssm_beta.weight"), &name("ssm_alpha.weight")],
+        n,
+        [n_v, n_v],
+    )?;
     Ok(RecurrentWeights {
-        qkv: t.matrix(&name("attn_qkv.weight"), n, r.conv_dim())?,
-        gate: t.matrix(&name("attn_gate.weight"), n, r.value_dim())?,
+        qkv,
+        gate,
         conv: t.floats(&name("ssm_conv1d.weight"), &[r.conv_kernel as u64, r.conv_dim() as u64])?,
         dt_bias: t.vector(&name("ssm_dt.bias"), n_v)?,
         a: t.vector(&name("ssm_a"), n_v)?,
-        beta: t.matrix(&name("ssm_beta.weight"), n, n_v)?,
-        alpha: t.matrix(&name("ssm_alpha.weight"), n, n_v)?,
+        beta,
+        alpha,
         norm: t.vector(&name("ssm_norm.weight"), r.head_dim)?,
         out: t.matrix(&name("ssm_out.weight"), r.value_dim(), n)?,
     })

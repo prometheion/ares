@@ -171,7 +171,7 @@ impl<'g> Full<'g> {
                     MtpForm::Packed { .. } => {
                         meta.str("general.architecture", qwen4exp::weights::MTP_ARCHITECTURE)
                     }
-                    MtpForm::Named { layer } => {
+                    MtpForm::Named { layer, .. } => {
                         let arch = qwen4exp::config::ARCHITECTURE;
                         meta.str("general.architecture", arch)
                             .u32(&format!("{arch}.block_count"), layer as u32 + 1)
