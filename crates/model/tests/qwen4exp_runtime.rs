@@ -2627,11 +2627,11 @@ fn the_mtp_block_of_a_file_of_the_forks_names_drafts_what_the_reference_drafts()
 }
 
 /// What says the model's memory is free ([`Qwen4Exp::gone`]: the model, and its flow with the
-/// slots of experts in VRAM and the RAM tier) says so only once the last thread that held the
-/// model lets go, on that thread, and the devices' memory is back by then. An unload counts what
-/// came back after these, and the watches of the machine's and the devices' memory hold the flow a
-/// moment after the runtime's last handle (GitHub issue #157): a field below the latch, or a
-/// latch that is not the last field, would free its memory after the watch fired.
+/// slots of experts in VRAM and the RAM tier) says so only once the last thread that held it lets
+/// go, on that thread, and the devices' memory is back by then. An unload counts what came back
+/// after these, and the watches of the machine's and the devices' memory hold the flow a moment
+/// after the runtime's last handle and the model have gone (GitHub issue #157): here another
+/// thread holds the flow as such a look does ([`Qwen4Exp::hold_tiers`]).
 #[test]
 fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
     if !enabled() {
@@ -2649,44 +2649,50 @@ fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
         let watches = model.gone();
         let names: Vec<&str> = watches.iter().map(|(what, _)| *what).collect();
         assert_eq!(names, ["the model", "the tiers of experts"], "{placement:?}");
+        let tiers = model.hold_tiers().expect("the parts are open");
         runtime.shutdown();
         drop(runtime);
-        let held = free();
-        for (what, watch) in &watches {
-            assert_eq!(watch.wait(Duration::ZERO), None, "{placement:?}: {what} is held here");
-        }
-        // Another thread holds the model a moment after the runtime's last handle, as the
-        // threads that look at the memory hold its flow.
+        // Another thread holds the flow a moment after the runtime's last handle and the model
+        // have gone, as a look of the watches of the memory does.
         let lets_go = std::time::Instant::now() + Duration::from_millis(500);
         let holder = std::thread::Builder::new()
             .name("holder".into())
             .spawn(move || {
                 std::thread::sleep(lets_go.saturating_duration_since(std::time::Instant::now()));
-                drop(model);
+                drop(tiers);
             })
             .unwrap();
-        for (what, watch) in &watches {
-            let dropped = watch
-                .wait(Duration::from_secs(30))
-                .unwrap_or_else(|| panic!("{placement:?}: {what} is still held"));
-            assert_eq!(dropped.thread, "holder", "{placement:?}: {what}");
-            assert!(dropped.at >= lets_go, "{placement:?}: {what} went before it was let go");
-        }
+        drop(model);
+        let (model_went, tiers_went) = (&watches[0].1, &watches[1].1);
+        let went = model_went.wait(Duration::ZERO).expect("the model went with its last handle");
+        assert_ne!(went.thread, "holder", "{placement:?}");
+        assert_eq!(
+            tiers_went.wait(Duration::ZERO),
+            None,
+            "{placement:?}: the holder has the tiers"
+        );
+        let held = free();
+        let dropped = tiers_went
+            .wait(Duration::from_secs(30))
+            .unwrap_or_else(|| panic!("{placement:?}: the tiers are still held"));
         let back = free();
+        assert_eq!(dropped.thread, "holder", "{placement:?}");
+        assert!(dropped.at >= lets_go, "{placement:?}: the tiers went before they were let go");
         holder.join().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let later = free();
         for d in 0..probe.len() {
             eprintln!(
-                "RES {placement:?}, device {d}: {:.1} MiB came back when the watches said so, \
-                 {:.1} MiB later",
+                "RES {placement:?}, device {d}: {:.1} MiB came back when the watch said the tiers \
+                 went, {:.1} MiB later",
                 mib(back[d].saturating_sub(held[d])),
                 mib(later[d].saturating_sub(back[d]))
             );
             assert!(back[d] > held[d], "{placement:?}, device {d}: nothing came back");
             assert!(
                 later[d] <= back[d] + (2 << 20),
-                "{placement:?}, device {d}: {:.1} MiB came back after the watches said it was gone",
+                "{placement:?}, device {d}: {:.1} MiB came back after the watch said the tiers \
+                 went",
                 mib(later[d] - back[d])
             );
         }

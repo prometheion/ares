@@ -365,6 +365,14 @@ impl Qwen4Exp {
         self.usage.save()
     }
 
+    /// For tests: a handle that keeps the model's flow (the slots of experts in VRAM, the RAM
+    /// tier and the far pools) until it is dropped, as a look of a watch of the memory does
+    /// through its weak handle. `None` before the parts are open.
+    pub fn hold_tiers(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let flow = self.flow.get()?.clone();
+        Some(Box::new(flow))
+    }
+
     /// What says when the model's memory is free: the model itself (its usage profile is
     /// written then) and, once the parts are open, its flow, which holds the slots of
     /// experts in VRAM, the RAM tier and the far pools. Other threads can hold either a moment

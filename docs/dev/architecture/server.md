@@ -675,8 +675,8 @@ that says when it has been dropped (`ares_runtime::DropLatch`): the unload waits
 for it, 30 s at most, and logs the thread it went on ("... went on thread ..."),
 so that the memory is back before the next model is planned (GitHub issue #157;
 `qwen4exp_runtime`'s `the_models_memory_is_back_when_its_watches_say_it_is_gone`
-holds the model on another thread and checks that the devices' memory is back
-when the latches say so).
+holds the tiers on another thread after the model has gone, as a look of a
+watch does, and checks that the devices' memory is back when the latch says so).
 It does not wait when the engine's last handle did not go: a request that still
 holds it after the 5 s the unload gives requests (it says so), or a conductor
 left in a step that never ended.
