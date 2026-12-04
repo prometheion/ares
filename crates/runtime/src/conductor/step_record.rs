@@ -216,9 +216,11 @@ impl Conductor {
     /// the last conversation resumed at its prompt's anchor after a restart
     /// (#81). The record carries the commit of the step before and the copies;
     /// a device part runs nothing of the model for it. It costs one round trip
-    /// and the copies, a few milliseconds before the drain.
+    /// and the copies, a few milliseconds before the drain, and runs only with
+    /// a level on SSD: without one the drain writes nothing and the places go
+    /// with the engine, so every unload would pay for a copy thrown away.
     pub(super) fn copies_alone(&mut self) {
-        if !self.cache.as_ref().is_some_and(Cache::has_saves) {
+        if !self.cache.as_ref().is_some_and(Cache::has_saves_for_the_drive) {
             return;
         }
         self.parts.clear();

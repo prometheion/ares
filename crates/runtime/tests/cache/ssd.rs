@@ -135,6 +135,43 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
 }
 
 #[test]
+fn only_an_engine_with_a_drive_runs_the_end_states_record_as_it_ends() {
+    // The rows and the state copies of every record the devices run.
+    let watched = || {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let adjust = move |host: HostExecutor| {
+            host.with_observer(move |record| {
+                log.lock().unwrap().push((record.rows(), record.state_copies()));
+            })
+        };
+        (seen, adjust)
+    };
+    let model = model(1, |_| {});
+    let text = text_of(5, 200);
+    // With a drive, the save of the request's end state waits for a record
+    // that never comes, and the engine runs one of its copies alone as it ends
+    // (#81).
+    let dir = TempDir::new("alone");
+    let (seen, adjust) = watched();
+    let e = engine_with(&model, config(256, 8, Some(store(&dir.0))), adjust);
+    e.ask(&text, 20);
+    drop(e);
+    let last = *seen.lock().unwrap().last().unwrap();
+    assert!(last.0 == 0 && last.1 > 0, "rows and state copies of the last record: {last:?}");
+    // Without one the drain writes nothing, and the end state stays in a
+    // place that goes with the engine: no record runs for it, so a stop (an
+    // unload, a swap of models) costs no round trip more.
+    let (seen, adjust) = watched();
+    let e = engine_with(&model, config(256, 8, None), adjust);
+    e.ask(&text, 20);
+    let before = seen.lock().unwrap().len();
+    drop(e);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), before, "records after the last request: {:?}", &seen[before..]);
+}
+
+#[test]
 fn a_short_text_is_not_written() {
     let dir = TempDir::new("short");
     let model = model(1, |_| {});

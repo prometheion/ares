@@ -754,9 +754,11 @@ impl Cache {
         self.transfers
     }
 
-    /// Whether saves wait for the next record.
-    pub(crate) fn has_saves(&self) -> bool {
-        !self.saves.is_empty()
+    /// Whether saves wait for the next record and a level on SSD would write
+    /// what they save as the engine ends ([`Cache::drain`]). Without a level
+    /// on SSD the places go with the engine, and a save is worth nothing then.
+    pub(crate) fn has_saves_for_the_drive(&self) -> bool {
+        self.ssd.is_some() && !self.saves.is_empty()
     }
 
     /// Writes the copies for this record and starts the next ones afresh.

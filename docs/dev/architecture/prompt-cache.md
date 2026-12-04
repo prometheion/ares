@@ -233,7 +233,9 @@ and after a restart of the server. Nothing is written as it is computed.
   came: the engine runs one more record of the copies alone before the drain
   (`Conductor::copies_alone`; a device part runs nothing of the model for a
   record without rows), so the last request's end is written and its next
-  turn after a restart resumes after the reply. Until #81 the drain skipped
+  turn after a restart resumes after the reply. Without `--cache` that record
+  does not run: the drain writes nothing, and a stop pays no round trip for a
+  copy that goes with the engine. Until #81 the drain skipped
   that save, and the next turn resumed at its prompt's anchor and computed the
   reply's rows once more.
 - **A hit.** `Cache::probe` asks the store for the pages after the ones the
