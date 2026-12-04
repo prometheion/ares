@@ -355,10 +355,18 @@ each request, in seconds:
 | --- | --- | --- | --- | --- |
 | One alone (3614 tokens) | 19.0 | 18.6 | 34.3 | 17.8 |
 | Two, the second 1.5 s after the first (3756 and 3880 tokens) | 583.4, 566.1 | 17.5, 34.3 | 278.2, 259.9 | 17.2, 34.8 |
-| Two at once, the second 0.5 s after (3976 and 3705) | 19.0, 74.0 | 17.8, 35.4 | 205.1, 222.1 | 17.5, 34.5 |
+| Two sent at the same instant (3976 and 3705 tokens) | 19.0, 74.0 | 17.8, 35.4 | 205.1, 222.1 | 17.5, 34.5 |
 
 Before, the prompt that came while the first's pass ran was read in pieces of 64 rows (the price of
 a step halves the piece from the own 256 rows until it fits 500 ms) beside the first's paused pass,
 6 to 19 tokens a second, and the first waited for it whenever its pass held its last row (it was
 then taken for a generating sequence). After, the first's pass goes on and the second is read in a
 pass of its own after it: the first's time is that of a prompt alone, the second's that of two.
+The two of the last row were sent at the same instant (no gap, `pair(3, 4, 0.0, ...)` in the
+client), so either can be read first: the 3976-token prompt, listed first, was read first in each
+session after the fix.
+
+Chat requests take the same path (the review's check, `/v1/chat/completions`, one user message of
+about 3800 tokens each, the second sent 1.5 s after the first, the same model and options, one
+session each under the shared quiet lock, load 2.4 and 14.0 at the start): before, 287.0 s and
+249.9 s of prompt eval; after, 24.8 s and 41.5 s.
