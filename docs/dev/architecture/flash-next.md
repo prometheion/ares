@@ -174,16 +174,27 @@ tokens in steps of eight rows and 150 tokens one a step, the logits of every ste
   the expert-kernel probe's choices are a matter of speed only (since #147). A GPU test holds
   a text after another in the same slot to the bits of the text alone on a made-up model
   (`tests/qwen4exp_device.rs`, `a_text_after_another_in_the_same_slot_gives_the_same_bits`).
-  Until the store's fix of 2026-12-03 a second text in a `Session` with every miss uploaded
-  crashed the process (an upload into a slot number with no memory, `experts.md`, "Slots
-  between layers"), which is how `qwen4exp_prune` met its texts read one after the other.
+  The differences #73 reported (KL 0.0097 to 0.042 for the texts after the first in one
+  process, 2026-11-16) came from the store: a layer that refilled its free slots between
+  steps (`refill_reserve`) took the lowest numbers it had given up, and from 2026-11-10 to
+  2026-11-22 a number whose slot `rebalance` had moved to another layer still named that
+  slot, so two layers wrote their experts into one slot and a step read the other layer's
+  expert. That happens when a second text moves heat, and with it slots, between layers.
+  From a36d379d (2026-11-22) the number had no memory behind it and the same path crashed
+  the process instead (an upload into slot `u32::MAX` of the pool, `experts.md`, "Slots
+  between layers"). `Tier::retake` (2026-12-03) fixes both: the layer takes back exactly
+  the slots it freed. (The mechanism is read from the code's history; a build of before
+  2026-11-22 was not run again.)
 - *Other bits, accepted* (the owner's rule of 2026-11-23): the CPU computing misses (its sums
   are not the device's: two runs differ by KL 0.006, top-1 96.8 %, on 1000 tokens), and a wide
   step, whose rounds of experts add into the rows with `red.add` in the order the experts
-  arrive (KL 0.0065). In a wide step the routers' picks then differ by one or two experts
-  from run to run, and another expert in a layer of a prompt changes the state that later
-  tokens read by more than a near tie of the logits: the runtime tests judge the first two
-  tokens of such an answer by the reference (`WIDE_JUDGED` in `tests/qwen4exp_runtime.rs`).
+  arrive (KL 0.0065). The runtime tests judge only the first two tokens of an answer whose
+  prompt ran in wide steps by the reference (`WIDE_JUDGED` in `tests/qwen4exp_runtime.rs`):
+  later tokens of the made-up models' answers fell beyond a near tie, in wide steps in some
+  runs and not in others, with and without the CPU's share, and with q4_K and q8_0 in steps
+  of eight rows too (there in every run, at the same token). Whether that is a near tie of
+  the routers that the bound of one layer does not cover or an error of a kernel is open
+  (#158).
 - *Other bits between loads* with both cards on every layer: a device owns the share of the
   experts its slots are of both (`Placement::owner`), and the slots follow the free VRAM at
   load, so two loads divide the experts a little differently (the share moved in its seventh
@@ -417,9 +428,13 @@ product with them decodes each weight as ggml does and sums in f32
   when it reads one (`ExpertStore::check_values`, one pass over a read's bytes, set up in
   `feed.rs`), and a wide step whose rows pick an expert found beyond f16 fails with an error
   that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
-  where it computed infinities before (#76). A path that computes it in a wide step (the
-  decode kernels eight rows at a time, or the CPU) is not built; no file in use has float
-  experts.
+  where it computed infinities before (#76). The refusal takes the engine down, not only the
+  request: the picks are known only on the device in the middle of the step, and the runtime
+  treats every error of a step as a failure of the devices (`Conductor::fail`: every running
+  and waiting request ends with the error, and every later request is refused with it until
+  the server is restarted). Before, the rows of that request got infinite or NaN logits and
+  the server served on. A path that computes such an expert in a wide step (the decode
+  kernels eight rows at a time, or the CPU) is not built; no file in use has float experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the

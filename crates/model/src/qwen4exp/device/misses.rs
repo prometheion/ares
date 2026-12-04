@@ -270,7 +270,9 @@ pub(super) struct Misses {
 /// the many-row kernels cannot hold: they hold a float expert's weights as f16, and a weight
 /// beyond 65504 would be an infinity there (#76). The store finds such an expert when it reads
 /// it ([`ares_runtime::expert_store::ExpertStore::check_values`]); steps of up to eight rows
-/// (the decode kernels) and the CPU compute it as stored.
+/// (the decode kernels) and the CPU compute it as stored. The runtime takes a step's error for
+/// a failure of the devices and stops serving (`docs/dev/architecture/flash-next.md`, "Experts
+/// in a float type"): a wide path for such an expert is a follow-up.
 fn refuse_beyond(
     feed: &Feed,
     at: usize,

@@ -626,12 +626,16 @@ const MTP_LOGIT_ERROR: f64 = 6e-2;
 
 /// How many tokens of an answer whose prompt ran in wide steps are judged by the reference
 /// ([`assert_near_the_reference`]): the first two, as many as these tests counted before
-/// (#158). A wide step's routers meet near ties of their own, and the experts they pick differ
-/// by one or two from run to run (the order of a wide step's sums, the CPU's share: #73);
-/// another expert in a layer of the prompt changes the state the later tokens read by more
-/// than the logits' bound of a near tie. On 2026-12-03 (RTX 4070, RTX 3060) runs of the same
-/// engine gave a 10th token 0.69 of the RMS behind the reference's (q4_K and q8_0) and a third
-/// 0.23 behind (bf16 and q4_0), on one card too, where other runs gave the reference's.
+/// (#158). Judged over all 16 tokens, answers of
+/// `models_of_other_expert_types_answer_as_the_reference_in_every_placement` fall beyond a
+/// near tie later on, and not through the CPU's share of the misses (2026-12-04, RTX 4070 and
+/// RTX 3060, five runs a placement and type): with every miss uploaded (`Serve::Stream`) as
+/// with the CPU's share, bf16 and q4_0 gave a third token 0.23 of the RMS behind the
+/// reference's in most runs and q4_K and q8_0 a tenth 0.69 behind in some. In steps of eight
+/// rows (the decode kernels) every run gave the same tokens in every placement, bf16 and q4_0
+/// the reference's, but q4_K and q8_0 a 15th token 0.50 behind in every run. Whether these
+/// are near ties of the routers that the bound of one layer's residual does not cover, or an
+/// error of a kernel, is not decided yet (#158).
 const WIDE_JUDGED: usize = 2;
 
 /// Fails the test unless `answer`, the greedy tokens an engine wrote after `prompt` on the

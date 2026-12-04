@@ -27,9 +27,13 @@
 //! alone, a burst's down kernels find much of the step's down matrices in the L2 cache, which a
 //! model's gate and up read over in between: the kernel in rows then measured 3 to 10 % faster
 //! at 8 rows than in a layer, on the RTX 4070 and the RTX 4060 Ti), and the kernel in rows is
-//! taken for a number of rows where the layer is faster with it by the margin (on the RTX
-//! 4060 Ti the bench measured it 2 to 5 % faster at 1 and 2 rows of the UD files' types and
-//! 0.4 to 0.6 % slower at 8).
+//! taken for a number of rows where the layer is faster with it by the margin. These speeds
+//! are of the kernel in rows before #147, which summed in another order: on the RTX 4060 Ti
+//! the bench measured it 2 to 5 % faster at 1 and 2 rows of the UD files' types and 0.4 to
+//! 0.6 % slower at 8. The kernel of now keeps a partial sum per expert of a group (`R * NB`
+//! more registers a lane) and is not measured there yet; the probe takes it only where it
+//! measures it faster. The probe times both down kernels at every number of rows (before, it
+//! stopped at the first number of rows where the kernel in rows was slower).
 //!
 //! Every choice is a matter of speed only: the kernels of a choice give the bits the first
 //! kernels give, so two loads that measure differently still give the same replies.
@@ -89,7 +93,9 @@ impl ExpertKernels {
     /// slots of the shape as a step of 8 rows picks experts (66 for a top 10; more on a card
     /// whose L2 cache holds a third of them) and a few MiB beside them, freed on return: 100
     /// MiB for Flash-Next's IQ2_XS file, 200 to 290 MiB for its UD files; fewer slots when that
-    /// much is not free. It takes 20 to 100 ms.
+    /// much is not free. It took 140 to 240 ms a shape of the UD files' types on the local
+    /// cards (random bytes, 2026-12-04), up to 75 ms more than before #147, when it stopped
+    /// timing down in rows at the first number of rows where that was slower.
     pub fn measure(
         &self,
         shape: &ExpertShape,
