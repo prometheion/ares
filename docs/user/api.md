@@ -135,7 +135,10 @@ the prompt cache:
   cache or without. A page of its text that the cache holds already, because
   an earlier request generated the same text, does not take the place of the
   page the request computed (since #140): the cache keeps the request's page
-  instead, or, while another request reads its copy, both.
+  instead, or, while another request reads its copy, both. Both cost one
+  page of K and V more while the request runs (about 3 MiB over the two
+  cards for the 27B at `--kv q5`), so identical requests at the same time
+  hold a copy of their shared text each.
 - A request that starts from the cache reads what the cache holds as it is
   stored: the rows after a checkpoint are computed again in steps of other
   sizes, which round differently, and with `--kv q7` to `q4` the newest cells
