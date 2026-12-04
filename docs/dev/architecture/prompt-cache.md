@@ -328,6 +328,11 @@ and after a restart of the server. Nothing is written as it is computed.
     with recurrent state; the owner's decision of 2026-11-16): the same machine
     leaves the cache that place in RAM and no page, so a conversation still
     resumes from its last checkpoint instead of replaying every row it found.
+    The place is counted as the devices lock it: where places share a chunk
+    of 32 MiB (a place of 16 MiB or less on a device part, the 0.8B split
+    over two cards), the chunk. The cache's floor (`Cache::with_ram`) and the
+    server's plan and refusal of a limit (`PrefixCache::floor_bytes`) count
+    the same (#78).
   - *A checkpoint leaves its place before the place is called unused*: the
     trim copies what it gives up out of the places first, and a place whose
     copy has not run keeps its memory. A device part that is asked to read a

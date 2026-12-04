@@ -697,6 +697,8 @@ impl Model for SyntheticModel {
         self.config.prefix_cache.map(|bytes| PrefixCache {
             checkpoint_bytes: vec![bytes; self.config.devices],
             tails_per_slot: None,
+            // As the host executor locks its places.
+            chunk_bytes: bytes * u64::from(crate::testing::HOST_PLACES_PER_CHUNK),
         })
     }
 

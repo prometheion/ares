@@ -106,7 +106,7 @@ all loaded models together. The default is all the machine has.
 
 | Part | What it holds |
 | --- | --- |
-| What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights in RAM, one checkpoint place, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
+| What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights in RAM, one checkpoint place as the cards lock it (a chunk of 32 MiB per card where a place is 16 MiB or less, as for the 0.8B split over two cards), and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
 | The tier of experts | Flash-Next: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves. |
 
