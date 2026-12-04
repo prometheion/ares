@@ -14,6 +14,13 @@ for it, so that the tester can send the same numbers.
   (another prompt). Decode tok/s is the reply's `predicted_per_second`.
 - UD-Q4_K_S (15.6 GiB) does not fit one 12 GiB card, and the Vulkan backend runs one device
   (no split yet), so the 27B was measured in IQ2_XXS only.
+- **Every run here had the profile on**, in its first version: a timestamp at the top of the
+  pipe after each barrier and one at the bottom after each command. The branch's configuration
+  without the profile was not timed, and neither was the profile's own cost; both are owed on a
+  quiet machine. The bottom timestamps change RADV's barriers (see below), so these numbers say
+  nothing about RADV. The batches of B were an earlier rule, which restarted at 16 commands
+  whenever the device had caught up; the branch now restarts only after a submission the host
+  asked for (the end of a step), so a step costs at most four submissions more than main's.
 - A is the behaviour of main (cd4056fb): a barrier with every source before every command,
   batches of 256 commands. B is the branch. Both from one build of the branch, A through
   switches that were taken out before the commit. Alternating A B A B, 2026-12-03 21:20-21:45,
@@ -43,10 +50,19 @@ What it shows:
   batches of 16 after an idle device take the first wait down to 0.15 ms, for 4 more
   submissions a step.
 - So the gaps between kernels that the tester's numbers point at are not Vulkan's in general:
-  on RADV every barrier drains the device and writes back and invalidates its L2 (Mesa's
-  `radv_src_access_flush`), and a source of copies adds an end-of-pipe flush of the colour and
-  depth caches. The profile line of the RX 9070 XT (`between commands ... us each`) measures
-  what that costs there.
+  on RADV every barrier waits for the compute work and writes back and invalidates its L2
+  (Mesa's `radv_src_access_flush`). The narrower barrier source of the branch changes nothing
+  there: on the compute queue the engine opens, RADV drops the colour and depth flushes that a
+  source of copies would add (`ac_get_reduced_barrier_flags`), so main's barriers already were
+  a wait and the L2 operations. What can gain on RADV are the sooner first batch and the
+  independent products.
+- The first version of the profile put a timestamp at the bottom of the pipe after every
+  command. RADV writes such a timestamp through an end-of-pipe event and makes the next
+  barrier wait for it (`radv_CmdWriteTimestamp2`), so on RADV it would have changed every
+  barrier it measured. The profile now writes only top timestamps after the barriers and one
+  bottom timestamp at the end of a batch, and reports the time from one barrier to the next
+  (the command, the barrier and the next launch) instead of a split: the shortest kind of
+  command bounds what a barrier costs.
 
 ## The independent products
 

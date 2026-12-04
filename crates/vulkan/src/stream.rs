@@ -54,10 +54,16 @@
 //! other batches and other streams, names both kinds of source. That is enough:
 //! the barrier after a command makes its writes visible to every later command,
 //! and the chain of barriers orders every command after all earlier ones. It
-//! matters on AMD's RADV, which turns a source of copies into a flush of the
-//! colour and depth caches through an end-of-pipe event, where between two
-//! kernels it needs only to wait for the first and to write back and invalidate
-//! the caches (Mesa, `radv_src_access_flush`, `radv_stage_flush`; #134).
+//! asks a driver for no more than the work needs, which matters where the
+//! driver acts on the source: AMD's RADV on a queue that can draw turns a source
+//! of copies into a flush of the colour and depth caches through an end-of-pipe
+//! event (Mesa, `radv_src_access_flush`). The engine opens a family that
+//! computes and does not draw where the device has one, and on RADV's compute
+//! queue those flushes are dropped from every barrier anyway
+//! (`ac_get_reduced_barrier_flags`): there the narrower source emits the same
+//! packets as a full one, a wait for the compute work and a write-back and
+//! invalidation of L2. It changes what RADV does only on a device whose only
+//! family that computes also draws. Other drivers are not checked (#134).
 //!
 //! A caller that knows a command does not depend on the ones before it since the
 //! last barrier (the products of one input into separate outputs) says so with

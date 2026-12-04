@@ -24,11 +24,17 @@ GPU that CUDA 13 does not run on.
 - **Barriers.** Kernels take addresses, so a stream cannot see which commands
   depend on which: it puts a barrier before every command. Its source is the
   stages and writes of the commands since the last barrier (kernels, copies or
-  both), not every kind, because RADV turns a source of copies into a flush of
-  the colour and depth caches through an end-of-pipe event (Mesa,
-  `radv_src_access_flush`, `radv_stage_flush`); every barrier on RADV also waits
-  for the device to drain and writes back and invalidates its L2 cache (a
-  global barrier names no buffer whose coherence it could rely on). A caller
+  both), not every kind: a driver that acts on the source then does no more
+  than the work needs. RADV acts on it only on a queue that can draw, where a
+  source of copies adds a flush of the colour and depth caches through an
+  end-of-pipe event (Mesa, `radv_src_access_flush`); the engine opens a family
+  that computes and does not draw where there is one, and on RADV's compute
+  queue those flushes are dropped from every barrier anyway
+  (`ac_get_reduced_barrier_flags`, `AC_BARRIER_ALL_COMPUTE`). So on an AMD card
+  with a compute queue the narrower source emits the same packets as before;
+  other drivers are not checked. Every barrier on RADV waits for the compute
+  work to finish and writes back and invalidates its L2 cache (a global barrier
+  names no buffer whose coherence it could rely on). A caller
   that knows a command does not depend on the ones since the last barrier says
   so (`Stream::next_independent`, a no-op on CUDA): the command gets no barrier
   and runs beside them. The products of one input into several outputs (a
