@@ -127,3 +127,27 @@ after an engine failure, two under gdb): every unload took 0.6 to 0.9 s and gave
 then is not known; a device thread that does not end within `STOP_PATIENCE` (10 s) is left behind
 by `GpuExecutor::shutdown` without a word, with all it holds, which would fit both the time and
 the memory (`crates/runtime/src/gpu.rs`).
+
+## The stop writes the last request's end state (GitHub issue #81, 2026-12-04)
+
+Qwen3.8-27B Q4_K_S at the production settings (RTX 4070 and RTX 3060, tensor split 0.625 /
+0.375, `--context 262144 --parallel 2 --kv q5 --drafters mtp --ram 16G`, `--cache` on a scratch
+directory of the btrfs volume, empty at the start). A conversation of two turns over 800 lines of
+facts (11 921 and 11 951 prompt tokens, 7 tokens each reply, the second turn from the cache), then
+SIGINT two seconds later; the time is the engine's own ("the engine has stopped in"), the store
+what the directory held after it. Base cd4056fb against the branch (`runtime/cache-correctness`,
+440ebd0d), A B A B, each in its own exclusive hold of the quiet lock; the load was above 1.5 at
+every start (other work on the machine).
+
+| run | load at the start | build | stop | written |
+| --- | --- | --- | --- | --- |
+| 1 | 3.53 | cd4056fb | 9.65 s | 789.3 MB |
+| 2 | 4.91 | branch | 13.75 s | 955.2 MB |
+| 3 | 5.96 | cd4056fb | 1.06 s | 789.3 MB |
+| 4 | 8.59 | branch | 1.15 s | 955.2 MB |
+
+The branch writes 165.8 MB more: the second request's end state (157 MB over both cards) and the
+tail of its reply, which the stop before left out. With a quiet drive the stop is 0.1 s longer
+(the record of copies alone and those bytes). What the stop takes beyond that is the drive's: the
+first pair waited for the writer 9.6 and 13.7 s, the second about a second, with the same bytes;
+the two pairs differ by the drive, not by the build, and one pair of each is too few to say more.
