@@ -200,13 +200,40 @@ fn writes_values_into_the_prompt_as_llama_cpp_does() {
 }
 
 #[test]
-fn trims_ascii_white_space_only_and_counts_bytes() {
-    // C's isspace: space, \t \n \v \f \r. Not U+00A0, U+2003, U+0085.
-    let padded = Message::new("user", " \t\n\u{b}\u{c}\r\u{a0}é\u{2003}\u{85} \n");
+fn trims_white_space_as_python_does_and_counts_bytes() {
+    // Python's str.isspace: space, \t \n \v \f \r, and U+00A0, U+2003, U+0085 as well; not
+    // U+200B (a zero width space is no white space to Python).
+    let padded = Message::new("user", " \t\n\u{b}\u{c}\r\u{a0}é\u{2003}\u{200b}\u{85} \n");
     let template = "{% for m in messages %}[{{ m.content | trim }}]{{ m.content | trim | length }};{% endfor %}";
-    assert_eq!(render(template, &[padded], &no_prompt()).unwrap(), "[\u{a0}é\u{2003}\u{85}]9;");
+    assert_eq!(render(template, &[padded], &no_prompt()).unwrap(), "[é\u{2003}\u{200b}]8;");
+    let unicode = "{{ 'äxä'.strip('ä') }}|{{ '\u{3000}a\u{3000}'.strip() }}";
+    assert_eq!(render(unicode, &[user("x")], &no_prompt()).unwrap(), "x|a");
     let strips = "{{ ' ab '.strip() }}|{{ 'xxabxx'.strip('x') }}|{{ 'xxabxx'.lstrip('x') }}|{{ 'xxabxx'.rstrip('x') }}|{{ '\n a \n'.rstrip('\n') }}";
     assert_eq!(render(strips, &[user("x")], &no_prompt()).unwrap(), "ab|ab|abxx|xxab|\n a ");
+}
+
+#[test]
+fn runs_what_the_template_of_qwen4_uses() {
+    // A dictionary literal keeps the order of its keys, as Python and llama.cpp do.
+    let dict = "{{ {'type': 'function', 'b': [1, 2]} | tojson }}";
+    assert_eq!(
+        render(dict, &[user("x")], &no_prompt()).unwrap(),
+        r#"{"type": "function", "b": [1, 2]}"#
+    );
+    // Sorting by an attribute keeps the order of equal keys; numbers by value, strings by bytes.
+    let sorted = "{% for i in [{'p': 2, 'n': 'a'}, {'p': 1, 'n': 'b'}, {'p': 2, 'n': 'c'}] | \
+                  sort(attribute='p') %}{{ i.n }}{% endfor %}|{{ ['b', 'B', 'a'] | sort }}|\
+                  {{ [3, 1, 2] | sort(reverse=true) }}";
+    assert_eq!(render(sorted, &[user("x")], &no_prompt()).unwrap(), "bac|Bab|321");
+    let mixed = "{{ [1, 'a'] | sort }}";
+    assert!(render(mixed, &[user("x")], &no_prompt()).is_err());
+    // The boolean test, and generation blocks that write what is in them.
+    let boolean = "{{ true is boolean }}{{ none is boolean }}{{ 1 is boolean }}";
+    assert_eq!(render(boolean, &[user("x")], &no_prompt()).unwrap(), "TrueFalseFalse");
+    let generation = "a\n{%- generation -%}\n b {{- 'c' -}}\n{%- endgeneration %}\nd";
+    assert_eq!(render(generation, &[user("x")], &no_prompt()).unwrap(), "abcd");
+    let marks = "x {% generation %} y {%+ endgeneration -%} z";
+    assert_eq!(render(marks, &[user("x")], &no_prompt()).unwrap(), "x  y z");
 }
 
 #[test]
@@ -264,7 +291,6 @@ fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
         ("{{ 1 < a < 3 }}", "a chained comparison"),
         ("{{ a[1:2] }}", "a slice other than"),
         ("{{ a[::2] }}", "a slice other than"),
-        ("{{ {'a': 1} }}", "a dictionary literal"),
         ("{{ x.items }}", "'.items' without calling it"),
         ("{{ schema.keys }}", "'.keys' without calling it"),
         ("{% set x %}y{% endset %}", "a set block"),
