@@ -416,7 +416,7 @@ impl Cache {
             .into_iter()
             .partition(|place| saves.iter().chain(restores).any(|copy| copy.place == *place));
         for place in unused {
-            if self.free_places.contains(&place) {
+            if self.free_places.contains(place) {
                 self.mark(place, false);
             }
         }

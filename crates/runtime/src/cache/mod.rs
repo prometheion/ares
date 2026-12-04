@@ -71,7 +71,7 @@ use ares_store::Kind;
 use crate::config::RuntimeConfig;
 use crate::exec::{Executor, Transfer, TransferKind};
 use crate::model::{Durable, FarPages, PrefixCache};
-use crate::ram::PinnedRam;
+use crate::ram::{ChunkUse, PinnedRam};
 use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind};
 
 mod moves;
@@ -226,6 +226,59 @@ fn keeps_form(depth: u32, behind: u64, settle: u64, per_page: u64) -> bool {
     depth == 1 || behind <= settle + per_page
 }
 
+/// The places given back, in the order they were, and which places those are,
+/// so that whether a place is free is one look (#78 review: the cache counted
+/// its places in use with a search of this list for every place).
+#[derive(Default)]
+struct FreePlaces {
+    order: Vec<u32>,
+    free: Vec<bool>,
+}
+
+impl FreePlaces {
+    fn contains(&self, place: u32) -> bool {
+        self.free.get(place as usize).copied().unwrap_or(false)
+    }
+
+    fn push(&mut self, place: u32) {
+        debug_assert!(!self.contains(place), "place {place} given back twice");
+        if self.free.len() <= place as usize {
+            self.free.resize(place as usize + 1, false);
+        }
+        self.free[place as usize] = true;
+        self.order.push(place);
+    }
+
+    fn extend(&mut self, places: impl IntoIterator<Item = u32>) {
+        for place in places {
+            self.push(place);
+        }
+    }
+
+    /// The place given back last.
+    fn pop(&mut self) -> Option<u32> {
+        let place = self.order.pop()?;
+        self.free[place as usize] = false;
+        Some(place)
+    }
+
+    /// The place at `at` in the order they were given back.
+    fn remove(&mut self, at: usize) -> u32 {
+        let place = self.order.remove(at);
+        self.free[place as usize] = false;
+        place
+    }
+
+    /// The places, the first given back first.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.order.iter().copied()
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
 pub(crate) struct Cache {
     pub index: PrefixIndex,
     policy: CheckpointPolicy,
@@ -236,7 +289,7 @@ pub(crate) struct Cache {
     /// The places there are, the next one never used, and the ones given back.
     capacity: u32,
     next_place: u32,
-    free_places: Vec<u32>,
+    free_places: FreePlaces,
     /// Places whose checkpoint was dropped while a restore of them waits for
     /// its record.
     deferred: Vec<u32>,
@@ -392,7 +445,7 @@ impl Cache {
             capacity,
             policy,
             next_place: 0,
-            free_places: Vec::new(),
+            free_places: FreePlaces::default(),
             deferred: Vec::new(),
             placed: HashMap::new(),
             books: None,
@@ -514,17 +567,34 @@ impl Cache {
     /// books chunks, so a chunk of four stayed locked for the one place of the
     /// floor while the cache believed it held one).
     pub(super) fn places_held(&self) -> u64 {
-        self.held_of(&self.places_in_use())
+        let (chunks, count) = self.chunks_in_use();
+        self.held_by(chunks.as_ref(), count)
     }
 
-    /// The bytes `places` hold as the books count them, and never less than a
-    /// place each: a model may book a place in chunks of a little less than the
-    /// bytes it names for a checkpoint (or none on a part), and the cache's
-    /// budget is in those bytes.
-    pub(super) fn held_of(&self, places: &[u32]) -> u64 {
-        let each = places.len() as u64 * self.bytes;
-        let books = self.books.as_ref().and_then(|books| books.places_held(places));
-        books.map_or(each, |books| books.max(each))
+    /// The chunks the places in use lie in, as the books count them, and how
+    /// many places are in use.
+    pub(super) fn chunks_in_use(&self) -> (Option<ChunkUse>, u64) {
+        let count = self.places_in_use().count() as u64;
+        let chunks = self.books.as_ref().and_then(|books| books.chunk_use(self.places_in_use()));
+        (chunks, count)
+    }
+
+    /// The bytes `count` places whose chunks are `chunks` hold as the books
+    /// count them, and never less than a place each: a model may book a place
+    /// in chunks of a little less than the bytes it names for a checkpoint (or
+    /// none on a part), and the cache's budget is in those bytes.
+    pub(super) fn held_by(&self, chunks: Option<&ChunkUse>, count: u64) -> u64 {
+        let each = count * self.bytes;
+        chunks.map_or(each, |chunks| chunks.held().max(each))
+    }
+
+    /// What place `place`, not among them, adds to `count` places whose
+    /// chunks are `chunks` ([`Cache::held_by`]).
+    pub(super) fn adds(&self, chunks: Option<&ChunkUse>, count: u64, place: u32) -> u64 {
+        let now = self.held_by(chunks, count);
+        let each = (count + 1) * self.bytes;
+        let with = chunks.map_or(each, |chunks| (chunks.held() + chunks.adds(place)).max(each));
+        with.saturating_sub(now)
     }
 
     /// Counts the far pages only the index holds and tells the books.
@@ -581,9 +651,24 @@ impl Cache {
         let budget = match self.books.as_ref() {
             Some(_) if self.bytes > 0 => {
                 let most = (budget / self.bytes).min(u64::from(self.capacity)) as u32;
+                // What places 0..fit hold grows with fit. Mostly all of them
+                // fit; else the first that does not ends it.
+                let books = self.books.as_ref();
+                let all = books.and_then(|books| books.chunk_use(0..most));
                 let mut fit = most;
-                while fit > 0 && self.held_of(&(0..fit).collect::<Vec<_>>()) > budget {
-                    fit -= 1;
+                if self.held_by(all.as_ref(), u64::from(most)) > budget {
+                    let mut chunks = books.and_then(|books| books.chunk_use([]));
+                    fit = 0;
+                    while fit < most
+                        && self.adds(chunks.as_ref(), u64::from(fit), fit)
+                            + self.held_by(chunks.as_ref(), u64::from(fit))
+                            <= budget
+                    {
+                        if let Some(chunks) = &mut chunks {
+                            chunks.add(fit);
+                        }
+                        fit += 1;
+                    }
                 }
                 u64::from(fit) * self.bytes
             }
@@ -602,7 +687,7 @@ impl Cache {
     /// before it are unused. Call it between steps only.
     fn settle(&mut self) {
         for place in std::mem::take(&mut self.ran) {
-            if self.free_places.contains(&place) {
+            if self.free_places.contains(place) {
                 self.mark(place, false);
             }
         }
@@ -778,7 +863,7 @@ impl Cache {
         // restores run with it, are unused once it has run.
         self.ran = std::mem::take(&mut self.settling);
         self.ran.extend(&self.deferred);
-        self.free_places.append(&mut self.deferred);
+        self.free_places.extend(self.deferred.drain(..));
         Ok(())
     }
 }

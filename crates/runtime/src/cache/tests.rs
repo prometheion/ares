@@ -1193,3 +1193,39 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
     assert_eq!(unchunked.floor_bytes(), 19 * MIB);
 }
+
+#[test]
+fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
+    // Counting the places in use, what one more adds and how many fit is linear in the
+    // places (#78 review: a search of the free places for every place, and a sort of the
+    // chunks of all places in use for every candidate, were about 10 ms of the conductor per
+    // new checkpoint with 1600 places). The counts agree with the books' own.
+    let ram = PinnedRam::new(1 << 30);
+    let _places = ram.place_chunks(None, 100, 64, 400);
+    let config =
+        RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
+    let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
+    let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
+    // Places 0 to 9 taken, then 2, 5 and 6 given back: place 0 alone, chunks 1-4 and 5-8
+    // with places in use, and 9 in the next chunk.
+    for _ in 0..10 {
+        cache.unused_place().unwrap();
+    }
+    for place in [2, 5, 6] {
+        cache.free_places.push(place);
+    }
+    let in_use: Vec<u32> = cache.places_in_use().collect();
+    assert_eq!(in_use, [0, 1, 3, 4, 7, 8, 9]);
+    assert_eq!(cache.places_held(), ram.places_held(&in_use).unwrap());
+    assert_eq!(cache.places_held(), 100 + 3 * 400);
+    let (chunks, count) = cache.chunks_in_use();
+    assert_eq!(cache.adds(chunks.as_ref(), count, 2), 0, "its chunk is held already");
+    assert_eq!(cache.adds(chunks.as_ref(), count, 10), 0);
+    assert_eq!(cache.adds(chunks.as_ref(), count, 13), 400, "a chunk nobody holds");
+    assert_eq!(cache.least_adds(), 0);
+    // The newest place given back goes first, and what is free is known at once.
+    assert_eq!(cache.free_places.pop(), Some(6));
+    assert!(cache.free_places.contains(5) && !cache.free_places.contains(6));
+    assert_eq!(cache.free_places.remove(0), 2);
+    assert_eq!(cache.free_places.iter().collect::<Vec<_>>(), [5]);
+}

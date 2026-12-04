@@ -776,9 +776,7 @@ impl PinnedRam {
                     .collect();
                 new.sort_unstable();
                 new.dedup();
-                new.iter()
-                    .map(|index| u64::from(table.chunk_places(*index).1) * table.bytes as u64)
-                    .sum::<u64>()
+                new.iter().map(|index| table.chunk_bytes(*index)).sum::<u64>()
             })
             .sum()
     }
@@ -788,29 +786,34 @@ impl PinnedRam {
     /// books hold for those places once they are used. `None` for books whose
     /// places nobody books in chunks (no [`PinnedRam::place_chunks`]).
     pub(crate) fn places_held(&self, places: &[u32]) -> Option<u64> {
-        let tables: Vec<Arc<PlaceChunks>> = {
+        self.chunk_use(places.iter().copied()).map(|chunks| chunks.held())
+    }
+
+    /// The chunks `places` lie in on every device part, to count what they
+    /// hold and what one more place would add, each in one look per part
+    /// ([`ChunkUse`]). `None` for books whose places nobody books in chunks
+    /// (no [`PinnedRam::place_chunks`]).
+    pub(crate) fn chunk_use(&self, places: impl IntoIterator<Item = u32>) -> Option<ChunkUse> {
+        let tables: Vec<(Arc<PlaceChunks>, Vec<bool>)> = {
             let all = self.shared.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            all.iter().filter_map(Weak::upgrade).collect()
+            (all.iter().filter_map(Weak::upgrade))
+                .map(|table| {
+                    let chunks = match table.capacity {
+                        0 => 0,
+                        capacity => table.chunk_of(capacity - 1) + 1,
+                    };
+                    (table, vec![false; chunks])
+                })
+                .collect()
         };
         if tables.is_empty() {
             return None;
         }
-        let bytes = tables
-            .iter()
-            .map(|table| {
-                let mut chunks: Vec<usize> = (places.iter())
-                    .filter(|place| **place < table.capacity)
-                    .map(|place| table.chunk_of(*place))
-                    .collect();
-                chunks.sort_unstable();
-                chunks.dedup();
-                chunks
-                    .iter()
-                    .map(|index| u64::from(table.chunk_places(*index).1) * table.bytes as u64)
-                    .sum::<u64>()
-            })
-            .sum();
-        Some(bytes)
+        let mut chunks = ChunkUse { tables, held: 0 };
+        for place in places {
+            chunks.add(place);
+        }
+        Some(chunks)
     }
 
     /// The limit and who holds it now, for a message.
@@ -878,10 +881,7 @@ impl PinnedRam {
                     .collect();
                 unlocked.sort_unstable();
                 unlocked.dedup();
-                unlocked
-                    .iter()
-                    .map(|index| u64::from(table.chunk_places(*index).1) * table.bytes as u64)
-                    .sum::<u64>()
+                unlocked.iter().map(|index| table.chunk_bytes(*index)).sum::<u64>()
             })
             .sum();
         let mut held = self.prompt_cache() + coming;
@@ -1261,6 +1261,69 @@ impl Drop for CacheBuffer {
     }
 }
 
+/// The chunks of checkpoint places that some places lie in, on every device
+/// part, and the bytes those chunks take, locked or not: what the books hold
+/// for the places once they are used ([`PinnedRam::chunk_use`]). Adding a
+/// place, or asking what it would add or lock, is one look per device part,
+/// so the cache counts its places in time linear in their number (until
+/// 2026-12-04 it sorted the chunks of all places in use for every candidate
+/// place, about 10 ms of the conductor per new checkpoint with 1600 places).
+pub(crate) struct ChunkUse {
+    /// Each device part's places, and which of its chunks hold one of the
+    /// places.
+    tables: Vec<(Arc<PlaceChunks>, Vec<bool>)>,
+    held: u64,
+}
+
+impl ChunkUse {
+    /// The bytes the chunks of the places take on every device part.
+    pub(crate) fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// The bytes place `place` would add: its chunk on every device part
+    /// where none of the places lies in it yet.
+    pub(crate) fn adds(&self, place: u32) -> u64 {
+        (self.tables.iter())
+            .filter(|(table, _)| place < table.capacity)
+            .map(|(table, used)| match table.chunk_of(place) {
+                index if used[index] => 0,
+                index => table.chunk_bytes(index),
+            })
+            .sum()
+    }
+
+    /// The bytes the devices would lock when place `place` is used next: its
+    /// chunk on every device part where it is not locked now
+    /// ([`PinnedRam::place_lock`]).
+    pub(crate) fn place_lock(&self, place: u32) -> u64 {
+        (self.tables.iter())
+            .filter(|(table, _)| place < table.capacity)
+            .map(|(table, _)| {
+                let index = table.chunk_of(place);
+                let chunks = table.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                match chunks.get(index) {
+                    Some(Some(_)) => 0,
+                    _ => table.chunk_bytes(index),
+                }
+            })
+            .sum()
+    }
+
+    /// Counts place `place` among the places.
+    pub(crate) fn add(&mut self, place: u32) {
+        for (table, used) in &mut self.tables {
+            if place < table.capacity {
+                let index = table.chunk_of(place);
+                if !used[index] {
+                    used[index] = true;
+                    self.held += table.chunk_bytes(index);
+                }
+            }
+        }
+    }
+}
+
 /// The places of one device part's checkpoints on the host. See
 /// [`PinnedRam::place_chunks`]. The first chunk holds place 0 alone: the one
 /// place the prompt cache keeps whatever the machine has is then as large as
@@ -1306,6 +1369,11 @@ impl PlaceChunks {
         };
         let places = if index == 0 { 1 } else { self.per_chunk };
         (first, places.min(self.capacity.saturating_sub(first)))
+    }
+
+    /// The bytes chunk `index` takes.
+    fn chunk_bytes(&self, index: usize) -> u64 {
+        u64::from(self.chunk_places(index).1) * self.bytes as u64
     }
 
     /// Where place `place` is, and whether its chunk had to be locked for
