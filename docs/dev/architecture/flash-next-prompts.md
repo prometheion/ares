@@ -328,15 +328,34 @@ wider than the parts' own scratch runs as a **pass**:
   request and cancellation; the record says what the conductor had seen), or when the record's
   time for the step has passed (`RecordView::pause_after`). Nothing of a paused step is
   committed. The conductor keeps its part, plans the other sequences without it, and writes its
-  rows again when it is its turn: alone when nothing else runs (no time bound), else as a piece
-  of prompt in the share's turns, after the other prompts' pieces, for about `piece_ms` (500
-  ms). While nothing generates it goes on, without a time bound, whenever it is the prompt the
-  planner reads first (by priority, then a starved one, then the fewest rows left), and the
-  other prompts wait for it; a shorter one that arrives is read in pieces of the own rows
-  meanwhile, since no other wide step runs while one is paused (the model keeps one paused
-  pass and its loan). Several prompts that wait while nothing generates are read so one at a
-  time: the planner's first alone, as wide as a prompt read alone, pausing only when a
-  request arrives. The model goes on where it stopped; its sequence never gives way, neither to a shortage
+  rows again when it is its turn: alone when nothing else runs (no time bound), else in the
+  share's turns for prompts, for about `piece_ms` (500 ms) beside generation and without a
+  time bound while nothing generates. In such a turn another prompt goes first only when it is
+  the one the planner reads first (by priority, then a starved one, then the fewest rows left)
+  and a piece of the own rows reads it whole (a short request is answered between the pieces of
+  the pass), or when it has a better priority than the paused one (it is then read in pieces);
+  every other prompt waits for the paused pass and is then read in a pass of its own
+  (`Conductor::step`, `first_prompt`). The paused prompt counts with the rows of its step and
+  those after it: a pass that holds a prompt's last row leaves its sequence with every cell,
+  and until 2026-12-04 `first_prompt` took it for one that generates and left it out, so that
+  a prompt that came beside it while nothing generated was the first and was read in pieces. No other wide step runs while one is paused (the model
+  keeps one paused pass and its loan), and a piece of a long prompt brings about as many
+  experts as its pass brings for all its rows, on the few slots the loan leaves: until
+  2026-12-04 a long prompt that came while another's pass was paused was read in pieces of the
+  own rows, and two prompts of 8000 rows read at once ran at 37 tokens a second each on an RTX
+  4080 with most experts of Flash-Next off the card, against 700 to 1300 alone (#165;
+  `tests/cache/prefix.rs`
+  `a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`,
+  `a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass`). The same holds
+  where no pass is paused: when the prompt the planner reads first is one a piece reads whole,
+  the step for prompts leaves the longer ones out, and they wait (counting the steps they wait,
+  so that a starved one comes first) for a pass. Several prompts that wait while nothing
+  generates are read so one at a time: the planner's first alone, as wide as a prompt read
+  alone, pausing only when a request arrives; the next after it, in a pass beside the first's
+  generation. One pass of two prompts together would bring fewer experts still (the union of
+  their picks, not the sum), but a pass holds the rows of one sequence: counted on the expert
+  rig (`tests/prompt_reads.rs`), two prompts in turn bring at most twice what one pass of both
+  would, and their pieces many times that. The model goes on where it stopped; its sequence never gives way, neither to a shortage
   of pages nor to a request of a better priority (`Claims::keep`: its state is neither before
   nor after its rows), and when it is cancelled nothing of it is kept and the next record gives
   the step up (`RecordView::gives_up_paused`). Each part gives up the loan of the pass it kept,

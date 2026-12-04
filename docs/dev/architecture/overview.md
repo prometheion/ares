@@ -400,6 +400,10 @@ requests ──► plan ──► upload step record ──► window ──► 
    rows and not once a piece. Such a step is at most half of `Model::max_rows`
    (the most rows the expert slots can lend for): the rounds between its pieces
    do without the slots it borrows, and a loan of all of them stalled them.
+   Such a model reads a long prompt only so: one that waits while another's
+   step is paused, or while a prompt a piece reads whole goes first, waits for
+   a pass of its own instead of going in pieces (#165; "Interruptible" in
+   [Flash-Next's prompts](flash-next-prompts.md)).
    (The scheme is TensorFold's lanes, whose "a long prompt's
    step owes the decoders" this takes; it replaces the cap of the rows of a
    prompt next to windows at `prefill_rows_at`, under which a prompt next to
