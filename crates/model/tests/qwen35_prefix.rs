@@ -855,6 +855,10 @@ fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
     // The same prompt again is answered alike, and checkpoints take the one
     // place alone while there is no room for more.
     let again = cached.ask(&prompt, 40);
+    eprintln!(
+        "RES {layout:?}: after the same prompt again the checkpoints hold {} bytes",
+        cached.snapshot().checkpoint_ram
+    );
     assert_same("the answer after the checkpoints went", &cold, &again);
     assert!(cached.snapshot().checkpoint_ram <= place, "the place alone while memory is short");
 

@@ -392,14 +392,15 @@ impl Cache {
     }
 
     /// The chunks of the places that are unused now go back to the system,
-    /// where the books hold more than the allowance: here, between steps, as
-    /// the conductor gives places up, and not only at the next look of the
-    /// machine (#78: a chunk given back waited for a look that a machine
-    /// whose memory had settled never made).
+    /// where the books hold more than the allowance, the chunks that places in
+    /// use will lock counted ([`PinnedRam::sweep_checkpoints`]): here, between
+    /// steps, as the conductor gives places up, and not only at the next look
+    /// of the machine (#78: a chunk given back waited for a look that a
+    /// machine whose memory had settled never made; #101: a trim that gave up
+    /// a place after the machine's last look left its chunk beside the chunk
+    /// a waiting save locked).
     fn sweep(&self) {
-        if let Some(books) = &self.books
-            && books.prompt_cache() > books.cache_allowance()
-        {
+        if let Some(books) = &self.books {
             books.sweep_checkpoints();
         }
     }
