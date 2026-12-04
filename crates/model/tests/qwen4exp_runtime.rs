@@ -2626,6 +2626,73 @@ fn the_mtp_block_of_a_file_of_the_forks_names_drafts_what_the_reference_drafts()
     }
 }
 
+/// What says the model's memory is free ([`Qwen4Exp::gone`]: the model, and its flow with the
+/// slots of experts in VRAM and the RAM tier) says so only once the last thread that held the
+/// model lets go, on that thread, and the devices' memory is back by then. An unload counts what
+/// came back after these, and the watches of the machine's and the devices' memory hold the flow a
+/// moment after the runtime's last handle (GitHub issue #157): a field below the latch, or a
+/// latch that is not the last field, would free its memory after the watch fired.
+#[test]
+fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
+    if !enabled() {
+        return;
+    }
+    let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+    for placement in placements() {
+        let probe = open_devices(placement);
+        let free = || -> Vec<u64> { probe.iter().map(|d| d.mem_info().unwrap().free).collect() };
+        let config = RuntimeConfig { window_rows: 8, warm_up: false, ..RuntimeConfig::default() };
+        let (runtime, model) =
+            start_with(&gguf_path(1), None, placement, 16, config, MAX_ROWS, Cache::On);
+        warm(&model);
+        ask(&runtime, 1, &prompt(21, 3), 8);
+        let watches = model.gone();
+        let names: Vec<&str> = watches.iter().map(|(what, _)| *what).collect();
+        assert_eq!(names, ["the model", "the tiers of experts"], "{placement:?}");
+        runtime.shutdown();
+        drop(runtime);
+        let held = free();
+        for (what, watch) in &watches {
+            assert_eq!(watch.wait(Duration::ZERO), None, "{placement:?}: {what} is held here");
+        }
+        // Another thread holds the model a moment after the runtime's last handle, as the
+        // threads that look at the memory hold its flow.
+        let lets_go = std::time::Instant::now() + Duration::from_millis(500);
+        let holder = std::thread::Builder::new()
+            .name("holder".into())
+            .spawn(move || {
+                std::thread::sleep(lets_go.saturating_duration_since(std::time::Instant::now()));
+                drop(model);
+            })
+            .unwrap();
+        for (what, watch) in &watches {
+            let dropped = watch
+                .wait(Duration::from_secs(30))
+                .unwrap_or_else(|| panic!("{placement:?}: {what} is still held"));
+            assert_eq!(dropped.thread, "holder", "{placement:?}: {what}");
+            assert!(dropped.at >= lets_go, "{placement:?}: {what} went before it was let go");
+        }
+        let back = free();
+        holder.join().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let later = free();
+        for d in 0..probe.len() {
+            eprintln!(
+                "RES {placement:?}, device {d}: {:.1} MiB came back when the watches said so, \
+                 {:.1} MiB later",
+                mib(back[d].saturating_sub(held[d])),
+                mib(later[d].saturating_sub(back[d]))
+            );
+            assert!(back[d] > held[d], "{placement:?}, device {d}: nothing came back");
+            assert!(
+                later[d] <= back[d] + (2 << 20),
+                "{placement:?}, device {d}: {:.1} MiB came back after the watches said it was gone",
+                mib(later[d] - back[d])
+            );
+        }
+    }
+}
+
 /// The MTP block follows a prompt read layer by layer micro-batch by micro-batch, after the
 /// pass (its last micro-batch at the next step's start, from the residual the pass copies to
 /// the own scratch): its chains after the prompt agree with the reference's as far as after the
