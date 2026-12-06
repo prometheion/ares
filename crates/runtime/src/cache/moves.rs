@@ -475,7 +475,13 @@ impl Cache {
             gone = true;
         }
         self.release_places(pool, exec);
-        self.sweep();
+        // Every place that went is unlocked, not only down to the allowance: the
+        // running sequences wait for that memory (#197).
+        if let Some(books) = &self.books
+            && books.release_unused_checkpoints() > 0
+        {
+            gone = true;
+        }
         self.yielding = false;
         (dropped, gone)
     }

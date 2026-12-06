@@ -69,7 +69,9 @@ and the model locks the pieces of the far pools they lie in and gives back the
 others; the tier of experts gives what its allowance no longer holds (down to
 its floor). What the limit still lacks comes back as a number. The prompt
 cache then gives up what it holds, at once and without a write (its far pages,
-its pages in RAM, its checkpoints but one place: `Cache::give_way`), and the
+its pages in RAM, its checkpoints but one place: `Cache::give_way`), unlocks
+every chunk of places that holds no checkpoint any more
+(`PinnedRam::release_unused_checkpoints`), and the
 model is asked again; when nothing more can go, the request that holds the most
 pages beyond VRAM ends (the step's prompts first) with an error that says what
 was short (`EngineError::NoMemory`, HTTP 507 `insufficient_memory`), and the
@@ -84,7 +86,11 @@ refusal is no error now, `StoreError::NoRoom`); and the floor the tier found
 when every piece it tried had a busy slot stayed its floor for good, in the
 store (`at_floor`, now tried again after every step and before a step that
 needs room) and in the books (now forgotten when the tier gives or takes a
-piece).
+piece). Until 2026-12-06 the cache's give-way unlocked the chunks of the places it
+gave up only down to its allowance, as the machine's sweep does: a cache within
+its allowance kept them locked, and a request of 121 332 tokens of the 35B after a
+30k conversation at `--ram 15G` ended (507) with 14 places of 63.1 MiB booked and
+no checkpoint in them (#197).
 
 The places of the step's checkpoints take their memory as the step is handed
 over (`PinnedRam::hold_places`, from `Gpu::dispatch`), in room the limit had

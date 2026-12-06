@@ -858,7 +858,25 @@ impl PinnedRam {
     /// Returns the bytes released. A chunk is freed and unbooked at once when
     /// no step runs, else when the step ends ([`LockedChunk`]).
     pub fn sweep_checkpoints(&self) -> u64 {
-        let allowance = self.cache_allowance();
+        self.sweep_checkpoints_to(self.cache_allowance())
+    }
+
+    /// Releases every chunk of checkpoint places in which the conductor has no
+    /// checkpoint, whatever the allowance: the prompt cache gives way to the K
+    /// and V of running sequences ([`crate::cache::Cache::give_way`]), and the
+    /// places it gave up are what they wait for. Until 2026-12-06 it swept to the
+    /// allowance, and a cache within its allowance kept the chunks of the places
+    /// it had just given up locked, so the K and V found no room and a request
+    /// ended (#197: 14 places of 63.1 MiB of the 35B at `--ram 15G`). Returns the
+    /// bytes released.
+    pub(crate) fn release_unused_checkpoints(&self) -> u64 {
+        self.sweep_checkpoints_to(0)
+    }
+
+    /// [`PinnedRam::sweep_checkpoints`] down to `allowance`, which the prompt
+    /// cache's usage is held to: its places, its pages and the K and V beyond VRAM
+    /// that only it holds, as the allowance counts them.
+    fn sweep_checkpoints_to(&self, allowance: u64) -> u64 {
         let tables: Vec<Arc<PlaceChunks>> = {
             let all = self.shared.chunks.lock().unwrap_or_else(|e| e.into_inner());
             all.iter().filter_map(Weak::upgrade).collect()
@@ -884,7 +902,7 @@ impl PinnedRam {
                 unlocked.iter().map(|index| table.chunk_bytes(*index)).sum::<u64>()
             })
             .sum();
-        let mut held = self.prompt_cache() + coming;
+        let mut held = self.books().cache_usage() + coming;
         let mut freed = Vec::new();
         for table in &tables {
             let mut chunks = table.chunks.lock().unwrap_or_else(|e| e.into_inner());

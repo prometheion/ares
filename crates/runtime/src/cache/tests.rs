@@ -968,6 +968,33 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
 }
 
 #[test]
+fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowance() {
+    // #197 (2026-12-06, the 35B at `--ram 15G`): a request of 121k tokens after a 30k
+    // conversation was refused (507) with the prompt cache holding 14 places of 63.1 MiB. The
+    // cache had given their checkpoints up for the running request's K and V, but the sweep
+    // unlocks a chunk only while the cache holds more than its allowance, and it held less: the
+    // chunks stayed locked, the K and V found no room, and the request ended.
+    let mut f = Following::with("give-way", false, 4 * STATE);
+    // The places lie in chunks of one place each, locked as the copies that use them are
+    // handed to the devices, as the host executor's are.
+    let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    for hash in &hashes {
+        assert!(f.cache.save(0, *hash, Owner(1), false).taken);
+    }
+    f.ram.hold_places(&f.cache.pending_places()).unwrap();
+    written(&mut f.cache);
+    let held = f.ram.prompt_cache();
+    assert_eq!(held, 3 * STATE);
+    assert!(held <= f.ram.cache_allowance(), "the cache is within its allowance");
+    let (dropped, gone) = f.cache.give_way(&mut f.pool, &mut devices);
+    assert!(gone && dropped == 2, "{dropped}");
+    assert_eq!(f.cache.index.checkpoints(), 1, "the floor keeps the newest");
+    assert_eq!(f.ram.prompt_cache(), STATE, "the chunks of the places that went are unlocked");
+}
+
+#[test]
 fn far_pages_beyond_the_floor_leave_the_floor_its_place() {
     // The floor keeps the far pages of one request (six here) and one place. A seventh far
     // page, which the allowance does not count, was counted against that place (#98,
