@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
 
+use super::timing::time_best;
 use super::{DEFAULT_SHARED, Kernels, MAX_BATCH, Precision, PrefillPath, types};
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
@@ -923,36 +924,30 @@ impl Kernels {
         }
         let mut picks = [FewPlan::ALL[0]; 2];
         for (rows, pick) in ROWS.into_iter().zip(picks.iter_mut()) {
-            let mut best = [f32::INFINITY; FewPlan::ALL.len()];
-            for round in 0..=ROUNDS {
-                for (plan, best) in FewPlan::ALL.iter().zip(best.iter_mut()) {
-                    start.record(&stream)?;
-                    for _ in 0..BURST {
-                        // SAFETY: the region holds a matrix of n_out x n_in at every place
-                        // `place` names, `act` FEW_ROWS rows in the f16 form and `y` their
-                        // products.
-                        unsafe {
-                            self.few_launch(
-                                &stream,
-                                ty,
-                                *plan,
-                                place(),
-                                act.ptr(),
-                                y.ptr(),
-                                n_in,
-                                n_out,
-                                rows,
-                            )?;
-                        }
-                    }
-                    end.record(&stream)?;
-                    end.synchronize()?;
-                    // The first round warms the caches up.
-                    if round > 0 {
-                        *best = best.min(end.elapsed_ms_since(&start)? / BURST as f32);
+            // The first round warms the caches up.
+            let timings = (&start, &end);
+            let best = time_best(&stream, timings, FewPlan::ALL.len(), 1, ROUNDS, |plan| {
+                for _ in 0..BURST {
+                    // SAFETY: the region holds a matrix of n_out x n_in at every place
+                    // `place` names, `act` FEW_ROWS rows in the f16 form and `y` their
+                    // products.
+                    unsafe {
+                        self.few_launch(
+                            &stream,
+                            ty,
+                            FewPlan::ALL[plan],
+                            place(),
+                            act.ptr(),
+                            y.ptr(),
+                            n_in,
+                            n_out,
+                            rows,
+                        )?;
                     }
                 }
-            }
+                Ok(())
+            })?;
+            let best: Vec<f32> = best.into_iter().map(|ms| ms / BURST as f32).collect();
             // The fastest; of equals the first, which has the fewest warps on a tile.
             let fastest = best.iter().copied().fold(f32::INFINITY, f32::min);
             *pick = FewPlan::ALL[best.iter().position(|ms| *ms <= fastest).unwrap_or(0)];
@@ -1079,11 +1074,19 @@ fn measure(device: &Device, kernels: &TypeKernels) -> Result<LayoutTable> {
     }
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
 
-    let time = |shape: usize, n_rows: u32| -> Result<f32> {
+    // Every candidate of every bucket in the order they are timed in a round.
+    let timed: Vec<(usize, usize)> = CANDIDATES
+        .iter()
+        .enumerate()
+        .flat_map(|(bucket, candidates)| candidates.iter().map(move |shape| (bucket, *shape)))
+        .collect();
+    // The first pass over every candidate warms the clocks and the caches up.
+    let best = time_best(&stream, (&start, &end), timed.len(), 1, ROUNDS, |k| {
+        let (bucket, shape) = timed[k];
+        let n_rows = PROBE_ROWS[bucket];
         let info = SHAPES[shape];
         let n_batch_tiles = n_rows.div_ceil(info.batch_rows);
         let blocks = n_out.div_ceil(info.weight_rows) * n_batch_tiles;
-        start.record(&stream)?;
         for _ in 0..BURST {
             let args = Args::new()
                 .ptr(w.ptr())
@@ -1109,23 +1112,10 @@ fn measure(device: &Device, kernels: &TypeKernels) -> Result<LayoutTable> {
                 )?;
             }
         }
-        end.record(&stream)?;
-        end.synchronize()?;
-        Ok(end.elapsed_ms_since(&start)? / BURST as f32)
-    };
-
-    // The first pass over every candidate warms the clocks and the caches up.
-    let mut times = CANDIDATES.map(|c| vec![f32::INFINITY; c.len()]);
-    for round in 0..=ROUNDS {
-        for (bucket, candidates) in CANDIDATES.iter().enumerate() {
-            for (i, shape) in candidates.iter().enumerate() {
-                let ms = time(*shape, PROBE_ROWS[bucket])?;
-                if round > 0 {
-                    times[bucket][i] = times[bucket][i].min(ms);
-                }
-            }
-        }
-    }
+        Ok(())
+    })?;
+    let mut best = best.into_iter().map(|ms| ms / BURST as f32);
+    let times = CANDIDATES.map(|c| best.by_ref().take(c.len()).collect::<Vec<f32>>());
 
     let mut picks = [[0usize; 2]; 2];
     let mut ms = [[0.0f32; 2]; 2];

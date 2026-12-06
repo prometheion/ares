@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use ares_core::GgmlType;
 
+use super::timing::time_best;
 use super::{Kernels, PrefillPath};
 use crate::error::{Error, Result};
 use crate::memory::DeviceBuffer;
@@ -228,34 +229,29 @@ impl Kernels {
         }
         stream.synchronize()?;
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-        let mut best = [f32::INFINITY; 3];
-        for round in 0..=ROUNDS {
-            for (path, act) in paths.iter().zip(&acts) {
-                start.record(&stream)?;
-                for _ in 0..BURST {
-                    // SAFETY: `w` holds a matrix of n_out rows of n_in values of `ty`,
-                    // `act` ROWS rows in the form of `path` and `y` room for the products.
-                    unsafe {
-                        self.matmul(
-                            &stream,
-                            ty,
-                            *path,
-                            w.ptr(),
-                            act.ptr(),
-                            y.ptr(),
-                            n_in,
-                            n_out,
-                            ROWS,
-                        )?
-                    };
-                }
-                end.record(&stream)?;
-                end.synchronize()?;
-                if round > 0 {
-                    let slot = path.index();
-                    best[slot] = best[slot].min(end.elapsed_ms_since(&start)? / BURST as f32);
-                }
+        let times = time_best(&stream, (&start, &end), paths.len(), 1, ROUNDS, |k| {
+            for _ in 0..BURST {
+                // SAFETY: `w` holds a matrix of n_out rows of n_in values of `ty`,
+                // `act` ROWS rows in the form of `path` and `y` room for the products.
+                unsafe {
+                    self.matmul(
+                        &stream,
+                        ty,
+                        paths[k],
+                        w.ptr(),
+                        acts[k].ptr(),
+                        y.ptr(),
+                        n_in,
+                        n_out,
+                        ROWS,
+                    )?
+                };
             }
+            Ok(())
+        })?;
+        let mut best = [f32::INFINITY; 3];
+        for (path, ms) in paths.iter().zip(times) {
+            best[path.index()] = ms / BURST as f32;
         }
         Ok(best)
     }

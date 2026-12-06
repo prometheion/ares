@@ -18,6 +18,7 @@ use types::TYPES;
 
 mod layout;
 mod paths;
+mod timing;
 pub(crate) mod types;
 
 pub use layout::{
@@ -412,22 +413,14 @@ fn probe_full_rate(device: &Device, module: &Module) -> Result<bool> {
     let blocks = device.info().multiprocessors * BLOCKS_PER_SM;
     let out = DeviceBuffer::new(device, u64::from(blocks) * u64::from(THREADS) * 4)?;
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-    let run = |function: &Function| -> Result<f32> {
+    // The f16 kernel before the f32 one in every round; the first round warms up.
+    let kernels = [&f16_acc, &f32_acc];
+    let best = timing::time_best(&stream, (&start, &end), kernels.len(), 1, ROUNDS, |k| {
         let args = Args::new().ptr(out.ptr()).u32(ITERS);
-        start.record(&stream)?;
         // SAFETY: `out` has one f32 per thread of the grid, as the probe kernels write.
-        unsafe { function.launch(&stream, [blocks, 1, 1], [THREADS, 1, 1], 0, args)? };
-        end.record(&stream)?;
-        end.synchronize()?;
-        end.elapsed_ms_since(&start)
-    };
-    run(&f16_acc)?;
-    run(&f32_acc)?;
-    let (mut best_f32, mut best_f16) = (f32::INFINITY, f32::INFINITY);
-    for _ in 0..ROUNDS {
-        best_f16 = best_f16.min(run(&f16_acc)?);
-        best_f32 = best_f32.min(run(&f32_acc)?);
-    }
+        unsafe { kernels[k].launch(&stream, [blocks, 1, 1], [THREADS, 1, 1], 0, args) }
+    })?;
+    let (best_f16, best_f32) = (best[0], best[1]);
     Ok(best_f32 < best_f16 * CAPPED_ABOVE)
 }
 
