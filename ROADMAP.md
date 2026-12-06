@@ -1,6 +1,6 @@
 # Ares roadmap
 
-What comes next, in order. The details of each item are in the GitHub issues named here. This file says only what comes when.
+What comes next, in order. The details of each item are in the GitHub issues named here. This file says only what comes when. Every open issue has its place below.
 
 ## Models
 
@@ -8,63 +8,97 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 - the dense hybrids Qwen3.5 and Qwen3.8 (0.8B, 27B);
 - the mixtures Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`).
 
-## 1. Qwen4-35B-A3B through the mixture pipeline
+## 1. Qwen4 through the mixture pipeline
 
-Qwen4-35B-A3B shares its architecture with Flash-Next. It is meant to run on ordinary machines, not only on large ones.
-- **One card first.** A single GPU, then two. A machine with **16 GB of RAM and about 4 GB of VRAM** must run it, with experts and the n-gram table streamed from the SSD.
-- **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step whatever the context, so K and V live in RAM, and the VRAM goes to the expert tier. Flash-Next gets the same.
-- **RAM in a fixed order.** K and V of running sequences first (required), then the expert tier, then the prompt cache, which gives way first.
-- **Drafting on mixtures, MTP that never costs.** The MTP block's experts must not displace the trunk's. A draft window is priced by the misses its rows cause (#17). The drafted rows' experts are read ahead (#21). The drafter is chosen at load by a margin, not within the noise (#164). See also #184 and #186.
-- **One code path** for every `qwen4exp` model.
-- Follow-ups: #183 (closeness to the reference), #185 (an n-gram table from another file), #187 (quant recommendation for mixtures).
+Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one code path. They are meant for ordinary machines: one card first, then two, and a machine with 16 GB of RAM and about 4 GB of VRAM.
 
-## 2. Two pipelines (begun beside step 1)
+- **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step, so K and V live in RAM and the VRAM goes to the expert tier.
+- **RAM in a fixed order.** K and V of running sequences come first, then the expert tier, then the prompt cache.
+- **Drafting on mixtures, MTP that never costs:**
+  - #184 decide at load whether MTP pays on a mixture;
+  - #186 the MTP block's second link;
+  - #171 the first links of a chain at every step;
+  - #17 a window priced by its rows' misses;
+  - #21 the drafted rows' experts read ahead, and draft trees;
+  - #164 the drafter chosen at load by a margin.
+- **The miss path and correctness:**
+  - #13 the miss path, including AVX-512 CPU experts;
+  - #183 the 35B's drift from the reference;
+  - #168 near ties in wide steps;
+  - #167 the same expert owners across loads;
+  - #166 float experts beyond f16 in a wide step;
+  - #68 a stop on a large RAM tier.
+- **Choice and prompts:**
+  - #187 a quant cap for mixtures;
+  - #28 expert pruning's table of similar experts;
+  - #172 several prompts in one pass;
+  - #173 a prompt of higher priority beside a paused pass.
 
-The code is cleaned up into **a mixture pipeline and a dense pipeline**, each for every model of its kind, on CUDA and Vulkan. A model adds only what its architecture needs: its layer graph and its tensors. New features and new models then land in one place. See #47, #48, #49, #50.
+## 2. Two pipelines
 
-## 3. DFlash and prompts on mixtures
+The code is cleaned up into a mixture pipeline and a dense pipeline, each for every model of its kind, on CUDA and Vulkan. A model adds only its layer graph and its tensors. The design is in `docs/dev/architecture/pipelines.md`, and the dense side has begun. Issues: #47, #48, #49, #50.
 
-- DFlash on mixtures (#22, #74, #75).
-- Several prompts read in one pass (#172), and a prompt of higher priority beside a paused one (#173).
+## 3. DFlash and the prompt cache on mixtures
 
-Beside it, a Vulkan bug: decode slows down after a long sequence on RDNA4 (#182).
+- **DFlash:** #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
+- **The prompt cache:**
+  - #161 resume a prompt at its end: an agent turn asked again;
+  - #77 a shared system prompt with one checkpoint place;
+  - #169 exact tiles before a checkpoint;
+  - #19 host memory and checkpoints;
+  - #29 a stop that does not wait for the drive;
+  - #30 one cache size across models;
+  - #43 reuse K and V after an edit.
+- **Draft vocabularies:** #58.
 
 ## 4. SSD streaming
 
 A slow drive should not be the user's problem: Strata's speed with much less RAM. This is measured in bytes read a token.
-- One read per expert, and a faster miss path with AVX-512 VNNI CPU kernels (#16, #13).
-- Prefetch within the drive's budget (#93).
-- Stand-in experts and pruning (#94, #28).
-- The prompt cache with little RAM, and a checkpoint at the end of a prompt (#161, #77, #80, #19, #29, #30).
+- #16 one read per expert, and the other SSD levers.
+- #93 read-ahead within the drive's budget.
+- #94 stand-in experts.
+- #24 drafters on a second card, and Flash-Next with 32 GB of RAM.
 
-## 5. Kernels and the dense models
+## 5. Kernels and dense models
 
-- The 27B's gaps to llama.cpp, and i-quants in the device layout (#18).
-- Attention and few-row steps (#15, #14, #150).
-- Expert kernels (#27, #57).
-- Image input (#20).
+- **Few-row steps, the 27B's gaps and prompt attention:** #14, #18, #15.
+- **Measured choices:** #150, #57.
+- **Experts with gate and up in two types:** #27.
+- **GPU classes:** #25 (Blackwell beyond one card, FP4/FP8), #26 (Turing, help wanted).
 
 ## 6. Vulkan to parity
 
-**Targets:** AMD, Intel and older NVIDIA. Everything CUDA has, Vulkan gets, in this order:
-1. mixtures;
-2. several cards;
-3. the image tower;
-4. DFlash;
-5. `--vram`;
-6. tuning.
-
-Open: #42, #134, #174, #143, #144, #145, #146, #148, #162.
+**Targets:** AMD, Intel and older NVIDIA. Everything CUDA has, Vulkan gets: mixtures, several cards, the image tower, DFlash, `--vram`, tuning.
+- **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
+- **AMD speed:** #134, wave32 against wave64, and #174, fewer barriers.
+- **Parity:** #42.
+- **NVIDIA through Vulkan:** #144.
+- **Smaller items:** #143, #146, #162, #148, #155.
 
 ## 7. Server and features
 
-- The Responses API (#34), PDF input (#40), keys and roles (#38).
-- Two models at once (#120), a load's plan without loading (#35).
-- Drafters on a second card and draft models (#24, #23, #58).
-- Prompt progress (#86), priorities (#31), preset templates (#53).
-- Self-check follow-ups (#111, #139, #160), setup (#159).
+- **Models and loading:** #120 two large models at once, #35 a load's plan without loading.
+- **Tools and grammars:** #33, #142, #141.
+- **APIs and input:** #34 Responses (stored, WebSocket), #40 PDF input, #149, #38 keys and roles.
+- **Scheduling and logs:** #31 priorities, #86 progress in the log.
+- **Decision mode:** #82, #83, #84.
+- **Setup and self-check:** #53 preset templates, #159 setup, #160, #111, #129.
+
+## Tests and measurements
+
+- #191 the next test pass: checks owed on hardware.
+- #10 Ares against other engines and SSD streaming.
+- #11 Flash-Next measurements.
+- #139 and #153, test bounds.
 
 ## Later
 
-- K and V reuse after an edit (#43), adapters and LoRA (#44, #45), audio, video and Gemma 4 (#46).
-- The toolchain update (#87).
+- #20 image tower levers.
+- #23 a draft model as a drafter.
+- #37 a container image.
+- #39 remote image URLs.
+- #45 LoRA and adapters per task.
+- #46 audio, video and Gemma 4.
+- #85 batch-invariant answers.
+- #87 the toolchain update.
+- #185 the n-gram table from another file.
