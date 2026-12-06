@@ -20,7 +20,6 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #171 the first links of a chain at every step;
   - #17 a window priced by its rows' misses;
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
-  - #164 the drafter chosen at load by a margin;
   - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
   - #192 the MTP block's experts in the tiers;
   - #199 a drafts test that tells a fault from noise.
@@ -33,10 +32,10 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #68 a stop on a large RAM tier.
 - **Memory and the prompt cache with K and V in RAM:**
   - #195 short turns after a long history;
-  - #200 the prompt cache below the expert tier;
-  - #197 a request refused while the tier holds plenty;
   - #198 a second turn that replays the history;
   - #194 prompts on a card that cannot lend VRAM.
+- **Correctness first:** #220 the CPU's expert sums under heavy I/O load; #221 the MTP drafts test under load.
+- **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #196 two cards slower than one on long prompts.
 - **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208) and a small draft model (#23), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
 - **Choice and prompts:**
@@ -98,6 +97,7 @@ Parity comes through the two pipelines. Once both work only through the GPU inte
 3. **Then:** integrated GPUs with unified memory (#207: a sampler without FP64, one memory pool; #216 prompt kernels without cooperative matrices, which also opens AMD before RDNA3 and older NVIDIA), several cards, the image tower, DFlash, `--vram`, and tuning on AMD and Intel.
 
 Other open issues:
+- **Wiring the mixture kernels in:** #214 how a step hands missing experts to the decode kernels.
 - **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
 - **AMD speed:** #134, wave32 against wave64, and #174, fewer barriers.
 - **NVIDIA through Vulkan:** #144.
