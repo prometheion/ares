@@ -68,8 +68,8 @@ use meeting::Meeting;
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts, page_parts_for, place,
-    place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
+    TierWant, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts, page_parts_for,
+    place, place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 
@@ -556,6 +556,13 @@ impl Qwen4Exp {
     /// `ExpertStore::transit_odds`); `None` before the parts are open.
     pub fn guess_odds(&self) -> Option<[(f32, f32); 9]> {
         Some(self.flow.get()?.lock_feed().store.transit_odds())
+    }
+
+    /// The prompt steps read layer by layer since the engine started (passes, among them the
+    /// steps of the own rows that copy the far K and V to a loan); `None` before the parts are
+    /// open.
+    pub fn passes(&self) -> Option<u64> {
+        Some(self.flow.get()?.pass_count.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Whether a device has VRAM of its expert slots lent now (for wide steps or a pass);

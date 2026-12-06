@@ -222,6 +222,49 @@ fn a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier() {
     e.consistent();
 }
 
+/// Follow-up turns of one history, each with a message of its own, beside a tier of experts
+/// that wants all the RAM there is (#198, the 35B at `--ram 8G`: the second and third turn after
+/// a prompt of 121 316 tokens found it in the cache and replayed all of it, 71 to 85 s each). The
+/// prompt cache's floor kept the history's far pages from the tier (until #200) and they took
+/// the checkpoints' budget: one place, which the first follow-up's own checkpoints took from the
+/// history's. Now the far pages rank below the tier as the checkpoints do, and with a level on
+/// SSD both go there: every follow-up comes back from the drive near the history's end.
+#[test]
+fn follow_ups_of_one_history_beside_a_hungry_tier_come_back_from_ssd() {
+    let dir = TempDir::new("forks");
+    let checkpoint = 16 * PAGE_BYTES;
+    let mut shape = SyntheticConfig::small(Split::Single, 1);
+    shape.context_length = 32 * PAGE;
+    shape.prefix_cache = Some(checkpoint);
+    shape.durable = Some(1);
+    shape.far_pages = Some(FarPages { first: 4, page_bytes: 256 });
+    let model = Arc::new(SyntheticModel::new(shape).unwrap());
+    let ram = PinnedRam::new(1 << 30);
+    ram.want_experts(1 << 40, 0);
+    let books = ram.clone();
+    let config =
+        RuntimeConfig { cache_ram: 8 * checkpoint + FLOOR, ..config(48, 0, Some(store(&dir.0))) };
+    let e = engine_with(&model, config, move |host| host.with_ram(books));
+    let history = text_of(36, 300);
+    let answer = e.ask(&history, 10);
+    let shared = format!("{history}{}", answer.run.text);
+    let mut found = Vec::new();
+    for k in 0..3 {
+        let turn = format!("{shared}{}", text_of(37 + k, 30));
+        e.written();
+        let got = e.ask(&turn, 10);
+        assert_eq!(got.run.text, fresh(&turn, 10), "follow-up {k}");
+        found.push((got.report.cached_tokens, got.report.replayed_rows));
+    }
+    // Each finds the history, and replays at most the rows after the last checkpoint at a page
+    // boundary that the drive keeps (it keeps no tails).
+    for (k, (cached, replayed)) in found.iter().enumerate() {
+        assert!(*cached >= 256, "follow-up {k} found the history: {found:?}");
+        assert!(*replayed <= 4 * PAGE, "follow-up {k} replayed {replayed}: {found:?}");
+    }
+    e.consistent();
+}
+
 #[test]
 fn without_a_level_on_ssd_nothing_is_written_and_ram_still_serves() {
     let dir = TempDir::new("none");

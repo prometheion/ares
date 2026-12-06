@@ -319,9 +319,13 @@ pub const OPTIONS: &[Opt] = &[
         "--context",
         "<TOKENS>",
         "Tokens of sequence state held for all sequences together; one request holds at \
-         most this or the model's own context. A dense model holds them in VRAM; a mixture of \
-         experts keeps its K and V in RAM and its indexer's keys in VRAM [default: the model's \
-         own context, as far as VRAM holds it (a mixture: its keys)]",
+         most this or the model's own context. A model with full attention holds them in VRAM; \
+         one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
+         --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the \
+         default gives them loads with a warning that says what is left for the experts and \
+         the prompt cache [default: the model's own context, as far as VRAM holds it, or the \
+         indexer's keys; with an indexer also as far as RAM holds its K and V beside the tier \
+         of experts, at least half of the free RAM]",
     )
     .heading("Sequence state."),
     Opt::model(

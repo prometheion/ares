@@ -396,18 +396,8 @@ impl Qwen4Exp {
     /// more, or the MTP block's too), the tier in RAM the engine's limit
     /// leaves, and the transit of wide steps.
     fn plan_store(&self, build: &mut Build, ram: &PinnedRam) -> Result<(), ModelError> {
-        let (c, layout, n) = (&self.config, &self.layout, self.placement.n_devices());
-        let vram: Vec<u64> = (0..n)
-            .map(|d| {
-                let own = layout.mtp_bytes(d)
-                    + if self.placement.tensor.is_some() {
-                        layout.expert_bytes
-                    } else {
-                        self.placement.devices[d].experts
-                    };
-                build.room[d].min(own + (own >> 6))
-            })
-            .collect();
+        let (c, layout) = (&self.config, &self.layout);
+        let vram = layout.slot_vram(&self.placement, &build.room);
         let reader = super::super::feed::reader(&self.gguf, self.mtp.as_deref())?;
         let head = self
             .mtp
