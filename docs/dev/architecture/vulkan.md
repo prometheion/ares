@@ -421,7 +421,7 @@ same references.
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
 | Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below); `read_down`, `read_up` missing |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
-| Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | `indexer_window`, `indexer_commit`, `block_scores` has (below); `select`, `hand_over` missing |
+| Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | has (below) |
 | N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has; the rows in the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the files' tables), other types refused by name |
 | Two devices on every layer (`Q4Kernels`) | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory with flags | missing; they need a peer route, which this machine's Vulkan driver does not have (see the mesh above) |
 | MTP block | `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer | the draft block's layer | nothing beyond the families above |
@@ -492,4 +492,18 @@ the values (CUDA spreads a block over a warp; a first version). Tested on both c
 (`tests/q4.rs`): the queries and keys within 2e-6 of the definition (1e-3 for f16 keys), the
 scores within 1e-5 of the device's own queries and keys, the carried state after the commit
 exactly.
+
+**The indexer's selection and its hand-over** (`Q4Kernels::select`, `hand_over`,
+`shaders/q4_select.comp`): CUDA's radix select of the K-th score with ties to the lowest block,
+both rules, the two lists of ranges by kind of entry, and the cut of each list into the pieces
+the attention plan reserved. The histogram of a round is counted with atomics in shared memory,
+a word of the masks of the blocks above and equal to the K-th is built by one invocation, and the
+prefix sums are trees in shared memory: no subgroup operation. It needs about 18 KiB of shared
+memory, more than Vulkan's minimum of 16, and is refused by name on a device with less. Tested
+on both cards (`tests/q4.rs`): rows from within the dense limit to 20 001 cells, scores that tie
+in runs, both rules, tables of one kind and of mixed kinds, the cells equal to the CUDA tests'
+reference selection and every list of its own kind of entry; the hand-over's pieces count their
+cells from their start and add up to the lists. The plain data of `Q4Kernels` (the indexer's and
+the n-gram block's shapes, the hand-over record) are twins of `ares-cuda`'s, held to each other
+by `crates/gpu/tests/q4_twins.rs`.
 

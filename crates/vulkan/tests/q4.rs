@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, KeyFormat, NgramShape,
-    Q4Kernels, Segment, StepRecord, Stream, test_devices,
+    AttnItem, AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, KeyFormat,
+    ListHandOver, NgramShape, Q4Kernels, Segment, SelectionRule, StepRecord, Stream, test_devices,
 };
 
 struct Rng(u64);
@@ -867,5 +867,206 @@ fn half_value(h: u16) -> f32 {
         0 => sign * mant * 2f32.powi(-24),
         31 => f32::NAN,
         _ => sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// The cells a row selects by the rule (the CUDA tests' reference): all up to the dense limit,
+/// else the tail and the best blocks by score, equal scores by the lower block first.
+fn select_cells(rule: SelectionRule, shape: &IndexerShape, n: usize, scores: &[f32]) -> Vec<u32> {
+    let (block, limit) = (shape.block as usize, shape.dense_limit() as usize);
+    if n <= limit {
+        return (0..n as u32).collect();
+    }
+    let (blocks, tail) = (n / block, n % block);
+    let mut order: Vec<u32> = (0..blocks as u32).collect();
+    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+    let budget = match rule {
+        SelectionRule::CellBudget => limit - tail,
+        SelectionRule::WholeBlocks => shape.top_k as usize,
+    };
+    let mut cells = Vec::new();
+    for &j in &order {
+        let take = block.min(budget - cells.len());
+        if take == 0 {
+            break;
+        }
+        cells.extend((0..take as u32).map(|i| j * block as u32 + i));
+    }
+    cells.extend((blocks * block) as u32..n as u32);
+    cells.sort_unstable();
+    cells
+}
+
+/// The cells of a list of `(start, end, before)` triples, with the checks every list must pass.
+fn cells_of(list: &[u32], cells_claimed: u32) -> Vec<u32> {
+    let mut cells = Vec::new();
+    for triple in list.as_chunks::<3>().0 {
+        assert!(triple[0] < triple[1], "an empty range {triple:?}");
+        assert_eq!(triple[2] as usize, cells.len(), "the cells before a range");
+        if let Some(&last) = cells.last() {
+            assert!(triple[0] > last, "ranges ascend: {triple:?} after {last}");
+        }
+        cells.extend(triple[0]..triple[1]);
+    }
+    assert_eq!(cells.len(), cells_claimed as usize);
+    cells
+}
+
+fn read_words(buffer: &DeviceBuffer, n: usize) -> Vec<u32> {
+    let mut bytes = vec![0u8; 4 * n];
+    buffer.read(0, &mut bytes).unwrap();
+    bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+}
+
+/// The selection of both rules on rows of many lengths (within the dense limit, a tail, the
+/// budget ending inside a block), with scores that tie in runs, with every entry of one kind and
+/// with tables of mixed kinds; then the hand-over of the lists to the items of a plan.
+#[test]
+fn the_selection_follows_the_rule_and_hands_its_lists_over() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(17);
+    let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 64, rope_dim: 64 };
+    // Rows of one sequence whose table starts at entry 0 (entries of 128 cells).
+    let lengths = [10u32, 67, 68, 70, 300, 515, 1027, 4099, 20001];
+    let rows: Vec<AttnRow> = lengths
+        .iter()
+        .map(|n| AttnRow { table: 0, pos: n - 1, slot_base: 0, n_slots: 0 })
+        .collect();
+    let stride = 20001u32.div_ceil(4) + 8;
+    // Scores in runs of equal values, so that ties decide.
+    let scores: Vec<f32> =
+        (0..rows.len() * stride as usize).map(|_| (rng.next() % 40) as f32 * 0.25).collect();
+    let entries = 20001usize.div_ceil(128);
+    let mixed: Vec<u32> =
+        (0..entries).map(|e| if e % 3 == 1 { e as u32 } else { (1 << 31) | e as u32 }).collect();
+    let cap = shape.max_ranges(entries as u32) + 8;
+    for gpu in gpus {
+        let d = &gpu.device;
+        let rows_b = upload(d, &AttnRow::to_bytes(&rows));
+        let scores_b = upload_f32(d, &scores);
+        let tables_b = upload(d, &mixed.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+            for tables in [None, Some(&tables_b)] {
+                let n = rows.len();
+                let lists = DeviceBuffer::new(d, (n * cap as usize * 12) as u64).unwrap();
+                let counts = DeviceBuffer::new(d, (n * 16) as u64).unwrap();
+                // SAFETY: the buffers have the sizes the launch reads and writes.
+                unsafe {
+                    gpu.q4
+                        .select(
+                            &gpu.stream,
+                            shape,
+                            rule,
+                            rows_b.ptr(),
+                            scores_b.ptr(),
+                            tables.map(DeviceBuffer::ptr),
+                            lists.ptr(),
+                            counts.ptr(),
+                            0,
+                            n as u32,
+                            stride,
+                            cap,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let lists_w = read_words(&lists, n * cap as usize * 3);
+                let counts_w = read_words(&counts, n * 4);
+                for (r, &len) in lengths.iter().enumerate() {
+                    let c = &counts_w[r * 4..r * 4 + 4];
+                    assert!(c[0] + c[2] <= cap, "row {r} needs {} ranges", c[0] + c[2]);
+                    let list = &lists_w[r * cap as usize * 3..];
+                    let conv = cells_of(&list[..c[0] as usize * 3], c[1]);
+                    let exact =
+                        cells_of(&list[c[0] as usize * 3..(c[0] + c[2]) as usize * 3], c[3]);
+                    let row_scores = &scores[r * stride as usize..];
+                    let want = select_cells(rule, &shape, len as usize, row_scores);
+                    let mut got = [conv.clone(), exact.clone()].concat();
+                    got.sort_unstable();
+                    assert_eq!(
+                        got,
+                        want,
+                        "{rule:?}, tables {}, row of {len} cells",
+                        tables.is_some()
+                    );
+                    // Each list holds the cells of its kind of entry.
+                    let exact_entry = |cell: &u32| tables.is_some() && (cell / 128) % 3 == 1;
+                    assert!(conv.iter().all(|c| !exact_entry(c)), "a converted list's cells");
+                    assert!(exact.iter().all(exact_entry), "an exact list's cells");
+                }
+
+                // The hand-over: the row's lists at their place in the plan's ranges, cut into
+                // 3 pieces of 2 KV heads each per list.
+                let hands: Vec<ListHandOver> = (0..n as u32)
+                    .map(|r| ListHandOver {
+                        ranges_off: r * cap * 3,
+                        item_conv: r * 12,
+                        pieces_conv: 3,
+                        item_exact: r * 12 + 6,
+                        pieces_exact: 3,
+                        kv_heads: 2,
+                    })
+                    .collect();
+                let hands_b = upload(d, &ListHandOver::to_bytes(&hands));
+                let items = DeviceBuffer::new(d, (n * 12 * std::mem::size_of::<AttnItem>()) as u64)
+                    .unwrap();
+                items.write(0, &vec![0u8; n * 12 * 48]).unwrap();
+                // SAFETY: the records name items and ranges inside the buffers.
+                unsafe {
+                    gpu.q4
+                        .hand_over(
+                            &gpu.stream,
+                            hands_b.ptr(),
+                            counts.ptr(),
+                            lists.ptr(),
+                            items.ptr(),
+                            n as u32,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let ranges = read_words(&lists, n * cap as usize * 3);
+                let items_w = read_words(&items, n * 12 * 12);
+                for r in 0..n {
+                    let c = &counts_w[r * 4..r * 4 + 4];
+                    for kind in 0..2 {
+                        let (n_ranges, cells) = (c[2 * kind], c[2 * kind + 1]);
+                        let mut seen_ranges = 0;
+                        let mut seen_cells = 0;
+                        for piece in 0..3 {
+                            for head in 0..2 {
+                                let item =
+                                    &items_w[(r * 12 + kind * 6 + piece * 2 + head) * 12..][..12];
+                                let (off, nr, total) = (item[4], item[5], item[6]);
+                                if head == 0 {
+                                    let triples = &ranges[off as usize..][..3 * nr as usize];
+                                    // A piece's ranges count their cells from the piece's start.
+                                    let piece_cells: u32 = triples
+                                        .as_chunks::<3>()
+                                        .0
+                                        .iter()
+                                        .map(|t| t[1] - t[0])
+                                        .sum();
+                                    assert_eq!(
+                                        piece_cells, total,
+                                        "row {r}, list {kind}, piece {piece}"
+                                    );
+                                    if nr > 0 {
+                                        assert_eq!(triples[2], 0, "the first range of a piece");
+                                    }
+                                    seen_ranges += nr;
+                                    seen_cells += total;
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            (seen_ranges, seen_cells),
+                            (n_ranges, cells),
+                            "row {r}, list {kind}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

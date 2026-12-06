@@ -145,7 +145,10 @@ pub use placement::{
 };
 pub use prefill::{Precision, PrefillPath};
 pub use profile::{KernelTime, WorkProfile};
-pub use q4::{IndexerShape, KeyFormat, NgramShape, Q4Kernels};
+pub use q4::{
+    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, Q4Kernels,
+    SELECT_MAX_BLOCKS, SelectionRule,
+};
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,

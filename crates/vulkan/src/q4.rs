@@ -35,6 +35,82 @@ static NGRAM_DECODE: &[u8] = spv!("q4_ngram_decode");
 static NGRAM_GATE: &[u8] = spv!("q4_ngram_gate");
 static NGRAM_CONV: &[u8] = spv!("q4_ngram_conv");
 static INDEXER: &[u8] = spv!("q4_indexer");
+static SELECT: &[u8] = spv!("q4_select");
+
+/// The most blocks of a sequence the selection handles: 262 144 cells of 4.
+pub const SELECT_MAX_BLOCKS: u32 = 65_536;
+/// The most pieces a list is cut into by [`Q4Kernels::hand_over`].
+pub const HAND_OVER_MAX_PIECES: u32 = 64;
+
+/// The shared memory of the selection: two bitmaps of 2050 words, the prefix sums of 256
+/// invocations and a few words (`shaders/q4_select.comp`).
+const SELECT_SHARED_BYTES: u32 = 4 * (2 * 2050 + 256 + 16 + 4 + 2 * 65);
+
+// The kernels read these two types of the attention module by offset.
+const _: () = {
+    use crate::attention::{AttnItem, AttnRow};
+    assert!(std::mem::size_of::<AttnRow>() == 16);
+    assert!(std::mem::offset_of!(AttnRow, table) == 0 && std::mem::offset_of!(AttnRow, pos) == 4);
+    assert!(std::mem::size_of::<AttnItem>() == 48);
+    assert!(std::mem::offset_of!(AttnItem, ranges_off) == 16);
+    assert!(std::mem::offset_of!(AttnItem, n_ranges) == 20);
+    assert!(std::mem::offset_of!(AttnItem, total) == 24);
+};
+
+/// How a row past the dense limit picks its cells. `ares_cuda::SelectionRule`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SelectionRule {
+    /// The tail, then cells of the best blocks until `top_k + block - 1` cells are selected;
+    /// the last block taken may give only its first cells.
+    CellBudget = 0,
+    /// The best `top_k / block` whole blocks and the tail.
+    WholeBlocks = 1,
+}
+
+/// What the attention plan reserved for a row whose lists are made on the device, as
+/// [`Q4Kernels::hand_over`] reads it (32 bytes). `ares_cuda::ListHandOver`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListHandOver {
+    /// Index in the plan's `ranges` (in `u32`) of the row's lists.
+    pub ranges_off: u32,
+    /// The first item of the converted list.
+    pub item_conv: u32,
+    /// Pieces reserved for the converted list (0 when the sequence has no converted entry).
+    pub pieces_conv: u32,
+    /// The first item of the exact list.
+    pub item_exact: u32,
+    /// Pieces reserved for the exact list.
+    pub pieces_exact: u32,
+    /// Items per piece: the KV heads in the pools.
+    pub kv_heads: u32,
+}
+
+impl ListHandOver {
+    /// Bytes of one record on the device.
+    pub const BYTES: usize = 32;
+
+    /// The records as the bytes to upload.
+    pub fn to_bytes(hands: &[ListHandOver]) -> Vec<u8> {
+        hands
+            .iter()
+            .flat_map(|h| {
+                [
+                    h.ranges_off,
+                    h.item_conv,
+                    h.pieces_conv,
+                    h.item_exact,
+                    h.pieces_exact,
+                    h.kv_heads,
+                    0,
+                    0,
+                ]
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+}
 
 /// Cells of an entry of the attention tables (`ENTRY_CELLS` of the attention module).
 const ENTRY_CELLS: u32 = 128;
@@ -316,6 +392,8 @@ pub struct Q4Kernels {
     ngram_gate: Option<Function>,
     ngram_conv: Function,
     indexer: Function,
+    /// The selection and its hand-over, on a device with the shared memory they need.
+    select: Option<Function>,
 }
 
 impl Q4Kernels {
@@ -344,6 +422,11 @@ impl Q4Kernels {
             },
             ngram_conv: main(NGRAM_CONV)?,
             indexer: main(INDEXER)?,
+            select: if device.physical().max_shared_memory >= SELECT_SHARED_BYTES {
+                Some(main(SELECT)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -998,6 +1081,107 @@ impl Q4Kernels {
         self.check_grid("block scores", grid)?;
         // SAFETY: the argument list matches q4_indexer.comp.
         unsafe { self.indexer.launch(stream, grid, args.args()) }
+    }
+
+    fn select_kernel(&self) -> Result<&Function> {
+        self.select.as_ref().ok_or_else(|| Error::Unsupported {
+            device: self.device.info().name.clone(),
+            reason: format!(
+                "the indexer's selection needs {SELECT_SHARED_BYTES} bytes of shared memory; \
+                 the device has {}",
+                self.device.physical().max_shared_memory
+            ),
+        })
+    }
+
+    /// The cells the rows `row0 .. row0 + n_rows` attend to, as two ascending lists of ranges
+    /// per row: the cells in converted entries of the attention tables, then those in exact
+    /// entries, as `(start, end, cells of the list before the range)` triples. The arguments
+    /// and results are `ares_cuda::Q4Kernels::select`'s: `scores` from
+    /// [`Q4Kernels::block_scores`], `score_stride` apart; `tables` the attention tables or
+    /// `None` when every entry is of one kind; `lists` `cap` triples per row; `counts` 4 `u32`
+    /// per row (ranges and cells of each list). A row within the dense limit gets all its
+    /// cells.
+    ///
+    /// # Safety
+    ///
+    /// The buffers must be live on the stream's device and of these sizes; no row of the launch
+    /// may see more than [`SELECT_MAX_BLOCKS`] blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn select(
+        &self,
+        stream: &Stream,
+        shape: IndexerShape,
+        rule: SelectionRule,
+        attn_rows: DevicePtr,
+        scores: DevicePtr,
+        tables: Option<DevicePtr>,
+        lists: DevicePtr,
+        counts: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        score_stride: u32,
+        cap: u32,
+    ) -> Result<()> {
+        shape.check()?;
+        let function = self.select_kernel()?;
+        if n_rows == 0 {
+            return Ok(());
+        }
+        if cap == 0 {
+            return Err(Error::invalid("selection", "no room for ranges"));
+        }
+        let args = Args::new()
+            .ptr(attn_rows)
+            .ptr(scores)
+            .ptr(tables.unwrap_or(DevicePtr::NULL))
+            .ptr(lists)
+            .ptr(counts)
+            .u64(shape.config(KeyFormat::F32))
+            .u32(0)
+            .u32(row0)
+            .u32(score_stride)
+            .u32(shape.top_k)
+            .u32(rule as u32)
+            .u32(cap);
+        self.check_grid("selection", [n_rows, 1, 1])?;
+        // SAFETY: the argument list matches q4_select.comp.
+        unsafe { function.launch(stream, [n_rows, 1, 1], args) }
+    }
+
+    /// Hands the lists of [`Q4Kernels::select`] to the attention kernels: each list is cut
+    /// into its reserved pieces of about equal numbers of cells at range boundaries, and the
+    /// items of a piece get their `ranges_off`, `n_ranges` and `total`; a piece without a range
+    /// gets `total = 0`. The arguments are `ares_cuda::Q4Kernels::hand_over`'s.
+    ///
+    /// # Safety
+    ///
+    /// The records must name items and ranges inside the plan's arrays, on the stream's device,
+    /// and no other launch may read the plan in between.
+    pub unsafe fn hand_over(
+        &self,
+        stream: &Stream,
+        hands: DevicePtr,
+        counts: DevicePtr,
+        ranges: DevicePtr,
+        items: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        let function = self.select_kernel()?;
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(hands)
+            .ptr(counts)
+            .ptr(ranges)
+            .ptr(items)
+            .ptr(DevicePtr::NULL)
+            .u64(0)
+            .u32(1);
+        self.check_grid("hand-over", [n_rows, 1, 1])?;
+        // SAFETY: the argument list matches q4_select.comp.
+        unsafe { function.launch(stream, [n_rows, 1, 1], args) }
     }
 }
 
