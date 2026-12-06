@@ -33,6 +33,12 @@ Ares has two pipelines, and every model runs through one of them.
   4. **Expert pruning** (opt in, `--expert-prune`): a weak pick that only the
      SSD holds is skipped, or replaced by a similar expert that is already
      closer, so that no step waits for the drive.
+- **K and V in RAM.** Qwen4's Qwen Sparse Attention picks the blocks each row
+  reads through a small indexer, so a step reads about the same amount however
+  long the context is. Ares therefore keeps K and V in RAM; only the indexer's
+  keys stay on the card. The VRAM goes to what needs it more: the experts of a
+  mixture, or the weights of a dense Qwen4 model, which then fit on a smaller card,
+  with long contexts held in RAM.
 - **Drafting, chosen for each step.** The n-gram drafter, the model's MTP block
   and a DFlash block drafter compete. Every step takes the drafts that pay, by
   their chance and by the measured price of a step, and drafts nothing where
@@ -51,7 +57,7 @@ compatibility. An unknown model, option or GPU is refused by name.
 | **Parallel requests** | `--parallel` sequences at once, each with its own place; a better `priority` goes first and a worse running request gives way |
 | **Drafters by name** | `--drafters mtp` or `dflash` fetches the drafter where the model carries none, writes it in 4 and 2 bits and keeps the one that drafts as well in fewer bits |
 | **APIs** | OpenAI chat, completions and Responses; Anthropic Messages; streaming, tools, structured output and grammars, reasoning, images |
-| **Memory** | One limit for host memory (`--ram`). K and V of running requests come first, the expert tier next, the prompt cache last. Nothing spills silently |
+| **Memory** | One limit for host memory (`--ram`), in a fixed order: K and V of running requests first (in RAM for Qwen4's sparse attention), the expert tier next, the prompt cache last. Nothing spills silently |
 | **Self-check** | `ares --self-check` checks every GPU against the CPU reference, times the machine and writes a hardware report |
 | **Metrics** | Prometheus counters and a per-request log in llama.cpp's style |
 
