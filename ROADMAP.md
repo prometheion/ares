@@ -71,6 +71,8 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 ## 4. SSD streaming
 
 A slow drive should not be the user's problem: Strata's speed with much less RAM. This is measured in bytes read a token.
+
+**The target:** Qwen4-35B-A3B at Q8 (UD-Q8_K_XL, about 40 GB of experts) on a machine with 32 GB of RAM and 12 GB of VRAM, streamed from the SSD, with a solid context window.
 - #16 one read per expert, and the other SSD levers.
 - #212 experts sharded over several SSDs by each drive's measured speed (after #16; a RAID0 works until then).
 - #211 one placement by marginal value: how much of VRAM, RAM and the SSD each layer gives the expert cache and K and V, measured at load and while running (takes in the near pages, the prompt cache's rank, and #210's tiers).
