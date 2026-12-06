@@ -112,10 +112,9 @@ impl Rig {
     /// token array.
     fn upload(&self, segment: Segment, tokens: &[u32]) -> (StepRecord, u64) {
         let record = StepRecord::new(&[segment], tokens, None, &[]).unwrap();
-        let bytes = record.as_bytes();
-        self.record.write(0, bytes).unwrap();
-        let off_tokens = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
-        (record, u64::from(off_tokens))
+        self.record.write(0, record.as_bytes()).unwrap();
+        let off_tokens = u64::from(record.tokens_offset());
+        (record, off_tokens)
     }
 
     /// A step of `tokens` from `pos0` in `slot` whose final hidden states are
