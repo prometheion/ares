@@ -397,8 +397,9 @@ def default_name(source):
 
 def main():
     parser = argparse.ArgumentParser(
-        description=__doc__.split("\n\n")[0],
-        epilog="Details: the head of this file, and docs/user/models.md (Drafters).",
+        description=__doc__,
+        epilog="The guide: docs/user/models.md, \"Drafters\".",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("source", help="the drafter's directory: config.json, model.safetensors")
     parser.add_argument("target", help="the GGUF of the model it drafts for (its first part)")
