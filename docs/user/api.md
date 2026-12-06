@@ -226,7 +226,7 @@ that generates (for clients that cannot add a field, such as Claude Code with
 
 | Control | Chat and completions | Messages | Responses |
 | --- | --- | --- | --- |
-| on or off | `chat_template_kwargs.enable_thinking`; `reasoning_effort: "none"` is off | `thinking.type`: `enabled` or `adaptive` on, `disabled` off | `reasoning.effort: "none"` is off |
+| on or off | `chat_template_kwargs.enable_thinking`; `reasoning_effort: "none"` or `"off"` is off | `thinking.type`: `enabled` or `adaptive` on, `disabled` off | `reasoning.effort: "none"` is off |
 | effort | `reasoning_effort` | `output_config.effort` | `reasoning.effort` |
 | budget of tokens | `reasoning_budget_tokens`, `thinking_budget_tokens` or `thinking_token_budget` (`-1`: the model's default), `reasoning_budget_message` | `thinking.budget_tokens` | `thinking_token_budget` |
 | format | `reasoning_format`: `auto` or `none` | thinking blocks | a `reasoning` item |
@@ -235,9 +235,17 @@ that generates (for clients that cannot add a field, such as Claude Code with
 
 The defaults come from `--reasoning`, `--reasoning-effort`, `--reasoning-format`
 and `--reasoning-budget-tokens`. An effort is a 400 when the chat template does not
-read one, and a level the template refuses is a 400, except `high`, which then
-means the template's default (Flash-Next's template knows `low`, `medium` and
-`xhigh`, its default); Messages takes `high` always, as the template's default.
+read one, and a level the template refuses is a 400 that names the levels it takes,
+except `high` and `medium` (Anthropic's and OpenAI's defaults), which then mean the
+template's default (Flash-Next's template knows `low`, `medium` and `xhigh`, its
+default; Qwen4-35B-A3B's knows `low`, `high`, its default, `xhigh` and `off`, so
+`medium` is its `high`); Messages takes `high` always, as the template's default.
+`chat_template_kwargs.reasoning_effort`, as Qwen4's model card sets it, is taken by the same
+rule when the template reads an effort (`reasoning_effort` wins when both are given). A
+request that names a level thinks, also on a server started without thinking. A request
+that turns thinking off is served without a level: the one of `--reasoning-effort` and one
+it names beside it are dropped (Messages: `thinking.type: "disabled"` wins over
+`output_config.effort`).
 `"none"` is a 400 when the template cannot switch thinking off. A budget is a bound: when it is
 spent, the budget's message and the end of the thinking are written and the
 answer follows. A budget on a model without thinking is refused.

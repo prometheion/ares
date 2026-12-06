@@ -262,9 +262,92 @@ pub(crate) fn apply(
 /// clients send to ask for more than the usual.
 pub(crate) const DEFAULT_EFFORT: &str = "high";
 
+/// The default level of OpenAI's API, which its clients send when nothing is
+/// asked: the template's default when the template does not know it
+/// (Qwen4's knows `xhigh`, `high`, `low` and `off`).
+const OPENAI_DEFAULT_EFFORT: &str = "medium";
+
+/// The values of `reasoning_effort` that ask the model not to think: OpenAI's
+/// `none`, and `off`, the level of Qwen4's template for it. Both switch
+/// `enable_thinking` off and do not reach the template as a level: Qwen4's
+/// refuses `off` beside `enable_thinking`, which every prompt sets.
+pub(crate) const OFF_EFFORTS: [&str; 2] = ["none", "off"];
+
+/// The usual levels of `reasoning_effort`, from the lowest to the highest,
+/// as [`ThinkingFormat::refused_efforts`] names them.
+const LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
 /// Whether the template refuses `effort` as a value of `reasoning_effort`.
 fn refuses(format: &ThinkingFormat, effort: &str) -> bool {
     format.refused_efforts.iter().any(|refused| refused == effort)
+}
+
+/// What a value of `reasoning_effort` comes to for a template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effort<'a> {
+    /// No thinking: `enable_thinking` off, no level.
+    Off,
+    /// The template's own default: no level is set.
+    TemplateDefault,
+    /// A level the template takes, set as the variable.
+    Level(&'a str),
+}
+
+/// What `effort` comes to for a model whose template declares `thinking`
+/// (`None`: the model does not think), or why it is refused:
+///
+/// - `none` and `off` switch thinking off ([`OFF_EFFORTS`]);
+/// - a level the template refuses that is the default of OpenAI's API
+///   (`medium`) or of Anthropic's (`high`) is the template's default, as a
+///   client that sends its API's default asks for nothing in particular;
+/// - any other level the template refuses is refused by name, with the levels
+///   it takes.
+pub(crate) fn effort<'a>(
+    thinking: Option<&ThinkingFormat>,
+    effort: &'a str,
+) -> Result<Effort<'a>, String> {
+    if OFF_EFFORTS.contains(&effort) {
+        if let Some(format) = thinking
+            && !format.switchable()
+        {
+            return Err(format!(
+                "reasoning_effort '{effort}' asks the model not to think, which the chat \
+                 template of this model cannot switch off (it ignores enable_thinking)"
+            ));
+        }
+        return Ok(Effort::Off);
+    }
+    let Some(format) = thinking.filter(|format| format.effort) else {
+        return Err("reasoning_effort is not supported: the chat template of this model does \
+                    not use it"
+            .to_owned());
+    };
+    if !refuses(format, effort) {
+        return Ok(Effort::Level(effort));
+    }
+    if effort == DEFAULT_EFFORT || effort == OPENAI_DEFAULT_EFFORT {
+        return Ok(Effort::TemplateDefault);
+    }
+    let taken: Vec<&str> =
+        LEVELS.into_iter().filter(|level| !refuses(format, level)).chain(OFF_EFFORTS).collect();
+    Err(format!(
+        "reasoning_effort '{effort}' is refused by the chat template of this model, which takes {}",
+        taken.join(", ")
+    ))
+}
+
+/// The levels of `reasoning_effort` a template honors, from the lowest to the
+/// highest (llama.cpp's `reasoning_effort_levels`): the usual values it does
+/// not refuse, and `high`, which is the template's default when it refuses it
+/// ([`effort`]). None for a template that does not read an effort.
+pub(crate) fn effort_levels(thinking: &ThinkingFormat) -> Vec<&'static str> {
+    if !thinking.effort {
+        return Vec::new();
+    }
+    LEVELS
+        .into_iter()
+        .filter(|level| *level == DEFAULT_EFFORT || !refuses(thinking, level))
+        .collect()
 }
 
 /// What a request comes to once the template's thinking is known.
@@ -304,10 +387,11 @@ fn plan(
         }
     }
     let mut variables = asked.variables.clone();
-    let mut set = |name: &str, value: Json| {
+    fn set(variables: &mut Vec<(String, Json)>, name: &str, value: Option<Json>) {
         variables.retain(|(known, _)| known != name);
-        variables.push((name.to_owned(), value));
-    };
+        variables.extend(value.map(|value| (name.to_owned(), value)));
+    }
+    let reads_effort = thinking.is_some_and(|format| format.effort);
     // The request says whether to think, in the variable or in the effort.
     let mut asks_thinking = asked
         .variables
@@ -318,51 +402,52 @@ fn plan(
             Json::Bool(on) => Some(*on),
             _ => None,
         });
-    match asked.effort.as_deref() {
-        None => {}
-        // OpenAI's way to say that the model should not think.
-        Some("none") => {
-            if let Some(format) = thinking
-                && !format.switchable()
-            {
-                return Err(ApiError::invalid_param(
-                    "reasoning_effort",
-                    "reasoning_effort 'none' asks the model not to think, which the chat \
-                     template of this model cannot switch off (it ignores enable_thinking)",
-                ));
-            }
-            asks_thinking = Some(false);
+    // The level the request names: the field, or else the variable of the
+    // template, as Qwen4's model card sets it (`chat_template_kwargs`), for a
+    // template that reads one. Both are settled by one rule ([`effort`]); the
+    // field wins over the variable.
+    let variable_effort = asked.variables.iter().rev().find_map(|(name, value)| match value {
+        Json::String(level) if name == "reasoning_effort" && reads_effort => Some(level.as_str()),
+        _ => None,
+    });
+    let named = match (asked.effort.as_deref(), variable_effort) {
+        (Some(level), _) => Some(("reasoning_effort", level)),
+        (None, Some(level)) => Some(("chat_template_kwargs", level)),
+        (None, None) => None,
+    };
+    if let Some((param, level)) = named {
+        let settled = effort(thinking, level).map_err(|why| ApiError::invalid_param(param, why))?;
+        if reads_effort {
+            // What reaches the template is the settled level, set below, or none.
+            set(&mut variables, "reasoning_effort", None);
         }
-        Some(effort) => {
-            let Some(format) = thinking.filter(|format| format.effort) else {
-                return Err(ApiError::invalid_param(
-                    "reasoning_effort",
-                    "reasoning_effort is not supported: the chat template of this model does \
-                     not use it",
-                ));
-            };
-            match effort {
-                // A level the template does not know, which it would refuse:
-                // `high` is the template's default, as the Messages route
-                // takes Anthropic's `high` (Flash-Next's template knows
-                // `xhigh`, its default, `medium` and `low`).
-                DEFAULT_EFFORT if refuses(format, effort) => {}
-                _ if refuses(format, effort) => {
-                    return Err(ApiError::invalid_param(
-                        "reasoning_effort",
-                        format!(
-                            "reasoning_effort '{effort}' is refused by the chat template of this \
-                             model, which refuses {}",
-                            format.refused_efforts.join(", ")
-                        ),
-                    ));
+        match settled {
+            Effort::Off => asks_thinking = Some(false),
+            Effort::TemplateDefault => {}
+            // A level asks for thinking: it wins over a start without it
+            // (`--reasoning off`, or `--reasoning-effort off`), which Qwen4's
+            // template refuses beside a level. A request that turns thinking
+            // off itself keeps it off, and the level is dropped below.
+            Effort::Level(level) => {
+                if asks_thinking.is_none() && thinking.is_some_and(|format| !format.on_by_default) {
+                    asks_thinking = Some(true);
                 }
-                _ => set("reasoning_effort", Json::String(effort.to_owned())),
+                if asks_thinking != Some(false) {
+                    set(&mut variables, "reasoning_effort", Some(Json::String(level.to_owned())));
+                }
             }
         }
     }
     if let Some(on) = asks_thinking {
-        set("enable_thinking", Json::Bool(on));
+        set(&mut variables, "enable_thinking", Some(Json::Bool(on)));
+        // A reply without thinking has no level of effort: the level the
+        // server was started with (`--reasoning-effort`), or one the request
+        // names beside turning thinking off, is for replies that think, and
+        // Qwen4's template refuses any level but `off` beside
+        // `enable_thinking` false. Null takes the level out of this prompt.
+        if !on && reads_effort {
+            set(&mut variables, "reasoning_effort", Some(Json::Null));
+        }
     }
 
     let format = asked.format.unwrap_or(default);
