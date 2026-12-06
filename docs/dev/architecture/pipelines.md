@@ -161,7 +161,7 @@ operations.
   `chat::ModelText`), and its CPU reference for the tests.
 
 Qwen3.5 and Qwen3.8 dense fill all of this today, so the first dense builder is what
-`dense/part.rs` already does in `enqueue_block`, `recurrent`, `attend` and `ffn`
+`dense/part/graph.rs` holds in `enqueue_block`, `recurrent`, `attend` and `ffn`
 (190 lines) and what `dense/load.rs` does in `block` and `mtp`.
 
 ### What a mixture architecture provides
@@ -197,49 +197,57 @@ green; a step that moves code changes no arithmetic and no order of launches.
 
 ### Now, beside `speed35`
 
-1. **This design** (docs only).
+1. **This design** (docs only; done).
 2. **The dense pipeline's module** (`dense/`, done): `qwen35/device` moves there whole, file by
    file, with `qwen35::device` re-exporting it. Nothing changes but paths. Tests: the host suite;
    `qwen35_device` on CUDA and Vulkan.
-3. **The shape table.** `dense::Shape` is built from `qwen35::Config`; placement, plan, page
+3. **The part in its pieces** (done): `dense/part.rs` (2 744 lines) keeps the part's frame (its
+   memory, the step's order, the head); the profile (`part/profile.rs`), the step's memory
+   (`part/scratch.rs`), the products (`part/products.rs`) and the layer graph of `qwen35`
+   (`part/graph.rs`: `enqueue_block`, `recurrent`, `attend`, `ffn` and the tensor split's
+   halves) go to files of their own. The graph's file is what step 6 turns into the builder.
+4. **The shape table.** `dense::Shape` is built from `qwen35::Config`; placement, plan, page
    and checkpoint bytes, the scratch and the part read it. `qwen35::Config` leaves the
    pipeline's files. Tests: the placement and plan unit tests compare the old and the new
    numbers; the 27B's plan at the owner's settings (`plan.rs`'s test) is bit for bit.
-4. **The layer tensors by role.** `dense::LayerTensors` replaces `qwen35::Weights` in
+   The server's dense load (`server/src/load/qwen35.rs`, which `speed35` changes now) reads
+   `qwen35::Config` and `Estimate::config` throughout, so this step comes after `speed35`
+   merges, or keeps `Estimate::config` as it is and changes only the pipeline's own files.
+5. **The layer tensors by role.** `dense::LayerTensors` replaces `qwen35::Weights` in
    `load.rs`; `qwen35` fills it. The arena's layout stays byte for byte (a test compares the
    layouts of the 0.8B before and after).
-5. **The builder.** `DenseArchitecture` with `enqueue_half` and the name; `Part<B, A>` and
+6. **The builder.** `DenseArchitecture` with `enqueue_half` and the name; `Part<B, A>` and
    `Dense<A>` generic over it, monomorphized (no dynamic call in a step). `qwen35/arch.rs`
-   holds the graph that `part.rs` holds today. Time a 27B decode A B A B.
-6. **The backend interface's cleanup** (#47, #48): what is copied between the backends' tests
-   goes to one place, one timing loop for the measurements at load, the names of the
-   decoders and of `q4`, the large files split. The renames reach into `qwen4exp`, so they
-   wait for step 9.
-7. **What is twice and lies outside `qwen4exp`** (#50): the record's token offset by an
-   accessor, the large functions of the dense part and of DFlash.
+   holds what `dense/part/graph.rs` holds. Time a 27B decode A B A B.
+7. **The backend interface's cleanup** (#47, #48): one timing loop for the measurements at load
+   (done: `ares-cuda`'s `kernels/timing.rs`, the same runs in the same order); what is copied
+   between the backends' tests goes to one place; the names of the decoders and of `q4`; the
+   large files split. The renames reach into `qwen4exp`, so they wait for step 10.
+8. **What is twice and lies outside `qwen4exp`** (#50): the record's token offset by an
+   accessor (done: `StepRecord::tokens_offset`), the large functions of DFlash.
 
 ### After `speed35`
 
-8. **The shared frame** (`pipeline/`): one `Profile` and `Marks`; `Meeting` and `Balance` on
+9. **The shared frame** (`pipeline/`): one `Profile` and `Marks`; `Meeting` and `Balance` on
    one rendezvous; the weight arena's `Layout` and `Mat`; the halves of the `Model` and
    `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
-9. **The mixture pipeline's module** (`mixture/`), as step 2 did for the dense; then its shape
-   and tensors by role (steps 3 and 4), and its builder (step 5): the layer graph of
+10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
+   its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.
-10. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
+11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
     `Cuda` forwarding. Vulkan refuses by name until wave E brings the shaders.
-11. **What one pipeline has, the other gets**: measured layouts and step recording for the
+12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
-12. **#49**: the transit sizing into the expert store, the store's running means (measured),
+13. **#49**: the transit sizing into the expert store, the store's running means (measured),
     the conductor's large functions.
-13. **The server's load**: one load per pipeline, the phases written once
+14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).
 
 ## What is not decided
 
 - Whether the mixture's dense parts take the dense pipeline's tensor split, or the mixture
-  keeps its roles. Step 11 measures it.
+  keeps its roles. Step 12 measures it.
 - Whether `Shape` and `LayerTensors` are one table for both pipelines, with the experts as an
-  extra kind of feed-forward. The dense steps keep them in `dense/` until the mixture's step 9
+  extra kind of feed-forward. The dense steps keep them in `dense/` until the mixture's step 10
   shows how much they share.
