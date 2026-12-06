@@ -1,0 +1,137 @@
+//! The tensors of a dense model by role: what the pipeline reads of a model's weights. The
+//! architecture fills the table from its file (`qwen35::Weights` turns into it); the names in
+//! the file and the checks of their shapes are the architecture's. How a role is laid out on a
+//! device and cut under a split (rows by heads, columns, whole) is the pipeline's, from the
+//! role's kind (`load.rs`, `placement.rs`).
+//!
+//! Matrices stay as the stored blocks, borrowed from the file; the small vectors (norms, the
+//! convolution, the decay's parameters) are `f32`.
+
+use crate::files::Matrix;
+
+/// Every tensor of a dense model that the pipeline reads.
+#[derive(Clone, Debug)]
+pub struct Tensors<'g> {
+    /// The token embedding table, `n_vocab` rows of `n_embd`.
+    pub embedding: Matrix<'g>,
+    /// The weight of the norm in front of the head.
+    pub output_norm: Vec<f32>,
+    /// The output head, `n_embd` to `n_vocab`, when the model has one of its own; `None` when
+    /// it reads the embedding table (a tied head).
+    pub output: Option<Matrix<'g>>,
+    /// The layers, [`super::Shape::n_layer`] of them.
+    pub layers: Vec<LayerTensors<'g>>,
+    /// The MTP layer (the model's next-token-prediction block), when it has one.
+    pub mtp: Option<MtpTensors<'g>>,
+}
+
+impl<'g> Tensors<'g> {
+    /// The matrix that turns the final hidden state into logits.
+    pub fn head(&self) -> &Matrix<'g> {
+        self.output.as_ref().unwrap_or(&self.embedding)
+    }
+}
+
+/// The tensors of one layer: a mixer and a feed-forward part, each behind a norm of the
+/// residual stream.
+#[derive(Clone, Debug)]
+pub struct LayerTensors<'g> {
+    /// The weight of the norm in front of the mixer.
+    pub mixer_norm: Vec<f32>,
+    /// The weight of the norm in front of the feed-forward part.
+    pub ffn_norm: Vec<f32>,
+    /// The mixer: a recurrent block or attention.
+    pub mixer: MixerTensors<'g>,
+    /// The feed-forward part.
+    pub ffn: FfnTensors<'g>,
+}
+
+/// The mixer of a layer, by its kind ([`super::LayerKind`]).
+#[derive(Clone, Debug)]
+pub enum MixerTensors<'g> {
+    /// A recurrent block (the gated delta rule).
+    Recurrent(RecurrentTensors<'g>),
+    /// Attention.
+    Attention(AttentionTensors<'g>),
+}
+
+/// The tensors of a recurrent block. Its channels are the queries and the keys of every key
+/// head, then the values of every value head, in that order.
+#[derive(Clone, Debug)]
+pub struct RecurrentTensors<'g> {
+    /// The queries, keys and values in one projection, `n_embd` to the channels.
+    pub qkv: Matrix<'g>,
+    /// The gate of the output norm, `n_embd` to the values.
+    pub gate: Matrix<'g>,
+    /// The convolution: its taps for each channel, channel by channel; the last tap multiplies
+    /// the newest input.
+    pub conv: Vec<f32>,
+    /// The bias added to the decay's input, per value head.
+    pub dt_bias: Vec<f32>,
+    /// The decay's rate per value head, a negative number.
+    pub a: Vec<f32>,
+    /// The input of beta, `n_embd` to the value heads.
+    pub beta: Matrix<'g>,
+    /// The input of the decay, `n_embd` to the value heads.
+    pub alpha: Matrix<'g>,
+    /// The weight of the gated norm over a value head.
+    pub norm: Vec<f32>,
+    /// The output projection, the values to `n_embd`.
+    pub out: Matrix<'g>,
+}
+
+/// The tensors of an attention block with a gated output.
+#[derive(Clone, Debug)]
+pub struct AttentionTensors<'g> {
+    /// The query and the output gate, `n_embd` to `n_head * head_dim * 2`: per head its query,
+    /// then its gate.
+    pub q: Matrix<'g>,
+    /// The keys, `n_embd` to `n_head_kv * head_dim`.
+    pub k: Matrix<'g>,
+    /// The values, `n_embd` to `n_head_kv * head_dim`.
+    pub v: Matrix<'g>,
+    /// The output projection, `n_head * head_dim` to `n_embd`.
+    pub out: Matrix<'g>,
+    /// The weight of the norm over each query head.
+    pub q_norm: Vec<f32>,
+    /// The weight of the norm over each key head.
+    pub k_norm: Vec<f32>,
+}
+
+/// The tensors of a feed-forward part (SwiGLU).
+#[derive(Clone, Debug)]
+pub struct FfnTensors<'g> {
+    /// The gate, `n_embd` to `n_ff`.
+    pub gate: Matrix<'g>,
+    /// The up projection, `n_embd` to `n_ff`.
+    pub up: Matrix<'g>,
+    /// The down projection, `n_ff` to `n_embd`.
+    pub down: Matrix<'g>,
+}
+
+/// The MTP layer: an attention layer that reads the normed embedding of the next token and
+/// the normed hidden state together, and predicts the token after next.
+#[derive(Clone, Debug)]
+pub struct MtpTensors<'g> {
+    /// The weight of the norm in front of its attention.
+    pub mixer_norm: Vec<f32>,
+    /// The weight of the norm in front of its feed-forward part.
+    pub ffn_norm: Vec<f32>,
+    /// Its attention, with all heads.
+    pub attention: AttentionTensors<'g>,
+    /// Its feed-forward part.
+    pub ffn: FfnTensors<'g>,
+    /// The projection of the normed embedding and the normed hidden state together,
+    /// `2 * n_embd` to `n_embd`: the embedding's columns first.
+    pub projection: Matrix<'g>,
+    /// The weight of the embedding's norm.
+    pub embedding_norm: Vec<f32>,
+    /// The weight of the hidden state's norm.
+    pub hidden_norm: Vec<f32>,
+    /// The weight of its final norm, when it has its own; the model's `output_norm` otherwise.
+    pub head_norm: Option<Vec<f32>>,
+    /// An embedding table of its own, when it has one; the model's otherwise.
+    pub embedding: Option<Matrix<'g>>,
+    /// An output head of its own, when it has one; the model's otherwise.
+    pub head: Option<Matrix<'g>>,
+}

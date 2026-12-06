@@ -42,7 +42,8 @@ use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gath
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
-use crate::qwen35::weights::{Matrix, Mixer, Weights};
+use crate::dense::tensors::{MixerTensors, Tensors};
+use crate::files::Matrix;
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
 /// offset `at` of the arena, in `layout`.
@@ -412,7 +413,7 @@ impl<B: Gpu> DeviceWeights<B> {
         layers: &B::LayerKernels,
         ledger: &mut Ledger,
         c: &Shape,
-        w: &Weights<'_>,
+        w: &Tensors<'_>,
         plan: &DevicePlan,
         draft: Option<&DraftPlan>,
         index: usize,
@@ -509,7 +510,7 @@ fn lay_out<'g, B: Gpu>(
     kernels: &B::Kernels,
     layers: &B::LayerKernels,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
     index: usize,
@@ -541,7 +542,7 @@ fn lay_out<'g, B: Gpu>(
 fn tables<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
     index: usize,
@@ -563,7 +564,7 @@ fn tables<'g, B: Gpu>(
         None => one(0..d.head_rows as usize),
     });
     let own_rows = match (&chain_tokens, tied) {
-        (Some(rows), false) => Some(layout.kept(&w.token_embd, rows.clone())),
+        (Some(rows), false) => Some(layout.kept(&w.embedding, rows.clone())),
         _ => None,
     };
     // The head's logits are wanted for the rows of a decode step and for
@@ -621,7 +622,7 @@ fn tables<'g, B: Gpu>(
     // tokens, and for the MTP block's device (the last one of a layer split),
     // which keeps the rows its chain picks.
     let embedding = (plan.embedding || kept.is_some()).then(|| EmbedW {
-        table: table_shape(&w.token_embd),
+        table: table_shape(&w.embedding),
         kept,
         embeds: plan.embedding,
     });
@@ -715,14 +716,14 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
 fn mtp<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     plan: &DraftPlan,
     head: &HeadW,
 ) -> Result<MtpW, ModelError> {
-    let n = w.nextn.as_ref().ok_or_else(|| {
+    let n = w.mtp.as_ref().ok_or_else(|| {
         ModelError::Invalid("the model has no next-token-prediction block".into())
     })?;
-    if n.embed_tokens.is_some() || n.shared_head_head.is_some() {
+    if n.embedding.is_some() || n.head.is_some() {
         return Err(ModelError::Invalid(
             "a next-token-prediction block with an embedding table or a head of its own is not \
              implemented"
@@ -731,7 +732,7 @@ fn mtp<'g, B: Gpu>(
     }
     let draft_head = draft_head_of(plan, head)?;
     let (d, ac) = (c.n_embd, &c.attention);
-    let (a, b) = (&n.attention, &n.block);
+    let a = &n.attention;
     // A link of a chain is one row per sequence that drafts. The projections
     // and the keys and values also follow the model through every row of a
     // step, a prompt's included; the rest runs in the chains only. Every
@@ -763,34 +764,34 @@ fn mtp<'g, B: Gpu>(
         q_norm: layout.floats(&a.q_norm),
         k_norm: layout.floats(&a.k_norm),
     };
-    let (gate, up) = (&b.ffn_gate, &b.ffn_up);
+    let (gate, up) = (&n.ffn.gate, &n.ffn.up);
     let inner = layout.choose(
         &[rows_shape(gate, &whole(gate)), rows_shape(up, &whole(up))],
         chain,
         Prep::Launch,
         None,
     )?;
-    let down_shape = columns_shape(&b.ffn_down, &all(&b.ffn_down))?;
+    let down_shape = columns_shape(&n.ffn.down, &all(&n.ffn.down))?;
     let down = layout.choose(&[down_shape], chain, Prep::Swiglu, None)?;
     let ffn = FfnW {
         gate: layout.rows(gate, whole(gate), inner[0]),
         up: layout.rows(up, whole(up), inner[1]),
-        down: layout.columns(&b.ffn_down, all(&b.ffn_down), down[0]),
+        down: layout.columns(&n.ffn.down, all(&n.ffn.down), down[0]),
     };
     let halves =
-        [columns_shape(&n.eh_proj, &one(0..d))?, columns_shape(&n.eh_proj, &one(d..2 * d))?];
+        [columns_shape(&n.projection, &one(0..d))?, columns_shape(&n.projection, &one(d..2 * d))?];
     let proj_e = layout.choose(&halves[..1], follows, Prep::Launch, None)?;
     let proj_h = layout.choose(&halves[1..], follows, Prep::Launch, None)?;
     Ok(MtpW {
-        proj_e: layout.columns(&n.eh_proj, one(0..d), proj_e[0]),
-        proj_h: layout.columns(&n.eh_proj, one(d..2 * d), proj_h[0]),
-        enorm: layout.floats(&n.enorm),
-        hnorm: layout.floats(&n.hnorm),
-        head_norm: layout.floats(n.shared_head_norm.as_deref().unwrap_or(&w.output_norm)),
+        proj_e: layout.columns(&n.projection, one(0..d), proj_e[0]),
+        proj_h: layout.columns(&n.projection, one(d..2 * d), proj_h[0]),
+        enorm: layout.floats(&n.embedding_norm),
+        hnorm: layout.floats(&n.hidden_norm),
+        head_norm: layout.floats(n.head_norm.as_deref().unwrap_or(&w.output_norm)),
         block: BlockW {
             layer: c.n_layer(),
-            attn_norm: layout.floats(&b.attn_norm),
-            post_norm: layout.floats(&b.post_attention_norm),
+            attn_norm: layout.floats(&n.mixer_norm),
+            post_norm: layout.floats(&n.ffn_norm),
             mixer: MixerW::Attention(attention),
             ffn: Some(ffn),
         },
@@ -801,7 +802,7 @@ fn mtp<'g, B: Gpu>(
 fn block<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     layer: usize,
     slice: &BlockSlice,
 ) -> Result<BlockW, ModelError> {
@@ -810,12 +811,12 @@ fn block<'g, B: Gpu>(
     // The half blocks of this block: the devices of a tensor split meet
     // after each.
     let (mixer_half, ffn_half) = (Some(2 * layer as u32), Some(2 * layer as u32 + 1));
-    let attn_norm = layout.floats(&l.block.attn_norm);
-    let post_norm = layout.floats(&l.block.post_attention_norm);
+    let attn_norm = layout.floats(&l.mixer_norm);
+    let post_norm = layout.floats(&l.ffn_norm);
     let heads = slice.heads.start as usize..slice.heads.end as usize;
     let mixer = match &l.mixer {
         _ if heads.is_empty() => MixerW::Empty,
-        Mixer::Recurrent(r) => {
+        MixerTensors::Recurrent(r) => {
             let rc = &c.recurrent;
             let (dk, kd) = (rc.head_k_dim, rc.key_dim());
             let values = value_ranges(c, &slice.heads, rc.head_v_dim);
@@ -866,7 +867,7 @@ fn block<'g, B: Gpu>(
                 ssm_norm: layout.floats(&r.norm),
             })
         }
-        Mixer::Attention(a) => {
+        MixerTensors::Attention(a) => {
             let ac = &c.attention;
             let (h, per_kv) = (ac.head_dim, ac.n_head / ac.n_head_kv);
             let q_heads = heads.start * per_kv..heads.end * per_kv;
@@ -904,7 +905,7 @@ fn block<'g, B: Gpu>(
     let ffn = if rows.is_empty() {
         None
     } else {
-        let (gate, up, down) = (&l.block.ffn_gate, &l.block.ffn_up, &l.block.ffn_down);
+        let (gate, up, down) = (&l.ffn.gate, &l.ffn.up, &l.ffn.down);
         let rows = one(rows);
         // Gate and up read the norm of the residual stream; down reads what
         // SwiGLU writes for it.
@@ -990,7 +991,7 @@ mod tests {
         let base = gguf.tensors().iter().map(|t| gguf.data(t).as_ptr() as usize).min().unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         let c = config.shape();
-        let w = Weights::load(&gguf, &config).unwrap();
+        let w: Tensors<'_> = Weights::load(&gguf, &config).unwrap().into();
         let device = ares_cuda::Device::open(0, Wait::Block).unwrap();
         let kernels = <Cuda as Gpu>::Kernels::load(&device).unwrap();
         let layers = <Cuda as Gpu>::LayerKernels::load(&device).unwrap();

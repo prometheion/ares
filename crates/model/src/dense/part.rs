@@ -29,7 +29,7 @@ use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::dense::Shape;
-use crate::qwen35::weights::Weights;
+use crate::dense::Tensors;
 
 mod dflash;
 mod graph;
@@ -552,7 +552,7 @@ impl<B: Gpu> Part<B> {
     /// reserves and allocates its state and scratch.
     pub fn open(
         c: &Shape,
-        weights: &Weights<'_>,
+        weights: &Tensors<'_>,
         placement: &Placement,
         opts: &Options,
         setup: PartSetup<'_, B>,
@@ -568,7 +568,7 @@ impl<B: Gpu> Part<B> {
     /// ones that are wait for the others in vain before they decide alone.
     pub fn open_balanced(
         c: &Shape,
-        weights: &Weights<'_>,
+        weights: &Tensors<'_>,
         placement: &Placement,
         opts: &Options,
         setup: PartSetup<'_, B>,
@@ -674,7 +674,7 @@ impl<B: Gpu> Part<B> {
         let table = match (table, needs_table, &w.embedding) {
             (Some(table), true, _) => Some(table),
             (None, true, Some(e)) => {
-                let m = &weights.token_embd;
+                let m = &weights.embedding;
                 let host = device.host();
                 Some(Arc::new(HostTable::pinned(&host, e.table, |bytes| read_matrix(m, bytes))?))
             }

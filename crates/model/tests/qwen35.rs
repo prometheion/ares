@@ -94,6 +94,57 @@ fn the_next_token_block_is_part_of_the_table_but_not_of_the_model() {
     });
 }
 
+/// The dense pipeline reads the model's tensors by role (`ares_model::qwen35::device::Tensors`): each
+/// role is the tensor of the file it names, the same bytes, and the MTP block keeps its own.
+#[test]
+fn the_tensors_by_role_are_the_files_tensors() {
+    use ares_model::files::Matrix;
+    use ares_model::qwen35::device::{MixerTensors, Tensors};
+    let same = |a: &Matrix<'_>, b: &Matrix<'_>| {
+        std::ptr::eq(a.bytes(), b.bytes()) && (a.rows(), a.cols()) == (b.rows(), b.cols())
+    };
+    for tied in [false, true] {
+        let synth = Synth::new(Spec { nextn: true, tied, ..Spec::default() });
+        with_model(&synth.builder(), |c, w| {
+            let t: Tensors<'_> = w.tensors();
+            assert!(same(&t.embedding, &w.token_embd) && same(t.head(), w.head()));
+            assert_eq!((t.output.is_none(), &t.output_norm), (tied, &w.output_norm));
+            assert_eq!(t.layers.len(), c.n_layer);
+            for (role, file) in t.layers.iter().zip(&w.layers) {
+                assert_eq!(role.mixer_norm, file.block.attn_norm);
+                assert_eq!(role.ffn_norm, file.block.post_attention_norm);
+                assert!(same(&role.ffn.gate, &file.block.ffn_gate));
+                assert!(same(&role.ffn.up, &file.block.ffn_up));
+                assert!(same(&role.ffn.down, &file.block.ffn_down));
+                match (&role.mixer, &file.mixer) {
+                    (MixerTensors::Recurrent(r), Mixer::Recurrent(f)) => {
+                        assert!(same(&r.qkv, &f.qkv) && same(&r.gate, &f.gate));
+                        assert!(same(&r.beta, &f.beta) && same(&r.alpha, &f.alpha));
+                        assert!(same(&r.out, &f.out));
+                        assert_eq!((&r.conv, &r.dt_bias, &r.a), (&f.conv, &f.dt_bias, &f.a));
+                        assert_eq!(r.norm, f.norm);
+                    }
+                    (MixerTensors::Attention(a), Mixer::Attention(f)) => {
+                        assert!(same(&a.q, &f.q) && same(&a.k, &f.k) && same(&a.v, &f.v));
+                        assert!(same(&a.out, &f.out));
+                        assert_eq!((&a.q_norm, &a.k_norm), (&f.q_norm, &f.k_norm));
+                    }
+                    _ => panic!("a layer changed its kind"),
+                }
+            }
+            let (mtp, nextn) = (t.mtp.as_ref().unwrap(), w.nextn.as_ref().unwrap());
+            assert!(same(&mtp.projection, &nextn.eh_proj));
+            assert!(same(&mtp.attention.q, &nextn.attention.q));
+            assert!(same(&mtp.ffn.down, &nextn.block.ffn_down));
+            assert_eq!(mtp.mixer_norm, nextn.block.attn_norm);
+            assert_eq!(mtp.ffn_norm, nextn.block.post_attention_norm);
+            assert_eq!((&mtp.embedding_norm, &mtp.hidden_norm), (&nextn.enorm, &nextn.hnorm));
+            assert_eq!(mtp.head_norm, nextn.shared_head_norm);
+            assert!(mtp.embedding.is_none() && mtp.head.is_none());
+        });
+    }
+}
+
 #[test]
 fn the_next_token_block_is_required_when_the_metadata_announces_it() {
     let mut synth = Synth::new(Spec { nextn: true, ..Spec::default() });

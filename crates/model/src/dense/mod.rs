@@ -2,10 +2,10 @@
 //! one or more devices, with the step built from the kernels of `ares-gpu` on
 //! CUDA or Vulkan. Every dense model runs through it; today that is `qwen35`
 //! (Qwen3.5 and Qwen3.8 dense). The pipeline reads a model's shape from
-//! [`Shape`], which the architecture fills (`qwen35::Config::shape`); it still
-//! reads `qwen35`'s tensors and layer graph directly (the steps that separate
-//! them are in `docs/dev/architecture/pipelines.md`). `crate::qwen35::device`
-//! names it.
+//! [`Shape`] and its tensors by role from [`Tensors`], which the architecture
+//! fills (`qwen35::Config::shape`, `qwen35::Weights::tensors`); it still runs
+//! `qwen35`'s layer graph directly (the steps that separate them are in
+//! `docs/dev/architecture/pipelines.md`). `crate::qwen35::device` names it.
 //!
 //! - [`Placement`] decides which device holds what: everything, a slice of
 //!   every block (tensor split) or a range of blocks (layer split).
@@ -35,6 +35,7 @@ mod plan;
 mod runtime;
 mod session;
 pub mod shape;
+pub mod tensors;
 
 pub use crate::blocks::rows::EmbeddingReport;
 pub use ares_runtime::GraphCounts;
@@ -50,3 +51,6 @@ pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_
 pub use runtime::{OpenError, PartReport, Qwen35, Spread};
 pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};
 pub use shape::{LayerKind, Shape};
+pub use tensors::{
+    AttentionTensors, FfnTensors, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, Tensors,
+};

@@ -23,6 +23,8 @@ use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
 use super::placement::{Placement, PlacementError, block_parts, matrix_bytes};
 use super::runtime::Spread;
 use crate::dense::Shape;
+use crate::dense::Tensors;
+use crate::qwen35::weights::mtp_of_file;
 use crate::qwen35::{Config, Result, Weights};
 
 /// What the parts of a model take on one device, by estimate.
@@ -62,11 +64,11 @@ pub struct Whole {
 }
 
 /// A model file read for the plan: its configuration, the shape the
-/// pipeline reads, and its table of tensors (no weight is read).
+/// pipeline reads, and its tensors by role (no weight is read).
 pub struct Estimate<'a> {
     config: Config,
     shape: Shape,
-    weights: Weights<'a>,
+    tensors: Tensors<'a>,
 }
 
 impl std::fmt::Debug for Estimate<'_> {
@@ -79,16 +81,16 @@ impl<'a> Estimate<'a> {
     /// Reads the configuration and the tensor table of `gguf`.
     pub fn new(gguf: &'a Gguf) -> Result<Self> {
         let config = Config::from_gguf(gguf)?;
-        let weights = Weights::load(gguf, &config)?;
-        Ok(Self { shape: config.shape(), config, weights })
+        let tensors = Weights::load(gguf, &config)?.into();
+        Ok(Self { shape: config.shape(), config, tensors })
     }
 
     /// The same with the MTP block of `file` (architecture
     /// [`crate::qwen35::MTP_ARCHITECTURE`]) in place of the model file's: a
     /// file that is no MTP block of this model is refused by what it is.
-    pub fn with_mtp_file(self, file: &'a Gguf) -> Result<Self> {
-        let weights = self.weights.with_mtp_file(file, &self.config)?;
-        Ok(Self { weights, ..self })
+    pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self> {
+        self.tensors.mtp = Some(mtp_of_file(file, &self.config)?.into());
+        Ok(self)
     }
 
     /// [`Estimate::new`] with the MTP block's file that `options` names.
@@ -110,9 +112,9 @@ impl<'a> Estimate<'a> {
         &self.shape
     }
 
-    /// The weights' tensor table.
-    pub(super) fn weights(&self) -> &Weights<'a> {
-        &self.weights
+    /// The model's tensors by role.
+    pub(super) fn tensors(&self) -> &Tensors<'a> {
+        &self.tensors
     }
 
     /// Where `spread` puts the weights, with the drafter where the model
@@ -128,7 +130,7 @@ impl<'a> Estimate<'a> {
         options: &Options,
     ) -> std::result::Result<Placement, PlacementError> {
         let c = &self.shape;
-        let placement = spread.place(c, &self.weights)?;
+        let placement = spread.place(c, &self.tensors)?;
         let drafts = options.window_rows > 1;
         let mtp = (c.n_nextn == 1 || options.mtp_file.is_some()) && options.mtp;
         let vocabulary = options.draft_vocabulary.as_deref();
@@ -160,7 +162,7 @@ impl<'a> Estimate<'a> {
         parallel: u32,
         multiprocessors: &[u32],
     ) -> Vec<Footprint> {
-        let (c, w) = (&self.shape, &self.weights);
+        let (c, w) = (&self.shape, &self.tensors);
         let r = &c.recurrent;
         let a = &c.attention;
         let (d, f) = (c.n_embd as u64, c.n_ff as u64);
@@ -215,21 +217,21 @@ impl<'a> Estimate<'a> {
                     placement.mtp().filter(|draft| draft.device == index && w.output.is_some())
                 {
                     weights +=
-                        part_of(matrix_bytes(&w.token_embd), draft.head_rows as usize, c.n_vocab);
+                        part_of(matrix_bytes(&w.embedding), draft.head_rows as usize, c.n_vocab);
                 }
                 weights += part_of(matrix_bytes(w.head()), plan.head.len(), c.n_vocab);
-                if let (Some(_), Some(nextn)) =
-                    (placement.mtp().filter(|draft| draft.device == index), &w.nextn)
+                if let (Some(_), Some(mtp)) =
+                    (placement.mtp().filter(|draft| draft.device == index), &w.mtp)
                 {
-                    let at = &nextn.attention;
-                    weights += matrix_bytes(&nextn.block.ffn_gate)
-                        + matrix_bytes(&nextn.block.ffn_up)
-                        + matrix_bytes(&nextn.block.ffn_down)
+                    let at = &mtp.attention;
+                    weights += matrix_bytes(&mtp.ffn.gate)
+                        + matrix_bytes(&mtp.ffn.up)
+                        + matrix_bytes(&mtp.ffn.down)
                         + matrix_bytes(&at.q)
                         + matrix_bytes(&at.k)
                         + matrix_bytes(&at.v)
                         + matrix_bytes(&at.out)
-                        + matrix_bytes(&nextn.eh_proj);
+                        + matrix_bytes(&mtp.projection);
                 }
                 // A DFlash drafter on the device of the draft plan: its
                 // weights, its ring per sequence, its scratch.

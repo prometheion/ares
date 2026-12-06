@@ -147,8 +147,8 @@ operations.
   head size), or neither; its feed-forward width; the MTP layers. The placement, the
   estimate, the page bytes, the checkpoint bytes and the scratch read only this (since step
   4). The feed-forward width is one for all layers today, as in every dense file Ares reads.
-- **The tensors of a layer by role** (`dense::LayerTensors`: the norms, the mixer's
-  products, the FFN's products, the head, the MTP layer). How a role is cut under a tensor
+- **The tensors of a layer by role** (`dense::Tensors` and its `LayerTensors`: the norms, the
+  mixer's products, the FFN's products, the head, the MTP layer; since step 5). How a role is cut under a tensor
   split (rows by heads, columns, whole) is the pipeline's, from the role's kind.
 - **The layer graph** (`DenseArchitecture::enqueue_half`): what a half of a layer computes
   between two merges, from the operations the part offers: the product of a matrix, the
@@ -160,8 +160,9 @@ operations.
   `chat::ModelText`), and its CPU reference for the tests.
 
 Qwen3.5 and Qwen3.8 dense fill all of this today, so the first dense builder is what
-`dense/part/graph.rs` holds in `enqueue_block`, `recurrent`, `attend` and `ffn`
-(190 lines) and what `dense/load.rs` does in `block` and `mtp`.
+`dense/part/graph.rs` held in `recurrent`, `attend` and `ffn` (170 lines). How `dense/load.rs`
+lays out a layer (`block` and `mtp`) is the pipeline's since step 5: it reads the roles, and
+the architecture fills them.
 
 ### What a mixture architecture provides
 
@@ -215,9 +216,16 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `qwen35::config` names them. Tests: every formula is the same code reading the same
    values; a host test checks that the shape says what the configuration says for the 27B,
    and the placement and plan tests run on the shape.
-5. **The layer tensors by role.** `dense::LayerTensors` replaces `qwen35::Weights` in
-   `load.rs`; `qwen35` fills it. The arena's layout stays byte for byte (a test compares the
-   layouts of the 0.8B before and after).
+5. **The layer tensors by role** (done): `dense::Tensors` (`dense/tensors.rs`: the embedding,
+   the head, and per layer `LayerTensors`, its two norms, its mixer, recurrent or attention, and
+   its feed-forward part; the MTP layer) replaces `qwen35::Weights` in `load.rs`, placement,
+   the estimate, the part, the harness and DFlash. `qwen35` fills it (`Weights::tensors`, and
+   `Tensors::from` without a copy); its file names, the checks of their shapes and its CPU
+   reference stay on `qwen35::Weights`. Tests: a host test that every role is the file's tensor;
+   a GPU test (`dense::load`'s) that hashes every device's arena (each tensor's offset, length,
+   rearrangement and source, and the tables) for one device, the tensor split and the layer
+   split, in both layouts, for the 0.8B and for a 27B with its MTP block (with and without a
+   draft vocabulary). The digests recorded before the step are the digests after it.
 6. **The builder.** `DenseArchitecture` with `enqueue_half` and the name; `Part<B, A>` and
    `Dense<A>` generic over it, monomorphized (no dynamic call in a step). `qwen35/arch.rs`
    holds what `dense/part/graph.rs` holds. Time a 27B decode A B A B.

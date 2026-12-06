@@ -12,7 +12,7 @@ use ares_runtime::{ModelError, PinnedRam};
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
 use super::placement::Placement;
 use crate::dense::Shape;
-use crate::qwen35::weights::Weights;
+use crate::dense::Tensors;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]
@@ -44,7 +44,7 @@ impl<B: Gpu> Harness<B> {
     pub fn open<D: GpuDevice<Gpu = B>>(
         device: &D,
         c: &Shape,
-        w: &Weights<'_>,
+        w: &Tensors<'_>,
         opts: &Options,
         slots: u32,
         cells: u32,
@@ -57,7 +57,7 @@ impl<B: Gpu> Harness<B> {
     pub fn open_placed<D: GpuDevice<Gpu = B>>(
         device: &D,
         c: &Shape,
-        w: &Weights<'_>,
+        w: &Tensors<'_>,
         placement: &Placement,
         opts: &Options,
         slots: u32,

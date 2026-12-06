@@ -20,16 +20,16 @@ use ares_runtime::ModelError;
 use super::{Part, Prepared, StepEnv, invalid};
 use crate::dense::Options;
 use crate::dense::Shape;
+use crate::dense::Tensors;
 use crate::dense::placement::Placement;
 use crate::dflash::{Drafter, DrafterSetup, PassSeq};
-use crate::qwen35::weights::Weights;
 
 /// Opens the drafter of `opts` on device `index` when that is the device of
 /// the draft plan; `None` on any other device or without a drafter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open<B: Gpu>(
     c: &Shape,
-    weights: &Weights<'_>,
+    weights: &Tensors<'_>,
     placement: &Placement,
     opts: &Options,
     index: usize,
@@ -53,8 +53,8 @@ pub(super) fn open<B: Gpu>(
 }
 
 /// The row of `token` of the model's embedding table as f32, from the file.
-fn embedding_row(weights: &Weights<'_>, token: u32) -> Result<Vec<f32>, ModelError> {
-    let m = &weights.token_embd;
+fn embedding_row(weights: &Tensors<'_>, token: u32) -> Result<Vec<f32>, ModelError> {
+    let m = &weights.embedding;
     if token as usize >= m.rows() {
         return Err(invalid(format!("token {token} past the embedding table")));
     }

@@ -30,6 +30,7 @@ use crate::blocks::slots::{self, Declared};
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
 use crate::dense::Shape;
+use crate::dense::Tensors;
 use crate::qwen3vl::{Projector, TowerAt};
 use crate::qwen35::{Config, Weights};
 
@@ -53,7 +54,7 @@ pub enum Spread {
 impl Spread {
     /// Where the weights go, without a drafter ([`Placement::with_mtp`] and
     /// [`Placement::with_head_view`] add one).
-    pub fn place(&self, c: &Shape, w: &Weights<'_>) -> Result<Placement, PlacementError> {
+    pub fn place(&self, c: &Shape, w: &Tensors<'_>) -> Result<Placement, PlacementError> {
         match self {
             Spread::Single => Ok(Placement::single(c)),
             Spread::Tensor(shares) => Placement::tensor(c, shares),
@@ -165,7 +166,7 @@ impl Qwen35 {
         // estimate was made for.
         let (config, shape, placement, table) = {
             let estimate = Estimate::for_options(&gguf, &options)?;
-            let table = table_shape(&estimate.weights().token_embd);
+            let table = table_shape(&estimate.tensors().embedding);
             let placement = estimate.place(spread, &options)?;
             (estimate.config().clone(), estimate.shape().clone(), placement, table)
         };
@@ -499,6 +500,7 @@ impl Qwen35 {
                 Some(file) => w.with_mtp_file(file, &self.config),
                 None => Ok(w),
             })
+            .map(Tensors::from)
             .map_err(|e| ModelError::Invalid(e.to_string()))?;
         let index = cx.index;
         // The table on the host, for a part that stages the rows of a step or
@@ -508,7 +510,7 @@ impl Qwen35 {
         let table = if (plan.embedding || mtp_here) && self.placement.stages_rows(&self.shape) {
             let mut shared = self.table.lock().unwrap_or_else(|e| e.into_inner());
             if shared.is_none() {
-                let m = &weights.token_embd;
+                let m = &weights.embedding;
                 let shape = table_shape(m);
                 let host = cx.device.host();
                 let table = HostTable::pinned(&host, shape, |bytes| read_matrix(m, bytes))?;
