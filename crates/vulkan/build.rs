@@ -114,6 +114,50 @@ const ATTENTION_ITEMS: [(&str, &[&str]); 4] = [
     ("attn_item_d256_v16", &["-DATTN_D=256", "-DATTN_NV=16"]),
 ];
 
+/// The weight types of the experts' decode kernels (`shaders/expert_ffn.glsl`, a template over
+/// the type): the name in the kernels' names and the file that defines the type. Every weight
+/// type a GGUF file can carry, as on CUDA (`kernels/experts.cu`).
+const EXPERT_TYPES: [(&str, &str); 28] = [
+    ("q4_K", "mmvq_q4_K.glsl"),
+    ("q5_K", "mmvq_q5_K.glsl"),
+    ("q6_K", "mmvq_q6_K.glsl"),
+    ("q3_K", "mmvq_q3_K.glsl"),
+    ("q2_K", "mmvq_q2_K.glsl"),
+    ("iq4_xs", "mmvq_iq4_xs.glsl"),
+    ("iq4_nl", "mmvq_iq4_nl.glsl"),
+    ("iq3_s", "mmvq_iq3_s.glsl"),
+    ("iq3_xxs", "mmvq_iq3_xxs.glsl"),
+    ("iq2_s", "mmvq_iq2_s.glsl"),
+    ("iq2_xs", "mmvq_iq2_xs.glsl"),
+    ("iq2_xxs", "mmvq_iq2_xxs.glsl"),
+    ("iq1_s", "mmvq_iq1_s.glsl"),
+    ("iq1_m", "mmvq_iq1_m.glsl"),
+    ("q8_0", "mmvq_q8_0.glsl"),
+    ("q4_0", "mmvq_q4_0.glsl"),
+    ("q4_1", "mmvq_q4_1.glsl"),
+    ("q5_0", "mmvq_q5_0.glsl"),
+    ("q5_1", "mmvq_q5_1.glsl"),
+    ("tq1_0", "mmvq_tq1_0.glsl"),
+    ("tq2_0", "mmvq_tq2_0.glsl"),
+    ("mxfp4", "mmvq_mxfp4.glsl"),
+    ("nvfp4", "mmvq_nvfp4.glsl"),
+    ("q1_0", "mmvq_q1_0.glsl"),
+    ("q2_0", "mmvq_q2_0.glsl"),
+    ("f32", "expert_f32.glsl"),
+    ("f16", "expert_f16.glsl"),
+    ("bf16", "expert_bf16.glsl"),
+];
+
+/// The experts' kernels for steps of up to this many rows (CUDA's `_r1`, `_r2`, `_r4` and the
+/// kernels of 8): each issues the work of all its rows for every expert.
+const EXPERT_ROWS: [u32; 4] = [1, 2, 4, 8];
+
+/// The roles of the experts' kernels: the name, the define that selects it in the template, the
+/// warps of a workgroup and the output rows of a warp (CUDA's `ARES_EXPERT_GU_WARPS`, and
+/// `ARES_MMVQ_WARPS` and `ARES_MMVQ_ROWS` for down).
+const EXPERT_ROLES: [(&str, &str, u32, u32); 2] =
+    [("gate_up", "EXPERT_GATE_UP", 8, 1), ("down", "EXPERT_DOWN", 4, 2)];
+
 /// The shape of the kernel `name` (`mmvq_q4_K`, ...). `ARES_SWEEP=rows,per_batch,unroll`
 /// (for example `4,1,0`) gives it to every kernel, for measuring the choices.
 fn shape_of(name: &str) -> Shape {
@@ -245,6 +289,42 @@ fn main() {
             defines: defines.iter().map(|d| (*d).to_owned()).collect(),
         });
         listing.push((name.to_owned(), 0, vec![name.to_owned()]));
+    }
+    // The experts' kernels: a source of three includes per type and role, written here, compiled
+    // for each number of rows.
+    let generated = out.join("expert_src");
+    fs::create_dir_all(&generated).expect("create the directory of generated shaders");
+    for (ty, file) in EXPERT_TYPES {
+        for (role, define, warps, rows) in EXPERT_ROLES {
+            let name = format!("expert_{role}_{ty}");
+            let source = generated.join(format!("{name}.comp"));
+            fs::write(
+                &source,
+                format!(
+                    "#version 450\n#define {define} 1\n#include \"mmvq_common.glsl\"\n\
+                     #include \"{file}\"\n#include \"expert_ffn.glsl\"\n"
+                ),
+            )
+            .expect("write a generated shader");
+            let mut variants = Vec::new();
+            for n in EXPERT_ROWS {
+                let variant = format!("{name}_r{n}");
+                jobs.push(Job {
+                    source: source.clone(),
+                    target: out.join(format!("{variant}.spv")),
+                    rows: 0,
+                    batch: 0,
+                    unroll: 0,
+                    defines: vec![
+                        format!("-DARES_MMVQ_WARPS={warps}"),
+                        format!("-DARES_MMVQ_ROWS={rows}"),
+                        format!("-DARES_NB={n}"),
+                    ],
+                });
+                variants.push(variant);
+            }
+            listing.push((name, rows, variants));
+        }
     }
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<String>> = Mutex::new(None);

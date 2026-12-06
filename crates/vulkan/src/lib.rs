@@ -66,7 +66,10 @@
 //!   records and exchange between devices, held to `ares-sampler`'s reference bit for bit
 //!   (see the `sampler` module). It needs `shaderFloat64`, 32 KiB of shared memory and
 //!   workgroups of 256 invocations, and a device without them is refused at load.
-//! - There are no expert or `qwen4exp` kernels yet.
+//! - [`ExpertKernels`] has the router and the decode kernels of the experts with CUDA's entry
+//!   points (one form per type and number of rows, and a bounded wait for a missing expert; see
+//!   the `experts` module). The many-row expert kernels and the other `qwen4exp` kernels are not
+//!   built yet (`docs/dev/architecture/vulkan.md`, "The mixture models' kernels").
 //! - Dropping a [`DeviceBuffer`], [`StagingBuffer`] or [`Function`] waits for
 //!   the whole device (the way `cuMemFree` does), after flushing every stream.
 //!
@@ -89,6 +92,7 @@ mod device;
 #[cfg(test)]
 mod division;
 mod error;
+mod experts;
 mod host;
 mod instance;
 mod kernels;
@@ -117,6 +121,10 @@ pub use device::{
     device_count, devices,
 };
 pub use error::{Error, Result};
+pub use experts::{
+    EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertKernels, ExpertShape, HostShare,
+    NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights, RouteGroup, RouteRecord,
+};
 pub use host::{HostRegistration, PinnedBuffer};
 pub use instance::{require_subgroup_size, with_processor_devices, without_cooperative_matrices};
 pub use kernels::{

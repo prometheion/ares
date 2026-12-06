@@ -32,6 +32,15 @@ pub(crate) fn image(name: &str) -> Result<&'static [u8]> {
         .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
 }
 
+/// Every variant of the shader `name`, in the order build.rs made them.
+pub(crate) fn variants(name: &str) -> Result<&'static [&'static [u8]]> {
+    IMAGES
+        .iter()
+        .find(|i| i.name == name)
+        .map(|i| i.variants)
+        .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
+}
+
 /// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
 /// it has several that differ), for a profile; `None` for a binary of no shader of this crate.
 pub(crate) fn image_name(spirv: &[u8]) -> Option<String> {

@@ -416,8 +416,8 @@ same references.
 | Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | missing |
 | Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
-| Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | see below |
-| Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | see below |
+| Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
+| Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
 | Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | missing |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | missing |
@@ -439,3 +439,36 @@ arguments and rules and poll with atomics, bounded by a number of polls the call
 group that never arrives is NaN, as on CUDA); what reaches them in time on a device is the
 wiring's question (step 11): a step on Vulkan hands the experts' launch a record whose missing
 experts were uploaded or claimed before it was submitted.
+
+**The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
+`shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host
+share; the plain data (`ExpertShape`, `RouteRecord`, `HostShare`, ...) are twins of
+`ares-cuda`'s, held to each other by a host test of `ares-gpu` (`tests/expert_twins.rs`) until
+they move into a crate without a backend.
+
+- *The router's logits* are the F32 decode kernel on the f32 copy of the activations, as on
+  CUDA. *The selection* is one workgroup of 1024 invocations with shared-memory trees for the
+  maximum and the sum (no subgroup operation, so any width gives the same bits), and a pick's
+  rank is counted against every expert of the row; CUDA counts only the candidates above a
+  bound, which changes no rank. A device that runs fewer than 1024 invocations a workgroup is
+  refused by name.
+- *The experts* are a template over the weight type (the decoders of the decode kernels, and
+  `expert_float.glsl` for F32, F16 and BF16, CUDA's `EngExpertFloat`) built for steps of up to
+  1, 2, 4 and 8 rows, for all 28 weight types, as CUDA's plain form: gate and up in workgroups of
+  8 warps per expert and 32 hidden values, quantized to int8 per 32 with `div_rn`, then down in
+  4 warps of 2 output rows that add the experts in ascending order. CUDA's other forms (`_w4_`,
+  `_whole_`, `_rows_`, Q2_0's down in its fields) give the same bits and are chosen by a
+  measurement; they are not built, so there is no choice and no probe here, and the hidden
+  values are stored in the order of their values (`hidden_order` 0).
+- *The wait* for a missing expert polls the table entry and the claim with atomic loads of the
+  queue family's scope (the device scope would need `vulkanMemoryModelDeviceScope`), at most
+  `max_polls` times (CUDA's bound unless `with_max_polls` sets another).
+- Tested on both cards (`tests/experts.rs`, the twins of CUDA's tests with the same references
+  and bounds, 2026-12-06): the router on equal values, 512 experts with ten picks, the
+  prediction, 9 to 70 rows, every pruning rule; the experts of every weight type as gate and up
+  and as down, at the synthetic widths and at both models' (2560 x 640 and 2048 x 512), within
+  0.500 of a step for the hidden values, 1.0e-7 of the down product over the device's own
+  hidden values and 4.1 % rms of the exact layer; a row's bits alone and in steps of 2 to 8;
+  a group the host claimed and summed before the launch, and a lost one, which leaves NaN in
+  exactly the rows that picked it.
+
