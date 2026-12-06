@@ -262,7 +262,12 @@ impl<A: DenseArchitecture> Session<A> {
         let begun = Instant::now();
         let device = |e: ares_runtime::ExecError| RuntimeError::Config(e.to_string());
         self.exec
-            .dispatch(&StepMeta { step: self.step, record_bytes: used, after_idle: false })
+            .dispatch(&StepMeta {
+                step: self.step,
+                record_bytes: used,
+                after_idle: false,
+                conductor_ns: 0,
+            })
             .map_err(device)?;
         self.exec.collect(Duration::from_millis(100), &mut self.out).map_err(device)?;
         self.last = StepTime {

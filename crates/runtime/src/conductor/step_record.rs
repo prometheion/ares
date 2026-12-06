@@ -13,9 +13,15 @@ impl Conductor {
     pub(super) fn run_on_devices(&mut self, used: usize) -> Result<f64, ExecError> {
         let t_dispatch = Instant::now();
         self.step_no += 1;
-        let meta = StepMeta { step: self.step_no, record_bytes: used, after_idle: self.after_idle };
+        let mut meta = StepMeta {
+            step: self.step_no,
+            record_bytes: used,
+            after_idle: self.after_idle,
+            conductor_ns: 0,
+        };
         if let (false, Some(done)) = (self.after_idle, self.last_done_ns) {
-            self.stats.record(Phase::Turnaround, self.clock.now_ns().saturating_sub(done));
+            meta.conductor_ns = self.clock.now_ns().saturating_sub(done);
+            self.stats.record(Phase::Turnaround, meta.conductor_ns);
         }
         self.after_idle = false;
         self.heartbeat.begin();

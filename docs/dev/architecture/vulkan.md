@@ -50,7 +50,8 @@ GPU that CUDA 13 does not run on.
   the commands that ran beside it), the time between two batches of one take
   (the device waiting for the host to submit) and before the take's first
   command (between steps, where the runtime takes it once a step), and the
-  device's submissions and host waits. The barriers' own time is not split
+  device's submissions with the host's time in them (`vkQueueSubmit`) and its host waits.
+  The barriers' own time is not split
   out: the shortest kind of command bounds it from above. No timestamp sits at
   the bottom of the pipe inside a batch, because RADV writes one through an
   end-of-pipe event and makes the next barrier wait for that event
@@ -59,8 +60,11 @@ GPU that CUDA 13 does not run on.
   flushed what the barrier asked for. The first version of the profile framed
   every command with a bottom timestamp too; its numbers in
   `docs/dev/experiments/vulkan-step.md` are of that version. The runtime's
-  device threads add the host's time recording and waiting a step and log a
-  line every `STEPS` steps. A kernel is named by its shader (the image's name
+  device threads add the host's time recording a step (split into the upload
+  of the record and the page tables' changes, and the model's and the
+  sampler's commands) and waiting for it, and the conductor's time between
+  steps (its record of the next one), and log a line every `STEPS` steps
+  (#182: a line whose recording is mostly submitting points at the driver). A kernel is named by its shader (the image's name
   in `shader_images.rs`, its variant after `#`), its entry point where that is
   not `main`, and its specialization constants.
 - **Test switch of the step's levers.** `ARES_TEST_VULKAN_STEP=<levers>` (the
