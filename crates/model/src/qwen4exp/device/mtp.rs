@@ -356,6 +356,16 @@ impl MtpBlock {
         self.part.set_experts(vec![at])
     }
 
+    /// The far pool of the block's K and V, when the model keeps the K and V
+    /// of some pages in host memory ([`Part::open_far`]): the flow locks its
+    /// pieces with the model's.
+    pub(super) fn open_far(
+        &mut self,
+        ram: &ares_runtime::PinnedRam,
+    ) -> Result<Option<crate::blocks::far::FarPool>, ModelError> {
+        self.part.open_far(ram)
+    }
+
     pub(super) fn report(&self) -> MtpReport {
         self.report
     }

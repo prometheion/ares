@@ -324,8 +324,12 @@ gives the tier is measured in
   its converted pool and read the same bytes from either (`conv_entry` in
   `attn_layout.cuh`): the arithmetic is the same, so is the output. The
   indexer's pooled keys of every page stay in VRAM (the block scores read all
-  of them), and so do the exact entries of the tile formats and the MTP
-  block's K and V (one layer, `q4`).
+  of them), and so do the exact entries of the tile formats. The MTP block's
+  K and V (one layer, `q4`) lie where the model's do since 2026-12-06: its
+  part opens a far pool of its own (`MtpBlock::open_far`), which the flow locks
+  with the parts' (`Flow::far`). Before, the block kept all pages in VRAM:
+  720 MiB with its keys for the 35B's context of 1 048 576 tokens on one
+  RTX 4070, 128 MiB since.
 - *Which pages are far.* The pool hands out its lowest free page first
   (`PagePool`), so a short sequence lies in VRAM and a long one overflows from
   its `near`-th page on. Its newest cells are then written over the link

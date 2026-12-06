@@ -468,6 +468,10 @@ impl Qwen4Exp {
             ..self.opts.part.clone()
         };
         let frame = Frame::new(&block, &block_opts, &PartShape::whole(&block, 0..1, true), 1)?;
+        // The block's K and V of a far page lie in host memory beside the model's.
+        if let Some(far) = &mut self.far {
+            far.page_bytes += frame.page_parts().0;
+        }
         let mut declared = frame.declared(&block_opts);
         let part = &mut self.declared[device];
         part.checkpoint += declared.checkpoint + c.wide() as u64 * 4;

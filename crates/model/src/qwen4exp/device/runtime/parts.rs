@@ -78,6 +78,9 @@ pub(super) struct Build {
     pass_sizes: Vec<PassSizes>,
     /// Per part: the K and V of its attention layers beyond VRAM, if any.
     far: Vec<Option<Arc<Mutex<FarPool>>>>,
+    /// The K and V of the MTP block beyond VRAM, if any: the flow locks its
+    /// pieces with the parts'.
+    mtp_far: Option<Arc<Mutex<FarPool>>>,
 }
 
 impl Build {
@@ -109,6 +112,7 @@ impl Build {
             pass_rows: 0,
             pass_sizes: Vec::new(),
             far: vec![None; n],
+            mtp_far: None,
         }
     }
 }
@@ -151,6 +155,10 @@ impl Qwen4Exp {
         // room for slots is counted, their weights and rings are taken from
         // the experts'.
         let mut block = self.open_mtp(&part, index, &mut cx)?;
+        let mtp_far = match &mut block {
+            Some(block) => block.open_far(cx.ram)?.map(|pool| Arc::new(Mutex::new(pool))),
+            None => None,
+        };
         let dflash_embedding = self.open_dflash(&mut part, index, &mut cx)?;
 
         // The room each device has left decides the slots of the store.
@@ -162,6 +170,9 @@ impl Qwen4Exp {
             |build| {
                 build.lent[index] = lent;
                 build.far[index] = far.clone();
+                if mtp_far.is_some() {
+                    build.mtp_far = mtp_far.clone();
+                }
                 build.multiprocessors[index] = multiprocessors;
                 build.room[index] = room;
                 build.peers[index] = peer;
@@ -520,7 +531,7 @@ impl Qwen4Exp {
             lent_at: build.lent_at.clone(),
             pass_rows: build.pass_rows,
             pass_sizes: std::mem::take(&mut build.pass_sizes),
-            far: build.far.iter().flatten().cloned().collect(),
+            far: build.far.iter().flatten().chain(&build.mtp_far).cloned().collect(),
             ordinals,
             worker_lag: self.opts.worker_lag,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
