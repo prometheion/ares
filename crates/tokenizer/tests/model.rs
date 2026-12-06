@@ -401,7 +401,7 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
         let mut command = std::process::Command::new(binary);
         command
             .arg("-m")
-            .arg(&model_path)
+            .arg(model_path)
             .args(["--ids", "--no-escape", "--log-disable", "-f"])
             .arg(&file);
         if !special {
@@ -432,7 +432,7 @@ fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
                     let Some(((name, text), special)) = work.lock().unwrap().pop() else { break };
                     assert_eq!(
                         tokenizer.encode(text, options(special)),
-                        run(&binary, name, text, special),
+                        run(binary, name, text, special),
                         "{name} (special: {special})"
                     );
                 }
