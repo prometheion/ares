@@ -211,6 +211,12 @@ pub struct StoreConfig {
     /// of RAM hold the rest for the CPU, and the store never uploads into a slot whose
     /// expert the running step picked. Without it every layer has a step's picks in VRAM.
     pub cpu_serves: bool,
+    /// The slots a drafter's layer ([`LayerSpec::drafter`]) takes in each round of a slot per
+    /// layer: 1, or where two devices share each layer of the model (each holds slots for half
+    /// of its experts) as many as share them, since the drafter's layer holds all of its experts
+    /// on one device. So the drafter keeps the share of its experts in VRAM that the model's
+    /// layers have.
+    pub drafter_rounds: usize,
 }
 
 impl StoreConfig {
@@ -236,7 +242,13 @@ impl StoreConfig {
             ram_piece: PIECE as u64,
             read_left: true,
             cpu_serves: false,
+            drafter_rounds: 1,
         }
+    }
+
+    /// The slots `layer` takes in each round of a slot per layer.
+    fn weight(&self, layer: &LayerSpec) -> usize {
+        if layer.drafter { self.drafter_rounds.max(1) } else { 1 }
     }
 
     /// The slots a layer needs in VRAM for steps of `rows` rows: what they
@@ -704,7 +716,7 @@ impl Floors {
         let least = config.vram_floor().min(step);
         let device_floor: Vec<usize> = (0..budget.len())
             .map(|device| {
-                let fit = Self::fit(layers, budget, device, n_experts);
+                let fit = Self::fit(config, layers, budget, device, n_experts);
                 if config.cpu_serves && fit < step { fit.max(least) } else { step }
             })
             .collect();
@@ -723,10 +735,21 @@ impl Floors {
         Self { vram, ram, step, least }
     }
 
-    /// The slots each layer of `device` can have: the bytes of its budget over the bytes a
-    /// slot of each of its layers takes.
-    fn fit(layers: &[LayerSpec], budget: &[u64], device: usize, n_experts: usize) -> usize {
-        let round: u64 = layers.iter().filter(|s| s.device == device).map(|s| s.slot_bytes).sum();
+    /// The slots each layer of `device` can have: the bytes of its budget over the bytes of a
+    /// round of slots there (one for each of its layers, [`StoreConfig::drafter_rounds`] for a
+    /// drafter's).
+    fn fit(
+        config: &StoreConfig,
+        layers: &[LayerSpec],
+        budget: &[u64],
+        device: usize,
+        n_experts: usize,
+    ) -> usize {
+        let round: u64 = layers
+            .iter()
+            .filter(|s| s.device == device)
+            .map(|s| s.slot_bytes * config.weight(s) as u64)
+            .sum();
         tier::rounds(budget.get(device).copied().unwrap_or(0), round, n_experts)
     }
 
@@ -744,8 +767,9 @@ impl Floors {
         let floor_of = |device: usize| {
             layers.iter().zip(&self.vram).find(|(s, _)| s.device == device).map_or(0, |(_, f)| *f)
         };
-        let short = (0..budget.len())
-            .find(|d| Self::fit(layers, budget, *d, n_experts) < floor_of(*d).min(n_experts));
+        let short = (0..budget.len()).find(|d| {
+            Self::fit(config, layers, budget, *d, n_experts) < floor_of(*d).min(n_experts)
+        });
         let Some(device) = short else {
             return format!(
                 "the VRAM budgets do not hold {} slots per layer ({} rows of {} experts and {} \
@@ -777,7 +801,7 @@ impl Floors {
             "device {device} has {:.0} MiB for the slots of experts, room for {} slots in each of \
              the {} layers of experts it holds ({:.1} MiB a slot on average); {why}: {:.0} MiB",
             mib(budget.get(device).copied().unwrap_or(0)),
-            Self::fit(layers, budget, device, n_experts),
+            Self::fit(config, layers, budget, device, n_experts),
             on.len(),
             mib(round) / on.len().max(1) as f64,
             mib(round * floor as u64)
@@ -925,14 +949,15 @@ impl StorePlan {
                 ))
             })?;
         let floors = Floors::new(&config, layers, &vram_budget, n_experts);
-        let vram = Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &heat)
+        let weights: Vec<usize> = layers.iter().map(|s| config.weight(s)).collect();
+        let vram = Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &weights, &heat)
             .ok_or_else(|| {
                 plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
             })?;
-        let ram = Tier::plan(n_experts, &ram_layers, &[ram_budget], &floors.ram, &heat)
+        let ram = Tier::plan(n_experts, &ram_layers, &[ram_budget], &floors.ram, &weights, &heat)
             .ok_or_else(|| {
-                plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget))
-            })?;
+            plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget))
+        })?;
         let mut vram = vram;
         for set in &mut vram.sets {
             set.keep_picks();

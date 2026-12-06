@@ -272,6 +272,10 @@ pub(super) struct Speed {
 /// The prompt's reads.
 const PROMPTS: usize = 3;
 
+/// The tokens of an answer whose speed is measured, and the time the answers may take.
+const SPEED_TOKENS: u32 = 128;
+const SPEED_LIMIT: Duration = Duration::from_secs(90);
+
 /// Measures the speed of `loaded` ([`Speed`]); `None` when `stop` ended it.
 pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>, LoadError> {
     let runtime = &loaded.runtime;
@@ -280,9 +284,16 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
     // A prompt of some thousand tokens: every question, three times over.
     let prompt = std::iter::repeat_n(questions.join("\n\n"), 3).collect::<Vec<_>>().join("\n\n");
     let mut found = Speed::default();
-    // The first reply warms what the start left cold; it is not counted.
-    if one(loaded, questions[0], 16, false, stop)?.is_none() {
+    // A pass that is not counted first: the start leaves the tiers and the drive's cache as the
+    // load before left them, and two loads measured one after the other would be measured in
+    // different states (the second found what the first read).
+    if one(loaded, &prompt, 1, false, stop)?.is_none() {
         return Ok(None);
+    }
+    for (at, question) in questions.iter().enumerate().take(questions.len() / 2) {
+        if one(loaded, question, SPEED_TOKENS / 2, at % 2 == 1, stop)?.is_none() {
+            return Ok(None);
+        }
     }
     for _ in 0..PROMPTS {
         let Some((usage, _)) = one(loaded, &prompt, 1, false, stop)? else { return Ok(None) };
@@ -292,7 +303,8 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
     }
     let begun = Instant::now();
     for (at, question) in questions.iter().enumerate() {
-        let Some((usage, took)) = one(loaded, question, TOKENS, at >= questions.len() / 2, stop)?
+        let Some((usage, took)) =
+            one(loaded, question, SPEED_TOKENS, at >= questions.len() / 2, stop)?
         else {
             return Ok(None);
         };
@@ -301,7 +313,7 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
         if usage.completion_tokens > 1 && decode > 0.0 {
             found.decode.push((at, f64::from(usage.completion_tokens - 1) / decode));
         }
-        if begun.elapsed() >= LIMIT {
+        if begun.elapsed() >= SPEED_LIMIT {
             break;
         }
     }

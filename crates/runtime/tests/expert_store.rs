@@ -2058,6 +2058,32 @@ fn a_store_without_transit_says_so() {
     rig.store.transit_guess(0, &[1], None).unwrap();
 }
 
+/// Where two devices share each layer of the model, the drafter's layer holds all its experts
+/// on one device: it takes as many slots in each round as the devices that share a layer, so it
+/// keeps the share of its experts in VRAM that the model's layers have.
+#[test]
+fn a_drafters_layer_takes_a_slot_in_each_round_for_every_device_that_shares_a_layer() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    let mut layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    layers[0].drafter = true;
+    // Rounds of 2 + 1 + 1 slots: three of them.
+    let mut config = StoreConfig::new(1, 2, vec![12 * SLOT_BYTES], u64::MAX / 4);
+    config.vram_reserve = 1;
+    config.drafter_rounds = 2;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+    config.ram_bytes = 64 * probe.ram_slot_bytes(1);
+    let plan = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+    assert_eq!((plan.slots(0).0, plan.slots(1).0, plan.slots(2).0), (6, 3, 3));
+    config.drafter_rounds = 1;
+    let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+    assert_eq!((plan.slots(0).0, plan.slots(1).0, plan.slots(2).0), (4, 4, 4));
+}
+
 /// A drafter's layer (its experts in more bits than the model's) never misses: the transit
 /// slots of its device are as wide as the other layers' slots, and its own misses have no
 /// transit. Sized by the drafter's layer, transit took 3.5 times the bytes on the device with

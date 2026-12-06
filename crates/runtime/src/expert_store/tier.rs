@@ -66,9 +66,12 @@ pub(super) fn rounds(bytes: u64, per_round: u64, n_experts: usize) -> usize {
 impl Tier {
     /// A tier for layers of `n_experts` experts: `layers[l]` is the place and
     /// the slot size of layer `l`, `budget[place]` the bytes the tier may
-    /// take there, `floor[l]` the fewest slots layer `l` must have. `heat[l]` is
-    /// what is known of each layer's routing; the slots of a pool are divided
-    /// by it ([`split_slots`]), evenly when it says nothing.
+    /// take there, `floor[l]` the fewest slots layer `l` must have, and
+    /// `weight[l]` the slots it takes in each round of slots (1, or more for a
+    /// layer that holds the experts other layers share between devices).
+    /// `heat[l]` is what is known of each layer's routing; the slots of a pool
+    /// are divided by it ([`split_slots`]), and by the weights when it says
+    /// nothing.
     ///
     /// Returns `None` when a budget does not hold the floor of every layer.
     pub fn plan(
@@ -76,8 +79,10 @@ impl Tier {
         layers: &[(usize, u64)],
         budget: &[u64],
         floor: &[usize],
+        weight: &[usize],
         heat: &[&[f32]],
     ) -> Option<Self> {
+        let weight_of = |layer: usize| weight.get(layer).copied().unwrap_or(1).max(1);
         let mut pools: Vec<Pool> = Vec::new();
         let mut pool_of = Vec::with_capacity(layers.len());
         for (place, stride) in layers {
@@ -94,17 +99,28 @@ impl Tier {
         let mut counts = vec![0usize; layers.len()];
         for (index, pool) in pools.iter_mut().enumerate() {
             let members: Vec<usize> = (0..layers.len()).filter(|l| pool_of[*l] == index).collect();
-            let per_round: u64 =
-                layers.iter().filter(|(place, _)| *place == pool.place).map(|(_, s)| *s).sum();
+            let per_round: u64 = layers
+                .iter()
+                .enumerate()
+                .filter(|(_, (place, _))| *place == pool.place)
+                .map(|(l, (_, s))| weight_of(l) as u64 * *s)
+                .sum();
             let rounds = rounds(budget.get(pool.place).copied().unwrap_or(0), per_round, n_experts);
-            let slots = rounds * members.len();
+            // Each member's weight of rounds, at most a slot per expert.
+            let even: Vec<usize> =
+                members.iter().map(|l| (rounds * weight_of(*l)).min(n_experts)).collect();
+            let slots: usize = even.iter().sum();
             let floors: Vec<usize> = members.iter().map(|l| floor[*l]).collect();
             if slots < floors.iter().sum() {
                 return None;
             }
-            let needs: Vec<LayerNeed<'_>> =
-                members.iter().map(|l| LayerNeed { heat: heat[*l], expert_bytes: 1 }).collect();
-            let split = split_slots(&needs, slots as u64, None, &SplitRule::default());
+            let split = if members.iter().all(|l| heat[*l].iter().all(|h| *h <= 0.0)) {
+                even
+            } else {
+                let needs: Vec<LayerNeed<'_>> =
+                    members.iter().map(|l| LayerNeed { heat: heat[*l], expert_bytes: 1 }).collect();
+                split_slots(&needs, slots as u64, None, &SplitRule::default())
+            };
             for (layer, n) in members.iter().zip(raise_to_floor(split, &floors)) {
                 counts[*layer] = n;
             }
@@ -352,7 +368,7 @@ mod tests {
         let heat: Vec<&[f32]> = vec![&flat; 4];
         // Two sizes on device 0, one layer on device 1.
         let layers = [(0, 100), (0, 60), (0, 100), (1, 100)];
-        let tier = Tier::plan(16, &layers, &[1300, 450], &[2; 4], &heat).expect("fits");
+        let tier = Tier::plan(16, &layers, &[1300, 450], &[2; 4], &[], &heat).expect("fits");
         assert_eq!(tier.pools.len(), 3);
         assert_eq!(tier.pool_of, [0, 1, 0, 2]);
         // 1300 bytes / (100 + 60 + 100) per round = 5 slots per layer.
@@ -360,15 +376,15 @@ mod tests {
         assert_eq!(tier.bytes(0), 1300);
         assert_eq!(tier.bytes(1), 400);
         assert_eq!((tier.slot(0, 0), tier.slot(2, 0), tier.slot(1, 4)), (0, 5, 4));
-        assert!(Tier::plan(16, &layers, &[1300, 150], &[2; 4], &heat).is_none());
+        assert!(Tier::plan(16, &layers, &[1300, 150], &[2; 4], &[], &heat).is_none());
     }
 
     #[test]
     fn a_profile_moves_slots_to_the_layer_that_needs_them() {
         let narrow: Vec<f32> = (0..16).map(|e| if e < 2 { 50.0 } else { 0.0 }).collect();
         let wide = vec![6.0f32; 16];
-        let tier =
-            Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[2; 2], &[&narrow, &wide]).expect("fits");
+        let tier = Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[2; 2], &[], &[&narrow, &wide])
+            .expect("fits");
         assert_eq!(tier.slots(0) + tier.slots(1), 16);
         assert!(tier.slots(1) > tier.slots(0), "{} {}", tier.slots(0), tier.slots(1));
         assert!(tier.slots(0) >= 2);
@@ -379,18 +395,20 @@ mod tests {
         let narrow: Vec<f32> = (0..16).map(|e| if e < 2 { 50.0 } else { 0.0 }).collect();
         let wide = vec![6.0f32; 16];
         // The profile wants nearly every slot for layer 1; layer 0's floor of 6 holds.
-        let tier =
-            Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[6, 2], &[&wide, &narrow]).expect("fits");
+        let tier = Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[6, 2], &[], &[&wide, &narrow])
+            .expect("fits");
         assert!(tier.slots(0) >= 6 && tier.slots(1) >= 2, "{} {}", tier.slots(0), tier.slots(1));
         assert_eq!(tier.floor, [6, 2]);
-        assert!(Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[9, 8], &[&wide, &narrow]).is_none());
+        assert!(
+            Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[9, 8], &[], &[&wide, &narrow]).is_none()
+        );
     }
 
     #[test]
     fn a_slot_passes_between_layers() {
         let flat = vec![1.0f32; 8];
         let mut tier =
-            Tier::plan(8, &[(0, 10), (0, 10)], &[80], &[1; 2], &[&flat, &flat]).expect("fits");
+            Tier::plan(8, &[(0, 10), (0, 10)], &[80], &[1; 2], &[], &[&flat, &flat]).expect("fits");
         assert_eq!((tier.slots(0), tier.slots(1)), (4, 4));
         let given = tier.sets[0].give_back(1, 0, &flat);
         let taken = tier.move_slot(0, given[0].slot, 1);
