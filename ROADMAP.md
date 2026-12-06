@@ -20,7 +20,9 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #171 the first links of a chain at every step;
   - #17 a window priced by its rows' misses;
   - #21 the drafted rows' experts read ahead, and draft trees;
-  - #164 the drafter chosen at load by a margin.
+  - #164 the drafter chosen at load by a margin;
+  - #192 the MTP block's experts in the tiers;
+  - #199 a drafts test that tells a fault from noise.
 - **The miss path and correctness:**
   - #13 the miss path, including AVX-512 CPU experts;
   - #183 the 35B's drift from the reference;
@@ -28,6 +30,13 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #167 the same expert owners across loads;
   - #166 float experts beyond f16 in a wide step;
   - #68 a stop on a large RAM tier.
+- **Memory and the prompt cache with K and V in RAM:**
+  - #195 short turns after a long history;
+  - #200 the prompt cache below the expert tier;
+  - #197 a request refused while the tier holds plenty;
+  - #198 a second turn that replays the history;
+  - #194 prompts on a card that cannot lend VRAM.
+- **Speed:** #193 the stream mixers' bandwidth, #196 two cards slower than one on long prompts.
 - **Choice and prompts:**
   - #187 a quant cap for mixtures;
   - #28 expert pruning's table of similar experts;
