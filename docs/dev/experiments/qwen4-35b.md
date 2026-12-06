@@ -55,11 +55,14 @@ most of it in layers 8 to 23, and 47 % of its rows of a layer pick other experts
 arithmetic that matters more for it (8-bit activations in the decode kernels) is not known.
 
 **Greedy answers through the runtime** (`qwen4exp_runtime`,
-`qwen4_35b_answers_as_the_reference_in_every_placement`: three answers of 32 tokens, each
+`qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_placement`: three answers of 32 tokens, each
 placement, every miss uploaded and the CPU computing its share, judged along the answer by
 the reference): 36 of 576 tokens not the reference's most likely, the furthest 2.39 below it
 in its logits (the first token of the German answer, two devices by layers with the CPU's
-share), most 0.2 to 1.1 below. Every placement wrote "Sun" (log-probability -1.39 in the
+share), most 0.2 to 1.1 below; a second run (11:00, load 6.2) 37 of 576, the furthest 2.46.
+These are not near ties: the test's bounds (3.0 below, 8 % of the tokens) are the measured
+drift with a little room, so that it fails when the drift grows, and do not say the answers are
+the reference's. Every placement wrote "Sun" (log-probability -1.39 in the
 reference) where the reference starts the English sky answer with "The" (-0.32). Through the
 server, whose prompt is one wide step, the first token was "The" in two runs and "Sun" in two.
 
@@ -77,10 +80,21 @@ transformers side with is not known.
 (log-probabilities -1.21 and -1.29 in the server's), and one answer by layers had "称为" in the
 middle of a German sentence; llama.cpp's German answer had neither.
 
-**The server's answers judged by the reference** (`answers_of_an_engine_are_the_references_up_to_near_ties`,
-text encoded again): the German answer of the two cards, tensor split, has " much" where
-the reference has " viel" (" much" -1.21, " viel" -1.29 in the server's log-probabilities;
-0.17 of the RMS of the logits behind in the reference), and the answers go on sane.
+**Answers judged by the reference up to near ties** (`qwen4exp_35b`,
+`answers_of_an_engine_are_the_references_up_to_near_ties`, CPU only, 2026-12-06 11:06, logs
+`/var/tmp/ares-qwen4/runs/judge-{llamacpp,device}.log`). Each token is judged after the
+engine's own earlier tokens; a near tie is 3 x 4e-2 + 1e-2 = 0.13 of the RMS of the logits,
+Flash-Next's rule. **Both fail**:
+
+| Answers | Tokens | Not the reference's most likely | Beyond a near tie | Furthest behind (of the RMS) |
+| --- | --- | --- | --- | --- |
+| llama.cpp (CPU build of #33626), three answers, token ids | 144 | 10 | 6 | 0.709 ("Die" for "Wenn", German token 0) |
+| Ares, two cards, tensor split, through the server (German, hash table twice), text encoded again | 339 | 20 | 11 | 0.976 (" die" for " das", German token 98) |
+
+The German answer of the two cards has " much" where the reference has " viel" (0.167 of the
+RMS behind), and the answers go on sane. So neither engine is the reference up to near ties;
+llama.cpp parts from it at fewer tokens of fewer answers here, but its English answer parts at
+the same four tokens as the device's runtime answer.
 
 ## The MTP block (2026-12-06)
 
@@ -89,6 +103,14 @@ cells): the block every quant carries (experts Q5_K) right in 35 of 48 single li
 three from every cell [34, 11, 3] of [46, 34, 11]; the block's own Q8_0 file 37 of 48 and
 [36, 10, 3] of [46, 36, 10]. The server's measurement at the first load (eight questions):
 per link 354 of 552, 161 of 352, 40 of 160; 1.25 drafts of three right as it is, 1.04 in Q2.
+
+**With drafts and without** (`real_qwen4`, `qwen4_35b_drafts_with_the_block_its_file_carries`,
+two cards, tensor split, greedy, 80 tokens, the CPU serving misses as the server runs): the
+replies are compared token for token up to where they part, and there the reply without drafts
+must have the drafted token within 0.25 of its own in its log-probabilities. Two runs
+(2026-12-06 10:58 and 10:59, load 1.3 and 2.7): they parted at token 26 (0.017 behind) and at
+token 3 (" is" against " stores", 0.164 behind); 94 and 153 drafts verified, 67 and 77 accepted.
+Two runs of the same request differ at near ties without any draft here, as on Flash-Next.
 
 ## Speed by placement (2026-12-06 10:2x, `quiet.sh exclusive`)
 
@@ -110,8 +132,9 @@ tokens, greedy. VRAM as `nvidia-smi` shows it with the model loaded; RAM the pro
 Ready is from the start of the process: the weights, the tiers filled from the usage profile,
 the price of a step. On a story the block's drafts pay little on two cards, and on one card the
 block's 256 experts take slots the model's experts had (2520 instead of 3280), and the decode
-is 28 % slower: a drafter by default for such a file is not a pure improvement, and the
-default stays as it was (none for a file, `mtp` for a model by name). On short answers and
+is 28 % slower: a drafter by default for such a file is not a pure improvement, so the 35B
+drafts by default neither as a file nor as a model by name (`Named::mtp_by_default` false;
+`ares setup` writes `drafters = none`), until a measurement at load decides. On short answers and
 thinking the block drafted well: 107 to 129 tokens/s on two cards (`think-mtp`, load 1.5 to
 3.2; 41 to 63 of 55 to 77 drafts right per answer), against a decode without drafts of 45 to
 54 tokens/s at the first start of the model, whose tiers had only the warm-up text's experts.

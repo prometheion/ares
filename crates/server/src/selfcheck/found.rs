@@ -90,13 +90,15 @@ impl Role {
         }
     }
 
-    /// The role of a model file, from its metadata.
+    /// The role of a model file, from its metadata. The two `qwen4exp` models are told apart by
+    /// their layers, and by their width where the file gives one: the MTP drafters Ares writes
+    /// (`ares_model::drafters`) give none.
     fn of(architecture: &str, blocks: Option<u64>, width: Option<u64>) -> Option<Role> {
         match (architecture, blocks, width) {
             ("qwen35", Some(24), Some(1024)) => Some(Role::Small),
             ("qwen35", Some(64), Some(5120)) => Some(Role::Dense),
-            ("qwen4exp", Some(48), Some(2560)) => Some(Role::FlashNext),
-            ("qwen4exp", Some(40), Some(2048)) => Some(Role::Qwen4),
+            ("qwen4exp", Some(48), None | Some(2560)) => Some(Role::FlashNext),
+            ("qwen4exp", Some(40), None | Some(2048)) => Some(Role::Qwen4),
             ("qwen4exp-mtp", ..) => Some(Role::FlashNextDrafter),
             _ => None,
         }
@@ -356,8 +358,9 @@ mod tests {
             .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
             .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
-        // Flash-Next, and its MTP block alone under the model's architecture (as unsloth ships it
-        // and as Ares writes its drafters), and as Strata packs it.
+        // Flash-Next, and its MTP block alone under the model's architecture: as unsloth ships it
+        // (with the model's width), as Ares writes its drafters (the metadata `Full::mtp` writes:
+        // no width), and as Strata packs it.
         Builder::new()
             .str("general.architecture", "qwen4exp")
             .u32("qwen4exp.block_count", 48)
@@ -370,6 +373,13 @@ mod tests {
             .str("general.architecture", "qwen4exp")
             .u32("qwen4exp.block_count", 49)
             .u32("qwen4exp.embedding_length", 2560)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor_f32("blk.48.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"))
+            .unwrap();
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 49)
             .u32("qwen4exp.nextn_predict_layers", 1)
             .tensor_f32("blk.48.nextn.eh_proj.weight", &[4], &[0.0; 4])
             .write(dir.join("drafters/0123-mtp-unsloth-q4.gguf"))
@@ -390,6 +400,14 @@ mod tests {
         };
         qwen4("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", true);
         qwen4("mtp-Qwen4-35B-A3B-Q8_0.gguf", false);
+        // A drafter Ares wrote of it: no width either.
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 41)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor_f32("blk.40.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("drafters/4567-mtp-4567-q4.gguf"))
+            .unwrap();
         Builder::new()
             .str("general.architecture", "qwen4exp-mtp")
             .tensor_f32("mtp.fc_embedding.weight", &[4], &[0.0; 4])
@@ -416,9 +434,13 @@ mod tests {
         assert_eq!(names(Role::Qwen4), ["Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"]);
         let mut drafters = names(Role::FlashNextDrafter);
         drafters.sort();
-        assert_eq!(drafters, ["0123-mtp-unsloth-q4.gguf", "packed.gguf"]);
-        // The block of Qwen4 35B-A3B alone is passed over with the broken files.
-        assert_eq!(found.passed_over.len(), 4, "{:?}", found.passed_over);
+        assert_eq!(
+            drafters,
+            ["0123-mtp-unsloth-q4.gguf", "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", "packed.gguf"]
+        );
+        // The block of Qwen4 35B-A3B alone (its own file and the one Ares wrote) is passed over
+        // with the broken files.
+        assert_eq!(found.passed_over.len(), 5, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
     }
 

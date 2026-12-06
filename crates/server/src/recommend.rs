@@ -31,8 +31,8 @@ use crate::plan::{Backend, LoadOptions, SplitKind};
 const RUNGS: &[(f64, u32)] =
     &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536), (0.0, 32_768), (0.0, 8192)];
 
-/// The most bits a weight of a model that is recommended: decoding slows with the bytes (of a
-/// mixture, with those of the experts it reads), and more bits than this are hardly better.
+/// The most bits a weight of a dense model that is recommended: decoding slows with the bytes, and
+/// more bits than this are hardly better.
 const MOST_BITS: f64 = 6.5;
 
 /// The share of a mixture's experts that VRAM and RAM hold together.
@@ -212,7 +212,7 @@ pub(crate) fn view(
         Gguf::hollow(&header, bytes).map_err(|e| e.to_string())
     };
     let said = |e: LoadError| e.to_string();
-    let drafts = options.drafters.as_ref().is_none_or(|list| !list.is_empty());
+    let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
     if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(drafts)?;
@@ -231,10 +231,7 @@ pub(crate) fn view(
         let drafter = if drafts { block + outlook::drafter_rows(&gguf) } else { 0 };
         let found = outlook::experts(&gguf, options, &machine.devices, machine.peers, drafter);
         Ok(match found {
-            Ok(found) => View {
-                bits: Some(bits(named, quant)),
-                ..expert_view(quant, &found, options, machine)
-            },
+            Ok(found) => expert_view(quant, &found, options, machine),
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
             Err(error) => {
                 let why = error.to_string();
@@ -450,15 +447,10 @@ fn choose_experts(views: &[View], machine: &Machine) -> (Option<usize>, String) 
     let least = if slow { 1.0 } else { HELD };
     let held = |view: &View| view.vram_share.unwrap_or(0.0) + view.ram_share.unwrap_or(0.0);
     // A byte short of everything is everything.
-    let meets = |view: &View| {
-        dynamic(view)
-            && view.fits
-            && held(view) >= least - 1e-6
-            && view.bits.is_none_or(|bits| bits <= MOST_BITS)
-    };
+    let meets = |view: &View| dynamic(view) && view.fits && held(view) >= least - 1e-6;
     if let Some(at) = views.iter().rposition(meets) {
         let why = format!(
-            "{}: the largest of which VRAM and RAM hold {}, in at most {MOST_BITS} bits a weight",
+            "{}: the largest of which VRAM and RAM hold {}",
             views[at].text,
             if slow { "everything, as the drive is slow" } else { "nine tenths" }
         );
@@ -558,12 +550,12 @@ mod tests {
         assert!(chosen.text.starts_with("experts: VRAM "), "{}", chosen.text);
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
 
-        // Qwen4 35B-A3B: VRAM and RAM hold every quant up to UD-Q8_K_XL; the largest in at
-        // most 6.5 bits a weight.
+        // Qwen4 35B-A3B: VRAM and RAM hold every quant up to UD-Q8_K_XL, as a mixture's rule
+        // counts them (no cap on its bits a weight).
         let qwen4 = of(QWEN4, &machine);
-        assert_eq!(qwen4.quant, Some("UD-Q5_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
-        assert!(view(&qwen4, "UD-Q6_K").bits.is_some_and(|bits| bits > MOST_BITS));
+        assert!(view(&qwen4, "UD-Q8_K_XL").bits.is_none());
         assert!(view(&qwen4, "UD-IQ2_XXS").text.starts_with("experts: VRAM 100 %, RAM 0 %"));
     }
 

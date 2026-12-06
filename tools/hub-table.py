@@ -32,6 +32,8 @@ MODELS = [
         "prefix": "Qwen3.8-27B-",
         "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE"),
         "mtp": "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+        # Whether a load by name drafts with the block when --drafters is not given.
+        "mtp_by_default": True,
         "dflash": (
             "incoai/Qwen3.8-27B-DFlash2-GGUF",
             "144eb06583b4fb0b6e54bc814b16a206a240f4d2",
@@ -49,6 +51,7 @@ MODELS = [
         "prefix": "Qwen3.8-Flash-Next-",
         "licence": ("Qwen Community 1.0", "https://huggingface.co/Qwen/Qwen3.8-Flash-Next"),
         "mtp": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "mtp_by_default": True,
         "dflash": (
             "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
             "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
@@ -66,6 +69,9 @@ MODELS = [
         "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE"),
         # Every quant carries the block too (blk.40.*); this is the block alone, in Q8_0.
         "mtp": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        # Measured slower with the block than without on one 12 GiB card (its experts take
+        # slots): docs/dev/experiments/qwen4-35b.md.
+        "mtp_by_default": False,
         # No DFlash drafter of the model's makers or of incoai's on Hugging Face yet.
         "dflash": None,
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
@@ -328,6 +334,7 @@ def model(entry, keep, written):
                f"                revision: \"{revision}\",\n            }},")
     out.append("            file: " + rust_file(12, entry["mtp"], *listed[entry["mtp"]]).lstrip()
                + ",\n        },")
+    out.append(f"        mtp_by_default: {str(entry['mtp_by_default']).lower()},")
     if entry["dflash"] is None:
         out.append("        dflash: None,")
     else:

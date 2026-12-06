@@ -128,8 +128,23 @@ fn qwen4_35b_answers_in_every_placement() {
     }
 }
 
+/// How far below the most likely token, in the log-probabilities of the reply without drafts, the
+/// token of the reply with drafts may be where the two part: a near tie that the rounding of other
+/// steps flips (`NEAR_TIE_NATS` of `qwen4exp_runtime`). With the CPU serving misses two runs
+/// differ at near ties without any draft, so the replies are compared up to where they part.
+const NEAR_TIE_NATS: f64 = 0.25;
+
+/// The token ids of a reply that reported its probabilities, with them.
+fn tokens(reply: &Reply) -> Vec<serde_json::Value> {
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let tokens = reply.json()["choices"][0]["logprobs"]["content"].as_array().cloned();
+    tokens.expect("the reply reports its tokens")
+}
+
 /// The MTP block the file carries (`--drafters mtp`): the plan names it, drafts are verified
-/// and some accepted, and the answer is the one without drafts.
+/// and some accepted, and the greedy reply with drafts is the one without, token for token, up to
+/// where a near tie parts them: there the reply without drafts has the token of the reply with
+/// drafts at most [`NEAR_TIE_NATS`] below its own.
 #[test]
 fn qwen4_35b_drafts_with_the_block_its_file_carries() {
     let Some(model) = model() else { return };
@@ -150,12 +165,19 @@ fn qwen4_35b_drafts_with_the_block_its_file_carries() {
     assert!(log.contains("the model's MTP block"), "the plan names it: {log}");
     let client: &Client = &server;
     let ask = |question: &str, draft: bool| {
-        let body =
-            client.chat(question, json!({"max_tokens": 80, "temperature": 0, "draft": draft}));
+        let body = client.chat(
+            question,
+            json!({"max_tokens": 80, "temperature": 0, "draft": draft, "logprobs": true,
+                   "top_logprobs": 8}),
+        );
         client.post("/v1/chat/completions", &body)
     };
-    let drafted = answer(&ask(HASH_TABLE, true));
+    let reply = ask(HASH_TABLE, true);
+    let drafted = answer(&reply);
+    let drafted_tokens = tokens(&reply);
     eprintln!("RES drafts: {drafted:?}");
+    // A reply that reports its probabilities is drafted for all the same.
+    assert!(client.metric("drafts_proposed_total") > 0, "the reply with drafts had none");
     assert!(drafted.starts_with(HASH_TABLE_START), "{drafted:?}");
     let text = answer(&ask(GERMAN, true));
     assert!(mentions(&text, GERMAN_WORDS), "{text:?}");
@@ -163,8 +185,38 @@ fn qwen4_35b_drafts_with_the_block_its_file_carries() {
         (client.metric("drafts_proposed_total"), client.metric("drafts_accepted_total"));
     eprintln!("RES drafts: {proposed} verified, {accepted} accepted");
     assert!(proposed > 0 && accepted > 0 && accepted <= proposed, "{proposed}, {accepted}");
-    let plain = answer(&ask(HASH_TABLE, false));
+    let reply = ask(HASH_TABLE, false);
+    let plain = answer(&reply);
+    let plain_tokens = tokens(&reply);
     assert_eq!(client.metric("drafts_proposed_total"), proposed, "a request without drafts");
-    assert!(plain.starts_with(HASH_TABLE_START), "without drafts: {plain:?}");
+    eprintln!("RES without drafts: {plain:?}");
+    let id = |token: &serde_json::Value| token["id"].as_u64().expect("a token id");
+    let parted = drafted_tokens.iter().zip(&plain_tokens).position(|(a, b)| id(a) != id(b));
+    match parted {
+        None => {
+            assert_eq!(drafted_tokens.len(), plain_tokens.len(), "drafts changed the length");
+            assert_eq!(drafted, plain);
+            eprintln!("RES with and without drafts: the same {} tokens", plain_tokens.len());
+        }
+        Some(at) => {
+            let (token, there) = (id(&drafted_tokens[at]), &plain_tokens[at]);
+            let best = there["logprob"].as_f64().expect("a log-probability");
+            let alternatives = there["top_logprobs"].as_array().expect("the alternatives");
+            let its =
+                alternatives.iter().find(|a| id(a) == token).and_then(|a| a["logprob"].as_f64());
+            let behind = its.map_or(f64::INFINITY, |its| best - its);
+            eprintln!(
+                "RES with drafts the reply parts at token {at} of {}: {token} and not {}, {behind:.3} \
+                 below it without drafts",
+                plain_tokens.len(),
+                id(there)
+            );
+            assert!(
+                behind <= NEAR_TIE_NATS,
+                "drafts changed the reply at token {at}: {token}, {behind:.3} below the token \
+                 without drafts ({drafted:?} against {plain:?})"
+            );
+        }
+    }
     server.stop();
 }

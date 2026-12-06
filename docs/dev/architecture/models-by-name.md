@@ -148,7 +148,9 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp`.
+`mtp` where the table says so (`Named::mtp_by_default`), else none: Qwen4 35B-A3B's block was
+measured slower than none on one 12 GiB card, so it drafts only with `--drafters mtp`, and `ares setup`
+writes the preset's `drafters` by the same field.
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

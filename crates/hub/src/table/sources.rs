@@ -295,6 +295,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
             },
         },
+        mtp_by_default: true,
         dflash: Some(Single {
             source: Source {
                 repository: "incoai/Qwen3.8-27B-DFlash2-GGUF",
@@ -703,6 +704,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
             },
         },
+        mtp_by_default: true,
         dflash: Some(Single {
             source: Source {
                 repository: "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
@@ -1106,6 +1108,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",
             },
         },
+        mtp_by_default: false,
         dflash: None,
         family: &[
             Norm {

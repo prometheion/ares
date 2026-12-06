@@ -398,8 +398,8 @@ pub const OPTIONS: &[Opt] = &[
          --models-dir. The n-gram drafter takes part with them and never alone; with none the \
          server does not speculate. The length of a draft and whose it is are chosen for every \
          step from the price of a step and the acceptance measured [default: for a model by \
-         name mtp; for a file of the 27B mtp if it has an MTP block; for a file of \
-         Qwen3.8-Flash-Next or Qwen4-35B-A3B none]",
+         name mtp, but none for qwen4-35b-a3b; for a file of the 27B mtp if it has an MTP \
+         block; for a file of Qwen3.8-Flash-Next or Qwen4-35B-A3B none]",
     )
     .heading("Drafts and steps."),
     Opt::model(

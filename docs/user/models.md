@@ -36,9 +36,9 @@ options given (`--devices`, `--split`, `--context`, `--parallel`, `--kv`, `--ram
 - **Flash-Next and Qwen4 35B-A3B:** the largest quant of whose experts VRAM and RAM hold at least
   90 %, since the hot experts are there and the rest is seldom picked; all of them on a drive that
   turns. RAM counts with three quarters of the machine's, or `--ram` if that is less. If none is held,
-  the smallest, and it says how much stays on the drive. As for the 27B, nothing above 6.5 bits a
-  weight (the 35B's `UD-Q6_K` and up): VRAM and RAM of two 12 GiB cards and 31 GiB hold even
-  `UD-Q8_K_XL` of the 35B, and its decoding would slow with the bytes.
+  the smallest, and it says how much stays on the drive. There is no cap on the bits a weight of a
+  mixture yet: VRAM and RAM of two 12 GiB cards and 31 GiB hold even `UD-Q8_K_XL` of the 35B,
+  which is what is recommended there, though its decoding slows with the bytes.
 
 `UD-IQ1_S` of Flash-Next is not one Ares loads (the gates and ups of its experts are of two types); it is
 refused by name before anything is fetched.
@@ -99,7 +99,7 @@ the text without.
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
-| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default on the 27B when the file has one, and for both models by name; refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
+| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default on the 27B when the file has one, and for the 27B and Flash-Next by name (not for Qwen4 35B-A3B: on one 12 GiB card its block decoded slower than none); refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
 | `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts stay in VRAM: 2.49 GiB for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf` |

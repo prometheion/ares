@@ -3723,30 +3723,36 @@ fn qwen4_prompts(gguf: &Gguf) -> Vec<Vec<u32>> {
 
 /// How far below the reference's most likely token, in its logits (natural log-probability),
 /// a token of a greedy answer of the real Qwen4-35B-A3B on the devices may be, read along the
-/// answer. Measured 2026-12-06 (RTX 4070 and RTX 3060, UD-Q4_K_XL, three answers of 32 tokens in
-/// six placements and ways to serve a miss): 36 of 576 tokens were not the reference's most
-/// likely, the furthest 2.39 below it (the first token of an answer, with the CPU's share on two
-/// devices by layers), most of them 0.2 to 1.1 below. The device's layers are each as close to
-/// the reference as Flash-Next's (`every_layer_of_a_real_model_against_the_reference` in
-/// `qwen4exp_device`), but over the 40 layers the differences grow four times as far as over
-/// Flash-Next's 48: the residual after the last layer of a prompt read in steps of eight rows is
-/// 21 % off the reference's (Flash-Next 6.5 %), and half of the rows of a layer pick other
-/// experts somewhere.
-const QWEN4_BEHIND: f32 = 3.5;
+/// answer. **A measured bound, not a near tie**: the device's answers to this model are not the
+/// reference's up to near ties (`LOGIT_ERROR`), and which of the two the model's BF16 weights
+/// side with is open (`docs/dev/experiments/qwen4-35b.md`). The bound holds the drift where it
+/// was measured, with a little room, so that a change that moves it further fails. Measured
+/// 2026-12-06 in two runs (RTX 4070 and RTX 3060, UD-Q4_K_XL, three answers of 32 tokens in six
+/// placements and ways to serve a miss): 36 and 37 of 576 tokens were not the reference's most
+/// likely, the furthest 2.39 and 2.46 below it (the German answer, with the CPU's share on two
+/// devices by layers), most of them 0.2 to 1.1 below. Which tokens part varies from run to run
+/// where the CPU computes a share. The device's layers are each as close to the reference as Flash-Next's
+/// (`every_layer_of_a_real_model_against_the_reference` in `qwen4exp_device`), but over the 40
+/// layers the differences grow four times as far as over Flash-Next's 48: the residual after the
+/// last layer of a prompt read in steps of eight rows is 21 % off the reference's (Flash-Next
+/// 6.5 %), and half of the rows of a layer pick other experts somewhere.
+const QWEN4_BEHIND: f32 = 3.0;
 
 /// The share of the tokens of those answers that may be other than the reference's most likely
-/// (6.3 % measured).
-const QWEN4_OTHER: f64 = 0.15;
+/// (6.3 % and 6.4 % measured, 7 of 96 in the placements with the most).
+const QWEN4_OTHER: f64 = 0.08;
 
 /// Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`, the first part of its file) through the runtime, in
 /// every placement, with every expert that has no slot uploaded and with the CPU computing its
-/// share: the greedy answers to the questions of the server's tests are the CPU reference's up
-/// to near ties, read along the answer: every token close to the reference's most likely one
-/// ([`QWEN4_BEHIND`]), and most of them that token ([`QWEN4_OTHER`]). Only some of its experts
-/// have a slot: the rest come from the file as the steps pick them. Each layer against the
-/// reference: `qwen4exp_device`, `every_layer_of_a_real_model_against_the_reference`.
+/// share: the greedy answers to the questions of the server's tests stay within the drift from
+/// the CPU reference measured when the model came (not within near ties of it), read along the
+/// answer: every token at most [`QWEN4_BEHIND`] below the reference's most likely one, and at
+/// most [`QWEN4_OTHER`] of them other than it. Only some of its experts have a slot: the rest
+/// come from the file as the steps pick them. Each layer against the reference:
+/// `qwen4exp_device`, `every_layer_of_a_real_model_against_the_reference`; answers judged by
+/// near ties: `qwen4exp_35b`, `answers_of_an_engine_are_the_references_up_to_near_ties`.
 #[test]
-fn qwen4_35b_answers_as_the_reference_in_every_placement() {
+fn qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_placement() {
     if !enabled() {
         return;
     }

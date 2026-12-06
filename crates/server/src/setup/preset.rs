@@ -28,8 +28,9 @@ pub(super) fn text(
         text += &format!("ram = {ram}\n");
     }
     text += &format!(
-        "\n[{name}]\nmodel = {name}\nquant = {}\ndrafters = mtp\nload-on-startup = true\n",
+        "\n[{name}]\nmodel = {name}\nquant = {}\ndrafters = {}\nload-on-startup = true\n",
         quant.name,
+        drafters(named),
         name = named.name
     );
     for flag in IN_SECTION {
@@ -38,6 +39,12 @@ pub(super) fn text(
         }
     }
     text
+}
+
+/// The drafters of the preset: the MTP block where a load by name drafts with it by default
+/// (`Named::mtp_by_default`), else none.
+pub(super) fn drafters(named: &Named) -> &'static str {
+    if named.mtp_by_default { "mtp" } else { "none" }
 }
 
 /// `ares.ini` in `dir`, or the first of `ares-2.ini`, `ares-3.ini`, ... that is not there.

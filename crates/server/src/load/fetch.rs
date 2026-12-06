@@ -255,6 +255,7 @@ mod tests {
             source: SOURCE,
             quants: quants.leak(),
             mtp: drafter(),
+            mtp_by_default: true,
             dflash: Some(drafter()),
             family: real.family,
             shape: real.shape,

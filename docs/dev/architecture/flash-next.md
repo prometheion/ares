@@ -573,9 +573,10 @@ What its files differ in, read since 2026-12-04:
 - **The MTP block in every quant**, as layer 40 (`nextn_predict_layers` 1, `block_count` 41,
   the per-layer arrays one entry longer). The configuration keeps the model's 40 layers
   (`Config::n_nextn`), and `MtpForm::Named { in_model }` reads the block from the model file;
-  unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. A file of the 35B drafts with it
-  only when asked (`--drafters mtp`) or as a model by name: on one 12 GiB card the block's
-  experts take slots from the model's, and the decode was slower with it
+  unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it
+  only when asked (`--drafters mtp`), as a file and as a model by name
+  (`Named::mtp_by_default` false, and `ares setup` writes `drafters = none`): on one 12 GiB
+  card the block's experts take slots from the model's, and the decode was slower with it
   ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on

@@ -56,11 +56,12 @@ pub fn run(
     let named = offer.named;
     // As the preset will say it.
     let dir = survey.dir.display().to_string();
+    let drafters = preset::drafters(named);
     for (flag, value) in [
         ("--model", named.name),
         ("--quant", quant.name),
         ("--models-dir", &dir),
-        ("--drafters", "mtp"),
+        ("--drafters", drafters),
     ] {
         options::set(&mut model, flag, value).map_err(|_| Ended::Machine)?;
     }
@@ -82,11 +83,16 @@ pub fn run(
         ));
         return Err(Ended::Failed);
     }
-    terminal.write(
+    terminal.write(if named.mtp_by_default {
         "Loading it once to choose the drafter and to see that it runs (the first load of a \
-         drafter measures it: a few minutes) ...\n",
-    );
+         drafter measures it: a few minutes) ...\n"
+    } else {
+        "Loading it once to see that it runs ...\n"
+    });
     match steps.load(&model) {
+        Ok(_) if !named.mtp_by_default => {
+            terminal.write("  no drafter (--drafters mtp drafts with the model's MTP block)\n");
+        }
         Ok(chosen) if chosen.is_empty() => {
             terminal.write("  the drafter: the one kept before\n");
         }

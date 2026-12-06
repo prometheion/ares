@@ -118,7 +118,9 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if options.named.is_some() || (dense && block) => vec![Drafter::Mtp],
+        None if options.named.is_some_and(|named| named.mtp_by_default) || (dense && block) => {
+            vec![Drafter::Mtp]
+        }
         None => Vec::new(),
     };
     let official = |kind: Kind| {

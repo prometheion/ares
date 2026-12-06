@@ -31,6 +31,10 @@ pub struct Named {
     pub quants: &'static [Quant],
     /// The official MTP block, for the files that carry none.
     pub mtp: Single,
+    /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
+    /// `ares setup` writes `drafters = mtp`): not for Qwen4 35B-A3B, whose block was measured
+    /// slower than none on one 12 GiB card (`docs/dev/experiments/qwen4-35b.md`).
+    pub mtp_by_default: bool,
     /// The official DFlash drafter, where there is one.
     pub dflash: Option<Single>,
     /// The norms that tell a file of this model, whatever its quant, from other models' files.
