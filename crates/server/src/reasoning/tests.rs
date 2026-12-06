@@ -540,10 +540,10 @@ fn thinking_off_in_the_request_closes_the_block_and_goes_to_the_template() {
     // The prompt closed the empty block: the reply is the content.
     assert_eq!(sorted(plan, "Hello"), pair("", "Hello"));
 
-    // `reasoning_effort: none` is the same.
+    // `reasoning_effort: none` is the same; no level reaches the template.
     let plan = planned(&[("reasoning_effort", text("none"))], Some(&format)).unwrap();
     assert_eq!(variable(&plan, "enable_thinking"), Some(&Json::Bool(false)));
-    assert_eq!(variable(&plan, "reasoning_effort"), None);
+    assert_eq!(variable(&plan, "reasoning_effort"), Some(&Json::Null));
     assert_eq!(sorted(plan, "Hello"), pair("", "Hello"));
 }
 
@@ -592,10 +592,35 @@ fn off_switches_thinking_off_as_none_does() {
     for off in ["off", "none"] {
         let plan = planned(&[("reasoning_effort", text(off))], Some(&format)).unwrap();
         assert_eq!(variable(&plan, "enable_thinking"), Some(&Json::Bool(false)), "{off}");
-        // Qwen4's template refuses `off` beside `enable_thinking`.
-        assert_eq!(variable(&plan, "reasoning_effort"), None, "{off}");
+        // Qwen4's template refuses `off` beside `enable_thinking`: no level.
+        assert_eq!(variable(&plan, "reasoning_effort"), Some(&Json::Null), "{off}");
         assert_eq!(sorted(plan, "Hello"), pair("", "Hello"), "{off}");
     }
+}
+
+/// A request that turns thinking off takes the level the server was started
+/// with out of its prompt (Qwen4's template refuses `enable_thinking` false
+/// beside any level but `off`); a level the request names itself stays.
+#[test]
+fn a_request_without_thinking_takes_the_level_of_the_start_out_of_its_prompt() {
+    let format = qwen4();
+    let off = Json::Object(object(&[("enable_thinking", Json::Bool(false))]));
+    let plan = planned(&[("chat_template_kwargs", off)], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), Some(&Json::Null));
+    let own = Json::Object(object(&[
+        ("enable_thinking", Json::Bool(false)),
+        ("reasoning_effort", text("off")),
+    ]));
+    let plan = planned(&[("chat_template_kwargs", own)], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), Some(&text("off")));
+    // Thinking on, or a template that reads no effort: nothing is taken out.
+    let on = Json::Object(object(&[("enable_thinking", Json::Bool(true))]));
+    let plan = planned(&[("chat_template_kwargs", on)], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), None);
+    let deaf = ThinkingFormat { effort: false, ..qwen4() };
+    let off = Json::Object(object(&[("enable_thinking", Json::Bool(false))]));
+    let plan = planned(&[("chat_template_kwargs", off)], Some(&deaf)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), None);
 }
 
 #[test]

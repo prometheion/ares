@@ -240,6 +240,7 @@ except `high` and `medium` (Anthropic's and OpenAI's defaults), which then mean 
 template's default (Flash-Next's template knows `low`, `medium` and `xhigh`, its
 default; Qwen4-35B-A3B's knows `low`, `high`, its default, `xhigh` and `off`, so
 `medium` is its `high`); Messages takes `high` always, as the template's default.
+A request that turns thinking off is served without the level of `--reasoning-effort`.
 `"none"` is a 400 when the template cannot switch thinking off. A budget is a bound: when it is
 spent, the budget's message and the end of the thinking are written and the
 answer follows. A budget on a model without thinking is refused.

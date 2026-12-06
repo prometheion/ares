@@ -507,6 +507,26 @@ fn qwen4s_efforts_reach_its_template_as_the_server_plans_them() {
     assert!(effort(Some(&format), "minimal").is_err());
 }
 
+/// Started with a level of effort (`--reasoning-effort high`), Qwen4's template
+/// renders a request that turns thinking off, as the server plans it: the
+/// level is taken out of that prompt, which closes the block.
+#[test]
+fn qwen4_renders_a_request_without_thinking_beside_the_level_of_the_start() {
+    let Some(rig) = qwen4() else { return };
+    let mut start = rig.options(true);
+    start.variables.push(("reasoning_effort".into(), ares_api::Json::String("high".into())));
+    let request = [
+        ("enable_thinking".to_owned(), ares_api::Json::Bool(false)),
+        ("reasoning_effort".to_owned(), ares_api::Json::Null),
+    ];
+    let options = ares_model::chat::with_variables(&start, &request);
+    let text = rig.tokenizer.render_chat(&rig.question(), &[], &options).unwrap();
+    assert!(text.contains("Reasoning effort is set to off.") && text.ends_with("<think></think>"));
+    // Without the server's null the template raises, as a request without it did.
+    let options = ares_model::chat::with_variables(&start, &request[..1]);
+    assert!(rig.tokenizer.render_chat(&rig.question(), &[], &options).is_err());
+}
+
 #[test]
 fn qwen4s_replies_are_repeated_by_the_next_prompt() {
     let Some(rig) = qwen4() else { return };

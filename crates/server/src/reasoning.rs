@@ -387,6 +387,9 @@ fn plan(
         }
     }
     let mut variables = asked.variables.clone();
+    // Whether the request names a level of effort of its own, as a field or as
+    // a variable of the template.
+    let mut names_effort = variables.iter().any(|(name, _)| name == "reasoning_effort");
     let mut set = |name: &str, value: Json| {
         variables.retain(|(known, _)| known != name);
         variables.push((name.to_owned(), value));
@@ -407,11 +410,23 @@ fn plan(
         {
             Effort::Off => asks_thinking = Some(false),
             Effort::TemplateDefault => {}
-            Effort::Level(level) => set("reasoning_effort", Json::String(level.to_owned())),
+            Effort::Level(level) => {
+                names_effort = true;
+                set("reasoning_effort", Json::String(level.to_owned()));
+            }
         }
     }
     if let Some(on) = asks_thinking {
         set("enable_thinking", Json::Bool(on));
+        // A reply without thinking has no level of effort: the level the
+        // server was started with (`--reasoning-effort`) is for replies that
+        // think, and Qwen4's template refuses any level but `off` beside
+        // `enable_thinking` false. Null takes the start's level out of this
+        // prompt; a level the request names itself stays (and a template that
+        // refuses the pair says so).
+        if !on && thinking.is_some_and(|format| format.effort) && !names_effort {
+            set("reasoning_effort", Json::Null);
+        }
     }
 
     let format = asked.format.unwrap_or(default);
