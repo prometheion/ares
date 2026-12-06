@@ -240,6 +240,17 @@ impl Asked {
                 "--expert-prune does nothing for this model: it has no mixture of experts",
             ));
         }
+        // Where K and V lie is the attention kind's, read from the metadata as for every
+        // pipeline (`plan::AttentionKind`): this one reads every cell and keeps all of them in
+        // VRAM. An indexed attention would take its K and V in RAM by the shared plan
+        // (`plan::KvRam::new` with no tier), which this pipeline has no far pools for.
+        if plan::AttentionKind::of(gguf).kv_in_ram() {
+            return Err(refuse(
+                "this model's attention names an indexer (attention.indexer.top_k), whose K and V \
+                 lie in RAM; the dense pipeline of this build keeps K and V in VRAM and has no \
+                 indexer",
+            ));
+        }
         let kv = options.kv.unwrap_or(Options::default().kv);
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel == 0 {

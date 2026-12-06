@@ -68,8 +68,8 @@ use meeting::Meeting;
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts, page_parts_for, place,
-    place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
+    TierWant, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts, page_parts_for,
+    place, place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
 };
 use plan::{place_in, widest_rows};
 

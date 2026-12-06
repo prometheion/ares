@@ -30,7 +30,7 @@ use ares_model::qwen4exp::device::{
     DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
     Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
     page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows,
-    step_rows_for,
+    step_rows_for, tier_want,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -650,7 +650,17 @@ impl Planning<'_> {
         };
         let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
         let context = self.options.context.unwrap_or(model_context);
-        let ram = kv_ram(self.options, &placement, (&slots, &parts), context, far_page, parallel);
+        let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
+        let ram = kv_ram(
+            self.options,
+            &gguf,
+            mtp,
+            &placement,
+            (&slots, &parts),
+            context,
+            far_page,
+            parallel,
+        )?;
         let asked = self.options.context;
         let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
         let fit = plan::key_pages(&slots, &floors, &parts, share);
@@ -846,42 +856,41 @@ impl Planning<'_> {
 }
 
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
-/// ([`plan::KvRam`]): `--ram`, or without it what the machine has available less its headroom,
-/// less what the engine needs to run ([`plan::RUN_RAM`] and one checkpoint of recurrent state,
-/// the prompt cache's floor). The tier of experts can use the experts without a slot in VRAM:
-/// what `placement` owns less the `slots` each device has for slots and keys, the indexer's keys
-/// of `context` tokens (`parts`) taken out. `per_page` is what a page's K and V take in RAM.
+/// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
+/// ([`super::ram::lockable`]) beside one checkpoint of recurrent state, and the tier of experts
+/// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `slots[d]`
+/// for slots and keys, of which the indexer's keys of `context` tokens and the K and V of the
+/// near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
+/// `per_page` is what a page's K and V take in RAM.
+#[allow(clippy::too_many_arguments)]
 fn kv_ram(
     options: &LoadOptions,
+    gguf: &Gguf,
+    mtp: Option<&Gguf>,
     placement: &Placement,
     (slots, parts): (&[u64], &[(u64, u64)]),
     context: u32,
     per_page: u64,
     parallel: u32,
-) -> plan::KvRam {
-    let (ram, named) = match options.ram {
-        Some(ram) => (ram, true),
-        None => {
-            let machine = super::ram::machine();
-            let available = machine.available().or_else(ares_runtime::Meminfo::total).unwrap_or(0);
-            (available.saturating_sub(machine.headroom()), false)
-        }
-    };
-    let pages = u64::from(plan::pool_pages(context, parallel));
-    let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
-    let vram: u64 = slots
+) -> Result<plan::KvRam, LoadError> {
+    let pages = plan::pool_pages(context, parallel);
+    let near = u64::from(plan::NEAR_PAGES.min(pages));
+    let room: Vec<u64> = slots
         .iter()
         .zip(parts)
-        .map(|(room, (_, keys))| room.saturating_sub(keys.saturating_mul(pages)))
-        .sum();
+        .map(|(room, (kv, keys))| {
+            room.saturating_sub(keys.saturating_mul(u64::from(pages)) + kv.saturating_mul(near))
+        })
+        .collect();
+    let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
-    plan::KvRam {
-        free: ram.saturating_sub(plan::RUN_RAM + checkpoint),
-        named,
-        tier: experts.saturating_sub(vram),
+    Ok(plan::KvRam::new(
+        super::ram::lockable(options.ram),
+        checkpoint,
+        (tier.want, tier.floor),
         per_page,
-    }
+    ))
 }
 
 /// What a load of a model would come to on devices that are not open.
@@ -963,8 +972,11 @@ pub(super) fn outlook(
     let ram = options.ram.map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
         let context = options.context.unwrap_or(model_context);
-        kv_ram(options, &placement, (&slots, &parts), context, per_page, parallel)
+        // The drafters' files are not open here: the MTP block's experts count in
+        // `drafter_bytes` alone.
+        kv_ram(options, gguf, None, &placement, (&slots, &parts), context, per_page, parallel)
     });
+    let ram = ram.transpose()?;
     let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
     let all = plan::pool_pages(context.context(), parallel);
     if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {

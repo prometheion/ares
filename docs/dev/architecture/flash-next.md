@@ -300,8 +300,10 @@ cells, `<architecture>.attention.indexer.top_k`, makes it indexed), and not of
 the pipeline: a dense model with indexed attention (Qwen4-27B) takes the same
 plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
-available less its headroom, less `plan::RUN_RAM` and one checkpoint) than the
-tier of experts leaves (the experts without a VRAM slot), and at least half of
+available less its headroom, less `plan::RUN_RAM` and one checkpoint; `plan::KvRam::new`)
+than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
+the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
+the devices' room holds), and at least half of
 it (`plan::KV_RAM_SHARE`): of the 35B's own 1 048 576 tokens, the RTX 4070 at
 `--ram 8G` holds 385 024 (3.90 GiB of K and V in half of the 7.81 GiB the engine
 may lock), at `--ram 4G` 187 392 (2026-12-06). A dense model has
@@ -309,7 +311,13 @@ no tier and gives K and V all of it. The plan says which bound held
 (`plan::Bound`, the `context:` line of the log). A named context whose K and V
 take more than that share loads with a warning that says what is left for the
 tier and the prompt cache (`plan::KvRam::verdict`); one whose K and V the free
-RAM cannot hold at all is refused (they are required memory). What a dense
+RAM cannot hold beside the tier's floor (its staging slots and two slots of every layer, which
+it never gives up) is refused (they are required memory, and a request that reached them would
+end with a 507). The numbers above were measured before the plan took the store's want (it
+took the experts without a VRAM slot, 2.5 GiB less on the 35B at `--ram 15G`); with it the
+default context at `--ram 8G` and `4G` stays half of the free RAM, as the tier wants more. The
+dense loader (`load/qwen35.rs`) reads the attention kind too and refuses an indexed one: its
+pipeline has no far pools yet. What a dense
 pipeline needs to use it: the attention kind of its file, the K and V of a far
 page over its devices (`per_page`), the pages whose keys fit in VRAM, and its
 pools opened with `near_pages` (`ares_model::blocks::far`).

@@ -422,18 +422,43 @@ pub struct KvRam {
     pub free: u64,
     /// Whether `free` follows `--ram` (else the machine), for the log.
     pub named: bool,
-    /// What the tier of experts can use: the experts without a slot in VRAM; 0 for a dense model.
+    /// What the tier of experts can use, as the store books its want; 0 for a dense model.
     pub tier: u64,
+    /// What the tier of experts keeps however short the RAM is (its staging slots and the
+    /// fewest slots of its layers): the K and V of running sequences cannot take it.
+    pub tier_floor: u64,
     /// The K and V of one page in RAM, over all devices.
     pub per_page: u64,
 }
 
 impl KvRam {
+    /// The RAM for K and V of a model whose K and V lie in RAM, for every pipeline: `ram` is what
+    /// the engine may lock and whether `--ram` named it (else what the machine has available,
+    /// less its headroom), less what the engine needs to run ([`RUN_RAM`] and one `checkpoint`
+    /// of recurrent state, the prompt cache's floor); `tier` and `tier_floor` what the tier of
+    /// experts wants and keeps (0 for a dense model); `per_page` what a page's K and V take in
+    /// RAM over all devices.
+    pub fn new(
+        (ram, named): (u64, bool),
+        checkpoint: u64,
+        (tier, tier_floor): (u64, u64),
+        per_page: u64,
+    ) -> Self {
+        Self {
+            free: ram.saturating_sub(RUN_RAM + checkpoint),
+            named,
+            tier,
+            tier_floor: tier_floor.min(tier),
+            per_page,
+        }
+    }
+
     /// The RAM the K and V of the context get when the operator names no context: what the tier
     /// of experts leaves, and at least a [`KV_RAM_SHARE`]th of the free RAM where the tier wants
-    /// more.
+    /// more, never the tier's floor.
     pub fn share(&self) -> u64 {
-        self.free.saturating_sub(self.tier).max(self.free / KV_RAM_SHARE).min(self.free)
+        let most = self.free.saturating_sub(self.tier_floor);
+        self.free.saturating_sub(self.tier).max(self.free / KV_RAM_SHARE).min(most)
     }
 
     /// What the K and V of a pool of `pages` take in RAM at most.
@@ -452,12 +477,13 @@ impl KvRam {
     }
 
     /// What a pool of `pages` leaves the tier of experts and the prompt cache once its K and V
-    /// are all in use, and what it costs them: `None` when its K and V do not fit at all (they
-    /// are required memory), else whether the pool is within [`KvRam::share`] and a line for the
-    /// log that says what it costs.
+    /// are all in use, and what it costs them: `None` when its K and V do not fit at all beside
+    /// the tier's floor (they are required memory, and the tier keeps its floor: a request that
+    /// reached them would end with a 507), else whether the pool is within [`KvRam::share`] and
+    /// a line for the log that says what it costs.
     pub fn verdict(&self, pages: u32) -> Option<RamVerdict> {
         let bytes = self.bytes(pages);
-        let left = self.free.checked_sub(bytes)?;
+        let left = self.free.checked_sub(bytes).filter(|left| *left >= self.tier_floor)?;
         let within = bytes <= self.share();
         let tier = match self.tier {
             0 => String::new(),
@@ -586,10 +612,15 @@ impl ContextPlan {
         Some(ram.verdict(pages).ok_or_else(|| {
             format!(
                 "the K and V of {} tokens take up to {} of RAM, and the engine may lock {} beside \
-                 what it needs to run{}",
+                 what it needs to run{}{}",
                 self.held,
                 Bytes(ram.bytes(pages)),
                 Bytes(ram.free),
+                match ram.tier_floor {
+                    0 => String::new(),
+                    floor =>
+                        format!(", of which the tier of experts keeps {} whatever", Bytes(floor)),
+                },
                 if ram.named {
                     ""
                 } else {
@@ -917,7 +948,7 @@ mod tests {
         // Flash-Next's pages: 1.67 MB of K and V and 0.19 MB of keys.
         let parts = [(1_671_168, 196_608)];
         // RAM enough for the K and V of any context here.
-        let plenty = Some(KvRam { free: 64 * gib, named: true, tier: 0, per_page: parts[0].0 });
+        let plenty = Some(KvRam::new((64 * gib + RUN_RAM, true), 0, (0, 0), parts[0].0));
         // A card with 10 GiB for slots and a floor of 1 GiB holds the keys of
         // the model's own context in half of the 9 GiB above the floor, and of
         // twice as many pages for a context that was named.
@@ -976,7 +1007,7 @@ mod tests {
         // for a context of 262144 tokens (a model whose own is that); its experts without a VRAM
         // slot take 12 GiB.
         let per_page = 1_392_640;
-        let ram = |free, tier| Some(KvRam { free, named: true, tier, per_page });
+        let ram = |free, tier| Some(KvRam { free, named: true, tier, tier_floor: 0, per_page });
         let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
         // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
         // 3.9 GiB, which holds the model's own context.
@@ -1015,6 +1046,19 @@ mod tests {
         let too_much = ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, ram(gib, 0));
         let refused = too_much.ram_verdict(1).unwrap().unwrap_err();
         assert!(refused.contains("take up to"), "{refused}");
+        // The tier of experts keeps its floor: a named context whose K and V would take it is
+        // refused, not loaded to end with a 507 when a request reaches it (review 1 of the memory
+        // plan: 48.6 MiB on the 35B).
+        let pages = pool_pages(262_144, 1);
+        let bytes = ram(gib, 0).unwrap().bytes(pages);
+        let floored = |floor| {
+            let ram =
+                KvRam::new((bytes + RUN_RAM + 20 * mib, true), 0, (12 * gib, floor), per_page);
+            ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, Some(ram)).ram_verdict(1).unwrap()
+        };
+        assert!(floored(10 * mib).is_ok());
+        let refused = floored(48 * mib).unwrap_err();
+        assert!(refused.contains("keeps 48.0 MiB"), "{refused}");
         // A model whose state is all in VRAM has no verdict.
         assert_eq!(ContextPlan::new(Some(4096), 4096, 100, 1, None).ram_verdict(1), None);
     }
