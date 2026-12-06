@@ -42,25 +42,18 @@
 //!   the chat template writes, and the tokens of the thinking and tool-call
 //!   tags the template uses.
 //!
-//! The **fingerprint** is the SHA-256 of the values of `tokenizer.ggml.model`,
-//! `tokenizer.ggml.pre`, `tokenizer.ggml.tokens`, `tokenizer.ggml.token_type`
-//! and `tokenizer.ggml.merges`, in that order and in the encoding of GGUF
-//! without the type tags: a string as its length (u64, little-endian) and its
-//! bytes, an array as its length (u64) and its elements, a token type as an
-//! i32; a key that is missing as a length of 0. Two files with the same
-//! fingerprint give every text the same tokens.
+//! The **fingerprint** is [`ares_tokenizer::fingerprint`]: the SHA-256 of the model's
+//! tokenizer values, which the server compares with the header of a list when it reads one.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 use ares_api::{Json, Tool, ToolCall};
-use ares_gguf::{Gguf, Value};
-use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
-use sha2::{Digest, Sha256};
+use ares_gguf::Gguf;
+use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer, fingerprint};
 
 const USAGE: &str = "usage:
   draft_vocab info MODEL.gguf
@@ -119,42 +112,6 @@ impl Model {
             .map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into_owned());
         Ok(Self { tokenizer, description, file })
     }
-}
-
-/// The fingerprint of a model file's tokenizer (see the head of this file).
-fn fingerprint(gguf: &Gguf) -> String {
-    let mut hash = Sha256::new();
-    let mut put = |bytes: &[u8]| {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    };
-    for key in ["tokenizer.ggml.model", "tokenizer.ggml.pre"] {
-        put(gguf.str(key).unwrap_or("").as_bytes());
-    }
-    let array = |key: &str| gguf.get(key).and_then(|value| value.as_array());
-    for key in ["tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges"] {
-        let Some(values) = array(key) else {
-            hash.update(0u64.to_le_bytes());
-            continue;
-        };
-        hash.update(values.len().to_le_bytes());
-        for value in values.iter() {
-            match value {
-                Value::String(bytes) => {
-                    hash.update((bytes.len() as u64).to_le_bytes());
-                    hash.update(bytes);
-                }
-                other => {
-                    let number = other.as_i64().and_then(|n| i32::try_from(n).ok());
-                    hash.update(number.unwrap_or(i32::MIN).to_le_bytes());
-                }
-            }
-        }
-    }
-    hash.finalize().iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
 }
 
 /// A token a drafter must always be able to propose, and why.
@@ -836,6 +793,7 @@ mod common;
 mod tests {
     use super::*;
     use crate::common::{self, IM_END, TempDir};
+    use sha2::Digest as _;
 
     /// The ready files of the repository.
     fn ready_files() -> Vec<PathBuf> {
@@ -916,7 +874,7 @@ mod tests {
         let merges = common::merge_texts();
         bytes.extend((merges.len() as u64).to_le_bytes());
         merges.iter().for_each(|m| string(&mut bytes, m.as_bytes()));
-        let expected: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let expected: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(fingerprint(&gguf), expected);
 
         // Another merge order is another tokenizer.

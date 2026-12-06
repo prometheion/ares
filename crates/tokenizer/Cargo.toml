@@ -13,12 +13,12 @@ ares-api = { path = "../api" }
 ares-gguf.workspace = true
 minijinja.workspace = true
 thiserror.workspace = true
+# The fingerprint of a tokenizer (`fingerprint`).
+sha2 = "0.10"
 
 [dev-dependencies]
 # The tests write their JSON values as text and read them back.
 serde_json = "1"
-# The fingerprint of a tokenizer in the files of the draft_vocab example.
-sha2 = "0.10"
 
 [[example]]
 name = "draft_vocab"

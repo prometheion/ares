@@ -362,7 +362,7 @@ impl Asked {
             Some(_) if !drafts => {
                 return Err(refuse("--draft-vocab without a model drafter does nothing"));
             }
-            Some(path) => Some(read_vocabulary(path)?),
+            Some(path) => Some(read_vocabulary(path, gguf)?),
             None => None,
         };
         let drafter_bytes = drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref());
