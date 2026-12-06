@@ -33,10 +33,6 @@ Ares has two pipelines, and every model runs through one of them.
   4. **Expert pruning** (opt in, `--expert-prune`): a weak pick that only the
      SSD holds is skipped, or replaced by a similar expert that is already
      closer, so that no step waits for the drive.
-
-  The aim is a 35B mixture on a machine with 16 GB of RAM and a small card: K
-  and V move to RAM so that the VRAM is left for experts (in work, see the
-  [roadmap](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md)).
 - **Drafting, chosen for each step.** The n-gram drafter, the model's MTP block
   and a DFlash block drafter compete. Every step takes the drafts that pay, by
   their chance and by the measured price of a step, and drafts nothing where
@@ -63,7 +59,7 @@ compatibility. An unknown model, option or GPU is refused by name.
 
 | Name | Kind | Files |
 |---|---|---|
-| `qwen4-35b-a3b` | mixture, 35B with 3B active | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| `qwen4-35b-a3b` | mixture | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | `qwen3.8-27b` | dense | [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
 | `qwen3.8-flash-next` | mixture | [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) |
 
