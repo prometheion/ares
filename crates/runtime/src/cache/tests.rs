@@ -910,29 +910,27 @@ fn far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive(
 }
 
 #[test]
-fn the_floor_keeps_the_far_pages_of_one_request_until_running_sequences_need_them() {
-    // As above, but one request holds at most six far pages: the floor keeps that many
-    // of them on the devices (the tier of experts does not take them, so a conversation's
-    // next turn finds them), the others leave at the next trim. A running sequence's K and
-    // V outrank them: when the cache gives way, they leave too, with the pages in RAM.
-    let mut f = Following::with("keep", true, STATE + RESERVE * PAGE);
+fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
+    // The owner's order (#200): the prompt cache gives way first, its far K and V too. A
+    // tier of experts that wants all the limit leaves (the 35B at `--ram 8G`) leaves the
+    // cache its floor of one place and no far page: they leave the devices at the next trim.
+    // From 2026-11-25 the floor kept the far pages of one request from the tier, with every
+    // page but page 0 in RAM a whole conversation's.
+    let mut f = Following::with("keep", true, STATE + RESERVE * PAGE + 64 * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    f.cache.far_keep = 6 * PAGE;
-    f.ram.keep_context_cached(6 * PAGE);
     let mut devices = Devices::default();
     for i in 0..12 {
         f.text(i);
     }
     f.trimmed(&mut devices);
-    // The floor's place, which no checkpoint uses here, keeps a few more.
+    assert!(f.ram.context_cached() > 0, "the cache keeps what its allowance holds");
+    // The tier wants all the room there is.
+    f.ram.want_experts(f.ram.limit(), 0);
+    f.trimmed(&mut devices);
+    // The floor's place, which no checkpoint uses here, keeps a few.
     let kept = f.ram.context_cached();
-    assert!((6 * PAGE..36 * PAGE).contains(&kept), "the far pages of one request stay: {kept}");
+    assert!(kept <= STATE, "the tier takes their room: {kept}");
     assert!(f.cache.held() <= f.cache.allowance());
-    let (_, gone) = f.cache.give_way(&mut f.pool, &mut devices);
-    assert!(gone);
-    assert_eq!(f.ram.context_cached(), 0, "they made room for running sequences");
-    assert_eq!(f.cache.ram_counters().pages, 0, "and so did the pages in RAM");
-    assert_eq!(f.written().pages_written, 0, "nothing waited for the drive");
 }
 
 #[test]
@@ -968,23 +966,170 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
 }
 
 #[test]
-fn far_pages_beyond_the_floor_leave_the_floor_its_place() {
-    // The floor keeps the far pages of one request (six here) and one place. A seventh far
-    // page, which the allowance does not count, was counted against that place (#98,
-    // 2026-11-28): while the cache held less than its allowance nothing made the far page go,
-    // the budget held no checkpoint at all, and a run that came back from the drive for a
-    // request that waited found no place for its checkpoint, again and again.
+fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowance() {
+    // #197 (2026-12-06, the 35B at `--ram 15G`): a request of 121k tokens after a 30k
+    // conversation was refused (507) with the prompt cache holding 14 places of 63.1 MiB. The
+    // cache had given their checkpoints up for the running request's K and V, but the sweep
+    // unlocks a chunk only while the cache holds more than its allowance, and it held less: the
+    // chunks stayed locked, the K and V found no room, and the request ended.
+    let mut f = Following::with("give-way", false, 4 * STATE);
+    // The places lie in chunks of one place each, locked as the copies that use them are
+    // handed to the devices, as the host executor's are.
+    let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let mut devices = Devices::default();
+    let hashes = f.hashes.clone();
+    for hash in &hashes {
+        assert!(f.cache.save(0, *hash, Owner(1), false).taken);
+    }
+    f.ram.hold_places(&f.cache.pending_places()).unwrap();
+    written(&mut f.cache);
+    let held = f.ram.prompt_cache();
+    assert_eq!(held, 3 * STATE);
+    assert!(held <= f.ram.cache_allowance(), "the cache is within its allowance");
+    let (dropped, gone) = f.cache.give_way(&mut f.pool, &mut devices);
+    assert!(gone && dropped == 2, "{dropped}");
+    assert_eq!(f.cache.index.checkpoints(), 1, "the floor keeps the newest");
+    assert_eq!(f.ram.prompt_cache(), STATE, "the chunks of the places that went are unlocked");
+}
+
+#[test]
+fn far_pages_leave_the_floor_its_place() {
+    // The floor keeps one place. Far pages that only the index holds, which the floor does
+    // not keep (#200), were counted against that place (#98, 2026-11-28): while the cache
+    // held less than its allowance nothing made them go, the budget held no checkpoint at
+    // all, and a run that came back from the drive for a request that waited found no place
+    // for its checkpoint, again and again.
     let mut f = Following::with("beyond", true, STATE + RESERVE * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    f.cache.far_keep = 6 * PAGE;
-    f.ram.keep_context_cached(6 * PAGE);
     f.machine.has(0);
-    f.cache.far_held = 7 * PAGE;
-    f.ram.set_context_cached(7 * PAGE);
+    const { assert!(3 * PAGE < STATE) };
+    f.cache.far_held = 3 * PAGE;
+    f.ram.set_context_cached(3 * PAGE);
     assert!(f.cache.held() + STATE > f.cache.allowance(), "the place needs the far page's room");
     assert!(f.cache.held() < f.cache.allowance(), "so the cache's trim does not make it go");
     let hashes = f.hashes.clone();
     assert!(f.cache.save(0, hashes[2], Owner(1), false).taken, "the floor's place is there");
+}
+
+#[test]
+fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier() {
+    // The owner's rule (2026-12-06): when the K and V of running sequences need RAM, the prompt
+    // cache gives way first, then the tier of experts, and only as a sequence reaches the room,
+    // never reserved up front; a short request beside it keeps what it has. Here a long request
+    // grows page by page into a limit the tier of experts and the prompt cache fill: a history of
+    // ten far pages with its checkpoint, and a short request's two far pages beside it.
+    let mut f = Following::with("grows", false, 4 * STATE + 64 * PAGE);
+    let mut devices = Devices::default();
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let publish = |f: &mut Following, tokens: &[u64]| {
+        let mut chain = f.cache.chain(tokens);
+        let mut seq = Sequence::new();
+        seq.append(&mut f.pool, tokens.len() as u64).unwrap();
+        let (pool, len) = (&mut f.pool, tokens.len() as u64);
+        f.cache.index.publish(pool, &mut seq, &mut chain, tokens, len, Priority::NORMAL);
+        assert!(seq.pages().iter().all(|page| page.0 >= 3), "every page is far");
+        (seq, chain.hashes().to_vec())
+    };
+    let (done, history) = publish(&mut f, &(5000..5040).collect::<Vec<u64>>());
+    done.release(&mut f.pool);
+    assert!(f.cache.save(0, history[9], Owner(1), false).taken);
+    written(&mut f.cache);
+    // The short request runs on: its sequence holds its two pages.
+    let (short, short_pages) = publish(&mut f, &(7000..7008).collect::<Vec<u64>>());
+    // The limit holds the tier's want and room for 24 pages beside it.
+    assert_eq!(f.ram.used(), 0);
+    let room = 2 * STATE + 16 * PAGE;
+    let tier = f.ram.limit() - room;
+    f.ram.want_experts(tier, 0);
+    f.ram.book_experts(tier).unwrap();
+    let floor = STATE;
+    let mut booked = 0;
+    let mut tier_gave_at = None;
+    for long in 0..=30u64 {
+        // A step: the far pools are to hold the running sequences' pages and those only the
+        // prompt cache holds; the cache trims to what its allowance leaves of that, between
+        // steps; the tier gives up what its allowance no longer holds (`Flow::lock_far`); the
+        // pages are locked.
+        let running = (2 + long) * PAGE;
+        f.ram.set_context_target(running + f.ram.context_cached());
+        f.trimmed(&mut devices);
+        let cached = f.ram.context_cached();
+        f.ram.set_context_target(running + cached);
+        let allowance = f.ram.experts_allowance();
+        if f.ram.experts() > allowance {
+            tier_gave_at.get_or_insert(long);
+            f.ram.release_experts(f.ram.experts() - allowance);
+        }
+        let want = running + cached;
+        if want > booked {
+            f.ram.book_context(want - booked).unwrap_or_else(|short| {
+                panic!("page {long}: the K and V lack {short} bytes beside the tier and the cache")
+            });
+        } else {
+            f.ram.release_context(booked - want);
+        }
+        booked = want;
+        // The prompt cache gives way first: the tier keeps all it holds while the cache holds
+        // more than its floor, and gives no more than the running sequences need beside it.
+        let cache = f.cache.held();
+        assert!(cache <= f.cache.allowance(), "page {long}: {cache}");
+        if cache > floor {
+            assert_eq!(f.ram.experts(), tier, "page {long}: the tier gave before the cache");
+        }
+        assert_eq!(f.ram.experts(), tier.min(f.ram.limit() - running - floor), "page {long}");
+        // The short request beside it keeps its pages.
+        assert!(short_pages.iter().all(|hash| f.cache.index.page(*hash).is_some()));
+    }
+    // Until the long request reached the room, nothing gave way for it.
+    assert_eq!(tier_gave_at, Some(19), "the tier gave only once the cache was at its floor");
+    assert!(history.iter().all(|hash| f.cache.index.page(*hash).is_none()));
+    short.release(&mut f.pool);
+}
+
+#[test]
+fn a_trim_keeps_no_far_page_beyond_the_deepest_checkpoint_it_keeps() {
+    // #198 (2026-12-06, the 35B at `--ram 15G`, no level on SSD): a hungry tier of experts cut
+    // the end of a 121k history with its checkpoint, and the trim kept 380 far pages (505 MiB)
+    // in which no checkpoint lay. Every follow-up found them and replayed all of them, and the
+    // tier, which outranks them, did without their RAM. The pages beyond the deepest checkpoint
+    // the cache keeps go now, and a follow-up resumes from that checkpoint.
+    const { assert!(4 * PAGE <= STATE) };
+    let mut f = Following::with("dead-far", false, 4 * STATE + 64 * PAGE);
+    let mut devices = Devices::default();
+    // A history of ten pages, all of them far (the fixture's text took pages 0 to 2), with
+    // checkpoints after its fifth page and at its end.
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let tokens: Vec<u64> = (5000..5041).collect();
+    let mut chain = f.cache.chain(&tokens[..40]);
+    let mut seq = Sequence::new();
+    seq.append(&mut f.pool, 40).unwrap();
+    let pool = &mut f.pool;
+    f.cache.index.publish(pool, &mut seq, &mut chain, &tokens[..40], 40, Priority::NORMAL);
+    assert!(seq.pages().iter().all(|page| page.0 >= 3), "every page of the history is far");
+    seq.release(&mut f.pool);
+    let history = chain.hashes().to_vec();
+    assert!(f.cache.save(0, history[4], Owner(1), false).taken);
+    assert!(f.cache.save(0, history[9], Owner(1), false).taken);
+    written(&mut f.cache);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 10 * PAGE, "every page leads to a checkpoint");
+    // The tier of experts leaves the cache two places and seven pages: the cut takes pages from
+    // the end, the end's checkpoint with them, until the cache is within its allowance.
+    let room = f.ram.limit() - f.ram.used();
+    f.ram.want_experts(room - (2 * STATE + 7 * PAGE), 0);
+    f.trimmed(&mut devices);
+    assert_eq!(f.cache.index.checkpoint(history[9]), None, "the end went");
+    assert!(f.cache.index.checkpoint(history[4]).is_some(), "the fifth page's stayed");
+    let kept: Vec<bool> = history.iter().map(|hash| f.cache.index.page(*hash).is_some()).collect();
+    assert_eq!(kept, [true, true, true, true, true, false, false, false, false, false]);
+    assert_eq!(f.ram.context_cached(), 5 * PAGE, "no page beyond the checkpoint");
+    assert!(f.cache.held() <= f.cache.allowance());
+    // A follow-up resumes from the fifth page's checkpoint and replays nothing.
+    let chain = f.cache.chain(&tokens);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.resume.cached_cells, 20);
+    assert!(probe.resume.restore.is_some());
+    assert!(probe.resume.replay.is_empty(), "{:?}", probe.resume);
 }
 
 #[test]

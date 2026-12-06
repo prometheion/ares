@@ -499,6 +499,8 @@ impl Qwen4ExpDevice {
         // them, and the rows of the n-gram table its rows need are read now,
         // while the conductor decides.
         if let Some(block) = self.mtp.as_mut().filter(|_| self.only_drafts) {
+            // What the links picked is heat of the block's layer in the store.
+            flow.drafter_picked(&block.take_picks());
             let chains = block.chains();
             let next: Vec<(u32, &[u32])> =
                 chains.iter().map(|(slot, tokens)| (*slot, tokens.as_slice())).collect();

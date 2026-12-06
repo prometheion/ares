@@ -143,6 +143,9 @@ pub(super) struct PartPrune {
     cached: DeviceBuffer,
     near: Option<(DeviceBuffer, u32)>,
     mask: Option<Arc<PruneMask>>,
+    /// The bytes come from the layer's slot table on the device at the start of every step
+    /// ([`PartPrune::drafter`]), not from the host's mask.
+    from_table: bool,
 }
 
 impl PartPrune {
@@ -198,7 +201,40 @@ impl PartPrune {
             cached,
             near,
             mask: None,
+            from_table: false,
         })
+    }
+
+    /// The pruning of a drafter's layer of experts (the MTP block's): its links run on the
+    /// device alone, so a pick that has no slot in VRAM is left out and the others' weights
+    /// renormalised, by the bytes of the layer's slot table at the start of every link
+    /// (`ExpertKernels::present`). One layer of `n_experts` experts, reserved in `ledger`.
+    pub(super) fn drafter(
+        device: &Device,
+        ledger: &mut Ledger,
+        n_experts: usize,
+    ) -> Result<Self, ModelError> {
+        let bytes = n_experts.max(1) as u64;
+        ledger.reserve("qwen4exp drafter: experts in VRAM", bytes)?;
+        let cached = DeviceBuffer::new(device, bytes)?;
+        let prune = Prune {
+            weights: ares_cuda::PruneWeights::Renormalise,
+            ..Prune::new(ares_cuda::PruneRule::Skip, 0)
+        };
+        Ok(Self {
+            prune,
+            layers: 0..1,
+            n_experts: n_experts as u32,
+            cached,
+            near: None,
+            mask: None,
+            from_table: true,
+        })
+    }
+
+    /// Whether the bytes come from the layer's slot table ([`PartPrune::drafter`]).
+    pub(super) fn reads_table(&self) -> bool {
+        self.from_table
     }
 
     pub(super) fn set_mask(&mut self, mask: Arc<PruneMask>) {

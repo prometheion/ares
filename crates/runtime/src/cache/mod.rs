@@ -357,9 +357,6 @@ pub(crate) struct Cache {
     /// [`Model::far_pages`]: crate::Model::far_pages
     far: Option<FarPages>,
     far_held: u64,
-    /// The bytes of those far pages that are part of the cache's floor
-    /// ([`PinnedRam::keep_context_cached`]).
-    far_keep: u64,
     /// The cache gives way to running sequences ([`Cache::give_way`]): what
     /// leaves the devices finds no buffer in RAM.
     giving_way: bool,
@@ -461,7 +458,6 @@ impl Cache {
             transfers: TransferCounters::default(),
             far: None,
             far_held: 0,
-            far_keep: 0,
             giving_way: false,
             yielding: false,
         }
@@ -469,19 +465,12 @@ impl Cache {
 
     /// The model keeps the pool pages from `far.first` on in host memory:
     /// those only the index holds count as the prompt cache's and leave the
-    /// devices first when it must give memory back ([`Cache::trim`]). As many
-    /// of them as one request of `cells` cells holds beyond VRAM are part of
-    /// the cache's floor, which the tier of experts leaves it: the next turn of
-    /// a conversation finds them, and its last checkpoint is of use.
-    pub(crate) fn with_far(mut self, far: Option<FarPages>, cells: u32) -> Self {
+    /// devices first when it must give memory back ([`Cache::trim`]). None of
+    /// them is part of the cache's floor: the tier of experts outranks them
+    /// (#200), and a conversation whose far pages went reads its history again,
+    /// or from the drive with `--cache`.
+    pub(crate) fn with_far(mut self, far: Option<FarPages>) -> Self {
         self.far = far;
-        if let Some(far) = far {
-            let pages = cells.div_ceil(self.cells_per_page.max(1));
-            self.far_keep = u64::from(pages.saturating_sub(far.first)) * far.page_bytes;
-        }
-        if let Some(books) = &self.books {
-            books.keep_context_cached(self.far_keep);
-        }
         self
     }
 
@@ -620,9 +609,15 @@ impl Cache {
     /// the allowance has room, and otherwise nowhere: it never waits for the
     /// drive ([`Cache::push_leaving`]). Whether one went.
     fn evict_far(&mut self, pool: &mut PagePool) -> bool {
+        self.evict_far_where(pool, |_| true)
+    }
+
+    /// [`Cache::evict_far`] of a far page that `which` takes.
+    fn evict_far_where(&mut self, pool: &mut PagePool, which: impl Fn(PageId) -> bool) -> bool {
         let Some(far) = self.far else { return false };
         let left_behind = self.left_behind();
-        let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first) else {
+        let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first && which(page))
+        else {
             return false;
         };
         self.leave_cards(evicted, &left_behind);
@@ -634,17 +629,98 @@ impl Cache {
         true
     }
 
+    /// The far pages only the index holds from which no start can resume, for a model with
+    /// recurrent state and no level on SSD: no checkpoint lies at such a page or deeper on its
+    /// chain, in the index or in RAM, so a prompt that finds them replays every one of them
+    /// (#198: after a trim cut the end of a 121k history with its checkpoint, the prompt cache
+    /// of the 35B at `--ram 15G` kept 380 such pages, 505 MiB, and every follow-up found 42k
+    /// tokens and replayed all of them). Empty while a checkpoint is on its way to a place
+    /// (a save or a restore the next record carries), and for a model without recurrent state,
+    /// whose pages are found without a checkpoint, and with a level on SSD, which may hold
+    /// the state of any of them.
+    fn dead_far(&self, pool: &PagePool) -> HashSet<PageId> {
+        let Some(far) = self.far else { return HashSet::new() };
+        if !self.recurrent
+            || self.ssd.is_some()
+            || !self.saves.is_empty()
+            || !self.restores.is_empty()
+        {
+            return HashSet::new();
+        }
+        let pages = self.index.cached_pages();
+        // What each page and each page in RAM goes on from.
+        let mut parent: HashMap<ChainHash, ChainHash> =
+            pages.iter().map(|page| (page.hash, page.parent)).collect();
+        // Where a start can resume: a checkpoint of the index, of a tail (at the page it hangs
+        // under), or in RAM.
+        let mut ends: Vec<ChainHash> =
+            pages.iter().filter(|page| page.checkpoint.is_some()).map(|page| page.hash).collect();
+        ends.extend(self.index.cached_tails().iter().map(|tail| tail.prior));
+        if let Some(ram) = &self.in_ram {
+            for hash in ram.in_order() {
+                let Some(entry) = ram.get(hash) else { continue };
+                match &entry.tail {
+                    None => {
+                        parent.entry(hash).or_insert(entry.parent);
+                        if entry.checkpoint.is_some() {
+                            ends.push(hash);
+                        }
+                    }
+                    Some(_) if entry.checkpoint.is_some() => ends.push(entry.parent),
+                    Some(_) => {}
+                }
+            }
+        }
+        // Every page a start can resume beyond: the ends and what they go on from.
+        let mut live = HashSet::new();
+        for end in ends {
+            let mut at = end;
+            while live.insert(at) {
+                match parent.get(&at) {
+                    Some(up) => at = *up,
+                    None => break,
+                }
+            }
+        }
+        pages
+            .iter()
+            .filter(|page| {
+                page.page.0 >= far.first
+                    && pool.refcount(page.page) == 1
+                    && !live.contains(&page.hash)
+            })
+            .map(|page| page.page)
+            .collect()
+    }
+
+    /// Gives up the far pages no start can resume from ([`Cache::dead_far`]), whatever the
+    /// allowance: they hold RAM that the tier of experts and the checkpoints can use, for
+    /// nothing. They find no buffer in RAM. Whether one went.
+    fn evict_dead_far(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) -> bool {
+        let dead = self.dead_far(pool);
+        if dead.is_empty() {
+            return false;
+        }
+        self.giving_way = true;
+        let mut gone = false;
+        // A dead page has only dead pages below it: they go from the chain's end.
+        while self.evict_far_where(pool, |page| dead.contains(&page)) {
+            gone = true;
+        }
+        self.settle_leaving(pool, exec);
+        self.giving_way = false;
+        gone
+    }
+
     /// The policy with the budget the checkpoints have now: what the books
-    /// allow but the floor of pages and the far pages of the floor (as many as
-    /// one request holds beyond VRAM: they are no room for a place), and never
-    /// more than the budget the places were counted for. Pages in RAM above
-    /// their floor make room for checkpoints, not the other way round, and so
-    /// do the far pages beyond the floor's: the allowance does not count them,
-    /// and until 2026-11-28 they took the place of the floor while the cache
-    /// held less than its allowance, so that nothing made them go (#98).
+    /// allow but the floor of pages, and never more than the budget the places
+    /// were counted for. Pages in RAM above their floor make room for
+    /// checkpoints, not the other way round, and so do the far pages only the
+    /// index holds: the allowance does not count them, and until 2026-11-28
+    /// they took the place of the floor while the cache held less than its
+    /// allowance, so that nothing made them go (#98).
     fn policy_now(&self) -> CheckpointPolicy {
-        let far = self.far_held.min(self.far_keep);
-        let allowed = self.allowance().saturating_sub(self.page_floor).saturating_sub(far);
+        let allowed = self.allowance().saturating_sub(self.page_floor);
         let budget = self.policy.budget_bytes.min(allowed);
         // As many places as the budget holds as the books count them: place 0
         // alone, then whole chunks where places share one (#78).

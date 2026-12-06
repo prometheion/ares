@@ -1624,14 +1624,14 @@ fn a_turn_that_restores_an_end_state_still_saved_with_its_record_gets_that_state
 
 /// Pages a model keeps in host memory (from page 4 on, [`FarPages`]: the K and V of a context
 /// beyond VRAM) that only the prompt cache holds once their request ended rank as prompt cache,
-/// the lowest user of the engine's RAM (the owner's rule of 2026-11-22). As many of them as one
-/// request can hold are the prompt cache's floor (2026-11-25): a tier of experts that wants more
-/// than the limit leaves does not take them, and the next request with the same prompt finds
-/// them, as it does beside a tier that wants little (until 2026-11-25 they left the devices as
-/// soon as the request ended, and that request found only the pages in VRAM). The answers are
-/// the same either way.
+/// the lowest user of the engine's RAM (the owner's rule of 2026-11-22), below the tier of
+/// experts (the owner's order, #200): a tier that wants more than the limit leaves takes their
+/// memory, and the next request with the same prompt finds the pages in VRAM alone, while
+/// beside a tier that wants little they stay and it finds the whole prompt. From 2026-11-25 to
+/// 2026-12-06 the far pages of one request were the prompt cache's floor, which the tier did
+/// not take. The answers are the same either way.
 #[test]
-fn far_pages_of_a_finished_request_stay_when_the_tier_of_experts_wants_the_memory() {
+fn far_pages_of_a_finished_request_give_way_to_a_tier_of_experts_that_wants_the_memory() {
     let mut rng = Rng(31);
     let prompt = rng.prompt(10 * PAGE as usize + 3);
     let mut texts = Vec::new();
@@ -1649,19 +1649,13 @@ fn far_pages_of_a_finished_request_stay_when_the_tier_of_experts_wants_the_memor
         let cached_far = ram.context_cached();
         let again = e.ask(&prompt, 4);
         let found = again.run.usage.cached_prompt_tokens;
-        assert!(cached_far >= 6 << 20, "hungry {hungry}: the far pages stayed: {cached_far}");
-        assert!(found >= 10 * PAGE, "hungry {hungry}: the whole prompt stayed cached: {found}");
-        // Another prompt beside the far pages the floor keeps takes the one place for its
-        // own checkpoints (the far pages are no room for a place), so it too comes back
-        // from its last checkpoint and replays less than a page (beside a tier that wants
-        // little, the ranking of many places decides).
-        let other = Rng(32).prompt(10 * PAGE as usize + 5);
-        e.ask(&other, 4);
-        let replayed = e.snapshot().counters.replay_rows;
-        let next = e.ask(&other, 4);
-        let replayed = e.snapshot().counters.replay_rows - replayed;
-        assert!(next.run.usage.cached_prompt_tokens >= 10 * PAGE, "hungry {hungry}");
-        assert!(!hungry || replayed < u64::from(PAGE), "{replayed} rows replayed");
+        if hungry {
+            assert_eq!(cached_far, 0, "the tier took the far pages' memory");
+            assert!(found < 10 * PAGE, "only the pages in VRAM stayed cached: {found}");
+        } else {
+            assert!(cached_far >= 6 << 20, "the far pages stayed: {cached_far}");
+            assert!(found >= 10 * PAGE, "the whole prompt stayed cached: {found}");
+        }
         assert_eq!(again.run.text, first.run.text, "hungry {hungry}");
         texts.push(first.run.text);
         e.consistent();

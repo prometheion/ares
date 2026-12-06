@@ -42,9 +42,15 @@ const LIMIT: Duration = Duration::from_secs(45);
 /// The chains below which nothing can be said.
 const LEAST: u64 = 100;
 
-/// A drafter is as good as another that gets so much more right: less is within what the number of
-/// chains resolves, and worth less than the memory and the time the smaller one saves.
+/// A drafter is as good as another that gets so much more right: less is worth less than the memory
+/// and the time the smaller one saves.
 const AS_GOOD: f64 = 0.97;
+
+/// How sure the measurement must be that a drafter is as good as another before the other is
+/// traded for it: the standard errors of the difference by which it must clear [`AS_GOOD`], one-sided
+/// 95 % (#164: the 27B kept its Q4 block at 1.24 against 1.22 of three for the exact one, a
+/// difference well inside the spread of 500 chains).
+const SURE: f64 = 1.645;
 
 /// What a drafter got right.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -73,9 +79,33 @@ impl Measured {
         self.tested[0] >= LEAST
     }
 
-    /// Whether it drafts as well as `other`, measured on the same texts.
+    /// The standard error of [`Measured::right`]: each place's share accepted is a count of
+    /// chains with its binomial spread, carried through the products (the delta method).
+    pub fn spread(&self) -> f64 {
+        let share: Vec<(f64, f64)> = self
+            .tested
+            .iter()
+            .zip(self.accepted)
+            .map(|(tested, accepted)| match *tested {
+                0 => (0.0, 0.0),
+                n => {
+                    let p = accepted as f64 / n as f64;
+                    (p, p * (1.0 - p) / n as f64)
+                }
+            })
+            .collect();
+        // right = p1 + p1 p2 + p1 p2 p3: its slope by each share.
+        let (p1, p2, p3) = (share[0].0, share[1].0, share[2].0);
+        let slopes = [1.0 + p2 + p2 * p3, p1 + p1 * p3, p1 * p2];
+        slopes.iter().zip(&share).map(|(slope, (_, var))| slope * slope * var).sum::<f64>().sqrt()
+    }
+
+    /// Whether it drafts as well as `other`, measured on the same texts: at least [`AS_GOOD`] of
+    /// what `other` gets right, by more than the measurements' spread says it could be off
+    /// ([`SURE`]). Where the chains cannot tell, the other is kept.
     pub fn is_as_good_as(&self, other: &Self) -> bool {
-        self.counts() && self.right() >= AS_GOOD * other.right()
+        let spread = self.spread().hypot(AS_GOOD * other.spread());
+        self.counts() && self.right() - AS_GOOD * other.right() >= SURE * spread
     }
 }
 
@@ -87,9 +117,10 @@ impl std::fmt::Display for Measured {
         let [first, second, third] = self.tested;
         write!(
             f,
-            "{:.2} drafts of three are right, of {first} chains ({second} and {third} of them tested \
-             the second and the third draft)",
-            self.right()
+            "{:.2} drafts of three are right (± {:.2}), of {first} chains ({second} and {third} of \
+             them tested the second and the third draft)",
+            self.right(),
+            self.spread()
         )
     }
 }
@@ -226,6 +257,211 @@ fn answers(
     Ok(!stop.load(Ordering::Acquire))
 }
 
+/// How fast a loaded model writes and reads with the policy of a server (its drafters drafting only
+/// where that pays), for the question whether its drafter pays on these devices at all
+/// ([`super::drafters`]): the decode rate of each of the texts, written one at a time, the rate of
+/// a prompt of the texts read three times, and short answers whole (prompt and all).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Speed {
+    /// Tokens per second of the answers after their prompts, by the text's place in [`TEXTS`].
+    pub decode: Vec<(usize, f64)>,
+    /// Tokens per second of the prompt, each time it was read.
+    pub prompt: Vec<f64>,
+    /// Short answers ([`SHORT_TOKENS`]) to the first texts, each whole from its submission: one
+    /// over its seconds, by the text's place.
+    pub short: Vec<(usize, f64)>,
+}
+
+/// The prompt's reads.
+const PROMPTS: usize = 3;
+
+/// The tokens of an answer whose speed is measured, and the time the answers may take.
+const SPEED_TOKENS: u32 = 128;
+const SPEED_LIMIT: Duration = Duration::from_secs(90);
+
+/// The tokens of a short answer, and how many are measured.
+const SHORT_TOKENS: u32 = 16;
+const SHORTS: usize = 4;
+
+/// Measures the speed of `loaded` ([`Speed`]); `None` when `stop` ended it.
+pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>, LoadError> {
+    let runtime = &loaded.runtime;
+    runtime.measure_drafts(None);
+    let questions: Vec<&str> = TEXTS.split("\n---\n").map(str::trim).collect();
+    // A prompt of some thousand tokens: every question, three times over.
+    let prompt = std::iter::repeat_n(questions.join("\n\n"), 3).collect::<Vec<_>>().join("\n\n");
+    let mut found = Speed::default();
+    // A pass that is not counted first: the start leaves the tiers and the drive's cache as the
+    // load before left them, and two loads measured one after the other would be measured in
+    // different states (the second found what the first read).
+    if one(loaded, &prompt, 1, false, stop)?.is_none() {
+        return Ok(None);
+    }
+    for (at, question) in questions.iter().enumerate().take(questions.len() / 2) {
+        if one(loaded, question, SPEED_TOKENS / 2, at % 2 == 1, stop)?.is_none() {
+            return Ok(None);
+        }
+    }
+    for _ in 0..PROMPTS {
+        let Some((usage, _)) = one(loaded, &prompt, 1, false, stop)? else { return Ok(None) };
+        if let Some(time) = usage.prompt_time.filter(|t| !t.is_zero()) {
+            found.prompt.push(f64::from(usage.prompt_tokens) / time.as_secs_f64());
+        }
+    }
+    for (at, question) in questions.iter().enumerate().take(SHORTS) {
+        let Some((usage, took)) = one(loaded, question, SHORT_TOKENS, false, stop)? else {
+            return Ok(None);
+        };
+        let took = took.saturating_sub(usage.queued.unwrap_or_default()).as_secs_f64();
+        if took > 0.0 {
+            found.short.push((at, 1.0 / took));
+        }
+    }
+    let begun = Instant::now();
+    for (at, question) in questions.iter().enumerate() {
+        let Some((usage, took)) =
+            one(loaded, question, SPEED_TOKENS, at >= questions.len() / 2, stop)?
+        else {
+            return Ok(None);
+        };
+        let before = usage.queued.unwrap_or_default() + usage.prompt_time.unwrap_or_default();
+        let decode = took.saturating_sub(before).as_secs_f64();
+        if usage.completion_tokens > 1 && decode > 0.0 {
+            found.decode.push((at, f64::from(usage.completion_tokens - 1) / decode));
+        }
+        if begun.elapsed() >= SPEED_LIMIT {
+            break;
+        }
+    }
+    Ok(Some(found))
+}
+
+/// Has the model answer `question` alone, greedily, in at most `tokens` tokens, with nothing of the
+/// prompt cache: what it took and how long, from its submission to its end. `None` when `stop`
+/// ended it.
+fn one(
+    loaded: &Loaded,
+    question: &str,
+    tokens: u32,
+    thinking: bool,
+    stop: &AtomicBool,
+) -> Result<Option<(ares_api::Usage, Duration)>, LoadError> {
+    let runtime = &loaded.runtime;
+    let prompt = match runtime.chat_format(loaded.name()) {
+        Some(_) => Prompt::Chat {
+            messages: vec![Message::new(Role::User, question)],
+            tools: Vec::new(),
+            variables: vec![("enable_thinking".to_owned(), Json::Bool(thinking))],
+            continue_final: false,
+        },
+        None => Prompt::Text(question.to_owned()),
+    };
+    let id = RequestId(100);
+    let request = GenerateRequest {
+        model: loaded.name().to_owned(),
+        prompt,
+        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        max_tokens: Some(tokens),
+        stop: Vec::new(),
+        draft: true,
+        cache: false,
+        structure: None,
+        priority: 0,
+        id,
+    };
+    let (done, wait) = mpsc::channel();
+    let sink = EventSink::new(move |event| {
+        match event {
+            Event::Done { usage, .. } => drop(done.send(Ok(usage))),
+            Event::Error(error) => drop(done.send(Err(error.to_string()))),
+            _ => {}
+        }
+        true
+    });
+    let failed = |why: String| LoadError::Start(format!("measuring the speed of a drafter: {why}"));
+    let begun = Instant::now();
+    runtime.submit(request, sink).map_err(|e| failed(e.to_string()))?;
+    loop {
+        match wait.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(usage)) => return Ok(Some((usage, begun.elapsed()))),
+            Ok(Err(why)) => return Err(failed(why)),
+            Err(_) if stop.load(Ordering::Acquire) => {
+                runtime.cancel(id);
+                return Ok(None);
+            }
+            Err(_) if runtime.failure().is_some() => {
+                return Err(LoadError::Start(runtime.failure().unwrap_or_default()));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Student's t at one-sided 95 % for `n - 1` degrees of freedom (`n` samples), and 1.645 beyond the
+/// table.
+fn t95(n: usize) -> f64 {
+    const T: [f64; 10] = [6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812];
+    n.checked_sub(2).and_then(|at| T.get(at)).copied().unwrap_or(1.645)
+}
+
+/// The mean of `x` and the half width of its one-sided 95 % bound; `None` for fewer than two.
+fn bound(x: &[f64]) -> Option<(f64, f64)> {
+    if x.len() < 2 {
+        return None;
+    }
+    let n = x.len() as f64;
+    let mean = x.iter().sum::<f64>() / n;
+    let var = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    Some((mean, t95(x.len()) * (var / n).sqrt()))
+}
+
+impl Speed {
+    /// Whether a model that drafts, measured as `self`, pays against itself without the drafter,
+    /// measured as `plain` on the same texts: its answers are surely faster (the mean of the
+    /// logarithms of the rates' ratios, text by text, above 0 by its one-sided 95 % bound), and
+    /// neither its prompt (the difference of the mean logarithms of the reads within the bound of
+    /// their spread) nor its short answers (text by text) are surely slower. With the reasons, in
+    /// words.
+    pub fn pays_against(&self, plain: &Self) -> (bool, String) {
+        let paired = |mine: &[(usize, f64)], theirs: &[(usize, f64)]| -> Vec<f64> {
+            mine.iter()
+                .filter_map(|(at, rate)| {
+                    theirs.iter().find(|(other, _)| other == at).map(|(_, base)| (rate / base).ln())
+                })
+                .collect()
+        };
+        let ratios = paired(&self.decode, &plain.decode);
+        let short = bound(&paired(&self.short, &plain.short));
+        let pct = |log: f64| (log.exp() - 1.0) * 100.0;
+        let Some((decode, decode_half)) = bound(&ratios) else {
+            return (false, "too few answers were measured to compare".to_owned());
+        };
+        let logs = |x: &[f64]| x.iter().map(|v| v.ln()).collect::<Vec<_>>();
+        let (with, without) = (logs(&self.prompt), logs(&plain.prompt));
+        let prompt = match (bound(&with), bound(&without)) {
+            (Some((a, ha)), Some((b, hb))) => Some((a - b, ha.hypot(hb))),
+            _ => None,
+        };
+        let faster = decode - decode_half > 0.0;
+        let not_slower = prompt.is_none_or(|(d, half)| d + half >= 0.0)
+            && short.is_none_or(|(d, half)| d + half >= 0.0);
+        let range = |found: Option<(f64, f64)>| {
+            found.map_or("unmeasured".to_owned(), |(d, half)| {
+                format!("{:+.1} % ({:+.1} % at the most)", pct(d), pct(d + half))
+            })
+        };
+        let said = format!(
+            "answers {:+.1} % ({:+.1} % at the least, {} texts), prompts {}, short answers {}",
+            pct(decode),
+            pct(decode - decode_half),
+            ratios.len(),
+            range(prompt),
+            range(short),
+        );
+        (faster && not_slower, said)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,16 +478,26 @@ mod tests {
         assert_eq!(of([500, 0, 0], [0, 0, 0]).right(), 0.0);
         // A window of two has one draft.
         assert!((of([200, 0, 0], [100, 0, 0]).right() - 0.5).abs() < 1e-9);
-        let says = "1.70 drafts of three are right, of 500 chains (400 and 300 of them tested";
+        let says =
+            "1.70 drafts of three are right (± 0.05), of 500 chains (400 and 300 of them tested";
         assert!(measured.to_string().starts_with(says), "{measured}");
     }
 
     #[test]
-    fn as_good_is_up_to_three_percent_less_of_enough_chains() {
+    fn as_good_is_up_to_three_percent_less_beyond_the_spread() {
         let base = of([500, 400, 300], [400, 300, 150]);
-        assert!(base.is_as_good_as(&base));
-        assert!(of([500, 396, 295], [396, 295, 147]).is_as_good_as(&base));
-        assert!(!of([500, 380, 270], [380, 270, 130]).is_as_good_as(&base));
+        // The same counts are not surely within three percent of 500 chains.
+        assert!(!base.is_as_good_as(&base), "{base}");
+        // Ten times the chains are.
+        let many = of([5000, 4000, 3000], [4000, 3000, 1500]);
+        assert!(many.is_as_good_as(&many));
+        assert!(of([5000, 4000, 3000], [4000, 3000, 1480]).is_as_good_as(&many));
+        assert!(!of([5000, 3800, 2700], [3800, 2700, 1300]).is_as_good_as(&many));
+        // #164: 1.24 against 1.22 of three, of about 500 chains each, is within the spread.
+        let exact = of([517, 320, 192], [320, 192, 110]);
+        let q4 = of([512, 322, 196], [322, 196, 114]);
+        assert!((exact.right() - 1.22).abs() < 0.05 && q4.right() > exact.right());
+        assert!(!q4.is_as_good_as(&exact), "{q4} against {exact}");
         let few = of([99, 90, 80], [90, 80, 70]);
         assert!(!few.counts() && !few.is_as_good_as(&base), "better, and of too few chains");
         assert!(few.to_string().contains("only 99 chains"), "{few}");
@@ -262,5 +508,35 @@ mod tests {
         let texts: Vec<&str> = TEXTS.split("\n---\n").map(str::trim).collect();
         assert_eq!(texts.len(), 8);
         assert!(texts.iter().all(|text| text.len() > 100), "{texts:?}");
+    }
+
+    #[test]
+    fn a_drafter_pays_when_its_answers_are_surely_faster_and_its_prompts_not_surely_slower() {
+        let of = |decode: &[f64], prompt: &[f64]| Speed {
+            decode: decode.iter().copied().enumerate().collect(),
+            prompt: prompt.to_vec(),
+            short: vec![(0, 1.0), (1, 1.1), (2, 0.9)],
+        };
+        let plain = of(&[30.0, 32.0, 35.0, 31.0, 33.0, 30.0], &[1000.0, 1010.0, 990.0]);
+        // A tenth faster on every text, prompts as fast.
+        let fast = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[995.0, 1005.0, 1000.0]);
+        let (pays, said) = fast.pays_against(&plain);
+        assert!(pays, "{said}");
+        assert!(said.starts_with("answers +10.0 %"), "{said}");
+        // Faster on some, slower on others: not surely faster.
+        let mixed = of(&[36.0, 28.0, 38.5, 29.0, 36.3, 28.0], &[1000.0, 1000.0, 1000.0]);
+        assert!(!mixed.pays_against(&plain).0);
+        // Faster answers, surely slower prompts.
+        let slow = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[900.0, 905.0, 895.0]);
+        let (pays, said) = slow.pays_against(&plain);
+        assert!(!pays, "{said}");
+        // Faster answers, surely slower short answers.
+        let late = Speed { short: vec![(0, 0.7), (1, 0.75), (2, 0.65)], ..fast.clone() };
+        let (pays, said) = late.pays_against(&plain);
+        assert!(!pays && said.contains("short answers -29"), "{said}");
+        // Too few answers say nothing.
+        assert!(!of(&[40.0], &[]).pays_against(&plain).0);
+        assert_eq!(t95(8), 1.895);
+        assert_eq!(t95(100), 1.645);
     }
 }

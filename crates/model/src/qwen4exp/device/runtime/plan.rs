@@ -79,30 +79,65 @@ pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
 }
 
 /// What the drafters take of the bytes for expert slots on the device with
-/// the head of `model`, for the plan of the context: the tensors of the MTP
-/// block in `mtp` (its experts stay resident there) and the rows of the
-/// model's embedding table it keeps there (those of the draft vocabulary of
-/// `draft_rows` tokens, or of every token: 497 MiB for Flash-Next), and the
-/// weights of the DFlash drafter `dflash`, each with a margin of 128 MiB for
-/// its pools and buffers.
-pub fn drafter_bytes(
-    model: &Gguf,
-    mtp: Option<&Gguf>,
-    dflash: Option<&crate::dflash::File>,
-    draft_rows: Option<u32>,
-) -> u64 {
+/// the head, for the plan of the context: the tensors of the MTP block in
+/// `mtp` but its experts (which are in the tiers of the expert store, a layer
+/// of it), and the weights of the DFlash drafter `dflash`, each with a margin
+/// of 128 MiB for its pools and buffers. The rows of the embedding table the
+/// MTP block reads for the tokens it drafts lie in page-locked RAM, which the
+/// model counts in what it needs to run (272.8 MiB for Qwen4-35B-A3B, 497 MiB
+/// for Flash-Next, fewer with a draft vocabulary).
+pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -> u64 {
     const MARGIN: u64 = 128 << 20;
-    let kept_rows = || {
-        model.tensor(crate::blocks::rows::TOKEN_EMBD).map_or(0, |t| {
-            let dims = t.dims.as_slice();
-            let n_embd = dims.first().copied().unwrap_or(0);
-            let n_vocab: u64 = dims.iter().skip(1).product();
-            let row = t.ty.bytes_for(n_embd).unwrap_or(0);
-            draft_rows.map_or(n_vocab, |rows| u64::from(rows).min(n_vocab)) * row
-        })
-    };
-    mtp.map_or(0, |file| MtpWeights::file_bytes(file) + kept_rows() + MARGIN)
+    mtp.map_or(0, |file| MtpWeights::dense_file_bytes(file) + MARGIN)
         + dflash.map_or(0, |file| file.bytes() + MARGIN)
+}
+
+/// What the tier of experts in page-locked RAM can use and what it cannot do without, for the
+/// plan of the context ([`tier_want`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierWant {
+    /// The most it can use: what the store books as its want.
+    pub want: u64,
+    /// The least it keeps however short the RAM is: its staging slots and two slots of every
+    /// layer, as the store has them where VRAM holds a step's picks of a layer; a little more
+    /// where it does not (a small card), so this is the least of it.
+    pub floor: u64,
+}
+
+/// The tier of experts of the model of `gguf` placed as `placement`, with the MTP block of `mtp`
+/// (a file of its own, or the model's), when device `d` has `room[d]` bytes for expert slots:
+/// its want as the store books it (`Layout::ram_wanted` over the slots each device's room
+/// holds, as the store plans them), and its floor ([`TierWant::floor`]): the staging slots of
+/// the reads the drives take at once (`plan_transit`, with one drive) and two slots of every
+/// layer, the MTP block's included. What the server plans the K and V in RAM with, so that it says what the tier gets as
+/// the books will give it.
+pub fn tier_want(
+    gguf: &Gguf,
+    mtp: Option<&Gguf>,
+    placement: &Placement,
+    room: &[u64],
+) -> Result<TierWant, OpenError> {
+    let config = Config::from_gguf(gguf)?;
+    let weights = Weights::load(gguf, &config)?;
+    let head = mtp.map(|file| MtpWeights::load(file, &config)).transpose()?;
+    let device = (0..placement.n_devices()).find(|d| placement.part(&config, *d).head).unwrap_or(0);
+    let experts = mtp.zip(head.as_ref()).map(|(gguf, weights)| super::super::feed::MtpExperts {
+        gguf,
+        weights,
+        device,
+    });
+    let (layout, _) = Layout::new(gguf, &config, &weights, placement, experts.as_ref())?;
+    let want = layout.ram_wanted(layout.slot_vram(placement, room).iter().sum());
+    // Every layer has its two slots in the tier, a drafter's too (its experts are in the tiers
+    // by their heat); a drafter's layer never misses, so its slots size no staging
+    // (`plan_transit`).
+    let stride = layout.specs.iter().filter(|spec| !spec.drafter).map(|spec| spec.slot_bytes).max();
+    let stride = stride.unwrap_or(0);
+    let stage = stride + (stride >> 4);
+    let at_once = ares_io::Config::default().queue_depth.div_ceil(3) as u64;
+    let floor =
+        2 * at_once * stage + 2 * layout.specs.iter().map(|spec| spec.slot_bytes).sum::<u64>();
+    Ok(TierWant { want, floor: floor.min(want) })
 }
 
 /// The bytes of expert slots each device of `placement` cannot do without: a
@@ -178,9 +213,8 @@ pub fn widest_rows<E>(
 /// good, which the slots lose, as do the parcels a split by layers hands the
 /// residual over in (80 KiB a row on the receiving device); what is estimated
 /// here leaves a tenth of the lendable room spare for what the plan of the
-/// store takes besides (transit). What the drafters take on the device with the head (the
-/// MTP block's experts stay resident there) the placement has taken out of that device's
-/// slots already ([`Options::drafter_bytes`]).
+/// store takes besides (transit). What the drafters take on the device with the head the
+/// placement has taken out of that device's slots already ([`Options::drafter_bytes`]).
 pub fn batch_rows(
     gguf: &Gguf,
     devices: &[Device],
@@ -203,7 +237,7 @@ pub fn batch_rows(
     let rounds: Vec<(u64, Vec<u64>)> = (0..devices.len())
         .map(|d| {
             let mut sizes: Vec<(u64, u64)> = Vec::new();
-            for spec in layout.specs.iter().filter(|s| s.device == d && !s.resident) {
+            for spec in layout.specs.iter().filter(|s| s.device == d && !s.drafter) {
                 match sizes.iter_mut().find(|(size, _)| *size == spec.slot_bytes) {
                     Some((_, sum)) => *sum += spec.slot_bytes,
                     None => sizes.push((spec.slot_bytes, spec.slot_bytes)),

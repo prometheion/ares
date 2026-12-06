@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape, HostShare,
-    Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer, PruneRule,
-    PruneWeights, RouteRecord, Stream, hidden_position,
+    Device, DeviceBuffer, DevicePtr, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape,
+    HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer,
+    PruneRule, PruneWeights, RouteRecord, Stream, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -871,6 +871,114 @@ fn reference_prune(
             )
         })
         .collect()
+}
+
+/// A drafter's layer routes by its slot table: `present` marks the experts with a slot, the
+/// pruning with rule skip leaves out the others and renormalises the rest, and `count_picks`
+/// counts every pick of the router, computed or not.
+#[test]
+fn a_drafters_router_leaves_out_what_has_no_slot_and_counts_every_pick() {
+    let Some(gpus) = gpus() else { return };
+    let layer = synthetic_layer(GgmlType::IQ2_S, 31);
+    let shape = &layer.shape;
+    let (n, e) = (shape.n_embd as usize, shape.n_experts as usize);
+    let mut rng = Rng(91);
+    // About a third of the experts have a slot.
+    let slot_of: Vec<i32> =
+        (0..e).map(|x| if rng.next().is_multiple_of(3) { x as i32 } else { -1 }).collect();
+    let cached: Vec<bool> = slot_of.iter().map(|s| *s >= 0).collect();
+    let prune = Prune { weights: PruneWeights::Renormalise, ..Prune::new(PruneRule::Skip, 0) };
+    for n_rows in [1u32, 3, 8] {
+        let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
+        for device in gpus {
+            let rig = Rig::new(device, &layer, n_rows, 1);
+            let plain = rig.route(shape, &x, n_rows, 5);
+            let table: Vec<u8> = slot_of.iter().flat_map(|s| s.to_le_bytes()).collect();
+            rig.table.write(0, &table).unwrap();
+            let present = DeviceBuffer::new(device, e as u64).unwrap();
+            let counts = DeviceBuffer::new(device, 4 * e as u64).unwrap();
+            counts.write(0, &vec![0u8; 4 * e]).unwrap();
+            let layer_at =
+                PruneLayer { cached: present.ptr(), near: DevicePtr::NULL, near_count: 0 };
+            // SAFETY: the buffers were sized for this shape and number of rows.
+            unsafe {
+                rig.experts
+                    .present(&rig.stream, rig.table.ptr(), present.ptr(), shape.n_experts)
+                    .unwrap();
+                rig.kernels
+                    .quantize_activations(
+                        &rig.stream,
+                        rig.x.ptr(),
+                        rig.act.ptr(),
+                        shape.n_embd,
+                        n_rows,
+                    )
+                    .unwrap();
+                rig.experts
+                    .route_pruned(
+                        &rig.stream,
+                        shape,
+                        rig.router.ptr(),
+                        rig.act.ptr(),
+                        rig.logits.ptr(),
+                        rig.table.ptr(),
+                        rig.record.ptr(),
+                        n_rows,
+                        5,
+                        &prune,
+                        &layer_at,
+                    )
+                    .unwrap();
+                // Twice: the counts add up.
+                for _ in 0..2 {
+                    rig.experts
+                        .count_picks(&rig.stream, shape, rig.record.ptr(), counts.ptr(), n_rows)
+                        .unwrap();
+                }
+            }
+            rig.stream.synchronize().unwrap();
+            let mut marks = vec![0u8; e];
+            present.read(0, &mut marks).unwrap();
+            assert_eq!(marks, cached.iter().map(|c| u8::from(*c)).collect::<Vec<_>>());
+            let mut record = vec![0u8; shape.record_bytes(n_rows) as usize];
+            rig.record.read(0, &mut record).unwrap();
+            let parsed = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
+            let plain = RouteRecord::parse(&plain, shape.top_k, n_rows).unwrap();
+            let mut want_counts = vec![0u32; e];
+            let groups: Vec<_> = parsed.groups().collect();
+            assert_eq!(parsed.n_missing(), 0, "a drafter's step waits for nothing");
+            for row in 0..n_rows as usize {
+                let ids: Vec<u32> = parsed.ids(row).collect();
+                assert_eq!(ids, plain.ids(row).collect::<Vec<_>>(), "the router's picks");
+                for id in &ids {
+                    want_counts[*id as usize] += 2;
+                }
+                let weights: Vec<f32> = parsed.weights(row).collect();
+                let (prob, _) = reference_route(&layer, &x[row * n..(row + 1) * n]);
+                let near: Vec<Vec<NearEntry>> = vec![Vec::new(); e];
+                let mut want = reference_prune(&prune, &ids, &weights, &prob, &cached, &near);
+                want.sort_by_key(|w| w.0);
+                let got: Vec<(u32, f32)> = groups
+                    .iter()
+                    .filter(|g| g.rows >> row & 1 == 1)
+                    .map(|g| (g.expert, g.weight[row]))
+                    .collect();
+                assert!(got.iter().all(|(expert, _)| cached[*expert as usize]), "{got:?}");
+                assert_eq!(
+                    got.iter().map(|g| g.0).collect::<Vec<_>>(),
+                    want.iter().map(|w| w.0).collect::<Vec<_>>(),
+                    "row {row} of {n_rows}: picks {ids:?}"
+                );
+                let sum: f32 = got.iter().map(|g| g.1).sum();
+                assert!(got.is_empty() || (sum - 1.0).abs() < 1e-4, "renormalised: {sum}");
+            }
+            let mut read = vec![0u8; 4 * e];
+            counts.read(0, &mut read).unwrap();
+            let got_counts: Vec<u32> =
+                read.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            assert_eq!(got_counts, want_counts, "{n_rows} rows");
+        }
+    }
 }
 
 #[test]

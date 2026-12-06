@@ -515,10 +515,7 @@ impl Flow {
             // A prompt read layer by layer keeps its rows on a loan of its own; the loan of
             // one before goes back first, or serves it.
             if windows.is_some() {
-                let far_live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
-                let far_reach = far_live.iter().rposition(|l| *l).map_or(0, |s| s as u32 + 1);
-                drop(far_live);
-                self.lend_pass(&mut feed, pass, far_reach)?;
+                self.lend_pass(&mut feed, pass, self.far_reach())?;
             }
             self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
@@ -527,13 +524,25 @@ impl Flow {
                 self.lend(&mut feed)?;
             }
             self.on_loan.store(wide, Ordering::Release);
-            if let Some((windows, worth)) = windows {
-                feed.begin_step(rows)?;
-                feed.store.set_windows(windows, worth);
+            match windows {
+                Some((windows, worth)) => {
+                    feed.begin_step(rows)?;
+                    feed.store.set_windows(windows, worth);
+                }
+                // The links read the drafter's slots that its table names when each begins:
+                // none of them is evicted until the step has ended.
+                None => feed.store.drafting(true),
             }
             self.begun.store(step, Ordering::Release);
         }
         feed.store.device_mut(index).fence(stream).map_err(|e| invalid(e.to_string()))
+    }
+
+    /// The far slots the pages in use reach (as the last step was prepared, [`Flow::lock_far`]):
+    /// one past the last that is in use, 0 when none is.
+    pub(super) fn far_reach(&self) -> u32 {
+        let far_live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
+        far_live.iter().rposition(|l| *l).map_or(0, |s| s as u32 + 1)
     }
 
     /// Locks the pieces of every far pool that hold far pages in use (`live`,
@@ -881,6 +890,15 @@ impl Flow {
         }
     }
 
+    /// The links of the MTP block of the step that only drafted picked
+    /// `counts[e]` times expert `e` of the block's layer (store layer 0): heat of
+    /// that layer, which brings into VRAM what the chains use.
+    pub(super) fn drafter_picked(&self, counts: &[u32]) {
+        if counts.iter().any(|n| *n > 0) {
+            self.lock_feed().store.drafter_picked(0, counts);
+        }
+    }
+
     /// A part has ended its step on the device: the last of them ends it for
     /// the store, unless it only drafted (`store` false).
     pub(super) fn finish(&self, store: bool) -> Result<(), ModelError> {
@@ -890,6 +908,9 @@ impl Flow {
                 HostClock::add(&self.host.finish, began);
             });
             let mut feed = self.lock_feed();
+            // A step that only drafted has ended on every device: its links read the
+            // drafter's slots no more.
+            feed.store.drafting(false);
             if store {
                 // What the watch over the devices' memory allows now: the end
                 // of the step gives what is above it.
