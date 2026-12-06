@@ -12,9 +12,9 @@
 //! (prompt and reply) that the next prompt does not repeat: the tokens the
 //! cache cannot give. The models say what they say in the tests; the engine is
 //! not run. The model files are named by `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
-//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B) and `ARES_TEST_FLASH_NEXT`
-//! (Qwen3.8-Flash-Next, first part); a test says so and passes when the file
-//! it needs is not named.
+//! `ARES_TEST_QWEN38_27B` (Qwen3.8-27B), `ARES_TEST_FLASH_NEXT`
+//! (Qwen3.8-Flash-Next, first part) and `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B, first
+//! part); a test says so and passes when the file it needs is not named.
 
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
@@ -29,12 +29,16 @@ struct Rig {
 
 /// The text of the tokens `ids` in the pieces the engine hands it on in: the
 /// text of each token, with the start of a character held back until its
-/// other bytes arrive. (What the tests generate is valid UTF-8.)
+/// other bytes arrive, and the tags of the chat format that are control tokens
+/// written as their text (`ares_model::chat::preserved_tags`). (What the tests
+/// generate is valid UTF-8.)
 pub(crate) fn streamed(tokenizer: &Tokenizer, ids: &[u32]) -> Vec<String> {
+    let format = ares_model::chat::chat_format(tokenizer, &ChatOptions::default());
+    let preserved = ares_model::chat::preserved_tags(tokenizer, &format);
     let mut held = Vec::new();
     ids.iter()
         .map(|&id| {
-            held.extend_from_slice(tokenizer.piece(id, false).unwrap());
+            held.extend_from_slice(tokenizer.piece(id, preserved.contains(&id)).unwrap());
             let whole = match std::str::from_utf8(&held) {
                 Ok(text) => text.len(),
                 Err(error) => error.valid_up_to(),
@@ -198,7 +202,8 @@ impl Rig {
     }
 }
 
-/// The rigs of the models whose template keeps the thinking of earlier turns.
+/// The rigs of the models whose template keeps the thinking of earlier turns and writes it
+/// between "<think>\n" and "\n</think>\n\n" (Qwen3.8; Qwen4's layout has tests of its own).
 fn preserving() -> Vec<Rig> {
     [rig("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"), rig("ARES_TEST_FLASH_NEXT", "Qwen3.8-Flash-Next")]
         .into_iter()
@@ -440,5 +445,78 @@ fn the_template_of_qwen35_0_8b_never_repeats_the_thinking_of_an_earlier_turn() {
         assert_eq!(trip.kept(), trip.prompt - 2, "{}", rig.parting(&trip));
         history.push(trip.reply);
         history.push(Message::new("user", "And 3 + 3?"));
+    }
+}
+
+/// Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`), whose template keeps the thinking of earlier turns too,
+/// with no white space around its tags: a prompt ends with "<think>", an empty block is
+/// "<think></think>", and the model closes its thinking as "...</think>The answer" (what
+/// it wrote on the RTX 4070, 2026-12-06). Its tags are control tokens, which a reply writes as
+/// their text (`streamed`).
+fn qwen4() -> Option<Rig> {
+    rig("ARES_TEST_QWEN4_35B", "Qwen4-35B-A3B")
+}
+
+#[test]
+fn qwen4s_template_declares_thinking_without_white_space_around_its_tags() {
+    let Some(rig) = qwen4() else { return };
+    let chat = ares_model::chat::chat_format(&rig.tokenizer, &rig.options(true));
+    let format: ThinkingFormat = chat.thinking.expect(rig.name);
+    assert_eq!(
+        (format.prompt_on.as_str(), format.prompt_off.as_str()),
+        ("<think>", "<think></think>")
+    );
+    assert_eq!((format.start.as_str(), format.end.as_str()), ("<think>", "</think>"));
+    assert!(format.on_by_default && format.switchable());
+}
+
+#[test]
+fn qwen4s_replies_are_repeated_by_the_next_prompt() {
+    let Some(rig) = qwen4() else { return };
+    let say = stops("The user asks for a sum.\n2 and 2 are 4.</think>The answer is 4.");
+    let trip = rig.trip(&rig.question(), &say, true);
+    assert_eq!(trip.reply.reasoning_content, "The user asks for a sum.\n2 and 2 are 4.");
+    assert_eq!(trip.reply.content, "The answer is 4.");
+    rig.assert_exact(&trip);
+    for say in [
+        "Zwei und zwei ist vier: \u{e4}\u{f6}\u{fc}\u{df} \u{1f600}</think>Die Antwort ist 4.",
+        "First:\n\n1. add\n2. check\n\n```py\nprint(2 + 2)\n```</think>It is 4.\n\nDone.",
+        "The tag <think> would open it, and </thinking> is not the end.</think>OK.",
+        "Hmm.</think>Four!",
+    ] {
+        let trip = rig.trip(&rig.question(), &stops(say), true);
+        rig.assert_exact(&trip);
+    }
+    // Without thinking, and cut by the limit in the answer and in the thinking.
+    let trip = rig.trip(&rig.question(), &stops("The answer is 4."), false);
+    assert_eq!(trip.reply.reasoning_content, "");
+    rig.assert_exact(&trip);
+    let trip = rig.trip(&rig.question(), &cut("Add.</think>The answer is"), true);
+    assert_eq!(trip.reply.content, "The answer is");
+    rig.assert_exact(&trip);
+    let trip = rig.trip(&rig.question(), &cut("The user asks for a sum and"), true);
+    assert_eq!(trip.reply.reasoning_content, "The user asks for a sum and");
+    rig.assert_exact(&trip);
+}
+
+#[test]
+fn qwen4s_turns_each_continue_at_the_end_of_the_one_before() {
+    let Some(rig) = qwen4() else { return };
+    let says = [
+        stops("Add the numbers.</think>2 + 2 is 4."),
+        stops("The answer is 6.\nCheck: 3 + 3.</think>It is 6."),
+        cut("Hmm</think>The last answer is"),
+    ];
+    let mut history = rig.question();
+    let mut before: Option<Vec<u32>> = None;
+    for (turn, say) in says.iter().enumerate() {
+        let trip = rig.trip(&history, say, true);
+        rig.assert_exact(&trip);
+        if let Some(before) = &before {
+            assert_eq!(&trip.sequence[..before.len()], &before[..], "turn {turn}");
+        }
+        history.push(trip.reply.clone());
+        history.push(Message::new("user", "And 3 + 3?"));
+        before = Some(trip.sequence);
     }
 }

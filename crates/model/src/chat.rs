@@ -592,7 +592,7 @@ fn continued(
 /// "preserved tokens". Qwen4's vocabulary makes `<think>`, `</think>`, `<tool_call>` and
 /// `</tool_call>` control tokens, where Qwen3.5's makes them user defined ones, which a reply
 /// writes anyway.
-fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
     let mut texts: Vec<&str> = Vec::new();
     if let Some(thinking) = &format.thinking {
         texts.extend([thinking.start.as_str(), thinking.end.as_str()]);
@@ -957,7 +957,7 @@ mod tests {
             variables: Vec::new(),
             continue_final: false,
         };
-        for variable in ["ARES_TEST_QWEN35_0_8B", "ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT"] {
+        for variable in MODEL_FILES {
             let Some(path) = std::env::var_os(variable) else {
                 eprintln!("skipped: set {variable} to a model file");
                 continue;
@@ -969,21 +969,34 @@ mod tests {
             let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
             let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
             assert!(text.contains("<tools>\n{\"type\": \"function\""), "{variable}: {text}");
-            let calls = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n\
+            let first = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n\
                          </parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
-                         </tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\n\
-                         Bonn\n</parameter>\n</function>\n</tool_call><|im_end|>";
-            assert!(text.contains(calls), "{variable}: {text}");
-            assert!(text.contains("<tool_response>\n12 degrees\n</tool_response>"), "{variable}");
+                         </tool_call>";
+            let second = "<tool_call>\n<function=get_weather>\n<parameter=city>\n\
+                          Bonn\n</parameter>\n</function>\n</tool_call><|im_end|>";
+            // Qwen3.x puts a newline between two calls, Qwen4 none.
+            let calls = [format!("{first}\n{second}"), format!("{first}{second}")];
+            assert!(calls.iter().any(|calls| text.contains(calls)), "{variable}: {text}");
+            // Qwen3.x wraps a result in tags in a user turn, Qwen4 gives it a turn of its own.
+            let results = ["<tool_response>\n12 degrees\n</tool_response>", "tool\n12 degrees\n"];
+            assert!(results.iter().any(|r| text.contains(r)), "{variable}: {text}");
         }
     }
 
-    /// The tokenizers of the model files the tests name, with the name of
-    /// the variable: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B`,
-    /// `ARES_TEST_FLASH_NEXT`. Reading the metadata of a file needs no GPU.
+    /// The variables that name model files: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
+    /// `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
+    const MODEL_FILES: [&str; 4] = [
+        "ARES_TEST_QWEN35_0_8B",
+        "ARES_TEST_QWEN38_27B",
+        "ARES_TEST_FLASH_NEXT",
+        "ARES_TEST_QWEN4_35B",
+    ];
+
+    /// The tokenizers of the model files the tests name ([`MODEL_FILES`]), with the name of
+    /// the variable. Reading the metadata of a file needs no GPU.
     fn model_tokenizers() -> Vec<(&'static str, Tokenizer)> {
         let mut found = Vec::new();
-        for variable in ["ARES_TEST_QWEN35_0_8B", "ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT"] {
+        for variable in MODEL_FILES {
             match std::env::var_os(variable) {
                 Some(path) => found.push((
                     variable,
@@ -1029,12 +1042,17 @@ mod tests {
             assert!(continued.ends_with("The user wants"), "{variable}: {continued:?}");
             assert!(turn(&continued).contains("<think>"), "{variable}: {continued:?}");
             assert!(!turn(&continued).contains("</think>"), "{variable}: {continued:?}");
-            // The tags of the thinking print, so the engine finds them in a prompt.
+            // The tags of the thinking print, so the engine finds them in a prompt: as the text
+            // of their tokens, or (Qwen4's control tokens) as the tags the format preserves.
+            let preserved = preserved_tags(&tokenizer, &chat_format(&tokenizer, &chat));
             for tag in ["<think>", "</think>"] {
                 let id = tokenizer
                     .encode(tag, EncodeOptions { add_special: false, parse_special: true });
                 let mut text = Vec::new();
-                piece(&tokenizer, id[0], &mut text);
+                match preserved.contains(&id[0]) {
+                    true => text.extend_from_slice(tokenizer.piece(id[0], true).unwrap()),
+                    false => piece(&tokenizer, id[0], &mut text),
+                }
                 assert_eq!((id.len(), text.as_slice()), (1, tag.as_bytes()), "{variable}");
             }
             // A last message that is not the assistant's has nothing to continue.

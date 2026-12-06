@@ -2044,3 +2044,200 @@ fn pruning_touches_only_what_the_file_alone_holds() {
         }
     }
 }
+
+/// Every layer of a real model (`ARES_TEST_QWEN4_35B`, `ARES_TEST_FLASH_NEXT`: the first part
+/// of the file), each fed the reference's input, against the reference: the prompt of a
+/// question in steps of eight rows (the decode kernels), of one row, and in one wide step,
+/// with every expert that has no slot uploaded (`Serve::Stream`: the device's arithmetic
+/// alone), and the logits of the prompt's last row. Prints, per kind of layer, the largest
+/// relative RMS difference, the layers whose residual is off by more than
+/// `ARES_TEST_LAYER_REPORT` (default 0.05), and how many rows of layers picked other experts
+/// than the reference.
+///
+/// Measured 2026-12-06 on the RTX 4070 (Qwen4-35B-A3B UD-Q4_K_XL; Flash-Next Swift IQ2_XS),
+/// steps of eight rows: recurrent core 1.5e-2 (1.3e-2), attention core 2.7e-2 (3.4e-2), the
+/// experts of rows with the reference's picks 2.0e-2 (2.2e-2), 94 % (93 %) of the rows of a
+/// layer with the reference's experts, the last row's logits 9.2e-3 (1.4e-2) off; a wide step
+/// and steps of one row alike. The bounds are these with room. With `ARES_TEST_LAYER_CHAIN=1`
+/// every layer reads the device's own residual and nothing is asserted: the differences add up
+/// as in a run (after the last layer 21 % for the 35B in steps of eight rows, 12 % in a wide
+/// step; Flash-Next 6.5 % and 2.5 %).
+#[test]
+fn every_layer_of_a_real_model_against_the_reference() {
+    let Some(devices) = devices() else { return };
+    let report: f64 =
+        std::env::var("ARES_TEST_LAYER_REPORT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
+    for variable in ["ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT"] {
+        let Some(path) = std::env::var_os(variable) else {
+            eprintln!("skipped: set {variable} to the first part of the model's file");
+            continue;
+        };
+        let gguf = Gguf::open(&path).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let reference = Reference::new(&c, &w);
+        let tokenizer = ares_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+        let options = ares_tokenizer::ChatOptions {
+            add_generation_prompt: true,
+            enable_thinking: false,
+            ..ares_tokenizer::ChatOptions::default()
+        };
+        let message =
+            ares_tokenizer::Message::new("user", "Explain in three sentences why the sky is blue.");
+        let text = tokenizer.render_chat(&[message], &[], &options).unwrap();
+        let prompt = tokenizer
+            .encode(text, ares_tokenizer::EncodeOptions { add_special: true, parse_special: true });
+        let n = prompt.len();
+        let shapes: [(&str, Vec<usize>); 3] = [
+            ("steps of eight rows", (0..n).step_by(8).map(|at| (n - at).min(8)).collect()),
+            ("steps of one row", vec![1; n]),
+            ("one wide step", vec![n]),
+        ];
+        // `ARES_TEST_LAYER_STEPS` (`eight`, `one`, `wide`, separated by commas) runs fewer;
+        // `ARES_TEST_LAYER_CHAIN=1` lets every layer read the device's residual, so that the
+        // differences add up as in a run.
+        let asked = std::env::var("ARES_TEST_LAYER_STEPS").unwrap_or_default();
+        let chain = std::env::var("ARES_TEST_LAYER_CHAIN").is_ok_and(|v| v == "1");
+        for (name, steps) in shapes {
+            if !asked.is_empty() && !asked.split(',').any(|word| name.contains(word)) {
+                continue;
+            }
+            let mut opts = options_of_real(devices.len(), c.n_layer);
+            opts.model.serve = Serve::Stream;
+            let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+            session.fill(&mut |_| Vec::new()).unwrap();
+            let mut state = SequenceState::new(&c);
+            let mut worst = [[0.0f64; 3]; 2];
+            let mut at_layer = [[0usize; 3]; 2];
+            let mut same_picks_experts = [0.0f64; 2];
+            let (mut rows, mut same_picks, mut flipped) = (0, 0, 0);
+            let mut at = 0;
+            let mut logits = (Vec::new(), Vec::new());
+            for (i, &count) in steps.iter().enumerate() {
+                let tokens = &prompt[at..at + count];
+                let layers = expected(&reference, &c, &w, &state, tokens);
+                let last = i + 1 == steps.len();
+                let wanted = if last { Wanted::Last } else { Wanted::None };
+                let mut probe = Compare::new(&layers, &c, [[0.0; 3]; 2]);
+                let mut by_layer = PerLayer {
+                    inner: &mut probe,
+                    residual: Vec::new(),
+                    same_picks_experts: [0.0; 2],
+                    chain,
+                };
+                session
+                    .step_probed(&[Rows { slot: 0, tokens, direct: true, wanted }], &mut by_layer)
+                    .unwrap();
+                for kind in 0..2 {
+                    same_picks_experts[kind] =
+                        same_picks_experts[kind].max(by_layer.same_picks_experts[kind]);
+                }
+                for (layer, error) in by_layer.residual {
+                    if error > report || (chain && last && layer + 1 == c.n_layer) {
+                        eprintln!("    {name}: step {i} layer {layer}: residual {error:.3e}");
+                    }
+                }
+                for kind in 0..2 {
+                    for part in 0..3 {
+                        if probe.worst[kind][part] > worst[kind][part] {
+                            worst[kind][part] = probe.worst[kind][part];
+                            at_layer[kind][part] = i;
+                        }
+                    }
+                }
+                rows += probe.rows;
+                same_picks += probe.same_picks;
+                flipped += probe.flipped;
+                let window = reference
+                    .window(&state, tokens, if last { LogitRows::Last } else { LogitRows::None })
+                    .unwrap();
+                if last {
+                    logits = (
+                        session.logits(0).unwrap().to_vec(),
+                        window.logits_of(count - 1).unwrap().to_vec(),
+                    );
+                }
+                reference.commit(&mut state, &window, count).unwrap();
+                at += count;
+            }
+            let (got, want) = logits;
+            eprintln!(
+                "  {variable}, {} device(s), {name}: recurrent layers: core {:.2e}, experts \
+                 {:.2e}, residual {:.2e}; attention layers: core {:.2e}, experts {:.2e}, \
+                 residual {:.2e} (the worst in steps {at_layer:?}); experts of rows with the \
+                 reference's picks {:.2e} and {:.2e}; {same_picks} of {rows} rows \
+                 of layers with the reference's experts, {flipped} attention rows read other \
+                 blocks at a near tie; the last row's logits {:.2e} off, its token {} against \
+                 the reference's {}",
+                devices.len(),
+                worst[0][0],
+                worst[0][1],
+                worst[0][2],
+                worst[1][0],
+                worst[1][1],
+                worst[1][2],
+                same_picks_experts[0],
+                same_picks_experts[1],
+                rel_rms(&got, &want),
+                arg_max(&got),
+                arg_max(&want),
+            );
+            assert!(got.iter().all(|v| v.is_finite()));
+            if chain {
+                continue;
+            }
+            assert!(worst[0][0] < 3e-2 && worst[1][0] < 5e-2, "{variable}, {name}: the cores");
+            assert!(
+                same_picks_experts.iter().all(|e| *e < 4e-2),
+                "{variable}, {name}: the experts {same_picks_experts:?}"
+            );
+            assert!(same_picks * 10 >= rows * 9, "{variable}, {name}: {same_picks} of {rows}");
+            let error = rel_rms(&got, &want);
+            assert!(error < 3e-2, "{variable}, {name}: the logits {error:.2e}");
+            assert!(is_near_best(arg_max(&got), &want, error), "{variable}, {name}: the token");
+        }
+    }
+}
+
+/// The options of a real model on `devices` devices: the slots its sizes give, a RAM tier of
+/// 2 GiB, and the misses from the file.
+fn options_of_real(devices: usize, n_layer: usize) -> SessionOptions {
+    let mut opts = options(devices, n_layer, CacheFormat::Q8);
+    opts.model.reserve = None;
+    opts.model.cpu_workers = None;
+    opts.model.part.max_rows = 256;
+    opts.ram_tier = Some(2 << 30);
+    opts
+}
+
+/// [`Compare`] that keeps each layer's residual difference too, and the largest difference of
+/// the experts' output of a row whose picks are the reference's, by kind of layer.
+struct PerLayer<'p, 'a> {
+    inner: &'p mut Compare<'a>,
+    residual: Vec<(usize, f64)>,
+    same_picks_experts: [f64; 2],
+    /// Whether the layers read the device's residual instead of the reference's.
+    chain: bool,
+}
+
+impl Probe for PerLayer<'_, '_> {
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        // A chain keeps the device's own residual: the differences add up over the layers.
+        self.inner.before(layer).filter(|_| !self.chain)
+    }
+
+    fn after(&mut self, layer: usize, out: LayerOut<'_>) {
+        let want = &self.inner.expected[layer];
+        self.residual.push((layer, rel_rms(out.residual, &want.output)));
+        let n = out.ffn.len() / out.picks.len().max(1);
+        let kind = usize::from(self.inner.attention[layer]);
+        for (row, (got, picks)) in out.picks.iter().zip(&want.picks).enumerate() {
+            if got == picks {
+                let at = row * n..(row + 1) * n;
+                let error = rel_rms(&out.ffn[at.clone()], &want.ffn[at]);
+                self.same_picks_experts[kind] = self.same_picks_experts[kind].max(error);
+            }
+        }
+        self.inner.after(layer, out);
+    }
+}
