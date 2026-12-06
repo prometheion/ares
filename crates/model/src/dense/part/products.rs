@@ -14,6 +14,7 @@ use super::super::load::{Mat, RecurrentW};
 use super::profile::Phase;
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
+use crate::dense::DenseArchitecture;
 
 /// The prepared forms of an input that the products of a group of matrices
 /// read.
@@ -30,7 +31,7 @@ pub(super) struct Forms {
 
 /// What a merge has prepared of an input already.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     /// All rows quantized in one layout at `act_q`, with their f32 copy.
     pub(super) int8: bool,
     /// All rows as f16 at `act_h`.
@@ -50,7 +51,7 @@ pub(super) enum Normed {
     Prepared(Prepared),
 }
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     // --- products ----------------------------------------------------------------
 
     /// Which kernel family multiplies the matrix `m` in the file's layout
@@ -116,7 +117,7 @@ impl<B: Gpu> Part<B> {
         batched: bool,
         n_in: u32,
         n: u32,
-    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<B> {
+    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<B, A> {
         let act_q = self.at(self.s.act_q);
         let per = if batched { MAX_BATCH } else { n.max(1) };
         let stride = B::Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);
@@ -134,7 +135,7 @@ impl<B: Gpu> Part<B> {
     ///
     /// `x` must address `n * n_in` f32 values on the stream's device, unless
     /// `have.int8`; the scratch must hold what `have` names.
-    pub(super) unsafe fn prepare(
+    pub(crate) unsafe fn prepare(
         &self,
         stream: &B::Stream,
         x: DevicePtr,
@@ -203,7 +204,7 @@ impl<B: Gpu> Part<B> {
     ///
     /// `o` and `z` must address `n` rows of the block's value heads on the
     /// stream's device.
-    pub(super) unsafe fn gated_norm(
+    pub(crate) unsafe fn gated_norm(
         &self,
         stream: &B::Stream,
         r: &RecurrentW,
@@ -264,7 +265,7 @@ impl<B: Gpu> Part<B> {
     ///
     /// `gate` and `up` must address `n * inner` f32 values on the stream's
     /// device.
-    pub(super) unsafe fn swiglu(
+    pub(crate) unsafe fn swiglu(
         &self,
         stream: &B::Stream,
         gate: DevicePtr,
@@ -309,7 +310,7 @@ impl<B: Gpu> Part<B> {
     /// # Safety
     ///
     /// `weight` must address `d` f32 values on the stream's device.
-    pub(super) unsafe fn normed_input(
+    pub(crate) unsafe fn normed_input(
         &mut self,
         env: &StepEnv<'_, B>,
         weight: DevicePtr,
@@ -338,7 +339,7 @@ impl<B: Gpu> Part<B> {
     /// # Safety
     ///
     /// `y` must address `n * m.n_out` f32 values on the stream's device.
-    pub(super) unsafe fn product(
+    pub(crate) unsafe fn product(
         &self,
         stream: &B::Stream,
         m: &Mat,
@@ -416,7 +417,7 @@ impl<B: Gpu> Part<B> {
     /// Adds the result `p` of a half block to the residual stream. (Under a
     /// tensor split `p` is a partial result and the merges of
     /// `Part::enqueue_tensor` do this.)
-    pub(super) fn merge(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+    pub(crate) fn merge(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let n = env.dims.n_rows;
         let (x, p) = (self.rows(self.s.x, self.d), self.rows(self.s.p, self.d));
         // SAFETY: `x` and `p` hold the step's rows of `d` values.
@@ -426,7 +427,7 @@ impl<B: Gpu> Part<B> {
 
     /// Zeroes the partial result: this device holds nothing of the part of the
     /// block that is being summed.
-    pub(super) fn zero_partial(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+    pub(crate) fn zero_partial(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let bytes = env.dims.n_rows as usize * self.d as usize * 4;
         // SAFETY: `p` holds the step's rows.
         unsafe { env.stream.fill(self.rows(self.s.p, self.d), 0, bytes)? };

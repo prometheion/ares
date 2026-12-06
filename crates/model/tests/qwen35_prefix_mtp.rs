@@ -72,7 +72,7 @@ impl Rig {
         let ram = PinnedRam::new(1 << 30);
         let part = Part::open(
             &c.shape(),
-            w,
+            &w.tensors(),
             placement,
             &options,
             PartSetup {

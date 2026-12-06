@@ -134,7 +134,7 @@ fn worst_logits(device: &Device, model: &[u8], what: &str, rows: &[usize]) -> f6
             window_rows: 16,
             ..Options::default()
         };
-        let mut harness = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+        let mut harness = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
         let out: Vec<u32> = (0..n as u32).collect();
         let logits = harness.step(&direct(n, 0), &ids[..n], &out).unwrap();
         let vocab = logits.len() / n;

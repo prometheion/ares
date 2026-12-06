@@ -8,13 +8,14 @@
 //! CPU references share. `chat` is the way from a request's prompt to a model's
 //! tokens; `drafters` writes a drafter smaller; the blocks (`blocks/`) are the
 //! parts of a step every model is built from, and `files` is what every model
-//! reads from its GGUF files the same way. The dense pipeline (`dense/`) runs
-//! every dense model on the devices; `qwen4exp` still carries the mixture's
-//! own (`docs/dev/architecture/pipelines.md`).
+//! reads from its GGUF files the same way. The dense pipeline ([`dense`]) runs
+//! every dense model on the devices, generic over its architecture
+//! (`qwen35::device` names it for `qwen35`); `qwen4exp` still carries the
+//! mixture's own (`docs/dev/architecture/pipelines.md`).
 
 mod blocks;
 pub mod chat;
-mod dense;
+pub mod dense;
 pub mod dflash;
 pub mod drafters;
 pub mod files;

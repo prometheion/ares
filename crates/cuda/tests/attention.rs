@@ -31,7 +31,12 @@ mod common;
 const TILE: usize = 128;
 
 /// What the rows of K and V are drawn from.
-impl Rng {
+trait KvDraws {
+    fn gaussian(&mut self) -> f32;
+    fn kv_value(&mut self, channel: f32) -> f32;
+}
+
+impl KvDraws for Rng {
     fn gaussian(&mut self) -> f32 {
         let u1 = (self.unit() + 1.0) * 0.5 + 1e-7;
         let u2 = self.unit();

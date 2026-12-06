@@ -10,6 +10,9 @@
 //! `ARES_TEST_GGUF=<model.gguf>` adds the check on real tensors: the
 //! smallest matrix of every type with a fast kernel that the model contains.
 //!
+//! The CPU emulation and the deviations are `ares_testing::matvec`'s, which the Vulkan
+//! backend's tests use too.
+//!
 //! What the tests prove. The kernels multiply a quantized weight matrix with
 //! activations that were quantized to int8, so there are two claims, checked
 //! separately:
@@ -26,6 +29,7 @@
 use ares_core::GgmlType;
 use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, Stream};
 use ares_quant::act;
+use ares_testing::matvec::{Deviation, deviation};
 use common::blocks::{TYPES, is_float, random_blocks};
 use common::{Rng, f32_bytes, gpus, read_f32};
 
@@ -60,37 +64,6 @@ fn shapes_for(ty: GgmlType) -> Vec<(usize, usize, usize)> {
         // Many thread blocks.
         (bv * 4, 3000, 3),
     ]
-}
-
-/// How far a kernel result is from the two references.
-#[derive(Debug)]
-struct Deviation {
-    /// Largest `|have - emulation| / sum of |w x^|` over the outputs: rounding
-    /// of the f32 sums only.
-    tight: f64,
-    /// `rms(have - exact) / rms(exact)` and `max|have - exact| / max|exact|`,
-    /// with `exact` the product of the weights with the unquantized
-    /// activations: the cost of quantizing the activations.
-    loose_rms: f64,
-    loose_max: f64,
-    /// `rms(have - exact)` over the typical size of a sum of this kind,
-    /// `sqrt(sum of (w x)^2)` per output. The two above are relative to the
-    /// outputs, which for a handful of random sums can be small by chance; this
-    /// one is stable and is what the tests assert on.
-    loose_scaled: f64,
-}
-
-impl Deviation {
-    /// The numbers in one line, for the log of a run.
-    fn describe(&self) -> String {
-        format!(
-            "vs the emulation {:.1e} of the magnitude; vs the f32 product: rms {:.3}%, max {:.3}%, {:.3}% of a sum's size",
-            self.tight,
-            self.loose_rms * 100.0,
-            self.loose_max * 100.0,
-            self.loose_scaled * 100.0
-        )
-    }
 }
 
 /// Runs `Kernels::matvec` on `w` (n_out rows of n_in values of `ty`) with the
@@ -138,50 +111,7 @@ fn check_matvec(
     }
     stream.synchronize().unwrap();
     let have = read_f32(&dy, n_batch * n_out);
-
-    let mut weights = vec![0f32; n_in * n_out];
-    ares_quant::dequantize(ty, w, &mut weights).unwrap();
-    let mut worst_tight = 0f64;
-    let (mut err2, mut ref2, mut err_max, mut ref_max, mut scale2) = (0f64, 0f64, 0f64, 0f64, 0f64);
-    for b in 0..n_batch {
-        let xb = &x[b * n_in..][..n_in];
-        // The float types take any row length; their activations are not quantized.
-        let groups: Vec<act::Group> =
-            if is_float(ty) { Vec::new() } else { act::groups(xb).collect() };
-        for r in 0..n_out {
-            let row = &weights[r * n_in..][..n_in];
-            let (mut emulated, mut magnitude, mut exact, mut squares) = (0f64, 0f64, 0f64, 0f64);
-            for (k, weight) in row.iter().enumerate() {
-                let w = f64::from(*weight);
-                // The float types multiply the activations as they are.
-                let xq = if is_float(ty) {
-                    f64::from(xb[k])
-                } else {
-                    let group = &groups[k / act::GROUP];
-                    f64::from(group.d) * f64::from(group.codes[k % act::GROUP])
-                };
-                emulated += w * xq;
-                magnitude += (w * xq).abs();
-                exact += w * f64::from(xb[k]);
-                squares += (w * f64::from(xb[k])).powi(2);
-            }
-            let h = f64::from(have[b * n_out + r]);
-            let off = (h - emulated).abs() / magnitude.max(1e-30);
-            worst_tight = worst_tight.max(if off.is_nan() { f64::INFINITY } else { off });
-            err2 += (h - exact).powi(2);
-            ref2 += exact.powi(2);
-            scale2 += squares;
-            err_max = err_max.max((h - exact).abs());
-            ref_max = ref_max.max(exact.abs());
-        }
-    }
-    let n = (n_batch * n_out) as f64;
-    Deviation {
-        tight: worst_tight,
-        loose_rms: (err2 / n).sqrt() / (ref2 / n).sqrt().max(1e-30),
-        loose_max: err_max / ref_max.max(1e-30),
-        loose_scaled: (err2 / n).sqrt() / (scale2 / n).sqrt().max(1e-30),
-    }
+    deviation(ty, w, x, n_in, n_out, n_batch, &have)
 }
 
 /// The values of the quantizing kernel are exactly the CPU's: the int8 codes,
