@@ -9,12 +9,13 @@ use ares_runtime::expert_store::StoreConfig;
 
 use super::super::feed::Layout;
 use super::super::options::ModelOptions;
-use super::super::part::{Frame, Options, PartShape};
+use super::super::part::{Frame, MTP_KV, Options, PartShape};
 use super::super::placement::{
     Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
 };
 use super::OpenError;
 use crate::qwen4exp::Config;
+use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
 
 /// The rows of a step to open the model with on `devices`: as many as the scratch of a step
@@ -276,6 +277,31 @@ pub fn page_parts(
 ) -> Result<Vec<(u64, u64)>, OpenError> {
     let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
     page_parts_for(&Config::from_gguf(gguf)?, &multiprocessors, &opts.part, placement)
+}
+
+/// The options of the MTP block's part beside a head's part opened with `part`:
+/// one layer that drafts up to the decode kernels' rows, in the block's cache
+/// format.
+pub(super) fn mtp_block_options(part: &Options) -> Options {
+    Options {
+        kv: MTP_KV,
+        max_rows: MAX_BATCH,
+        logit_rows: MAX_BATCH,
+        window_rows: 0,
+        host_logits: false,
+        profile: None,
+        ..part.clone()
+    }
+}
+
+/// The bytes of K and V the MTP block adds to a page beyond VRAM, in host
+/// memory beside the model's ([`page_parts`]), when the model's parts are
+/// opened with `opts`.
+pub fn mtp_page_bytes(config: &Config, opts: &Options) -> Result<u64, OpenError> {
+    let block = mtp_config(config);
+    let frame =
+        Frame::new(&block, &mtp_block_options(opts), &PartShape::whole(&block, 0..1, true), 1)?;
+    Ok(frame.page_parts().0)
 }
 
 /// [`page_parts`] on devices that are not open, of which the multiprocessors

@@ -418,6 +418,16 @@ impl ContextPlan {
         self.held
     }
 
+    /// The least context a model is served with when the devices hold less of
+    /// its own than that: [`SINGLE_DEVICE_MIN_CONTEXT`] tokens, or the model's
+    /// own where that is less. `None` when the plan holds at least that, and
+    /// always for a context the operator named: that one is what was asked,
+    /// however small, and fails only where it does not fit.
+    pub fn too_short(&self) -> Option<u32> {
+        let least = SINGLE_DEVICE_MIN_CONTEXT.min(self.wanted);
+        (!self.asked && self.held < least).then_some(least)
+    }
+
     /// Why the context is what it is, for the plan's line in the log.
     pub fn why(&self) -> String {
         const RAM: &str = "K and V in page-locked RAM as the sequences grow into it, the \
@@ -716,6 +726,22 @@ mod tests {
         // four sequences of 128k cells each, is what was asked.
         let asked = ContextPlan::new(Some(524_288), 262_144, own, 4, true);
         assert!(asked.asked && asked.context() == 524_288, "{asked:?}");
+        // Of the model's own context the devices must hold the least a model is
+        // served with; a context that was named may be smaller than that (a
+        // small machine leaves its RAM to the experts) and is what was asked.
+        let holding = |tokens| pool_pages(tokens, 1);
+        assert_eq!(plan.too_short(), None);
+        assert_eq!(ContextPlan::new(None, 262_144, holding(8192), 1, true).too_short(), None);
+        assert_eq!(
+            ContextPlan::new(None, 262_144, holding(4096), 1, true).too_short(),
+            Some(SINGLE_DEVICE_MIN_CONTEXT)
+        );
+        assert_eq!(ContextPlan::new(None, 4096, holding(4096), 1, true).too_short(), None);
+        assert_eq!(ContextPlan::new(None, 4096, holding(2048), 1, true).too_short(), Some(4096));
+        for small in [2048, 4096] {
+            let named = ContextPlan::new(Some(small), 262_144, holding(small), 1, true);
+            assert_eq!((named.context(), named.too_short()), (small, None));
+        }
         assert!(asked.why().starts_with("as asked; K and V in page-locked RAM"), "{}", asked.why());
         // A worker without attention layers holds no keys.
         assert_eq!(

@@ -44,7 +44,7 @@ use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
 use super::open::PartReport;
 use super::options::ModelOptions;
-use super::part::{Frame, MTP_KV, Options, PAGE_ENTRY, PartShape, Pieces};
+use super::part::{Frame, MTP_KV, PAGE_ENTRY, PartShape, Pieces};
 use super::placement::{PartPlan, Placement};
 use super::prune::PruneMask;
 use super::usage::{Log, ProfileReport, Usage, UsageStats};
@@ -68,8 +68,8 @@ use meeting::Meeting;
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{
-    batch_rows, drafter_bytes, memory_of, page_parts, page_parts_for, place, place_for,
-    reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
+    batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts, page_parts_for, place,
+    place_for, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
 };
 use plan::{place_in, widest_rows};
 
@@ -463,15 +463,7 @@ impl Qwen4Exp {
         // What the block keeps of a sequence (its slot and the carry) and of
         // a page (its K/V group and pooled keys), next to the head's part.
         let block = mtp_config(c);
-        let block_opts = Options {
-            kv: MTP_KV,
-            max_rows: MAX_BATCH,
-            logit_rows: MAX_BATCH,
-            window_rows: 0,
-            host_logits: false,
-            profile: None,
-            ..self.opts.part.clone()
-        };
+        let block_opts = plan::mtp_block_options(&self.opts.part);
         let frame = Frame::new(&block, &block_opts, &PartShape::whole(&block, 0..1, true), 1)?;
         // The block's K and V of a far page lie in host memory beside the model's.
         if let Some(far) = &mut self.far {

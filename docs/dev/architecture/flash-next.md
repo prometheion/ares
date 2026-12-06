@@ -279,8 +279,9 @@ the device for the sampler.
 default both cards on every layer when each can write the other's memory), the
 context, and the RAM. The dense parts take 2.9 GiB on the first card and 0.4
 on the second; what the cards have left is slots for experts. The context
-costs slots; without `--context` it is the model's own all the same (the
-owner's rule of 2026-11-22, for both models), 262 144 cells. Its K and V lie
+costs slots; without `--context` it is the model's own (the owner's rule of
+2026-11-22, for both models; 262 144 cells for Flash-Next) as far as its keys
+fit, see below. Its K and V lie
 in page-locked RAM as sequences grow into them, all but those of page 0 (see
 "K and V beyond VRAM" below, `plan::NEAR_PAGES`), and the indexer's keys of
 every page in VRAM. A context named with `--context` (for all sequences
@@ -290,7 +291,10 @@ is placed the same way (the owner, 2026-11-24), and refused when its keys do
 not fit beside the fewest slots the layers need. Of the model's own context the
 keys may take at most half of the room above those slots (`plan::key_pages`,
 `plan::KEYS_SHARE`): a card of 4 GiB holds the keys of 104 448 of the 35B's
-1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`). Options that mean nothing for the
+1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`). What fits
+of the model's own must be at least 8192 tokens (`plan::ContextPlan::too_short`);
+a context named with `--context` may be smaller (a small machine may leave its
+RAM to the experts) and fails only where its keys do not fit. Options that mean nothing for the
 model are errors that name them: `--shares`, `--draft-vocab`, more sequences than the eight rows of a
 generating step (`--parallel`), and `--window` without a drafter or beyond
 the eight rows of a step that verifies. `--drafters mtp` with a file that carries no block takes
@@ -327,12 +331,15 @@ gives the tier is measured in
   of them), and so do the exact entries of the tile formats. The MTP block's
   K and V (one layer, `q4`) lie where the model's do since 2026-12-06: its
   part opens a far pool of its own (`MtpBlock::open_far`), which the flow locks
-  with the parts' (`Flow::far`). Before, the block kept all pages in VRAM:
+  with the parts' (`Flow::far`), and the load counts them in the K and V
+  beyond VRAM that it says `--ram` must hold (`mtp_page_bytes`). Before, the block kept all pages in VRAM:
   720 MiB with its keys for the 35B's context of 1 048 576 tokens on one
   RTX 4070, 128 MiB since.
 - *Which pages are far.* The pool hands out its lowest free page first
-  (`PagePool`), so a short sequence lies in VRAM and a long one overflows from
-  its `near`-th page on. Its newest cells are then written over the link
+  (`PagePool`), so a sequence's cells lie in VRAM up to the `near`-th page of
+  the pool and in RAM from there on. With `plan::NEAR_PAGES` 1 (a mixture
+  since 2026-12-06) only page 0 is near, and every sequence's K and V lie in
+  RAM. Its newest cells are then written over the link
   (12 x 1088 bytes a decode row: nothing).
 - *Memory.* The far pool is address space (`MAP_NORESERVE`), of which pieces
   of about 64 MiB over all layers are locked and mapped for the device
@@ -352,7 +359,11 @@ gives the tier is measured in
   step and answered no command for half a minute while the next request
   waited (seen in the merge check of 2026-11-23; `cache/tests.rs`
   `far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive`).
-  The flow
+  One request's worth of them is the prompt cache's floor all the same
+  (`Books::far_keep`), which the tier of experts does not take, so that the
+  next turn of a conversation finds its pages; with page 0 alone near that is
+  all of a request's K and V (1.33 GiB after 128k tokens of the 35B), and the
+  load says how much it may be (the `context:` line). The flow
   keeps the books of which pages the tables name (and which a transfer
   brings in), and the conductor locks the pieces the step reaches before it
   hands the step over (`Model::before_step`, `Flow::before_step`,
