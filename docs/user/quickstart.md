@@ -63,8 +63,9 @@ target/release/ares setup
 It says what the machine has, asks for the model (Qwen3.8 27B or Flash-Next) and then for its quant, each
 with its download and what it would be here (the devices and the context, or the share of the experts in
 VRAM and RAM). The quant Ares recommends is the default, so Enter at every question is a served model. It
-fetches the files from Hugging Face (sha256 checked, into `~/.local/share/ares/models` or `--models-dir`),
-writes the model's MTP drafter in four and in two bits, loads the model once to choose between them and to
+fetches the files from Hugging Face (sha256 checked, into `~/.local/share/ares/models` or `--models-dir`;
+its line names the quant and the part it is on, `UD-IQ3_XXS, file 3 of 4`, and the drafter's file has a
+line of its own), writes the model's MTP drafter in four and in two bits, loads the model once to choose between them and to
 see that it runs, and writes `ares.ini` (`ares-2.ini` where that is there: a file that is there is never
 changed). Then:
 
