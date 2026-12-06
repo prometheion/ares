@@ -151,11 +151,15 @@ pub struct LayerSpec {
     pub offsets: [u64; 3],
     /// Bytes from one slot to the next.
     pub slot_bytes: u64,
-    /// Every expert of the layer has a slot in VRAM for as long as the store
-    /// lives, outside the tiers: the experts of a drafter, which make every
-    /// link of a chain and must never be waited for. Their bytes come out of
-    /// the device's budget before the tiers get theirs.
-    pub resident: bool,
+    /// The layer of a drafter (a model's MTP block): its experts are in the tiers by their
+    /// heat like any layer's, but its steps run on the device alone, a chain of links that
+    /// the host neither waits for nor reads before the step ends. So a link leaves out a pick
+    /// that has no slot in VRAM instead of waiting for it (`kernels/expert_drafter.cuh`), and
+    /// the store hears of its picks as counts after the step ([`ExpertStore::record_counts`]),
+    /// never as a route record: the layer never misses, takes no transit, reads nothing ahead
+    /// and lends no VRAM, and while a step that only drafts runs nothing of it is evicted
+    /// ([`ExpertStore::drafting`]).
+    pub drafter: bool,
 }
 
 /// What looks at the bytes of an expert read from the file ([`ExpertStore::check_values`]):
@@ -207,6 +211,12 @@ pub struct StoreConfig {
     /// of RAM hold the rest for the CPU, and the store never uploads into a slot whose
     /// expert the running step picked. Without it every layer has a step's picks in VRAM.
     pub cpu_serves: bool,
+    /// The slots a drafter's layer ([`LayerSpec::drafter`]) takes in each round of a slot per
+    /// layer: 1, or where two devices share each layer of the model (each holds slots for half
+    /// of its experts) as many as share them, since the drafter's layer holds all of its experts
+    /// on one device. So the drafter keeps the share of its experts in VRAM that the model's
+    /// layers have.
+    pub drafter_rounds: usize,
 }
 
 impl StoreConfig {
@@ -232,7 +242,13 @@ impl StoreConfig {
             ram_piece: PIECE as u64,
             read_left: true,
             cpu_serves: false,
+            drafter_rounds: 1,
         }
+    }
+
+    /// The slots `layer` takes in each round of a slot per layer.
+    fn weight(&self, layer: &LayerSpec) -> usize {
+        if layer.drafter { self.drafter_rounds.max(1) } else { 1 }
     }
 
     /// The slots a layer needs in VRAM for steps of `rows` rows: what they
@@ -265,8 +281,8 @@ struct Geometry {
     lens: [usize; 3],
     /// Where each matrix's read buffer starts in a RAM slot.
     ram_bases: [usize; 3],
-    /// Every expert has a VRAM slot for good ([`LayerSpec::resident`]).
-    resident: bool,
+    /// A drafter's layer ([`LayerSpec::drafter`]).
+    drafter: bool,
 }
 
 /// The slots a store will have: what [`StorePlan::new`] works out, for
@@ -342,10 +358,6 @@ impl StorePlan {
         self.n_experts
     }
 }
-
-/// The RAM slots of a resident layer: what its experts pass through from the
-/// file into VRAM when the store is filled.
-const RESIDENT_PASSAGE: usize = 8;
 
 /// Where a missing expert was when its layer's record arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,6 +601,9 @@ pub struct ExpertStore<D: SlotDevice> {
     ram_skip: Vec<Vec<[u32; 3]>>,
     step: u64,
     in_step: bool,
+    /// A step that only drafts runs: its links read the drafter layers' slots without the
+    /// store's knowing which ([`ExpertStore::drafting`]).
+    drafting: bool,
     /// When the running step began: the one clock of a step, which the CPU
     /// half and the read-ahead both take its time from.
     step_began: Option<Instant>,
@@ -672,16 +687,6 @@ fn ram_source(ram: &SlotSet, stats: &mut StoreStats, expert: u32) -> Source {
     }
 }
 
-/// The bytes of VRAM the experts that stay resident on `device` take: all
-/// `n_experts` of each such layer.
-fn resident_bytes(layers: &[LayerSpec], device: usize, n_experts: usize) -> u64 {
-    layers
-        .iter()
-        .filter(|s| s.resident && s.device == device)
-        .map(|s| s.slot_bytes * n_experts as u64)
-        .sum()
-}
-
 /// The fewest slots each layer has in each tier.
 ///
 /// A decode step of `max_rows` rows can pick `max_rows * top_k` experts of a layer, and the
@@ -711,7 +716,7 @@ impl Floors {
         let least = config.vram_floor().min(step);
         let device_floor: Vec<usize> = (0..budget.len())
             .map(|device| {
-                let fit = Self::fit(layers, budget, device, n_experts);
+                let fit = Self::fit(config, layers, budget, device, n_experts);
                 if config.cpu_serves && fit < step { fit.max(least) } else { step }
             })
             .collect();
@@ -730,19 +735,27 @@ impl Floors {
         Self { vram, ram, step, least }
     }
 
-    /// The slots each layer of `device` can have: the bytes of its budget beside the experts
-    /// that stay resident, over the bytes a slot of each of its other layers takes.
-    fn fit(layers: &[LayerSpec], budget: &[u64], device: usize, n_experts: usize) -> usize {
-        let round: u64 =
-            layers.iter().filter(|s| s.device == device && !s.resident).map(|s| s.slot_bytes).sum();
-        let resident = resident_bytes(layers, device, n_experts);
-        let left = budget.get(device).copied().unwrap_or(0).saturating_sub(resident);
-        tier::rounds(left, round, n_experts)
+    /// The slots each layer of `device` can have: the bytes of its budget over the bytes of a
+    /// round of slots there (one for each of its layers, [`StoreConfig::drafter_rounds`] for a
+    /// drafter's).
+    fn fit(
+        config: &StoreConfig,
+        layers: &[LayerSpec],
+        budget: &[u64],
+        device: usize,
+        n_experts: usize,
+    ) -> usize {
+        let round: u64 = layers
+            .iter()
+            .filter(|s| s.device == device)
+            .map(|s| s.slot_bytes * config.weight(s) as u64)
+            .sum();
+        tier::rounds(budget.get(device).copied().unwrap_or(0), round, n_experts)
     }
 
     /// Why the VRAM tier cannot be planned: the first device whose bytes for slots (what is
-    /// left beside the experts that stay resident and the transit slots) do not hold the
-    /// floor of each of its layers, with what it has and what it would need.
+    /// left beside the transit slots) do not hold the floor of each of its layers, with what
+    /// it has and what it would need.
     fn vram_short(
         &self,
         config: &StoreConfig,
@@ -754,8 +767,9 @@ impl Floors {
         let floor_of = |device: usize| {
             layers.iter().zip(&self.vram).find(|(s, _)| s.device == device).map_or(0, |(_, f)| *f)
         };
-        let short = (0..budget.len())
-            .find(|d| Self::fit(layers, budget, *d, n_experts) < floor_of(*d).min(n_experts));
+        let short = (0..budget.len()).find(|d| {
+            Self::fit(config, layers, budget, *d, n_experts) < floor_of(*d).min(n_experts)
+        });
         let Some(device) = short else {
             return format!(
                 "the VRAM budgets do not hold {} slots per layer ({} rows of {} experts and {} \
@@ -763,8 +777,7 @@ impl Floors {
                 self.step, config.max_rows, config.top_k, config.vram_reserve
             );
         };
-        let on: Vec<&LayerSpec> =
-            layers.iter().filter(|s| s.device == device && !s.resident).collect();
+        let on: Vec<&LayerSpec> = layers.iter().filter(|s| s.device == device).collect();
         let round: u64 = on.iter().map(|s| s.slot_bytes).sum();
         let floor = floor_of(device);
         let why = if config.cpu_serves {
@@ -788,7 +801,7 @@ impl Floors {
             "device {device} has {:.0} MiB for the slots of experts, room for {} slots in each of \
              the {} layers of experts it holds ({:.1} MiB a slot on average); {why}: {:.0} MiB",
             mib(budget.get(device).copied().unwrap_or(0)),
-            Self::fit(layers, budget, device, n_experts),
+            Self::fit(config, layers, budget, device, n_experts),
             on.len(),
             mib(round) / on.len().max(1) as f64,
             mib(round * floor as u64)
@@ -807,9 +820,7 @@ impl Floors {
         let needed: u64 = ram_layers
             .iter()
             .zip(&self.ram)
-            .zip(layers)
-            .filter(|(_, spec)| !spec.resident)
-            .map(|(((_, stride), floor), _)| stride * *floor as u64)
+            .map(|((_, stride), floor)| stride * *floor as u64)
             .sum();
         let short =
             layers.iter().zip(&self.vram).zip(&self.ram).find(|((_, v), _)| **v < self.step);
@@ -892,36 +903,17 @@ impl StorePlan {
                 offsets: spec.offsets,
                 lens,
                 ram_bases,
-                resident: spec.resident,
+                drafter: spec.drafter,
             });
             ram_layers.push((0usize, at as u64));
         }
         let flat = vec![0.0f32; n_experts];
         let heat: Vec<&[f32]> =
             (0..layers.len()).map(|l| profile.map_or(flat.as_slice(), |p| p.layer(l))).collect();
-        // A resident layer holds all its experts in VRAM, and in RAM the slots
-        // its experts pass through on their way from the file when the store
-        // is filled.
-        let vram_fixed: Vec<Option<usize>> =
-            layers.iter().map(|s| s.resident.then_some(n_experts)).collect();
-        let ram_fixed: Vec<Option<usize>> =
-            layers.iter().map(|s| s.resident.then_some(RESIDENT_PASSAGE)).collect();
-        for (device, budget) in config.vram_bytes.iter().enumerate() {
-            let resident = resident_bytes(layers, device, n_experts);
-            if resident > *budget {
-                return Err(plan_error(format!(
-                    "the VRAM budget of device {device} ({} MiB) does not hold the experts that \
-                     stay resident there ({} MiB)",
-                    budget >> 20,
-                    resident >> 20
-                )));
-            }
-        }
         let vram_layers: Vec<(usize, u64)> =
             layers.iter().map(|s| (s.device, s.slot_bytes)).collect();
-        // Transit and staging come out of the budgets of the tiers. A resident layer never
-        // misses, so its slots (a drafter's experts, often in more bits than the model's) do
-        // not size them.
+        // Transit and staging come out of the budgets of the tiers. A drafter's layer never
+        // misses, so its slots (often in more bits than the model's) do not size them.
         let mut transit =
             TransitPlan { pools: vec![None; config.vram_bytes.len()], ..TransitPlan::default() };
         let mut vram_budget = config.vram_bytes.clone();
@@ -929,7 +921,7 @@ impl StorePlan {
             let slots = config.transit_slots.get(device).copied().unwrap_or(0);
             let stride = layers
                 .iter()
-                .filter(|s| s.device == device && !s.resident)
+                .filter(|s| s.device == device && !s.drafter)
                 .map(|s| s.slot_bytes)
                 .max();
             if let (true, Some(stride)) = (slots > 0, stride) {
@@ -945,7 +937,7 @@ impl StorePlan {
         transit.stage_bytes = ram_layers
             .iter()
             .zip(layers)
-            .filter(|(_, spec)| !spec.resident)
+            .filter(|(_, spec)| !spec.drafter)
             .map(|((_, bytes), _)| *bytes as usize)
             .max()
             .unwrap_or(0);
@@ -957,15 +949,15 @@ impl StorePlan {
                 ))
             })?;
         let floors = Floors::new(&config, layers, &vram_budget, n_experts);
-        let vram =
-            Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &heat, &vram_fixed)
-                .ok_or_else(|| {
-                    plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
-                })?;
-        let ram = Tier::plan(n_experts, &ram_layers, &[ram_budget], &floors.ram, &heat, &ram_fixed)
+        let weights: Vec<usize> = layers.iter().map(|s| config.weight(s)).collect();
+        let vram = Tier::plan(n_experts, &vram_layers, &vram_budget, &floors.vram, &weights, &heat)
             .ok_or_else(|| {
-                plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget))
+                plan_error(floors.vram_short(&config, layers, &vram_budget, n_experts))
             })?;
+        let ram = Tier::plan(n_experts, &ram_layers, &[ram_budget], &floors.ram, &weights, &heat)
+            .ok_or_else(|| {
+            plan_error(floors.ram_short(&config, layers, &ram_layers, ram_budget))
+        })?;
         let mut vram = vram;
         for set in &mut vram.sets {
             set.keep_picks();
@@ -1028,6 +1020,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             ram_skip,
             step: 0,
             in_step: false,
+            drafting: false,
             step_began: None,
             phase: vec![Phase::Passed; layers.len()],
             reads: HashMap::new(),
@@ -1089,9 +1082,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         (self.vram.slots(layer), self.ram.slots(layer))
     }
 
-    /// Whether every expert of `layer` has a VRAM slot for good.
-    pub fn is_resident(&self, layer: usize) -> bool {
-        self.layers[layer].resident
+    /// Whether `layer` is a drafter's ([`LayerSpec::drafter`]).
+    pub fn is_drafter(&self, layer: usize) -> bool {
+        self.layers[layer].drafter
     }
 
     /// Whether `expert` of `layer` is usable in a VRAM slot, as far as the
@@ -1266,6 +1259,46 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.poll()?;
         }
         Ok(missing)
+    }
+
+    /// A step that only drafts begins (`on`) or has ended on the devices. Its links route a
+    /// drafter's layer on the device and read the slots the table names then, so while it
+    /// runs nothing of such a layer is evicted, no fill starts and the VRAM tier gives up no
+    /// piece ([`ExpertStore::shrink_vram`]).
+    pub fn drafting(&mut self, on: bool) {
+        self.drafting = on;
+    }
+
+    /// The links of a step that only drafted picked `counts[e]` times expert `e` of the
+    /// drafter's layer `layer` ([`LayerSpec::drafter`]), computed or left out: heat of the
+    /// layer, by which the steps after promote its experts into VRAM; and what no tier holds
+    /// is read into RAM, the most picked first, as a guess (into room nobody uses), from where
+    /// a promotion can take it. Without this the layer could bring in nothing while steps run:
+    /// it never misses.
+    pub fn drafter_picked(&mut self, layer: usize, counts: &[u32]) {
+        if !self.learning || !self.layers[layer].drafter {
+            return;
+        }
+        self.record_counts(layer, counts, 1.0);
+        let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
+        let mut outside: Vec<(u32, u32)> = counts
+            .iter()
+            .enumerate()
+            .map(|(expert, n)| (expert as u32, *n))
+            .filter(|(expert, n)| {
+                *n > 0
+                    && !vram.contains(*expert)
+                    && !vram.is_loading(*expert)
+                    && !ram.contains(*expert)
+                    && !ram.is_loading(*expert)
+            })
+            .collect();
+        if outside.is_empty() {
+            return;
+        }
+        outside.sort_by_key(|(expert, n)| (std::cmp::Reverse(*n), *expert));
+        let experts: Vec<u32> = outside.into_iter().map(|(expert, _)| expert).collect();
+        self.guesses.guess(&mut self.ram.sets, layer, &experts, self.step + 1);
     }
 
     /// Adds routing to the heat: `counts[e]` rows of `layer` went to expert
@@ -1495,6 +1528,9 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Whether a slot of `layer` may be emptied now: no kernel can be
     /// reading an expert the step did not pick.
     fn can_evict(&self, layer: usize) -> bool {
+        if self.drafting && self.layers[layer].drafter {
+            return false;
+        }
         !self.in_step || self.phase[layer] != Phase::Ahead
     }
 
@@ -1766,7 +1802,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         evicted: &mut Vec<(usize, u32, u32)>,
     ) -> Result<(), StoreError> {
         let reserve = self.config.vram_reserve;
-        if self.vram.sets[layer].n_free() >= reserve || self.layers[layer].resident {
+        if self.vram.sets[layer].n_free() >= reserve || self.layers[layer].drafter {
             return Ok(());
         }
         let given = self.vram.sets[layer].give_back(reserve, self.step, self.heat.layer(layer));

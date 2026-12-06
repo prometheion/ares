@@ -90,6 +90,9 @@ pub(super) fn store_config(
         config.vram_reserve = reserve;
     }
     config.cpu_serves = opts.serve != Serve::Stream;
+    // The MTP block's layer holds all its experts on one device, where each of the model's
+    // layers is shared by `per_layer` devices.
+    config.drafter_rounds = layout.per_layer;
     if opts.part.max_rows > MAX_BATCH {
         plan_transit(&mut config, layout, reader, opts.transit, room);
     }

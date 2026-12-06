@@ -493,6 +493,14 @@ impl MtpWeights<'_> {
         let form = MtpForm::of(gguf).unwrap_or(MtpForm::Packed { in_model: false });
         gguf.tensors().iter().filter(|t| form.holds(&t.name)).map(|t| t.size).sum()
     }
+
+    /// The bytes of the block's tensors in `gguf` but its experts': what lies on the device
+    /// for good, while the experts are in the tiers of the expert store.
+    pub fn dense_file_bytes(gguf: &Gguf) -> u64 {
+        let form = MtpForm::of(gguf).unwrap_or(MtpForm::Packed { in_model: false });
+        let tensors = gguf.tensors().iter().filter(|t| form.holds(&t.name));
+        tensors.filter(|t| !t.name.contains("_exps")).map(|t| t.size).sum()
+    }
 }
 
 impl<'g> MtpWeights<'g> {

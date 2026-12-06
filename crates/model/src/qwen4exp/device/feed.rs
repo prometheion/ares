@@ -111,8 +111,8 @@ pub(super) struct Layout {
     /// experts are layer 0 (a step routes it before any layer of the model),
     /// 0 without.
     pub base: usize,
-    /// The device of the MTP block and the bytes of all its experts, which
-    /// stay resident there.
+    /// The device of the MTP block and the bytes of all its experts, a layer
+    /// of the tiers there.
     pub mtp: Option<(usize, u64)>,
 }
 
@@ -141,7 +141,7 @@ impl Layout {
             gate_ty: moe.gate.ty(),
             down_ty: moe.down.ty(),
         };
-        let spec_of = |shape: &ExpertShape, device: usize, what: &str, resident: bool| {
+        let spec_of = |shape: &ExpertShape, device: usize, what: &str, drafter: bool| {
             let geometry = || Error::invalid(format!("{what}: the experts do not fit a slot"));
             Ok::<_, Error>(LayerSpec {
                 device,
@@ -151,14 +151,14 @@ impl Layout {
                     shape.down_offset().ok_or_else(geometry)?,
                 ],
                 slot_bytes: shape.slot_bytes().ok_or_else(geometry)?,
-                resident,
+                drafter,
             })
         };
         let mut mtp_bytes = None;
         if let Some(mtp) = mtp {
-            // The MTP block's experts stay in VRAM, all of them: a chain
-            // routes them in every link, and a link that waits for an expert
-            // costs what a token costs.
+            // The MTP block's experts are a layer of the tiers like the model's, by their
+            // heat; a link leaves out what VRAM does not hold (a link that waited for an
+            // expert would cost what a token costs).
             let shape = shape_of(&mtp.weights.layer.moe);
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
             mtp_bytes = Some((mtp.device, spec.slot_bytes * c.experts.count as u64));
@@ -184,9 +184,26 @@ impl Layout {
     }
 
     /// The bytes of the MTP block's experts on `device`: all of them on the
-    /// device that runs the block, none elsewhere.
+    /// device that runs the block, none elsewhere (the most its slots can be).
     pub(super) fn mtp_bytes(&self, device: usize) -> u64 {
         self.mtp.filter(|(on, _)| *on == device).map_or(0, |(_, bytes)| bytes)
+    }
+
+    /// The bytes for slots in VRAM of each device of `placement` whose room for slots is
+    /// `room`: its experts and a 64th more (the MTP block's too, on its device), or its room
+    /// where that is less. What the store plans its tiers with ([`Layout::ram_wanted`]).
+    pub(super) fn slot_vram(&self, placement: &Placement, room: &[u64]) -> Vec<u64> {
+        (0..placement.n_devices())
+            .map(|d| {
+                let own = self.mtp_bytes(d)
+                    + if placement.tensor.is_some() {
+                        self.expert_bytes
+                    } else {
+                        placement.devices[d].experts
+                    };
+                room.get(d).copied().unwrap_or(0).min(own + (own >> 6))
+            })
+            .collect()
     }
 
     /// The most bytes a tier in host memory can use: one slot per expert that
@@ -234,21 +251,21 @@ pub(super) fn plan_transit(
     slots: Option<u32>,
     room: &[u64],
 ) {
-    let all = layout.expert_bytes.max(1) as f64;
-    // The model's share of VRAM: the MTP block's experts are in the budgets but not in `all`.
+    // The MTP block's experts are a layer of the tiers beside the model's.
     let mtp = layout.mtp.map_or(0, |(_, bytes)| bytes);
-    let vram = config.vram_bytes.iter().sum::<u64>().saturating_sub(mtp);
+    let all = (layout.expert_bytes + mtp).max(1) as f64;
+    let vram = config.vram_bytes.iter().sum::<u64>();
     let outside_vram = (1.0 - vram as f64 / all).clamp(0.0, 1.0);
     let in_no_tier = (1.0 - (vram as f64 + config.ram_bytes as f64) / all).clamp(0.0, 1.0);
     let n_experts = f64::from(layout.shapes[0].n_experts);
     // A slot of transit or staging takes an expert of a layer that can miss: the MTP block's
-    // experts stay resident (and are larger in Unsloth's Q8_0 file, 5 MiB against 1.4), so
-    // they size neither.
+    // links leave out what they lack (and its experts are larger in Unsloth's Q8_0 file, 5 MiB
+    // against 1.4), so they size neither.
     let stride_of = |device: Option<usize>| {
         layout
             .specs
             .iter()
-            .filter(|spec| !spec.resident && device.is_none_or(|d| spec.device == d))
+            .filter(|spec| !spec.drafter && device.is_none_or(|d| spec.device == d))
             .map(|spec| spec.slot_bytes)
             .max()
             .unwrap_or(0)
@@ -258,7 +275,6 @@ pub(super) fn plan_transit(
     // What the tiers must keep: the slots a decode step needs in every layer, or where the
     // CPU computes what VRAM cannot take, a row's.
     let tier_floor = config.vram_floor() as u64;
-    let all_experts = u64::from(layout.shapes[0].n_experts);
     config.transit_slots = config
         .vram_bytes
         .iter()
@@ -268,10 +284,7 @@ pub(super) fn plan_transit(
                 .specs
                 .iter()
                 .filter(|spec| spec.device == device)
-                .map(|spec| {
-                    let kept = if spec.resident { all_experts } else { tier_floor };
-                    spec.slot_bytes * kept
-                })
+                .map(|spec| spec.slot_bytes * tier_floor)
                 .sum();
             let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(Some(device)).max(1);
             let most = most.min(u64::from(u32::MAX)) as u32;
@@ -421,8 +434,9 @@ pub(super) struct Feed {
     /// Whether the reads of the layers ahead are started on a guess.
     read_ahead: bool,
     /// Whether the model has an MTP block, whose experts are layer 0 of the
-    /// store, resident in VRAM: its chains run on the device without the
-    /// host, and the store sees none of its route records.
+    /// store, a drafter's layer: its chains run on the device without the
+    /// host, and the store sees none of its route records, only the counts of
+    /// its picks after a step that drafts.
     mtp: bool,
     /// The pruning of the routers, when the model prunes (`prune.rs`).
     prune: Option<FeedPrune>,

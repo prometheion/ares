@@ -56,13 +56,11 @@ pub fn run(
     let named = offer.named;
     // As the preset will say it.
     let dir = survey.dir.display().to_string();
-    let drafters = preset::drafters(named);
-    for (flag, value) in [
-        ("--model", named.name),
-        ("--quant", quant.name),
-        ("--models-dir", &dir),
-        ("--drafters", drafters),
-    ] {
+    let drafters = preset::drafters(named).map(|drafters| ("--drafters", drafters));
+    for (flag, value) in [("--model", named.name), ("--quant", quant.name), ("--models-dir", &dir)]
+        .into_iter()
+        .chain(drafters)
+    {
         options::set(&mut model, flag, value).map_err(|_| Ended::Machine)?;
     }
 

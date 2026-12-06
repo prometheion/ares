@@ -28,6 +28,19 @@ pub fn machine() -> Arc<Machine> {
     MACHINE.get_or_init(Machine::system).clone()
 }
 
+/// What the engine may lock, for a plan made before the model is built: `limit` (`--ram`), or
+/// what the machine has available less its headroom; and whether `limit` named it.
+pub(crate) fn lockable(limit: Option<u64>) -> (u64, bool) {
+    match limit {
+        Some(ram) => (ram, true),
+        None => {
+            let machine = machine();
+            let available = machine.available().or_else(Meminfo::total).unwrap_or(0);
+            (available.saturating_sub(machine.headroom()), false)
+        }
+    }
+}
+
 /// Makes the engines of this process follow `machine`. For a test or a tool
 /// that gives the engine a memory of its own to follow (a machine with less
 /// than this one has, say); the server never calls it. Returns false, and

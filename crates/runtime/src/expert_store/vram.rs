@@ -89,9 +89,8 @@ impl<D: SlotDevice> ExpertStore<D> {
                 pools.push(PoolPieces::default());
                 continue;
             };
-            let resident = members.iter().any(|l| self.layers[*l].resident);
             let (piece, n) = self.devices[pool.place].pieces(self.layers[*first].device_pool);
-            let elastic = !resident && piece > 0 && n > 0 && pool.slots > 0;
+            let elastic = piece > 0 && n > 0 && pool.slots > 0;
             pools.push(PoolPieces {
                 elastic,
                 piece,
@@ -265,7 +264,8 @@ impl<D: SlotDevice> ExpertStore<D> {
     }
 
     /// Gives up pieces of `device` until the tier holds no more there than
-    /// its target, if no step runs, no loan is being made and nothing is on
+    /// its target, if no step runs (one that only drafts included,
+    /// [`ExpertStore::drafting`]), no loan is being made and nothing is on
     /// its way into or out of the device's slots; waits up to `wait` for what
     /// is. Beside a loan that is made it gives: the loan's slots lie at the
     /// end of the pool, which never goes. Returns the
@@ -278,7 +278,10 @@ impl<D: SlotDevice> ExpertStore<D> {
         if held <= target || self.vram_at_floor(device) {
             return Ok(0);
         }
-        if self.in_step || self.lending(device) {
+        // A step that only drafts is no step of the store's, yet its links read the
+        // drafter layers' slots from the table on the device: a piece given now would move
+        // them, and its memory could go back while the links still read it.
+        if self.in_step || self.drafting || self.lending(device) {
             return Ok(0);
         }
         let begun = Instant::now();

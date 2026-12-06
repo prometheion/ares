@@ -7,7 +7,7 @@
 //! its allocations and locks wait for one, and its frees and unlocks are done
 //! after it.
 
-use std::ffi::c_void;
+use std::ffi::{c_uint, c_void};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
@@ -189,6 +189,25 @@ impl PinnedBuffer {
     /// swapped, so it counts against a ledger of host RAM like device memory
     /// counts against VRAM.
     pub fn new(device: &Device, len: usize) -> Result<Self> {
+        Self::alloc(device, len, CU_MEMHOSTALLOC_PORTABLE)
+    }
+
+    /// Allocates `len` zeroed, page-locked bytes that the kernels of every device read and
+    /// write over their link at the address that comes back with them
+    /// ([`HostRegistration::mapped`] for memory that exists already).
+    pub fn mapped(device: &Device, len: usize) -> Result<(Self, DevicePtr)> {
+        let buffer =
+            Self::alloc(device, len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP)?;
+        let driver = device.bind()?;
+        let mut at: CUdeviceptr = 0;
+        // SAFETY: the buffer was allocated with the device map flag above.
+        driver.check("cuMemHostGetDevicePointer", unsafe {
+            (driver.api.mem_host_get_device_pointer)(&mut at, buffer.ptr.as_ptr().cast(), 0)
+        })?;
+        Ok((buffer, DevicePtr(at)))
+    }
+
+    fn alloc(device: &Device, len: usize, flags: c_uint) -> Result<Self> {
         if len == 0 {
             return Err(Error::Invalid {
                 what: "pinned allocation",
@@ -200,7 +219,7 @@ impl PinnedBuffer {
         gate::change("pinned allocation", || {
             // SAFETY: the pointer is valid for the write of one address.
             driver.check("cuMemHostAlloc", unsafe {
-                (driver.api.mem_host_alloc)(&mut raw, len, CU_MEMHOSTALLOC_PORTABLE)
+                (driver.api.mem_host_alloc)(&mut raw, len, flags)
             })
         })??;
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or(Error::Invalid {

@@ -27,12 +27,11 @@ pub(super) fn text(
     if let Some(ram) = last("--ram") {
         text += &format!("ram = {ram}\n");
     }
-    text += &format!(
-        "\n[{name}]\nmodel = {name}\nquant = {}\ndrafters = {}\nload-on-startup = true\n",
-        quant.name,
-        drafters(named),
-        name = named.name
-    );
+    text += &format!("\n[{name}]\nmodel = {name}\nquant = {}\n", quant.name, name = named.name);
+    if let Some(drafters) = drafters(named) {
+        text += &format!("drafters = {drafters}\n");
+    }
+    text += "load-on-startup = true\n";
     for flag in IN_SECTION {
         if let Some(value) = last(flag) {
             text += &format!("{} = {value}\n", key(flag));
@@ -41,10 +40,11 @@ pub(super) fn text(
     text
 }
 
-/// The drafters of the preset: the MTP block where a load by name drafts with it by default
-/// (`Named::mtp_by_default`), else none.
-pub(super) fn drafters(named: &Named) -> &'static str {
-    if named.mtp_by_default { "mtp" } else { "none" }
+/// The drafters of the preset: none where a load by name drafts with no drafter by default
+/// (`Named::mtp_by_default`); else no key, so that the preset loads as the model by name does,
+/// with the default and what it decides (a mixture's first load with a setup weighs its block).
+pub(super) fn drafters(named: &Named) -> Option<&'static str> {
+    (!named.mtp_by_default).then_some("none")
 }
 
 /// `ares.ini` in `dir`, or the first of `ares-2.ini`, `ares-3.ini`, ... that is not there.
