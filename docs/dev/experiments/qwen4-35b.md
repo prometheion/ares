@@ -250,3 +250,35 @@ It loads in 15 s, answers in German and English, and decodes at the drive's pace
 no VRAM to lend, a prompt is read in steps of 128 rows, and each step reads nearly every
 expert of every layer (40 x 256 x 1.86 MiB) again: 36 to 55 MiB of the drive a prompt token. The
 n-gram table is read row by row through a cache of 16 MiB, which `--ram` now counts.
+
+**Where a decode step goes** (the measuring tool as above, the RTX 4070 alone, K and V in
+VRAM, no expert on the drive; device time per step by kind, then the host):
+
+| Model, context | Step (median) | Dense | Mixers | Experts | Attention | Recurrent | Host: launches / held back by the lead |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 35B, 1k | 16.6 ms | 5.68 | 3.99 | 5.32 | 0.35 | 0.50 | 1.3-1.9 / 4.3-4.8 ms |
+| 35B, 32k | 15.5 ms | 5.68 | 4.01 | 3.82 | 1.07 | 0.50 | 1.8-2.0 / 3.7-3.9 ms |
+| Flash-Next IQ2_XS, 1k (14:04, load 2.5) | 24.0-27.2 ms | 6.36 | 4.25 | 11.99 | 0.50 | 0.75 | 2.3-2.7 / 6.4-7.3 ms |
+| Flash-Next IQ2_XS, 32k | 25.5-26.0 ms | 6.40 | 4.23 | 15.29 | 1.06 | 0.76 | 2.0-2.7 / 8.2-9.3 ms |
+
+The dense weights (2.27 GiB) are read near the card's bandwidth (5.7 ms against 4.8 at
+504 GB/s). The stream mixers are not: their 644 MiB of Q8_0 take 4.0 ms, 168 GB/s, a third of
+the bandwidth; that is the largest cost a kernel could cut (about 2.5 ms, 15 % of a step).
+The experts are the 35B's eight picks of 1.86 MiB in each of 40 layers, and the CPU's share
+where VRAM has no slot.
+
+**llama.cpp at the same memory** (the CUDA build of ggml-org/llama.cpp#33626 in
+`/var/tmp/ares-survey/src/llama.cpp-qwen4`, `llama-server -ngl 99 --n-cpu-moe N -dev CUDA0
+-c 32768 --jinja -t 8`, thinking off, inside `systemd-run --scope -p MemoryMax=11G`: Ares's
+`--ram 8G` holds a process of 9.6 GiB; the same `measure.sh` requests; 14:14 to 14:55, loads
+5.1 and 6.8; `--n-cpu-moe 22` and `26` ran out of VRAM, at load and at the first request):
+
+| Engine | Experts on the card | Prompt tok/s | Decode tok/s, English / German | Read from the drive a token | VRAM |
+| --- | --- | --- | --- | --- | --- |
+| llama.cpp, `--n-cpu-moe 40` (`-ot exps=CPU`) | none | 27.9 | 2.5 / 7.5 | 440, 20 MiB | 4 127 MiB |
+| llama.cpp, `--n-cpu-moe 30` | 10 layers | 108.7 | 8.9 / 22.8 | 108, 36 MiB | 9 749 MiB |
+| Ares, `--ram 8G` (mtpfar, above) | 3 440 slots | 1 364 | 32.3-39.3 / 41.7-46.8 | 13-18, 9-12 MiB | 11 719 MiB |
+
+llama.cpp reads its experts through the page cache, which the cgroup holds to what is left of
+11 GiB, so a prompt reads every expert from the drive again for each batch of 512 rows (353 GiB
+for 9 653 tokens); Ares reads a prompt layer by layer in passes, and decodes from its tiers.
