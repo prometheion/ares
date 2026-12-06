@@ -291,10 +291,31 @@ is placed the same way (the owner, 2026-11-24), and refused when its keys do
 not fit beside the fewest slots the layers need. Of the model's own context the
 keys may take at most half of the room above those slots (`plan::key_pages`,
 `plan::KEYS_SHARE`): a card of 4 GiB holds the keys of 104 448 of the 35B's
-1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`). What fits
-of the model's own must be at least 8192 tokens (`plan::ContextPlan::too_short`);
+1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`).
+
+**The context follows the RAM** (the owner, 2026-12-06; `plan::KvRam`,
+`plan::ContextPlan::new`). Where K and V lie is a property of the attention
+kind, read from the file (`plan::AttentionKind::of`: an indexer's budget of
+cells, `<architecture>.attention.indexer.top_k`, makes it indexed), and not of
+the pipeline: a dense model with indexed attention (Qwen4-27B) takes the same
+plan with no tier of experts. Without `--context` the K and V of the model's
+own context take no more of the free RAM (`--ram`, or what the machine has
+available less its headroom, less `plan::RUN_RAM` and one checkpoint) than the
+tier of experts leaves (the experts without a VRAM slot), and at least half of
+it (`plan::KV_RAM_SHARE`): the 35B at `--ram 8G` holds all its 262 144 tokens
+(2.66 GiB of K and V in 3.9 GiB), at `--ram 4G` about 187k. A dense model has
+no tier and gives K and V all of it. The plan says which bound held
+(`plan::Bound`, the `context:` line of the log). A named context whose K and V
+take more than that share loads with a warning that says what is left for the
+tier and the prompt cache (`plan::KvRam::verdict`); one whose K and V the free
+RAM cannot hold at all is refused (they are required memory). What a dense
+pipeline needs to use it: the attention kind of its file, the K and V of a far
+page over its devices (`per_page`), the pages whose keys fit in VRAM, and its
+pools opened with `near_pages` (`ares_model::blocks::far`).
+
+What fits of the model's own must be at least 8192 tokens (`plan::ContextPlan::too_short`);
 a context named with `--context` may be smaller (a small machine may leave its
-RAM to the experts) and fails only where its keys do not fit. Options that mean nothing for the
+RAM to the experts) and fails only where its keys or its K and V do not fit. Options that mean nothing for the
 model are errors that name them: `--shares`, `--draft-vocab`, more sequences than the eight rows of a
 generating step (`--parallel`), and `--window` without a drafter or beyond
 the eight rows of a step that verifies. `--drafters mtp` with a file that carries no block takes
