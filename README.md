@@ -23,20 +23,28 @@ Ares has two pipelines, and every model runs through one of them.
 
 - **The dense pipeline** keeps a model wholly on the GPUs. One card or several,
   split by tensors or by layers.
-- **The mixture pipeline** is for mixtures of experts that are larger than the
-  VRAM. Its experts live in three tiers:
-  - VRAM holds the hot experts;
-  - RAM holds the warm ones;
-  - the SSD holds the rest.
+- **The mixture pipeline** runs mixtures of experts far larger than the VRAM.
+  Its goal is **streaming from the SSD**: a model larger than the RAM, at little
+  loss of speed. A step's experts come from four layers:
+  1. **VRAM** holds the hot experts.
+  2. **RAM** holds the warm ones. The CPU computes what is missing there while
+     the GPU runs the step.
+  3. **The SSD** holds the rest, streamed in as the steps pick them.
+  4. **Expert pruning** (opt in, `--expert-prune`): a weak pick that only the
+     SSD holds is skipped, or replaced by a similar expert that is already
+     closer, so that no step waits for the drive.
 
-  The CPU computes the experts that are missing while the GPU runs the step. The
-  aim is a 35B mixture on a machine with 16 GB of RAM and a small card: K and V
-  move to RAM so that the VRAM is left for experts (in work, see the
+  The aim is a 35B mixture on a machine with 16 GB of RAM and a small card: K
+  and V move to RAM so that the VRAM is left for experts (in work, see the
   [roadmap](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md)).
-- **Drafting:** the model's own MTP block drafts tokens ahead. The engine checks
-  them in one step and keeps the drafts only where they pay.
-- **The prompt cache** keeps conversations in VRAM, in RAM and on the SSD. The
-  next turn of a chat or an agent starts from where the last one ended.
+- **Drafting, chosen for each step.** The n-gram drafter, the model's MTP block
+  and a DFlash block drafter compete. Every step takes the drafts that pay, by
+  their chance and by the measured price of a step, and drafts nothing where
+  drafting would lose. Draft trees for DFlash are in work.
+- **Many requests at once.** Several sequences run side by side on paged K and
+  V, with priorities. A long prompt is read beside running requests, not ahead
+  of them. This is where llama.cpp's server struggles. Each conversation's next
+  turn starts from the prompt cache in VRAM, RAM or on the SSD.
 
 Ares supports only the newest architectures, and it keeps nothing for
 compatibility. An unknown model, option or GPU is refused by name.
@@ -44,7 +52,8 @@ compatibility. An unknown model, option or GPU is refused by name.
 | Feature | What it does |
 |---|---|
 | **Models by name** | `ares --model qwen3.8-27b` picks a quant for the machine, fetches it from Hugging Face and serves it. `ares setup` asks and writes a preset |
-| **Parallel requests** | Several sequences at once, on paged K and V with priorities. A long prompt does not hold up the others |
+| **Parallel requests** | `--parallel` sequences at once, each with its own place; a better `priority` goes first and a worse running request gives way |
+| **Drafters by name** | `--drafters mtp` or `dflash` fetches the drafter where the model carries none, writes it in 4 and 2 bits and keeps the one that drafts as well in fewer bits |
 | **APIs** | OpenAI chat, completions and Responses; Anthropic Messages; streaming, tools, structured output and grammars, reasoning, images |
 | **Memory** | One limit for host memory (`--ram`). K and V of running requests come first, the expert tier next, the prompt cache last. Nothing spills silently |
 | **Self-check** | `ares --self-check` checks every GPU against the CPU reference, times the machine and writes a hardware report |
