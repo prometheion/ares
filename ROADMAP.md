@@ -106,6 +106,10 @@ Other open issues:
 - #11 Flash-Next measurements.
 - #139 and #153, test bounds.
 
+## When Qwen4 is complete
+
+When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qwen3.8-27B leave the supported models**. Ares keeps nothing for compatibility. Dropping the 27B may retire the `qwen35` architecture altogether. The tests then need a small model of the Qwen4 architecture in place of Qwen3.5-0.8B.
+
 ## Later
 
 - #20 image tower levers.
