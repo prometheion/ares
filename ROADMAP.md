@@ -21,6 +21,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #17 a window priced by its rows' misses;
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #164 the drafter chosen at load by a margin;
+  - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
   - #192 the MTP block's experts in the tiers;
   - #199 a drafts test that tells a fault from noise.
 - **The miss path and correctness:**
