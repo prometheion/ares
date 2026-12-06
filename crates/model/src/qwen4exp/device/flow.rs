@@ -515,10 +515,7 @@ impl Flow {
             // A prompt read layer by layer keeps its rows on a loan of its own; the loan of
             // one before goes back first, or serves it.
             if windows.is_some() {
-                let far_live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
-                let far_reach = far_live.iter().rposition(|l| *l).map_or(0, |s| s as u32 + 1);
-                drop(far_live);
-                self.lend_pass(&mut feed, pass, far_reach)?;
+                self.lend_pass(&mut feed, pass, self.far_reach())?;
             }
             self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
@@ -534,6 +531,13 @@ impl Flow {
             self.begun.store(step, Ordering::Release);
         }
         feed.store.device_mut(index).fence(stream).map_err(|e| invalid(e.to_string()))
+    }
+
+    /// The far slots the pages in use reach (as the last step was prepared, [`Flow::lock_far`]):
+    /// one past the last that is in use, 0 when none is.
+    pub(super) fn far_reach(&self) -> u32 {
+        let far_live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
+        far_live.iter().rposition(|l| *l).map_or(0, |s| s as u32 + 1)
     }
 
     /// Locks the pieces of every far pool that hold far pages in use (`live`,

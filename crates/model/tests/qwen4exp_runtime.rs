@@ -1248,6 +1248,47 @@ fn a_prompt_read_layer_by_layer_reads_k_and_v_beyond_vram_from_a_copy() {
     }
 }
 
+/// A short turn after a history whose K and V lie in host memory (#195): its prompt step of the
+/// own rows runs as a pass of one micro-batch, which reads each layer's far cells from a copy on
+/// its loan and not over the link; it answers as the reference and as with every page in VRAM,
+/// in every placement.
+#[test]
+fn a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy() {
+    if !enabled() {
+        return;
+    }
+    let history = prompt(400, 5);
+    let turn: Vec<u32> = history.iter().copied().chain(prompt(40, 17)).collect();
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for placement in placements() {
+        let mut answers = Vec::new();
+        for near in [None, Some(1)] {
+            let (runtime, model) = start_passing_near(&path, placement, 512, 64, near);
+            let _ = ask(&runtime, 1, &history, 4);
+            let before = model.take_store_stats().expect("the parts are open").scratch_loans;
+            let got = ask(&runtime, 2, &turn, 16);
+            let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+            runtime.shutdown();
+            // With every page in VRAM the turn runs on the own scratch; with the far pages in
+            // host memory it takes a loan for the copy.
+            assert_eq!(loans > before, near.is_some(), "{placement:?}, near {near:?}");
+            answers.push(got);
+        }
+        eprintln!(
+            "SHORT TURN {placement:?}: {} of {} tokens as with every page in VRAM",
+            leading(&answers[1], &answers[0]),
+            answers[0].len()
+        );
+        assert_near_the_reference(
+            &format!("{placement:?}, a short turn after far pages"),
+            &path,
+            &turn,
+            &answers[1][..WIDE_JUDGED],
+        );
+    }
+}
+
 /// A request that starts on a page beyond VRAM: the prompt cache holds the pages of a prompt
 /// of three pages, so the next request's sequence begins on the pool's lowest free page, which
 /// is far when only the first page is near; and one that shares the first 50 cells of that
