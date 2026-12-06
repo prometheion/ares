@@ -447,9 +447,14 @@ another pick. With the experts of UD-Q4_K_XL (3.0 MiB a slot in VRAM) that is 12
 per card on one card or with both cards on every layer (each card holds a share of all 48
 layers), and the plan refused. Where the CPU computes misses (every `--serve` but `stream`), a card
 whose bytes do not hold that many now gives each of its layers as many slots as they hold
-(at least a row's ten picks and the eight free), and the RAM tier keeps the rest of a step
-for the CPU: each layer's floor in RAM is the step's picks and the free slots less its
-VRAM slots, so the two tiers of a layer together hold a step. During a step an upload
+(at least a row's picks, `StoreConfig::vram_floor`), and the RAM tier keeps a row's picks
+beyond them for the CPU. Until 2026-12-06 the floor in VRAM was a row's picks and the eight
+free slots, and each layer's floor in RAM the step's picks and the free slots less its VRAM
+slots, so that the two tiers of a layer held a step: with the CPU the store keeps no slot
+free between steps (`ExpertStore::kept_free`), and the CPU takes the RAM slots of the experts
+it has done for those still to be read (#71), so neither is needed. The old floors refused
+Qwen4-35B-A3B on a card of 4 GiB (1.32 GiB of slots against the 1.14 its bytes had), and
+under a limit of 6 GiB its RAM tier could not give up 5.8 GiB for K and V. During a step an upload
 takes only a slot whose expert the step did not pick (`SlotSet::room`), the misses beyond
 those go to the CPU whatever the cost model said, and the VRAM tier never evicts a pick
 (`SlotSet::keep_picks`; it used to, as a last resort that the old floor never reached).
