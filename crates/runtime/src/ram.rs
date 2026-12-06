@@ -660,7 +660,9 @@ impl PinnedRam {
         let booking = Booking { ram: self.clone(), user: Booked::Checkpoints, bytes: bytes as u64 };
         let mut chunk = LockedChunk { memory: None, booking: Some(booking) };
         chunk.memory = Some(match device {
-            Some(device) => ChunkMemory::Locked(device.pinned(bytes)?),
+            // The device of the part whose checkpoints they are is the only one that copies
+            // them: its own memory (an import costs RADV's every submission, #182).
+            Some(device) => ChunkMemory::Locked(device.pinned_for_device(bytes)?),
             None => ChunkMemory::Plain(Aligned::new(bytes), bytes),
         });
         Ok(chunk)
@@ -688,7 +690,10 @@ impl PinnedRam {
         let mut buffer =
             CacheBuffer { memory: CacheMemory::Plain(None), booking: Some(booking), len };
         buffer.memory = match device {
-            Some(device) => CacheMemory::Locked(device.pinned(len).map_err(|e| e.to_string())?),
+            // The part's device is the only one that copies its share of a page (#182).
+            Some(device) => {
+                CacheMemory::Locked(device.pinned_for_device(len).map_err(|e| e.to_string())?)
+            }
             None => CacheMemory::Plain(Some(Aligned::new(len))),
         };
         Ok(buffer)

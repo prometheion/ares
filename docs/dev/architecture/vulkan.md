@@ -143,7 +143,26 @@ GPU that CUDA 13 does not run on.
   into such memory): a range is imported into every device that is open when
   it is locked (`VK_EXT_external_memory_host`), and a table of the process
   turns a host address into its address on a device, as CUDA's portable
-  memory. A mapping without write access (CUDA's `read_only`, a model file
+  memory. **Memory for one device is the driver's** (#182): a `PinnedBuffer`
+  made where its device is the only one open, or asked for one device
+  (`PinnedBuffer::for_device`, `ares_gpu::HostDevice::pinned_for_device`: the
+  prompt cache's checkpoints and pages and the host's embedding table and
+  stages), is host memory the driver allocates and the host maps, entered in
+  the same table. An import costs every submission on RADV: with buffer
+  device addresses on, RADV names every allocation that is not the device's
+  own in each submission (`radv_amdgpu_winsys_bo_make_resident`), an import
+  of host pages is memory of the user to amdgpu, and amdgpu looks up every
+  page of every such buffer in each submission again (`amdgpu_cs_parser_bos`,
+  `amdgpu_ttm_tt_get_user_pages`). After a long sequence had locked about a
+  GiB of checkpoints, a step of one row on an RX 9070 XT spent 100 ms of the
+  host in its ten submissions, until a restart (read from the sources of
+  Mesa and Linux and the tester's profile; the RTX 4070's driver shows no
+  such cost). Memory the driver allocates without export is the device's own
+  (`AMDGPU_GEM_CREATE_VM_ALWAYS_VALID`) and in no submission's list. A
+  `HostRegistration` of the caller's memory, and a pinned buffer for several
+  devices, stay imports: on RADV their bytes still cost every submission
+  (`a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device`
+  in `tests/gpu.rs` measures both). A mapping without write access (CUDA's `read_only`, a model file
   mapped read-only) is refused by name where the driver does not import it,
   as NVIDIA's does not (it pins the pages for writing); nothing registers
   such memory today.

@@ -343,6 +343,98 @@ fn page_locked_host_memory_is_copied_from_and_to_on_a_stream() {
     }
 }
 
+/// The host's mean time in a submission of one small command, over `submits` submissions, the
+/// least of three rounds (other work on the machine only adds to it).
+fn submit_ns(stream: &Stream, target: &DeviceBuffer, submits: u32) -> f64 {
+    let mut least = f64::INFINITY;
+    for _ in 0..3 {
+        stream.synchronize().unwrap();
+        stream.take_profile().unwrap();
+        for _ in 0..submits {
+            // SAFETY: the 4096 bytes are the whole live buffer.
+            unsafe { stream.fill(target.ptr(), 1, 4096).unwrap() };
+            stream.flush().unwrap();
+        }
+        stream.synchronize().unwrap();
+        let profile = stream.take_profile().unwrap().expect("a profiled stream");
+        assert!(profile.submits >= u64::from(submits), "{} submits", profile.submits);
+        least = least.min(profile.submit_ns as f64 / profile.submits as f64);
+    }
+    least
+}
+
+/// #182: a submission costs the host no more with much page-locked memory for the device than
+/// without. On RADV an import of host pages is named in every submission and amdgpu looks up
+/// every one of its pages each time, so after a long sequence had locked its checkpoints
+/// (about a GiB) every submission of a step cost milliseconds and a step of one row 100 ms of
+/// the host (an RX 9070 XT). Memory that the driver allocates for the device is in no
+/// submission's list. The same bytes as an import of the test's own memory are measured too,
+/// and only reported: that is the cost the engine no longer pays.
+#[test]
+fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() {
+    let Some(gpus) = gpus() else { return };
+    const SUBMITS: u32 = 200;
+    const CHUNK: usize = 128 << 20;
+    const CHUNKS: usize = 8;
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        if let Err(error) = device.profile_streams(true) {
+            eprintln!("skipped on {name}: {error}");
+            continue;
+        }
+        let stream = Stream::new(device).unwrap();
+        device.profile_streams(false).unwrap();
+        let target = DeviceBuffer::new(device, 4096).unwrap();
+        let fresh = submit_ns(&stream, &target, SUBMITS);
+        let locked: Vec<PinnedBuffer> =
+            (0..CHUNKS).map(|_| PinnedBuffer::for_device(device, CHUNK).unwrap()).collect();
+        assert!(locked.iter().all(|b| !b.is_import()), "the device's own memory");
+        let with_pinned = submit_ns(&stream, &target, SUBMITS);
+        drop(locked);
+        // The same bytes as imports of host pages: what every checkpoint cost before.
+        let len = CHUNK * CHUNKS;
+        // SAFETY: an anonymous private mapping of `len` bytes, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let imports: Vec<HostRegistration> = (0..CHUNKS)
+            // SAFETY: each piece is page aligned inside the mapping, which outlives the locks.
+            .map(|i| unsafe {
+                HostRegistration::new(device, map.cast::<u8>().add(i * CHUNK), CHUNK, false)
+                    .unwrap()
+            })
+            .collect();
+        let with_imports = submit_ns(&stream, &target, SUBMITS);
+        drop(imports);
+        // SAFETY: mapped above; nothing uses it any more.
+        unsafe { libc::munmap(map, len) };
+        eprintln!(
+            "{name}: a submission takes the host {:.1} us fresh, {:.1} us with {} MiB of pinned \
+             memory for the device, {:.1} us with as much host memory imported",
+            fresh / 1e3,
+            with_pinned / 1e3,
+            len >> 20,
+            with_imports / 1e3
+        );
+        assert!(
+            with_pinned <= 2.0 * fresh + 50_000.0,
+            "{name}: a submission takes {:.1} us with {} MiB pinned for the device, {:.1} us \
+             without",
+            with_pinned / 1e3,
+            len >> 20,
+            fresh / 1e3
+        );
+    }
+}
+
 /// Page-locked memory is portable, as CUDA's: one buffer made with the first device is copied
 /// from and to on the stream of every device (the runtime keeps one for all its cards).
 #[test]
