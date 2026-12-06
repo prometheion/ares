@@ -233,7 +233,7 @@ impl PartPrune {
     }
 
     /// Whether the bytes come from the layer's slot table ([`PartPrune::drafter`]).
-    pub(super) fn from_table(&self) -> bool {
+    pub(super) fn reads_table(&self) -> bool {
         self.from_table
     }
 

@@ -18,9 +18,11 @@
 //! `--drafters`), the first load with a setup (the devices, `--vram`, `--ram`, the split, the
 //! context, the sequences and the formats of K and V) measures the model's speed with the block
 //! and without it, as a server drafts ([`acceptance::speed`]), and keeps the block only where its
-//! answers are surely faster and its prompts not surely slower ([`acceptance::Speed::pays_against`]).
-//! The verdict is kept beside the choice of the block's file (`<model>-mtp-<source>.pays`), with
-//! the setup it holds for; a load with another setup measures again. Named, the block is used.
+//! answers are surely faster and neither its prompts nor its short answers surely slower
+//! ([`acceptance::Speed::pays_against`]).
+//! The verdict is kept beside the choice of the block's file, a file per setup
+//! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
+//! setup measures once for it. Named, the block is used.
 
 use std::fs;
 use std::path::PathBuf;
@@ -299,14 +301,18 @@ impl Files {
         self.dir.join(format!("{}.choice", self.stem))
     }
 
-    /// Where the verdict on whether the drafter pays at all is kept.
-    fn pays_file(&self) -> PathBuf {
-        self.dir.join(format!("{}.pays", self.stem))
+    /// Where the verdict on whether the drafter pays at all on `setup` is kept: a file per setup,
+    /// named by a hash of it (FNV-1a), so that loads with other devices or options keep theirs.
+    fn pays_file(&self, setup: &str) -> PathBuf {
+        let hash = setup.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        self.dir.join(format!("{}.{hash:016x}.pays", self.stem))
     }
 
     /// The verdict kept for `setup`: whether the model drafts with it there.
     fn paid(&self, setup: &str) -> Option<bool> {
-        let text = fs::read_to_string(self.pays_file()).ok()?;
+        let text = fs::read_to_string(self.pays_file(setup)).ok()?;
         let mut lines = text.lines();
         let verdict = lines.next()?;
         (lines.next()? == format!("setup {setup}")).then_some(verdict == "drafts")
@@ -320,7 +326,7 @@ impl Files {
             self.about.model,
             env!("CARGO_PKG_VERSION")
         );
-        write_whole(&self.pays_file(), text.as_bytes())
+        write_whole(&self.pays_file(setup), text.as_bytes())
     }
 
     /// Whether the file of `level` is there, as this build writes it.
@@ -760,7 +766,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
                          load with these devices and options measured slower ({})",
                         files
                             .as_ref()
-                            .map(|f| f.pays_file().display().to_string())
+                            .map(|f| f.pays_file(&setup).display().to_string())
                             .unwrap_or_default()
                     );
                     left_out = true;
@@ -861,7 +867,10 @@ fn weigh_block(
         );
     }
     if let Err(error) = files.keep_paid(pays, setup, &said) {
-        tracing::warn!("{}: {error}: the next load measures again", files.pays_file().display());
+        tracing::warn!(
+            "{}: {error}: the next load measures again",
+            files.pays_file(setup).display()
+        );
     }
     if !pays {
         return Ok(plain);

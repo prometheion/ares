@@ -191,11 +191,15 @@ fn a_mixtures_block_by_default_is_weighed_once_for_each_setup() {
             .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none()),
         "{none:?}"
     );
-    let text = fs::read_to_string(files.pays_file()).unwrap();
+    let text = fs::read_to_string(files.pays_file(setup)).unwrap();
     assert!(text.starts_with("none\nsetup ") && text.contains("answers -3 %"), "{text}");
-    // Another setup is measured again.
+    // Another setup is measured for itself, and leaves this one's verdict as it was.
     let other = LoadOptions { parallel: Some(2), ..w.options.clone() };
-    assert!(plan_of(&other, Mode::Decide).weigh.is_some());
+    let (_, other_setup) = plan_of(&other, Mode::Decide).weigh.expect("measured for itself");
+    files.keep_paid(true, &other_setup, "answers +5 %").unwrap();
+    assert!(plan_of(&other, Mode::Decide).weigh.is_none());
+    assert!(plan(&w.options, Mode::Decide, &STOP).unwrap().is_none_or(|p| p.weigh.is_none()));
+    assert_ne!(files.pays_file(setup), files.pays_file(&other_setup));
     // Measured faster: the block drafts and nothing is measured.
     files.keep_paid(true, setup, "answers +12 %").unwrap();
     let drafts = plan_of(&w.options, Mode::Decide);

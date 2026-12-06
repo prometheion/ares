@@ -259,14 +259,17 @@ fn answers(
 
 /// How fast a loaded model writes and reads with the policy of a server (its drafters drafting only
 /// where that pays), for the question whether its drafter pays on these devices at all
-/// ([`super::drafters`]): the decode rate of each of the texts, written one at a time, and the
-/// rate of a prompt of the texts read three times.
+/// ([`super::drafters`]): the decode rate of each of the texts, written one at a time, the rate of
+/// a prompt of the texts read three times, and short answers whole (prompt and all).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Speed {
     /// Tokens per second of the answers after their prompts, by the text's place in [`TEXTS`].
     pub decode: Vec<(usize, f64)>,
     /// Tokens per second of the prompt, each time it was read.
     pub prompt: Vec<f64>,
+    /// Short answers ([`SHORT_TOKENS`]) to the first texts, each whole from its submission: one
+    /// over its seconds, by the text's place.
+    pub short: Vec<(usize, f64)>,
 }
 
 /// The prompt's reads.
@@ -275,6 +278,10 @@ const PROMPTS: usize = 3;
 /// The tokens of an answer whose speed is measured, and the time the answers may take.
 const SPEED_TOKENS: u32 = 128;
 const SPEED_LIMIT: Duration = Duration::from_secs(90);
+
+/// The tokens of a short answer, and how many are measured.
+const SHORT_TOKENS: u32 = 16;
+const SHORTS: usize = 4;
 
 /// Measures the speed of `loaded` ([`Speed`]); `None` when `stop` ended it.
 pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>, LoadError> {
@@ -299,6 +306,15 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
         let Some((usage, _)) = one(loaded, &prompt, 1, false, stop)? else { return Ok(None) };
         if let Some(time) = usage.prompt_time.filter(|t| !t.is_zero()) {
             found.prompt.push(f64::from(usage.prompt_tokens) / time.as_secs_f64());
+        }
+    }
+    for (at, question) in questions.iter().enumerate().take(SHORTS) {
+        let Some((usage, took)) = one(loaded, question, SHORT_TOKENS, false, stop)? else {
+            return Ok(None);
+        };
+        let took = took.saturating_sub(usage.queued.unwrap_or_default()).as_secs_f64();
+        if took > 0.0 {
+            found.short.push((at, 1.0 / took));
         }
     }
     let begun = Instant::now();
@@ -402,21 +418,20 @@ fn bound(x: &[f64]) -> Option<(f64, f64)> {
 impl Speed {
     /// Whether a model that drafts, measured as `self`, pays against itself without the drafter,
     /// measured as `plain` on the same texts: its answers are surely faster (the mean of the
-    /// logarithms of the rates' ratios, text by text, above 0 by its one-sided 95 % bound), and its
-    /// prompt is not surely slower (the difference of the mean logarithms of the reads within the
-    /// bound of their spread). With the reasons, in words.
+    /// logarithms of the rates' ratios, text by text, above 0 by its one-sided 95 % bound), and
+    /// neither its prompt (the difference of the mean logarithms of the reads within the bound of
+    /// their spread) nor its short answers (text by text) are surely slower. With the reasons, in
+    /// words.
     pub fn pays_against(&self, plain: &Self) -> (bool, String) {
-        let ratios: Vec<f64> = self
-            .decode
-            .iter()
-            .filter_map(|(at, rate)| {
-                plain
-                    .decode
-                    .iter()
-                    .find(|(other, _)| other == at)
-                    .map(|(_, base)| (rate / base).ln())
-            })
-            .collect();
+        let paired = |mine: &[(usize, f64)], theirs: &[(usize, f64)]| -> Vec<f64> {
+            mine.iter()
+                .filter_map(|(at, rate)| {
+                    theirs.iter().find(|(other, _)| other == at).map(|(_, base)| (rate / base).ln())
+                })
+                .collect()
+        };
+        let ratios = paired(&self.decode, &plain.decode);
+        let short = bound(&paired(&self.short, &plain.short));
         let pct = |log: f64| (log.exp() - 1.0) * 100.0;
         let Some((decode, decode_half)) = bound(&ratios) else {
             return (false, "too few answers were measured to compare".to_owned());
@@ -428,17 +443,20 @@ impl Speed {
             _ => None,
         };
         let faster = decode - decode_half > 0.0;
-        let not_slower = prompt.is_none_or(|(d, half)| d + half >= 0.0);
+        let not_slower = prompt.is_none_or(|(d, half)| d + half >= 0.0)
+            && short.is_none_or(|(d, half)| d + half >= 0.0);
+        let range = |found: Option<(f64, f64)>| {
+            found.map_or("unmeasured".to_owned(), |(d, half)| {
+                format!("{:+.1} % ({:+.1} % at the most)", pct(d), pct(d + half))
+            })
+        };
         let said = format!(
-            "answers {:+.1} % ({:+.1} % at the least, {} texts), prompts {}",
+            "answers {:+.1} % ({:+.1} % at the least, {} texts), prompts {}, short answers {}",
             pct(decode),
             pct(decode - decode_half),
             ratios.len(),
-            prompt.map_or("unmeasured".to_owned(), |(d, half)| format!(
-                "{:+.1} % ({:+.1} % at the least)",
-                pct(d),
-                pct(d - half)
-            ))
+            range(prompt),
+            range(short),
         );
         (faster && not_slower, said)
     }
@@ -497,6 +515,7 @@ mod tests {
         let of = |decode: &[f64], prompt: &[f64]| Speed {
             decode: decode.iter().copied().enumerate().collect(),
             prompt: prompt.to_vec(),
+            short: vec![(0, 1.0), (1, 1.1), (2, 0.9)],
         };
         let plain = of(&[30.0, 32.0, 35.0, 31.0, 33.0, 30.0], &[1000.0, 1010.0, 990.0]);
         // A tenth faster on every text, prompts as fast.
@@ -511,6 +530,10 @@ mod tests {
         let slow = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[900.0, 905.0, 895.0]);
         let (pays, said) = slow.pays_against(&plain);
         assert!(!pays, "{said}");
+        // Faster answers, surely slower short answers.
+        let late = Speed { short: vec![(0, 0.7), (1, 0.75), (2, 0.65)], ..fast.clone() };
+        let (pays, said) = late.pays_against(&plain);
+        assert!(!pays && said.contains("short answers -29"), "{said}");
         // Too few answers say nothing.
         assert!(!of(&[40.0], &[]).pays_against(&plain).0);
         assert_eq!(t95(8), 1.895);

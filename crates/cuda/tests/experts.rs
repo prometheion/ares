@@ -885,7 +885,7 @@ fn a_drafters_router_leaves_out_what_has_no_slot_and_counts_every_pick() {
     let mut rng = Rng(91);
     // About a third of the experts have a slot.
     let slot_of: Vec<i32> =
-        (0..e).map(|x| if rng.next() % 3 == 0 { x as i32 } else { -1 }).collect();
+        (0..e).map(|x| if rng.next().is_multiple_of(3) { x as i32 } else { -1 }).collect();
     let cached: Vec<bool> = slot_of.iter().map(|s| *s >= 0).collect();
     let prune = Prune { weights: PruneWeights::Renormalise, ..Prune::new(PruneRule::Skip, 0) };
     for n_rows in [1u32, 3, 8] {
@@ -974,10 +974,8 @@ fn a_drafters_router_leaves_out_what_has_no_slot_and_counts_every_pick() {
             }
             let mut read = vec![0u8; 4 * e];
             counts.read(0, &mut read).unwrap();
-            let got_counts: Vec<u32> = read
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+            let got_counts: Vec<u32> =
+                read.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
             assert_eq!(got_counts, want_counts, "{n_rows} rows");
         }
     }

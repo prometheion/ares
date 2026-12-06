@@ -1719,7 +1719,7 @@ impl Part {
         }
         self.mark(stream, Phase::Other)?;
         if let Some(prune) = self.prune.as_ref().filter(|_| n <= MAX_BATCH) {
-            if prune.from_table() {
+            if prune.reads_table() {
                 // A drafter's layer: what its slot table names now is what the step reads.
                 let table = self.expert_at[0].table;
                 let n_experts = self.w.layers[0].moe.shape.n_experts;

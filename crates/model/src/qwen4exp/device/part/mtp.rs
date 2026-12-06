@@ -306,11 +306,7 @@ impl Part {
     /// [`Part::enqueue_pick_counts`] copied: read once the stream has run it.
     pub fn pick_counts(&self) -> Vec<u32> {
         let Some(block) = &self.mtp else { return Vec::new() };
-        block
-            .counts_host
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect()
+        block.counts_host.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
     fn slot_copy(&self, slot: u32) -> Result<(DevicePtr, DevicePtr, usize), ModelError> {
