@@ -421,7 +421,7 @@ same references.
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
 | Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below); `read_down`, `read_up` missing |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
-| Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | missing |
+| Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | `indexer_window`, `indexer_commit`, `block_scores` has (below); `select`, `hand_over` missing |
 | N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has; the rows in the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the files' tables), other types refused by name |
 | Two devices on every layer (`Q4Kernels`) | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory with flags | missing; they need a peer route, which this machine's Vulkan driver does not have (see the mesh above) |
 | MTP block | `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer | the draft block's layer | nothing beyond the families above |
@@ -482,4 +482,14 @@ GLSL has no f64 exponential for. Tested on both cards (`tests/q4.rs`, 2026-12-06
 definitions in f64 (within 4e-6 of the largest value) and against `ares_quant`: the gated mean's
 codes and scales are the CPU's for the device's values, byte for byte; the decoded table rows
 are `ares_quant::dequantize`'s, within an ulp for Q4_1 and Q5_1 and exactly for the others.
+
+**The indexer's queries, pooled keys and block scores** (`Q4Kernels::indexer_window`,
+`indexer_commit`, `block_scores`, `shaders/q4_indexer.comp`), with CUDA's arguments, the same
+key pool and carried state, both key formats, and no key written for a replay. A workgroup of 64
+invocations takes an item (a query head or a completed block) with the sums of squares as trees
+in shared memory; the scores take an invocation per block with its dot products in the order of
+the values (CUDA spreads a block over a warp; a first version). Tested on both cards
+(`tests/q4.rs`): the queries and keys within 2e-6 of the definition (1e-3 for f16 keys), the
+scores within 1e-5 of the device's own queries and keys, the carried state after the commit
+exactly.
 

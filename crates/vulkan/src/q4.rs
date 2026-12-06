@@ -34,6 +34,175 @@ static MIX_QUANT: &[u8] = spv!("q4_mix_quant");
 static NGRAM_DECODE: &[u8] = spv!("q4_ngram_decode");
 static NGRAM_GATE: &[u8] = spv!("q4_ngram_gate");
 static NGRAM_CONV: &[u8] = spv!("q4_ngram_conv");
+static INDEXER: &[u8] = spv!("q4_indexer");
+
+/// Cells of an entry of the attention tables (`ENTRY_CELLS` of the attention module).
+const ENTRY_CELLS: u32 = 128;
+
+/// How the pooled keys of the indexer are stored in the key pool. `ares_cuda::KeyFormat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyFormat {
+    /// The definition: 4 bytes per value.
+    F32,
+    /// Half of that: a key is rounded once when its block completes.
+    F16,
+}
+
+impl KeyFormat {
+    /// Bytes per value.
+    pub const fn bytes(self) -> u64 {
+        match self {
+            KeyFormat::F32 => 4,
+            KeyFormat::F16 => 2,
+        }
+    }
+}
+
+/// The shapes of the indexer. `ares_cuda::IndexerShape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerShape {
+    /// Indexer query heads (4).
+    pub n_head: u32,
+    /// The width of a query head and of a key (128).
+    pub key_dim: u32,
+    /// Cells per block (4).
+    pub block: u32,
+    /// The selection budget in cells (2048).
+    pub top_k: u32,
+    /// The rotated values of a head (64).
+    pub rope_dim: u32,
+}
+
+impl IndexerShape {
+    /// The largest number of cells a row attends to without selection.
+    pub const fn dense_limit(&self) -> u32 {
+        self.top_k + self.block - 1
+    }
+
+    /// Blocks per table entry of 128 cells.
+    pub const fn blocks_per_entry(&self) -> u32 {
+        ENTRY_CELLS / self.block
+    }
+
+    /// Bytes of a slot of the key pool: the pooled keys of one table entry.
+    pub const fn key_slot_bytes(&self, format: KeyFormat) -> u64 {
+        self.blocks_per_entry() as u64 * self.key_dim as u64 * format.bytes()
+    }
+
+    /// The f32 values of the carried state of one sequence slot and layer: the raw keys of the
+    /// cells of the unfinished block (`block - 1` of them at most), then the rotation of its
+    /// first cell.
+    pub const fn carry_len(&self) -> u64 {
+        (self.block as u64 - 1) * self.key_dim as u64 + self.rope_dim as u64
+    }
+
+    /// The most ranges the two lists of a row have together when the row's table changes
+    /// between converted and exact entries `kind_changes` times.
+    pub const fn max_ranges(&self, kind_changes: u32) -> u32 {
+        self.top_k / self.block + 2 + kind_changes
+    }
+
+    fn config(&self, format: KeyFormat) -> u64 {
+        u64::from(self.key_dim)
+            | u64::from(self.n_head) << 16
+            | u64::from(self.block) << 24
+            | u64::from(self.rope_dim) << 32
+            | (format as u64) << 48
+    }
+
+    fn check(&self) -> Result<()> {
+        let bad = |detail: String| Err(Error::invalid("indexer shape", detail));
+        if self.key_dim == 0 || !self.key_dim.is_multiple_of(32) || self.key_dim > 128 {
+            return bad(format!("key width {} (a multiple of 32, at most 128)", self.key_dim));
+        }
+        if self.n_head == 0 || self.n_head > 4 {
+            return bad(format!("{} query heads (1 to 4)", self.n_head));
+        }
+        if !matches!(self.block, 1 | 2 | 4) {
+            return bad(format!("blocks of {} cells (1, 2 or 4)", self.block));
+        }
+        if self.top_k == 0 || !self.top_k.is_multiple_of(self.block) || self.top_k > 32_768 {
+            return bad(format!("a budget of {} cells", self.top_k));
+        }
+        if !self.rope_dim.is_multiple_of(2) || self.rope_dim > self.key_dim {
+            return bad(format!("{} rotated values of {}", self.rope_dim, self.key_dim));
+        }
+        Ok(())
+    }
+}
+
+/// The pointers of a launch of `shaders/q4_indexer.comp`, in its order; what each means
+/// depends on the mode (see the shader).
+struct IndexerArgs {
+    step: DevicePtr,
+    attn_rows: DevicePtr,
+    iq: DevicePtr,
+    raw: DevicePtr,
+    q_norm: DevicePtr,
+    k_norm: DevicePtr,
+    rope: DevicePtr,
+    u_out: DevicePtr,
+    carry: DevicePtr,
+    carry_stride: u64,
+    key_table: DevicePtr,
+    key_pool: DevicePtr,
+    cfg: u64,
+    mode: u32,
+    eps: f32,
+    max_new_blocks: u32,
+    which: u32,
+    dense_limit: u32,
+}
+
+impl Default for IndexerArgs {
+    fn default() -> Self {
+        let null = DevicePtr::NULL;
+        Self {
+            step: null,
+            attn_rows: null,
+            iq: null,
+            raw: null,
+            q_norm: null,
+            k_norm: null,
+            rope: null,
+            u_out: null,
+            carry: null,
+            carry_stride: 0,
+            key_table: null,
+            key_pool: null,
+            cfg: 0,
+            mode: 0,
+            eps: 0.0,
+            max_new_blocks: 0,
+            which: 0,
+            dense_limit: 0,
+        }
+    }
+}
+
+impl IndexerArgs {
+    fn args(&self) -> Args {
+        Args::new()
+            .ptr(self.step)
+            .ptr(self.attn_rows)
+            .ptr(self.iq)
+            .ptr(self.raw)
+            .ptr(self.q_norm)
+            .ptr(self.k_norm)
+            .ptr(self.rope)
+            .ptr(self.u_out)
+            .ptr(self.carry)
+            .u64(self.carry_stride)
+            .ptr(self.key_table)
+            .ptr(self.key_pool)
+            .u64(self.cfg)
+            .u32(self.mode)
+            .f32(self.eps)
+            .u32(self.max_new_blocks)
+            .u32(self.which)
+            .u32(self.dense_limit)
+    }
+}
 
 /// The most taps of the n-gram convolution and the most cells of its history.
 const NGRAM_MAX_TAPS: u32 = 8;
@@ -146,6 +315,7 @@ pub struct Q4Kernels {
     /// The n-gram gate sums in f64: on a device without `shaderFloat64` it is not made.
     ngram_gate: Option<Function>,
     ngram_conv: Function,
+    indexer: Function,
 }
 
 impl Q4Kernels {
@@ -173,6 +343,7 @@ impl Q4Kernels {
                 None
             },
             ngram_conv: main(NGRAM_CONV)?,
+            indexer: main(INDEXER)?,
         })
     }
 
@@ -659,6 +830,174 @@ impl Q4Kernels {
         self.check_grid("n-gram commit", grid)?;
         // SAFETY: the argument list matches q4_ngram_conv.comp.
         unsafe { self.ngram_conv.launch(stream, grid, args) }
+    }
+
+    /// The indexer of one attention layer for the rows of a step: the queries
+    /// `u[row][e] = rope(rms(iq[row][e]) * q_norm)` and the pooled keys of the blocks the
+    /// segments complete (the mean of a block's raw keys through the RMS norm with `k_norm` and
+    /// the rotation of the block's first cell), written into the key pool, except those of a
+    /// replay segment. The carried state is read, not written. The arguments are
+    /// `ares_cuda::Q4Kernels::indexer_window`'s.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer must address live memory of these sizes on the stream's device (f32 arrays
+    /// 4-byte aligned, `carry` 8-byte aligned), and the key table must name a slot of `key_pool`
+    /// for every entry the rows' blocks lie in.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn indexer_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: IndexerShape,
+        format: KeyFormat,
+        eps: f32,
+        attn_rows: DevicePtr,
+        iq: DevicePtr,
+        raw: DevicePtr,
+        q_norm: DevicePtr,
+        k_norm: DevicePtr,
+        rope: DevicePtr,
+        u_out: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+    ) -> Result<()> {
+        shape.check()?;
+        check_alignment("indexer", carry, 8)?;
+        if carry_stride < shape.carry_len() || !carry_stride.is_multiple_of(2) {
+            return Err(Error::invalid(
+                "indexer",
+                format!(
+                    "a carried state of {carry_stride} values, {} are needed",
+                    shape.carry_len()
+                ),
+            ));
+        }
+        if dims.n_rows == 0 {
+            return Ok(());
+        }
+        let max_new_blocks = dims.max_seg_rows.div_ceil(shape.block).max(1);
+        let items = u64::from(dims.n_rows) * u64::from(shape.n_head)
+            + u64::from(dims.n_segs) * u64::from(max_new_blocks);
+        let items = u32::try_from(items).map_err(|_| Error::invalid("indexer", "too many rows"))?;
+        let args = IndexerArgs {
+            step,
+            attn_rows,
+            iq,
+            raw,
+            q_norm,
+            k_norm,
+            rope,
+            u_out,
+            carry,
+            carry_stride,
+            key_table,
+            key_pool,
+            cfg: shape.config(format),
+            mode: 0,
+            eps,
+            max_new_blocks,
+            ..IndexerArgs::default()
+        };
+        // SAFETY: the argument list matches q4_indexer.comp; the ranges are the caller's.
+        unsafe { self.indexer.launch(stream, self.grid(items), args.args()) }
+    }
+
+    /// The commit of the carried indexer state of one attention layer: the raw keys of the
+    /// cells of the block that is unfinished after the accepted rows, and the rotation of its
+    /// first cell. `which` selects the segments as in `LayerKernels::conv_commit`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` and `rope` must still hold what the window of the step read; the rest as
+    /// [`Q4Kernels::indexer_window`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn indexer_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: IndexerShape,
+        which: CommitSet,
+        attn_rows: DevicePtr,
+        raw: DevicePtr,
+        rope: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+    ) -> Result<()> {
+        shape.check()?;
+        check_alignment("indexer", carry, 8)?;
+        if dims.n_segs == 0 {
+            return Ok(());
+        }
+        let args = IndexerArgs {
+            step,
+            attn_rows,
+            raw,
+            rope,
+            carry,
+            carry_stride,
+            cfg: shape.config(KeyFormat::F32),
+            mode: 1,
+            which: which as u32,
+            ..IndexerArgs::default()
+        };
+        self.check_grid("indexer commit", [dims.n_segs, 1, 1])?;
+        // SAFETY: the argument list matches q4_indexer.comp.
+        unsafe { self.indexer.launch(stream, [dims.n_segs, 1, 1], args.args()) }
+    }
+
+    /// The scores of the blocks the rows `row0 .. row0 + n_rows` of the step see:
+    /// `scores[i][j] = sum_e max(0, u[row0 + i][e] . P[j])` for the complete blocks `j` of the
+    /// row's sequence, with the pooled keys read from the key pool in its format. A row within
+    /// the dense limit scores nothing and its part of `scores` is not written. `max_blocks` is
+    /// the distance between the rows in `scores` and at least the blocks of the longest row.
+    ///
+    /// # Safety
+    ///
+    /// `attn_rows` and `u` (`[row][n_head][key_dim]` f32) must cover the rows of the launch,
+    /// `scores` `n_rows * max_blocks` f32, and the key table and pool every block the rows see,
+    /// on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn block_scores(
+        &self,
+        stream: &Stream,
+        shape: IndexerShape,
+        format: KeyFormat,
+        attn_rows: DevicePtr,
+        u: DevicePtr,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        scores: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        max_blocks: u32,
+    ) -> Result<()> {
+        shape.check()?;
+        if n_rows == 0 || max_blocks == 0 {
+            return Ok(());
+        }
+        let args = IndexerArgs {
+            attn_rows,
+            iq: u,
+            q_norm: scores,
+            key_table,
+            key_pool,
+            cfg: shape.config(format),
+            mode: 2,
+            max_new_blocks: row0,
+            which: max_blocks,
+            dense_limit: shape.dense_limit(),
+            ..IndexerArgs::default()
+        };
+        // An invocation per block, 64 to a workgroup (the workgroup size of the shader).
+        let grid = [max_blocks.div_ceil(64), n_rows, 1];
+        self.check_grid("block scores", grid)?;
+        // SAFETY: the argument list matches q4_indexer.comp.
+        unsafe { self.indexer.launch(stream, grid, args.args()) }
     }
 }
 

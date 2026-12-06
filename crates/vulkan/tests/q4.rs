@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    CommitSet, Device, DeviceBuffer, DevicePtr, NgramShape, Q4Kernels, Segment, StepRecord, Stream,
-    test_devices,
+    AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, KeyFormat, NgramShape,
+    Q4Kernels, Segment, StepRecord, Stream, test_devices,
 };
 
 struct Rng(u64);
@@ -598,5 +598,274 @@ fn the_ngram_gate_convolution_and_history_follow_the_definition() {
             let err = rel_max(&read_f32(&hist_b, history0.len()), &committed(which));
             assert!(err < 4e-6, "{which:?} commit off by {err}");
         }
+    }
+}
+
+/// The rotation of `x` by the (cos, sin) pairs `tab`: pair p < rot / 2 is (x[p], x[p + rot / 2]).
+fn rotate(x: &[f64], tab: &[f32], rot: usize) -> Vec<f64> {
+    let half = rot / 2;
+    let mut out = x.to_vec();
+    for p in 0..half {
+        let (c, s) = (f64::from(tab[2 * p]), f64::from(tab[2 * p + 1]));
+        out[p] = x[p] * c - x[p + half] * s;
+        out[p + half] = x[p] * s + x[p + half] * c;
+    }
+    out
+}
+
+fn rms_normed(x: &[f64], weight: &[f32], eps: f32) -> Vec<f64> {
+    let ms = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+    let scale = 1.0 / (ms + f64::from(eps)).sqrt();
+    x.iter().zip(weight).map(|(v, w)| v * scale * f64::from(*w)).collect()
+}
+
+/// The indexer of an attention layer: the rows' queries, the pooled keys of the blocks a step
+/// completes (from the carried raw keys and rotation where a block began before the window, in
+/// both key formats; none for a replay), the block scores the rows past the dense limit read,
+/// and the commit of the carried state.
+#[test]
+fn the_indexer_pools_scores_and_carries_as_defined() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(13);
+    let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 16, rope_dim: 64 };
+    let (ih, id, b, half) = (4usize, 128usize, 4usize, 32usize);
+    let eps = 1e-6f32;
+    // Segment 0: slot 1, 6 rows from cell 130 (cells 128 and 129 carried), a window of drafts
+    // with 3 accepted; segment 1: slot 0, 3 rows from cell 8, direct.
+    let segs = [
+        Segment { row0: 0, n_rows: 6, slot: 1, pos0: 130, direct: false },
+        Segment { row0: 6, n_rows: 3, slot: 0, pos0: 8, direct: true },
+    ];
+    let n_rows = 9usize;
+    let mut record = StepRecord::new(&segs, &[0; 9], None, &[]).unwrap();
+    record.set_accepted(0, 3).unwrap();
+    // Sequence 0's table starts at entry 0 (two entries), sequence 1's at entry 2.
+    let rows: Vec<AttnRow> = (0..n_rows)
+        .map(|r| {
+            let (table, pos) = if r < 6 { (0, 130 + r as u32) } else { (2, 8 + r as u32 - 6) };
+            AttnRow { table, pos, slot_base: 0, n_slots: 0 }
+        })
+        .collect();
+    let key_table: Vec<u32> = vec![3, 0, 1, 2];
+    let iq = rng.floats(n_rows * ih * id, 2.0);
+    let raw = rng.floats(n_rows * id, 2.0);
+    let (q_norm, k_norm) = (rng.floats(id, 1.5), rng.floats(id, 1.5));
+    let rope: Vec<f32> = (0..n_rows * half)
+        .flat_map(|_| {
+            let angle = rng.unit() * 3.0;
+            [angle.cos(), angle.sin()]
+        })
+        .collect();
+    let carry_stride = shape.carry_len() as usize;
+    let mut carry = rng.floats(2 * carry_stride, 2.0);
+    // The carried rotation of slot 1 is a real one.
+    for p in 0..half {
+        let angle = rng.unit() * 3.0;
+        carry[carry_stride + (b - 1) * id + 2 * p] = angle.cos();
+        carry[carry_stride + (b - 1) * id + 2 * p + 1] = angle.sin();
+    }
+
+    // The references: the queries and the keys of blocks 32 and 33 of sequence 0.
+    let u_want: Vec<f64> = (0..n_rows * ih)
+        .flat_map(|item| {
+            let row = item / ih;
+            let x: Vec<f64> =
+                iq[item * id..(item + 1) * id].iter().map(|v| f64::from(*v)).collect();
+            rotate(&rms_normed(&x, &q_norm, eps), &rope[row * 2 * half..(row + 1) * 2 * half], 64)
+        })
+        .collect();
+    let key_want = |j: usize| -> Vec<f64> {
+        let first = j * b;
+        let mean: Vec<f64> = (0..id)
+            .map(|i| {
+                (first..first + b)
+                    .map(|cell| {
+                        if cell < 130 {
+                            f64::from(carry[carry_stride + (cell - 128) * id + i])
+                        } else {
+                            f64::from(raw[(cell - 130) * id + i])
+                        }
+                    })
+                    .sum::<f64>()
+                    / b as f64
+            })
+            .collect();
+        let tab = if first >= 130 {
+            &rope[(first - 130) * 2 * half..][..2 * half]
+        } else {
+            &carry[carry_stride + (b - 1) * id..][..2 * half]
+        };
+        rotate(&rms_normed(&mean, &k_norm, eps), tab, 64)
+    };
+
+    for gpu in gpus {
+        let d = &gpu.device;
+        for format in [KeyFormat::F32, KeyFormat::F16] {
+            for replay in [false, true] {
+                let mut bytes = record.as_bytes().to_vec();
+                if replay {
+                    // Segment 0 a replay: the flag of the runtime's record (bit 2).
+                    let at = 32 + 20;
+                    bytes[at] |= 1 | 4;
+                }
+                let step = upload(d, &bytes);
+                let rows_b = upload(d, &AttnRow::to_bytes(&rows));
+                let (iq_b, raw_b) = (upload_f32(d, &iq), upload_f32(d, &raw));
+                let (qn_b, kn_b, rope_b) =
+                    (upload_f32(d, &q_norm), upload_f32(d, &k_norm), upload_f32(d, &rope));
+                let carry_b = upload_f32(d, &carry);
+                let table_b =
+                    upload(d, &key_table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+                let slot_bytes = shape.key_slot_bytes(format) as usize;
+                let pool0: Vec<u8> = (0..4 * slot_bytes).map(|_| rng.next() as u8 & 0x3B).collect();
+                let pool_b = upload(d, &pool0);
+                let u_b = DeviceBuffer::new(d, 4 * (n_rows * ih * id) as u64).unwrap();
+                // SAFETY: the buffers have the sizes the launches read and write.
+                unsafe {
+                    gpu.q4
+                        .indexer_window(
+                            &gpu.stream,
+                            step.ptr(),
+                            record.dims(),
+                            shape,
+                            format,
+                            eps,
+                            rows_b.ptr(),
+                            iq_b.ptr(),
+                            raw_b.ptr(),
+                            qn_b.ptr(),
+                            kn_b.ptr(),
+                            rope_b.ptr(),
+                            u_b.ptr(),
+                            carry_b.ptr(),
+                            carry_stride as u64,
+                            table_b.ptr(),
+                            pool_b.ptr(),
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let u = read_f32(&u_b, n_rows * ih * id);
+                assert!(rel_max(&u, &u_want) < 2e-6, "{format:?}: queries");
+                let mut pool = vec![0u8; pool0.len()];
+                pool_b.read(0, &mut pool).unwrap();
+                let key_at = |pool: &[u8], j: usize| -> Vec<f32> {
+                    let slot = key_table[j / 32] as usize;
+                    let at = slot * slot_bytes + (j % 32) * id * format.bytes() as usize;
+                    (0..id)
+                        .map(|i| match format {
+                            KeyFormat::F32 => f32::from_le_bytes(
+                                pool[at + 4 * i..at + 4 * i + 4].try_into().unwrap(),
+                            ),
+                            KeyFormat::F16 => half_value(u16::from_le_bytes(
+                                pool[at + 2 * i..at + 2 * i + 2].try_into().unwrap(),
+                            )),
+                        })
+                        .collect()
+                };
+                for j in [32usize, 33] {
+                    if replay {
+                        assert_eq!(key_at(&pool, j), key_at(&pool0, j), "a replay wrote key {j}");
+                    } else {
+                        let tolerance = if format == KeyFormat::F16 { 1e-3 } else { 2e-6 };
+                        let err = rel_max(&key_at(&pool, j), &key_want(j));
+                        assert!(err < tolerance, "{format:?}: key {j} off by {err}");
+                    }
+                }
+                // Block 34 is not complete in the window, and sequence 1 completes none.
+                assert_eq!(key_at(&pool, 34), key_at(&pool0, 34));
+                assert_eq!(key_at(&pool, 64), key_at(&pool0, 64));
+
+                // The scores of every row past the dense limit, from the device's u and pool.
+                let max_blocks = 40u32;
+                let scores_b =
+                    DeviceBuffer::new(d, 4 * u64::from(max_blocks) * n_rows as u64).unwrap();
+                // SAFETY: as above.
+                unsafe {
+                    gpu.q4
+                        .block_scores(
+                            &gpu.stream,
+                            shape,
+                            format,
+                            rows_b.ptr(),
+                            u_b.ptr(),
+                            table_b.ptr(),
+                            pool_b.ptr(),
+                            scores_b.ptr(),
+                            0,
+                            n_rows as u32,
+                            max_blocks,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let scores = read_f32(&scores_b, max_blocks as usize * n_rows);
+                for (r, row) in rows.iter().enumerate().take(6) {
+                    let nb = (row.pos as usize + 1) / b;
+                    let want: Vec<f64> = (0..nb)
+                        .map(|j| {
+                            let key = key_at(&pool, j);
+                            (0..ih)
+                                .map(|e| {
+                                    let dot: f64 = (0..id)
+                                        .map(|i| {
+                                            f64::from(u[(r * ih + e) * id + i]) * f64::from(key[i])
+                                        })
+                                        .sum();
+                                    dot.max(0.0)
+                                })
+                                .sum()
+                        })
+                        .collect();
+                    let got = &scores[r * max_blocks as usize..][..nb];
+                    assert!(rel_max(got, &want) < 1e-5, "{format:?}: scores of row {r}");
+                }
+            }
+        }
+
+        // The commit: slot 1 carries cell 132 and the rotation of row 2; slot 0 cells 8 to 10 and
+        // the rotation of row 6.
+        let step = upload(d, record.as_bytes());
+        let rows_b = upload(d, &AttnRow::to_bytes(&rows));
+        let (raw_b, rope_b) = (upload_f32(d, &raw), upload_f32(d, &rope));
+        let carry_b = upload_f32(d, &carry);
+        // SAFETY: as above.
+        unsafe {
+            gpu.q4
+                .indexer_commit(
+                    &gpu.stream,
+                    step.ptr(),
+                    record.dims(),
+                    shape,
+                    CommitSet::All,
+                    rows_b.ptr(),
+                    raw_b.ptr(),
+                    rope_b.ptr(),
+                    carry_b.ptr(),
+                    carry_stride as u64,
+                )
+                .unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let got = read_f32(&carry_b, carry.len());
+        let mut want = carry.clone();
+        want[carry_stride..carry_stride + id].copy_from_slice(&raw[2 * id..3 * id]);
+        want[carry_stride + (b - 1) * id..][..2 * half]
+            .copy_from_slice(&rope[2 * 2 * half..3 * 2 * half]);
+        want[..3 * id].copy_from_slice(&raw[6 * id..9 * id]);
+        want[(b - 1) * id..][..2 * half].copy_from_slice(&rope[6 * 2 * half..7 * 2 * half]);
+        assert_eq!(got, want, "the carried state after the commit");
+    }
+}
+
+/// The value of f16 bits.
+fn half_value(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1F);
+    let mant = f32::from(h & 0x3FF);
+    match exp {
+        0 => sign * mant * 2f32.powi(-24),
+        31 => f32::NAN,
+        _ => sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
     }
 }
