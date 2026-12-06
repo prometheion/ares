@@ -257,7 +257,8 @@ green; a step that moves code changes no arithmetic and no order of launches.
    pipeline's side (the halves, the zero partials, the readers of a tensor split's merge) and
    `dense/part/ops.rs` the operations a graph is built from. The same launches in the same
    order. Tests: the host suite and the dense GPU suites on CUDA and Vulkan; the 27B decode
-   A B A B ([experiments/pipelines.md](../experiments/pipelines.md)).
+   A B A B, 23.635 against 23.637 ms a step: no difference
+   ([experiments/pipelines.md](../experiments/pipelines.md)).
 7. **The backend interface's cleanup** (#47, #48): one timing loop for the measurements at load
    (done: `ares_core::timing::fastest`, below both backends, for `ares-cuda`'s `kernels/timing.rs`
    and expert shapes, `ares-vulkan`'s layouts and the dense chooser's layouts and preparations,
