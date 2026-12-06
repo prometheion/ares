@@ -14,20 +14,18 @@ Qwen4-35B-A3B shares its architecture with Flash-Next. It is meant to run on ord
 - **One card first.** A single GPU, then two. A machine with **16 GB of RAM and about 4 GB of VRAM** must run it, with experts and the n-gram table streamed from the SSD.
 - **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step whatever the context, so K and V live in RAM, and the VRAM goes to the expert tier. Flash-Next gets the same.
 - **RAM in a fixed order.** K and V of running sequences first (required), then the expert tier, then the prompt cache, which gives way first.
-- **MTP that never costs.** The MTP block's experts must not displace the trunk's. Draft windows are priced by the misses their rows cause (#17), and the drafted rows' experts are read ahead (#21). See also #184 and #186.
+- **Drafting on mixtures, MTP that never costs.** The MTP block's experts must not displace the trunk's. A draft window is priced by the misses its rows cause (#17). The drafted rows' experts are read ahead (#21). The drafter is chosen at load by a margin, not within the noise (#164). See also #184 and #186.
 - **One code path** for every `qwen4exp` model.
 - Follow-ups: #183 (closeness to the reference), #185 (an n-gram table from another file), #187 (quant recommendation for mixtures).
 
-## 2. Two pipelines
+## 2. Two pipelines (begun beside step 1)
 
 The code is cleaned up into **a mixture pipeline and a dense pipeline**, each for every model of its kind, on CUDA and Vulkan. A model adds only what its architecture needs: its layer graph and its tensors. New features and new models then land in one place. See #47, #48, #49, #50.
 
-## 3. Drafting on mixtures
+## 3. DFlash and prompts on mixtures
 
-What step 1 leaves of drafting on Flash-Next and Qwen4:
-- the drafter chosen at load by a margin, not within the noise (#164);
-- DFlash on mixtures (#22, #74, #75);
-- several prompts read in one pass (#172), and a prompt of higher priority beside a paused one (#173).
+- DFlash on mixtures (#22, #74, #75).
+- Several prompts read in one pass (#172), and a prompt of higher priority beside a paused one (#173).
 
 Beside it, a Vulkan bug: decode slows down after a long sequence on RDNA4 (#182).
 
