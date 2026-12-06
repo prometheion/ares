@@ -32,20 +32,10 @@ use ares_gpu::Stream as _;
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, LayerKernels as _, MergeNorm, Precision, Wire};
 use ares_runtime::ModelError;
 
+use super::graph::{Half, Readers};
 use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, invalid};
 use crate::blocks::rows;
-use crate::dense::load::{BlockW, Mat, MixerW};
-
-/// A half of a block: what a device computes between two merges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Half {
-    Mixer,
-    Ffn,
-}
-
-/// The norm weight of a half and the matrices that read the normalised rows
-/// (a half with fewer than four names one twice).
-type Readers<'b> = (DevicePtr, [&'b Mat; 4]);
+use crate::dense::load::BlockW;
 
 impl Options {
     /// How partial results cross between the devices of a tensor split: as
@@ -166,54 +156,6 @@ impl<B: Gpu> Part<B> {
             self.collect(&group, g as u32, None)?;
         }
         Ok(())
-    }
-
-    /// Who reads the normalised residual stream in `half` of `block`, or
-    /// `None` when this device holds nothing of that half.
-    fn readers<'b>(&self, block: &'b BlockW, half: Half) -> Option<Readers<'b>> {
-        match half {
-            Half::Mixer => match &block.mixer {
-                MixerW::Recurrent(r) => {
-                    Some((self.w.at(block.attn_norm), [&r.qkv, &r.z, &r.beta, &r.alpha]))
-                }
-                MixerW::Attention(a) => {
-                    Some((self.w.at(block.attn_norm), [&a.q, &a.k, &a.v, &a.v]))
-                }
-                MixerW::Empty => None,
-            },
-            Half::Ffn => block
-                .ffn
-                .as_ref()
-                .map(|f| (self.w.at(block.post_norm), [&f.gate, &f.up, &f.up, &f.up])),
-        }
-    }
-
-    /// This device's partial result of `half` of block `i` for the rows of
-    /// the group, into `p`.
-    fn half(
-        &mut self,
-        env: &StepEnv<'_, B>,
-        i: usize,
-        block: &BlockW,
-        half: Half,
-    ) -> Result<(), ModelError> {
-        match half {
-            Half::Mixer => match &block.mixer {
-                MixerW::Recurrent(r) => {
-                    let at = self.recurrent_at[i].ok_or_else(|| invalid("recurrent state"))?;
-                    self.recurrent(env, block, r, at)
-                }
-                MixerW::Attention(a) => {
-                    let at = self.attention_at[i].ok_or_else(|| invalid("attention pool"))?;
-                    self.attend(env, block, a, at)
-                }
-                MixerW::Empty => self.zero_partial(env),
-            },
-            Half::Ffn => match &block.ffn {
-                Some(ffn) => self.ffn(env, block, ffn),
-                None => self.zero_partial(env),
-            },
-        }
     }
 
     /// Whether a sum of `n` rows is pushed by its merge kernel.
