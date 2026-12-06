@@ -470,6 +470,43 @@ fn qwen4s_template_declares_thinking_without_white_space_around_its_tags() {
     assert!(format.on_by_default && format.switchable());
 }
 
+/// Qwen4's levels of effort as the server plans them, rendered by its template:
+/// `medium` (the presets of Qwen3.8) is the template's default, `high`; `off`
+/// and `none` close the block; `minimal` is refused by name.
+#[test]
+fn qwen4s_efforts_reach_its_template_as_the_server_plans_them() {
+    let Some(rig) = qwen4() else { return };
+    let chat = ares_model::chat::chat_format(&rig.tokenizer, &rig.options(true));
+    let format: ThinkingFormat = chat.thinking.expect(rig.name);
+    assert_eq!(format.refused_efforts, ["minimal", "medium"]);
+    assert_eq!(effort_levels(&format), ["low", "high", "xhigh"]);
+    let render = |asked: &str| {
+        let mut variables = rig.options(true).variables;
+        match effort(Some(&format), asked).unwrap() {
+            Effort::Off => variables.push(("enable_thinking".into(), ares_api::Json::Bool(false))),
+            Effort::TemplateDefault => {}
+            Effort::Level(level) => {
+                variables.push(("reasoning_effort".into(), ares_api::Json::String(level.into())))
+            }
+        }
+        let options = ChatOptions { variables, ..ChatOptions::default() };
+        rig.tokenizer.render_chat(&rig.question(), &[], &options).unwrap()
+    };
+    let default = render("high");
+    assert!(default.contains("Reasoning effort is set to high.") && default.ends_with("<think>"));
+    assert_eq!(render("medium"), default);
+    for level in ["low", "xhigh"] {
+        assert!(render(level).contains(&format!("Reasoning effort is set to {level}.")));
+    }
+    for off in ["off", "none"] {
+        let text = render(off);
+        assert!(
+            text.contains("Reasoning effort is set to off.") && text.ends_with("<think></think>")
+        );
+    }
+    assert!(effort(Some(&format), "minimal").is_err());
+}
+
 #[test]
 fn qwen4s_replies_are_repeated_by_the_next_prompt() {
     let Some(rig) = qwen4() else { return };

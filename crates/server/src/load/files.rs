@@ -174,6 +174,7 @@ pub(crate) fn chat_options(
     let mut chat =
         ChatOptions { variables: options.chat_variables.clone(), ..ChatOptions::default() };
     let Some(path) = &options.chat_template else {
+        settle_effort(&mut chat, tokenizer)?;
         return Ok((chat, tokenizer.chat_template_source().map(str::to_owned)));
     };
     let failed = |what: String| {
@@ -183,5 +184,55 @@ pub(crate) fn chat_options(
     let template = tokenizer.compile_template(&source).map_err(|e| failed(e.to_string()))?;
     tracing::info!(file = %path.display(), "the chat template of the file takes the place of the model's");
     chat.template = Some(Arc::new(template));
+    settle_effort(&mut chat, tokenizer)?;
     Ok((chat, Some(source)))
+}
+
+/// The level of `--reasoning-effort` (the chat variable `reasoning_effort`)
+/// as the template in effect takes it, by the rule of a request's
+/// (`reasoning::effort`): `none` and `off` switch thinking off, a default of
+/// OpenAI's or Anthropic's API that the template does not know leaves the
+/// template's default (said in the log), and any other level the template
+/// refuses refuses the load by name, instead of every request failing.
+fn settle_effort(
+    chat: &mut ChatOptions,
+    tokenizer: &ares_tokenizer::Tokenizer,
+) -> Result<(), LoadError> {
+    if !chat.variables.iter().any(|(name, _)| name == "reasoning_effort") {
+        return Ok(());
+    }
+    let format = ares_model::chat::chat_format(tokenizer, chat);
+    settle_effort_for(&mut chat.variables, format.thinking.as_ref())
+}
+
+/// [`settle_effort`] on the chat variables of a model whose template declares
+/// `thinking`.
+pub(crate) fn settle_effort_for(
+    variables: &mut Vec<(String, ares_api::Json)>,
+    thinking: Option<&ares_api::ThinkingFormat>,
+) -> Result<(), LoadError> {
+    use crate::reasoning::Effort;
+    let Some(asked) = variables.iter().rev().find_map(|(name, value)| match value {
+        ares_api::Json::String(level) if name == "reasoning_effort" => Some(level.clone()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let settled = crate::reasoning::effort(thinking, &asked)
+        .map_err(|why| LoadError::Options(format!("--reasoning-effort {asked}: {why}")))?;
+    match settled {
+        Effort::Level(_) => return Ok(()),
+        Effort::TemplateDefault => tracing::info!(
+            effort = %asked,
+            "--reasoning-effort: the chat template does not know this level, which is an API's \
+             default; the template's own default holds"
+        ),
+        Effort::Off => {
+            variables.retain(|(name, _)| name != "enable_thinking");
+            variables.push(("enable_thinking".to_owned(), ares_api::Json::Bool(false)));
+            tracing::info!(effort = %asked, "--reasoning-effort: the model does not think");
+        }
+    }
+    variables.retain(|(name, _)| name != "reasoning_effort");
+    Ok(())
 }

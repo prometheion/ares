@@ -572,6 +572,88 @@ fn the_effort_goes_to_the_template_when_it_reads_it() {
     assert!(error.message.contains("does not use it"), "{}", error.message);
 }
 
+/// What Qwen4-35B-A3B's template declares: no white space around its tags,
+/// and the levels `xhigh`, `high`, `low` and `off` (it refuses `minimal` and
+/// `medium`).
+fn qwen4() -> ThinkingFormat {
+    ThinkingFormat {
+        start: "<think>".into(),
+        end: "</think>".into(),
+        prompt_on: "<think>".into(),
+        prompt_off: "<think></think>".into(),
+        refused_efforts: vec!["minimal".into(), "medium".into()],
+        ..qwen()
+    }
+}
+
+#[test]
+fn off_switches_thinking_off_as_none_does() {
+    let format = qwen4();
+    for off in ["off", "none"] {
+        let plan = planned(&[("reasoning_effort", text(off))], Some(&format)).unwrap();
+        assert_eq!(variable(&plan, "enable_thinking"), Some(&Json::Bool(false)), "{off}");
+        // Qwen4's template refuses `off` beside `enable_thinking`.
+        assert_eq!(variable(&plan, "reasoning_effort"), None, "{off}");
+        assert_eq!(sorted(plan, "Hello"), pair("", "Hello"), "{off}");
+    }
+}
+
+#[test]
+fn an_apis_default_the_template_does_not_know_is_the_templates_default() {
+    let format = qwen4();
+    // OpenAI's default; Anthropic's `high` is a level of Qwen4's.
+    let plan = planned(&[("reasoning_effort", text("medium"))], Some(&format)).unwrap();
+    assert_eq!(variable(&plan, "reasoning_effort"), None);
+    assert_eq!(variable(&plan, "enable_thinking"), None);
+    assert_eq!(sorted(plan, "r</think>a"), pair("r", "a"));
+    for level in ["low", "high", "xhigh"] {
+        let plan = planned(&[("reasoning_effort", text(level))], Some(&format)).unwrap();
+        assert_eq!(variable(&plan, "reasoning_effort"), Some(&text(level)));
+    }
+    // Any other level it refuses is refused by name, with the levels it takes.
+    let error = planned(&[("reasoning_effort", text("minimal"))], Some(&format)).unwrap_err();
+    assert!(
+        error.message.contains("'minimal'")
+            && error.message.contains("takes low, high, xhigh, none, off"),
+        "{}",
+        error.message
+    );
+    assert_eq!(effort_levels(&format), ["low", "high", "xhigh"]);
+    assert_eq!(effort_levels(&qwen()), ["minimal", "low", "medium", "high", "xhigh"]);
+}
+
+#[test]
+fn the_effort_of_the_start_is_settled_by_the_rule_of_a_request() {
+    use crate::load::files::settle_effort_for;
+    let format = qwen4();
+    let start = |level: &str| {
+        vec![
+            ("preserve_reasoning".to_owned(), Json::Bool(true)),
+            ("reasoning_effort".to_owned(), text(level)),
+        ]
+    };
+    // The presets of Qwen3.8 say `medium`: Qwen4's own default holds.
+    let mut variables = start("medium");
+    settle_effort_for(&mut variables, Some(&format)).unwrap();
+    assert_eq!(variables, [("preserve_reasoning".to_owned(), Json::Bool(true))]);
+    let mut variables = start("low");
+    settle_effort_for(&mut variables, Some(&format)).unwrap();
+    assert_eq!(variables, start("low"));
+    let mut variables = start("off");
+    settle_effort_for(&mut variables, Some(&format)).unwrap();
+    assert_eq!(
+        variables,
+        [
+            ("preserve_reasoning".to_owned(), Json::Bool(true)),
+            ("enable_thinking".to_owned(), Json::Bool(false))
+        ]
+    );
+    let error = settle_effort_for(&mut start("minimal"), Some(&format)).unwrap_err();
+    assert!(error.to_string().contains("--reasoning-effort minimal"), "{error}");
+    let error = settle_effort_for(&mut start("low"), None).unwrap_err();
+    assert!(error.to_string().contains("does not use it"), "{error}");
+}
+
 #[test]
 fn a_switch_off_that_the_template_ignores_is_refused() {
     let stuck = ThinkingFormat { prompt_off: "<think>\n".into(), ..qwen() };
