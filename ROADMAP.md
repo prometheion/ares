@@ -90,7 +90,7 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 Parity comes through the two pipelines. Once both work only through the GPU interface, the host side comes to Vulkan as it is: tiers, K and V in RAM, drafting, the prompt cache and scheduling. What Vulkan needs on top is the kernels (#42):
 1. **The mixture models' shaders**, begun beside steps 1 and 2: experts, router, the QSA indexer and attention, the stream mixers, the n-gram rows, MTP.
 2. **Wiring them in** with the mixture pipeline's move onto the GPU interface.
-3. **Then:** several cards, the image tower, DFlash, `--vram`, and tuning on AMD and Intel.
+3. **Then:** integrated GPUs with unified memory (#207: a sampler without FP64, one memory pool), several cards, the image tower, DFlash, `--vram`, and tuning on AMD and Intel.
 
 Other open issues:
 - **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
