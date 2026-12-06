@@ -1118,7 +1118,7 @@ mod hybrid {
     fn misses_beyond_the_slots_a_step_left_go_to_the_cpu() {
         let mut rig = rig(2, 8, Serve::Measured);
         let act = rig.act.clone();
-        // A first step times an upload: the model then gives the link all misses but one.
+        // A first step puts expert 3 into a slot.
         rig.store.begin_step();
         assert_eq!(rig.store.routed_rows(0, 1, 1, &[group(3, 1.0)], &act).unwrap(), 1);
         rig.until("the upload", |store| store.device(0).entry(0, 3) >= 0);
@@ -1129,6 +1129,10 @@ mod hybrid {
         // Expert 3 holds one of the two slots and is picked again: one slot is left for three
         // misses, so one is uploaded and two are computed by the CPU.
         let groups = [group(3, 0.25), group(5, 0.25), group(6, 0.25), group(7, 0.25)];
+        // The cost model gives the link every miss, whatever the first upload took: the CPU's
+        // time is measured at start, and an upload timed slower than it (a loaded machine, the
+        // rig's polls) gave all three to the CPU (1 run of 15 host checks, 2026-12-06).
+        fast_link(&mut rig);
         let cpu_before = rig.store.stats().cpu_experts;
         rig.store.begin_step();
         assert_eq!(rig.store.routed_rows(0, 2, 1, &groups, &act).unwrap(), 3);
