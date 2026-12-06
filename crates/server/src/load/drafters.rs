@@ -11,6 +11,16 @@
 //!
 //! What a drafter decides is how many drafts are accepted, never what the model says. So a drafter
 //! that cannot be had is no failure of a load: the model is loaded without it, and the log says so.
+//!
+//! **Whether the MTP block of a mixture pays at all** (#184, #192). A mixture's block takes VRAM
+//! that the experts' tiers would have, and its windows read experts that may be in no tier: on
+//! some devices the model is faster without it. So where the block drafts by default (no
+//! `--drafters`), the first load with a setup (the devices, `--vram`, `--ram`, the split, the
+//! context, the sequences and the formats of K and V) measures the model's speed with the block
+//! and without it, as a server drafts ([`acceptance::speed`]), and keeps the block only where its
+//! answers are surely faster and its prompts not surely slower ([`acceptance::Speed::pays_against`]).
+//! The verdict is kept beside the choice of the block's file (`<model>-mtp-<source>.pays`), with
+//! the setup it holds for; a load with another setup measures again. Named, the block is used.
 
 use std::fs;
 use std::path::PathBuf;
@@ -285,6 +295,30 @@ impl Files {
 
     fn choice(&self) -> PathBuf {
         self.dir.join(format!("{}.choice", self.stem))
+    }
+
+    /// Where the verdict on whether the drafter pays at all is kept.
+    fn pays_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.pays", self.stem))
+    }
+
+    /// The verdict kept for `setup`: whether the model drafts with it there.
+    fn paid(&self, setup: &str) -> Option<bool> {
+        let text = fs::read_to_string(self.pays_file()).ok()?;
+        let mut lines = text.lines();
+        let verdict = lines.next()?;
+        (lines.next()? == format!("setup {setup}")).then_some(verdict == "drafts")
+    }
+
+    fn keep_paid(&self, pays: bool, setup: &str, why: &str) -> std::io::Result<()> {
+        let verdict = if pays { "drafts" } else { "none" };
+        let text = format!(
+            "{verdict}\nsetup {setup}\n{why}\nmodel {}, measured by ares {}. Without this file Ares \
+             measures again.\n",
+            self.about.model,
+            env!("CARGO_PKG_VERSION")
+        );
+        write_whole(&self.pays_file(), text.as_bytes())
     }
 
     /// Whether the file of `level` is there, as this build writes it.
@@ -670,6 +704,28 @@ struct Plan {
     options: LoadOptions,
     settled: Vec<Drafter>,
     open: Vec<(Wanted, Files, Vec<Candidate>)>,
+    /// The MTP block of a mixture that drafts by default, whose speed is to be measured against
+    /// the model without it: its files and the setup ([`setup`]).
+    weigh: Option<(Files, String)>,
+}
+
+/// What a verdict on a drafter's speed holds for: the devices and what of their memory the load
+/// may take, the split, the context, the sequences and the formats of K and V.
+fn setup(options: &LoadOptions) -> String {
+    format!(
+        "devices {:?} split {:?} shares {:?} ram {:?} vram {} context {:?} parallel {:?} kv {:?} \
+         window {:?} vocabulary {:?}",
+        options.devices,
+        options.split,
+        options.shares,
+        options.ram,
+        super::vram::cap_said(),
+        options.context,
+        options.parallel,
+        options.kv,
+        options.window,
+        options.draft_vocabulary,
+    )
 }
 
 /// The plan of a load with `options`, whose model file is there; `None` where they name no drafter.
@@ -686,9 +742,33 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     if mode == Mode::Decide {
         check(&gguf, options)?;
     }
-    let mut plan = Plan { options: options.clone(), settled: others, open: Vec::new() };
+    let mut plan =
+        Plan { options: options.clone(), settled: others, open: Vec::new(), weigh: None };
     let mut left_out = false;
+    let mixture = gguf.architecture() != Some(ares_model::qwen35::config::ARCHITECTURE);
     for wanted in found {
+        // The block of a mixture by default: kept or measured for this setup.
+        if mixture && wanted.kind == Kind::Mtp && options.drafters.is_none() {
+            let setup = setup(options);
+            let files = names::dir(options).and_then(|dir| Files::of(&dir, &gguf, &wanted));
+            match files.as_ref().ok().and_then(|files| files.paid(&setup)) {
+                Some(false) => {
+                    tracing::info!(
+                        "drafter mtp: the model is loaded without its MTP block, which the first \
+                         load with these devices and options measured slower ({})",
+                        files
+                            .as_ref()
+                            .map(|f| f.pays_file().display().to_string())
+                            .unwrap_or_default()
+                    );
+                    left_out = true;
+                    continue;
+                }
+                Some(true) => {}
+                None if mode == Mode::Decide => plan.weigh = files.ok().map(|files| (files, setup)),
+                None => {}
+            }
+        }
         match state(options, &gguf, &wanted, mode, stop)? {
             State::Settled(drafter) => plan.settled.push(drafter),
             State::Open(candidates) => {
@@ -727,9 +807,77 @@ pub(super) fn load(
     stop: &AtomicBool,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
-    let Some(Plan { options, mut settled, open }) = plan(options, mode, stop)? else {
+    let Some(Plan { options, mut settled, open, weigh }) = plan(options, mode, stop)? else {
         return one(options);
     };
+    let loaded = load_drafters(&options, &mut settled, open, stop, one)?;
+    match weigh {
+        Some((files, setup)) if !settled.is_empty() => {
+            weigh_block(loaded, &options, &settled, &files, &setup, stop, one)
+        }
+        _ => Ok(loaded),
+    }
+}
+
+/// Measures the model `loaded` with its drafters `settled` (the MTP block of a mixture, by
+/// default) against the model without them, keeps the verdict for `setup` beside the block's
+/// files, and returns the model as it is faster: with the block only where it surely pays.
+fn weigh_block(
+    loaded: Loaded,
+    options: &LoadOptions,
+    settled: &[Drafter],
+    files: &Files,
+    setup: &str,
+    stop: &AtomicBool,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> Result<Loaded, LoadError> {
+    tracing::info!(
+        "drafter mtp: whether the MTP block pays on these devices is measured, at the first load \
+         with them and these options alone: the model answers and reads with it and without it"
+    );
+    let begun = Instant::now();
+    let Some(with_block) = acceptance::speed(&loaded, stop)? else { return Ok(loaded) };
+    loaded.unload();
+    let plain_options = LoadOptions {
+        drafters: Some(Vec::new()),
+        window: None,
+        draft_vocabulary: None,
+        ..options.clone()
+    };
+    let plain = one(&plain_options)?;
+    let Some(without) = acceptance::speed(&plain, stop)? else { return Ok(plain) };
+    let (pays, said) = with_block.pays_against(&without);
+    let seconds = begun.elapsed().as_secs_f64();
+    if pays {
+        tracing::info!(
+            "drafter mtp: the MTP block pays and drafts ({said}; measured in {seconds:.1} s)"
+        );
+    } else {
+        tracing::warn!(
+            "drafter mtp: the model is loaded without its MTP block, which does not surely pay on \
+             these devices ({said}; measured in {seconds:.1} s)"
+        );
+    }
+    if let Err(error) = files.keep_paid(pays, setup, &said) {
+        tracing::warn!("{}: {error}: the next load measures again", files.pays_file().display());
+    }
+    if !pays {
+        return Ok(plain);
+    }
+    plain.unload();
+    one(&with(options, settled.to_vec()))
+}
+
+/// Loads a model with each of its drafters as chosen before, or chosen now (`open`), which join
+/// `settled`.
+fn load_drafters(
+    options: &LoadOptions,
+    settled: &mut Vec<Drafter>,
+    open: Vec<(Wanted, Files, Vec<Candidate>)>,
+    stop: &AtomicBool,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> Result<Loaded, LoadError> {
+    let options = options.clone();
     let mut loaded: Option<(Loaded, Drafter)> = None;
     for (wanted, files, candidates) in open {
         if let Some((before, _)) = loaded.take() {
@@ -743,12 +891,12 @@ pub(super) fn load(
     }
     match loaded {
         // It is loaded with all of its drafters.
-        Some((loaded, drafter)) if settled == [drafter.clone()] => Ok(loaded),
+        Some((loaded, drafter)) if *settled == [drafter.clone()] => Ok(loaded),
         before => {
             if let Some((before, _)) = before {
                 before.unload();
             }
-            one(&with(&options, settled))
+            one(&with(&options, settled.clone()))
         }
     }
 }

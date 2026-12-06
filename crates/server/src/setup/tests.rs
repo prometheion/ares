@@ -222,32 +222,6 @@ fn numbers_choose_and_a_wrong_answer_is_asked_again() {
     assert_eq!(presets.models[0].id, "qwen3.8-flash-next");
 }
 
-/// Qwen4 35B-A3B drafts with no block by default (`Named::mtp_by_default`): its preset and its
-/// load say none, and the load chooses no drafter.
-#[test]
-fn a_model_that_drafts_with_none_by_default_gets_a_preset_without_a_drafter() {
-    let mut steps = Fake::new("no-drafter");
-    let qwen4 = table::named("qwen4-35b-a3b").unwrap();
-    assert!(!qwen4.mtp_by_default);
-    let views = {
-        let mut options = LoadOptions::new("");
-        options.named = Some(qwen4);
-        recommend(qwen4, &steps.machine, &options).quants
-    };
-    let first = views.iter().position(|view| view.fits && view.refused.is_none()).unwrap();
-    let quant = (first + 1).to_string();
-    let mut terminal = Script::new(&["3", &quant, "y", "q4.ini"]);
-    let path = run(&options(), &mut terminal, &mut steps).unwrap();
-    let out = terminal.out;
-    assert!(out.contains("Loading it once to see that it runs ...\n"), "{out}");
-    assert!(out.contains("  no drafter (--drafters mtp drafts"), "{out}");
-    let presets = read(&path);
-    assert_eq!(presets.models[0].id, "qwen4-35b-a3b");
-    assert_eq!(presets.models[0].options.load.drafters, Some(Vec::new()));
-    assert_eq!(steps.loaded[0].load.drafters, Some(Vec::new()));
-    assert!(std::fs::read_to_string(&path).unwrap().contains("\ndrafters = none\n"));
-}
-
 #[test]
 fn the_end_of_the_input_or_a_no_writes_nothing() {
     for (lines, ended, fetched) in [

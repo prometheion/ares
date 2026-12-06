@@ -174,6 +174,39 @@ fn a_model_by_name_that_drafts_with_none_by_default_fetches_its_block_only_when_
     assert!(said.contains("MTP/mtp.gguf of someone/Model-GGUF"), "{said}");
 }
 
+/// A mixture's block by default is measured against the model without it at the first load with
+/// a setup, and kept or left out as that said; a block named by `--drafters` is used.
+#[test]
+fn a_mixtures_block_by_default_is_weighed_once_for_each_setup() {
+    let w = world("weighed");
+    w.fetch().unwrap();
+    let first = plan_of(&w.options, Mode::Decide);
+    let (files, setup) = first.weigh.as_ref().expect("the first load measures");
+    assert!(!first.open.is_empty() || !first.settled.is_empty());
+    // Measured slower: the block is left out.
+    files.keep_paid(false, setup, "answers -3 %").unwrap();
+    let none = plan(&w.options, Mode::Decide, &STOP).unwrap();
+    assert!(
+        none.as_ref()
+            .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none()),
+        "{none:?}"
+    );
+    let text = fs::read_to_string(files.pays_file()).unwrap();
+    assert!(text.starts_with("none\nsetup ") && text.contains("answers -3 %"), "{text}");
+    // Another setup is measured again.
+    let other = LoadOptions { parallel: Some(2), ..w.options.clone() };
+    assert!(plan_of(&other, Mode::Decide).weigh.is_some());
+    // Measured faster: the block drafts and nothing is measured.
+    files.keep_paid(true, setup, "answers +12 %").unwrap();
+    let drafts = plan_of(&w.options, Mode::Decide);
+    assert!(drafts.weigh.is_none() && !(drafts.open.is_empty() && drafts.settled.is_empty()));
+    // Named, the block is used whatever was measured.
+    files.keep_paid(false, setup, "answers -3 %").unwrap();
+    let named = LoadOptions { drafters: Some(vec![Drafter::Mtp]), ..w.options.clone() };
+    let used = plan_of(&named, Mode::Decide);
+    assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
+}
+
 fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {
     plan(options, mode, &STOP).unwrap().expect("drafters")
 }
