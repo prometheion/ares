@@ -1,5 +1,9 @@
-//! `qwen35` on devices: the weights of a GGUF file placed on one or more
-//! GPUs and the step built from the kernels of `ares-cuda`.
+//! The dense pipeline: a model whose weights live wholly on the GPUs, placed on
+//! one or more devices, with the step built from the kernels of `ares-gpu` on
+//! CUDA or Vulkan. Every dense model runs through it; today that is `qwen35`
+//! (Qwen3.5 and Qwen3.8 dense), whose configuration, tensors and layer graph
+//! it still reads directly (the steps that separate them are in
+//! `docs/dev/architecture/pipelines.md`). `crate::qwen35::device` names it.
 //!
 //! - [`Placement`] decides which device holds what: everything, a slice of
 //!   every block (tensor split) or a range of blocks (layer split).

@@ -15,7 +15,7 @@ the file's metadata and the devices, never by the model's name:
 - step recording (CUDA graphs, and what Vulkan gets for them);
 - the backends.
 
-This file maps where that code lives today (main 48d5eb29), marks what is written twice,
+This file maps where that code lived on main 48d5eb29, marks what is written twice,
 what is pipeline logic inside a model and what is truly per architecture, and sets out the
 target and the steps to it. Each step is one pull request that keeps every test green. The
 dense side and the GPU interface come first; the mixture side waits until the work on
@@ -26,7 +26,7 @@ changes the same files.
 
 `ares-model` holds two architectures on the devices, each with all of its own machinery:
 
-- `qwen35/device/` (about 9 500 lines): the dense models, Qwen3.5-0.8B and Qwen3.8-27B. Generic
+- `qwen35/device/` (about 9 500 lines; `dense/` since step 2 below): the dense models, Qwen3.5-0.8B and Qwen3.8-27B. Generic
   over the backend (`B: ares_gpu::Gpu`), so it runs on CUDA and on one Vulkan device.
 - `qwen4exp/device/` (about 19 500 lines): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. CUDA only: it calls `ares-cuda` directly (the expert kernels, the
@@ -54,7 +54,7 @@ What each concern is today. **Twice**: the same logic written in both models. **
 model**: logic of a pipeline that lives inside one model and is named after it.
 **Architecture**: what is truly the model's own.
 
-| Concern | Dense (`qwen35/device`) | Mixture (`qwen4exp/device`) | Kind |
+| Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`) | Kind |
 | --- | --- | --- | --- |
 | The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Qwen35`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
@@ -161,8 +161,8 @@ operations.
   `chat::ModelText`), and its CPU reference for the tests.
 
 Qwen3.5 and Qwen3.8 dense fill all of this today, so the first dense builder is what
-`qwen35/device/part.rs` already does in `enqueue_block`, `recurrent`, `attend` and `ffn`
-(190 lines) and what `qwen35/device/load.rs` does in `block` and `mtp`.
+`dense/part.rs` already does in `enqueue_block`, `recurrent`, `attend` and `ffn`
+(190 lines) and what `dense/load.rs` does in `block` and `mtp`.
 
 ### What a mixture architecture provides
 
@@ -198,8 +198,8 @@ green; a step that moves code changes no arithmetic and no order of launches.
 ### Now, beside `speed35`
 
 1. **This design** (docs only).
-2. **The dense pipeline's module** (`dense/`): `qwen35/device` moves there whole, file by file,
-   with `qwen35::device` re-exporting it. Nothing changes but paths. Tests: the host suite;
+2. **The dense pipeline's module** (`dense/`, done): `qwen35/device` moves there whole, file by
+   file, with `qwen35::device` re-exporting it. Nothing changes but paths. Tests: the host suite;
    `qwen35_device` on CUDA and Vulkan.
 3. **The shape table.** `dense::Shape` is built from `qwen35::Config`; placement, plan, page
    and checkpoint bytes, the scratch and the part read it. `qwen35::Config` leaves the

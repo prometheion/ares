@@ -24,8 +24,8 @@ use crate::blocks::recurrent;
 use crate::blocks::slots::{
     self, CopyCounts, CopyTimes, Declared, GroupDecl, PageGroup, Pages, Places, SlotLayout,
 };
+use crate::dense::placement::Placement;
 use crate::qwen35::Config;
-use crate::qwen35::device::placement::Placement;
 
 /// The bytes of one sequence's recurrent state on device `index` of
 /// `placement`.

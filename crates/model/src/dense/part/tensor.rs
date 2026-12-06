@@ -34,7 +34,7 @@ use ares_runtime::ModelError;
 
 use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, invalid};
 use crate::blocks::rows;
-use crate::qwen35::device::load::{BlockW, Mat, MixerW};
+use crate::dense::load::{BlockW, Mat, MixerW};
 
 /// A half of a block: what a device computes between two merges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

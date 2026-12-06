@@ -575,9 +575,9 @@ mod tests {
         let p = Placement::tensor_with_attention(&c, &[0.625, 0.375], &[0.0, 1.0]).unwrap();
         let held = held(&c, &p);
         assert_eq!((held[0].0, held[1].0), (0, 64));
-        let opts = crate::qwen35::device::Options::default();
-        assert_eq!(crate::qwen35::device::part::page_bytes(&c, &p, 0, &opts), 0);
-        assert!(crate::qwen35::device::part::page_bytes(&c, &p, 1, &opts) > 0);
+        let opts = crate::dense::Options::default();
+        assert_eq!(crate::dense::part::page_bytes(&c, &p, 0, &opts), 0);
+        assert!(crate::dense::part::page_bytes(&c, &p, 1, &opts) > 0);
         // Refused: shares for another number of devices, and shares of nothing.
         assert!(Placement::tensor_with_attention(&c, &[0.625, 0.375], &[1.0]).is_err());
         assert!(Placement::tensor_with_attention(&c, &[0.625, 0.375], &[0.0, 0.0]).is_err());

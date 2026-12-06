@@ -18,10 +18,10 @@ use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
 use super::{Part, Prepared, StepEnv, invalid};
+use crate::dense::Options;
+use crate::dense::placement::Placement;
 use crate::dflash::{Drafter, DrafterSetup, PassSeq};
 use crate::qwen35::Config;
-use crate::qwen35::device::Options;
-use crate::qwen35::device::placement::Placement;
 use crate::qwen35::weights::Weights;
 
 /// Opens the drafter of `opts` on device `index` when that is the device of
