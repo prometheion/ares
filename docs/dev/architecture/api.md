@@ -121,9 +121,9 @@ The controls are llama-server's, under its names and defaults:
 
 | Control | Start | Request | Here |
 | --- | --- | --- | --- |
-| Thinking on, off or left to the template | `--reasoning on\|off\|auto` (`-rea`) | `chat_template_kwargs.enable_thinking`; `reasoning_effort: "none"` is off | the variable `enable_thinking`; `auto` sets nothing |
+| Thinking on, off or left to the template | `--reasoning on\|off\|auto` (`-rea`) | `chat_template_kwargs.enable_thinking`; `reasoning_effort: "none"` or `"off"` (Qwen4's level) is off | the variable `enable_thinking`; `auto` sets nothing |
 | Format of the reply | `--reasoning-format` (default `auto`) | `reasoning_format` | `none` leaves the text whole in `content`, the end of the prompt from the opening tag on included, as llama-server does; `auto` extracts; llama-server's `deepseek` and `deepseek-legacy`, which it parses as `auto`, are refused (no second name for one behaviour) |
-| Effort | `--reasoning-effort` | `reasoning_effort` | the variable `reasoning_effort`; refused if the template does not read it; of the usual values (`minimal` to `xhigh`) the ones the template raises for are found when the model is set up (`refused_efforts`: Flash-Next `minimal` and `high`, the 27B `minimal`): `high` is then the template's default, as on `/v1/messages`, and another one is refused |
+| Effort | `--reasoning-effort` | `reasoning_effort` | the variable `reasoning_effort`; refused if the template does not read it; of the usual values (`minimal` to `xhigh`) the ones the template raises for are found when the model is set up (`refused_efforts`: Flash-Next `minimal` and `high`, the 27B `minimal`, Qwen4-35B-A3B `minimal` and `medium`): `high` (Anthropic's default) and `medium` (OpenAI's) are then the template's default, and another one is refused by name with the levels the template takes. A string `chat_template_kwargs.reasoning_effort` (how Qwen4's model card sets it) is settled by the same rule for a template that reads an effort; the field wins over it. `--reasoning-effort` is settled at load by the same rule: `medium` of the Qwen3.8 presets is Qwen4's default `high` (said in the log), `none`/`off` switch thinking off, and a level the template refuses otherwise refuses the load; for a template that reads no effort, or a model that does not think, the level is left unused and the log warns (a preset's `[*]` names it for every model). A level a request names asks for thinking: over a start without it, `enable_thinking` is set true. A request that turns thinking off sets the variable to null, which takes the start's level and any level it names out of its prompt: Qwen4's template refuses `enable_thinking` false beside any level but `off` |
 | Thinking of earlier turns stays in the prompt | `--reasoning-preserve` (default on), `--no-reasoning-preserve` | `chat_template_kwargs.preserve_reasoning` | the variable `preserve_reasoning` |
 | Any other variable of the template | `--chat-var` | `chat_template_kwargs` | the variable; `messages`, `tools`, `add_generation_prompt`, `bos_token` and `eos_token` are the server's |
 | A budget of thinking tokens and the message injected when it is spent | `--reasoning-budget-tokens` (llama-server's `--reasoning-budget`), `--reasoning-budget-message` | `reasoning_budget_tokens`, `thinking_budget_tokens`, vLLM's `thinking_token_budget` (also on `/v1/responses`), `reasoning_budget_message`; Anthropic's `thinking.budget_tokens` | the guard of the reply (below); `-1` is no budget of the request's own (the model's default holds, as in llama-server); `reasoning_control` (llama-server's arming of its route that ends the thinking while it runs) is accepted: `/v1/chat/completions/control` with `reasoning_end` ends any running reply's thinking (`Engine::end_thinking`, the guard forced as a spent budget forces it) |
@@ -872,11 +872,11 @@ For a mixture of experts (`qwen4exp`) the plan is another one
 (`crates/server/src/load/qwen4exp.rs`): where the layers go (`--split tensor`:
 both devices on every layer, `layer`: a range each, by default the first when
 there are two devices and each can write the other's memory), the context
-(without `--context`, the model's own: the indexer's keys of every page in VRAM,
-the K and V of the first pages up to a share of the room for expert slots, those
-of the pages beyond in page-locked RAM as the sequences grow into them; a
+(without `--context`, the model's own as far as the indexer's keys of every page
+fit in half of the room above the slots' floors, the keys in VRAM and the K and V
+of every page but page 0 in page-locked RAM as the sequences grow into them; a
 context named with `--context`, for all sequences together, is placed the same
-way), and the RAM (`--ram`, whose limit less
+way, or refused when its keys do not fit), and the RAM (`--ram`, whose limit less
 what the engine needs is the tier of experts, and what the tier leaves the
 prompt cache's). Before it listens the server fills the tiers of experts from
 the usage profile kept for the model file (in `--cache`, else the user's cache

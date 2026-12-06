@@ -647,7 +647,7 @@ impl Planning<'_> {
             }
             Some(context) => Ok((context, "as asked".to_owned())),
             None => {
-                let plan = plan::ContextPlan::new(None, config.n_ctx as u32, fit, parallel);
+                let plan = plan::ContextPlan::new(None, config.n_ctx as u32, fit, parallel, false);
                 let context = plan.context();
                 // Next to other models a context below the least a device is
                 // chosen for is no room: one of them makes way.

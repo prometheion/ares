@@ -175,14 +175,21 @@ async fn the_variables_of_a_request_reach_the_chat_template() {
     assert_eq!(get("depth"), Some(Json::Int(3)));
     assert_eq!(get("reasoning_effort"), Some(Json::String("low".into())));
 
-    // `reasoning_effort: none` switches thinking off and is not an effort.
+    // `reasoning_effort: none` switches thinking off and is not an effort: no
+    // level reaches the prompt, not even one the server was started with.
     let (engine, app) = serve(reply(), Some(qwen_thinking()), ModelOptions::default()).await;
     assert_eq!(
         post(&app, CHAT, &chat(json!({"reasoning_effort": "none"}))).await.status(),
         StatusCode::OK
     );
     let Prompt::Chat { variables, .. } = engine.submitted().remove(0).prompt else { panic!() };
-    assert_eq!(variables, vec![("enable_thinking".to_owned(), Json::Bool(false))]);
+    assert_eq!(
+        variables,
+        vec![
+            ("enable_thinking".to_owned(), Json::Bool(false)),
+            ("reasoning_effort".to_owned(), Json::Null)
+        ]
+    );
 
     // A request that says nothing adds nothing.
     let (engine, app) = serve(reply(), Some(qwen_thinking()), ModelOptions::default()).await;
@@ -314,7 +321,9 @@ async fn an_effort_the_template_refuses_is_its_default_for_high_and_refused_else
     assert!(variables.contains(&("reasoning_effort".to_owned(), Json::String("low".into()))));
     let error = refused(&app, json!({"reasoning_effort": "minimal"})).await;
     assert_eq!(error["param"], "reasoning_effort");
-    assert!(error["message"].as_str().unwrap().contains("refuses minimal, high"), "{error}");
+    // The refusal names the levels the template takes.
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("takes low, medium, xhigh, none, off"), "{error}");
 
     // A template that takes `high` gets it.
     let (engine, app) = serve(reply(), Some(qwen_thinking()), ModelOptions::default()).await;

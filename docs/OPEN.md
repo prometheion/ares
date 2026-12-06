@@ -561,8 +561,9 @@ Runs on a GPU with no code to write; the place each result goes is the experimen
       `blocks/kv.rs` (`plan_rows`).
 - [ ] Left of K and V in `q7` to `q4` (done 2026-11-16): the share of drafts accepted with the
       MTP block's `q4` K and V was not measured on Flash-Next (`blocks/mtp.rs`, `MTP_KV`).
-- [ ] The share of the room for K and V in VRAM (a thirty-second, `plan::NEAR_SHARE`) is the old
-      rule's, not measured against other shares.
+- [ ] The share of the room above the slots' floors that the indexer's keys of a mixture's own
+      context may take (half, `plan::KEYS_SHARE`, 2026-12-06) is a choice, not measured against
+      other shares on a small card.
 - [ ] Left of the slower tokens right after a long prompt (2026-11-22, explained in
       [`dev/history.md`](dev/history.md)): the returned slots now fill as they come back (605b484f,
       39153798), but only after the first step off the loan; the same no-loan control (`-b 512`)

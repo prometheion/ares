@@ -440,7 +440,10 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
     // One call is allowed, because the bias would open another after every
     // call.
     let format = served.engine.chat_format("q").expect("a chat format");
-    let close = format.thinking.expect("the model thinks").end_tag().to_owned();
+    let thinking = format.thinking.expect("the model thinks");
+    let close = thinking.end_tag().to_owned();
+    // How the prompt opens the thinking: `<think>\n` for Qwen3.x, `<think>` for Qwen4.
+    let opened = thinking.prompt_on.clone();
     let marker = format.tools.expect("a format for calls").trigger().to_owned();
     let tokenizer =
         ares_tokenizer::Tokenizer::from_gguf(&ares_gguf::Gguf::open(&served.path).unwrap())
@@ -509,7 +512,7 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
             // Nothing of the marker in the text, and no answer: the reasoning
             // up to the marker and the call after it are the whole reply.
             assert!(!raw.content.contains(&marker), "{what}: the marker in the content");
-            let thought = format!("<think>\n{}", reply.reasoning);
+            let thought = format!("{opened}{}", reply.reasoning);
             assert_eq!(raw.content.trim_end(), thought.trim_end());
         }
         assert_eq!(reply.finish, "tool_calls", "{what}: {reply:?}");

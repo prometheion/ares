@@ -14,7 +14,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Weight types | all 28 GGUF types | all 28, in every tensor |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and the SSD; the CPU computes missed ones |
-| Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context` (all sequences together), or the model's own (262 144), with the K and V beyond the first pages in RAM |
+| Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context` (all sequences together), or the model's own (262 144) as far as its indexer's keys fit in VRAM, with the K and V in RAM |
 | MTP drafts | the block in the model file or in a file of its own; exact | the block from a file of its own (Strata's packing or the model's own MTP files) or from the model file; exact |
 | DFlash2 drafts | chains, one card or tensor split | chains, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
@@ -58,7 +58,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize` ([api.md](api.md)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
 | Defaults per model | every sampling field has an option; without one a reply is greedy |
-| Thinking | `reasoning_content` in and out, efforts, a budget of tokens, a way to end it while it runs, a loop guard with its thresholds as options and request fields, and an opt-in look for passages that come again |
+| Thinking | `reasoning_content` in and out, efforts (an API's default level the template does not know is its default; `none` and `off` switch it off), a budget of tokens, a way to end it while it runs, a loop guard with its thresholds as options and request fields, and an opt-in look for passages that come again |
 | Structured output | GBNF `grammar`, `json_schema`, `response_format`; the thinking stays free |
 | Tool calls | held to the tools' schemas by a grammar (the rules of a string argument too), streamed, also when opened inside the thinking; a call the model writes without its marker is read back |
 | Claude Code | works against `/v1/messages`, with `context_management` and `thinking.display` |
