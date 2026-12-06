@@ -57,7 +57,7 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 - **Draft trees, in this order:**
   1. #14 few-row kernels: a step of 8 to 16 rows should cost little more than one. Trees and chains gain only when that holds, on dense and mixture models alike.
   2. #21 draft trees as a shared block: one verification for every drafter (DFlash, MTP, n-gram) and both pipelines, the tree filled from the DFlash lattice with MTP links mixed in, and on mixtures the tree's experts read ahead.
-  3. DFlash on mixtures: #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
+  3. DFlash on mixtures: #206 the 35B's DFlash2 drafter (RadixArk), #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
 - **The prompt cache:**
   - #161 resume a prompt at its end: an agent turn asked again;
   - #77 a shared system prompt with one checkpoint place;
