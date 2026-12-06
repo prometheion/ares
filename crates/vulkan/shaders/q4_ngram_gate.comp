@@ -1,0 +1,86 @@
+#version 450
+// The gate of the n-gram block, the gated value and its norm, CUDA's `ares_q4_ngram_gate`
+// (kernels/q4_ngram.cuh): one workgroup per (row, stream).
+//   s        = (rms(key[c]) * norm_key[c] . rms(r[c]) * norm_query[c]) / sqrt(n)
+//   g[c]     = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))
+//   gated[c] = value * g[c],  nrm[c] = rms(gated[c]) * norm_conv[c]
+// The four sums of a stream are taken in f64 (the gate is the sigmoid of a square root of a dot
+// product that can be close to zero, where an f32 sum would be visible), as trees in shared
+// memory. The device needs shaderFloat64.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t key;
+    uint64_t value;
+    uint64_t r;
+    uint64_t norm_key;
+    uint64_t norm_query;
+    uint64_t norm_conv;
+    uint64_t gated;
+    uint64_t nrm;
+    uint64_t gate_out;
+    uint rows;
+    uint hc;
+    uint n;
+    float eps;
+} pc;
+
+shared f64vec4 partial[256];
+
+float ld(uint64_t base, uint64_t i) { return FloatRef(base + 4 * i).v[0]; }
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint64_t group = ares_group();
+    const uint row = uint(group / pc.hc);
+    const uint c = uint(group % pc.hc);
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint64_t at = (uint64_t(row) * pc.hc + c) * pc.n;
+    const uint64_t wat = uint64_t(c) * pc.n;
+    const uint64_t vat = uint64_t(row) * pc.n;
+    precise f64vec4 sums = f64vec4(0.0);  // key, query, value, dot
+    for (uint i = t; i < pc.n; i += 256) {
+        const float k = ld(pc.key, at + i);
+        const float q = ld(pc.r, at + i);
+        const float x = ld(pc.value, vat + i);
+        precise float kn = k * ld(pc.norm_key, wat + i);
+        precise float qn = q * ld(pc.norm_query, wat + i);
+        sums += f64vec4(double(k) * k, double(q) * q, double(x) * x, double(kn) * double(qn));
+    }
+    partial[t] = sums;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            precise f64vec4 sum = partial[t] + partial[t + s];
+            partial[t] = sum;
+        }
+        barrier();
+    }
+    const f64vec4 total = partial[0];
+    const double width = double(pc.n);
+    const double eps = double(pc.eps);
+    const double scale_k = 1.0 / sqrt(total.x / width + eps);
+    const double scale_q = 1.0 / sqrt(total.y / width + eps);
+    const double s = total.w * scale_k * scale_q / sqrt(width);
+    const double sgn = s > 0.0 ? 1.0 : (s < 0.0 ? -1.0 : 0.0);
+    // GLSL has no exp in f64: the sigmoid is taken in f32 from the f64 argument, where CUDA takes
+    // it in f64 and rounds the result, so g may differ from CUDA's by an ulp or two.
+    const float arg = float(-sgn * sqrt(max(abs(s), 1e-6)));
+    const float g = 1.0 / (1.0 + exp(arg));
+    // rms(value * g): the mean of squares is g^2 times the one of the value.
+    const float scale_g = float(1.0 / sqrt(double(g) * g * total.z / width + eps));
+    for (uint i = t; i < pc.n; i += 256) {
+        precise float x = ld(pc.value, vat + i) * g;
+        FloatRef(pc.gated + 4 * (at + i)).v[0] = x;
+        precise float y = x * scale_g * ld(pc.norm_conv, wat + i);
+        FloatRef(pc.nrm + 4 * (at + i)).v[0] = y;
+    }
+    if (pc.gate_out != 0 && t == 0) {
+        FloatRef(pc.gate_out + 4 * (uint64_t(row) * pc.hc + c)).v[0] = g;
+    }
+}

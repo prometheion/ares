@@ -103,6 +103,7 @@ mod module;
 mod placement;
 mod prefill;
 mod profile;
+mod q4;
 mod report;
 mod sampler;
 mod stream;
@@ -144,6 +145,7 @@ pub use placement::{
 };
 pub use prefill::{Precision, PrefillPath};
 pub use profile::{KernelTime, WorkProfile};
+pub use q4::{NgramShape, Q4Kernels};
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,

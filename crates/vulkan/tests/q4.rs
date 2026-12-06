@@ -1,0 +1,602 @@
+//! Tests of the `qwen4exp` kernels built on Vulkan (`Q4Kernels`): the pointwise parts of the
+//! stream mixer, the shared expert's gate, and the device part of the hashed n-gram embedding,
+//! against references in f64 (the definitions of `docs/dev/studies/qwen4exp-architecture.md`,
+//! sections 3.3 and 3.4, as `crates/cuda/tests/q4.rs` holds CUDA's) and against `ares_quant`
+//! (the decoding of the table rows, the quantization of the gated mean).
+//!
+//! ```sh
+//! ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test q4 -- --test-threads=1 --nocapture
+//! ```
+
+use std::sync::OnceLock;
+
+use ares_core::GgmlType;
+use ares_vulkan::{
+    CommitSet, Device, DeviceBuffer, DevicePtr, NgramShape, Q4Kernels, Segment, StepRecord, Stream,
+    test_devices,
+};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value in [-1, 1).
+    fn unit(&mut self) -> f32 {
+        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    fn floats(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.unit() * scale).collect()
+    }
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn bytes_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+extern "C" fn leave(status: i32, _: *mut std::ffi::c_void) {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { _exit(status) }
+}
+
+struct Gpu {
+    device: Device,
+    q4: Q4Kernels,
+    stream: Stream,
+}
+
+fn gpus() -> Option<&'static [Gpu]> {
+    static GPUS: OnceLock<Option<&'static [Gpu]>> = OnceLock::new();
+    *GPUS.get_or_init(|| {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+            return None;
+        }
+        let opened: Vec<Gpu> = test_devices()
+            .expect("the Vulkan loader")
+            .into_iter()
+            .filter_map(|i| {
+                let device = Device::open(i).expect("open device");
+                match Q4Kernels::load(&device) {
+                    Ok(q4) => {
+                        let stream = Stream::new(&device).unwrap();
+                        Some(Gpu { device, q4, stream })
+                    }
+                    Err(e) => {
+                        eprintln!("skipped on {}: {e}", device.info().name);
+                        None
+                    }
+                }
+            })
+            .collect();
+        unsafe extern "C" {
+            fn on_exit(
+                callback: extern "C" fn(i32, *mut std::ffi::c_void),
+                arg: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        // SAFETY: registering a function that ends the process; it uses no argument.
+        unsafe { on_exit(leave, std::ptr::null_mut()) };
+        (!opened.is_empty()).then(|| Box::leak(opened.into_boxed_slice()) as &'static [Gpu])
+    })
+}
+
+fn upload(device: &Device, bytes: &[u8]) -> DeviceBuffer {
+    let buffer = DeviceBuffer::new(device, (bytes.len() as u64).max(16)).unwrap();
+    buffer.write(0, bytes).unwrap();
+    buffer
+}
+
+fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
+    upload(device, &f32_bytes(values))
+}
+
+fn read_f32(buffer: &DeviceBuffer, n: usize) -> Vec<f32> {
+    let mut bytes = vec![0u8; 4 * n];
+    buffer.read(0, &mut bytes).unwrap();
+    bytes_f32(&bytes)
+}
+
+/// The largest difference of `got` from `want`, relative to the largest value of `want`.
+fn rel_max(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+    got.iter().zip(want).map(|(g, w)| (f64::from(*g) - w).abs()).fold(0.0, f64::max) / scale
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn silu(x: f64) -> f64 {
+    x * sigmoid(x)
+}
+
+/// The write of a block's output into the streams and the norm of the next read, apart and in
+/// one pass, at Flash-Next's and the 35B's widths.
+#[test]
+fn the_stream_mixer_writes_and_norms_as_defined() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(3);
+    for (rows, hc, n) in [(1u32, 4u32, 2560u32), (5, 4, 2048), (3, 2, 64)] {
+        let (rows_u, hc_u, n_u) = (rows as usize, hc as usize, n as usize);
+        let r0 = rng.floats(rows_u * hc_u * n_u, 2.0);
+        let out = rng.floats(rows_u * n_u, 1.0);
+        let inj = rng.floats(rows_u * hc_u, 3.0);
+        let norm = rng.floats(hc_u * n_u, 1.5);
+        let eps = 1e-6f32;
+        // The references.
+        let written: Vec<f64> = (0..r0.len())
+            .map(|i| {
+                let (row, c, k) = (i / (hc_u * n_u), i / n_u % hc_u, i % n_u);
+                let factor = 2.0 * sigmoid(f64::from(inj[row * hc_u + c]) / f64::from(hc));
+                f64::from(r0[i]) + f64::from(out[row * n_u + k]) * factor
+            })
+            .collect();
+        let normed = |r: &[f64]| -> Vec<f64> {
+            let mut xn = vec![0.0; r.len()];
+            for (s, chunk) in r.chunks(n_u).enumerate() {
+                let c = s % hc_u;
+                let ms = chunk.iter().map(|v| v * v).sum::<f64>() / f64::from(n);
+                let scale = 1.0 / (ms + f64::from(eps)).sqrt();
+                for (k, v) in chunk.iter().enumerate() {
+                    xn[s * n_u + k] = v * scale * f64::from(norm[c * n_u + k]);
+                }
+            }
+            xn
+        };
+        let r0_f64: Vec<f64> = r0.iter().map(|v| f64::from(*v)).collect();
+        for gpu in gpus {
+            let d = &gpu.device;
+            let (out_b, inj_b, norm_b) =
+                (upload_f32(d, &out), upload_f32(d, &inj), upload_f32(d, &norm));
+            let xn = DeviceBuffer::new(d, 4 * r0.len() as u64).unwrap();
+            for mode in 0..3 {
+                let r = upload_f32(d, &r0);
+                // SAFETY: the buffers have the sizes the launches read and write.
+                unsafe {
+                    match mode {
+                        0 => gpu.q4.stream_norm(
+                            &gpu.stream,
+                            r.ptr(),
+                            norm_b.ptr(),
+                            xn.ptr(),
+                            rows,
+                            hc,
+                            n,
+                            eps,
+                        ),
+                        1 => gpu.q4.stream_write(
+                            &gpu.stream,
+                            r.ptr(),
+                            out_b.ptr(),
+                            inj_b.ptr(),
+                            rows,
+                            hc,
+                            n,
+                        ),
+                        _ => gpu.q4.stream_write_norm(
+                            &gpu.stream,
+                            r.ptr(),
+                            out_b.ptr(),
+                            inj_b.ptr(),
+                            norm_b.ptr(),
+                            xn.ptr(),
+                            rows,
+                            hc,
+                            n,
+                            eps,
+                        ),
+                    }
+                    .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let r_dev = read_f32(&r, r0.len());
+                let want_r = if mode == 0 { &r0_f64 } else { &written };
+                let err_r = rel_max(&r_dev, want_r);
+                assert!(err_r < 1e-6, "mode {mode}, {rows}x{hc}x{n}: residual off by {err_r}");
+                if mode != 1 {
+                    let err = rel_max(&read_f32(&xn, r0.len()), &normed(want_r));
+                    assert!(err < 2e-6, "mode {mode}, {rows}x{hc}x{n}: norm off by {err}");
+                }
+            }
+        }
+    }
+}
+
+/// `squash` (`silu(down / hc)`), the shared expert's gate (`y * sigmoid(s)`, in place too), and
+/// the gated mean of a read written as quantized activations: its f32 values within f32
+/// rounding of the definition, and its codes and scales exactly what `ares_quant` makes of
+/// those values.
+#[test]
+fn the_pointwise_kernels_and_the_gated_mean_compute_the_definitions() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(5);
+    for gpu in gpus {
+        let d = &gpu.device;
+        // Squash.
+        let (n_values, hc) = (3 * 320u32, 4u32);
+        let down = rng.floats(n_values as usize, 8.0);
+        let down_b = upload_f32(d, &down);
+        let lo = DeviceBuffer::new(d, 4 * u64::from(n_values)).unwrap();
+        // Gate.
+        let (rows, n) = (3u32, 2560u32);
+        let y = rng.floats((rows * n) as usize, 1.0);
+        let s = rng.floats(rows as usize, 4.0);
+        let (y_b, s_b) = (upload_f32(d, &y), upload_f32(d, &s));
+        let gated = DeviceBuffer::new(d, 4 * u64::from(rows * n)).unwrap();
+        // SAFETY: the buffers have the sizes the launches read and write.
+        unsafe {
+            gpu.q4.squash(&gpu.stream, down_b.ptr(), lo.ptr(), n_values, hc).unwrap();
+            gpu.q4.gate_scale(&gpu.stream, y_b.ptr(), s_b.ptr(), gated.ptr(), rows, n).unwrap();
+            gpu.q4.gate_scale(&gpu.stream, y_b.ptr(), s_b.ptr(), y_b.ptr(), rows, n).unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let want: Vec<f64> = down.iter().map(|v| silu(f64::from(*v) / f64::from(hc))).collect();
+        let err = rel_max(&read_f32(&lo, n_values as usize), &want);
+        assert!(err < 2e-6, "squash off by {err}");
+        let want: Vec<f64> =
+            (0..y.len()).map(|i| f64::from(y[i]) * sigmoid(f64::from(s[i / n as usize]))).collect();
+        assert!(rel_max(&read_f32(&gated, y.len()), &want) < 2e-6, "gate off");
+        assert_eq!(read_f32(&gated, y.len()), read_f32(&y_b, y.len()), "in place is the same");
+
+        // The gated mean.
+        for (rows, hc, n) in [(1u32, 4u32, 2560u32), (6, 4, 2048), (2, 3, 32)] {
+            let len = (rows * hc * n) as usize;
+            let xn = rng.floats(len, 2.0);
+            let gate = rng.floats(len, 4.0);
+            let (xn_b, gate_b) = (upload_f32(d, &xn), upload_f32(d, &gate));
+            let m_values = (rows * n) as usize;
+            let layout = ares_quant::act::Layout::of(m_values as u64);
+            let act = DeviceBuffer::new(d, layout.bytes).unwrap();
+            // SAFETY: as above.
+            unsafe {
+                gpu.q4
+                    .mix_quant(&gpu.stream, xn_b.ptr(), gate_b.ptr(), act.ptr(), rows, hc, n)
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let mut bytes = vec![0u8; layout.bytes as usize];
+            act.read(0, &mut bytes).unwrap();
+            let m = bytes_f32(&bytes[layout.values_at as usize..][..4 * m_values]);
+            let want: Vec<f64> = (0..m_values)
+                .map(|i| {
+                    let (row, k) = (i / n as usize, i % n as usize);
+                    (0..hc as usize)
+                        .map(|c| {
+                            let at = (row * hc as usize + c) * n as usize + k;
+                            f64::from(xn[at]) * sigmoid(f64::from(gate[at]))
+                        })
+                        .sum::<f64>()
+                        / f64::from(hc)
+                })
+                .collect();
+            let err = rel_max(&m, &want);
+            assert!(err < 2e-6, "gated mean {rows}x{hc}x{n} off by {err}");
+            assert_eq!(bytes, ares_quant::act::quantize(&m), "the codes of the device's values");
+        }
+    }
+}
+
+/// A table row of `ty` of 160 values with finite scales: random bytes, then the f16 scales set.
+fn random_row(rng: &mut Rng, ty: GgmlType, row_dim: u32) -> Vec<u8> {
+    let (values, bytes) = ty.block();
+    let blocks = (row_dim / values) as usize;
+    let mut row: Vec<u8> = (0..blocks * bytes as usize).map(|_| rng.next() as u8).collect();
+    let f16 = |v: f32| half_bits(v);
+    match ty {
+        GgmlType::F32 => {
+            for (i, chunk) in row.chunks_mut(4).enumerate() {
+                chunk.copy_from_slice(&((i as f32 - 80.0) * 0.01).to_le_bytes());
+            }
+        }
+        GgmlType::F16 => {
+            for (i, chunk) in row.chunks_mut(2).enumerate() {
+                chunk.copy_from_slice(&f16((i as f32 - 80.0) * 0.01).to_le_bytes());
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, chunk) in row.chunks_mut(2).enumerate() {
+                let bits = (((i as f32 - 80.0) * 0.01).to_bits() >> 16) as u16;
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        _ => {
+            for block in row.chunks_mut(bytes as usize) {
+                block[0..2].copy_from_slice(&f16(0.01 + rng.unit().abs() * 0.05).to_le_bytes());
+                if matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) {
+                    block[2..4].copy_from_slice(&f16(rng.unit() * 0.1).to_le_bytes());
+                }
+            }
+        }
+    }
+    row
+}
+
+/// The f16 bits of `v` (round to nearest, normal values only, which the tests use).
+fn half_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    if v == 0.0 || exp <= 0 {
+        return sign;
+    }
+    let mant = bits & 0x7F_FFFF;
+    let rounded = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+    sign | (((exp as u32) << 10) + rounded) as u16
+}
+
+/// The n-gram embedding's rows decoded on the device are `ares_quant`'s, for every table type
+/// Vulkan decodes (exactly; an ulp for the types with an offset, `d * q + m`); another type is
+/// refused by name.
+#[test]
+fn the_ngram_rows_decode_as_the_cpu_decodes_them() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(7);
+    let base = NgramShape {
+        n_stream: 4,
+        n_embd: 2560,
+        heads: 16,
+        row_dim: 160,
+        ty: GgmlType::IQ4_NL,
+        conv_kernel: 4,
+        dilation: 3,
+    };
+    for gpu in gpus {
+        for ty in [
+            GgmlType::IQ4_NL,
+            GgmlType::Q8_0,
+            GgmlType::Q5_1,
+            GgmlType::Q5_0,
+            GgmlType::Q4_1,
+            GgmlType::Q4_0,
+            GgmlType::BF16,
+            GgmlType::F16,
+            GgmlType::F32,
+        ] {
+            let shape = NgramShape { ty, ..base };
+            let n_rows = 3u32;
+            let rows: Vec<Vec<u8>> = (0..n_rows * shape.heads)
+                .map(|_| random_row(&mut rng, ty, shape.row_dim))
+                .collect();
+            let fetched: Vec<u8> = rows.concat();
+            let fetched_b = upload(&gpu.device, &fetched);
+            let emb = DeviceBuffer::new(&gpu.device, 4 * u64::from(n_rows * shape.n_embd)).unwrap();
+            // SAFETY: the buffers have the sizes the launch reads and writes.
+            unsafe {
+                gpu.q4
+                    .ngram_decode(&gpu.stream, shape, fetched_b.ptr(), emb.ptr(), n_rows)
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let got = read_f32(&emb, (n_rows * shape.n_embd) as usize);
+            let mut want = vec![0.0f32; shape.row_dim as usize];
+            let offset = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1);
+            for (t, row) in rows.iter().enumerate() {
+                ares_quant::dequantize(ty, row, &mut want).unwrap();
+                for (i, w) in want.iter().enumerate() {
+                    let g = got[t * shape.row_dim as usize + i];
+                    let ulps = (g.to_bits() as i64 - w.to_bits() as i64).abs();
+                    assert!(
+                        g == *w || (offset && ulps <= 1),
+                        "{ty}: table row {t} value {i}: {g} against {w}"
+                    );
+                }
+            }
+        }
+        let other = NgramShape { ty: GgmlType::MXFP4, ..base };
+        // SAFETY: the launch is refused before anything runs.
+        let refused =
+            unsafe { gpu.q4.ngram_decode(&gpu.stream, other, DevicePtr::NULL, DevicePtr::NULL, 1) };
+        assert!(refused.unwrap_err().to_string().contains("mxfp4"));
+    }
+}
+
+/// The gate of the n-gram block, its gated value and norm, then the convolution over the history
+/// and the rows (two sequences, one of a window of drafts), and the commits of the history: the
+/// deferred one with the accepted rows, the direct one with all.
+#[test]
+fn the_ngram_gate_convolution_and_history_follow_the_definition() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(11);
+    let shape = NgramShape {
+        n_stream: 2,
+        n_embd: 160,
+        heads: 1,
+        row_dim: 160,
+        ty: GgmlType::F32,
+        conv_kernel: 4,
+        dilation: 3,
+    };
+    let (hc, n, wide, back) = (
+        shape.n_stream as usize,
+        shape.n_embd as usize,
+        shape.wide() as usize,
+        shape.back() as usize,
+    );
+    // Segment 0: slot 1, 4 rows, a window of drafts (2 accepted); segment 1: slot 0, 3 rows,
+    // direct.
+    let segs = [
+        Segment { row0: 0, n_rows: 4, slot: 1, pos0: 7, direct: false },
+        Segment { row0: 4, n_rows: 3, slot: 0, pos0: 0, direct: true },
+    ];
+    let n_rows = 7usize;
+    let mut record = StepRecord::new(&segs, &[1, 2, 3, 4, 5, 6, 7], None, &[]).unwrap();
+    record.set_accepted(0, 2).unwrap();
+    let key = rng.floats(n_rows * wide, 1.0);
+    let value = rng.floats(n_rows * n, 1.0);
+    let r0 = rng.floats(n_rows * wide, 1.0);
+    let (nk, nq, nc) = (rng.floats(wide, 1.0), rng.floats(wide, 1.0), rng.floats(wide, 1.0));
+    let taps = rng.floats(wide * shape.conv_kernel as usize, 0.5);
+    let slot_stride = shape.history_len();
+    let history0 = rng.floats(2 * slot_stride as usize, 1.0);
+    let eps = 1e-6f32;
+
+    // The references in f64.
+    let mut gated = vec![0.0f64; n_rows * wide];
+    let mut nrm = vec![0.0f64; n_rows * wide];
+    let mut gates = vec![0.0f64; n_rows * hc];
+    for row in 0..n_rows {
+        for c in 0..hc {
+            let at = (row * hc + c) * n;
+            let (mut sk, mut sq, mut sv, mut sd) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..n {
+                let (k, q, x) =
+                    (f64::from(key[at + i]), f64::from(r0[at + i]), f64::from(value[row * n + i]));
+                sk += k * k;
+                sq += q * q;
+                sv += x * x;
+                sd += k * f64::from(nk[c * n + i]) * q * f64::from(nq[c * n + i]);
+            }
+            let width = n as f64;
+            let s = sd
+                / (sk / width + f64::from(eps)).sqrt()
+                / (sq / width + f64::from(eps)).sqrt()
+                / width.sqrt();
+            let g = sigmoid(s.signum() * s.abs().max(1e-6).sqrt());
+            gates[row * hc + c] = g;
+            let scale = 1.0 / (g * g * sv / width + f64::from(eps)).sqrt();
+            for i in 0..n {
+                let x = f64::from(value[row * n + i]) * g;
+                gated[at + i] = x;
+                nrm[at + i] = x * scale * f64::from(nc[c * n + i]);
+            }
+        }
+    }
+    let mut r = vec![0.0f64; n_rows * wide];
+    for seg in &segs {
+        let hist = &history0[seg.slot as usize * slot_stride as usize..];
+        for t in 0..seg.n_rows as usize {
+            for ch in 0..wide {
+                let mut acc = 0.0;
+                for k in 0..shape.conv_kernel as usize {
+                    let at =
+                        t + back - (shape.conv_kernel as usize - 1 - k) * shape.dilation as usize;
+                    let x = if at < back {
+                        f64::from(hist[at * wide + ch])
+                    } else {
+                        nrm[(seg.row0 as usize + at - back) * wide + ch]
+                    };
+                    acc += f64::from(taps[ch * shape.conv_kernel as usize + k]) * x;
+                }
+                let at = (seg.row0 as usize + t) * wide + ch;
+                r[at] = f64::from(r0[at]) + gated[at] + silu(acc);
+            }
+        }
+    }
+    let committed = |which: CommitSet| -> Vec<f64> {
+        let mut out: Vec<f64> = history0.iter().map(|v| f64::from(*v)).collect();
+        for (i, seg) in segs.iter().enumerate() {
+            let take = match (which, seg.direct) {
+                (CommitSet::Deferred, false) | (CommitSet::All, false) => (i == 0).then_some(2),
+                (CommitSet::Direct, true) | (CommitSet::All, true) => Some(seg.n_rows as usize),
+                _ => None,
+            };
+            let Some(m) = take else { continue };
+            let base = seg.slot as usize * slot_stride as usize;
+            let old: Vec<f64> = out[base..base + back * wide].to_vec();
+            for j in 0..back {
+                for ch in 0..wide {
+                    let at = m + j;
+                    out[base + j * wide + ch] = if at < back {
+                        old[at * wide + ch]
+                    } else {
+                        nrm[(seg.row0 as usize + at - back) * wide + ch]
+                    };
+                }
+            }
+        }
+        out
+    };
+
+    for gpu in gpus {
+        let d = &gpu.device;
+        let step = upload(d, record.as_bytes());
+        let (key_b, value_b, r_b) =
+            (upload_f32(d, &key), upload_f32(d, &value), upload_f32(d, &r0));
+        let (nk_b, nq_b, nc_b) = (upload_f32(d, &nk), upload_f32(d, &nq), upload_f32(d, &nc));
+        let taps_b = upload_f32(d, &taps);
+        let gated_b = DeviceBuffer::new(d, 4 * (n_rows * wide) as u64).unwrap();
+        let nrm_b = DeviceBuffer::new(d, 4 * (n_rows * wide) as u64).unwrap();
+        let gate_b = DeviceBuffer::new(d, 4 * (n_rows * hc) as u64).unwrap();
+        let hist_b = upload_f32(d, &history0);
+        // SAFETY: the buffers have the sizes the launches read and write.
+        unsafe {
+            gpu.q4
+                .ngram_gate(
+                    &gpu.stream,
+                    shape,
+                    eps,
+                    key_b.ptr(),
+                    value_b.ptr(),
+                    r_b.ptr(),
+                    nk_b.ptr(),
+                    nq_b.ptr(),
+                    nc_b.ptr(),
+                    gated_b.ptr(),
+                    nrm_b.ptr(),
+                    Some(gate_b.ptr()),
+                    n_rows as u32,
+                )
+                .unwrap();
+            gpu.q4
+                .ngram_window(
+                    &gpu.stream,
+                    step.ptr(),
+                    record.dims(),
+                    shape,
+                    r_b.ptr(),
+                    gated_b.ptr(),
+                    nrm_b.ptr(),
+                    taps_b.ptr(),
+                    GgmlType::F32,
+                    hist_b.ptr(),
+                    slot_stride,
+                )
+                .unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let err = rel_max(&read_f32(&gate_b, n_rows * hc), &gates);
+        assert!(err < 1e-6, "gate off by {err}");
+        assert!(rel_max(&read_f32(&gated_b, n_rows * wide), &gated) < 2e-6, "gated value");
+        assert!(rel_max(&read_f32(&nrm_b, n_rows * wide), &nrm) < 4e-6, "norm of the gated value");
+        let err = rel_max(&read_f32(&r_b, n_rows * wide), &r);
+        assert!(err < 4e-6, "residual after the convolution off by {err}");
+        let unchanged: Vec<f64> = history0.iter().map(|v| f64::from(*v)).collect();
+        assert!(rel_max(&read_f32(&hist_b, history0.len()), &unchanged) == 0.0, "window wrote");
+        for which in [CommitSet::Direct, CommitSet::Deferred, CommitSet::All] {
+            let hist_b = upload_f32(d, &history0);
+            // SAFETY: as above.
+            unsafe {
+                gpu.q4
+                    .ngram_commit(
+                        &gpu.stream,
+                        step.ptr(),
+                        record.dims(),
+                        shape,
+                        which,
+                        nrm_b.ptr(),
+                        hist_b.ptr(),
+                        slot_stride,
+                    )
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let err = rel_max(&read_f32(&hist_b, history0.len()), &committed(which));
+            assert!(err < 4e-6, "{which:?} commit off by {err}");
+        }
+    }
+}

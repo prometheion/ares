@@ -419,10 +419,10 @@ same references.
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
-| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | missing |
-| Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | missing |
+| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below); `read_down`, `read_up` missing |
+| Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | missing |
-| N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | missing |
+| N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has; the rows in the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the files' tables), other types refused by name |
 | Two devices on every layer (`Q4Kernels`) | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory with flags | missing; they need a peer route, which this machine's Vulkan driver does not have (see the mesh above) |
 | MTP block | `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer | the draft block's layer | nothing beyond the families above |
 | Sampler and drafts (`SamplerKernels`) | the chain, `draft_put`, `draft_rows` | the device-side draft chain | has |
@@ -471,4 +471,15 @@ they move into a crate without a backend.
   hidden values and 4.1 % rms of the exact layer; a row's bits alone and in steps of 2 to 8;
   a group the host claimed and summed before the launch, and a lost one, which leaves NaN in
   exactly the rows that picked it.
+
+**The stream mixer's pointwise kernels and the n-gram rows** (`src/q4.rs`, `Q4Kernels` with
+CUDA's entry points and arguments; `shaders/q4_*.comp`): `stream_norm`, `stream_write`,
+`stream_write_norm`, `squash`, `gate_scale` and `mix_quant` (the gated mean, quantized with
+`quantize_act.comp`'s arithmetic), and `ngram_decode`, `ngram_gate`, `ngram_window` and
+`ngram_commit`. Their reductions are trees in shared memory. The n-gram gate sums in f64 as on
+CUDA (refused by name on a device without `shaderFloat64`), but takes its sigmoid in f32, which
+GLSL has no f64 exponential for. Tested on both cards (`tests/q4.rs`, 2026-12-06) against the
+definitions in f64 (within 4e-6 of the largest value) and against `ares_quant`: the gated mean's
+codes and scales are the CPU's for the device's values, byte for byte; the decoded table rows
+are `ares_quant::dequantize`'s, within an ulp for Q4_1 and Q5_1 and exactly for the others.
 
