@@ -8,7 +8,8 @@
 //
 // A file that decodes a quantized type value by value (mmvx.glsl) defines MMVF_ROW_BYTES(n_in),
 // the bytes of a row, and MMVF_LOAD8(row, c, v), the 8 values of chunk c of the row at `row`,
-// instead; the order of the sums is then this kernel's.
+// instead; the order of the sums is then this kernel's, and the arguments end with `tables`,
+// the codebooks its decoder reads.
 //
 // The type file defines `load8(uint64_t address, out float v[8])`, which reads 8 values
 // of its type from a 16-byte aligned address, and BYTES_PER_VALUE.
@@ -26,6 +27,9 @@ layout(push_constant, std430) uniform Push {
     uint n_in;
     uint n_out;
     uint n_batch;
+#ifdef MMVF_ROW_BYTES
+    uint64_t tables;
+#endif
 } pc;
 
 // The number of activation rows when the kernel is built for one (ARES_NB, 1 to 8), else

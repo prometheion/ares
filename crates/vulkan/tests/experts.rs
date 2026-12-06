@@ -32,8 +32,9 @@ use std::sync::OnceLock;
 use ares_core::GgmlType;
 use ares_quant::act;
 use ares_vulkan::{
-    Device, DeviceBuffer, ExpertKernels, ExpertShape, HostShare, Kernels, NearEntry, PredictedList,
-    Prune, PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, test_devices,
+    Device, DeviceBuffer, EXPERT_DEFAULT_POLLS, ExpertChoice, ExpertKernels, ExpertShape,
+    HostShare, Kernels, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
+    RouteRecord, Stream, test_devices,
 };
 
 #[path = "../../cuda/tests/common/blocks.rs"]
@@ -92,15 +93,18 @@ struct Gpu {
     experts: ExpertKernels,
 }
 
-/// The devices every test shares, opened once and never closed.
+/// The devices every test shares, opened once and never closed. With `ARES_TEST_VULKAN` set, a
+/// device that refuses the kernels is named ("skipped on ...": nothing ran there), and a run in
+/// which every device refuses them fails, so that it cannot pass without a launch.
 fn gpus() -> Option<&'static [Gpu]> {
-    static GPUS: OnceLock<Option<&'static [Gpu]>> = OnceLock::new();
-    *GPUS.get_or_init(|| {
+    static GPUS: OnceLock<Result<Option<&'static [Gpu]>, String>> = OnceLock::new();
+    let opened = GPUS.get_or_init(|| {
         if std::env::var_os("ARES_TEST_VULKAN").is_none() {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
-            return None;
+            return Ok(None);
         }
         let ordinals = test_devices().expect("the Vulkan loader");
+        let mut refused = Vec::new();
         let opened: Vec<Gpu> = ordinals
             .into_iter()
             .filter_map(|i| {
@@ -110,6 +114,7 @@ fn gpus() -> Option<&'static [Gpu]> {
                     Ok(experts) => Some(Gpu { device, kernels, experts }),
                     Err(e) => {
                         eprintln!("skipped on {}: {e}", device.info().name);
+                        refused.push(format!("{}: {e}", device.info().name));
                         None
                     }
                 }
@@ -124,10 +129,18 @@ fn gpus() -> Option<&'static [Gpu]> {
         // SAFETY: registering a function that ends the process; it uses no argument.
         unsafe { on_exit(leave, std::ptr::null_mut()) };
         if opened.is_empty() {
-            return None;
+            return Err(format!(
+                "ARES_TEST_VULKAN is set and no device runs the expert kernels, so nothing \
+                 would be tested: {}",
+                if refused.is_empty() { "no device".to_owned() } else { refused.join("; ") }
+            ));
         }
-        Some(Box::leak(opened.into_boxed_slice()) as &'static [Gpu])
-    })
+        Ok(Some(Box::leak(opened.into_boxed_slice()) as &'static [Gpu]))
+    });
+    match opened {
+        Ok(gpus) => *gpus,
+        Err(why) => panic!("{why}"),
+    }
 }
 
 /// A layer to test on: its router and a way to get an expert's matrices.
@@ -542,6 +555,36 @@ fn assert_close(layer: &Layer<'_>, device: &Device, n_rows: u32, dev: &Deviation
     assert!(dev.hidden_steps <= 0.51, "hidden values off by {} steps", dev.hidden_steps);
     assert!(dev.tight <= 2e-5, "down product off by {}", dev.tight);
     assert!(dev.loose <= 0.05, "layer off by {} from the exact arithmetic", dev.loose);
+}
+
+/// The choice of kernels per shape (`ares_cuda::ExpertKernels::choice`, `keep_choice`,
+/// `measure`): one form here, so measuring chooses the default and marks it as measured, and a
+/// kept choice is returned as it was kept.
+#[test]
+fn the_choice_of_kernels_is_kept_per_shape() {
+    let Some(gpus) = gpus() else { return };
+    let shape = |gate_ty| ExpertShape {
+        n_embd: 512,
+        n_ff: 128,
+        n_experts: 96,
+        top_k: 4,
+        gate_ty,
+        down_ty: GgmlType::Q2_0,
+    };
+    for gpu in gpus {
+        let experts = &gpu.experts;
+        let (a, b) = (shape(GgmlType::IQ2_S), shape(GgmlType::Q4_K));
+        assert_eq!(experts.choice(&a), ExpertChoice::DEFAULT);
+        let measured = experts.measure(&a, &[]).unwrap();
+        assert_eq!(measured, ExpertChoice { measured: true, ..ExpertChoice::DEFAULT });
+        assert_eq!(experts.choice(&a), measured);
+        let kept = ExpertChoice { gate_up_w4: [true; 4], ..ExpertChoice::DEFAULT };
+        experts.keep_choice(&b, kept);
+        assert_eq!(experts.choice(&b), kept);
+        assert_eq!(experts.choice(&a), measured, "another shape keeps its choice");
+        let bad = ExpertShape { n_embd: 100, ..a };
+        assert!(experts.measure(&bad, &[]).is_err(), "a shape the kernels cannot run");
+    }
 }
 
 #[test]
@@ -1201,9 +1244,9 @@ fn a_claimed_expert_comes_from_the_host_and_a_lost_one_poisons_its_rows() {
         let scale: f32 = full.out.iter().map(|v| v.abs()).fold(0.0, f32::max);
         assert!(err <= 1e-5 * scale, "with the host's share: off by {err} of {scale}");
 
-        // Lost: no slot, no claim, a short wait.
+        // Lost: no slot, no claim, and the default wait, which ends at once.
         let lost = Rig::new(gpu, &layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
-        let lost = Rig { experts: lost.experts.with_max_polls(1000), ..lost };
+        assert_eq!(lost.experts.max_polls(), EXPERT_DEFAULT_POLLS);
         lost.route(shape, &x, n_rows, 78);
         for (i, group) in groups.iter().enumerate() {
             if i != host_group {

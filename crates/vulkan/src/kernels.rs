@@ -484,16 +484,16 @@ impl Kernels {
     /// `y[b] = W x[b]` as [`Kernels::matvec`], with the activations as they are: the f32 section
     /// of the prepared rows at `q` (the layout of [`Kernels::quantize_activations`]; its int8
     /// codes are not read). The float types take their kernel of [`Kernels::matvec`], which reads
-    /// the same section; Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL take a kernel that decodes each
-    /// weight as ggml does and sums in f32 in the order of the float kernel, so its product is
-    /// that of its decoded copy in F32 up to the last bit of a weight of a type with an offset.
-    /// `ares_cuda::Kernels::matvec_exact`, for the matrices the engine multiplies exactly: the
-    /// stream mixers and the n-gram block of qwen4exp. CUDA has a decoder for every weight type;
-    /// here another type is refused by name.
+    /// the same section; every quantized type takes a kernel that decodes each weight as ggml
+    /// does (`shaders/weight_value.glsl`) and sums in f32 in the order of the float kernel, so
+    /// its product is that of its decoded copy in F32. `ares_cuda::Kernels::matvec_exact`, for
+    /// the matrices the engine multiplies exactly whatever their type: the stream mixers and the
+    /// n-gram block of qwen4exp.
     ///
     /// # Safety
     ///
-    /// As [`Kernels::matvec`], except that only the f32 section of `q` is read.
+    /// As [`Kernels::matvec`], except that only the f32 section of `q` is read and that `w` need
+    /// only be 2-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn matvec_exact(
         &self,

@@ -413,18 +413,21 @@ same references.
 | Family (CUDA) | Entry points | What | Vulkan |
 | --- | --- | --- | --- |
 | Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | the attention, recurrent and shared-expert matrices | has (the dense model's) |
-| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | has for the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the types the files store these matrices in); other types refused by name |
-| Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
+| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | has, for every weight type (the decoder of one value, `weight_value.glsl`, which the embedding gather and the n-gram rows share) |
+| Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32` | the wide part's residual adds (`part/wide.rs`) and the MTP block's norm (`part/mtp.rs`) | has (the dense model's) |
+| Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant`, `gated_norm_f16`, `swiglu_f16` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
+| Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | the rows of a step by sequence; a replay segment writes no cells (the indexer reads the bit) | has |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
+| Choice of the expert kernels (`ExpertKernels`) | `choice`, `keep_choice`, `measure` with `ExpertChoice` and `ExpertSample` | which of CUDA's forms of the decode kernels (same bits) runs a shape, measured at load | has: one form, so `measure` probes nothing and chooses the default |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
 | Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below): a read runs unfused (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`); `read_down`, `read_up` missing |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | has (below) |
-| N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has; the rows in the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the files' tables), other types refused by name |
+| N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has, the rows in every weight type |
 | Two devices on every layer (`Q4Kernels`) | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory with flags | missing; they need a peer route, which this machine's Vulkan driver does not have (see the mesh above) |
-| MTP block | `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer | the draft block's layer | nothing beyond the families above |
+| MTP block | `rms_norm_f32`, `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer, `gated_norm_f16`, `swiglu_f16` | the draft block's layer | nothing beyond the families above (each named in its row) |
 | Sampler and drafts (`SamplerKernels`) | the chain, `draft_put`, `draft_rows` | the device-side draft chain | has |
 
 What is CUDA's only and stays so for now: the tensor split's push merges, the DFlash drafter
@@ -434,11 +437,14 @@ One difference of the platform shapes the expert kernels. CUDA's decode kernels 
 device for an expert the host is still uploading or computing: the host writes the table entry
 or the claim from another stream while the kernel polls. On Vulkan a device has one queue, so
 no second stream runs beside the waiting kernel, and on this machine's NVIDIA driver a kernel
-that polls host memory never sees the CPU's write (above). The Vulkan kernels keep CUDA's
-arguments and rules and poll with atomics, bounded by a number of polls the caller gives (a
-group that never arrives is NaN, as on CUDA); what reaches them in time on a device is the
-wiring's question (step 11): a step on Vulkan hands the experts' launch a record whose missing
-experts were uploaded or claimed before it was submitted.
+that polls host memory never sees the CPU's write (above). Nothing can end such a wait, so the
+Vulkan kernels keep CUDA's arguments and rules but poll once by default (`EXPERT_DEFAULT_POLLS`):
+a group that is not there at the launch is NaN in the rows that picked it, as on CUDA after its
+bound. CUDA's bound (`EXPERT_MAX_POLLS`, about 4e9 polls) would hold the device until the driver
+resets it (a TDR after 2 s on Windows, a job timeout and a lost device on amdgpu); a longer wait
+(`with_max_polls`) is for a route that can deliver during a launch, once one is measured to work.
+What reaches the kernels in time is the wiring's question (step 11): a step on Vulkan hands the
+experts' launch a record whose missing experts were uploaded or claimed before it was submitted.
 
 **The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
 `shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host
@@ -462,7 +468,7 @@ they move into a crate without a backend.
   values are stored in the order of their values (`hidden_order` 0).
 - *The wait* for a missing expert polls the table entry and the claim with atomic loads of the
   queue family's scope (the device scope would need `vulkanMemoryModelDeviceScope`), at most
-  `max_polls` times (CUDA's bound unless `with_max_polls` sets another).
+  `max_polls` times: once unless `with_max_polls` sets another bound (above).
 - Tested on both cards (`tests/experts.rs`, the twins of CUDA's tests with the same references
   and bounds, 2026-12-06): the router on equal values, 512 experts with ten picks, the
   prediction, 9 to 70 rows, every pruning rule; the experts of every weight type as gate and up
@@ -476,12 +482,16 @@ they move into a crate without a backend.
 CUDA's entry points and arguments; `shaders/q4_*.comp`): `stream_norm`, `stream_write`,
 `stream_write_norm`, `squash`, `gate_scale` and `mix_quant` (the gated mean, quantized with
 `quantize_act.comp`'s arithmetic), and `ngram_decode`, `ngram_gate`, `ngram_window` and
-`ngram_commit`. Their reductions are trees in shared memory. The n-gram gate sums in f64 as on
-CUDA (refused by name on a device without `shaderFloat64`), but takes its sigmoid in f32, which
-GLSL has no f64 exponential for. Tested on both cards (`tests/q4.rs`, 2026-12-06) against the
-definitions in f64 (within 4e-6 of the largest value) and against `ares_quant`: the gated mean's
-codes and scales are the CPU's for the device's values, byte for byte; the decoded table rows
-are `ares_quant::dequantize`'s, within an ulp for Q4_1 and Q5_1 and exactly for the others.
+`ngram_commit`. Their reductions are trees in shared memory. The n-gram gate takes its four
+sums in float-float arithmetic (two f32 per sum, about 48 bits: exact products by Dekker's split,
+compensated sums, every step `precise`, no fma) where CUDA takes them in f64, so it runs on a
+device without `shaderFloat64` (Intel's Gen12); the sums are rounded once to f32 and the sigmoid
+is taken in f32, so the gate may differ from CUDA's by an ulp or two. Tested on both cards
+(`tests/q4.rs`, 2026-12-06) against the definitions in f64 (within 4e-6 of the largest value; the
+gate within 1e-6, also for a dot product that cancels to 1e-4 of its terms) and against
+`ares_quant`: the gated mean's codes and scales are the CPU's for the device's values, byte for
+byte; the decoded table rows of every weight type are `ares_quant::dequantize`'s, exactly, or
+within an ulp for the types whose value is a sum (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K).
 
 **The indexer's queries, pooled keys and block scores** (`Q4Kernels::indexer_window`,
 `indexer_commit`, `block_scores`, `shaders/q4_indexer.comp`), with CUDA's arguments, the same
@@ -507,16 +517,18 @@ cells from their start and add up to the lists. The plain data of `Q4Kernels` (t
 the n-gram block's shapes, the hand-over record) are twins of `ares-cuda`'s, held to each other
 by `crates/gpu/tests/q4_twins.rs`.
 
-**The exact products** (`Kernels::matvec_exact`, `shaders/mmvx.glsl` with the decoder
-`shaders/exact_value.glsl`, which the n-gram rows share): the float kernel (`mmvf.glsl`, which
-takes the decoder through two macros) with each weight decoded as ggml decodes it, so its sums run
-in the float kernel's order. Tested on both cards: the bits of the F32 kernel on the decoded
-matrix for Q8_0, Q4_0, Q5_0, IQ4_NL and BF16, within 1e-6 for Q4_1 and Q5_1, and within 1e-5 of
-the product in f64.
+**The exact products** (`Kernels::matvec_exact`, `shaders/mmvx.glsl` with the decoder of one
+value `shaders/weight_value.glsl`, CUDA's `weight_value.cuh`, which the embedding gather and the
+n-gram rows share): the float kernel (`mmvf.glsl`, which takes the decoder through two macros)
+with each weight decoded as ggml decodes it, so its sums run in the float kernel's order; every
+quantized weight type has its kernel, as on CUDA. Tested on both cards for all 28 weight types:
+the bits of the F32 kernel on the decoded matrix, within 1e-6 for the types whose value is a sum,
+and within 1e-5 of the product in f64.
 
 **Their speed** (first versions, one timing each against CUDA's on the RTX 4070 and the RTX 3060,
-[`../experiments/vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md)): the
-router 1.5 to 2.0 times CUDA's time, the experts 1.3 to 1.8, the mixer's norm and gated mean 1.2
+[`../experiments/vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md); a first
+picture, not a finding: one run at load 8.0, not below 1.5 and not A B A B, so other work on the
+machine is in these numbers): the router 1.5 to 2.0 times CUDA's time, the experts 1.3 to 1.8, the mixer's norm and gated mean 1.2
 to 1.5, the exact Q8_0 product 1.05 to 2.8, the selection 0.9 to 1.8, and the block scores 3.8 to
 11 (an invocation per block, where CUDA spreads a block over a warp): the first to rework.
 

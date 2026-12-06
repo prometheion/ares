@@ -101,3 +101,10 @@ fn a_record_and_a_list_read_the_same_on_both_backends() {
     let v = ares_vulkan::PredictedList::parse(&list, 5).unwrap();
     assert!(c.experts().eq(v.experts()));
 }
+
+#[test]
+fn the_expert_choices_of_both_backends_agree() {
+    let (c, v) = (ares_cuda::ExpertChoice::DEFAULT, ares_vulkan::ExpertChoice::DEFAULT);
+    assert_eq!((c.gate_up_w4, c.down_rows, c.measured), (v.gate_up_w4, v.down_rows, v.measured));
+    assert_eq!((c.gate_up_us, c.down_us), (v.gate_up_us, v.down_us));
+}

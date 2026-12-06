@@ -17,6 +17,11 @@ use ares_vulkan::{
     test_devices,
 };
 
+#[path = "../../cuda/tests/common/blocks.rs"]
+#[allow(dead_code)]
+mod blocks;
+
+#[derive(Debug)]
 struct Rng(u64);
 
 impl Rng {
@@ -59,13 +64,17 @@ struct Gpu {
     stream: Stream,
 }
 
+/// The devices every test shares, opened once and never closed. With `ARES_TEST_VULKAN` set, a
+/// device that refuses the kernels is named ("skipped on ...": nothing ran there), and a run in
+/// which every device refuses them fails, so that it cannot pass without a launch.
 fn gpus() -> Option<&'static [Gpu]> {
-    static GPUS: OnceLock<Option<&'static [Gpu]>> = OnceLock::new();
-    *GPUS.get_or_init(|| {
+    static GPUS: OnceLock<Result<Option<&'static [Gpu]>, String>> = OnceLock::new();
+    let opened = GPUS.get_or_init(|| {
         if std::env::var_os("ARES_TEST_VULKAN").is_none() {
             eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
-            return None;
+            return Ok(None);
         }
+        let mut refused = Vec::new();
         let opened: Vec<Gpu> = test_devices()
             .expect("the Vulkan loader")
             .into_iter()
@@ -78,6 +87,7 @@ fn gpus() -> Option<&'static [Gpu]> {
                     }
                     Err(e) => {
                         eprintln!("skipped on {}: {e}", device.info().name);
+                        refused.push(format!("{}: {e}", device.info().name));
                         None
                     }
                 }
@@ -91,8 +101,19 @@ fn gpus() -> Option<&'static [Gpu]> {
         }
         // SAFETY: registering a function that ends the process; it uses no argument.
         unsafe { on_exit(leave, std::ptr::null_mut()) };
-        (!opened.is_empty()).then(|| Box::leak(opened.into_boxed_slice()) as &'static [Gpu])
-    })
+        if opened.is_empty() {
+            return Err(format!(
+                "ARES_TEST_VULKAN is set and no device runs the qwen4exp kernels, so nothing \
+                 would be tested: {}",
+                if refused.is_empty() { "no device".to_owned() } else { refused.join("; ") }
+            ));
+        }
+        Ok(Some(Box::leak(opened.into_boxed_slice()) as &'static [Gpu]))
+    });
+    match opened {
+        Ok(gpus) => *gpus,
+        Err(why) => panic!("{why}"),
+    }
 }
 
 fn upload(device: &Device, bytes: &[u8]) -> DeviceBuffer {
@@ -292,57 +313,10 @@ fn the_pointwise_kernels_and_the_gated_mean_compute_the_definitions() {
     }
 }
 
-/// A table row of `ty` of 160 values with finite scales: random bytes, then the f16 scales set.
-fn random_row(rng: &mut Rng, ty: GgmlType, row_dim: u32) -> Vec<u8> {
-    let (values, bytes) = ty.block();
-    let blocks = (row_dim / values) as usize;
-    let mut row: Vec<u8> = (0..blocks * bytes as usize).map(|_| rng.next() as u8).collect();
-    let f16 = |v: f32| half_bits(v);
-    match ty {
-        GgmlType::F32 => {
-            for (i, chunk) in row.chunks_mut(4).enumerate() {
-                chunk.copy_from_slice(&((i as f32 - 80.0) * 0.01).to_le_bytes());
-            }
-        }
-        GgmlType::F16 => {
-            for (i, chunk) in row.chunks_mut(2).enumerate() {
-                chunk.copy_from_slice(&f16((i as f32 - 80.0) * 0.01).to_le_bytes());
-            }
-        }
-        GgmlType::BF16 => {
-            for (i, chunk) in row.chunks_mut(2).enumerate() {
-                let bits = (((i as f32 - 80.0) * 0.01).to_bits() >> 16) as u16;
-                chunk.copy_from_slice(&bits.to_le_bytes());
-            }
-        }
-        _ => {
-            for block in row.chunks_mut(bytes as usize) {
-                block[0..2].copy_from_slice(&f16(0.01 + rng.unit().abs() * 0.05).to_le_bytes());
-                if matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) {
-                    block[2..4].copy_from_slice(&f16(rng.unit() * 0.1).to_le_bytes());
-                }
-            }
-        }
-    }
-    row
-}
-
-/// The f16 bits of `v` (round to nearest, normal values only, which the tests use).
-fn half_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    if v == 0.0 || exp <= 0 {
-        return sign;
-    }
-    let mant = bits & 0x7F_FFFF;
-    let rounded = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
-    sign | (((exp as u32) << 10) + rounded) as u16
-}
-
-/// The n-gram embedding's rows decoded on the device are `ares_quant`'s, for every table type
-/// Vulkan decodes (exactly; an ulp for the types with an offset, `d * q + m`); another type is
-/// refused by name.
+/// The n-gram embedding's rows decoded on the device are `ares_quant`'s, for every weight type
+/// (the K types and the others of 256-value blocks in rows of 256 values, the rest in the files'
+/// rows of 160): exactly, or within an ulp for the types whose value is a sum
+/// (`d * q + m`, the K types' `d * sc * q - dmin * m`).
 #[test]
 fn the_ngram_rows_decode_as_the_cpu_decodes_them() {
     let Some(gpus) = gpus() else { return };
@@ -357,21 +331,13 @@ fn the_ngram_rows_decode_as_the_cpu_decodes_them() {
         dilation: 3,
     };
     for gpu in gpus {
-        for ty in [
-            GgmlType::IQ4_NL,
-            GgmlType::Q8_0,
-            GgmlType::Q5_1,
-            GgmlType::Q5_0,
-            GgmlType::Q4_1,
-            GgmlType::Q4_0,
-            GgmlType::BF16,
-            GgmlType::F16,
-            GgmlType::F32,
-        ] {
-            let shape = NgramShape { ty, ..base };
+        for ty in blocks::TYPES {
+            let row_dim = if 160 % ty.block_values() == 0 { 160 } else { 256 };
+            let shape = NgramShape { ty, row_dim, heads: base.n_embd / row_dim, ..base };
             let n_rows = 3u32;
+            let blocks_per_row = (row_dim / ty.block_values()) as usize;
             let rows: Vec<Vec<u8>> = (0..n_rows * shape.heads)
-                .map(|_| random_row(&mut rng, ty, shape.row_dim))
+                .map(|_| blocks::random_blocks_of_one_size(&mut rng, ty, blocks_per_row))
                 .collect();
             let fetched: Vec<u8> = rows.concat();
             let fetched_b = upload(&gpu.device, &fetched);
@@ -384,26 +350,31 @@ fn the_ngram_rows_decode_as_the_cpu_decodes_them() {
             }
             gpu.stream.synchronize().unwrap();
             let got = read_f32(&emb, (n_rows * shape.n_embd) as usize);
-            let mut want = vec![0.0f32; shape.row_dim as usize];
-            let offset = matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1);
+            let mut want = vec![0.0f32; row_dim as usize];
             for (t, row) in rows.iter().enumerate() {
                 ares_quant::dequantize(ty, row, &mut want).unwrap();
                 for (i, w) in want.iter().enumerate() {
-                    let g = got[t * shape.row_dim as usize + i];
+                    let g = got[t * row_dim as usize + i];
                     let ulps = (g.to_bits() as i64 - w.to_bits() as i64).abs();
                     assert!(
-                        g == *w || (offset && ulps <= 1),
+                        g == *w || (has_offset(ty) && ulps <= 1),
                         "{ty}: table row {t} value {i}: {g} against {w}"
                     );
                 }
             }
         }
-        let other = NgramShape { ty: GgmlType::MXFP4, ..base };
+        let other = NgramShape { ty: GgmlType::Q8_K, ..base };
         // SAFETY: the launch is refused before anything runs.
         let refused =
             unsafe { gpu.q4.ngram_decode(&gpu.stream, other, DevicePtr::NULL, DevicePtr::NULL, 1) };
-        assert!(refused.unwrap_err().to_string().contains("mxfp4"));
+        assert!(refused.unwrap_err().to_string().contains("q8_K"));
     }
+}
+
+/// The types whose value is a sum of two products or a product and an offset: a compiler that
+/// ignores `precise` may fuse it, an ulp off the CPU's two roundings.
+fn has_offset(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q2_K | GgmlType::Q4_K | GgmlType::Q5_K)
 }
 
 /// The gate of the n-gram block, its gated value and norm, then the convolution over the history
@@ -437,10 +408,24 @@ fn the_ngram_gate_convolution_and_history_follow_the_definition() {
     let n_rows = 7usize;
     let mut record = StepRecord::new(&segs, &[1, 2, 3, 4, 5, 6, 7], None, &[]).unwrap();
     record.set_accepted(0, 2).unwrap();
-    let key = rng.floats(n_rows * wide, 1.0);
+    let mut key = rng.floats(n_rows * wide, 1.0);
     let value = rng.floats(n_rows * n, 1.0);
-    let r0 = rng.floats(n_rows * wide, 1.0);
-    let (nk, nq, nc) = (rng.floats(wide, 1.0), rng.floats(wide, 1.0), rng.floats(wide, 1.0));
+    let mut r0 = rng.floats(n_rows * wide, 1.0);
+    let (mut nk, mut nq, nc) =
+        (rng.floats(wide, 1.0), rng.floats(wide, 1.0), rng.floats(wide, 1.0));
+    // Row 0, stream 0: a dot product that cancels to about 1e-4 of the sum of its terms' sizes
+    // (the keys in pairs x and -x + 1e-6, the query and both norms 1), where the rounding of
+    // f32 sums would put the gate off by several 1e-6; the float-float sums keep it exact.
+    for i in 0..n {
+        nk[i] = 1.0;
+        nq[i] = 1.0;
+        r0[i] = 1.0;
+        key[i] = if i % 2 == 0 {
+            0.5 + 0.5 * rng.unit().abs()
+        } else {
+            -key[i - 1] + 1e-6 * (1.0 + rng.unit().abs())
+        };
+    }
     let taps = rng.floats(wide * shape.conv_kernel as usize, 0.5);
     let slot_stride = shape.history_len();
     let history0 = rng.floats(2 * slot_stride as usize, 1.0);
@@ -1073,9 +1058,9 @@ fn the_selection_follows_the_rule_and_hands_its_lists_over() {
 }
 
 /// The exact weight kernel (`Kernels::matvec_exact`, the stream mixers' and the n-gram block's
-/// products) of every type it decodes gives the bits the F32 kernel gives for the decoded
-/// matrix (within an ulp of a weight for the types with an offset), and the definition within
-/// f32 rounding; a type it has no decoder for is refused by name.
+/// products) of every weight type gives the bits the F32 kernel gives for the decoded matrix
+/// (within 1e-6 for the types whose value is a sum), and the definition within f32 rounding; a
+/// type that holds no weights is refused by name.
 #[test]
 fn the_exact_products_are_those_of_the_decoded_matrix() {
     let Some(gpus) = gpus() else { return };
@@ -1083,18 +1068,15 @@ fn the_exact_products_are_those_of_the_decoded_matrix() {
     for gpu in gpus {
         let d = &gpu.device;
         let kernels = Kernels::load(d).unwrap();
-        for ty in [
-            GgmlType::Q8_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_1,
-            GgmlType::Q5_0,
-            GgmlType::Q5_1,
-            GgmlType::IQ4_NL,
-            GgmlType::BF16,
-        ] {
+        for ty in blocks::TYPES {
             for (n_in, n_out, n_batch) in [(2560u32, 40u32, 1u32), (320, 77, 3), (10240, 9, 8)] {
-                let rows: Vec<Vec<u8>> =
-                    (0..n_out).map(|_| random_row(&mut rng, ty, n_in)).collect();
+                // The widths of the mixers' matrices, and 512 for a narrow one where 320 is not
+                // whole blocks of the type.
+                let n_in = if n_in % ty.block_values() == 0 { n_in } else { 512 };
+                let blocks_per_row = (n_in / ty.block_values()) as usize;
+                let rows: Vec<Vec<u8>> = (0..n_out)
+                    .map(|_| blocks::random_blocks_of_one_size(&mut rng, ty, blocks_per_row))
+                    .collect();
                 let w = upload(d, &rows.concat());
                 let mut decoded = vec![0.0f32; (n_in * n_out) as usize];
                 for (row, bytes) in decoded.chunks_mut(n_in as usize).zip(&rows) {
@@ -1137,7 +1119,7 @@ fn the_exact_products_are_those_of_the_decoded_matrix() {
                     read_f32(&y, (n_out * n_batch) as usize),
                     read_f32(&y_f32, (n_out * n_batch) as usize),
                 );
-                if matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) {
+                if has_offset(ty) {
                     let want64: Vec<f64> = want.iter().map(|v| f64::from(*v)).collect();
                     assert!(rel_max(&got, &want64) < 1e-6, "{ty} {n_in}x{n_out}x{n_batch}");
                 } else {
@@ -1164,7 +1146,7 @@ fn the_exact_products_are_those_of_the_decoded_matrix() {
         let refused = unsafe {
             kernels.matvec_exact(
                 &gpu.stream,
-                GgmlType::Q6_K,
+                GgmlType::Q8_K,
                 DevicePtr::NULL,
                 DevicePtr::NULL,
                 DevicePtr::NULL,
@@ -1173,6 +1155,6 @@ fn the_exact_products_are_those_of_the_decoded_matrix() {
                 1,
             )
         };
-        assert!(refused.unwrap_err().to_string().contains("q6_K"));
+        assert!(refused.unwrap_err().to_string().contains("q8_K"));
     }
 }

@@ -20,16 +20,21 @@
 //!   and the hidden values are stored in the order of their values ([`ExpertKernels::hidden_order`]
 //!   is 0).
 //! - The wait for a missing expert polls with atomics, at most [`ExpertKernels::max_polls`]
-//!   times. On a device with one queue nothing runs beside a waiting kernel, and on the NVIDIA
-//!   driver of the development machine a kernel never sees a write of the CPU to host memory it
-//!   polls (the `mesh` module), so a caller hands these kernels a record whose missing experts
-//!   were uploaded or claimed before the launch was submitted.
+//!   times, and by default only once ([`EXPERT_DEFAULT_POLLS`]). On a device with one queue
+//!   nothing runs beside a waiting kernel, and on the NVIDIA driver of the development machine a
+//!   kernel never sees a write of the CPU to host memory it polls (the `mesh` module), so nothing
+//!   can end a longer wait: CUDA's bound would hold the device for minutes, until the driver
+//!   resets it (a TDR after 2 s on Windows, a job timeout and a lost device on amdgpu), instead
+//!   of leaving NaN in the rows. A caller hands these kernels a record whose missing experts
+//!   were uploaded or claimed before the launch was submitted; a longer wait
+//!   ([`ExpertKernels::with_max_polls`]) is for a route that can deliver during the launch,
+//!   once one is measured to work.
 //! - The router's selection is one workgroup of 1024 invocations; the device must run that many.
 //!
 //! The plain data ([`ExpertShape`], [`RouteRecord`], [`HostShare`], ...) are twins of
 //! `ares-cuda`'s, byte for byte (a host test of `ares-gpu` holds them to each other).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ares_core::GgmlType;
 
@@ -49,10 +54,17 @@ pub const EXPERT_MAX_EXPERTS: u32 = 1024;
 /// The most experts the router picks per row.
 pub const EXPERT_MAX_K: u32 = 16;
 
-/// How long a workgroup polls for an expert that has no slot (and the down kernel for the host's
-/// sums) before it gives up and leaves NaN in the rows that wanted it: CUDA's
-/// `ARES_EXPERT_MAX_POLLS`.
+/// CUDA's bound on the polls for an expert that has no slot (and of the down kernel for the
+/// host's sums), `ARES_EXPERT_MAX_POLLS`: on CUDA another stream can end the wait. Not the
+/// default here ([`EXPERT_DEFAULT_POLLS`]).
 pub const EXPERT_MAX_POLLS: u32 = 0xF000_0000;
+
+/// How often a workgroup polls for an expert that has no slot, and the down kernel for the
+/// host's sums, before it gives up and leaves NaN in the rows that wanted it, unless
+/// [`ExpertKernels::with_max_polls`] says otherwise: once. Nothing can write the slot table or
+/// the host share while a kernel runs on Vulkan (the module docs), so what a launch can see is
+/// there at its first read; one poll still reads the host's claim of the group.
+pub const EXPERT_DEFAULT_POLLS: u32 = 1;
 
 /// The values of a row that an activation scale covers.
 const ACT_GROUP: u32 = 32;
@@ -479,6 +491,44 @@ struct Typed {
     down: Vec<Arc<Lazy>>,
 }
 
+/// How the decode kernels of the experts run the layers of one shape on one device:
+/// `ares_cuda::ExpertChoice`, the same fields. CUDA chooses between forms of its kernels that
+/// give the same bits by a measurement ([`ExpertKernels::measure`]); Vulkan has one form, so every
+/// choice runs it, and the fields are kept for a caller that serves both backends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertChoice {
+    /// For steps of up to 1, 2, 4 and 8 rows: whether gate and up take CUDA's second shape.
+    pub gate_up_w4: [bool; 4],
+    /// For steps of up to 1, 2, 4 and 8 rows: whether down takes CUDA's kernel in rows.
+    pub down_rows: [bool; 4],
+    /// Whether this was measured on the device.
+    pub measured: bool,
+    /// What a probe measured, microseconds a layer (CUDA's fields; 0 here, nothing is probed).
+    pub gate_up_us: [[f32; 2]; 4],
+    pub down_us: [[f32; 2]; 4],
+}
+
+impl ExpertChoice {
+    /// The kernels a shape runs that was not measured.
+    pub const DEFAULT: Self = Self {
+        gate_up_w4: [false; 4],
+        down_rows: [false; 4],
+        measured: false,
+        gate_up_us: [[0.0; 2]; 4],
+        down_us: [[0.0; 2]; 4],
+    };
+}
+
+/// The bytes of one of a model's experts, as a slot holds them: `ares_cuda::ExpertSample`, what
+/// [`ExpertKernels::measure`] takes (and, with one form of the kernels, does not need).
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertSample<'a> {
+    /// Gate, up and down, each the bytes of one expert's matrix in the shape's types.
+    pub gate: &'a [u8],
+    pub up: &'a [u8],
+    pub down: &'a [u8],
+}
+
 /// The kernels of the mixture of experts on one device.
 #[derive(Debug, Clone)]
 pub struct ExpertKernels {
@@ -488,6 +538,8 @@ pub struct ExpertKernels {
     route: Function,
     typed: Vec<Typed>,
     max_polls: u32,
+    /// What [`ExpertKernels::measure`] and [`ExpertKernels::keep_choice`] chose, per shape.
+    choices: Arc<Mutex<Vec<(ExpertShape, ExpertChoice)>>>,
 }
 
 fn check_rows(n_rows: u32) -> Result<()> {
@@ -550,7 +602,8 @@ impl ExpertKernels {
             quantized: Quantized::load(device)?,
             route: Module::load(device, EXPERT_ROUTE)?.function("main")?,
             typed,
-            max_polls: EXPERT_MAX_POLLS,
+            max_polls: EXPERT_DEFAULT_POLLS,
+            choices: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -575,15 +628,50 @@ impl ExpertKernels {
     }
 
     /// The most times a workgroup polls for a missing expert or the host's sums
-    /// ([`EXPERT_MAX_POLLS`] unless [`ExpertKernels::with_max_polls`] said otherwise).
+    /// ([`EXPERT_DEFAULT_POLLS`] unless [`ExpertKernels::with_max_polls`] said otherwise).
     pub fn max_polls(&self) -> u32 {
         self.max_polls
     }
 
-    /// These kernels with another bound on the polls of the wait for a missing expert: a test
-    /// of an expert that never arrives, which would otherwise hold the device for minutes.
+    /// These kernels with another bound on the polls of the wait for a missing expert: for a
+    /// route that can write the slot table or the host share while a kernel runs (a mapped BAR,
+    /// a second queue; none is measured to work yet), where CUDA's [`EXPERT_MAX_POLLS`] may fit.
     pub fn with_max_polls(&self, polls: u32) -> Self {
         Self { max_polls: polls, ..self.clone() }
+    }
+
+    /// How the kernels run layers of `shape` on this device: what [`ExpertKernels::measure`]
+    /// or [`ExpertKernels::keep_choice`] chose, else [`ExpertChoice::DEFAULT`]
+    /// (`ares_cuda::ExpertKernels::choice`). Every choice runs the one form of the kernels.
+    pub fn choice(&self, shape: &ExpertShape) -> ExpertChoice {
+        let choices = self.choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.iter().find(|(s, _)| s == shape).map_or(ExpertChoice::DEFAULT, |(_, c)| *c)
+    }
+
+    /// Keeps `choice` for layers of `shape` (`ares_cuda::ExpertKernels::keep_choice`); it is
+    /// what [`ExpertKernels::choice`] returns from now on, and the kernels run as before.
+    pub fn keep_choice(&self, shape: &ExpertShape, choice: ExpertChoice) {
+        let mut choices = self.choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.retain(|(s, _)| s != shape);
+        choices.push((*shape, choice));
+    }
+
+    /// `ares_cuda::ExpertKernels::measure`: there is one form of the kernels per type, so
+    /// nothing is probed, and the choice is the default, marked as measured, as CUDA's for a
+    /// shape whose types have one kernel each. Refused for a shape the kernels cannot run.
+    pub fn measure(
+        &self,
+        shape: &ExpertShape,
+        _samples: &[ExpertSample<'_>],
+    ) -> Result<ExpertChoice> {
+        let known = self.choice(shape);
+        if known.measured {
+            return Ok(known);
+        }
+        shape.check()?;
+        let choice = ExpertChoice { measured: true, ..ExpertChoice::DEFAULT };
+        self.keep_choice(shape, choice);
+        Ok(choice)
     }
 
     /// The order in which [`ExpertKernels::experts`] stores the hidden values of a pair in its

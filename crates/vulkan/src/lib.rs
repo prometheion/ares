@@ -68,8 +68,11 @@
 //!   workgroups of 256 invocations, and a device without them is refused at load.
 //! - [`ExpertKernels`] has the router and the decode kernels of the experts with CUDA's entry
 //!   points (one form per type and number of rows, and a bounded wait for a missing expert; see
-//!   the `experts` module). The many-row expert kernels and the other `qwen4exp` kernels are not
-//!   built yet (`docs/dev/architecture/vulkan.md`, "The mixture models' kernels").
+//!   the `experts` module), and [`Q4Kernels`] the stream mixers' pointwise kernels, the n-gram
+//!   block and the indexer of `qwen4exp` (the `q4` module). Still missing: the many-row expert
+//!   kernels, the stream mixer's fused read, the far pool of the attention kernels and the
+//!   exchange between two devices on every layer (`docs/dev/architecture/vulkan.md`, "The
+//!   mixture models' kernels").
 //! - Dropping a [`DeviceBuffer`], [`StagingBuffer`] or [`Function`] waits for
 //!   the whole device (the way `cuMemFree` does), after flushing every stream.
 //!
@@ -123,8 +126,9 @@ pub use device::{
 };
 pub use error::{Error, Result};
 pub use experts::{
-    EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertKernels, ExpertShape, HostShare,
-    NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights, RouteGroup, RouteRecord,
+    EXPERT_DEFAULT_POLLS, EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertChoice,
+    ExpertKernels, ExpertSample, ExpertShape, HostShare, NearEntry, PredictedList, Prune,
+    PruneLayer, PruneRule, PruneWeights, RouteGroup, RouteRecord,
 };
 pub use host::{HostRegistration, PinnedBuffer};
 pub use instance::{require_subgroup_size, with_processor_devices, without_cooperative_matrices};

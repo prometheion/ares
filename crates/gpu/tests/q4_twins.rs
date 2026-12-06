@@ -78,3 +78,40 @@ fn the_ngram_shapes_of_both_backends_agree() {
         assert_eq!(c.fetched_row_bytes(), v.fetched_row_bytes());
     }
 }
+
+#[test]
+fn a_step_record_marks_a_replay_and_finds_its_tokens_on_both_backends() {
+    let segs = [(0u32, 3u32, 1u32, 7i32, false), (3, 2, 0, 0, true)];
+    let mut c = ares_cuda::StepRecord::new(
+        &segs.map(|(row0, n_rows, slot, pos0, direct)| ares_cuda::Segment {
+            row0,
+            n_rows,
+            slot,
+            pos0,
+            direct,
+        }),
+        &[1, 2, 3, 4, 5],
+        None,
+        &[4],
+    )
+    .unwrap();
+    let mut v = ares_vulkan::StepRecord::new(
+        &segs.map(|(row0, n_rows, slot, pos0, direct)| ares_vulkan::Segment {
+            row0,
+            n_rows,
+            slot,
+            pos0,
+            direct,
+        }),
+        &[1, 2, 3, 4, 5],
+        None,
+        &[4],
+    )
+    .unwrap();
+    assert_eq!(c.tokens_offset(), v.tokens_offset());
+    assert_eq!(c.mark_replay(0).is_err(), v.mark_replay(0).is_err(), "not direct");
+    assert_eq!(c.mark_replay(2).is_err(), v.mark_replay(2).is_err(), "no such segment");
+    c.mark_replay(1).unwrap();
+    v.mark_replay(1).unwrap();
+    assert_eq!(c.as_bytes(), v.as_bytes());
+}

@@ -3,17 +3,17 @@
 // `ares_q4_ngram_decode` (kernels/q4_ngram.cuh): per row of the step the table rows of all heads
 // one after the other, each `row_dim` values of type `ty` (a ggml type id) in `row_bytes`
 // bytes, so table row t of the buffer is values t * row_dim .. (t + 1) * row_dim - 1 of `emb`.
-// One invocation per value, decoded as ggml decodes it. The types: the floats and the types of
-// 32-value blocks the tables of the files are in (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL); the host
-// refuses the others by name. Bytes are read one at a time: a row of IQ4_NL is 90 bytes.
+// One invocation per value, decoded as ggml decodes it (weight_value.glsl): every weight type, the
+// i-quants with the codebooks at `tables`. A row starts on an even byte.
 #include "mmvq_common.glsl"
-#include "exact_value.glsl"
+#include "weight_value.glsl"
 
 layout(local_size_x = 256) in;
 
 layout(push_constant, std430) uniform Push {
     uint64_t fetched;
     uint64_t emb;
+    uint64_t tables;
     uint ty;
     uint row_dim;
     uint row_bytes;
@@ -27,5 +27,5 @@ void main() {
     }
     const uint table_row = uint(v / pc.row_dim);
     const uint i = uint(v - uint64_t(table_row) * pc.row_dim);
-    FloatRef(pc.emb + 4 * v).v[0] = exact_value(pc.ty, pc.fetched + uint64_t(table_row) * pc.row_bytes, i);
+    FloatRef(pc.emb + 4 * v).v[0] = weight_value(pc.fetched + uint64_t(table_row) * pc.row_bytes, pc.ty, i, pc.tables);
 }

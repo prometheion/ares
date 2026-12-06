@@ -2,14 +2,18 @@
 //! layer, attention and expert kernels, the counterpart of `ares-cuda`'s `Q4Kernels` with the
 //! same entry points and arguments (read `ares_cuda::q4` for what they compute): the pointwise
 //! parts of the stream mixer and the shared expert's gate (`shaders/q4_stream.comp`,
-//! `q4_pointwise.comp`, `q4_mix_quant.comp`) and the device part of the hashed n-gram embedding
-//! (`q4_ngram_decode.comp`, `q4_ngram_gate.comp`, `q4_ngram_conv.comp`).
+//! `q4_pointwise.comp`, `q4_mix_quant.comp`), the device part of the hashed n-gram embedding
+//! (`q4_ngram_decode.comp`, `q4_ngram_gate.comp`, `q4_ngram_conv.comp`) and the indexer
+//! (`indexer_window`, `indexer_commit`, `block_scores` in `q4_indexer.comp`, `select` and
+//! `hand_over` in `q4_select.comp`). The mixers' matrices are multiplied by
+//! `Kernels::matvec_exact`.
 //!
 //! Not built yet (`docs/dev/architecture/vulkan.md`, "The mixture models' kernels"): the fused
-//! read of a mixer (`read_down`, `read_up`) and `Kernels::matvec_exact`, which multiply the
-//! mixers' matrices of any type with unquantized values; the indexer (`indexer_window`,
-//! `indexer_commit`, `block_scores`, `select`, `hand_over`); and the exchange between two devices
-//! on every layer (`swap`, `route_split`, `route_recv`).
+//! read of a mixer (`read_down`, `read_up`; a read runs unfused, `stream_norm`, `matvec_exact`,
+//! `squash`, `matvec_exact`, `mix_quant`) and the exchange between two devices on every layer
+//! (`swap`, `route_split`, `route_recv`).
+
+use std::sync::Arc;
 
 use ares_core::GgmlType;
 
@@ -17,10 +21,10 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::grid_1d;
 use crate::layers::{CommitSet, StepDims};
-use crate::memory::DevicePtr;
+use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Module};
 use crate::stream::Stream;
-use crate::weights::check_alignment;
+use crate::weights::{check_alignment, upload_tables};
 
 macro_rules! spv {
     ($name:literal) => {
@@ -284,20 +288,6 @@ impl IndexerArgs {
 const NGRAM_MAX_TAPS: u32 = 8;
 const NGRAM_MAX_BACK: u32 = 32;
 
-/// The table types `ngram_decode` decodes here: the floats and the types of 32-value blocks the
-/// tables of the files are stored in.
-const NGRAM_TYPES: [GgmlType; 9] = [
-    GgmlType::F32,
-    GgmlType::F16,
-    GgmlType::BF16,
-    GgmlType::Q4_0,
-    GgmlType::Q4_1,
-    GgmlType::Q5_0,
-    GgmlType::Q5_1,
-    GgmlType::Q8_0,
-    GgmlType::IQ4_NL,
-];
-
 /// The shapes of the hashed n-gram block. `ares_cuda::NgramShape`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NgramShape {
@@ -388,19 +378,19 @@ pub struct Q4Kernels {
     pointwise: Function,
     mix_quant: Function,
     ngram_decode: Function,
-    /// The n-gram gate sums in f64: on a device without `shaderFloat64` it is not made.
-    ngram_gate: Option<Function>,
+    ngram_gate: Function,
     ngram_conv: Function,
     indexer: Function,
     /// The selection and its hand-over, on a device with the shared memory they need.
     select: Option<Function>,
+    /// The codebooks of the i-quants, for the n-gram rows.
+    tables: Arc<DeviceBuffer>,
 }
 
 impl Q4Kernels {
     /// Loads the kernels on `device`. Refused, with the reason, on a device without the
     /// quantized weight kernels (the gated mean writes quantized activations with their
-    /// clustered operations); the n-gram gate is refused when it is launched on a device
-    /// without `shaderFloat64`.
+    /// clustered operations).
     pub fn load(device: &Device) -> Result<Self> {
         if let Some(reason) = &device.physical().quantized_unsupported {
             return Err(Error::Unsupported {
@@ -415,11 +405,7 @@ impl Q4Kernels {
             pointwise: main(POINTWISE)?,
             mix_quant: main(MIX_QUANT)?,
             ngram_decode: main(NGRAM_DECODE)?,
-            ngram_gate: if device.physical().shader_float64 {
-                Some(main(NGRAM_GATE)?)
-            } else {
-                None
-            },
+            ngram_gate: main(NGRAM_GATE)?,
             ngram_conv: main(NGRAM_CONV)?,
             indexer: main(INDEXER)?,
             select: if device.physical().max_shared_memory >= SELECT_SHARED_BYTES {
@@ -427,6 +413,7 @@ impl Q4Kernels {
             } else {
                 None
             },
+            tables: upload_tables(device)?,
         })
     }
 
@@ -669,9 +656,8 @@ impl Q4Kernels {
 
     /// Decodes the fetched table rows of the n-gram embedding: `fetched` holds
     /// [`NgramShape::fetched_row_bytes`] bytes per row of the step (the table rows of the heads
-    /// in order, in the table's type), `emb` gets `n_rows * n_embd` f32. The table types are the
-    /// floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (CUDA takes every type whose blocks divide
-    /// a row); another is refused by name.
+    /// in order, in the table's type), `emb` gets `n_rows * n_embd` f32. Every weight type whose
+    /// blocks divide a row, as on CUDA (`shaders/weight_value.glsl`).
     ///
     /// # Safety
     ///
@@ -685,16 +671,6 @@ impl Q4Kernels {
         n_rows: u32,
     ) -> Result<()> {
         shape.check()?;
-        if !NGRAM_TYPES.contains(&shape.ty) {
-            return Err(Error::invalid(
-                "n-gram rows",
-                format!(
-                    "a table of {} (Vulkan decodes {})",
-                    shape.ty,
-                    NGRAM_TYPES.map(GgmlType::name).join(", ")
-                ),
-            ));
-        }
         check_alignment("n-gram rows", fetched, 4)?;
         let row_bytes = shape.table_row_bytes();
         let n_values = n_rows
@@ -706,6 +682,7 @@ impl Q4Kernels {
         let args = Args::new()
             .ptr(fetched)
             .ptr(emb)
+            .ptr(self.tables.ptr())
             .u32(shape.ty.id())
             .u32(shape.row_dim)
             .u32(row_bytes as u32)
@@ -717,7 +694,8 @@ impl Q4Kernels {
     /// The gate of the n-gram block, the gated value and its norm (`ares_cuda`'s
     /// `Q4Kernels::ngram_gate`): `key`, `r`, `gated`, `nrm` are `[row][hc][n]`, `value`
     /// `[row][n]`, the three weights `[hc][n]`; `gate_out` (`[row][hc]`) receives the gate when
-    /// given. Refused on a device without `shaderFloat64`: the sums are f64.
+    /// given. The sums are float-float (about 48 bits) where CUDA's are f64, so no device
+    /// feature beyond f32 is needed (`shaders/q4_ngram_gate.comp`).
     ///
     /// # Safety
     ///
@@ -740,10 +718,6 @@ impl Q4Kernels {
         n_rows: u32,
     ) -> Result<()> {
         shape.check()?;
-        let gate = self.ngram_gate.as_ref().ok_or_else(|| Error::Unsupported {
-            device: self.device.info().name.clone(),
-            reason: "the n-gram gate sums in f64, and the device lacks shaderFloat64".into(),
-        })?;
         let groups = n_rows
             .checked_mul(shape.n_stream)
             .ok_or_else(|| Error::invalid("n-gram gate", format!("{n_rows} rows")))?;
@@ -765,7 +739,7 @@ impl Q4Kernels {
             .u32(shape.n_embd)
             .f32(eps);
         // SAFETY: the argument list matches q4_ngram_gate.comp.
-        unsafe { gate.launch(stream, self.grid(groups), args) }
+        unsafe { self.ngram_gate.launch(stream, self.grid(groups), args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1211,9 +1185,12 @@ mod tests {
         assert!(s.check().is_ok());
         assert!(NgramShape { conv_kernel: 9, ..s }.check().is_err());
         assert!(NgramShape { heads: 15, ..s }.check().is_err());
-        // Every table type Vulkan decodes has blocks that divide a row of 160 values.
-        for ty in NGRAM_TYPES {
-            assert!(NgramShape { ty, ..s }.check().is_ok(), "{ty}");
+        // Every weight type whose blocks divide a row is taken; a row of 160 values is not
+        // whole blocks of the 256-value types, and a type without weights is refused.
+        for ty in ares_core::ggml_type::ALL_TYPES {
+            let fits = ty.is_weight() && 160 % ty.block_values() == 0;
+            assert_eq!(NgramShape { ty, ..s }.check().is_ok(), fits, "{ty}");
         }
+        assert!(NgramShape { ty: GgmlType::Q6_K, row_dim: 256, heads: 10, ..s }.check().is_ok());
     }
 }

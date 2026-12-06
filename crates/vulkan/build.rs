@@ -159,10 +159,35 @@ const EXPERT_ROLES: [(&str, &str, u32, u32); 2] =
     [("gate_up", "EXPERT_GATE_UP", 8, 1), ("down", "EXPERT_DOWN", 4, 2)];
 
 /// The quantized types of the weight kernel that multiplies unquantized activations
-/// (`shaders/mmvx.glsl`, `Kernels::matvec_exact`): the name and the ggml type id. The types the
-/// files store the matrices of qwen4exp's stream mixers and n-gram block in that are not floats.
-const EXACT_TYPES: [(&str, u32); 6] =
-    [("q4_0", 2), ("q4_1", 3), ("q5_0", 6), ("q5_1", 7), ("q8_0", 8), ("iq4_nl", 20)];
+/// (`shaders/mmvx.glsl`, `Kernels::matvec_exact`): the name and the ggml type id. Every quantized
+/// weight type, as on CUDA (`kernels/mmv_exact.cuh`); the floats take their own kernels.
+const EXACT_TYPES: [(&str, u32); 25] = [
+    ("q4_0", 2),
+    ("q4_1", 3),
+    ("q5_0", 6),
+    ("q5_1", 7),
+    ("q8_0", 8),
+    ("q2_K", 10),
+    ("q3_K", 11),
+    ("q4_K", 12),
+    ("q5_K", 13),
+    ("q6_K", 14),
+    ("iq2_xxs", 16),
+    ("iq2_xs", 17),
+    ("iq3_xxs", 18),
+    ("iq1_s", 19),
+    ("iq4_nl", 20),
+    ("iq3_s", 21),
+    ("iq2_s", 22),
+    ("iq4_xs", 23),
+    ("iq1_m", 29),
+    ("tq1_0", 34),
+    ("tq2_0", 35),
+    ("mxfp4", 39),
+    ("nvfp4", 40),
+    ("q1_0", 41),
+    ("q2_0", 42),
+];
 
 /// The shape of the kernel `name` (`mmvq_q4_K`, ...). `ARES_SWEEP=rows,per_batch,unroll`
 /// (for example `4,1,0`) gives it to every kernel, for measuring the choices.
