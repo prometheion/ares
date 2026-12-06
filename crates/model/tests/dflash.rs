@@ -2,7 +2,8 @@
 //! against the CPU reference.
 //!
 //! The files: `ARES_TEST_DFLASH_27B` (Qwen3.8-27B-DFlash2), `ARES_TEST_DFLASH_FLASHNEXT`
-//! (Qwen3.8-Flash-Next-DFlash2) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
+//! (Qwen3.8-Flash-Next-DFlash2), `ARES_TEST_DFLASH_QWEN4_35B` (RadixArk's Qwen4-35B-A3B-Dflash2,
+//! converted by `tools/dflash-gguf.py`) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
 //! drafter, which the DFlash kind refuses). A test skips the files that are not
 //! named. The device test needs `ARES_TEST_CUDA=1` (`ARES_TEST_DEVICE` names the
 //! device, default 0); its taps, embedding rows and head are random, so it
@@ -65,7 +66,7 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
         );
         assert_eq!(c.target_layers, [6, 20, 34, 48, 62]);
         assert_eq!((c.window, c.mask_token, c.n_vocab), (2048, 248070, 248320));
-        assert_eq!(c.rope_base, 1e7);
+        assert_eq!((c.rope_base, c.causal), (1e7, false));
         let w = Weights::load(&gguf, &c).unwrap();
         println!("27B drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
         c.fits(5120, 64, 248320).unwrap();
@@ -76,10 +77,29 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
         let c = Config::from_gguf(&gguf).unwrap();
         assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv), (5, 2560, 7680, 32, 8));
         assert_eq!(c.target_layers, [6, 16, 26, 36, 46]);
-        assert_eq!((c.block, c.mask_token, c.rope_base), (8, 248077, 1e4));
+        assert_eq!((c.block, c.mask_token, c.rope_base, c.causal), (8, 248077, 1e4, false));
         let w = Weights::load(&gguf, &c).unwrap();
         println!("Flash-Next drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
         c.fits(2560, 48, 248320).unwrap();
+    }
+    if let Some(path) = file("ARES_TEST_DFLASH_QWEN4_35B") {
+        let gguf = Gguf::open(&path).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(
+            (c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim),
+            (5, 2048, 6144, 16, 2, 128)
+        );
+        assert_eq!(
+            (c.block, c.top_k, c.selector_rank, c.conv_kernel, c.conv_group),
+            (8, 16, 256, 2, 16)
+        );
+        // RadixArk's layers 19 to 35 are the outputs of those layers: the inputs of the next.
+        assert_eq!(c.target_layers, [20, 24, 28, 32, 36]);
+        assert_eq!((c.window, c.mask_token, c.n_vocab), (2048, 248077, 248320));
+        assert_eq!((c.rope_base, c.causal), (1e7, true));
+        let w = Weights::load(&gguf, &c).unwrap();
+        println!("Qwen4-35B drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
+        c.fits(2048, 40, 248320).unwrap();
     }
     if let Some(path) = file("ARES_TEST_DSPARK_27B") {
         let gguf = Gguf::open(&path).unwrap();
@@ -90,6 +110,39 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
             }
             other => panic!("the DSpark drafter was not refused as a variant: {other:?}"),
         }
+    }
+}
+
+/// A drafter whose file says `attention.causal` is read so, and in its pass a row of the block
+/// attends only the rows up to its own: the first row's hidden state is the same whatever the
+/// mask token's row is. A drafter that is not causal lets every row see every row of the block.
+#[test]
+fn a_causal_drafter_attends_only_the_rows_of_the_block_up_to_its_own() {
+    let dir = common::TempDir::new("dflash-causal");
+    for causal in [false, true] {
+        let bytes = common::dflash::small(causal).build();
+        let gguf = Gguf::open(dir.file(&format!("causal-{causal}.gguf"), &bytes)).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(c.causal, causal);
+        let reference = Reference::new(c.clone(), Weights::load(&gguf, &c).unwrap());
+        let d = c.n_embd;
+        let mut rng = Normal(0xca05_a1);
+        const CONTEXT: u32 = 10;
+        let mut cells = Cells::default();
+        let taps = rng.vec(CONTEXT as usize * c.tap_values(), 1.0);
+        reference.inject(&mut cells, &taps, &(0..CONTEXT).collect::<Vec<_>>());
+        let anchor = rng.vec(d, 0.5);
+        let masks = [rng.vec(d, 0.5), rng.vec(d, 0.5)];
+        // A head of as many columns as the vocabulary: the first values of each row.
+        let vocab = common::dflash::VOCAB as usize;
+        let head = |h: &[f32]| -> Vec<f32> {
+            h.chunks_exact(d).flat_map(|row| row[..vocab].to_vec()).collect()
+        };
+        let [a, b] = masks.map(|mask| {
+            reference.pass(&cells, 0, CONTEXT, 5, (&anchor, &mask), &head, None).hidden
+        });
+        assert_eq!(a[..d] == b[..d], causal, "the first row with causal = {causal}");
+        assert_ne!(a[d..], b[d..], "the mask rows see the mask token's row");
     }
 }
 
@@ -276,7 +329,8 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
     }
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let device = Device::open(ordinal, Wait::Block).unwrap();
-    for name in ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B"] {
+    for name in ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B", "ARES_TEST_DFLASH_QWEN4_35B"]
+    {
         if let Some(path) = file(name) {
             device_against_reference(&path, &device);
         }
@@ -348,7 +402,7 @@ fn layer_zero(
                     keys.push((&kc[kh * hd..(kh + 1) * hd], &vc[kh * hd..(kh + 1) * hd]));
                 }
             }
-            for j in 0..b {
+            for j in 0..c.block_rows_seen(r) {
                 let at = j * kv + kh * hd;
                 keys.push((&k[at..at + hd], &v[at..at + hd]));
             }

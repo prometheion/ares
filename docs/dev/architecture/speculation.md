@@ -458,15 +458,31 @@ target layers (the *taps*); the drafter fuses them (`fc`, a norm) and stores
 every layer's key and value of the result at the token's position. A pass
 takes the block `[newest token, mask x 7]` at the next positions, runs it
 through its layers (RMS norm, a dynamic convolution of two taps over the
-block before and after attention and the feed-forward part, attention that
-is not causal inside the block over the stored cells of the last 2048
-positions and the block itself, SwiGLU), normalises, multiplies by the model's
+block before and after attention and the feed-forward part, attention over
+the stored cells of the last 2048 positions and the block itself, SwiGLU),
+normalises, multiplies by the model's
 draft head, keeps the 16 best tokens of rows 1 to 7, and scores each candidate
 after each candidate of the position before through the selector (a gate of
 256 values per row, rows of two tables of 256 values per token). The chain is
 the greedy walk through that lattice: at each position the best score after
 the pick before; its probability is the pick's share of the softmax of that
 row, which the conductor reads like the MTP block's.
+
+Inside the block the attention is what the file says (`dflash.attention.causal`, SGLang's
+`is_causal`): Inco AI's drafters let every row see every row of the block; RadixArk's drafter of
+Qwen4-35B-A3B is causal, a row sees the rows up to its own (SGLang runs it as a decoder layer).
+One path runs both: the reference and the kernel (`ares_dflash_attend`) take the flag, and a row's
+window of the block is the first `r + 1` rows or all of them.
+
+**Files from SGLang.** A drafter published only for SGLang (`DFlash2DraftModel`, safetensors) is
+made into the `dflash` file by `tools/dflash-gguf.py`. Its target layers are written one higher
+than the config names them: SGLang names the layer whose output is read (it captures before layer
+`i + 1`), Ares the layer whose input is. The rest is a renaming: SGLang's convolution keeps its
+fixed weights as `[side, tap, channel]` and reshapes the projection to `(side, tap, group)`, which
+is the order the reference and the kernel index. On made-up weights, Ares's reference on the
+converted file gives SGLang's computation written out in numpy (from `models/dflash.py` and the
+worker's context keys and values) to 1e-6 of the hidden states, the same candidates and the same
+drafts (2026-12-06, the scratch check of the branch's notes).
 
 **What is shared and what is the model's.** The loader reads the shape from
 the file (block size, taps, selector, convolution, rotary base and sections,
