@@ -319,9 +319,9 @@ pub const OPTIONS: &[Opt] = &[
         "--context",
         "<TOKENS>",
         "Tokens of sequence state held for all sequences together; one request holds at \
-         most this or the model's own context. A dense model holds them in VRAM; Flash-Next \
-         keeps the K and V beyond its share of VRAM in RAM [default: the model's own context, \
-         for a dense model as far as VRAM holds it]",
+         most this or the model's own context. A dense model holds them in VRAM; a mixture of \
+         experts keeps its K and V in RAM and its indexer's keys in VRAM [default: the model's \
+         own context, as far as VRAM holds it (a mixture: its keys)]",
     )
     .heading("Sequence state."),
     Opt::model(

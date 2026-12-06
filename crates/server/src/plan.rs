@@ -328,119 +328,115 @@ pub fn pool_tokens(pages: u32, parallel: u32) -> u32 {
     pages.saturating_sub(parallel).saturating_mul(CELLS_PER_PAGE)
 }
 
-/// The share of the room for expert slots that the K and V of a mixture of
-/// experts' context may take in VRAM when the rest overflows into RAM: what
-/// the context in VRAM cost before the owner's rule of 2026-11-22.
-pub const NEAR_SHARE: u64 = 32;
+/// The pages of a mixture of experts' pools whose K and V lie in VRAM: page 0
+/// alone, which the devices' page tables name before a driver writes them
+/// (`ares_model::qwen4exp::device::Options::near_pages`). The K and V of every
+/// other page lie in page-locked RAM as the sequences grow into them
+/// (`ares_model::blocks::far`): the attention reads only the cells its indexer
+/// picks, the same bytes a step whatever the context, so K and V in RAM cost a
+/// step little, and the VRAM they took is expert slots (the owner's design of
+/// 2026-12-06). The indexer's keys of every page stay in VRAM: the block scores
+/// read all of them.
+pub const NEAR_PAGES: u32 = 1;
 
-/// The pages of a mixture of experts' context whose K and V lie in VRAM, the
-/// rest of its `pages` overflowing into RAM (`ares_model::blocks::far`):
-/// `room[d]` is what device `d` has for expert slots with no context,
-/// `floor[d]` the slots its layers cannot do without, `parts[d]` the bytes a
-/// page takes there in K and V and in the indexer's keys. The keys of every
-/// page stay in VRAM; the K and V of the pages in VRAM take at most a
-/// [`NEAR_SHARE`]th of the room, and at least two pages. `None` when the keys
-/// of all pages do not fit beside the floors.
-pub fn near_pages(room: &[u64], floor: &[u64], parts: &[(u64, u64)], pages: u32) -> Option<u32> {
-    let mut near = pages;
-    for ((room, floor), (kv, keys)) in room.iter().zip(floor).zip(parts) {
-        let left = room.checked_sub(floor + keys * u64::from(pages))?;
-        if *kv > 0 {
-            let share = (room / NEAR_SHARE).min(left) / kv;
-            near = near.min(u32::try_from(share).unwrap_or(u32::MAX));
-        }
-    }
-    Some(near.max(2).min(pages))
+/// The share of the room above the slots' floors that the indexer's keys of the
+/// model's own context may take on a device when the operator named no context
+/// ([`key_pages`]): the experts keep at least as much again above their floor.
+pub const KEYS_SHARE: u64 = 2;
+
+/// The most pages whose indexer keys fit in VRAM on every device: `room[d]` is
+/// what device `d` has for expert slots with no context, `floor[d]` the slots
+/// its layers cannot do without, `parts[d]` the bytes a page takes there in K
+/// and V and in the indexer's keys. The keys take at most a `share`th of what
+/// is above the floor: 1 for a context the operator named, [`KEYS_SHARE`] for
+/// the model's own. A device without attention layers holds no keys.
+pub fn key_pages(room: &[u64], floor: &[u64], parts: &[(u64, u64)], share: u64) -> u32 {
+    room.iter()
+        .zip(floor)
+        .zip(parts)
+        .filter(|(_, (_, keys))| *keys > 0)
+        .map(|((room, floor), (_, keys))| {
+            u32::try_from(room.saturating_sub(*floor) / share.max(1) / keys).unwrap_or(u32::MAX)
+        })
+        .min()
+        .unwrap_or(u32::MAX)
 }
 
 /// The context a model is served with: what was wanted and how much of it
-/// the devices hold in VRAM.
+/// the devices hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextPlan {
     /// The tokens of state for all sequences together that were wanted: the
     /// operator's `--context`, or the model's own context (its file's context
     /// length, the owner's rule of 2026-11-22) when none was named.
     pub wanted: u32,
-    /// The tokens of it whose K and V lie in VRAM. Less than `wanted` when
-    /// it does not fit: the rest overflows into RAM where the model has that
-    /// (`overflow`, the context named or not); where it does not, a named
-    /// context is refused and the model's own is served with this much.
-    pub in_vram: u32,
+    /// The tokens the pools are made for: what was wanted, or of the model's
+    /// own context what the devices hold when it does not fit (a context that
+    /// was asked for and does not fit is refused).
+    pub held: u32,
     /// Whether the operator named the context.
     pub asked: bool,
-    /// Whether the K and V beyond `in_vram` lie in RAM: the model is served
-    /// with all it wanted.
-    pub overflow: bool,
+    /// Whether the K and V lie in RAM and only the indexer's keys in VRAM
+    /// (a mixture of experts, [`NEAR_PAGES`]), or all of the state in VRAM.
+    pub in_ram: bool,
 }
 
 impl ContextPlan {
     /// The plan for `asked` tokens (`None`: the model's own context,
-    /// `model_context`) of a model whose K and V do not overflow into RAM,
-    /// when `pages_fit` pages fit in VRAM beside the model with `parallel`
-    /// sequences. A context that was asked for is all in VRAM: one that does
-    /// not fit is refused as it was asked. What fits of the
-    /// model's own is rounded down to whole thousands of tokens (1024) when it
-    /// is not all of it, so that the estimate behind it has a little slack.
-    pub fn new(asked: Option<u32>, model_context: u32, pages_fit: u32, parallel: u32) -> Self {
+    /// `model_context`) when `pages_fit` pages fit on the devices beside the
+    /// model with `parallel` sequences: in VRAM, or for a model whose K and V
+    /// lie in RAM (`in_ram`) the pages whose indexer keys fit there. A context
+    /// that was asked for is what was asked: one that does not fit is refused
+    /// as it was asked. What fits of the model's own is rounded down to whole
+    /// thousands of tokens (1024) when it is not all of it, so that the
+    /// estimate behind it has a little slack.
+    pub fn new(
+        asked: Option<u32>,
+        model_context: u32,
+        pages_fit: u32,
+        parallel: u32,
+        in_ram: bool,
+    ) -> Self {
         match asked {
-            Some(context) => {
-                Self { wanted: context, in_vram: context, asked: true, overflow: false }
-            }
+            Some(context) => Self { wanted: context, held: context, asked: true, in_ram },
             None => {
                 let fits = pool_tokens(pages_fit, parallel);
-                let in_vram = if fits >= model_context {
+                let held = if fits >= model_context {
                     model_context
                 } else if fits >= 2048 {
                     fits / 1024 * 1024
                 } else {
                     fits
                 };
-                Self { wanted: model_context, in_vram, asked: false, overflow: false }
+                Self { wanted: model_context, held, asked: false, in_ram }
             }
         }
     }
 
-    /// The context of a model whose K and V overflow into RAM: `asked` tokens
-    /// (`None`: the model's own, `model_context`) in `pages` pages for
-    /// `parallel` sequences, `near` of the pages in VRAM ([`near_pages`]). A
-    /// context that was asked for is placed as the model's own is.
-    pub fn overflowing(
-        asked: Option<u32>,
-        model_context: u32,
-        pages: u32,
-        near: u32,
-        parallel: u32,
-    ) -> Self {
-        let wanted = asked.unwrap_or(model_context);
-        let in_vram = if near >= pages { wanted } else { pool_tokens(near, parallel) };
-        Self { wanted, in_vram, asked: asked.is_some(), overflow: near < pages }
-    }
-
-    /// The tokens the pool is made for: what was wanted when the rest of it
-    /// overflows into RAM, otherwise what lies in VRAM.
+    /// The tokens the pool is made for.
     pub fn context(&self) -> u32 {
-        if self.overflow { self.wanted } else { self.in_vram }
+        self.held
     }
 
     /// Why the context is what it is, for the plan's line in the log.
     pub fn why(&self) -> String {
-        match (self.asked, self.in_vram == self.wanted, self.overflow) {
+        const RAM: &str = "K and V in page-locked RAM as the sequences grow into it, the \
+                           indexer's keys of all of it in VRAM";
+        match (self.asked, self.held == self.wanted, self.in_ram) {
             (true, _, false) => "as asked".into(),
-            (true, _, true) => format!(
-                "as asked; K and V of the first {} tokens in VRAM, of the rest in RAM as \
-                 sequences grow into it, and the indexer's keys of all of it in VRAM",
-                self.in_vram
-            ),
-            (false, true, _) => "the model's own context, all of it in VRAM".into(),
-            (false, false, true) => format!(
-                "the model's own context; K and V of the first {} tokens in VRAM, of the rest in \
-                 RAM as sequences grow into it, and the indexer's keys of all of it in VRAM",
-                self.in_vram
-            ),
+            (true, _, true) => format!("as asked; {RAM}"),
+            (false, true, false) => "the model's own context, all of it in VRAM".into(),
+            (false, true, true) => format!("the model's own context; {RAM}"),
             (false, false, false) => format!(
                 "the model's own context is {} tokens and the devices' VRAM holds {} of them; \
                  this model's K and V do not move to RAM, so the context is what VRAM holds",
-                self.wanted, self.in_vram
+                self.wanted, self.held
+            ),
+            (false, false, true) => format!(
+                "the model's own context is {} tokens, and the indexer's keys of {} of them \
+                 fit in VRAM beside the experts' slots (at most half of the room above the \
+                 slots' floor); {RAM}; name a context with --context to take more",
+                self.wanted, self.held
             ),
         }
     }
@@ -671,12 +667,12 @@ mod tests {
 
     #[test]
     fn the_default_context_is_the_models_own_or_what_of_it_fits() {
-        let plan = |pages| ContextPlan::new(None, 262_144, pages, 2);
+        let plan = |pages| ContextPlan::new(None, 262_144, pages, 2, false);
         // 700 pages for two sequences: 698 * 128 = 89344 tokens, rounded down,
         // of the model's 262144.
         assert_eq!(
             plan(700),
-            ContextPlan { wanted: 262_144, in_vram: 89_088, asked: false, overflow: false }
+            ContextPlan { wanted: 262_144, held: 89_088, asked: false, in_ram: false }
         );
         assert!(plan(700).why().contains("262144 tokens and the devices' VRAM holds 89088"));
         // Room for more than the model's own context: the model's own, all in VRAM.
@@ -688,57 +684,46 @@ mod tests {
         assert_eq!(plan(5).context(), 384);
         assert_eq!(plan(1).context(), 0);
         // A context that was asked for is what was asked, whatever fits.
-        let asked = ContextPlan::new(Some(500_000), 262_144, 10, 2);
+        let asked = ContextPlan::new(Some(500_000), 262_144, 10, 2, false);
         assert_eq!(
-            (asked.wanted, asked.in_vram, asked.why().as_str()),
+            (asked.wanted, asked.held, asked.why().as_str()),
             (500_000, 500_000, "as asked")
         );
     }
 
     #[test]
-    fn a_context_that_overflows_keeps_its_keys_and_a_share_of_its_k_and_v_in_vram() {
+    fn a_mixtures_k_and_v_lie_in_ram_and_its_keys_in_vram() {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
-        // Flash-Next's 262144 cells for one sequence: 2049 pages of 1.67 MB of
-        // K and V and 0.19 MB of keys, on a card with 10 GiB for slots and a
-        // floor of 1 GiB: a thirty-second of the room in K and V.
+        // Flash-Next's pages: 1.67 MB of K and V and 0.19 MB of keys.
         let parts = [(1_671_168, 196_608)];
-        let near = near_pages(&[10 * gib], &[gib], &parts, 2049).unwrap();
-        assert_eq!(near, (10 * gib / NEAR_SHARE / 1_671_168) as u32);
-        let plan = ContextPlan::overflowing(None, 262_144, 2049, near, 1);
-        assert!(plan.overflow && plan.context() == 262_144, "{plan:?}");
-        assert_eq!(plan.in_vram, (near - 1) * CELLS_PER_PAGE);
-        assert!(plan.why().contains("in RAM"), "{}", plan.why());
-        // A context that was asked for, larger than the model's own as a
-        // total of four sequences of 128k cells each, is placed the same way.
-        let asked = 524_288;
-        let pages = pool_pages(asked, 4);
-        let near = near_pages(&[10 * gib], &[gib], &parts, pages).unwrap();
-        let plan = ContextPlan::overflowing(Some(asked), 262_144, pages, near, 4);
-        assert!(plan.asked && plan.overflow && plan.context() == asked, "{plan:?}");
-        assert_eq!(plan.in_vram, (near - 4) * CELLS_PER_PAGE);
-        assert!(plan.why().starts_with("as asked; K and V of the first"), "{}", plan.why());
-        // One that fits in the share of VRAM is all there, as asked.
-        let small = ContextPlan::overflowing(Some(4096), 262_144, 36, 36, 4);
-        assert!(!small.overflow && small.in_vram == 4096, "{small:?}");
-        assert_eq!((small.context(), small.why().as_str()), (4096, "as asked"));
-        // A worker without attention layers takes no K and V.
+        // A card with 10 GiB for slots and a floor of 1 GiB holds the keys of
+        // the model's own context in half of the 9 GiB above the floor, and of
+        // twice as many pages for a context that was named.
+        let own = key_pages(&[10 * gib], &[gib], &parts, KEYS_SHARE);
+        assert_eq!(own, (9 * gib / 2 / 196_608) as u32);
+        assert_eq!(key_pages(&[10 * gib], &[gib], &parts, 1), 2 * own);
+        let plan = ContextPlan::new(None, 262_144, own, 1, true);
+        assert_eq!(plan.context(), 262_144);
+        assert!(plan.why().starts_with("the model's own context; K and V in page-locked RAM"));
+        // A small card: the keys of the model's own context do not fit in half of
+        // what is above the floor, so the context is what does, in whole thousands.
+        let small = key_pages(&[gib], &[600 * mib], &parts, KEYS_SHARE);
+        let plan = ContextPlan::new(None, 262_144, small, 4, true);
+        assert_eq!(plan.context(), pool_tokens(small, 4) / 1024 * 1024);
+        assert!(plan.context() < 262_144 && plan.context() > 100_000, "{plan:?}");
+        assert!(plan.why().contains("--context"), "{}", plan.why());
+        // A context that was asked for, larger than the model's own as a total of
+        // four sequences of 128k cells each, is what was asked.
+        let asked = ContextPlan::new(Some(524_288), 262_144, own, 4, true);
+        assert!(asked.asked && asked.context() == 524_288, "{asked:?}");
+        assert!(asked.why().starts_with("as asked; K and V in page-locked RAM"), "{}", asked.why());
+        // A worker without attention layers holds no keys.
         assert_eq!(
-            near_pages(&[10 * gib, 10 * gib], &[gib, gib], &[parts[0], (0, 0)], 2049),
-            Some(near)
+            key_pages(&[10 * gib, 10 * gib], &[gib, gib], &[parts[0], (0, 0)], KEYS_SHARE),
+            own
         );
-        // Room for all of it in a thirty-second: nothing overflows.
-        let all = ContextPlan::overflowing(
-            None,
-            4096,
-            33,
-            near_pages(&[10 * gib], &[gib], &parts, 33).unwrap(),
-            1,
-        );
-        assert!(!all.overflow && all.context() == 4096 && all.in_vram == 4096, "{all:?}");
-        // The keys of every page do not fit beside the floors.
-        assert_eq!(near_pages(&[gib], &[gib - 100 * mib], &parts, 2049), None);
-        // At least two pages stay in VRAM.
-        assert_eq!(near_pages(&[2 * gib], &[gib], &[(gib, 1)], 2049), Some(2));
+        // No room above the floor: no keys.
+        assert_eq!(key_pages(&[gib], &[2 * gib], &parts, 1), 0);
     }
 
     #[test]

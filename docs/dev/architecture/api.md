@@ -872,11 +872,11 @@ For a mixture of experts (`qwen4exp`) the plan is another one
 (`crates/server/src/load/qwen4exp.rs`): where the layers go (`--split tensor`:
 both devices on every layer, `layer`: a range each, by default the first when
 there are two devices and each can write the other's memory), the context
-(without `--context`, the model's own: the indexer's keys of every page in VRAM,
-the K and V of the first pages up to a share of the room for expert slots, those
-of the pages beyond in page-locked RAM as the sequences grow into them; a
+(without `--context`, the model's own as far as the indexer's keys of every page
+fit in half of the room above the slots' floors, the keys in VRAM and the K and V
+of every page but page 0 in page-locked RAM as the sequences grow into them; a
 context named with `--context`, for all sequences together, is placed the same
-way), and the RAM (`--ram`, whose limit less
+way, or refused when its keys do not fit), and the RAM (`--ram`, whose limit less
 what the engine needs is the tier of experts, and what the tier leaves the
 prompt cache's). Before it listens the server fills the tiers of experts from
 the usage profile kept for the model file (in `--cache`, else the user's cache

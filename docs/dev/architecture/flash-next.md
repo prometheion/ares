@@ -280,17 +280,17 @@ default both cards on every layer when each can write the other's memory), the
 context, and the RAM. The dense parts take 2.9 GiB on the first card and 0.4
 on the second; what the cards have left is slots for experts. The context
 costs slots; without `--context` it is the model's own all the same (the
-owner's rule of 2026-11-22, for both models), 262 144 cells, and what of it
-does not fit in VRAM overflows into RAM (see "K and V beyond VRAM" below): the
-indexer's keys of every page stay in VRAM, the K and V of the first pages up
-to a thirty-second of the room for slots (`plan::near_pages`; what the context
-in VRAM cost before 2026-11-22, 17 408 to 18 432 tokens for two sequences on
-this machine), those of the rest in page-locked RAM as sequences grow into
-them. A context named with `--context` (for all sequences together, so it may
-be larger than the model's own: four sequences of 131 072 cells are
-`--context 524288`; a request still holds at most the model's own) is placed
-the same way (the owner, 2026-11-24). The plan says what was wanted and how
-much of it is in VRAM (`plan::ContextPlan::overflowing`). Options that mean nothing for the
+owner's rule of 2026-11-22, for both models), 262 144 cells. Its K and V lie
+in page-locked RAM as sequences grow into them, all but those of page 0 (see
+"K and V beyond VRAM" below, `plan::NEAR_PAGES`), and the indexer's keys of
+every page in VRAM. A context named with `--context` (for all sequences
+together, so it may be larger than the model's own: four sequences of 131 072
+cells are `--context 524288`; a request still holds at most the model's own)
+is placed the same way (the owner, 2026-11-24), and refused when its keys do
+not fit beside the fewest slots the layers need. Of the model's own context the
+keys may take at most half of the room above those slots (`plan::key_pages`,
+`plan::KEYS_SHARE`): a card of 4 GiB holds the keys of 104 448 of the 35B's
+1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`). Options that mean nothing for the
 model are errors that name them: `--shares`, `--draft-vocab`, more sequences than the eight rows of a
 generating step (`--parallel`), and `--window` without a drafter or beyond
 the eight rows of a step that verifies. `--drafters mtp` with a file that carries no block takes
@@ -305,8 +305,13 @@ only the cells picked from there, where every page of K and V in VRAM is
 expert slots fewer: the model's own context took 3.56 GiB, a fifth of the
 slots, and decode was 11 to 22 % slower for it ("What the second card is
 for"). One mechanism serves both the context beyond VRAM and the VRAM it gave
-the tier: the K and V of a context never take more VRAM than the plan's share,
-so nothing idle in VRAM needs lending.
+the tier. Until 2026-12-06 the K and V of the first pages stayed in VRAM, up to
+a thirty-second of the room for slots; since then (the owner's design: the
+VRAM is the experts') only page 0's do, which the page tables name before a
+driver writes them (`Options::near_pages` is at least 1), and the K and V of
+every other page lie in RAM whatever the context. What that costs a step and
+gives the tier is measured in
+[`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md).
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the
