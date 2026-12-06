@@ -210,10 +210,22 @@ pub fn api_path() -> Option<PathBuf> {
     std::env::var_os("ARES_TEST_API_MODEL").map(PathBuf::from)
 }
 
-/// A model loaded as the server loads it.
+/// A model loaded as the server loads it, unloaded as the server unloads it
+/// when it is dropped: the next test's load finds the devices as this one
+/// found them (a dropped engine gives its memory back later, on its threads,
+/// and a load of a mixture on two cards that came before that was refused for
+/// want of room).
 pub struct ApiModel {
-    pub loaded: Loaded,
+    loaded: Option<Loaded>,
     pub path: PathBuf,
+}
+
+impl Drop for ApiModel {
+    fn drop(&mut self) {
+        if let Some(loaded) = self.loaded.take() {
+            loaded.unload();
+        }
+    }
 }
 
 impl ApiModel {
@@ -253,11 +265,11 @@ impl ApiModel {
             path.display(),
             architecture.as_deref().unwrap_or("?")
         );
-        Self { loaded, path: path.to_owned() }
+        Self { loaded: Some(loaded), path: path.to_owned() }
     }
 
     pub fn engine(&self) -> Arc<dyn Engine> {
-        self.loaded.engine()
+        self.loaded.as_ref().expect("the model is loaded until it is dropped").engine()
     }
 }
 
