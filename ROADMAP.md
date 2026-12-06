@@ -66,6 +66,5 @@ Open: #42, #134, #174, #143, #144, #145, #146, #148, #162.
 
 ## Later
 
-- Inkling 2 Mini (#41), once the current models are at least as fast as the alternatives.
 - K and V reuse after an edit (#43), adapters and LoRA (#44, #45), audio, video and Gemma 4 (#46).
 - The toolchain update (#87).
