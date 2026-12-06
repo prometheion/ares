@@ -63,6 +63,7 @@ repository and are not needed to build, run or test Ares.
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode): the answers against the CPU reference and greedy generation, decisions per second on the 27B |
+| [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main: the dense module, the part in pieces, one timing loop (the 27B's decode and prompt) |
 
 ## Studies
 
