@@ -211,6 +211,53 @@ fn a_mixtures_block_by_default_is_weighed_once_for_each_setup() {
     assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
 }
 
+/// A mixture's file that carries its block, loaded by path, drafts with no block by default:
+/// the block of a mixture drafts by default only where its table says so. Named, it drafts.
+#[test]
+fn a_mixtures_file_with_its_block_drafts_by_default_only_by_name() {
+    let root = scratch("drafters-carried");
+    let model = synthetic();
+    let carried = model.bytes_with_mtp(EXPERTS.unwrap());
+    let by_default = by_path(&root, &carried, None);
+    let gguf = Gguf::open(&by_default.model).unwrap();
+    assert!(Full::mtp(&gguf).is_some() && mixture(&gguf));
+    assert!(
+        plan(&by_default, Mode::Decide, &STOP)
+            .unwrap()
+            .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none())
+    );
+    let named = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
+    let used = plan_of(&named, Mode::Decide);
+    assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
+    // A mixture by its metadata, whatever its architecture's name.
+    let dense = root.join("no-experts.gguf");
+    ares_gguf::GgufBuilder::new().str("general.architecture", "qwen4exp").write(&dense).unwrap();
+    assert!(!mixture(&Gguf::open(&dense).unwrap()));
+}
+
+/// The block is measured before and after the model without it: where the two disagree the
+/// default stands, and the verdict is kept per build and way of measuring.
+#[test]
+fn a_weigh_drops_the_block_only_where_both_measurements_say_so() {
+    let of = |decode: f64, prompt: f64| acceptance::Speed {
+        decode: (0..6).map(|at| (at, decode * (1.0 + 0.01 * at as f64))).collect(),
+        prompt: vec![prompt, prompt * 1.01, prompt * 0.99],
+        short: Vec::new(),
+    };
+    let without = of(30.0, 1000.0);
+    let (fast, slow) = (of(36.0, 1000.0), of(27.0, 1000.0));
+    let verdict = |first, second| weigh_verdict(first, &without, second);
+    assert!(verdict(&fast, &fast).0);
+    let (pays, said) = verdict(&slow, &slow);
+    assert!(!pays && said.starts_with("it does not surely pay in either"), "{said}");
+    for (first, second) in [(&fast, &slow), (&slow, &fast)] {
+        let (pays, said) = verdict(first, second);
+        assert!(pays && said.contains("the default stands"), "{said}");
+    }
+    let said = setup(&LoadOptions::new(""));
+    assert!(said.starts_with(&format!("ares {} weigh {WEIGH} ", env!("CARGO_PKG_VERSION"))));
+}
+
 fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {
     plan(options, mode, &STOP).unwrap().expect("drafters")
 }

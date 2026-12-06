@@ -15,14 +15,17 @@
 //! **Whether the MTP block of a mixture pays at all** (#184, #192). A mixture's block takes VRAM
 //! that the experts' tiers would have, and its windows read experts that may be in no tier: on
 //! some devices the model is faster without it. So where the block drafts by default (no
-//! `--drafters`), the first load with a setup (the devices, `--vram`, `--ram`, the split, the
-//! context, the sequences and the formats of K and V) measures the model's speed with the block
-//! and without it, as a server drafts ([`acceptance::speed`]), and keeps the block only where its
-//! answers are surely faster and neither its prompts nor its short answers surely slower
-//! ([`acceptance::Speed::pays_against`]).
-//! The verdict is kept beside the choice of the block's file, a file per setup
+//! `--drafters`; a mixture by name whose table says so, `Named::mtp_by_default`), the first load
+//! with a setup (the devices, `--vram`, `--ram`, the split, the context, the sequences and the
+//! formats of K and V) measures the model's speed with the block, without it and with it again,
+//! as a server drafts ([`acceptance::speed`]). Each measurement with the block is set against the
+//! one without ([`acceptance::Speed::pays_against`]: answers surely faster, neither prompts nor
+//! short answers surely slower). Where both say it pays it drafts, where neither does it is left
+//! out, and where they disagree the drift of the machine was larger than what the block changes,
+//! and the default stands.
+//! The verdict is kept beside the choice of the block's file, a file per setup and build
 //! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
-//! setup measures once for it. Named, the block is used.
+//! setup, or another build of Ares, measures once for it. Named, the block is used.
 
 use std::fs;
 use std::path::PathBuf;
@@ -127,12 +130,14 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
 /// is no drafter at all is left to the load, which says what it is: it is in the second list.
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
-    // A file that carries its block drafts with it by default, whatever its kind: a mixture's
-    // where its first load measured it faster (`weigh_block`).
+    // A dense model's file that carries its block drafts with it by default; a mixture's block
+    // does by name only, where the table says so, and is weighed then (`weigh_block`).
     let block = Full::mtp(gguf).is_some();
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if options.named.is_some_and(|named| named.mtp_by_default) || block => {
+        None if options.named.is_some_and(|named| named.mtp_by_default)
+            || (block && !mixture(gguf)) =>
+        {
             vec![Drafter::Mtp]
         }
         None => Vec::new(),
@@ -717,12 +722,24 @@ struct Plan {
     weigh: Option<(Files, String)>,
 }
 
-/// What a verdict on a drafter's speed holds for: the devices and what of their memory the load
-/// may take, the split, the context, the sequences and the formats of K and V.
+/// The way [`weigh_block`] measures: a verdict measured another way is measured again.
+const WEIGH: u32 = 2;
+
+/// Whether the model of `gguf` is a mixture of experts, by its metadata: its layers route among
+/// experts (`<architecture>.expert_count`).
+fn mixture(gguf: &Gguf) -> bool {
+    let count = gguf.architecture().and_then(|arch| gguf.u64(&format!("{arch}.expert_count")));
+    count.is_some_and(|count| count > 0)
+}
+
+/// What a verdict on a drafter's speed holds for: the build of Ares and the way it measures
+/// ([`WEIGH`]), the devices and what of their memory the load may take, the split, the context,
+/// the sequences and the formats of K and V.
 fn setup(options: &LoadOptions) -> String {
     format!(
-        "devices {:?} split {:?} shares {:?} ram {:?} vram {} context {:?} parallel {:?} kv {:?} \
-         window {:?} vocabulary {:?}",
+        "ares {} weigh {WEIGH} devices {:?} split {:?} shares {:?} ram {:?} vram {} context {:?} \
+         parallel {:?} kv {:?} window {:?} vocabulary {:?}",
+        env!("CARGO_PKG_VERSION"),
         options.devices,
         options.split,
         options.shares,
@@ -753,7 +770,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     let mut plan =
         Plan { options: options.clone(), settled: others, open: Vec::new(), weigh: None };
     let mut left_out = false;
-    let mixture = gguf.architecture() != Some(ares_model::qwen35::config::ARCHITECTURE);
+    let mixture = mixture(&gguf);
     for wanted in found {
         // The block of a mixture by default: kept or measured for this setup.
         if mixture && wanted.kind == Kind::Mtp && options.drafters.is_none() {
@@ -828,8 +845,10 @@ pub(super) fn load(
 }
 
 /// Measures the model `loaded` with its drafters `settled` (the MTP block of a mixture, by
-/// default) against the model without them, keeps the verdict for `setup` beside the block's
-/// files, and returns the model as it is faster: with the block only where it surely pays.
+/// default), then without them, then with them again, keeps the verdict for `setup` beside the
+/// block's files, and returns the model as it is faster: without the block only where both
+/// measurements with it say it does not surely pay; where they disagree, the default (the block)
+/// stands.
 fn weigh_block(
     loaded: Loaded,
     options: &LoadOptions,
@@ -841,10 +860,11 @@ fn weigh_block(
 ) -> Result<Loaded, LoadError> {
     tracing::info!(
         "drafter mtp: whether the MTP block pays on these devices is measured, at the first load \
-         with them and these options alone: the model answers and reads with it and without it"
+         with them and these options alone: the model answers and reads with it, without it and \
+         with it again (three loads)"
     );
     let begun = Instant::now();
-    let Some(with_block) = acceptance::speed(&loaded, stop)? else { return Ok(loaded) };
+    let Some(first) = acceptance::speed(&loaded, stop)? else { return Ok(loaded) };
     loaded.unload();
     let plain_options = LoadOptions {
         drafters: Some(Vec::new()),
@@ -854,16 +874,17 @@ fn weigh_block(
     };
     let plain = one(&plain_options)?;
     let Some(without) = acceptance::speed(&plain, stop)? else { return Ok(plain) };
-    let (pays, said) = with_block.pays_against(&without);
-    let seconds = begun.elapsed().as_secs_f64();
+    plain.unload();
+    let again = one(&with(options, settled.to_vec()))?;
+    let Some(second) = acceptance::speed(&again, stop)? else { return Ok(again) };
+    let (pays, said) = weigh_verdict(&first, &without, &second);
+    let said = format!("{said}; measured in {:.0} s", begun.elapsed().as_secs_f64());
     if pays {
-        tracing::info!(
-            "drafter mtp: the MTP block pays and drafts ({said}; measured in {seconds:.1} s)"
-        );
+        tracing::info!("drafter mtp: the MTP block drafts ({said})");
     } else {
         tracing::warn!(
             "drafter mtp: the model is loaded without its MTP block, which does not surely pay on \
-             these devices ({said}; measured in {seconds:.1} s)"
+             these devices ({said})"
         );
     }
     if let Err(error) = files.keep_paid(pays, setup, &said) {
@@ -872,11 +893,29 @@ fn weigh_block(
             files.pays_file(setup).display()
         );
     }
-    if !pays {
-        return Ok(plain);
+    if pays {
+        return Ok(again);
     }
-    plain.unload();
-    one(&with(options, settled.to_vec()))
+    again.unload();
+    one(&plain_options)
+}
+
+/// The verdict of [`weigh_block`] on the block measured as `first`, then `second`, around the
+/// model without it, `without`: whether it drafts, with the numbers in words.
+fn weigh_verdict(
+    first: &acceptance::Speed,
+    without: &acceptance::Speed,
+    second: &acceptance::Speed,
+) -> (bool, String) {
+    let (before, said_before) = first.pays_against(without);
+    let (after, said_after) = second.pays_against(without);
+    let (pays, verdict) = match (before, after) {
+        (true, true) => (true, "it pays in both"),
+        (false, false) => (false, "it does not surely pay in either"),
+        // The machine drifted more between the loads than the block changes: the default stands.
+        _ => (true, "the two disagree, so the default stands"),
+    };
+    (pays, format!("{verdict}: first {said_before}; again {said_after}"))
 }
 
 /// Loads a model with each of its drafters as chosen before, or chosen now (`open`), which join

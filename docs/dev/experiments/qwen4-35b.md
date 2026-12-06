@@ -435,3 +435,15 @@ the same eight texts, its drafts counted the same way at the first load (`.choic
 models directory): 1.28 of three for the block as it is, 1.28 for Q4. llama.cpp drafts no better
 with the block than Ares does, so the low rate of the second link is the model's block, not Ares's
 chain. Its rate per position is printed at the trace level only, which this run did not have.
+
+**What became of it (review, the same day).** None of the three setups showed the block on by
+default and never slower: on one card the weigh did not agree with itself, on two cards it left the
+block out for slower prompts, and the small machine has one pair. A step of the mixture is bound by
+the host (12 to 14 ms of a 15 to 17 ms step are enqueueing), so what MTP is worth there shows only
+after that is cut. So `Named::mtp_by_default` stays false for the 35B, and a mixture's file that
+carries its block drafts with it only when asked; the weigh stays for Flash-Next, whose block drafts
+by default. It now measures the block before and after the model without it (A B A, three loads)
+and leaves the block out only where both pairs say so, and its verdict is kept per Ares version and
+way of measuring. Its time per weigh was, with two measured loads: 159 to 194 s on one card, 60 s on
+two cards and 883 s on the small machine; the third measured load adds one load and one
+measurement.

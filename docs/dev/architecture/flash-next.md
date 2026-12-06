@@ -106,8 +106,9 @@ does and never alone (see [Speculation](speculation.md)).
   and when the step that only drafts has ended the host hands the counts to the store
   (`ExpertStore::drafter_picked`): heat of the layer, by which promotions bring its
   experts from RAM into VRAM between steps, and reads into RAM, as guesses, of the picks no
-  tier holds. While a step that only drafts runs nothing of the layer is evicted
-  (`ExpertStore::drafting`): the links read the slots their table names. Before, all of
+  tier holds. While a step that only drafts runs nothing of the layer is evicted and the
+  VRAM tier gives up no piece of memory (`ExpertStore::drafting`, `shrink_vram`): the links
+  read the slots their table names. Before, all of
   its experts were resident in a pool of their own outside the tiers (675 MiB of
   Flash-Next's Q2_0 block, 2.49 GiB with the Q8_0 experts of the model's own `shared-Q8_0`
   file, 432 MiB of the 35B's on one card), and on one RTX 4070 the 35B decoded 7 % and read
@@ -618,8 +619,8 @@ What its files differ in, read since 2026-12-04:
   unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it
   only when asked (`--drafters mtp`), as a file and as a model by name
   (`Named::mtp_by_default` false, and `ares setup` writes `drafters = none`): on one 12 GiB
-  card the block's experts take slots from the model's, and the decode was slower with it
-  ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
+  card the decode was slower with it, and with its experts in the tiers it was faster on two
+  cards in decode only ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on
   Flash-Next, never in VRAM and never whole in RAM: a token's rows come from the drive
