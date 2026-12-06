@@ -137,7 +137,13 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
         };
         Ok(Origin::Official(match kind {
             Kind::Mtp => &named.mtp,
-            Kind::Dflash => &named.dflash,
+            Kind::Dflash => named.dflash.as_ref().ok_or_else(|| {
+                refuse(format!(
+                    "--drafters dflash: there is no DFlash drafter of {} yet; a file of one is \
+                     named by its path",
+                    named.title
+                ))
+            })?,
         }))
     };
     // One of a kind, whichever way it is named, before anything else is said of them.

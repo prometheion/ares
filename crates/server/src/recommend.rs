@@ -31,8 +31,8 @@ use crate::plan::{Backend, LoadOptions, SplitKind};
 const RUNGS: &[(f64, u32)] =
     &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536), (0.0, 32_768), (0.0, 8192)];
 
-/// The most bits a weight of a dense model that is recommended: decoding slows with the bytes, and
-/// more bits than this are hardly better.
+/// The most bits a weight of a model that is recommended: decoding slows with the bytes (of a
+/// mixture, with those of the experts it reads), and more bits than this are hardly better.
 const MOST_BITS: f64 = 6.5;
 
 /// The share of a mixture's experts that VRAM and RAM hold together.
@@ -222,14 +222,19 @@ pub(crate) fn view(
         if machine.backend == Backend::Vulkan {
             return Err(format!("{} does not run on Vulkan yet", named.title));
         }
-        // The official block as it is kept, in Q4 where its file is in Q8_0, with the rows of the
-        // embedding table it keeps beside it.
-        let block = named.mtp.file.bytes / 17 * 9;
+        // The block the quant carries (Qwen4 35B-A3B's), as it is; or the official block as it
+        // is kept, in Q4 where its file is in Q8_0; with the rows of the embedding table it keeps
+        // beside it.
+        let carried = carried_block(named, quant);
+        let block = if carried > 0 { carried } else { named.mtp.file.bytes / 17 * 9 };
         let gguf = hollow(false)?;
         let drafter = if drafts { block + outlook::drafter_rows(&gguf) } else { 0 };
         let found = outlook::experts(&gguf, options, &machine.devices, machine.peers, drafter);
         Ok(match found {
-            Ok(found) => expert_view(quant, &found, options, machine),
+            Ok(found) => View {
+                bits: Some(bits(named, quant)),
+                ..expert_view(quant, &found, options, machine)
+            },
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
             Err(error) => {
                 let why = error.to_string();
@@ -237,6 +242,18 @@ pub(crate) fn view(
             }
         })
     }
+}
+
+/// The bytes of the MTP block a quant of `named` carries as its last layer (`blk.<n>.nextn.*` and
+/// the rest of that layer); 0 for a quant without one.
+fn carried_block(named: &Named, quant: &Quant) -> u64 {
+    let tensors = named.tensors(quant, false);
+    let Some((block, _)) = tensors.iter().find_map(|tensor| tensor.name.split_once(".nextn."))
+    else {
+        return 0;
+    };
+    let prefix = format!("{block}.");
+    tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix)).map(|t| t.bytes()).sum()
 }
 
 /// A quant that does not load, for want of room or (`refused`) at all.
@@ -433,10 +450,15 @@ fn choose_experts(views: &[View], machine: &Machine) -> (Option<usize>, String) 
     let least = if slow { 1.0 } else { HELD };
     let held = |view: &View| view.vram_share.unwrap_or(0.0) + view.ram_share.unwrap_or(0.0);
     // A byte short of everything is everything.
-    let meets = |view: &View| dynamic(view) && view.fits && held(view) >= least - 1e-6;
+    let meets = |view: &View| {
+        dynamic(view)
+            && view.fits
+            && held(view) >= least - 1e-6
+            && view.bits.is_none_or(|bits| bits <= MOST_BITS)
+    };
     if let Some(at) = views.iter().rposition(meets) {
         let why = format!(
-            "{}: the largest of which VRAM and RAM hold {}",
+            "{}: the largest of which VRAM and RAM hold {}, in at most {MOST_BITS} bits a weight",
             views[at].text,
             if slow { "everything, as the drive is slow" } else { "nine tenths" }
         );
@@ -462,6 +484,7 @@ mod tests {
 
     const MODEL: &str = "qwen3.8-27b";
     const MIXTURE: &str = "qwen3.8-flash-next";
+    const QWEN4: &str = "qwen4-35b-a3b";
 
     /// A device with `gib` GiB a plan may take; its multiprocessors, bus and clock.
     fn card(ordinal: u32, gib: f64, sms: u32, bus: u32, mhz: u32, total: u64) -> DeviceFacts {
@@ -534,6 +557,14 @@ mod tests {
         let chosen = view(&mixture, "UD-IQ2_XS");
         assert!(chosen.text.starts_with("experts: VRAM "), "{}", chosen.text);
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
+
+        // Qwen4 35B-A3B: VRAM and RAM hold every quant up to UD-Q8_K_XL; the largest in at
+        // most 6.5 bits a weight.
+        let qwen4 = of(QWEN4, &machine);
+        assert_eq!(qwen4.quant, Some("UD-Q5_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quants.len(), 23);
+        assert!(view(&qwen4, "UD-Q6_K").bits.is_some_and(|bits| bits > MOST_BITS));
+        assert!(view(&qwen4, "UD-IQ2_XXS").text.starts_with("experts: VRAM 100 %, RAM 0 %"));
     }
 
     #[test]

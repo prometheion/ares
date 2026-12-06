@@ -9,20 +9,21 @@ preset file.
 | `general.architecture` | Models | Kind |
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B; Qwen3.5 (the small Qwen3.5 0.8B is used by the tests) | dense, with its MTP block; all of it on the devices |
-| `qwen4exp` | Qwen3.8 Flash-Next | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD |
+| `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"),
 and so is a file that names none. A split model is loaded from any of its parts.
 
 ## Models by name
 
-Two models can be named instead of a file, and Ares fetches them ([options.md](options.md#a-model-by-name)
+Three models can be named instead of a file, and Ares fetches them ([options.md](options.md#a-model-by-name)
 says from where and how). Every quant unsloth publishes can be chosen with `--quant`.
 
 | Name | Files of | Quants | Licence of the model |
 | --- | --- | --- | --- |
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
+| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
 
 Without `--quant` Ares recommends one of the `UD-` quants. It asks the loader's own planner what each
 would come to on the devices (their free VRAM less what other programs keep, or `--vram`) with the
@@ -32,10 +33,12 @@ options given (`--devices`, `--split`, `--context`, `--parallel`, `--kv`, `--ram
   room for 131072 tokens of context (half of the model's own), at least 4 bits and 65536, any bits and
   65536, then 32768, then 8192. With `--context` it has to hold that context, at 4 bits if any does. Nothing above `UD-Q6_K`:
   more bits cost speed in proportion and gain little.
-- **Flash-Next:** the largest quant of whose experts VRAM and RAM hold at least 90 %, since the hot
-  experts are there and the rest is seldom picked; all of them on a drive that turns. RAM counts with
-  three quarters of the machine's, or `--ram` if that is less. If none is held, the smallest, and it
-  says how much stays on the drive.
+- **Flash-Next and Qwen4 35B-A3B:** the largest quant of whose experts VRAM and RAM hold at least
+  90 %, since the hot experts are there and the rest is seldom picked; all of them on a drive that
+  turns. RAM counts with three quarters of the machine's, or `--ram` if that is less. If none is held,
+  the smallest, and it says how much stays on the drive. As for the 27B, nothing above 6.5 bits a
+  weight (the 35B's `UD-Q6_K` and up): VRAM and RAM of two 12 GiB cards and 31 GiB hold even
+  `UD-Q8_K_XL` of the 35B, and its decoding would slow with the bytes.
 
 `UD-IQ1_S` of Flash-Next is not one Ares loads (the gates and ups of its experts are of two types); it is
 refused by name before anything is fetched.
@@ -43,11 +46,13 @@ refused by name before anything is fetched.
 The numbers of the two rules are judgement and not measurements. `ares --self-check` lists what is
 recommended and what each quant would mean on the machine ([self-check.md](self-check.md)). The five
 smallest quants of the 27B and all of Flash-Next carry no MTP block: theirs is fetched beside them
-([Drafters](#drafters)).
+([Drafters](#drafters)). Every quant of the 35B carries its block.
 
 In the models directory a file is kept under its repository's name; `<file>.sha256` beside it marks that
 it was checked. Parts that two quants of Flash-Next share (the n-gram table, 26.8 GiB) are fetched
-once and hard-linked. Delete a quant by deleting its files.
+once and hard-linked, and so are the 35B's (its n-gram table is the second part of every quant: 10.7
+GiB in IQ4_NL for `UD-IQ1_S` to `UD-Q4_K_XL`, 14.3 GiB in Q5_1 for the `UD-Q5_K_*`, 20.3 GiB in Q8_0
+for `UD-Q6_K` and up, BF16 in BF16). Delete a quant by deleting its files.
 
 ## Weight types
 

@@ -226,6 +226,20 @@ impl<'g> Table<'g> {
         self.floats(name, &[len as u64])
     }
 
+    /// The vector `name` of `len` values, stored as a vector or as a matrix of one column
+    /// (`[len, 1]`, as Qwen4-35B-A3B's BF16 file stores the gates of its shared experts).
+    pub(crate) fn vector_or_column(
+        &mut self,
+        name: &str,
+        len: usize,
+    ) -> Result<Vec<f32>, FileError> {
+        let column = [len as u64, 1];
+        match self.gguf.tensor(name) {
+            Some(info) if info.dims.as_slice() == column => self.floats(name, &column),
+            _ => self.vector(name, len),
+        }
+    }
+
     /// The first tensor of the file that no one took and for which `ours`
     /// holds.
     pub(crate) fn unclaimed(&self, ours: impl Fn(&str) -> bool) -> Option<&'g TensorInfo> {

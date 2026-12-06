@@ -295,7 +295,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
             },
         },
-        dflash: Single {
+        dflash: Some(Single {
             source: Source {
                 repository: "incoai/Qwen3.8-27B-DFlash2-GGUF",
                 revision: "144eb06583b4fb0b6e54bc814b16a206a240f4d2",
@@ -305,7 +305,7 @@ pub(super) static MODELS: &[Named] = &[
                 bytes: 2056414816,
                 sha256: "651a1b2930c9825080480f79cf38057e681c9b175d580a357c14f67cf77ccf49",
             },
-        },
+        }),
         family: &[
             Norm {
                 tensor: "output_norm.weight",
@@ -703,7 +703,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
             },
         },
-        dflash: Single {
+        dflash: Some(Single {
             source: Source {
                 repository: "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
                 revision: "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
@@ -713,7 +713,7 @@ pub(super) static MODELS: &[Named] = &[
                 bytes: 652101024,
                 sha256: "541f4d6ee230747a34d4a2c6890e6e08cc8b19c461226dc1829701a544e46e8a",
             },
-        },
+        }),
         family: &[
             Norm {
                 tensor: "output_hc_norm.weight",
@@ -730,6 +730,399 @@ pub(super) static MODELS: &[Named] = &[
         ],
         shape: include_str!("../../data/qwen3.8-flash-next.shape"),
         types: include_str!("../../data/qwen3.8-flash-next.types"),
+    },
+    Named {
+        name: "qwen4-35b-a3b",
+        title: "Qwen4 35B-A3B",
+        architecture: "qwen4exp",
+        licence: Licence {
+            name: "Apache-2.0",
+            link: "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE",
+        },
+        source: Source {
+            repository: "unsloth/Qwen4-35B-A3B-GGUF",
+            revision: "85a51187d937d87d799be9a10fa30732ee31432c",
+        },
+        quants: &[
+            Quant {
+                name: "UD-IQ1_S",
+                files: &[
+                    File {
+                        path: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+                        bytes: 9752076384,
+                        sha256: "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96",
+                    },
+                    File {
+                        path: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ1_M",
+                files: &[
+                    File {
+                        path: "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
+                        bytes: 10825818208,
+                        sha256: "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf",
+                    },
+                    File {
+                        path: "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ2_XXS",
+                files: &[
+                    File {
+                        path: "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                        bytes: 11876524128,
+                        sha256: "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+                    },
+                    File {
+                        path: "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ2_XS",
+                files: &[
+                    File {
+                        path: "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+                        bytes: 12954108000,
+                        sha256: "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569",
+                    },
+                    File {
+                        path: "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ2_S",
+                files: &[
+                    File {
+                        path: "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+                        bytes: 14020075616,
+                        sha256: "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+                    },
+                    File {
+                        path: "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ2_M",
+                files: &[
+                    File {
+                        path: "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+                        bytes: 15092736096,
+                        sha256: "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+                    },
+                    File {
+                        path: "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q2_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+                        bytes: 16161538144,
+                        sha256: "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a",
+                    },
+                    File {
+                        path: "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ3_XXS",
+                files: &[
+                    File {
+                        path: "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+                        bytes: 17214963808,
+                        sha256: "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+                    },
+                    File {
+                        path: "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ3_S",
+                files: &[
+                    File {
+                        path: "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+                        bytes: 18288935008,
+                        sha256: "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+                    },
+                    File {
+                        path: "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q3_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                        bytes: 19360743520,
+                        sha256: "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+                    },
+                    File {
+                        path: "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ4_XS",
+                files: &[
+                    File {
+                        path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                        bytes: 20516282464,
+                        sha256: "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+                    },
+                    File {
+                        path: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-IQ4_NL",
+                files: &[
+                    File {
+                        path: "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+                        bytes: 21581766752,
+                        sha256: "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+                    },
+                    File {
+                        path: "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q4_K_S",
+                files: &[
+                    File {
+                        path: "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+                        bytes: 22655508576,
+                        sha256: "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df",
+                    },
+                    File {
+                        path: "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q4_K_M",
+                files: &[
+                    File {
+                        path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                        bytes: 23664328800,
+                        sha256: "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+                    },
+                    File {
+                        path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q4_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                        bytes: 24719106144,
+                        sha256: "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+                    },
+                    File {
+                        path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                        bytes: 11520258240,
+                        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q5_K_S",
+                files: &[
+                    File {
+                        path: "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf",
+                        bytes: 25898205792,
+                        sha256: "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f",
+                    },
+                    File {
+                        path: "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf",
+                        bytes: 15360344256,
+                        sha256: "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q5_K_M",
+                files: &[
+                    File {
+                        path: "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+                        bytes: 27017822816,
+                        sha256: "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e",
+                    },
+                    File {
+                        path: "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+                        bytes: 15360344256,
+                        sha256: "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q5_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
+                        bytes: 27838636640,
+                        sha256: "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+                    },
+                    File {
+                        path: "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf",
+                        bytes: 15360344256,
+                        sha256: "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q6_K",
+                files: &[
+                    File {
+                        path: "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
+                        bytes: 29186981984,
+                        sha256: "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4",
+                    },
+                    File {
+                        path: "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf",
+                        bytes: 21760487616,
+                        sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q6_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+                        bytes: 30450999392,
+                        sha256: "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+                    },
+                    File {
+                        path: "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+                        bytes: 21760487616,
+                        sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+                    },
+                ],
+            },
+            Quant {
+                name: "Q8_0",
+                files: &[
+                    File {
+                        path: "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                        bytes: 38232743776,
+                        sha256: "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8",
+                    },
+                    File {
+                        path: "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+                        bytes: 21760487616,
+                        sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+                    },
+                ],
+            },
+            Quant {
+                name: "UD-Q8_K_XL",
+                files: &[
+                    File {
+                        path: "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+                        bytes: 40530169952,
+                        sha256: "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+                    },
+                    File {
+                        path: "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+                        bytes: 21760487616,
+                        sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+                    },
+                ],
+            },
+            Quant {
+                name: "BF16",
+                files: &[
+                    File {
+                        path: "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf",
+                        bytes: 36113704416,
+                        sha256: "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1",
+                    },
+                    File {
+                        path: "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf",
+                        bytes: 35736365888,
+                        sha256: "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f",
+                    },
+                    File {
+                        path: "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf",
+                        bytes: 40960917696,
+                        sha256: "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9",
+                    },
+                ],
+            },
+        ],
+        mtp: Single {
+            source: Source {
+                repository: "unsloth/Qwen4-35B-A3B-GGUF",
+                revision: "85a51187d937d87d799be9a10fa30732ee31432c",
+            },
+            file: File {
+                path: "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                bytes: 2006805984,
+                sha256: "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",
+            },
+        },
+        dflash: None,
+        family: &[
+            Norm {
+                tensor: "output_hc_norm.weight",
+                sha256: "0837e40f4625793182f4dd91c55d75322de6ff52c52a0691119c5042926f4c34",
+            },
+            Norm {
+                tensor: "blk.0.hc_attn_norm.weight",
+                sha256: "5df3323c8a2492249037aa2a40b8615b8241b3c78a0d5840e454fe7b0898b1c9",
+            },
+            Norm {
+                tensor: "blk.0.ssm_a",
+                sha256: "094579a070c826b86620235aa13fc130515ba693d2bbe5ab6e191947f2e25457",
+            },
+        ],
+        shape: include_str!("../../data/qwen4-35b-a3b.shape"),
+        types: include_str!("../../data/qwen4-35b-a3b.types"),
     },
 ];
 

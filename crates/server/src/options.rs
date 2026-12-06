@@ -213,9 +213,9 @@ pub const OPTIONS: &[Opt] = &[
         "--model",
         "<PATH or NAME>",
         "The model to load and serve: a GGUF file (any part of a split model), or a model by \
-         name, qwen3.8-27b or qwen3.8-flash-next, which is fetched from Hugging Face (unsloth's \
-         files at the revision this version of Ares names, sha256 checked) if it is not in the \
-         models directory yet. Nothing else is fetched, and nothing is sent",
+         name, qwen3.8-27b, qwen3.8-flash-next or qwen4-35b-a3b, which is fetched from Hugging \
+         Face (unsloth's files at the revision this version of Ares names, sha256 checked) if it \
+         is not in the models directory yet. Nothing else is fetched, and nothing is sent",
     ),
     Opt::model(
         "--quant",
@@ -399,18 +399,18 @@ pub const OPTIONS: &[Opt] = &[
          server does not speculate. The length of a draft and whose it is are chosen for every \
          step from the price of a step and the acceptance measured [default: for a model by \
          name mtp; for a file of the 27B mtp if it has an MTP block; for a file of \
-         Qwen3.8-Flash-Next none]",
+         Qwen3.8-Flash-Next or Qwen4-35B-A3B none]",
     )
     .heading("Drafts and steps."),
     Opt::model(
         "--batch-size",
         "<ROWS>",
         "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size \
-         only for a mixture of experts (Qwen3.8-Flash-Next): its expert slots in VRAM lend \
-         the room for the step's rows for its time, and every expert is read once a step, not \
-         once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter such a \
-         step is read layer by layer, and a request that arrives waits for a piece of it; \
-         otherwise it waits for the step in flight [default: for a mixture of experts 32768 \
+         only for a mixture of experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B): its expert slots in \
+         VRAM lend the room for the step's rows for its time, and every expert is read once a \
+         step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter \
+         such a step is read layer by layer, and a request that arrives waits for a piece of \
+         it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 \
          layer by layer, else 8192, as far as the slots can lend the room; for the 27B \
          --ubatch-size]",
     )
@@ -932,7 +932,8 @@ pub fn other_name(name: &str) -> Option<&'static str> {
         "sm" | "split-mode" => "the split is 'split' (single, tensor or layer)",
         "ts" | "tensor-split" => "the shares of a split are 'shares'",
         "hf" | "hfr" | "hf-repo" | "hff" | "hf-file" | "mu" | "model-url" => {
-            "a model by name is 'model' (qwen3.8-27b, qwen3.8-flash-next), and its quant 'quant'; \
+            "a model by name is 'model' (qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b), and its \
+             quant 'quant'; \
              another file is downloaded by hand and named by its path"
         }
         "ctk" | "ctv" | "cache-type-k" | "cache-type-v" => {

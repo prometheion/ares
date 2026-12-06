@@ -13,7 +13,8 @@ fn every_file() -> Vec<(&'static Named, &'static File)> {
     let files = |model: &'static Named| {
         let quants = model.quants.iter().flat_map(|quant| quant.files);
         quants
-            .chain([&model.mtp.file, &model.dflash.file])
+            .chain([&model.mtp.file])
+            .chain(model.dflash.as_ref().map(|dflash| &dflash.file))
             .map(move |file| (model, file))
             .collect::<Vec<_>>()
     };
@@ -35,7 +36,8 @@ fn every_entry_is_a_pinned_file() {
         assert!(known.is_none_or(|known| known == file.bytes), "{}", file.path);
     }
     for model in table::models() {
-        for source in [&model.source, &model.mtp.source, &model.dflash.source] {
+        let dflash = model.dflash.as_ref().map(|dflash| &dflash.source);
+        for source in [&model.source, &model.mtp.source].into_iter().chain(dflash) {
             assert!(hex(source.revision, 40), "{}", source.revision);
             assert_eq!(source.repository.split('/').count(), 2, "{}", source.repository);
         }
@@ -45,7 +47,7 @@ fn every_entry_is_a_pinned_file() {
         assert!(model.family.iter().all(|norm| hex(norm.sha256, 64)));
         assert_eq!(table::named(&model.name.to_uppercase()), Some(model));
     }
-    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next");
+    assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
 }
 
@@ -74,6 +76,7 @@ fn every_quant_is_whole() {
     }
     assert_eq!(table::models()[0].quants.len(), 26);
     assert_eq!(table::models()[1].quants.len(), 13);
+    assert_eq!(table::models()[2].quants.len(), 23);
 }
 
 #[test]
@@ -104,11 +107,22 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                     let weights = ares_model::qwen35::Weights::load(&gguf, &config).expect(&at);
                     assert!(weights.nextn.is_some() && gguf.tensors().len() == 866, "{at}");
                 }
-                _ => {
+                "qwen3.8-flash-next" => {
                     let config = ares_model::qwen4exp::Config::from_gguf(&gguf).expect(&at);
                     ares_model::qwen4exp::Weights::load(&gguf, &config).expect(&at);
                     assert_eq!((config.n_layer, config.experts.count), (48, 512), "{at}");
                     assert_eq!(gguf.tensors().len(), 1224, "{at}");
+                }
+                _ => {
+                    // Every quant carries the MTP block as layer 40, and the products that read
+                    // one input merged: 912 tensors where the split layout would have 1063.
+                    let config = ares_model::qwen4exp::Config::from_gguf(&gguf).expect(&at);
+                    ares_model::qwen4exp::Weights::load(&gguf, &config).expect(&at);
+                    ares_model::qwen4exp::MtpWeights::load(&gguf, &config).expect(&at);
+                    let shape = (config.n_layer, config.n_nextn, config.experts.count);
+                    assert_eq!(shape, (40, 1, 256), "{at}");
+                    assert_eq!((config.n_embd, config.n_ctx), (2048, 1 << 20), "{at}");
+                    assert_eq!(gguf.tensors().len(), 912, "{at}");
                 }
             }
         }
@@ -133,7 +147,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         source,
         quants: &[],
         mtp: single(),
-        dflash: single(),
+        dflash: Some(single()),
         family: vec![
             Norm { tensor: "output_norm.weight", sha256: sha(b"the last norm") },
             Norm { tensor: "blk.0.attn_norm.weight", sha256: sha(b"the first norm") },
@@ -167,6 +181,7 @@ fn the_real_files_are_of_their_models() {
         ("ARES_TEST_QWEN38_27B", Some("qwen3.8-27b")),
         ("ARES_TEST_QWEN38_27B_IQ2", Some("qwen3.8-27b")),
         ("ARES_TEST_FLASH_NEXT", Some("qwen3.8-flash-next")),
+        ("ARES_TEST_QWEN4_35B", Some("qwen4-35b-a3b")),
         ("ARES_TEST_QWEN35_0_8B", None),
     ] {
         let Some(path) = std::env::var_os(variable) else {

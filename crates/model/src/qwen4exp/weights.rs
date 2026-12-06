@@ -779,7 +779,7 @@ fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Moe<'g>> {
         gate: experts(t, &name("ffn_gate_exps.weight"), n, e.ff, e.count)?,
         up: experts(t, &name("ffn_up_exps.weight"), n, e.ff, e.count)?,
         down: experts(t, &name("ffn_down_exps.weight"), e.ff, n, e.count)?,
-        shared_gate_inp: t.vector(&name("ffn_gate_inp_shexp.weight"), n)?,
+        shared_gate_inp: t.vector_or_column(&name("ffn_gate_inp_shexp.weight"), n)?,
         shared_gate: t.matrix(&name("ffn_gate_shexp.weight"), n, e.shared_ff)?,
         shared_up: t.matrix(&name("ffn_up_shexp.weight"), n, e.shared_ff)?,
         shared_down: t.matrix(&name("ffn_down_shexp.weight"), e.shared_ff, n)?,

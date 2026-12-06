@@ -210,7 +210,7 @@ fn numbers_choose_and_a_wrong_answer_is_asked_again() {
     let mut terminal = Script::new(&lines);
     let path = run(&options(), &mut terminal, &mut steps).unwrap();
     let out = terminal.out;
-    assert_eq!(out.matches("Answer with a number from 1 to 2.").count(), 2, "{out}");
+    assert_eq!(out.matches("Answer with a number from 1 to 3.").count(), 2, "{out}");
     if let Some(at) = refused {
         assert!(out.contains(&format!("Ares does not load {}", views[at].quant)), "{out}");
     }

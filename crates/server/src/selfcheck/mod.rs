@@ -347,7 +347,7 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     let missing = small_step(options, &mut found, reference, models_dir, hub, &mut progress).await;
     correctness(options, &found, missing, &mut progress).await;
 
-    for role in [Role::Small, Role::Dense, Role::FlashNext] {
+    for role in [Role::Small, Role::Dense, Role::FlashNext, Role::Qwen4] {
         let run = benchmark(options, &plan, &found, role, &mut progress).await;
         progress.report.benchmarks.push(run);
     }
@@ -896,6 +896,11 @@ async fn benchmark(
         if let Some(file) = &drafter {
             model.load.drafters = Some(vec![Drafter::File(file.clone())]);
         }
+        // Qwen4 35B-A3B drafts with the block its file carries, which a mixture of experts
+        // takes only when asked.
+        if role == Role::Qwen4 && has_mtp(&candidate.path) {
+            model.load.drafters = Some(vec![Drafter::Mtp]);
+        }
         match serve::serve(model).await {
             Ok(model) => {
                 run.file = Some(candidate.path.display().to_string());
@@ -918,7 +923,8 @@ async fn benchmark(
     };
     run.load_seconds = Some(served.load_seconds);
     run.vram = served.vram.iter().map(|&(ordinal, bytes)| DeviceBytes { ordinal, bytes }).collect();
-    let has_drafter = drafter.is_some() || (role == Role::Dense && has_mtp(&file));
+    let carries = matches!(role, Role::Dense | Role::Qwen4) && has_mtp(&file);
+    let has_drafter = drafter.is_some() || carries;
     let name = role.name();
     progress.report.step = Some(format!("{name}: the scenarios"));
     if let Err(error) = progress.save() {

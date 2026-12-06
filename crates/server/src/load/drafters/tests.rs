@@ -56,14 +56,15 @@ fn world(name: &str) -> World {
         source: SOURCE,
         quants: Box::leak(Box::new([Quant { name: "Q", files }])),
         mtp: single("MTP/mtp.gguf", &block),
-        dflash: single("dflash.gguf", b"no drafter at all"),
+        dflash: Some(single("dflash.gguf", b"no drafter at all")),
         family: &[],
         shape: "",
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
     server.add(&SOURCE, &named.mtp.file, &block);
-    server.add(&SOURCE, &named.dflash.file, b"no drafter at all");
+    let dflash = named.dflash.as_ref().expect("the tiny model has one");
+    server.add(&SOURCE, &dflash.file, b"no drafter at all");
     let root = scratch(&format!("drafters-{name}"));
     let mut options = LoadOptions::new("tiny");
     (options.named, options.models_dir) = (Some(named), Some(root.clone()));

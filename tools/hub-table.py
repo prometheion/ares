@@ -57,6 +57,23 @@ MODELS = [
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
         "family_quant": "UD-IQ2_XS",
     },
+    {
+        "name": "qwen4-35b-a3b",
+        "title": "Qwen4 35B-A3B",
+        "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+        "prefix": "Qwen4-35B-A3B-",
+        "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE"),
+        # Every quant carries the block too (blk.40.*); this is the block alone, in Q8_0.
+        "mtp": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        # No DFlash drafter of the model's makers or of incoai's on Hugging Face yet.
+        "dflash": None,
+        "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
+        "family_quant": "UD-Q4_K_XL",
+        # Every quant has every tensor, the block too; BF16 stores the shared experts' gates as
+        # [2048, 1] where the others and the loader have [2048].
+        "shape_quant": "UD-Q8_K_XL",
+    },
 ]
 
 # The small model the self-check needs.
@@ -168,6 +185,17 @@ def header(url, path, keep):
     return found
 
 
+def trimmed(dims):
+    """The dimensions without trailing ones: [2048, 1] is [2048] (Qwen4-35B-A3B's BF16 file stores
+    the shared expert's gate so, its quants as a vector)."""
+    if dims is None:
+        return None
+    dims = list(dims)
+    while len(dims) > 1 and dims[-1] == 1:
+        dims.pop()
+    return dims
+
+
 def tensor_bytes(dims, kind):
     _, values, size = TYPES[NUMBERS[kind]]
     n = 1
@@ -197,6 +225,9 @@ def meta_line(key, value):
         return f"= {key} float 0x{struct.unpack('<I', struct.pack('<f', value))[0]:08x}"
     if isinstance(value, str):
         return f"= {key} str {value}"
+    if isinstance(value, list) and value and all(isinstance(v, bool) for v in value):
+        # Qwen4-35B-A3B's files say which layers are recurrent (`attention.recurrent_layers`).
+        return f"= {key} bools {','.join(str(v).lower() for v in value)}"
     if isinstance(value, list) and all(isinstance(v, int) for v in value):
         return f"= {key} uints {','.join(str(v) for v in value)}"
     raise SystemExit(f"a metadata key of a kind the shape has no line for: {key} = {value!r}")
@@ -230,8 +261,9 @@ def model(entry, keep, written):
     order = sorted(quants, key=lambda q: sum(listed[p][0] for p in quants[q]))
 
     url = lambda path: f"{BASE}/{repository}/resolve/{revision}/{path}"
-    # The shape is the full model's: BF16, whose file has every tensor.
-    whole = [header(url(path), path, keep) for path in quants["BF16"]]
+    # The shape is the full model's: BF16, whose file has every tensor, unless the entry names a
+    # quant that has every tensor too and the dimensions the others have.
+    whole = [header(url(path), path, keep) for path in quants[entry.get("shape_quant", "BF16")]]
     shape = [(name, dims) for part in whole for name, dims, _, _ in part["tensors"]]
     dims_of = dict(shape)
     architecture = whole[0]["meta"]["general.architecture"]
@@ -254,7 +286,7 @@ def model(entry, keep, written):
             found = header(url(path), path, keep)
             parts_of[quant].append((path, found))
             for name, dims, kind, _ in found["tensors"]:
-                if dims_of.get(name) != dims:
+                if trimmed(dims_of.get(name)) != trimmed(dims):
                     raise SystemExit(f"{path}: {name} is {dims}, not {dims_of.get(name)}")
                 kinds[name] = kind
         lines.append(f"{quant} {runs(kinds.get(name, '-') for name, _ in shape)}")
@@ -274,8 +306,6 @@ def model(entry, keep, written):
     if len(family) != len(entry["family"]):
         raise SystemExit(f"{entry['name']}: not every tensor of the family was found")
 
-    dflash_repository, dflash_revision, dflash = entry["dflash"]
-    dflash_files = files(dflash_repository, dflash_revision)
     licence, link = entry["licence"]
     out = ["    Named {"]
     out.append(f"        name: \"{entry['name']}\",")
@@ -298,11 +328,17 @@ def model(entry, keep, written):
                f"                revision: \"{revision}\",\n            }},")
     out.append("            file: " + rust_file(12, entry["mtp"], *listed[entry["mtp"]]).lstrip()
                + ",\n        },")
-    out.append("        dflash: Single {")
-    out.append(f"            source: Source {{\n                repository: \"{dflash_repository}\""
-               f",\n                revision: \"{dflash_revision}\",\n            }},")
-    out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
-               + ",\n        },")
+    if entry["dflash"] is None:
+        out.append("        dflash: None,")
+    else:
+        dflash_repository, dflash_revision, dflash = entry["dflash"]
+        dflash_files = files(dflash_repository, dflash_revision)
+        out.append("        dflash: Some(Single {")
+        out.append(f"            source: Source {{\n                repository: "
+                   f"\"{dflash_repository}\",\n                revision: \"{dflash_revision}\","
+                   f"\n            }},")
+        out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
+                   + ",\n        }),")
     out.append("        family: &[")
     for name, sha in family:
         out.append(f"            Norm {{\n                tensor: \"{name}\",\n"
