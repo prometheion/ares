@@ -13,7 +13,7 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one code path. They are meant for ordinary machines: one card first, then two, and a machine with 16 GB of RAM and about 4 GB of VRAM.
 
 - **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step, so K and V live in RAM and the VRAM goes to the expert tier.
-- **RAM in a fixed order.** K and V of running sequences come first, then the expert tier, then the prompt cache.
+- **RAM in a fixed order.** K and V of running sequences come first, then the expert tier, then the prompt cache. The default context follows the RAM. A `--context` the RAM cannot hold, or one that leaves too little for the expert tier or the prompt cache, loads with a warning.
 - **Drafting on mixtures, MTP that never costs:**
   - #184 decide at load whether MTP pays on a mixture;
   - #186 the MTP block's second link;
