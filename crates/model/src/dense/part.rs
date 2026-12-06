@@ -28,7 +28,7 @@ use super::choose::{Balance, LayoutReport, Layouts};
 use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
-use crate::qwen35::Config;
+use crate::dense::Shape;
 use crate::qwen35::weights::Weights;
 
 mod dflash;
@@ -436,7 +436,7 @@ impl<B: Gpu> std::fmt::Debug for Part<B> {
 /// The bytes one page (128 cells) takes on a device under `placement`, for K
 /// and V in the formats of `opts`: the converted entries of the attention
 /// blocks the device holds.
-pub fn page_bytes(c: &Config, placement: &Placement, index: usize, opts: &Options) -> u64 {
+pub fn page_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
     placement.devices[index]
         .blocks
         .iter()
@@ -457,7 +457,7 @@ pub fn page_bytes(c: &Config, placement: &Placement, index: usize, opts: &Option
 /// the formats of `opts` have a tile mean: the exact pool of its attention
 /// blocks and of its MTP block.
 pub fn exact_bytes(
-    c: &Config,
+    c: &Shape,
     placement: &Placement,
     index: usize,
     opts: &Options,
@@ -507,7 +507,7 @@ pub fn partial_state_bytes<C: ares_gpu::PlanConfig>(
 /// `multiprocessors` multiprocessors (the estimate before a model is opened; a
 /// part sizes its own by its device's plan).
 pub fn attention_state_bytes(
-    c: &Config,
+    c: &Shape,
     placement: &Placement,
     index: usize,
     opts: &Options,
@@ -534,7 +534,7 @@ pub fn attention_state_bytes(
         .unwrap_or(0)
 }
 
-fn geometry(c: &Config, kv: (CacheFormat, CacheFormat), kv_heads: u32) -> CacheGeometry {
+fn geometry(c: &Shape, kv: (CacheFormat, CacheFormat), kv_heads: u32) -> CacheGeometry {
     let a = &c.attention;
     CacheGeometry {
         k: kv.0,
@@ -551,7 +551,7 @@ impl<B: Gpu> Part<B> {
     /// Builds part `setup.index` of `placement`: uploads its weights and
     /// reserves and allocates its state and scratch.
     pub fn open(
-        c: &Config,
+        c: &Shape,
         weights: &Weights<'_>,
         placement: &Placement,
         opts: &Options,
@@ -567,7 +567,7 @@ impl<B: Gpu> Part<B> {
     /// part of the placement must be opened with the same `balance`, or the
     /// ones that are wait for the others in vain before they decide alone.
     pub fn open_balanced(
-        c: &Config,
+        c: &Shape,
         weights: &Weights<'_>,
         placement: &Placement,
         opts: &Options,

@@ -13,7 +13,7 @@ use super::super::placement::Placement;
 use super::{AttentionAt, Options, RecurrentAt, geometry, mtp, partial_state_bytes};
 use crate::blocks::recurrent::{self};
 use crate::blocks::slots::SlotLayout;
-use crate::qwen35::Config;
+use crate::dense::Shape;
 
 /// The line of the devices' caches buffers of activations start on (CUDA's
 /// `Kernels::ACTIVATION_LINE`, which holds on the other backends' devices too).
@@ -101,7 +101,7 @@ impl Survey {
     /// The survey of the blocks of `w`, with pools of `pages` pages and
     /// `exact_slots` exact entries for `max_slots` sequences.
     pub(super) fn of<B: Gpu>(
-        c: &Config,
+        c: &Shape,
         w: &DeviceWeights<B>,
         opts: &Options,
         pages: u32,
@@ -164,7 +164,7 @@ impl Scratch {
     /// in front when the part stages them (`stage`, their bytes), and room for
     /// the MTP block's activations (`mtp`).
     pub(super) fn lay_out<B: Gpu>(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         survey: &Survey,
         w: &DeviceWeights<B>,

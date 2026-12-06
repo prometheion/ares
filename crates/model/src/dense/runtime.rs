@@ -29,6 +29,7 @@ use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::blocks::slots::{self, Declared};
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
+use crate::dense::Shape;
 use crate::qwen3vl::{Projector, TowerAt};
 use crate::qwen35::{Config, Weights};
 
@@ -52,7 +53,7 @@ pub enum Spread {
 impl Spread {
     /// Where the weights go, without a drafter ([`Placement::with_mtp`] and
     /// [`Placement::with_head_view`] add one).
-    pub fn place(&self, c: &Config, w: &Weights<'_>) -> Result<Placement, PlacementError> {
+    pub fn place(&self, c: &Shape, w: &Weights<'_>) -> Result<Placement, PlacementError> {
         match self {
             Spread::Single => Ok(Placement::single(c)),
             Spread::Tensor(shares) => Placement::tensor(c, shares),
@@ -117,6 +118,7 @@ pub enum OpenError {
 pub struct Qwen35 {
     gguf: Gguf,
     config: Config,
+    shape: Shape,
     placement: Placement,
     options: Options,
     /// The model's name, tokenizer and chat, and the projector images are
@@ -161,28 +163,30 @@ impl Qwen35 {
     ) -> Result<Self, OpenError> {
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
-        let (config, placement, table) = {
+        let (config, shape, placement, table) = {
             let estimate = Estimate::for_options(&gguf, &options)?;
             let table = table_shape(&estimate.weights().token_embd);
-            (estimate.config().clone(), estimate.place(spread, &options)?, table)
+            let placement = estimate.place(spread, &options)?;
+            (estimate.config().clone(), estimate.shape().clone(), placement, table)
         };
         if let Some(file) = &options.dflash {
             file.config
-                .fits(config.n_embd, config.n_layer, config.n_vocab)
+                .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
                 .map_err(|e| PlacementError(e.to_string()))?;
         }
-        let context = context.clamp(1, config.n_ctx as u32);
+        let context = context.clamp(1, shape.n_ctx as u32);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
-        let pinned = if placement.stages_rows(&config) {
+        let pinned = if placement.stages_rows(&shape) {
             table.bytes() + Stage::locked_bytes(&table, options.max_rows)
         } else {
             0
         };
-        let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
+        let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);
         Ok(Self {
             gguf,
             config,
+            shape,
             placement,
             options,
             text,
@@ -223,6 +227,11 @@ impl Qwen35 {
         &self.config
     }
 
+    /// The model's shape, as the pipeline reads it.
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
     /// Where the model's parts are.
     pub fn placement(&self) -> &Placement {
         &self.placement
@@ -250,7 +259,7 @@ impl Qwen35 {
 
     /// The most rows of a sum across the devices that is pushed.
     fn rows_per_sum(&self) -> u32 {
-        (ares_cuda::PUSH_MAX_VALUES / self.config.n_embd as u32).clamp(1, self.options.max_rows)
+        (ares_cuda::PUSH_MAX_VALUES / self.shape.n_embd as u32).clamp(1, self.options.max_rows)
     }
 }
 
@@ -259,7 +268,7 @@ impl Qwen35 {
     /// (`part/resume.rs`), which the prefix cache is told.
     fn declared(&self) -> Vec<Declared> {
         (0..self.placement.n_devices())
-            .map(|d| declared(&self.config, &self.placement, d, &self.options))
+            .map(|d| declared(&self.shape, &self.placement, d, &self.options))
             .collect()
     }
 
@@ -315,7 +324,7 @@ impl Model for Qwen35 {
     }
 
     fn vocab(&self) -> u32 {
-        self.config.n_vocab as u32
+        self.shape.n_vocab as u32
     }
 
     fn ends(&self, token: u32) -> bool {
@@ -358,7 +367,7 @@ impl Model for Qwen35 {
     }
 
     fn links(&self) -> LinkSpec {
-        let d = self.config.n_embd as u32;
+        let d = self.shape.n_embd as u32;
         let o = &self.options;
         // A layer split hands a long step over in groups of `pipeline_rows`
         // rows (`Part::plan_groups`) and any other step whole: a parcel is a
@@ -446,7 +455,7 @@ impl Model for Qwen35 {
         (0..self.placement.n_devices()).fold(
             PageLayout::new(self.placement.n_devices(), cells_per_page),
             |layout, device| {
-                let bytes = page_bytes(&self.config, &self.placement, device, &self.options);
+                let bytes = page_bytes(&self.shape, &self.placement, device, &self.options);
                 layout.per_page(device, "K and V", bytes)
             },
         )
@@ -496,7 +505,7 @@ impl Qwen35 {
         // of the tokens its MTP block reads.
         let plan = &self.placement.devices[index];
         let mtp_here = self.placement.mtp().is_some_and(|d| d.device == index);
-        let table = if (plan.embedding || mtp_here) && self.placement.stages_rows(&self.config) {
+        let table = if (plan.embedding || mtp_here) && self.placement.stages_rows(&self.shape) {
             let mut shared = self.table.lock().unwrap_or_else(|e| e.into_inner());
             if shared.is_none() {
                 let m = &weights.token_embd;
@@ -531,7 +540,7 @@ impl Qwen35 {
             _ => None,
         };
         let part = Part::open_balanced(
-            &self.config,
+            &self.shape,
             &weights,
             &self.placement,
             &self.options,
@@ -573,7 +582,7 @@ impl Qwen35 {
             tower,
             inputs: StepInputs::default(),
             ids,
-            n_vocab: self.config.n_vocab as u32,
+            n_vocab: self.shape.n_vocab as u32,
         }))
     }
 }

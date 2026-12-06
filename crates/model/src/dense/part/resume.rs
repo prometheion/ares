@@ -24,17 +24,12 @@ use crate::blocks::recurrent;
 use crate::blocks::slots::{
     self, CopyCounts, CopyTimes, Declared, GroupDecl, PageGroup, Pages, Places, SlotLayout,
 };
+use crate::dense::Shape;
 use crate::dense::placement::Placement;
-use crate::qwen35::Config;
 
 /// The bytes of one sequence's recurrent state on device `index` of
 /// `placement`.
-pub fn state_slot_bytes(
-    c: &Config,
-    placement: &Placement,
-    index: usize,
-    state: StateFormat,
-) -> u64 {
+pub fn state_slot_bytes(c: &Shape, placement: &Placement, index: usize, state: StateFormat) -> u64 {
     let r = &c.recurrent;
     let mut slot = SlotLayout::new();
     for (layer, slice) in placement.devices[index].blocks.iter().enumerate() {
@@ -56,12 +51,7 @@ pub fn state_slot_bytes(
 
 /// The bytes of one checkpoint on device `index`: its recurrent state, and the
 /// MTP block's carry row where the block is.
-pub fn checkpoint_bytes(
-    c: &Config,
-    placement: &Placement,
-    index: usize,
-    state: StateFormat,
-) -> u64 {
+pub fn checkpoint_bytes(c: &Shape, placement: &Placement, index: usize, state: StateFormat) -> u64 {
     let carry =
         placement.mtp().filter(|draft| draft.device == index).map_or(0, |_| c.n_embd as u64 * 4);
     state_slot_bytes(c, placement, index, state) + carry
@@ -71,12 +61,7 @@ pub fn checkpoint_bytes(
 /// the prefix cache: its checkpoint, the K/V group of its attention blocks
 /// (every K/V entry the device holds of a page) and, where it is, the draft
 /// block's group.
-pub(crate) fn declared(
-    c: &Config,
-    placement: &Placement,
-    index: usize,
-    opts: &Options,
-) -> Declared {
+pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> Declared {
     let attention = placement.devices[index]
         .blocks
         .iter()

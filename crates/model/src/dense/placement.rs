@@ -40,7 +40,7 @@ use std::sync::Arc;
 use ares_runtime::Split;
 
 use crate::blocks::head::HeadView;
-use crate::qwen35::Config;
+use crate::dense::Shape;
 use crate::qwen35::weights::{Matrix, Mixer, Weights};
 
 /// Inner rows of the feed-forward part per unit of a tensor split: the block
@@ -201,10 +201,10 @@ fn block_bytes(w: &Weights<'_>, layer: usize) -> u64 {
 
 impl Placement {
     /// Everything on one device.
-    pub fn single(c: &Config) -> Self {
+    pub fn single(c: &Shape) -> Self {
         let a = &c.attention;
         let r = &c.recurrent;
-        let blocks = (0..c.n_layer)
+        let blocks = (0..c.n_layer())
             .map(|layer| {
                 let heads = if c.is_attention(layer) { a.n_head_kv } else { r.n_k_heads };
                 Some(BlockSlice { heads: 0..heads as u32, ffn: 0..c.n_ff as u32 })
@@ -220,7 +220,7 @@ impl Placement {
     /// A tensor split: device `i` holds about `shares[i]` of every matrix
     /// (the shares are normalised to add up to 1). The first device embeds;
     /// the head is cut by tokens.
-    pub fn tensor(c: &Config, shares: &[f64]) -> Result<Self, PlacementError> {
+    pub fn tensor(c: &Shape, shares: &[f64]) -> Result<Self, PlacementError> {
         Self::tensor_cut(c, shares, None, None)
     }
 
@@ -233,7 +233,7 @@ impl Placement {
     /// device's heads are within one of its share. A share of 0 leaves a
     /// device without attention heads.
     pub fn tensor_with_attention(
-        c: &Config,
+        c: &Shape,
         shares: &[f64],
         attention: &[f64],
     ) -> Result<Self, PlacementError> {
@@ -252,17 +252,17 @@ impl Placement {
     /// of its feed-forward part, each cut at the nearest unit, and
     /// `shares[i]` of the head.
     pub fn tensor_by_half(
-        c: &Config,
+        c: &Shape,
         shares: &[f64],
         halves: &HalfShares,
     ) -> Result<Self, PlacementError> {
         let fits = |per_block: &Vec<Vec<f64>>| {
-            per_block.len() == c.n_layer && per_block.iter().all(|s| s.len() == shares.len())
+            per_block.len() == c.n_layer() && per_block.iter().all(|s| s.len() == shares.len())
         };
         if !fits(&halves.mixer) || !fits(&halves.ffn) {
             return Err(PlacementError(format!(
                 "shares per half block are needed for {} blocks and {} devices",
-                c.n_layer,
+                c.n_layer(),
                 shares.len()
             )));
         }
@@ -270,7 +270,7 @@ impl Placement {
     }
 
     fn tensor_cut(
-        c: &Config,
+        c: &Shape,
         shares: &[f64],
         halves: Option<&HalfShares>,
         attention: Option<&[f64]>,
@@ -307,7 +307,7 @@ impl Placement {
             .map(|i| DevicePlan { blocks: Vec::new(), embedding: i == 0, head: 0..0 })
             .collect();
         let (mut carry_r, mut carry_a, mut carry_f) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-        for layer in 0..c.n_layer {
+        for layer in 0..c.n_layer() {
             // A half with a share of its own is cut at the nearest unit:
             // nothing is carried, because the next half's share is not this
             // one's.
@@ -346,20 +346,20 @@ impl Placement {
     /// A layer split: device `i` holds a range of whole blocks with about
     /// `shares[i]` of the weights' bytes, the head counted for the last
     /// device (the embedding table lies in host memory).
-    pub fn layer(c: &Config, w: &Weights<'_>, shares: &[f64]) -> Result<Self, PlacementError> {
+    pub fn layer(c: &Shape, w: &Weights<'_>, shares: &[f64]) -> Result<Self, PlacementError> {
         let cumulative = check_shares(shares)?;
         let n = shares.len();
         if n == 1 {
             return Ok(Self::single(c));
         }
         let head = matrix_bytes(w.head());
-        let blocks: Vec<u64> = (0..c.n_layer).map(|l| block_bytes(w, l)).collect();
+        let blocks: Vec<u64> = (0..c.n_layer()).map(|l| block_bytes(w, l)).collect();
         let total = (head + blocks.iter().sum::<u64>()) as f64;
         let single = Self::single(c);
         let full = &single.devices[0].blocks;
         let mut devices: Vec<DevicePlan> = (0..n)
             .map(|i| DevicePlan {
-                blocks: vec![None; c.n_layer],
+                blocks: vec![None; c.n_layer()],
                 embedding: i == 0,
                 head: if i + 1 == n { 0..c.n_vocab as u32 } else { 0..0 },
             })
@@ -389,7 +389,7 @@ impl Placement {
     /// each once); without it, it proposes the tokens whose rows of the head
     /// are on its device (all of them unless the head is cut by a tensor
     /// split).
-    pub fn with_mtp(self, c: &Config, vocabulary: Option<&[u32]>) -> Result<Self, PlacementError> {
+    pub fn with_mtp(self, c: &Shape, vocabulary: Option<&[u32]>) -> Result<Self, PlacementError> {
         self.with_head_view(c, vocabulary, true)
     }
 
@@ -398,7 +398,7 @@ impl Placement {
     /// drafter from a file of its own only: see [`Placement::with_mtp`].
     pub fn with_head_view(
         mut self,
-        c: &Config,
+        c: &Shape,
         vocabulary: Option<&[u32]>,
         mtp: bool,
     ) -> Result<Self, PlacementError> {
@@ -441,7 +441,7 @@ impl Placement {
 
     /// Whether the host stages rows of the table for the steps: the device
     /// that embeds keeps the rows of fewer than all tokens.
-    pub fn stages_rows(&self, c: &Config) -> bool {
+    pub fn stages_rows(&self, c: &Shape) -> bool {
         self.kept_rows() < c.n_vocab as u32
     }
 }
@@ -475,16 +475,18 @@ mod tests {
 
     /// The shape of Qwen3.8-27B: 64 blocks, every fourth with attention of 4
     /// KV heads, recurrent blocks of 16 key heads.
-    fn config_27b() -> Config {
-        use crate::qwen35::config::{Attention, Recurrent, Rope};
-        Config {
-            n_layer: 64,
+    fn config_27b() -> Shape {
+        use crate::dense::shape::{Attention, LayerKind, Recurrent, Rope};
+        let kind = |layer: usize| {
+            if (layer + 1).is_multiple_of(4) { LayerKind::Attention } else { LayerKind::Recurrent }
+        };
+        Shape {
+            layers: (0..64).map(kind).collect(),
             n_embd: 5120,
             n_ff: 17408,
             n_vocab: 248_320,
             n_ctx: 262_144,
             rms_eps: 1e-6,
-            full_attention_interval: 4,
             n_nextn: 1,
             attention: Attention {
                 n_head: 24,
@@ -504,7 +506,7 @@ mod tests {
 
     /// Per device: the KV heads of all attention blocks, the key heads of all
     /// recurrent blocks, the inner rows of all feed-forward parts.
-    fn held(c: &Config, p: &Placement) -> Vec<(u32, u32, u32)> {
+    fn held(c: &Shape, p: &Placement) -> Vec<(u32, u32, u32)> {
         p.devices
             .iter()
             .map(|d| {
@@ -559,7 +561,7 @@ mod tests {
             let got = held(&c, &p)[0].0;
             assert!((f64::from(got) - want).abs() <= 1.0, "{share}: {got} heads, {want} wanted");
             // Every block is cut at whole heads and covers all of them.
-            for layer in (0..c.n_layer).filter(|l| c.is_attention(*l)) {
+            for layer in (0..c.n_layer()).filter(|l| c.is_attention(*l)) {
                 let (a, b) = (
                     p.devices[0].blocks[layer].clone().unwrap().heads,
                     p.devices[1].blocks[layer].clone().unwrap().heads,

@@ -71,7 +71,7 @@ impl Rig {
             Ledger::new(format!("CUDA{}", device.ordinal()), device.mem_info().unwrap().free);
         let ram = PinnedRam::new(1 << 30);
         let part = Part::open(
-            c,
+            &c.shape(),
             w,
             placement,
             &options,
@@ -89,7 +89,7 @@ impl Rig {
             },
         )
         .unwrap();
-        let pool = u64::from(pages) * page_bytes(c, placement, 0, &options);
+        let pool = u64::from(pages) * page_bytes(&c.shape(), placement, 0, &options);
         Self {
             stream: Stream::new(device, 0).unwrap(),
             part,
@@ -276,9 +276,9 @@ fn setup() -> Option<Setup> {
 
 /// Only the MTP block, the embedding rows it keeps and the head on the device.
 fn placement(c: &Config) -> Placement {
-    let mut placement = Placement::single(c);
+    let mut placement = Placement::single(&c.shape());
     placement.devices[0].blocks = vec![None; c.n_layer];
-    placement.with_mtp(c, None).unwrap()
+    placement.with_mtp(&c.shape(), None).unwrap()
 }
 
 #[test]

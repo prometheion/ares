@@ -145,9 +145,8 @@ operations.
   vocabulary, the context, the norm's epsilon, the rotary parameters, and per layer its
   kind: a recurrent layer (the delta rule's shape), an attention layer (heads, K/V heads,
   head size), or neither; its feed-forward width; the MTP layers. The placement, the
-  estimate, the page bytes, the checkpoint bytes and the scratch read only this. Today they
-  read `qwen35::Config` (`n_embd`, `n_layer`, `n_vocab`, `n_ff`, `n_ctx`, `rms_eps`,
-  `attention`, `recurrent`, `is_attention`, `n_nextn`), which is a shape already.
+  estimate, the page bytes, the checkpoint bytes and the scratch read only this (since step
+  4). The feed-forward width is one for all layers today, as in every dense file Ares reads.
 - **The tensors of a layer by role** (`dense::LayerTensors`: the norms, the mixer's
   products, the FFN's products, the head, the MTP layer). How a role is cut under a tensor
   split (rows by heads, columns, whole) is the pipeline's, from the role's kind.
@@ -206,13 +205,16 @@ green; a step that moves code changes no arithmetic and no order of launches.
    (`part/scratch.rs`), the products (`part/products.rs`) and the layer graph of `qwen35`
    (`part/graph.rs`: `enqueue_block`, `recurrent`, `attend`, `ffn` and the tensor split's
    halves) go to files of their own. The graph's file is what step 6 turns into the builder.
-4. **The shape table.** `dense::Shape` is built from `qwen35::Config`; placement, plan, page
-   and checkpoint bytes, the scratch and the part read it. `qwen35::Config` leaves the
-   pipeline's files. Tests: the placement and plan unit tests compare the old and the new
-   numbers; the 27B's plan at the owner's settings (`plan.rs`'s test) is bit for bit.
-   The server's dense load (`server/src/load/qwen35.rs`, which `speed35` changes now) reads
-   `qwen35::Config` and `Estimate::config` throughout, so this step comes after `speed35`
-   merges, or keeps `Estimate::config` as it is and changes only the pipeline's own files.
+4. **The shape table** (done): `dense::Shape` (`dense/shape.rs`: the layers' kinds, the
+   widths, the attention's and the recurrent block's shapes, the MTP layers) is filled by
+   `qwen35::Config::shape`; placement, plan, page and checkpoint bytes, the scratch, the
+   part, MTP, DFlash and the harness read it. `qwen35::Config` stays only where the
+   architecture's own code is called (`Weights::load`, `with_mtp_file`) and in
+   `Estimate::config` and `Qwen35::config`, which the server reads; the server is not
+   touched. `Attention`, `Recurrent` and `Rope` are the pipeline's types now, and
+   `qwen35::config` names them. Tests: every formula is the same code reading the same
+   values; a host test checks that the shape says what the configuration says for the 27B,
+   and the placement and plan tests run on the shape.
 5. **The layer tensors by role.** `dense::LayerTensors` replaces `qwen35::Weights` in
    `load.rs`; `qwen35` fills it. The arena's layout stays byte for byte (a test compares the
    layouts of the 0.8B before and after).

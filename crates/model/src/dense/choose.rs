@@ -217,7 +217,7 @@ pub(crate) enum Prep {
 }
 
 /// The type, rows and columns of a matrix.
-pub(crate) type Shape = (GgmlType, u32, u32);
+pub(crate) type MatrixShape = (GgmlType, u32, u32);
 
 /// One probed shape and what was measured for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,7 +435,7 @@ struct Timed {
 /// The matrices that read one input, as the loader asked for their layouts.
 #[derive(Clone, Debug)]
 struct Group {
-    shapes: Vec<Shape>,
+    shapes: Vec<MatrixShape>,
     usage: Usage,
     prep: Prep,
     /// The half block of the model the group belongs to, under a tensor
@@ -480,7 +480,7 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
     /// measured with the groups'.
     loose_types: Vec<GgmlType>,
     measured_types: Vec<GgmlType>,
-    timed: HashMap<(Shape, [u32; 2]), Timed>,
+    timed: HashMap<(MatrixShape, [u32; 2]), Timed>,
     /// Milliseconds of preparing rows of a width in each form
     /// (`[int8, f16]`), by how, width and rows.
     preps: HashMap<(Prep, u32, u32), [f32; 2]>,
@@ -547,7 +547,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
     /// tensor split meet after every half.
     pub fn group(
         &mut self,
-        shapes: &[Shape],
+        shapes: &[MatrixShape],
         usage: Usage,
         prep: Prep,
         half: Option<u32>,
@@ -566,14 +566,14 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         }
     }
 
-    fn eligible(&self, shape: Shape) -> bool {
+    fn eligible(&self, shape: MatrixShape) -> bool {
         let (ty, n_out, n_in) = shape;
         n_out > 0 && self.kernels.layout_for(ty, n_in) == WeightLayout::Device
     }
 
     /// Every group with its matrices in `layout` where they can have it.
     fn all(&self, layout: WeightLayout) -> Vec<Vec<WeightLayout>> {
-        let of = |s: &Shape| if self.eligible(*s) { layout } else { WeightLayout::File };
+        let of = |s: &MatrixShape| if self.eligible(*s) { layout } else { WeightLayout::File };
         self.groups.iter().map(|g| g.shapes.iter().map(of).collect()).collect()
     }
 
@@ -842,7 +842,12 @@ impl<'a, B: Gpu> Chooser<'a, B> {
     }
 
     /// The probe of a shape at `rows`: measured once.
-    fn timed(&mut self, shape: Shape, rows: [u32; 2], room: u64) -> Result<Timed, ModelError> {
+    fn timed(
+        &mut self,
+        shape: MatrixShape,
+        rows: [u32; 2],
+        room: u64,
+    ) -> Result<Timed, ModelError> {
         if let Some(t) = self.timed.get(&(shape, rows)) {
             return Ok(*t);
         }

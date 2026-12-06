@@ -22,6 +22,7 @@ use ares_runtime::Split;
 use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
 use super::placement::{Placement, PlacementError, block_parts, matrix_bytes};
 use super::runtime::Spread;
+use crate::dense::Shape;
 use crate::qwen35::{Config, Result, Weights};
 
 /// What the parts of a model take on one device, by estimate.
@@ -60,10 +61,11 @@ pub struct Whole {
     pub per_device: u64,
 }
 
-/// A model file read for the plan: its configuration and its table of
-/// tensors (no weight is read).
+/// A model file read for the plan: its configuration, the shape the
+/// pipeline reads, and its table of tensors (no weight is read).
 pub struct Estimate<'a> {
     config: Config,
+    shape: Shape,
     weights: Weights<'a>,
 }
 
@@ -78,7 +80,7 @@ impl<'a> Estimate<'a> {
     pub fn new(gguf: &'a Gguf) -> Result<Self> {
         let config = Config::from_gguf(gguf)?;
         let weights = Weights::load(gguf, &config)?;
-        Ok(Self { config, weights })
+        Ok(Self { shape: config.shape(), config, weights })
     }
 
     /// The same with the MTP block of `file` (architecture
@@ -103,6 +105,11 @@ impl<'a> Estimate<'a> {
         &self.config
     }
 
+    /// The model's shape, as the pipeline reads it.
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
     /// The weights' tensor table.
     pub(super) fn weights(&self) -> &Weights<'a> {
         &self.weights
@@ -120,7 +127,7 @@ impl<'a> Estimate<'a> {
         spread: &Spread,
         options: &Options,
     ) -> std::result::Result<Placement, PlacementError> {
-        let c = &self.config;
+        let c = &self.shape;
         let placement = spread.place(c, &self.weights)?;
         let drafts = options.window_rows > 1;
         let mtp = (c.n_nextn == 1 || options.mtp_file.is_some()) && options.mtp;
@@ -153,7 +160,7 @@ impl<'a> Estimate<'a> {
         parallel: u32,
         multiprocessors: &[u32],
     ) -> Vec<Footprint> {
-        let (c, w) = (&self.config, &self.weights);
+        let (c, w) = (&self.shape, &self.weights);
         let r = &c.recurrent;
         let a = &c.attention;
         let (d, f) = (c.n_embd as u64, c.n_ff as u64);
@@ -285,7 +292,7 @@ impl<'a> Estimate<'a> {
         // One device with everything gives the totals. A split divides
         // weights, recurrent state and K/V by the shares, near enough, and
         // repeats the scratch of a step on every device.
-        let single = Placement::single(&self.config);
+        let single = Placement::single(&self.shape);
         let all = self.footprint(&single, options, parallel, &[multiprocessors])[0];
         let margin = all.weights / 64;
         Whole {
@@ -334,7 +341,7 @@ impl<'a> Estimate<'a> {
         /// of the partial states grows with the most heads a block of the
         /// device has.
         const ROUNDS: usize = 8;
-        let c = &self.config;
+        let c = &self.shape;
         let n = free.len();
         let footprint_of = |attention: Vec<f64>| {
             let spread = Spread::TensorWithAttention(shares.to_vec(), attention);
@@ -361,7 +368,7 @@ impl<'a> Estimate<'a> {
         // A device that is over gives up what it is over by, and at least a
         // head: the heads of a block are whole, so less may move none.
         let all_heads =
-            (0..c.n_layer).filter(|layer| c.is_attention(*layer)).count() * c.attention.n_head_kv;
+            (0..c.n_layer()).filter(|layer| c.is_attention(*layer)).count() * c.attention.n_head_kv;
         let head = 1.0 / all_heads.max(1) as f64;
         let mut most: Vec<f64> =
             room_for_pages.iter().map(|r| (*r as f64 / per_share).min(1.0)).collect();
@@ -545,7 +552,7 @@ mod tests {
             assert_eq!(all_fit, fits, "{kv:?}: {pages} pages asked");
             if fits {
                 plans_fit_their_states(
-                    estimate.config(),
+                    estimate.shape(),
                     &placement,
                     &options,
                     parallel,
@@ -563,7 +570,7 @@ mod tests {
     /// reserved, 2026-11-23), a full step past the first tiles, and two sequences that
     /// read a common prefix.
     fn plans_fit_their_states(
-        c: &Config,
+        c: &Shape,
         placement: &Placement,
         options: &Options,
         parallel: u32,
@@ -589,7 +596,7 @@ mod tests {
                 parallel,
                 multiprocessors[index],
             );
-            let mut heads: Vec<u32> = (0..c.n_layer)
+            let mut heads: Vec<u32> = (0..c.n_layer())
                 .filter(|layer| c.is_attention(*layer))
                 .filter_map(|layer| plan.blocks[layer].as_ref())
                 .map(|slice| slice.heads.len() as u32)

@@ -461,7 +461,7 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
     reference.forward(&mut state, &ids[..history], LogitRows::None).unwrap();
     for (name, layouts, precision) in policies {
         let mut harness =
-            Harness::open(device, &c, &w, &options(layouts, precision), 1, 512).unwrap();
+            Harness::open(device, &c.shape(), &w, &options(layouts, precision), 1, 512).unwrap();
         let report = harness.part().layouts().clone();
         eprintln!(
             "RES layouts {name}: {} matrices in the file's layout, {} in the device layout, {} \
@@ -544,7 +544,8 @@ fn the_0_8b_in_either_layout_matches_the_reference() {
         let last = window.logits_of(n - 1).unwrap().to_vec();
         for (p, (name, layouts, precision)) in policies.into_iter().enumerate() {
             let mut harness =
-                Harness::open(device, &c, &w, &options(layouts, precision), 1, 512).unwrap();
+                Harness::open(device, &c.shape(), &w, &options(layouts, precision), 1, 512)
+                    .unwrap();
             let (mut picks, mut got_last) = (Vec::new(), Vec::new());
             for (chunk, tokens) in ids.chunks(16).enumerate() {
                 let rows: Vec<u32> = (0..tokens.len() as u32).collect();
