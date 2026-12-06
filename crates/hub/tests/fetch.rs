@@ -607,19 +607,32 @@ fn five_failures_without_a_byte_end_it_and_a_byte_sets_the_count_back() {
     assert_eq!(server.requests().len(), 9);
 }
 
+/// The client gives up on a request after its `answer` time (half a second in the tests' pace), and
+/// tries again. The server hangs for far longer than that, so a fetch that ends is one that did not
+/// wait for the hang's end; no time against the hang is measured, for a loaded machine only makes
+/// the fetch slower. The fetch runs in a thread, so that a client without the timeout fails the test
+/// after the generous wait below and does not wait for the hang for as long as it lasts.
 #[test]
 fn a_server_that_hangs_is_given_up_on() {
+    const HANGS: Duration = Duration::from_secs(600);
     let server = Server::start();
     let dir = Dir::new(scratch("hang"));
     let (file, data) = file("model.gguf", 900, 15);
     server.add(&SOURCE, &file, &data);
-    server.then([Act::Hang(Duration::from_secs(3)), Act::Serve]);
-    let begun = Instant::now();
-    assert_eq!(
-        get(&server, &dir, &[copy(&file)]).unwrap(),
-        ["begins at 0", "waits", "done with 900"]
-    );
-    assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+    server.then([Act::Hang(HANGS), Act::Serve]);
+    assert!(pace().answer < Duration::from_secs(1), "the hang is meant to be far longer");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (at, files) = (server.clone(), [copy(&file)]);
+    std::thread::spawn(move || {
+        let _ = sender.send(get(&at, &dir, &files));
+    });
+    let said = receiver
+        .recv_timeout(HANGS / 2)
+        .expect("the client waited for the server that hangs instead of giving up on its request")
+        .unwrap();
+    assert_eq!(said, ["begins at 0", "waits", "done with 900"]);
+    // The request that hung, and the second try for the same range.
+    assert_eq!(server.ranges(), ["bytes=0-899", "bytes=0-899"]);
 }
 
 #[test]
