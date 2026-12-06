@@ -73,7 +73,7 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 A slow drive should not be the user's problem: Strata's speed with much less RAM. This is measured in bytes read a token.
 - #16 one read per expert, and the other SSD levers.
 - #212 experts sharded over several SSDs by each drive's measured speed (after #16; a RAID0 works until then).
-- #211 one placement by marginal value: how much of VRAM, RAM and the SSD each layer gives the expert cache and K and V, measured at load and while running (takes in the near pages, #200 and #210's tiers).
+- #211 one placement by marginal value: how much of VRAM, RAM and the SSD each layer gives the expert cache and K and V, measured at load and while running (takes in the near pages, the prompt cache's rank, and #210's tiers).
 - #210 K and V streamed from the SSD beyond RAM (the indexer's picks measured for locality first), and the drive's writes cut to the least: one store shared with the prompt cache, written late and once.
 - #208 the misses computed on an integrated GPU beside the CPU, by a measurement at load (after #207 and the Vulkan expert shaders).
 - #93 read-ahead within the drive's budget.
