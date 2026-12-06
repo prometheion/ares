@@ -597,14 +597,9 @@ The fork is archived since 2026-11-25: comparisons use a build from a clone unde
       VRAM, quality.
 
 ## Questions to the owner
-- The far pages a finished request leaves (`fix/flash-crashes`, 2026-11-25): the prompt cache's
-  floor now keeps as many as one request can hold beyond VRAM from the tier of experts, so that
-  the same long prompt sent again comes from the cache (asked by the coordinator after the
-  report of 2026-11-25; the decision of 2026-11-22 above had them give way before the tier).
-  They still give way to running sequences' K and V first. Open: whether the machine's memory
-  pressure (another program growing) should take them before the tier too; today it does not
-  (they are in the floor). Files: `crates/runtime/src/ram.rs` (`Books::cache_floor`,
-  `keep_context_cached`), `crates/runtime/src/cache/moves.rs` (`trim`).
+- The far pages a finished request leaves: decided 2026-12-06 (#200), they rank below the tier
+  of experts as all of the prompt cache does, and the machine's memory pressure takes them with
+  the rest of the cache (`crates/runtime/src/ram.rs`, `Books::cache_floor`).
 
 ## Features
 Pieces of real work, days each, in the order of work where the owner placed them.

@@ -248,14 +248,16 @@ pub(super) fn load(
             "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
              grow into it (booked in --ram above the tier of experts, which gives the memory up; \
              in VRAM only page 0, which the page tables name before a sequence writes them), the \
-             indexer's keys all in VRAM; of the K and V in RAM that only the prompt cache holds, \
-             up to {} (one request's of {longest} tokens) stay above the tier of experts, so that \
-             the next turn of a conversation finds them",
+             indexer's keys all in VRAM; the K and V in RAM that only the prompt cache holds \
+             rank below the tier of experts and give it their memory when it wants more ({} for \
+             a request of {longest} tokens): a conversation's next turn then reads its history \
+             again{}",
             context.tokens,
             Bytes(
                 u64::from(longest.div_ceil(plan::CELLS_PER_PAGE).saturating_sub(near))
                     * context.far_page
             ),
+            if options.cache.is_some() { ", or brings it back from the drive" } else { "" },
         ),
         None => tracing::info!(
             "context: {} tokens of sequence state, all of it in VRAM",

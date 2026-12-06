@@ -910,29 +910,27 @@ fn far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive(
 }
 
 #[test]
-fn the_floor_keeps_the_far_pages_of_one_request_until_running_sequences_need_them() {
-    // As above, but one request holds at most six far pages: the floor keeps that many
-    // of them on the devices (the tier of experts does not take them, so a conversation's
-    // next turn finds them), the others leave at the next trim. A running sequence's K and
-    // V outrank them: when the cache gives way, they leave too, with the pages in RAM.
-    let mut f = Following::with("keep", true, STATE + RESERVE * PAGE);
+fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
+    // The owner's order (#200): the prompt cache gives way first, its far K and V too. A
+    // tier of experts that wants all the limit leaves (the 35B at `--ram 8G`) leaves the
+    // cache its floor of one place and no far page: they leave the devices at the next trim.
+    // From 2026-11-25 the floor kept the far pages of one request from the tier, with every
+    // page but page 0 in RAM a whole conversation's.
+    let mut f = Following::with("keep", true, STATE + RESERVE * PAGE + 64 * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    f.cache.far_keep = 6 * PAGE;
-    f.ram.keep_context_cached(6 * PAGE);
     let mut devices = Devices::default();
     for i in 0..12 {
         f.text(i);
     }
     f.trimmed(&mut devices);
-    // The floor's place, which no checkpoint uses here, keeps a few more.
+    assert!(f.ram.context_cached() > 0, "the cache keeps what its allowance holds");
+    // The tier wants all the room there is.
+    f.ram.want_experts(f.ram.limit(), 0);
+    f.trimmed(&mut devices);
+    // The floor's place, which no checkpoint uses here, keeps a few.
     let kept = f.ram.context_cached();
-    assert!((6 * PAGE..36 * PAGE).contains(&kept), "the far pages of one request stay: {kept}");
+    assert!(kept <= STATE, "the tier takes their room: {kept}");
     assert!(f.cache.held() <= f.cache.allowance());
-    let (_, gone) = f.cache.give_way(&mut f.pool, &mut devices);
-    assert!(gone);
-    assert_eq!(f.ram.context_cached(), 0, "they made room for running sequences");
-    assert_eq!(f.cache.ram_counters().pages, 0, "and so did the pages in RAM");
-    assert_eq!(f.written().pages_written, 0, "nothing waited for the drive");
 }
 
 #[test]
@@ -995,19 +993,18 @@ fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowa
 }
 
 #[test]
-fn far_pages_beyond_the_floor_leave_the_floor_its_place() {
-    // The floor keeps the far pages of one request (six here) and one place. A seventh far
-    // page, which the allowance does not count, was counted against that place (#98,
-    // 2026-11-28): while the cache held less than its allowance nothing made the far page go,
-    // the budget held no checkpoint at all, and a run that came back from the drive for a
-    // request that waited found no place for its checkpoint, again and again.
+fn far_pages_leave_the_floor_its_place() {
+    // The floor keeps one place. Far pages that only the index holds, which the floor does
+    // not keep (#200), were counted against that place (#98, 2026-11-28): while the cache
+    // held less than its allowance nothing made them go, the budget held no checkpoint at
+    // all, and a run that came back from the drive for a request that waited found no place
+    // for its checkpoint, again and again.
     let mut f = Following::with("beyond", true, STATE + RESERVE * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    f.cache.far_keep = 6 * PAGE;
-    f.ram.keep_context_cached(6 * PAGE);
     f.machine.has(0);
-    f.cache.far_held = 7 * PAGE;
-    f.ram.set_context_cached(7 * PAGE);
+    const { assert!(3 * PAGE < STATE) };
+    f.cache.far_held = 3 * PAGE;
+    f.ram.set_context_cached(3 * PAGE);
     assert!(f.cache.held() + STATE > f.cache.allowance(), "the place needs the far page's room");
     assert!(f.cache.held() < f.cache.allowance(), "so the cache's trim does not make it go");
     let hashes = f.hashes.clone();

@@ -359,11 +359,13 @@ gives the tier is measured in
   step and answered no command for half a minute while the next request
   waited (seen in the merge check of 2026-11-23; `cache/tests.rs`
   `far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive`).
-  One request's worth of them is the prompt cache's floor all the same
-  (`Books::far_keep`), which the tier of experts does not take, so that the
-  next turn of a conversation finds its pages; with page 0 alone near that is
-  all of a request's K and V (1.33 GiB after 128k tokens of the 35B), and the
-  load says how much it may be (the `context:` line). The flow
+  None of them is the prompt cache's floor: they rank below the tier of
+  experts as all of the prompt cache does (the owner's order, #200). From
+  2026-11-25 to 2026-12-06 one request's worth of them was (`Books::far_keep`),
+  so that the next turn of a conversation found its pages; with page 0 alone
+  near that was all of a request's K and V (1.33 GiB after 128k tokens of the
+  35B, up to 10.4 GiB at its own context). What a next turn costs now is in
+  [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md). The flow
   keeps the books of which pages the tables name (and which a transfer
   brings in), and the conductor locks the pieces the step reaches before it
   hands the step over (`Model::before_step`, `Flow::before_step`,

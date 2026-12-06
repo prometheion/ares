@@ -360,13 +360,12 @@ impl Cache {
         }
         self.settle_leaving(pool, exec);
         self.settle();
-        // Far pages that only the index holds are the prompt cache's lowest:
-        // those beyond what its floor keeps leave the devices first, and their
-        // memory goes back to the system once the pages of a piece are all free.
-        // The ones the floor keeps go only to running sequences ([`Cache::give_way`]).
+        // Far pages that only the index holds are the prompt cache's lowest: they
+        // leave the devices first, and their memory goes back to the system once
+        // the pages of a piece are all free. The floor keeps none of them (#200).
         self.count_far(pool);
         let target = self.allowance();
-        while self.held() > target && self.far_held > self.far_keep && self.evict_far(pool) {}
+        while self.held() > target && self.far_held > 0 && self.evict_far(pool) {}
         self.settle_leaving(pool, exec);
         let mut dropped = 0;
         while self.held() > target && self.give_up_free(&mut dropped) {}
