@@ -822,8 +822,7 @@ DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB). Notes: `/var/tmp/ares
 ### Cleanup, what phases 1 and 2 left (the owner, 2026-11-23: the code must be clean although agents wrote it)
 The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what was done:
 [`dev/history.md`](dev/history.md), 2026-11-24.
-- [ ] CUDA (moved to phase 2, not done): one `time_best` for the five timing loops at load (they
-      decide measured choices, so a merge is a change of measurements); the names
+- [ ] CUDA (moved to phase 2, not done): the names
       (`Eng*`/`EngMm*`/`Er*`/`AresCodes*` decoders, `q4` for qwen4exp beside the Q4 types, tile
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).

@@ -995,15 +995,11 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             }
             Ok(())
         };
-        let mut best = [f32::INFINITY; 2];
-        for round in 0..=ROUNDS {
-            for (i, as_f16) in [false, true].into_iter().enumerate() {
-                let ms = probe.run(BURST_FEW, |probe| launch(&probe.stream, as_f16))?;
-                if round > 0 {
-                    best[i] = best[i].min(ms);
-                }
-            }
-        }
+        // Int8, then f16, in every round; the first warms up.
+        let best = ares_core::timing::fastest(2, 1, ROUNDS, |i| {
+            probe.run(BURST_FEW, |probe| launch(&probe.stream, i == 1))
+        })?;
+        let best = [best[0], best[1]];
         self.preps.insert((prep, n_in, n), best);
         if prep == Prep::Launch {
             self.report.preparations.push((n_in, n, best));
@@ -1153,32 +1149,26 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             // in turn measured the file's layout 2 to 4 microseconds slower
             // at one row than runs of its own, on both cards, and the model's
             // steps agree with the latter.)
-            let mut best_file = f32::INFINITY;
-            for round in 0..=ROUNDS {
-                if !file_runs {
-                    break;
-                }
-                let ms = probe.run(burst, |probe| {
-                    let w = probe.place(w_bytes);
-                    file(&probe.stream, w)
-                })?;
-                if round > 0 {
-                    best_file = best_file.min(ms);
-                }
-            }
-            let mut best_device = if eligible { f32::INFINITY } else { best_file };
-            for round in 0..=ROUNDS {
-                if !eligible {
-                    break;
-                }
-                let ms = probe.run(burst, |probe| {
-                    let w = probe.place(w_bytes);
-                    rearranged(&probe.stream, w)
-                })?;
-                if round > 0 {
-                    best_device = best_device.min(ms);
-                }
-            }
+            let best_file = if file_runs {
+                ares_core::timing::fastest(1, 1, ROUNDS, |_| {
+                    probe.run(burst, |probe| {
+                        let w = probe.place(w_bytes);
+                        file(&probe.stream, w)
+                    })
+                })?[0]
+            } else {
+                f32::INFINITY
+            };
+            let best_device = if eligible {
+                ares_core::timing::fastest(1, 1, ROUNDS, |_| {
+                    probe.run(burst, |probe| {
+                        let w = probe.place(w_bytes);
+                        rearranged(&probe.stream, w)
+                    })
+                })?[0]
+            } else {
+                best_file
+            };
             (file_ms[i], device_ms[i]) = (best_file, best_device);
         }
         Ok((file_ms, device_ms))

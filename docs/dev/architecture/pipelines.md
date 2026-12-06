@@ -220,7 +220,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `Dense<A>` generic over it, monomorphized (no dynamic call in a step). `qwen35/arch.rs`
    holds what `dense/part/graph.rs` holds. Time a 27B decode A B A B.
 7. **The backend interface's cleanup** (#47, #48): one timing loop for the measurements at load
-   (done: `ares-cuda`'s `kernels/timing.rs`, the same runs in the same order); what is copied
+   (done: `ares_core::timing::fastest`, below both backends, for `ares-cuda`'s `kernels/timing.rs`
+   and expert shapes, `ares-vulkan`'s layouts and the dense chooser's layouts and preparations,
+   the same runs in the same order); what is copied
    between the backends' tests goes to one place; the names of the decoders and of `q4`; the
    large files split. The renames reach into `qwen4exp`, so they wait for step 10.
 8. **What is twice and lies outside `qwen4exp`** (#50): the record's token offset by an
