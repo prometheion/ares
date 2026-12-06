@@ -63,6 +63,9 @@ pub struct KernelCheck {
     /// `passed`, `failed`, `error` (it did not run to a result) or `skipped`.
     pub status: &'static str,
     pub reason: Option<String>,
+    /// Why the server would not use the device (an integrated GPU beside a discrete one): its
+    /// result is kept apart and is no part of the check's verdict.
+    pub not_used: Option<String>,
     /// Whether the quantized activations equal the CPU's bit for bit.
     pub activations_exact: Option<bool>,
     pub types: Vec<TypeCheck>,

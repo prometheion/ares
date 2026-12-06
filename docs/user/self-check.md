@@ -98,7 +98,9 @@ Ares writes of it into `drafters/` of the models directory).
    on random weights, must give the CPU's product of the same numbers up to the
    rounding of f32 sums. This is the check a Vulkan device gets while no model
    runs there; a device whose driver lacks what the kernels need is named with
-   what it lacks.
+   what it lacks. A device the server would not serve on (an integrated GPU beside
+   a discrete one) is checked too, but its result is kept apart in the summary
+   ("Not used by the server") and is no part of the verdict.
 4. **Correctness.** The 0.8B is loaded on each CUDA device the build runs, and
    on two or more devices also in a tensor split and in a layer split, and on
    each Vulkan device the server would choose, through the Vulkan backend (as
@@ -112,7 +114,8 @@ Ares writes of it into `drafters/` of the models directory).
    use it or its kernels or sampler cannot run there (an Intel Xe GPU lacks
    `shaderFloat64`, which the sampler needs), and an integrated GPU beside a
    discrete one is skipped as the server passes it over, also with
-   `--devices`, which names CUDA devices. Without a placement
+   `--devices`, which names CUDA devices. A row names its devices: `vulkan [0]
+   (AMD Radeon RX 9070 XT) single`. Without a placement
    that passed here the result is `incomplete`, whatever the kernels gave: no
    model ran on the machine.
 5. **The scenarios**, on each model found, loaded as `ares --model` loads it
@@ -138,9 +141,10 @@ drives a display keeps its reserve ([hardware.md](hardware.md#vram)).
 ## The summary
 
 The `.md` file, also printed at the end, is what goes into the issue: the
-result, any problems, a table of the machine, the recommended quants, one of the GPUs, the correctness
+result, any problems, where the models were looked for, a table of the machine, the recommended quants,
+one of the GPUs, the kernels (a device the server would not serve on in a table of its own), the correctness
 run, and per model its load and unload times, its VRAM and the median of each
-scenario.
+scenario. A model that did not load says why, file by file.
 
 ## The JSON file
 
@@ -167,8 +171,8 @@ milliseconds as named.
 | `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` |
 | `passed_over` | files that were no model of the check, or could not be read |
 | `recommendations[]` | per model by name: `model`, `title`, `quant` (the recommended one, `null` where none runs here), `why`, `quants[]` (`quant`, `download_bytes`, `fits`, `refused` (why this build does not load it at all), `context` and `bits` a weight for the 27B, `vram_share` and `ram_share` of the experts for Flash-Next and the 35B, `text`) |
-| `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; both over the outputs that are numbers; `non_finite`: outputs that were NaN or infinite, any of which fails the type; `passed`) |
-| `correctness[]` | `backend`, `devices`, `placement` (`single`, `tensor`, `layer`), `status` (`passed`, `failed`, `error`, `skipped`, and `running` for an answer the reference had not read yet when the check stopped), `reason`, `load_seconds`, `judged` (`tokens`, `agree`, `near_ties`, `worst_gap` and `worst_difference` in nats, `failure`) |
+| `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `not_used` (why the server would not serve on the device; then no part of `result`), `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; both over the outputs that are numbers; `non_finite`: outputs that were NaN or infinite, any of which fails the type; `passed`) |
+| `correctness[]` | `backend`, `devices`, `names` (the devices by name), `placement` (`single`, `tensor`, `layer`), `status` (`passed`, `failed`, `error`, `skipped`, and `running` for an answer the reference had not read yet when the check stopped), `reason`, `load_seconds`, `judged` (`tokens`, `agree`, `near_ties`, `worst_gap` and `worst_difference` in nats, `failure`) |
 | `benchmarks[]` | per model: `role`, `name`, `file`, `drafter_file`, `attempts` (files that did not load, with why), `skipped`, `load_seconds`, `unload_seconds`, `vram[]` (`ordinal`, `bytes` the process held once loaded), `drafts_exact[]` (`size`, `same_tokens`: the reply with drafts was the reply without), `scenarios[]` |
 | `scenarios[]` | `kind` (`decode`, `prefill`, `agent-turn`), `size` (tokens), `drafts`, `skipped`, `error`, `runs[]` and, for an agent turn, `cold[]`: each `prompt_tokens` (computed), `cached_tokens`, `prompt_ms` (to the first token), `prompt_per_second`, `generated_tokens`, `generated_ms`, `tokens_per_second`, `drafts_proposed`, `drafts_accepted`, `token_hash`, `wall_ms` (as the client timed it) |
 

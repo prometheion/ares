@@ -41,7 +41,7 @@ use self::correct::Judged;
 use self::drive::Drive;
 use self::found::{Candidate, Found, Role};
 use self::kernels::KernelCheck;
-use self::machine::{Machine, VulkanDevice};
+use self::machine::{Machine, VulkanDevice, passed_over};
 use crate::options::ModelOptions;
 use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 use crate::recommend::{DriveFacts, Machine as Surveyed, Recommendation, recommend};
@@ -180,6 +180,8 @@ pub struct Check {
     /// `cuda` or `vulkan`.
     pub backend: &'static str,
     pub devices: Vec<u32>,
+    /// The devices by name, in the same order: what the row of the summary says it runs on.
+    pub names: Vec<String>,
     /// `single`, `tensor` or `layer`.
     pub placement: &'static str,
     /// `passed`, `failed` (a wrong answer), `error` (it did not run to an
@@ -463,7 +465,8 @@ fn commit_of(info: &str) -> Option<String> {
 /// The result and the problems of a report.
 fn verdict(report: &Report) -> (&'static str, Vec<String>) {
     let mut problems = Vec::new();
-    for check in &report.kernels {
+    // A device the server would not serve on is no part of the verdict.
+    for check in report.kernels.iter().filter(|check| check.not_used.is_none()) {
         if matches!(check.status, "failed" | "error") {
             problems.push(format!(
                 "kernels on {} device {} ({}): {}: {}",
@@ -565,33 +568,39 @@ fn drive_place(place: &Path, candidates: &[Candidate]) -> (PathBuf, Option<PathB
     (std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()), file)
 }
 
+/// A device of the kernel check: its backend, ordinal and name, why it is skipped, and why the server
+/// would not use it.
+type Probe = (&'static str, u32, String, Option<String>, Option<String>);
+
 /// The kernel check on every CUDA device this build runs and every Vulkan device, of
 /// those `--devices` leaves (it names CUDA devices; a Vulkan device that is one of them by
 /// UUID follows it), one device at a time, each named as the step before it runs.
 async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
     let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
     let machine = &progress.report.machine;
-    let mut devices: Vec<(&'static str, u32, String, Option<String>)> = machine
+    let mut devices: Vec<Probe> = machine
         .cuda
         .devices
         .iter()
         .filter(|d| wanted(d.ordinal))
-        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone()))
+        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone(), None))
         .collect();
-    devices.extend(
-        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).map(|d| {
-            let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
-            let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
-            ("vulkan", d.ordinal, d.name.clone(), why)
-        }),
-    );
-    for (backend, ordinal, name, skipped) in devices {
+    // A device the server would not serve on is still checked, and its result kept apart.
+    let listed = machine.vulkan.listed(options.devices.as_deref());
+    devices.extend(listed.iter().map(|d| {
+        let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
+        let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
+        let not_used = passed_over(d, &listed).map(str::to_owned);
+        ("vulkan", d.ordinal, d.name.clone(), why, not_used)
+    }));
+    for (backend, ordinal, name, skipped, not_used) in devices {
         let mut check = KernelCheck {
             backend,
             device: ordinal,
             name: name.clone(),
             status: "skipped",
             reason: skipped,
+            not_used: not_used.clone(),
             activations_exact: None,
             types: Vec::new(),
         };
@@ -609,6 +618,7 @@ async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
                     name,
                     status: "error",
                     reason: Some(format!("the check stopped: {error}")),
+                    not_used,
                     activations_exact: None,
                     types: Vec::new(),
                 },
@@ -681,11 +691,8 @@ fn on_backend(model: &mut ModelOptions, backend: &str) {
 /// The Vulkan devices of the correctness run, of `devices` (those `--devices` leaves), each with
 /// why it is skipped where it is: a device the engine cannot open or whose weight kernels,
 /// attention or sampler cannot run there (every load builds the sampler), with that reason, and
-/// an integrated GPU beside a discrete one, which the server passes over unless devices are
-/// named (`load::devices::preferred`). The self-check's `--devices` names CUDA ordinals, so it
-/// never names an integrated GPU: that rule holds here whether `--devices` was given or not.
+/// an integrated GPU beside a discrete one, which the server passes over ([`passed_over`]).
 fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
-    let discrete = devices.iter().any(|d| d.kind == "discrete");
     devices
         .iter()
         .map(|d| {
@@ -703,14 +710,19 @@ fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
                         .as_ref()
                         .map(|why| format!("the engine's sampler does not run here: {why}"))
                 })
-                .or_else(|| {
-                    (discrete && d.kind != "discrete").then(|| {
-                        "the server passes it over for the discrete GPU beside it".to_owned()
-                    })
-                });
+                .or_else(|| passed_over(d, devices).map(str::to_owned));
             (d.ordinal, why)
         })
         .collect()
+}
+
+/// The names of the devices `ordinals` of `backend`, for the rows of the correctness run.
+fn device_names(machine: &Machine, backend: &str, ordinals: &[u32]) -> Vec<String> {
+    let name = |ordinal: u32| match backend {
+        "cuda" => machine.cuda.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
+        _ => machine.vulkan.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
+    };
+    ordinals.iter().filter_map(|&ordinal| name(ordinal).cloned()).collect()
 }
 
 fn split_name(split: SplitKind) -> &'static str {
@@ -731,7 +743,8 @@ async fn correctness(
 ) {
     let machine = &progress.report.machine;
     let mut checks = Vec::new();
-    let skipped = |backend, devices, reason: String| Check {
+    let skipped = |backend, devices: Vec<u32>, reason: String| Check {
+        names: device_names(machine, backend, &devices),
         backend,
         devices,
         placement: "single",
@@ -748,8 +761,7 @@ async fn correctness(
             None => runnable.push(device.ordinal),
         }
     }
-    let listed: Vec<&VulkanDevice> =
-        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect();
+    let listed = machine.vulkan.listed(options.devices.as_deref());
     let mut vulkan = Vec::new();
     for (ordinal, why) in vulkan_placements(&listed) {
         match why {
@@ -786,6 +798,7 @@ async fn correctness(
         model.load.drafters = Some(Vec::new());
         let mut check = Check {
             backend,
+            names: device_names(&progress.report.machine, backend, &devices),
             devices: devices.clone(),
             placement: split_name(split),
             status: "error",
@@ -1065,6 +1078,88 @@ mod tests {
         assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
     }
 
+    /// #129: a device the server would not serve on (an integrated GPU beside a discrete one) is
+    /// checked, and its result is kept apart and out of the verdict.
+    #[tokio::test]
+    async fn a_device_the_server_passes_over_is_kept_apart_and_out_of_the_verdict() {
+        let dir = crate::load::hub_server::scratch("kernels-apart");
+        let out = dir.join("report.json");
+        let options = Options {
+            mode: Mode::Quick,
+            places: Vec::new(),
+            models_dir: None,
+            out: out.clone(),
+            ram: None,
+            vram: None,
+            devices: None,
+        };
+        let mut report = blank_report();
+        // The engine cannot open either device: nothing is asked of a driver.
+        let mut discrete = vulkan_device(0, "discrete");
+        discrete.unusable = Some("it implements Vulkan 1.1".into());
+        let mut integrated = vulkan_device(1, "integrated");
+        integrated.unusable = Some("it implements Vulkan 1.1".into());
+        report.machine.vulkan.devices = vec![discrete, integrated];
+        let mut progress = Progress { out: &out, begun: Instant::now(), report };
+        kernel_checks(&options, &mut progress).await;
+        let [first, second] = progress.report.kernels.as_slice() else { panic!("two devices") };
+        assert_eq!(first.not_used, None);
+        assert_eq!(second.not_used.as_deref(), Some(machine::BESIDE_DISCRETE));
+
+        // The integrated GPU's failure is no problem of the machine; the discrete one's is.
+        let mut report = progress.report;
+        report.kernels[0].status = "passed";
+        report.kernels[1].status = "failed";
+        report.correctness.push(placement("passed"));
+        assert_eq!(verdict(&report), ("passed", Vec::new()));
+        report.kernels[0].status = "failed";
+        let (result, problems) = verdict(&report);
+        assert_eq!((result, problems.len()), ("failed", 1));
+        assert!(problems[0].contains("device 0"), "{problems:?}");
+
+        // The summary keeps it in a table of its own, and says in the GPU table that it is not used.
+        report.kernels[0].status = "passed";
+        let summary = report::summary(&report);
+        let (used, apart) = summary.split_once("| Not used by the server").unwrap();
+        assert!(used.contains("| vulkan 0: GPU 0 | passed"), "{summary}");
+        assert!(apart.contains("| vulkan 1: GPU 1 | failed"), "{summary}");
+        assert!(summary.contains("not used: a discrete GPU is beside it"), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #129: the summary says where the models were looked for, and why a model's files did not load.
+    #[test]
+    fn the_summary_names_the_places_and_the_reason_a_load_failed() {
+        let mut report = blank_report();
+        report.settings.places = vec!["/home/me/models".into()];
+        report.settings.models_dir = Some("/home/me/.local/share/ares".into());
+        report.benchmarks.push(ModelRun {
+            role: Role::Dense,
+            name: "Qwen3.8 27B",
+            file: None,
+            drafter_file: None,
+            attempts: vec!["/home/me/models/a.gguf: a plan may take 9.89 GiB of a device".into()],
+            skipped: Some("no file of the model loaded".into()),
+            load_seconds: None,
+            unload_seconds: None,
+            vram: Vec::new(),
+            scenarios: Vec::new(),
+            drafts_exact: Vec::new(),
+        });
+        let summary = report::summary(&report);
+        assert!(
+            summary.contains(
+                "Models were looked for in /home/me/models, /home/me/.local/share/ares and below."
+            ),
+            "{summary}"
+        );
+        assert!(summary.contains("**Qwen3.8 27B**: no file of the model loaded\n"), "{summary}");
+        assert!(
+            summary.contains("- /home/me/models/a.gguf: a plan may take 9.89 GiB of a device"),
+            "{summary}"
+        );
+    }
+
     fn blank_report() -> Report {
         Report {
             schema: SCHEMA,
@@ -1108,6 +1203,7 @@ mod tests {
             name: "a card".into(),
             status,
             reason: None,
+            not_used: None,
             activations_exact: Some(true),
             types: Vec::new(),
         }
@@ -1117,6 +1213,7 @@ mod tests {
         Check {
             backend: "cuda",
             devices: vec![0],
+            names: Vec::new(),
             placement: "single",
             status,
             reason: None,
@@ -1322,6 +1419,9 @@ mod tests {
                 panic!("{:?}", progress.report.correctness)
             };
             assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
+            assert_eq!(check.names, ["GPU 0"]);
+            let summary = report::summary(&progress.report);
+            assert!(summary.contains("| vulkan [0] (GPU 0) single | skipped: "), "{summary}");
             assert_eq!((check.status, check.reason.as_deref()), ("skipped", Some(why.as_str())));
             let _ = std::fs::remove_dir_all(&world.here);
         }
