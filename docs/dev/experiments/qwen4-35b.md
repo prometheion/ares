@@ -59,9 +59,23 @@ arithmetic that matters more for it (8-bit activations in the decode kernels) is
 placement, every miss uploaded and the CPU computing its share, judged along the answer by
 the reference): 36 of 576 tokens not the reference's most likely, the furthest 2.39 below it
 in its logits (the first token of the German answer, two devices by layers with the CPU's
-share), most 0.2 to 1.1 below. Every placement wrote "Sun" (0.31 of probability in the
-reference) where the reference starts the English sky answer with "The" (0.65). Through the
-server, whose prompt is one wide step, the first token was "The" on one card and on two.
+share), most 0.2 to 1.1 below. Every placement wrote "Sun" (log-probability -1.39 in the
+reference) where the reference starts the English sky answer with "The" (-0.32). Through the
+server, whose prompt is one wide step, the first token was "The" in two runs and "Sun" in two.
+
+**llama.cpp beside it.** The CPU build of ggml-org/llama.cpp#33626 in
+`/var/tmp/ares-survey/src/llama.cpp-qwen4` (greedy, the same prompts) writes the English answer
+token for token as the runtime does with every miss uploaded on one card: judged by Ares's
+reference, its tokens 0, 6, 14 and 20 are 0.445, 0.191, 0.221 and 0.091 of the RMS behind, the
+very numbers of the runtime's answer; its hash table answer starts "A hash table is" (0.142
+behind, as the runtime's), its German one "Die Sonnenstrahlen" (0.709 behind). Both engines
+read their activations in 8 bits where the reference reads them as they are: the device stands
+with llama.cpp, and the reference apart from both. Which of them the model's BF16 weights in
+transformers side with is not known.
+
+**German.** The device's German answers say " much" for " viel" in several placements
+(log-probabilities -1.21 and -1.29 in the server's), and one answer by layers had "称为" in the
+middle of a German sentence; llama.cpp's German answer had neither.
 
 **The server's answers judged by the reference** (`answers_of_an_engine_are_the_references_up_to_near_ties`,
 text encoded again): the German answer of the two cards, tensor split, has " much" where

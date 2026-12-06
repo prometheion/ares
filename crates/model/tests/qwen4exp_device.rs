@@ -2128,9 +2128,9 @@ fn every_layer_of_a_real_model_against_the_reference() {
                 session
                     .step_probed(&[Rows { slot: 0, tokens, direct: true, wanted }], &mut by_layer)
                     .unwrap();
-                for kind in 0..2 {
-                    same_picks_experts[kind] =
-                        same_picks_experts[kind].max(by_layer.same_picks_experts[kind]);
+                for (worst, step) in same_picks_experts.iter_mut().zip(by_layer.same_picks_experts)
+                {
+                    *worst = worst.max(step);
                 }
                 for (layer, error) in by_layer.residual {
                     if error > report || (chain && last && layer + 1 == c.n_layer) {

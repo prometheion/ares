@@ -60,12 +60,13 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert!(report["machine"]["cuda"]["error"].is_string(), "{}", report["machine"]["cuda"]);
     assert!(report["machine"]["cpu"]["threads"].as_u64().unwrap() >= 1);
     assert!(report["machine"]["ram"]["total_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(report["models"].as_array().unwrap().len(), 4);
+    assert_eq!(report["models"].as_array().unwrap().len(), 5);
+    assert_eq!(report["models"][4]["role"], "qwen4");
     assert_eq!(report["models"][0]["role"], "small");
     assert_eq!(report["models"][0]["download"], "Qwen3.5-0.8B-Q4_K_M.gguf");
     // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
     let recommended = report["recommendations"].as_array().unwrap();
-    assert_eq!(recommended.len(), 2);
+    assert_eq!(recommended.len(), 3);
     assert_eq!(recommended[0]["model"], "qwen3.8-27b");
     assert!(recommended.iter().all(|found| found["quant"].is_null()), "{recommended:?}");
     assert!(recommended.iter().all(|found| found["why"].is_string()), "{recommended:?}");
