@@ -11,6 +11,7 @@ use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use super::{CopyTimes, Part};
+use crate::dense::DenseArchitecture;
 
 /// What a stretch of a step's kernels is, for [`Profile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +116,10 @@ pub(super) struct Marks<B: Gpu> {
     pub(super) phases: Vec<Phase>,
 }
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     // --- profile ---------------------------------------------------------------
 
-    pub(super) fn mark(&mut self, stream: &B::Stream, phase: Phase) -> Result<(), ModelError> {
+    pub(crate) fn mark(&mut self, stream: &B::Stream, phase: Phase) -> Result<(), ModelError> {
         let Some(marks) = &mut self.marks else { return Ok(()) };
         let i = marks.phases.len();
         if marks.events.len() <= i {

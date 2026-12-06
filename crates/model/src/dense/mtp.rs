@@ -54,6 +54,7 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
+use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 
 /// What the MTP block takes on its device, in bytes.
@@ -80,6 +81,8 @@ pub struct MtpBytes {
 /// What the block needs to know of the part it is in.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Setup {
+    /// The ledger's name of the block ([`DenseArchitecture::MTP_LABEL`]).
+    pub label: &'static str,
     pub max_slots: u32,
     pub pages: u32,
     pub table_stride: u32,
@@ -203,7 +206,7 @@ impl<B: Gpu> Mtp<B> {
         step_scratch: u64,
         table: Option<Arc<HostTable>>,
     ) -> Result<Option<Self>, ModelError> {
-        let Setup { max_slots, pages, table_stride, main_exact } = setup;
+        let Setup { label, max_slots, pages, table_stride, main_exact } = setup;
         let (Some(sizes), Some(mtp)) = (sizes, w.mtp.as_ref()) else { return Ok(None) };
         let MixerW::Attention(a) = &mtp.block.mixer else {
             return Err(invalid("the MTP block is an attention block"));
@@ -240,7 +243,7 @@ impl<B: Gpu> Mtp<B> {
         s.g2 = take(rows * inner * 4);
         s.rope = take(rows * (c.attention.rope.dim as u64 / 2) * 8);
         s.len = len;
-        ledger.reserve("qwen35 MTP block: link scratch", s.len)?;
+        ledger.reserve(format!("{label}: link scratch"), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
@@ -248,7 +251,7 @@ impl<B: Gpu> Mtp<B> {
         let group = kv::Group::new(
             device,
             ledger,
-            "qwen35 MTP block",
+            label,
             vec![sizes.at],
             MTP_KV,
             exact_slots,
@@ -269,7 +272,7 @@ impl<B: Gpu> Mtp<B> {
             device,
             ledger,
             DriverSetup {
-                label: "qwen35 MTP block",
+                label,
                 width: c.n_embd as u32,
                 max_slots,
                 max_rows: opts.max_rows,
@@ -300,12 +303,12 @@ impl<B: Gpu> Mtp<B> {
 }
 
 /// The layer with the part around it, as the driver drives it.
-struct PartLayer<'a, B: Gpu> {
-    part: &'a mut Part<B>,
+struct PartLayer<'a, B: Gpu, A: DenseArchitecture> {
+    part: &'a mut Part<B, A>,
     layer: &'a mut Layer<B>,
 }
 
-impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
+impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
     fn lag(&self) -> u32 {
         0
     }
@@ -559,15 +562,15 @@ impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
 
 /// What a closure over the MTP block gets: the driver, the layer with the
 /// part around it, and the part's layer kernels.
-type WithMtp<'a, 'b, B> =
-    (&'a mut Driver<B>, &'a mut PartLayer<'b, B>, &'a <B as Gpu>::LayerKernels);
+type WithMtp<'a, 'b, B, A> =
+    (&'a mut Driver<B>, &'a mut PartLayer<'b, B, A>, &'a <B as Gpu>::LayerKernels);
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Runs `f` with the MTP driver and the layer with the part around it;
     /// `None` without the block.
     fn with_mtp<T>(
         &mut self,
-        f: impl FnOnce(WithMtp<'_, '_, B>) -> Result<T, ModelError>,
+        f: impl FnOnce(WithMtp<'_, '_, B, A>) -> Result<T, ModelError>,
     ) -> Result<Option<T>, ModelError> {
         let Some(mut m) = self.mtp.take() else { return Ok(None) };
         let layers = self.layers.clone();

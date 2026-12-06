@@ -104,7 +104,7 @@ fn an_image_s_rows_at_their_rotary_positions_match_the_reference() {
         window_rows: 16,
         ..Options::default()
     };
-    let mut harness = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+    let mut harness = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
     let all: Vec<u32> = (0..n as u32).collect();
     let segment = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: true }];
     let logits =

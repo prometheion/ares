@@ -96,7 +96,7 @@ impl<B: Gpu> Rig<B> {
         let ram = PinnedRam::new(0);
         let part = Part::open(
             &c.shape(),
-            w,
+            &w.tensors(),
             placement,
             opts,
             PartSetup {

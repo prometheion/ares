@@ -35,6 +35,7 @@ use ares_runtime::ModelError;
 use super::graph::{Half, Readers};
 use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, invalid};
 use crate::blocks::rows;
+use crate::dense::DenseArchitecture;
 use crate::dense::load::BlockW;
 
 impl Options {
@@ -55,7 +56,7 @@ fn paths<'a, B: Gpu>(env: &StepEnv<'a, B>) -> Result<&'a Exchange<'a, B>, ModelE
     env.exchange.ok_or_else(|| invalid("a tensor split needs the paths between devices"))
 }
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Enqueues the blocks of a step under a tensor split, from the
     /// embedding to the residual stream the head reads.
     pub(super) fn enqueue_tensor(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
@@ -175,7 +176,7 @@ impl<B: Gpu> Part<B> {
         }
         let wire = exchange.outbox(slot)?;
         // SAFETY: `p` holds the group's rows and the outbox the wire form of
-        // the most rows of a group (`Qwen35::links`).
+        // the most rows of a group (`Dense::links`).
         unsafe {
             self.layers.partial_to_wire(
                 env.stream,
@@ -209,8 +210,9 @@ impl<B: Gpu> Part<B> {
         let (x, p) = (self.rows(self.s.x, self.d), self.rows(self.s.p, self.d));
         let (norm, normed) = match readers {
             None => (MergeNorm::None, Normed::No),
-            Some((weight, mats)) => {
-                let forms = self.forms(&mats, n)?;
+            Some(readers) => {
+                let weight = readers.weight;
+                let forms = self.forms(readers.mats(), n)?;
                 let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
                 let prepared = Prepared { int8: forms.int8, f16: forms.f16 };
                 match (forms.batched, forms.int8, forms.f16) {

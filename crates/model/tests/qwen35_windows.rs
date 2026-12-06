@@ -102,7 +102,7 @@ fn windows_equal_single_rows(
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let cells = (tokens.len() + longest).next_multiple_of(128) as u32;
-    let mut h = Harness::open(device, &c.shape(), &w, opts, 2, cells).unwrap();
+    let mut h = Harness::open(device, &c.shape(), &w.tensors(), opts, 2, cells).unwrap();
     let vocab = c.n_vocab;
     for slot in 0..2 {
         for (i, chunk) in tokens[..prompt].chunks(64).enumerate() {
@@ -287,7 +287,8 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
     };
     for format in [CacheFormat::Q8, CacheFormat::Q4, CacheFormat::F16] {
         let mut h =
-            Harness::open(device, &c.shape(), &w, &options((format, format)), 2, 512).unwrap();
+            Harness::open(device, &c.shape(), &w.tensors(), &options((format, format)), 2, 512)
+                .unwrap();
         // 250 cells and a window of 8: it crosses the entry that begins at 256.
         let (prompt, rows) = (250usize, 8usize);
         for slot in 0..2 {

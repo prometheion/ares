@@ -105,6 +105,11 @@ as well; the other crates' GPU tests still need `--test-threads=1`. With
 `ares_vulkan::test_devices` leave (`ARES_TEST_DEVICE` picks among them), one device: the
 splits and the CUDA graphs are CUDA's.
 
+What the GPU tests of both backends share, so that they hold the kernels to one standard, is
+the crate `ares-testing` (`crates/testing`, never published): a generator with a fixed
+sequence, weight blocks of every type, and the CPU emulation of a weight product with the
+deviations of a result from it (`matvec`). Each backend's tests open their own devices.
+
 Tests against real models skip with a message unless their model files are
 named, one variable for each file, the same in every crate:
 

@@ -41,7 +41,8 @@ use ares_runtime::Split;
 
 use crate::blocks::head::HeadView;
 use crate::dense::Shape;
-use crate::qwen35::weights::{Matrix, Mixer, Weights};
+use crate::dense::tensors::{MixerTensors, Tensors};
+use crate::files::Matrix;
 
 /// Inner rows of the feed-forward part per unit of a tensor split: the block
 /// of the quantized types, so that the columns of the down projection a device
@@ -173,20 +174,18 @@ pub(super) fn matrix_bytes(m: &Matrix<'_>) -> u64 {
 
 /// The stored bytes of block `layer`: of its mixer and of its feed-forward
 /// part.
-pub(super) fn block_parts(w: &Weights<'_>, layer: usize) -> (u64, u64) {
+pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
     let l = &w.layers[layer];
-    let ffn = matrix_bytes(&l.block.ffn_gate)
-        + matrix_bytes(&l.block.ffn_up)
-        + matrix_bytes(&l.block.ffn_down);
+    let ffn = matrix_bytes(&l.ffn.gate) + matrix_bytes(&l.ffn.up) + matrix_bytes(&l.ffn.down);
     let mixer = match &l.mixer {
-        Mixer::Recurrent(r) => {
+        MixerTensors::Recurrent(r) => {
             matrix_bytes(&r.qkv)
                 + matrix_bytes(&r.gate)
                 + matrix_bytes(&r.beta)
                 + matrix_bytes(&r.alpha)
                 + matrix_bytes(&r.out)
         }
-        Mixer::Attention(a) => {
+        MixerTensors::Attention(a) => {
             matrix_bytes(&a.q) + matrix_bytes(&a.k) + matrix_bytes(&a.v) + matrix_bytes(&a.out)
         }
     };
@@ -194,7 +193,7 @@ pub(super) fn block_parts(w: &Weights<'_>, layer: usize) -> (u64, u64) {
 }
 
 /// The stored bytes of block `layer`.
-fn block_bytes(w: &Weights<'_>, layer: usize) -> u64 {
+fn block_bytes(w: &Tensors<'_>, layer: usize) -> u64 {
     let (mixer, ffn) = block_parts(w, layer);
     ffn + mixer
 }
@@ -346,7 +345,7 @@ impl Placement {
     /// A layer split: device `i` holds a range of whole blocks with about
     /// `shares[i]` of the weights' bytes, the head counted for the last
     /// device (the embedding table lies in host memory).
-    pub fn layer(c: &Shape, w: &Weights<'_>, shares: &[f64]) -> Result<Self, PlacementError> {
+    pub fn layer(c: &Shape, w: &Tensors<'_>, shares: &[f64]) -> Result<Self, PlacementError> {
         let cumulative = check_shares(shares)?;
         let n = shares.len();
         if n == 1 {

@@ -61,6 +61,7 @@ dependencies = [
  "ares-gguf",
  "ares-quant",
  "ares-sampler",
+ "ares-testing",
  "libloading",
  "thiserror",
 ]
@@ -243,6 +244,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ares-testing"
+version = "0.0.1"
+dependencies = [
+ "ares-core",
+ "ares-gguf",
+ "ares-quant",
+]
+
+[[package]]
 name = "ares-tokenizer"
 version = "0.0.1"
 dependencies = [
@@ -262,6 +272,7 @@ dependencies = [
  "ares-gguf",
  "ares-quant",
  "ares-sampler",
+ "ares-testing",
  "ash",
  "libc",
  "thiserror",

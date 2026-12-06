@@ -1,4 +1,4 @@
-//! `qwen35` as the runtime drives it: the [`Model`] that tells the runtime
+//! A dense model as the runtime drives it: the [`Model`] that tells the runtime
 //! what it is and builds a [`Part`] on each device's thread, and the
 //! [`DeviceModel`] that turns the runtime's step into the part's.
 
@@ -30,8 +30,8 @@ use crate::blocks::slots::{self, Declared};
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
 use crate::dense::Shape;
+use crate::dense::{DenseArchitecture, Tensors};
 use crate::qwen3vl::{Projector, TowerAt};
-use crate::qwen35::{Config, Weights};
 
 /// How to spread the model over the devices.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,7 +53,7 @@ pub enum Spread {
 impl Spread {
     /// Where the weights go, without a drafter ([`Placement::with_mtp`] and
     /// [`Placement::with_head_view`] add one).
-    pub fn place(&self, c: &Shape, w: &Weights<'_>) -> Result<Placement, PlacementError> {
+    pub fn place(&self, c: &Shape, w: &Tensors<'_>) -> Result<Placement, PlacementError> {
         match self {
             Spread::Single => Ok(Placement::single(c)),
             Spread::Tensor(shares) => Placement::tensor(c, shares),
@@ -106,18 +106,19 @@ pub struct PartReport {
 /// Why a model could not be set up.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
+    /// The architecture refused the file.
     #[error(transparent)]
-    Model(#[from] crate::qwen35::Error),
+    Model(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Placement(#[from] PlacementError),
     #[error("the projector: {0}")]
     Projector(String),
 }
 
-/// A `qwen35` model file, placed.
-pub struct Qwen35 {
+/// A model file of a dense architecture `A`, placed.
+pub struct Dense<A: DenseArchitecture> {
     gguf: Gguf,
-    config: Config,
+    config: A::Config,
     shape: Shape,
     placement: Placement,
     options: Options,
@@ -137,9 +138,10 @@ pub struct Qwen35 {
     table: Mutex<Option<Arc<HostTable>>>,
 }
 
-impl std::fmt::Debug for Qwen35 {
+impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Qwen35")
+        f.debug_struct("Dense")
+            .field("architecture", &A::NAME)
             .field("name", &self.text.name)
             .field("split", &self.placement.split)
             .field("devices", &self.placement.n_devices())
@@ -147,7 +149,14 @@ impl std::fmt::Debug for Qwen35 {
     }
 }
 
-impl Qwen35 {
+impl OpenError {
+    /// The architecture's refusal of a file.
+    fn model(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Model(Box::new(error))
+    }
+}
+
+impl<A: DenseArchitecture> Dense<A> {
     /// Reads the configuration of `gguf`, whose text `tokenizer` reads and
     /// writes (`Tokenizer::from_gguf` of the same file), and decides the
     /// placement. `context` is the longest sequence the model is served with
@@ -164,8 +173,8 @@ impl Qwen35 {
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
         let (config, shape, placement, table) = {
-            let estimate = Estimate::for_options(&gguf, &options)?;
-            let table = table_shape(&estimate.weights().token_embd);
+            let estimate = Estimate::<A>::for_options(&gguf, &options).map_err(OpenError::model)?;
+            let table = table_shape(&estimate.tensors().embedding);
             let placement = estimate.place(spread, &options)?;
             (estimate.config().clone(), estimate.shape().clone(), placement, table)
         };
@@ -223,7 +232,7 @@ impl Qwen35 {
     }
 
     /// The model's configuration.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &A::Config {
         &self.config
     }
 
@@ -257,13 +266,23 @@ impl Qwen35 {
         Some(file.config.drafts() as u32)
     }
 
+    /// The model's tensors by role, with the MTP block of the file the options name in place
+    /// of the model file's own.
+    fn tensors(&self) -> Result<Tensors<'_>, A::Error> {
+        let mut tensors = A::tensors(&self.gguf, &self.config)?;
+        if let Some(file) = &self.options.mtp_file {
+            tensors.mtp = Some(A::mtp_file(file, &self.config)?);
+        }
+        Ok(tensors)
+    }
+
     /// The most rows of a sum across the devices that is pushed.
     fn rows_per_sum(&self) -> u32 {
         (ares_cuda::PUSH_MAX_VALUES / self.shape.n_embd as u32).clamp(1, self.options.max_rows)
     }
 }
 
-impl Qwen35 {
+impl<A: DenseArchitecture> Dense<A> {
     /// What each device part keeps of a sequence and of a page
     /// (`part/resume.rs`), which the prefix cache is told.
     fn declared(&self) -> Vec<Declared> {
@@ -284,7 +303,7 @@ impl Qwen35 {
     /// - which heads of every block each device holds, since the bytes are
     ///   laid out per device.
     fn state_fingerprint(&self) -> Vec<u8> {
-        let mut out = b"qwen35 state 1\0".to_vec();
+        let mut out = format!("{} state 1\0", A::NAME).into_bytes();
         for part in 0..self.gguf.n_parts() {
             crate::files::identity(self.gguf.path(part as u16), &mut out);
         }
@@ -318,7 +337,7 @@ impl Qwen35 {
     }
 }
 
-impl Model for Qwen35 {
+impl<A: DenseArchitecture> Model for Dense<A> {
     fn card(&self) -> ModelCard {
         self.text.card()
     }
@@ -482,7 +501,7 @@ impl Model for Qwen35 {
     }
 }
 
-impl Qwen35 {
+impl<A: DenseArchitecture> Dense<A> {
     /// [`Model::open`] on a device of either backend.
     fn open_on<B: Gpu>(
         &self,
@@ -494,12 +513,7 @@ impl Qwen35 {
                 cx.cells_per_page
             )));
         }
-        let weights = Weights::load(&self.gguf, &self.config)
-            .and_then(|w| match &self.options.mtp_file {
-                Some(file) => w.with_mtp_file(file, &self.config),
-                None => Ok(w),
-            })
-            .map_err(|e| ModelError::Invalid(e.to_string()))?;
+        let weights = self.tensors().map_err(|e| ModelError::Invalid(e.to_string()))?;
         let index = cx.index;
         // The table on the host, for a part that stages the rows of a step or
         // of the tokens its MTP block reads.
@@ -508,7 +522,7 @@ impl Qwen35 {
         let table = if (plan.embedding || mtp_here) && self.placement.stages_rows(&self.shape) {
             let mut shared = self.table.lock().unwrap_or_else(|e| e.into_inner());
             if shared.is_none() {
-                let m = &weights.token_embd;
+                let m = &weights.embedding;
                 let shape = table_shape(m);
                 let host = cx.device.host();
                 let table = HostTable::pinned(&host, shape, |bytes| read_matrix(m, bytes))?;
@@ -539,7 +553,7 @@ impl Qwen35 {
             }
             _ => None,
         };
-        let part = Part::open_balanced(
+        let part = Part::<B, A>::open_balanced(
             &self.shape,
             &weights,
             &self.placement,
@@ -577,7 +591,7 @@ impl Qwen35 {
         });
         // The ids of the drafters in the record, in the order of `drafters`.
         let ids = DrafterIds::new(self.placement.mtp().is_some(), self.dflash_drafts().is_some());
-        Ok(Box::new(Qwen35Device {
+        Ok(Box::new(DenseDevice {
             part,
             tower,
             inputs: StepInputs::default(),
@@ -589,8 +603,8 @@ impl Qwen35 {
 
 /// A part behind the runtime's interface.
 #[derive(Debug)]
-struct Qwen35Device<B: Gpu> {
-    part: Part<B>,
+struct DenseDevice<B: Gpu, A: DenseArchitecture> {
+    part: Part<B, A>,
     /// The image tower, on the part that runs it.
     tower: Option<TowerAt>,
     /// The step being enqueued as the record says it, kept to reuse the
@@ -600,7 +614,7 @@ struct Qwen35Device<B: Gpu> {
     n_vocab: u32,
 }
 
-impl<B: Gpu> DeviceModel<B> for Qwen35Device<B> {
+impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
     fn logits_per_row(&self) -> u32 {
         self.part.logits_per_row()
     }
