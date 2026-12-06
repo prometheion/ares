@@ -104,6 +104,40 @@ fn a_model_file_gives_its_block_only_when_it_carries_one_and_a_block_of_another_
 }
 
 #[test]
+fn a_model_file_that_carries_its_block_as_the_layer_after_its_own_gives_that_block() {
+    // Unsloth's files of Qwen4-35B-A3B: the block under the fork's names as layer `n_layer`
+    // of the model file, its stream mixers' down and inject merged as the model's are.
+    let model = Synthetic::small(14).types(Types::Shipped);
+    let experts = Some((GgmlType::Q8_0, GgmlType::F16));
+    let gguf = open("carried-model", &model.bytes_merged(experts, true));
+    let config = Config::from_gguf(&gguf).expect("config");
+    assert!(MtpWeights::in_model_file(&gguf) && !MtpWeights::is_block_file(&gguf));
+    let carried = MtpWeights::load(&gguf, &config).expect("the block of the model file");
+    let own = open("carried-own", &model.draft_bytes_named(experts, false));
+    assert!(MtpWeights::is_block_file(&own) && !MtpWeights::in_model_file(&own));
+    let alone = MtpWeights::load(&own, &config).expect("the block of a file of its own");
+    assert_eq!(carried.fc_hidden.matrix.bytes(), alone.fc_hidden.matrix.bytes());
+    assert_eq!(carried.layer.moe.down.expert(3).bytes(), alone.layer.moe.down.expert(3).bytes());
+    let (a, b) = (&carried.layer.ffn_mixer, &alone.layer.ffn_mixer);
+    assert_eq!(a.down.bytes(), b.down.bytes());
+    assert_eq!(a.inject.map(|m| m.bytes()), b.inject.map(|m| m.bytes()));
+    assert_eq!(
+        carried.expert_places(&gguf).map(|p| p[2].len),
+        alone.expert_places(&own).map(|p| p[2].len)
+    );
+    // Only the block's tensors are the block's.
+    assert_eq!(
+        MtpWeights::file_bytes(&gguf),
+        MtpWeights::file_bytes(&own),
+        "the model's tensors are not the block's"
+    );
+
+    // The model's own weights leave the block's layer to the block.
+    let weights = Weights::load(&gguf, &config).expect("the model");
+    assert_eq!(weights.layers.len(), config.n_layer);
+}
+
+#[test]
 fn the_input_is_the_projected_streams_plus_the_projected_embedding() {
     let model = Synthetic::small(13);
     let gguf = open("input-model", &model.bytes());

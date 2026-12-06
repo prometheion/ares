@@ -31,8 +31,12 @@ pub struct Named {
     pub quants: &'static [Quant],
     /// The official MTP block, for the files that carry none.
     pub mtp: Single,
-    /// The official DFlash drafter.
-    pub dflash: Single,
+    /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
+    /// `ares setup` writes `drafters = mtp`): not for Qwen4 35B-A3B, whose block was measured
+    /// slower than none on one 12 GiB card (`docs/dev/experiments/qwen4-35b.md`).
+    pub mtp_by_default: bool,
+    /// The official DFlash drafter, where there is one.
+    pub dflash: Option<Single>,
     /// The norms that tell a file of this model, whatever its quant, from other models' files.
     pub family: &'static [Norm],
     /// The metadata and the tensors every quant has (`data/<name>.shape`).
@@ -280,6 +284,13 @@ impl Named {
                     for value in values {
                         put_u64(&mut out, value);
                     }
+                }
+                "bools" => {
+                    let values: Vec<bool> = value.split(',').map(|value| value == "true").collect();
+                    put_u32(&mut out, 9);
+                    put_u32(&mut out, 7);
+                    put_u64(&mut out, values.len() as u64);
+                    out.extend(values.into_iter().map(u8::from));
                 }
                 _ => panic!("{WRITTEN}"),
             }

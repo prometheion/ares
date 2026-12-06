@@ -26,6 +26,10 @@ What the files are like, looked up 2026-11-30:
   tensors instead of 866), and their `block_count` says 64 instead of 65.
 - Parts of Flash-Next's quants are the same file: the n-gram table is the last part of nine quants in two
   versions (28.8 GB each), and of the three largest in a third (54.4 GB).
+- Every quant of Qwen4-35B-A3B (revision 85a51187, looked up 2026-12-04) is two parts, the second the
+  n-gram table alone: the same file for the fifteen quants up to `UD-Q4_K_XL` (IQ4_NL, 11.5 GB), for the
+  three `UD-Q5_K_*` (Q5_1, 15.4 GB) and for `UD-Q6_K`, `UD-Q6_K_XL`, `Q8_0` and `UD-Q8_K_XL` (Q8_0, 21.8
+  GB); BF16 is three parts. Every quant carries the MTP block; there is no DFlash drafter of it.
 - `/resolve/<revision>/<path>` answers with a 302 whose `x-linked-etag` is the sha256, `x-linked-size` the size
   and `x-repo-commit` the revision; the target is a signed URL on a host of `hf.co`, which takes ranges.
 - The F32 norms of a model are bit for bit the same in every quant, whoever made it; they differ in a
@@ -144,7 +148,9 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp`.
+`mtp` where the table says so (`Named::mtp_by_default`), else none: Qwen4 35B-A3B's block was
+measured slower than none on one 12 GiB card, so it drafts only with `--drafters mtp`, and `ares setup`
+writes the preset's `drafters` by the same field.
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

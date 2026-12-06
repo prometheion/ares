@@ -55,6 +55,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ple.head_vocab_sizes",
     "ple.head_offsets",
     "embedding_length_per_layer_input",
+    "nextn_predict_layers",
 ];
 
 /// Rotary position embedding of the attention layers and of the indexer.
@@ -221,8 +222,15 @@ impl Ngram {
 /// Everything a `qwen4exp` model is made of that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// Layers, `L` (`block_count`).
+    /// Layers, `L`: `block_count` less the MTP block a file carries after
+    /// them (`nextn_predict_layers`).
     pub n_layer: usize,
+    /// The MTP blocks the file stores after the model's layers, as layer
+    /// `n_layer` (`nextn_predict_layers`; 0 or 1): Unsloth's files of
+    /// Qwen4-35B-A3B carry their block, those of Qwen3.8-Flash-Next none. The
+    /// per-layer arrays of the metadata cover the block too; only the model's
+    /// layers are kept here.
+    pub n_nextn: usize,
     /// The width of one residual stream, `N` (`embedding_length`).
     pub n_embd: usize,
     /// Residual streams, `hc` (`hyper_connection.count`).
@@ -259,7 +267,29 @@ impl Config {
         keys.only_known(KNOWN_KEYS, "the qwen4exp architecture")?;
         let inconsistent = |what: String| Err(Error::Inconsistent { what });
 
-        let n_layer = keys.uint("block_count")?;
+        let block_count = keys.uint("block_count")?;
+        let n_nextn = match keys.get("nextn_predict_layers") {
+            None => 0,
+            Some(value) => match value.as_u64() {
+                Some(n @ 0..=1) => n as usize,
+                _ => {
+                    return Err(keys
+                        .bad(
+                            "nextn_predict_layers",
+                            format!("is {value}, the implementation knows 0 or 1"),
+                        )
+                        .into());
+                }
+            },
+        };
+        if n_nextn >= block_count {
+            return inconsistent(format!(
+                "{block_count} blocks cannot hold {n_nextn} MTP block(s) and a model"
+            ));
+        }
+        // The arrays of the metadata have an entry for every block, the MTP
+        // block's last.
+        let n_layer = block_count - n_nextn;
         let n_embd = keys.uint("embedding_length")?;
         let n_stream = keys.uint("hyper_connection.count")?;
         if n_stream < 2 {
@@ -281,15 +311,20 @@ impl Config {
             interval.map(|i| (0..n_layer).map(|l| (l + 1).is_multiple_of(i)).collect::<Vec<_>>());
         let attention_layers: Vec<bool> = match (from_array, from_interval) {
             (Some(recurrent), other) => {
-                if recurrent.len() != n_layer {
+                if recurrent.len() != block_count {
                     return Err(keys
                         .bad(
                             "attention.recurrent_layers",
-                            format!("has {} entries for {n_layer} layers", recurrent.len()),
+                            format!("has {} entries for {block_count} blocks", recurrent.len()),
                         )
                         .into());
                 }
-                let attention: Vec<bool> = recurrent.iter().map(|r| !r).collect();
+                if recurrent[n_layer..].iter().any(|&r| r) {
+                    return inconsistent(
+                        "attention.recurrent_layers makes the MTP block a recurrent layer".into(),
+                    );
+                }
+                let attention: Vec<bool> = recurrent[..n_layer].iter().map(|r| !r).collect();
                 if let Some(other) = other
                     && other != attention
                 {
@@ -310,14 +345,16 @@ impl Config {
 
         // The block size of the indexer: one ratio, on exactly the attention layers.
         let ratios = keys.required_uints("attention.compress_ratios")?;
-        if ratios.len() != n_layer {
+        if ratios.len() != block_count {
             return Err(keys
                 .bad(
                     "attention.compress_ratios",
-                    format!("has {} entries for {n_layer} layers", ratios.len()),
+                    format!("has {} entries for {block_count} blocks", ratios.len()),
                 )
                 .into());
         }
+        // The MTP block is an attention layer of the model's ratio.
+        let (ratios, block_ratios) = ratios.split_at(n_layer);
         let mut block = 0usize;
         for (layer, (&ratio, &attention)) in ratios.iter().zip(&attention_layers).enumerate() {
             if (ratio != 0) != attention {
@@ -335,6 +372,12 @@ impl Config {
                 }
                 block = ratio as usize;
             }
+        }
+        if block_ratios.iter().any(|&ratio| ratio as usize != block) {
+            return inconsistent(format!(
+                "the MTP block's compress ratio {block_ratios:?} is not the attention layers' \
+                 {block}"
+            ));
         }
         let top_k = keys.uint("attention.indexer.top_k")?;
         if block == 1 || (block > 0 && !top_k.is_multiple_of(block)) {
@@ -364,6 +407,7 @@ impl Config {
 
         let mut config = Config {
             n_layer,
+            n_nextn,
             n_embd,
             n_stream,
             mixer_rank: keys.uint("hyper_connection.low_rank")?,

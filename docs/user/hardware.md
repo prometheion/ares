@@ -107,12 +107,31 @@ all loaded models together. The default is all the machine has.
 | Part | What it holds |
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights in RAM, one checkpoint place as the cards lock it (a chunk of 32 MiB per card where a place is 16 MiB or less, as for the 0.8B split over two cards), and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
-| The tier of experts | Flash-Next: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
+| The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state; it takes what the tier leaves. |
 
 Below the limit the engine holds what the machine has available less a small
 headroom. When other programs need memory, it gives memory back between steps,
 the prompt cache first, and takes it again when it is free.
+
+## What fits: Qwen4 35B-A3B
+
+Every quant's experts are 256 a layer over 40 layers; the plan puts as many as
+VRAM holds into slots and the rest into the RAM tier, and what neither holds is
+read from the file while the model runs. With the default context and `--ram`
+at three quarters of the machine's RAM, as `ares setup` and the self-check count
+(`ares --self-check` says it for the machine at hand):
+
+| Machine | All in VRAM and RAM up to | Recommended |
+| --- | --- | --- |
+| one 12 GiB card, 16 GiB of RAM | `UD-Q3_K_XL` (`UD-Q4_K_XL`: 23 % on the drive) | `UD-IQ4_NL` |
+| one 12 GiB card, 31 GiB of RAM | `UD-Q6_K_XL` | `UD-Q5_K_XL` |
+| two 12 GiB cards, 31 GiB of RAM | `UD-Q8_K_XL` (`UD-IQ4_XS` and smaller all in VRAM) | `UD-Q5_K_XL` |
+| one 16 GiB card, 62 GiB of RAM | `UD-Q8_K_XL` (`UD-IQ2_XS` and smaller all in VRAM) | `UD-Q5_K_XL` |
+
+On two 12 GiB cards UD-Q4_K_XL ran with 88 % of its experts in VRAM slots and
+the rest in 3.3 GiB of RAM; on one, with 32 % in VRAM and 7.9 GiB of RAM
+(`--ram 8G`; [models.md](models.md#what-was-run)).
 
 ## SSD
 
@@ -120,7 +139,8 @@ the prompt cache first, and takes it again when it is free.
 | --- | --- |
 | Model weights | read with io_uring, with direct I/O where the file system allows it (else through the page cache) |
 | Flash-Next experts | the experts that neither VRAM nor RAM holds are read from the model file while the model runs; a model larger than RAM runs this way |
-| Models by name | kept in `--models-dir`, 6 to 51 GiB for the 27B and 62 to 330 GiB for Flash-Next; the free space is checked before a download, with 1 GiB to spare |
+| Models by name | kept in `--models-dir`, 6 to 51 GiB for the 27B, 62 to 330 GiB for Flash-Next and 20 to 105 GiB for Qwen4 35B-A3B; the free space is checked before a download, with 1 GiB to spare |
+| The n-gram table of Flash-Next and Qwen4 35B-A3B | read row by row from the model file as tokens need them, through a cache of 16 MiB; it never takes VRAM, and RAM only as the page cache of the system keeps it. The 35B's is 10.7 GiB in IQ4_NL (`UD-IQ1_S` to `UD-Q4_K_XL`), 14.3 GiB in Q5_1 (`UD-Q5_K_*`), 20.3 GiB in Q8_0 (`UD-Q6_K` and up) and 38.1 GiB in BF16 |
 | Prompt cache | `--cache <DIR>` keeps computed state on the SSD with direct I/O, at most `--cache-size` (default `32G`), so a conversation resumes after an unload and a restart |
 
 Flash-Next computes experts that are missing on the card on the CPU, from their

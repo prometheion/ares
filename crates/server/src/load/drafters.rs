@@ -118,7 +118,9 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if options.named.is_some() || (dense && block) => vec![Drafter::Mtp],
+        None if options.named.is_some_and(|named| named.mtp_by_default) || (dense && block) => {
+            vec![Drafter::Mtp]
+        }
         None => Vec::new(),
     };
     let official = |kind: Kind| {
@@ -137,7 +139,13 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
         };
         Ok(Origin::Official(match kind {
             Kind::Mtp => &named.mtp,
-            Kind::Dflash => &named.dflash,
+            Kind::Dflash => named.dflash.as_ref().ok_or_else(|| {
+                refuse(format!(
+                    "--drafters dflash: there is no DFlash drafter of {} yet; a file of one is \
+                     named by its path",
+                    named.title
+                ))
+            })?,
         }))
     };
     // One of a kind, whichever way it is named, before anything else is said of them.

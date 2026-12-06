@@ -212,7 +212,7 @@ pub(crate) fn view(
         Gguf::hollow(&header, bytes).map_err(|e| e.to_string())
     };
     let said = |e: LoadError| e.to_string();
-    let drafts = options.drafters.as_ref().is_none_or(|list| !list.is_empty());
+    let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
     if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(drafts)?;
@@ -222,9 +222,11 @@ pub(crate) fn view(
         if machine.backend == Backend::Vulkan {
             return Err(format!("{} does not run on Vulkan yet", named.title));
         }
-        // The official block as it is kept, in Q4 where its file is in Q8_0, with the rows of the
-        // embedding table it keeps beside it.
-        let block = named.mtp.file.bytes / 17 * 9;
+        // The block the quant carries (Qwen4 35B-A3B's), as it is; or the official block as it
+        // is kept, in Q4 where its file is in Q8_0; with the rows of the embedding table it keeps
+        // beside it.
+        let carried = carried_block(named, quant);
+        let block = if carried > 0 { carried } else { named.mtp.file.bytes / 17 * 9 };
         let gguf = hollow(false)?;
         let drafter = if drafts { block + outlook::drafter_rows(&gguf) } else { 0 };
         let found = outlook::experts(&gguf, options, &machine.devices, machine.peers, drafter);
@@ -237,6 +239,18 @@ pub(crate) fn view(
             }
         })
     }
+}
+
+/// The bytes of the MTP block a quant of `named` carries as its last layer (`blk.<n>.nextn.*` and
+/// the rest of that layer); 0 for a quant without one.
+fn carried_block(named: &Named, quant: &Quant) -> u64 {
+    let tensors = named.tensors(quant, false);
+    let Some((block, _)) = tensors.iter().find_map(|tensor| tensor.name.split_once(".nextn."))
+    else {
+        return 0;
+    };
+    let prefix = format!("{block}.");
+    tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix)).map(|t| t.bytes()).sum()
 }
 
 /// A quant that does not load, for want of room or (`refused`) at all.
@@ -462,6 +476,7 @@ mod tests {
 
     const MODEL: &str = "qwen3.8-27b";
     const MIXTURE: &str = "qwen3.8-flash-next";
+    const QWEN4: &str = "qwen4-35b-a3b";
 
     /// A device with `gib` GiB a plan may take; its multiprocessors, bus and clock.
     fn card(ordinal: u32, gib: f64, sms: u32, bus: u32, mhz: u32, total: u64) -> DeviceFacts {
@@ -534,6 +549,14 @@ mod tests {
         let chosen = view(&mixture, "UD-IQ2_XS");
         assert!(chosen.text.starts_with("experts: VRAM "), "{}", chosen.text);
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
+
+        // Qwen4 35B-A3B: VRAM and RAM hold every quant up to UD-Q8_K_XL, as a mixture's rule
+        // counts them (no cap on its bits a weight).
+        let qwen4 = of(QWEN4, &machine);
+        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quants.len(), 23);
+        assert!(view(&qwen4, "UD-Q8_K_XL").bits.is_none());
+        assert!(view(&qwen4, "UD-IQ2_XXS").text.starts_with("experts: VRAM 100 %, RAM 0 %"));
     }
 
     #[test]

@@ -9,20 +9,21 @@ preset file.
 | `general.architecture` | Models | Kind |
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B; Qwen3.5 (the small Qwen3.5 0.8B is used by the tests) | dense, with its MTP block; all of it on the devices |
-| `qwen4exp` | Qwen3.8 Flash-Next | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD |
+| `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp"),
 and so is a file that names none. A split model is loaded from any of its parts.
 
 ## Models by name
 
-Two models can be named instead of a file, and Ares fetches them ([options.md](options.md#a-model-by-name)
+Three models can be named instead of a file, and Ares fetches them ([options.md](options.md#a-model-by-name)
 says from where and how). Every quant unsloth publishes can be chosen with `--quant`.
 
 | Name | Files of | Quants | Licence of the model |
 | --- | --- | --- | --- |
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
+| `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
 
 Without `--quant` Ares recommends one of the `UD-` quants. It asks the loader's own planner what each
 would come to on the devices (their free VRAM less what other programs keep, or `--vram`) with the
@@ -32,10 +33,12 @@ options given (`--devices`, `--split`, `--context`, `--parallel`, `--kv`, `--ram
   room for 131072 tokens of context (half of the model's own), at least 4 bits and 65536, any bits and
   65536, then 32768, then 8192. With `--context` it has to hold that context, at 4 bits if any does. Nothing above `UD-Q6_K`:
   more bits cost speed in proportion and gain little.
-- **Flash-Next:** the largest quant of whose experts VRAM and RAM hold at least 90 %, since the hot
-  experts are there and the rest is seldom picked; all of them on a drive that turns. RAM counts with
-  three quarters of the machine's, or `--ram` if that is less. If none is held, the smallest, and it
-  says how much stays on the drive.
+- **Flash-Next and Qwen4 35B-A3B:** the largest quant of whose experts VRAM and RAM hold at least
+  90 %, since the hot experts are there and the rest is seldom picked; all of them on a drive that
+  turns. RAM counts with three quarters of the machine's, or `--ram` if that is less. If none is held,
+  the smallest, and it says how much stays on the drive. There is no cap on the bits a weight of a
+  mixture yet: VRAM and RAM of two 12 GiB cards and 31 GiB hold even `UD-Q8_K_XL` of the 35B,
+  which is what is recommended there, though its decoding slows with the bytes.
 
 `UD-IQ1_S` of Flash-Next is not one Ares loads (the gates and ups of its experts are of two types); it is
 refused by name before anything is fetched.
@@ -43,11 +46,13 @@ refused by name before anything is fetched.
 The numbers of the two rules are judgement and not measurements. `ares --self-check` lists what is
 recommended and what each quant would mean on the machine ([self-check.md](self-check.md)). The five
 smallest quants of the 27B and all of Flash-Next carry no MTP block: theirs is fetched beside them
-([Drafters](#drafters)).
+([Drafters](#drafters)). Every quant of the 35B carries its block.
 
 In the models directory a file is kept under its repository's name; `<file>.sha256` beside it marks that
 it was checked. Parts that two quants of Flash-Next share (the n-gram table, 26.8 GiB) are fetched
-once and hard-linked. Delete a quant by deleting its files.
+once and hard-linked, and so are the 35B's (its n-gram table is the second part of every quant: 10.7
+GiB in IQ4_NL for `UD-IQ1_S` to `UD-Q4_K_XL`, 14.3 GiB in Q5_1 for the `UD-Q5_K_*`, 20.3 GiB in Q8_0
+for `UD-Q6_K` and up, BF16 in BF16). Delete a quant by deleting its files.
 
 ## Weight types
 
@@ -94,7 +99,7 @@ the text without.
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
-| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default on the 27B when the file has one, and for both models by name; refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
+| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default on the 27B when the file has one, and for the 27B and Flash-Next by name (not for Qwen4 35B-A3B: on one 12 GiB card its block decoded slower than none); refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
 | `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts stay in VRAM: 2.49 GiB for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf` |
@@ -159,6 +164,8 @@ one setup on the date given, not general claims.
 | Qwen3.8 Flash-Next IQ2_XS | the same two 12 GiB cards | `--ram 8G`, MTP block from its file | 2026-11-16 | at `--ram 8G` a quarter of the experts were only on the SSD |
 | Qwen3.8 Flash-Next UD-Q3_K_XL | one RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G`, MTP block from its file | 2026-11-22 | the model's context of 262144 tokens, the K and V beyond 28,544 tokens in RAM |
 | Qwen3.8 Flash-Next UD-Q4_K_XL, 104 GiB | the same RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G` | 2026-11-22 | the file is larger than RAM: the experts that VRAM and RAM do not hold are read from the SSD while it runs |
+| Qwen4 35B-A3B UD-Q4_K_XL, 33.8 GiB | RTX 4070 + RTX 3060, 12 GiB each, with peer access, 31 GiB of RAM | `--ram 8G`, the model's context of 1048576 tokens, no drafter | 2026-12-06 | ready in 19 to 21 s (weights 3.1 s); 88 % of the experts in VRAM, 3.3 GiB of RAM tier; a prompt of 9637 tokens at 1471 to 1578 tokens/s, decode 75 to 78 tokens/s (tensor split; by layers 1515 and 62) |
+| Qwen4 35B-A3B UD-Q4_K_XL | the RTX 4070 alone, 31 GiB of RAM | `--ram 8G`, no drafter | 2026-12-06 | ready in 16 s; 32 % of the experts in VRAM, 7.9 GiB of RAM tier; prompt 1359 tokens/s, decode 39 tokens/s (with its MTP block 28.5: the block's experts take slots) |
 
 ## Recommended settings
 

@@ -171,6 +171,26 @@ impl<'g> Table<'g> {
             .ok_or_else(|| FileError::MissingTensor { name: name.to_owned() })
     }
 
+    /// Two matrices that read the same input, `a` of `rows_a` rows and `b` of
+    /// `rows_b` rows of `cols` values: from the tensor `merged` that holds the
+    /// rows of `a` and then those of `b` (as llama.cpp's converter writes such
+    /// pairs since Qwen4-35B-A3B, so that one product computes both), or from
+    /// the two tensors of their own when the file has no `merged`. The rows of
+    /// the merged tensor are cut as they are stored: each half is a view of
+    /// the file's bytes, whatever its type.
+    pub(crate) fn matrix_pair(
+        &mut self,
+        merged: &str,
+        [a, b]: [&str; 2],
+        cols: usize,
+        [rows_a, rows_b]: [usize; 2],
+    ) -> Result<(Matrix<'g>, Matrix<'g>), FileError> {
+        match self.optional_matrix(merged, cols, rows_a + rows_b)? {
+            Some(both) => Ok((both.slice(0..rows_a), both.slice(rows_a..rows_a + rows_b))),
+            None => Ok((self.matrix(a, cols, rows_a)?, self.matrix(b, cols, rows_b)?)),
+        }
+    }
+
     /// The stored bytes of `info`.
     pub(crate) fn bytes(&self, info: &'g TensorInfo) -> &'g [u8] {
         self.gguf.data(info)
@@ -204,6 +224,20 @@ impl<'g> Table<'g> {
     /// The vector `name` of `len` values decoded to `f32`.
     pub(crate) fn vector(&mut self, name: &str, len: usize) -> Result<Vec<f32>, FileError> {
         self.floats(name, &[len as u64])
+    }
+
+    /// The vector `name` of `len` values, stored as a vector or as a matrix of one column
+    /// (`[len, 1]`, as Qwen4-35B-A3B's BF16 file stores the gates of its shared experts).
+    pub(crate) fn vector_or_column(
+        &mut self,
+        name: &str,
+        len: usize,
+    ) -> Result<Vec<f32>, FileError> {
+        let column = [len as u64, 1];
+        match self.gguf.tensor(name) {
+            Some(info) if info.dims.as_slice() == column => self.floats(name, &column),
+            _ => self.vector(name, len),
+        }
     }
 
     /// The first tensor of the file that no one took and for which `ours`

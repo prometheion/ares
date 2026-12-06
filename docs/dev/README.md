@@ -58,6 +58,7 @@ repository and are not needed to build, run or test Ares.
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, the expert slots giving VRAM to a program that grows on the card, plans and speed without a cap |
 | [`server.md`](experiments/server.md) | priorities of requests |
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill |
+| [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference layer by layer and in its answers, its MTP block, speed and memory by placement, images |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode): the answers against the CPU reference and greedy generation, decisions per second on the 27B |
@@ -113,6 +114,9 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
+| `ARES_TEST_QWEN4_35B` | Qwen4-35B-A3B, the first part of its split file (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; for the tokenizer's tests any file with its vocabulary) |
+| `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
+| `ARES_TEST_QWEN4_35B_ANSWERS` | answers an engine wrote, which `qwen4exp_35b` judges with the reference (the file's form is in that test) |
 | `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |
 

@@ -41,6 +41,11 @@ struct World {
 
 /// A model by name that is there without its drafters, and a server that has them.
 fn world(name: &str) -> World {
+    world_drafting(name, true)
+}
+
+/// [`world`], of a model by name that drafts with its MTP block by default or not.
+fn world_drafting(name: &str, mtp_by_default: bool) -> World {
     let server = Server::start();
     let pace = Pace { first: 1 << 20, least: 1 << 20, most: 1 << 20, ..pace() };
     let hub = Hub::at(&server.origin, pace);
@@ -56,14 +61,16 @@ fn world(name: &str) -> World {
         source: SOURCE,
         quants: Box::leak(Box::new([Quant { name: "Q", files }])),
         mtp: single("MTP/mtp.gguf", &block),
-        dflash: single("dflash.gguf", b"no drafter at all"),
+        mtp_by_default,
+        dflash: Some(single("dflash.gguf", b"no drafter at all")),
         family: &[],
         shape: "",
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
     server.add(&SOURCE, &named.mtp.file, &block);
-    server.add(&SOURCE, &named.dflash.file, b"no drafter at all");
+    let dflash = named.dflash.as_ref().expect("the tiny model has one");
+    server.add(&SOURCE, &dflash.file, b"no drafter at all");
     let root = scratch(&format!("drafters-{name}"));
     let mut options = LoadOptions::new("tiny");
     (options.named, options.models_dir) = (Some(named), Some(root.clone()));
@@ -152,6 +159,19 @@ fn a_drafter_by_kind_is_fetched_written_in_both_levels_and_not_fetched_again() {
     assert_eq!(missing(&w.options), None);
     w.fetch().unwrap();
     assert_eq!(w.server.requests(), Vec::<String>::new());
+}
+
+/// A model by name whose block is slower than none where it was measured (`mtp_by_default`
+/// false, Qwen4 35B-A3B) drafts with nothing unless `--drafters` asks.
+#[test]
+fn a_model_by_name_that_drafts_with_none_by_default_fetches_its_block_only_when_asked() {
+    let mut w = world_drafting("not-by-default", false);
+    assert_eq!(missing(&w.options), None);
+    let none = plan(&w.options, Mode::Decide, &STOP).unwrap();
+    assert!(none.as_ref().is_none_or(|p| p.settled.is_empty() && p.open.is_empty()), "{none:?}");
+    w.options.drafters = Some(vec![Drafter::Mtp]);
+    let said = missing(&w.options).unwrap();
+    assert!(said.contains("MTP/mtp.gguf of someone/Model-GGUF"), "{said}");
 }
 
 fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {

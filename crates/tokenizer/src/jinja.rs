@@ -2,8 +2,8 @@
 //!
 //! Chat templates are written for Python's Jinja and run by llama.cpp's own
 //! interpreter, which differs from both Python and MiniJinja in many small
-//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing, `|trim` strips
-//! the ASCII white space only, `|length` of a string counts bytes. A prompt
+//! ways: `{{ true }}` prints `True`, `{{ none }}` prints nothing, `|length` of a
+//! string counts bytes. A prompt
 //! that differs in one character is a different model input, so this module
 //! does not run templates with the defaults of MiniJinja. It runs them in an
 //! environment that has only the filters, tests, functions and methods defined
@@ -11,9 +11,12 @@
 //! time that uses anything else in a way that would run.
 //!
 //! What the supported dialect covers is what the chat templates of the Qwen3.5
-//! family use: `if`, `for`, `set` (also on a `namespace`), `macro`, string
-//! concatenation, comparisons, `and` `or` `not`, `in`, slices, conditional
-//! expressions, and the names in [`FILTERS`], [`TESTS`] and [`METHODS`].
+//! family and of Qwen4 use: `if`, `for`, `set` (also on a `namespace`), `macro`,
+//! string concatenation, comparisons, `and` `or` `not`, `in`, slices,
+//! conditional expressions, dictionary literals, the `generation` blocks of
+//! Hugging Face's templates (which mark an assistant's text and write nothing of
+//! their own, as llama.cpp ignores them), and the names in [`FILTERS`],
+//! [`TESTS`] and [`METHODS`].
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -25,10 +28,21 @@ use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 use crate::json::{float_json, float_repr, write_string};
 
 /// The filters a template may use.
-const FILTERS: &[&str] = &["default", "items", "length", "safe", "string", "tojson", "trim"];
+const FILTERS: &[&str] =
+    &["default", "items", "length", "safe", "sort", "string", "tojson", "trim"];
 /// The tests a template may use.
-const TESTS: &[&str] =
-    &["defined", "false", "iterable", "mapping", "none", "sequence", "string", "true", "undefined"];
+const TESTS: &[&str] = &[
+    "boolean",
+    "defined",
+    "false",
+    "iterable",
+    "mapping",
+    "none",
+    "sequence",
+    "string",
+    "true",
+    "undefined",
+];
 /// The methods a template may call on a string or a mapping.
 const METHODS: &[&str] = &[
     "endswith",
@@ -112,6 +126,7 @@ pub(crate) struct Unsupported {
 /// in the server's step loop is not an answer to a request. The `reverse` filter
 /// below has the same result and no such case.
 pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
+    let source = &without_generation_blocks(source);
     let syntax = Default::default();
     let whitespace = minijinja::machinery::WhitespaceConfig {
         keep_trailing_newline: false,
@@ -143,6 +158,43 @@ pub(crate) fn prepare(source: &str) -> Result<String, Vec<Unsupported>> {
         rewritten.replace_range(edit.start..edit.end, edit.text);
     }
     Ok(rewritten)
+}
+
+/// The template with every `{% generation %}` and `{% endgeneration %}` of Hugging Face's
+/// templates (which mark the text of an assistant for training, and which MiniJinja does not
+/// know) turned into `{% if true %}` and `{% endif %}` with the same marks of white space
+/// control: what is between them is written as it is, as llama.cpp's interpreter does.
+fn without_generation_blocks(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find("{%") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find("%}") else { break };
+        let inner = &rest[2..end];
+        let (left, body) = match inner.strip_prefix(['-', '+']) {
+            Some(body) => (&inner[..1], body),
+            None => ("", inner),
+        };
+        let (body, right) = match body.strip_suffix(['-', '+']) {
+            Some(body) => (body, &inner[inner.len() - 1..]),
+            None => (body, ""),
+        };
+        let statement = match body.trim() {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match statement {
+            Some(statement) => {
+                let _ = write!(out, "{{%{left} {statement} {right}%}}");
+            }
+            None => out.push_str(&rest[..end + 2]),
+        }
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A change to the text of a template.
@@ -397,7 +449,7 @@ impl Check<'_> {
                 self.args(&c.args);
             }
             Expr::List(l) => l.items.iter().for_each(|i| self.expr(i)),
-            Expr::Map(_) => self.flag("a dictionary literal", span),
+            Expr::Map(m) => m.keys.iter().chain(&m.values).for_each(|e| self.expr(e)),
         }
     }
 }
@@ -421,6 +473,7 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("length", length);
     env.add_filter("reverse", reverse);
     env.add_filter("safe", safe);
+    env.add_filter("sort", sort);
     env.add_filter("string", string);
     env.add_filter("tojson", tojson);
     env.add_filter("trim", |value: Value| trim(&value));
@@ -433,6 +486,7 @@ pub(crate) fn environment() -> Environment<'static> {
     // llama.cpp calls undefined values and mappings iterable and sequences too.
     env.add_test("iterable", is_sequence_like);
     env.add_test("sequence", is_sequence_like);
+    env.add_test("boolean", |v: Value| v.kind() == ValueKind::Bool);
     env.add_test("true", |v: Value| v.kind() == ValueKind::Bool && v.is_true());
     env.add_test("false", |v: Value| v.kind() == ValueKind::Bool && !v.is_true());
     env
@@ -498,34 +552,39 @@ fn number_text(value: &Value) -> Result<String, Error> {
     Ok(text)
 }
 
-/// C's `isspace` in the C locale, which is what llama.cpp strips and splits by.
-fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+/// White space as Python's `str.isspace()` has it, which is what `strip` and `|trim` cut
+/// (llama.cpp since 2026-11, ggml-org/llama.cpp `common/jinja/string.cpp`; before, it cut C's
+/// `isspace` in the C locale, the ASCII white space only).
+fn is_space(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x09..=0x0D
+            | 0x1C..=0x20
+            | 0x85
+            | 0xA0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+    )
 }
 
 fn strip_bytes(text: &str, left: bool, right: bool, chars: Option<&str>) -> Result<String, Error> {
-    let matches = |b: u8| match chars {
-        Some(chars) => chars.as_bytes().contains(&b),
-        None => is_space(b),
+    let matches = |c: char| match chars {
+        Some(chars) => chars.contains(c),
+        None => is_space(c),
     };
-    if chars.is_some_and(|c| !c.is_ascii()) {
-        return Err(unsupported("strip with characters outside ASCII".into()));
-    }
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut end = bytes.len();
+    let mut cut = text;
     if left {
-        while start < end && matches(bytes[start]) {
-            start += 1;
-        }
+        cut = cut.trim_start_matches(matches);
     }
     if right {
-        while end > start && matches(bytes[end - 1]) {
-            end -= 1;
-        }
+        cut = cut.trim_end_matches(matches);
     }
-    // Only ASCII bytes are cut, so the rest is whole characters.
-    Ok(text[start..end].to_owned())
+    Ok(cut.to_owned())
 }
 
 /// `|trim`. Other values than strings are turned into text first, the way
@@ -617,6 +676,48 @@ fn reverse(value: Value) -> Result<Vec<Value>, Error> {
         ValueKind::Undefined => Ok(Vec::new()),
         kind => Err(unsupported(format!("[::-1] on a {kind}"))),
     }
+}
+
+/// `|sort`, `|sort(reverse=true)`, `|sort(attribute='name')`: the items of a list in the order
+/// of their values (or of the attribute of each), numbers by their value and strings by their
+/// bytes, as llama.cpp compares them; items with equal keys keep their order (llama.cpp's
+/// order of such items is not defined).
+fn sort(value: Value, reverse: Option<Value>, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+    let reverse = reverse.or(kwargs.get("reverse")?).is_some_and(|r| r.is_true());
+    let attribute: Option<Value> = kwargs.get("attribute")?;
+    let _case_sensitive: Option<Value> = kwargs.get("case_sensitive")?;
+    kwargs.assert_all_used()?;
+    let mut items: Vec<Value> = match value.kind() {
+        // A list, or what `+` of two lists gives, which MiniJinja keeps as an iterable.
+        ValueKind::Seq | ValueKind::Iterable => value.try_iter()?.collect(),
+        ValueKind::Undefined => Vec::new(),
+        kind => return Err(unsupported(format!("the filter sort on a {kind}"))),
+    };
+    let key = |item: &Value| -> Result<Value, Error> {
+        match &attribute {
+            Some(name) => item.get_item(name),
+            None => Ok(item.clone()),
+        }
+    };
+    let mut keyed = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        let k = key(&item)?;
+        let comparable = matches!(k.kind(), ValueKind::Number | ValueKind::String);
+        if !comparable
+            || keyed.first().is_some_and(|(first, _): &(Value, Value)| first.kind() != k.kind())
+        {
+            return Err(unsupported(format!(
+                "the filter sort on items whose keys are not all numbers or all strings ({})",
+                k.kind()
+            )));
+        }
+        keyed.push((k, item));
+    }
+    keyed.sort_by(|(a, _), (b, _)| {
+        let order = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        if reverse { order.reverse() } else { order }
+    });
+    Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
 fn items(value: Value) -> Result<Vec<Value>, Error> {

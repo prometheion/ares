@@ -21,10 +21,11 @@ use crate::reasoning::Splitter;
 use crate::reasoning::templates::streamed;
 use crate::sorter::{Piece, Sorter};
 
-const FILES: [(&str, &str); 3] = [
+const FILES: [(&str, &str); 4] = [
     ("ARES_TEST_QWEN35_0_8B", "Qwen3.5-0.8B"),
     ("ARES_TEST_QWEN38_27B", "Qwen3.8-27B"),
     ("ARES_TEST_FLASH_NEXT", "Qwen3.8-Flash-Next"),
+    ("ARES_TEST_QWEN4_35B", "Qwen4-35B-A3B"),
 ];
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}"#;
@@ -116,9 +117,11 @@ fn a_call_opened_inside_the_thinking_goes_back_as_the_template_writes_a_call_aft
         let thinking = format.thinking.clone().expect(name);
         let tools = format.tools.clone().expect(name);
         assert_eq!((tools.trigger(), thinking.end_tag()), ("<tool_call>", "</think>"), "{name}");
-        assert_eq!(
-            (thinking.start.as_str(), thinking.end.as_str()),
-            ("<think>\n", "\n</think>\n\n")
+        // Qwen3.x writes the tags on lines of their own, Qwen4 without white space.
+        assert!(
+            [("<think>\n", "\n</think>\n\n"), ("<think>", "</think>")]
+                .contains(&(thinking.start.as_str(), thinking.end.as_str())),
+            "{name}: {thinking:?}"
         );
         let call = format!(
             "{}get_weather{}{}city{}Köln{}{}days{}3{}{}",

@@ -3696,3 +3696,147 @@ fn the_mtp_block_of_the_model_file_and_a_draft_vocabulary_change_no_token() {
     assert!(drafts.iter().all(|t| vocabulary.contains(t)), "a draft outside the vocabulary");
     assert_eq!(with_vocabulary, plain, "drafts from a draft vocabulary changed the text");
 }
+
+/// The questions the server's tests ask Qwen4-35B-A3B, as prompts of its own template with
+/// thinking off.
+fn qwen4_prompts(gguf: &Gguf) -> Vec<Vec<u32>> {
+    let tokenizer = ares_tokenizer::Tokenizer::from_gguf(gguf).expect("the tokenizer");
+    let options = ChatOptions {
+        add_generation_prompt: true,
+        enable_thinking: false,
+        ..ChatOptions::default()
+    };
+    let special = ares_tokenizer::EncodeOptions { add_special: true, parse_special: true };
+    [
+        "Erkl\u{e4}re in drei S\u{e4}tzen, warum der Himmel blau ist.",
+        "Explain in three sentences why the sky is blue.",
+        "Explain in three sentences how a hash table works.",
+    ]
+    .into_iter()
+    .map(|question| {
+        let message = ares_tokenizer::Message::new("user", question);
+        let text = tokenizer.render_chat(&[message], &[], &options).expect("the template");
+        tokenizer.encode(text, special)
+    })
+    .collect()
+}
+
+/// How far below the reference's most likely token, in its logits (natural log-probability),
+/// a token of a greedy answer of the real Qwen4-35B-A3B on the devices may be, read along the
+/// answer. **A measured bound, not a near tie**: the device's answers to this model are not the
+/// reference's up to near ties (`LOGIT_ERROR`), and which of the two the model's BF16 weights
+/// side with is open (`docs/dev/experiments/qwen4-35b.md`). The bound holds the drift where it
+/// was measured, with a little room, so that a change that moves it further fails. Measured
+/// 2026-12-06 in two runs (RTX 4070 and RTX 3060, UD-Q4_K_XL, three answers of 32 tokens in six
+/// placements and ways to serve a miss): 36 and 37 of 576 tokens were not the reference's most
+/// likely, the furthest 2.39 and 2.46 below it (the German answer, with the CPU's share on two
+/// devices by layers), most of them 0.2 to 1.1 below. Which tokens part varies from run to run
+/// where the CPU computes a share. The device's layers are each as close to the reference as Flash-Next's
+/// (`every_layer_of_a_real_model_against_the_reference` in `qwen4exp_device`), but over the 40
+/// layers the differences grow four times as far as over Flash-Next's 48: the residual after the
+/// last layer of a prompt read in steps of eight rows is 21 % off the reference's (Flash-Next
+/// 6.5 %), and half of the rows of a layer pick other experts somewhere.
+const QWEN4_BEHIND: f32 = 3.0;
+
+/// The share of the tokens of those answers that may be other than the reference's most likely
+/// (6.3 % and 6.4 % measured, 7 of 96 in the placements with the most).
+const QWEN4_OTHER: f64 = 0.08;
+
+/// Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`, the first part of its file) through the runtime, in
+/// every placement, with every expert that has no slot uploaded and with the CPU computing its
+/// share: the greedy answers to the questions of the server's tests stay within the drift from
+/// the CPU reference measured when the model came (not within near ties of it), read along the
+/// answer: every token at most [`QWEN4_BEHIND`] below the reference's most likely one, and at
+/// most [`QWEN4_OTHER`] of them other than it. Only some of its experts have a slot: the rest
+/// come from the file as the steps pick them. Each layer against the reference:
+/// `qwen4exp_device`, `every_layer_of_a_real_model_against_the_reference`; answers judged by
+/// near ties: `qwen4exp_35b`, `answers_of_an_engine_are_the_references_up_to_near_ties`.
+#[test]
+fn qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_placement() {
+    if !enabled() {
+        return;
+    }
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN4_35B").map(PathBuf::from) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_35B to the first part of Qwen4-35B-A3B's file");
+        return;
+    };
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w).keep_residual(false);
+    let prompts = qwen4_prompts(&gguf);
+    let answered = 32;
+    let (mut worst, mut other, mut all_tokens) = (0.0f32, 0usize, 0usize);
+    for placement in placements() {
+        for serve in [Serve::Stream, Serve::Measured] {
+            let what = format!("{placement:?}, {serve:?}");
+            let devices = open_devices(placement);
+            let mut opts = options(placement, c.n_layer, 16, MAX_ROWS, MAX_ROWS);
+            // The model's own sizes decide the slots; a step's misses come from the file.
+            (opts.reserve, opts.serve, opts.cpu_workers) = (None, serve, None);
+            let started = std::time::Instant::now();
+            let inner = Arc::new(
+                Qwen4Exp::new(
+                    Gguf::open(&path).unwrap(),
+                    byte_tokenizer(None),
+                    "made",
+                    &devices,
+                    opts,
+                    CELLS,
+                )
+                .expect("the model opens"),
+            );
+            let config = RuntimeConfig {
+                pages: 16,
+                cells_per_page: 128,
+                max_slots: SLOTS,
+                ..RuntimeConfig::default()
+            };
+            let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
+            let mut gpu = GpuConfig::new(&config, &*model);
+            gpu.ram_limit += 2 << 30;
+            gpu.vram_headroom = 512 << 20;
+            let runtime =
+                Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+            let loaded = started.elapsed().as_secs_f64();
+            for (i, prompt) in prompts.iter().enumerate() {
+                let answer = ask(&runtime, 1 + i as u64, prompt, answered);
+                let all: Vec<u32> = prompt.iter().chain(&answer).copied().collect();
+                let window = reference
+                    .window(&SequenceState::new(&c), &all, LogitRows::All)
+                    .expect("the prompt and the answer");
+                for (at, &token) in answer.iter().enumerate() {
+                    let logits = window.logits_of(prompt.len() - 1 + at).unwrap();
+                    let best = logits.iter().copied().fold(f32::MIN, f32::max);
+                    let behind = best - logits[token as usize];
+                    all_tokens += 1;
+                    if behind > 0.0 {
+                        other += 1;
+                        worst = worst.max(behind);
+                        eprintln!(
+                            "  {what}, question {i}: token {at} {behind:.3} below the most likely"
+                        );
+                    }
+                    assert!(
+                        behind <= QWEN4_BEHIND,
+                        "{what}, question {i}: token {at} of {answer:?} is {token}, {behind:.3} \
+                         below the reference's most likely; at most {QWEN4_BEHIND} is allowed"
+                    );
+                }
+            }
+            let stats = inner.take_store_stats().expect("the parts are open");
+            eprintln!(
+                "RES {what}: loaded in {loaded:.1} s, {} picks, {} hits, answers in {:.1} s",
+                stats.picks,
+                stats.hits,
+                started.elapsed().as_secs_f64() - loaded
+            );
+            runtime.shutdown();
+        }
+    }
+    eprintln!(
+        "TIE {other} of {all_tokens} tokens other than the reference's most likely; the furthest \
+         {worst:.3} below it"
+    );
+    assert!(other as f64 <= QWEN4_OTHER * all_tokens as f64, "{other} of {all_tokens}");
+}

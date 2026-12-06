@@ -1,7 +1,9 @@
 //! The tokenizer of a real model against llama.cpp's results.
 //!
-//! These tests need a model file, so they run only when `ARES_TEST_QWEN35_0_8B`
-//! names one and say so otherwise:
+//! These tests need a model file, so they run only when `ARES_TEST_QWEN35_0_8B` (a
+//! Qwen3.5 or Qwen3.8 file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
+//! its file, or any file with its vocabulary) names one, for each model named, and say
+//! so otherwise:
 //!
 //! ```text
 //! ARES_TEST_QWEN35_0_8B=/path/to/Qwen3.5-0.8B-Q4_K_M.gguf \
@@ -19,17 +21,35 @@ use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::Gguf;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
 
-fn model() -> Option<(Gguf, Tokenizer)> {
-    let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
-        eprintln!(
-            "skipped: set ARES_TEST_QWEN35_0_8B=<model.gguf> to compare a real tokenizer with \
-             llama.cpp"
-        );
-        return None;
-    };
-    let gguf = Gguf::open(&path).unwrap();
-    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    Some((gguf, tokenizer))
+/// A model file the environment names, and the golden token ids of its vocabulary.
+struct Model {
+    gguf: Gguf,
+    tokenizer: Tokenizer,
+    /// The pre-tokenizer its file names (`tokenizer.ggml.pre`).
+    pre: &'static str,
+    /// The file in `tests/golden` with llama.cpp's ids of the corpus for its vocabulary.
+    ids: &'static str,
+}
+
+fn models() -> Vec<Model> {
+    let named = [
+        ("ARES_TEST_QWEN35_0_8B", "qwen35", "qwen35_ids.txt"),
+        ("ARES_TEST_QWEN4_35B", "qwen4", "qwen4_ids.txt"),
+    ];
+    let mut found = Vec::new();
+    for (variable, pre, ids) in named {
+        let Some(path) = std::env::var_os(variable) else {
+            eprintln!(
+                "skipped for {pre}: set {variable}=<model.gguf> to compare a real tokenizer with \
+                 llama.cpp"
+            );
+            continue;
+        };
+        let gguf = Gguf::open(&path).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        found.push(Model { gguf, tokenizer, pre, ids });
+    }
+    found
 }
 
 fn golden_dir() -> PathBuf {
@@ -54,8 +74,13 @@ fn options(special: bool) -> EncodeOptions {
 
 #[test]
 fn gives_the_token_ids_of_llama_cpp_for_the_corpus() {
-    let Some((_, tokenizer)) = model() else { return };
-    let golden = std::fs::read_to_string(golden_dir().join("qwen35_ids.txt")).unwrap();
+    for model in models() {
+        token_ids_of_llama_cpp(&model.tokenizer, model.ids);
+    }
+}
+
+fn token_ids_of_llama_cpp(tokenizer: &Tokenizer, ids: &str) {
+    let golden = std::fs::read_to_string(golden_dir().join(ids)).unwrap();
     let mut expected: HashMap<(String, bool), Vec<u32>> = HashMap::new();
     for line in golden.lines() {
         let mut fields = line.splitn(3, '\t');
@@ -75,12 +100,17 @@ fn gives_the_token_ids_of_llama_cpp_for_the_corpus() {
             tokens += got.len();
         }
     }
-    eprintln!("{} files, {tokens} token ids equal to llama.cpp's", files.len());
+    eprintln!("{ids}: {} files, {tokens} token ids equal to llama.cpp's", files.len());
 }
 
 #[test]
 fn decodes_the_corpus_to_the_text_it_came_from() {
-    let Some((_, tokenizer)) = model() else { return };
+    for Model { tokenizer, .. } in models() {
+        decodes_the_corpus(&tokenizer);
+    }
+}
+
+fn decodes_the_corpus(tokenizer: &Tokenizer) {
     for (name, text) in corpus() {
         for special in [true, false] {
             let ids = tokenizer.encode(&text, options(special));
@@ -100,8 +130,14 @@ fn decodes_the_corpus_to_the_text_it_came_from() {
 
 #[test]
 fn knows_the_vocabulary_of_the_qwen_models() {
-    let Some((gguf, tokenizer)) = model() else { return };
-    assert_eq!(gguf.str("tokenizer.ggml.pre"), Some("qwen35"));
+    for model in models() {
+        knows_the_vocabulary(&model);
+    }
+}
+
+fn knows_the_vocabulary(model: &Model) {
+    let (gguf, tokenizer) = (&model.gguf, &model.tokenizer);
+    assert_eq!(gguf.str("tokenizer.ggml.pre"), Some(model.pre));
     assert_eq!(tokenizer.n_tokens(), 248_320);
     assert!(!tokenizer.adds_bos() && !tokenizer.adds_eos());
     let id = |text| tokenizer.special_token_id(text).unwrap();
@@ -114,13 +150,19 @@ fn knows_the_vocabulary_of_the_qwen_models() {
     assert!(tokenizer.is_end_of_generation(end) && tokenizer.is_end_of_generation(endoftext));
     assert!(!tokenizer.is_end_of_generation(start));
     assert_eq!(tokenizer.kind(start), Some(TokenKind::Control));
-    assert_eq!(tokenizer.kind(id("<think>")), Some(TokenKind::UserDefined));
+    // Qwen4 makes the tags of thinking and of tool calls control tokens, Qwen3.5 user defined.
+    let tag = if model.pre == "qwen4" { TokenKind::Control } else { TokenKind::UserDefined };
+    for text in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
+        assert_eq!(tokenizer.kind(id(text)), Some(tag), "{text}");
+    }
     assert_eq!(tokenizer.kind(248_077), Some(TokenKind::Unused));
     assert_eq!(tokenizer.kind(0), Some(TokenKind::Normal));
     // The user defined tags are found without asking, the control tokens only on request.
     let text = "<think>x</think><|im_end|>";
     assert_eq!(tokenizer.encode(text, options(true)), [id("<think>"), 87, id("</think>"), end]);
-    assert!(!tokenizer.encode(text, options(false)).contains(&end));
+    let plain = tokenizer.encode(text, options(false));
+    assert!(!plain.contains(&end));
+    assert_eq!(plain.contains(&id("<think>")), tag == TokenKind::UserDefined);
 }
 
 fn get<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
@@ -245,7 +287,12 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 #[test]
 fn renders_the_prompts_of_llama_cpp() {
-    let Some((gguf, tokenizer)) = model() else { return };
+    for Model { gguf, tokenizer, .. } in models() {
+        renders_the_prompts(&gguf, &tokenizer);
+    }
+}
+
+fn renders_the_prompts(gguf: &Gguf, tokenizer: &Tokenizer) {
     let template = gguf.str("tokenizer.chat_template").expect("the model has a chat template");
     let name = format!("chat_{:016x}.jsonl", fnv1a(template.as_bytes()));
     let path = golden_dir().join(&name);
@@ -285,14 +332,17 @@ fn renders_the_prompts_of_llama_cpp() {
 fn agrees_with_llama_tokenize() {
     let Some(binary) = std::env::var_os("ARES_TEST_LLAMA_TOKENIZE") else {
         eprintln!(
-            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN35_0_8B) \
-             to compare with the program"
+            "skipped: set ARES_TEST_LLAMA_TOKENIZE=<llama-tokenize> (and ARES_TEST_QWEN35_0_8B \
+             or ARES_TEST_QWEN4_35B) to compare with the program"
         );
         return;
     };
-    let Some((gguf, tokenizer)) = model() else { return };
-    let model_path = gguf.path(0).to_owned();
+    for Model { gguf, tokenizer, .. } in models() {
+        agrees_with(Path::new(&binary), gguf.path(0), &tokenizer);
+    }
+}
 
+fn agrees_with(binary: &Path, model_path: &Path, tokenizer: &Tokenizer) {
     let mut texts = corpus();
     let mut rng = 0x1234_5678_9ABC_DEF1u64;
     let mut next = |n: usize| {
@@ -351,7 +401,7 @@ fn agrees_with_llama_tokenize() {
         let mut command = std::process::Command::new(binary);
         command
             .arg("-m")
-            .arg(&model_path)
+            .arg(model_path)
             .args(["--ids", "--no-escape", "--log-disable", "-f"])
             .arg(&file);
         if !special {
@@ -372,7 +422,6 @@ fn agrees_with_llama_tokenize() {
             inner.split(',').map(|id| id.trim().parse().unwrap()).collect()
         }
     };
-    let binary = PathBuf::from(binary);
     let work = std::sync::Mutex::new(
         texts.iter().flat_map(|t| [(t, true), (t, false)]).collect::<Vec<_>>(),
     );
@@ -383,7 +432,7 @@ fn agrees_with_llama_tokenize() {
                     let Some(((name, text), special)) = work.lock().unwrap().pop() else { break };
                     assert_eq!(
                         tokenizer.encode(text, options(special)),
-                        run(&binary, name, text, special),
+                        run(binary, name, text, special),
                         "{name} (special: {special})"
                     );
                 }

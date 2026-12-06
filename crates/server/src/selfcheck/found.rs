@@ -3,8 +3,9 @@
 //! GGUF metadata says, not by their names. The 0.8B the correctness run needs is
 //! fetched into the models directory when none is found (`small`).
 //!
-//! The check knows three models (the small Qwen3.5 0.8B, Qwen3.8 27B and
-//! Qwen3.8 Flash-Next) and Flash-Next's MTP block in a file of its own. Of
+//! The check knows four models (the small Qwen3.5 0.8B, Qwen3.8 27B, Qwen3.8
+//! Flash-Next and Qwen4 35B-A3B) and Flash-Next's MTP block in a file of its own
+//! (Qwen4 35B-A3B carries its block in every quant). Of
 //! several files of one model, the files the documentation names come first
 //! in its order, then the others, the largest first: the first that loads is
 //! the one measured.
@@ -34,16 +35,20 @@ pub enum Role {
     Small,
     /// Qwen3.8 27B: `qwen35`, 64 blocks of width 5120.
     Dense,
-    /// Qwen3.8 Flash-Next: `qwen4exp`.
+    /// Qwen3.8 Flash-Next: `qwen4exp`, 48 layers of width 2560.
     FlashNext,
     /// Flash-Next's MTP block in a file of its own: `qwen4exp-mtp` as Strata packs it, or
     /// `qwen4exp` with the block alone as its last layer (unsloth's MTP file, and the drafters Ares
     /// writes of it).
     FlashNextDrafter,
+    /// Qwen4 35B-A3B: `qwen4exp`, 40 layers of width 2048 (its MTP block, which every quant
+    /// carries, not counted).
+    Qwen4,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [Role::Small, Role::Dense, Role::FlashNext, Role::FlashNextDrafter];
+    pub const ALL: [Role; 5] =
+        [Role::Small, Role::Dense, Role::FlashNext, Role::FlashNextDrafter, Role::Qwen4];
 
     /// The model's name in a report.
     pub fn name(self) -> &'static str {
@@ -52,6 +57,7 @@ impl Role {
             Role::Dense => "Qwen3.8 27B",
             Role::FlashNext => "Qwen3.8 Flash-Next",
             Role::FlashNextDrafter => "Qwen3.8 Flash-Next MTP block",
+            Role::Qwen4 => "Qwen4 35B-A3B",
         }
     }
 
@@ -65,6 +71,10 @@ impl Role {
                 "Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf",
             ],
             Role::FlashNextDrafter => &["mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"],
+            Role::Qwen4 => &[
+                "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+            ],
         }
     }
 
@@ -76,15 +86,19 @@ impl Role {
             Role::FlashNext | Role::FlashNextDrafter => {
                 "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF"
             }
+            Role::Qwen4 => "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
         }
     }
 
-    /// The role of a model file, from its metadata.
+    /// The role of a model file, from its metadata. The two `qwen4exp` models are told apart by
+    /// their layers, and by their width where the file gives one: the MTP drafters Ares writes
+    /// (`ares_model::drafters`) give none.
     fn of(architecture: &str, blocks: Option<u64>, width: Option<u64>) -> Option<Role> {
         match (architecture, blocks, width) {
             ("qwen35", Some(24), Some(1024)) => Some(Role::Small),
             ("qwen35", Some(64), Some(5120)) => Some(Role::Dense),
-            ("qwen4exp", ..) => Some(Role::FlashNext),
+            ("qwen4exp", Some(48), None | Some(2560)) => Some(Role::FlashNext),
+            ("qwen4exp", Some(40), None | Some(2048)) => Some(Role::Qwen4),
             ("qwen4exp-mtp", ..) => Some(Role::FlashNextDrafter),
             _ => None,
         }
@@ -291,6 +305,8 @@ fn look(file: &Path) -> Result<Option<Candidate>, String> {
     // drafters Ares writes of it into `<models-dir>/drafters/`) is the drafter, not the model.
     let role = match Role::of(&architecture, blocks, width) {
         Some(Role::FlashNext) if MtpWeights::is_block_file(&gguf) => Role::FlashNextDrafter,
+        // Qwen4 35B-A3B's block alone: every quant carries the block it drafts with.
+        Some(Role::Qwen4) if MtpWeights::is_block_file(&gguf) => return Ok(None),
         Some(role) => role,
         None => return Ok(None),
     };
@@ -342,21 +358,55 @@ mod tests {
             .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
             .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
-        // Flash-Next, and its MTP block alone under the model's architecture (as unsloth ships it
-        // and as Ares writes its drafters), and as Strata packs it.
+        // Flash-Next, and its MTP block alone under the model's architecture: as unsloth ships it
+        // (with the model's width), as Ares writes its drafters (the metadata `Full::mtp` writes:
+        // no width), and as Strata packs it.
         Builder::new()
             .str("general.architecture", "qwen4exp")
-            .u32("qwen4exp.block_count", 40)
+            .u32("qwen4exp.block_count", 48)
+            .u32("qwen4exp.embedding_length", 2560)
             .tensor_f32("blk.0.ffn_gate_inp.weight", &[4], &[0.0; 4])
             .write(dir.join("flash.gguf"))
             .unwrap();
         std::fs::create_dir_all(dir.join("drafters")).unwrap();
         Builder::new()
             .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 49)
+            .u32("qwen4exp.embedding_length", 2560)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor_f32("blk.48.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"))
+            .unwrap();
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 49)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor_f32("blk.48.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("drafters/0123-mtp-unsloth-q4.gguf"))
+            .unwrap();
+        // Qwen4 35B-A3B with the block it carries, and its block alone, which is no role.
+        let qwen4 = |file: &str, model: bool| {
+            let builder = Builder::new()
+                .str("general.architecture", "qwen4exp")
+                .u32("qwen4exp.block_count", 41)
+                .u32("qwen4exp.embedding_length", 2048)
+                .u32("qwen4exp.nextn_predict_layers", 1)
+                .tensor_f32("blk.40.nextn.eh_proj.weight", &[4], &[0.0; 4]);
+            let builder = match model {
+                true => builder.tensor_f32("blk.0.ffn_gate_inp.weight", &[4], &[0.0; 4]),
+                false => builder,
+            };
+            builder.write(dir.join(file)).unwrap();
+        };
+        qwen4("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", true);
+        qwen4("mtp-Qwen4-35B-A3B-Q8_0.gguf", false);
+        // A drafter Ares wrote of it: no width either.
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
             .u32("qwen4exp.block_count", 41)
             .u32("qwen4exp.nextn_predict_layers", 1)
             .tensor_f32("blk.40.nextn.eh_proj.weight", &[4], &[0.0; 4])
-            .write(dir.join("drafters/0123-mtp-unsloth-q4.gguf"))
+            .write(dir.join("drafters/4567-mtp-4567-q4.gguf"))
             .unwrap();
         Builder::new()
             .str("general.architecture", "qwen4exp-mtp")
@@ -381,10 +431,16 @@ mod tests {
             ["Qwen3.8-27B-UD-Q4_K_S.gguf", "Qwen3.8-27B-UD-IQ2_XXS.gguf", "other-27b.gguf"]
         );
         assert_eq!(names(Role::FlashNext), ["flash.gguf"]);
+        assert_eq!(names(Role::Qwen4), ["Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"]);
         let mut drafters = names(Role::FlashNextDrafter);
         drafters.sort();
-        assert_eq!(drafters, ["0123-mtp-unsloth-q4.gguf", "packed.gguf"]);
-        assert_eq!(found.passed_over.len(), 3, "{:?}", found.passed_over);
+        assert_eq!(
+            drafters,
+            ["0123-mtp-unsloth-q4.gguf", "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", "packed.gguf"]
+        );
+        // The block of Qwen4 35B-A3B alone (its own file and the one Ares wrote) is passed over
+        // with the broken files.
+        assert_eq!(found.passed_over.len(), 5, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
     }
 

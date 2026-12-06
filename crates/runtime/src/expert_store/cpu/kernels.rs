@@ -2046,6 +2046,23 @@ mod tests {
                 );
             }
         }
+        // The pairs of Qwen4-35B-A3B's files at its widths, whose inner width of 512 lets its
+        // downs be K-quants.
+        for (gate_ty, down_ty) in [
+            (GgmlType::Q4_K, GgmlType::Q5_K),
+            (GgmlType::Q4_K, GgmlType::Q6_K),
+            (GgmlType::Q5_K, GgmlType::Q6_K),
+            (GgmlType::IQ2_XXS, GgmlType::Q4_K),
+            (GgmlType::Q6_K, GgmlType::Q8_0),
+        ] {
+            for n_rows in [1, 4, 8] {
+                let error = check_at(gate_ty, down_ty, 2048, 512, n_rows, detected);
+                assert!(
+                    error.is_finite() && error < 2e-3,
+                    "{gate_ty} and {down_ty} at 2048 x 512, {n_rows} rows: {error:e}"
+                );
+            }
+        }
     }
 
     /// A written kernel and the decoded path compute the same products: an expert of each

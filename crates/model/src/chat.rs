@@ -32,6 +32,9 @@ pub(crate) struct ModelText {
     pub projector: Option<(Arc<Projector>, usize)>,
     /// The values of a row of the model, which an image's rows must have.
     pub width: u32,
+    /// The control tokens of the tags `format` names (Qwen4's thinking and tool call tags):
+    /// written into a reply as their text, which the front end reads them by.
+    preserved: Vec<u32>,
 }
 
 impl ModelText {
@@ -43,13 +46,15 @@ impl ModelText {
             .map_or(0, |since| since.as_secs());
         let chat = ChatOptions::default();
         let format = chat_format(&tokenizer, &chat);
-        Self { name, context, created, tokenizer, chat, format, projector: None, width }
+        let preserved = preserved_tags(&tokenizer, &format);
+        Self { name, context, created, tokenizer, chat, format, projector: None, width, preserved }
     }
 
     /// Renders chat prompts with `options`: whether the model thinks, and
     /// the variables a server passes to the chat template.
     pub(crate) fn set_chat_options(&mut self, options: ChatOptions) {
         self.format = chat_format(&self.tokenizer, &options);
+        self.preserved = preserved_tags(&self.tokenizer, &self.format);
         self.chat = options;
     }
 
@@ -114,6 +119,10 @@ impl ModelText {
     }
 
     pub(crate) fn piece(&self, token: u32, text: &mut Vec<u8>) {
+        if self.preserved.contains(&token) {
+            text.extend_from_slice(self.tokenizer.piece(token, true).unwrap_or_default());
+            return;
+        }
         piece(&self.tokenizer, token, text);
     }
 
@@ -578,6 +587,37 @@ fn continued(
     }
 }
 
+/// The tokens of the tags in `format` (the thinking's opening and closing tags, the tags of a
+/// tool call) that are control tokens, which a reply would leave out of its text: llama.cpp's
+/// "preserved tokens". Qwen4's vocabulary makes `<think>`, `</think>`, `<tool_call>` and
+/// `</tool_call>` control tokens, where Qwen3.5's makes them user defined ones, which a reply
+/// writes anyway.
+pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(thinking) = &format.thinking {
+        texts.extend([thinking.start.as_str(), thinking.end.as_str()]);
+    }
+    if let Some(tools) = &format.tools {
+        texts.extend([
+            tools.call_open.as_str(),
+            tools.name_close.as_str(),
+            tools.param_open.as_str(),
+            tools.key_close.as_str(),
+            tools.param_close.as_str(),
+            tools.call_close.as_str(),
+        ]);
+    }
+    let mut ids: Vec<u32> = texts
+        .iter()
+        .flat_map(|text| text.split_ascii_whitespace())
+        .filter_map(|tag| tokenizer.special_token_id(tag))
+        .filter(|&id| tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Appends the bytes of the text of `token` to `text`.
 pub(crate) fn piece(tokenizer: &Tokenizer, token: u32, text: &mut Vec<u8>) {
     if let Ok(bytes) = tokenizer.piece(token, false) {
@@ -592,7 +632,43 @@ mod tests {
     /// A byte-level tokenizer of its own, written as a model file: every byte
     /// a token, `he` and `llo` merged (so that a token can span a place the
     /// tests look for), and the two tags of a turn as control tokens.
+    #[test]
+    fn a_reply_writes_the_tags_of_thinking_even_where_they_are_control_tokens() {
+        // Qwen4: <think> and </think> are control tokens, which a reply leaves out otherwise.
+        let tokenizer = tiny_tokenizer_with(&["<think>", "</think>"]);
+        let think = tokenizer.special_token_id("<think>").unwrap();
+        let end_think = tokenizer.special_token_id("</think>").unwrap();
+        let im_end = tokenizer.special_token_id("<|im_end|>").unwrap();
+        let mut text = ModelText::new("tiny".into(), 64, tokenizer, 8);
+        let reply = |text: &ModelText| {
+            let mut out = Vec::new();
+            for token in [think, u32::from(b'x'), end_think, u32::from(b'y'), im_end] {
+                text.piece(token, &mut out);
+            }
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(reply(&text), "xy", "the template names no tags of thinking");
+        let thinking = ThinkingFormat {
+            start: "<think>\n".into(),
+            end: "\n</think>\n\n".into(),
+            prompt_on: "<think>".into(),
+            prompt_off: "<think></think>".into(),
+            on_by_default: true,
+            effort: true,
+            refused_efforts: Vec::new(),
+        };
+        text.format.thinking = Some(thinking);
+        text.preserved = preserved_tags(&text.tokenizer, &text.format);
+        assert_eq!(text.preserved, [think, end_think]);
+        assert_eq!(reply(&text), "<think>x</think>y", "the end of the turn stays out");
+    }
+
     fn tiny_tokenizer() -> Tokenizer {
+        tiny_tokenizer_with(&[])
+    }
+
+    /// [`tiny_tokenizer`] with more control tokens after its own.
+    fn tiny_tokenizer_with(control: &[&str]) -> Tokenizer {
         // GPT-2's byte-level alphabet.
         let char_of = |byte: u8| {
             if matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF) {
@@ -608,6 +684,8 @@ mod tests {
         tokens.extend(["<|im_start|>".to_owned(), "<|im_end|>".to_owned()]);
         let mut types = vec![1i32; tokens.len() - 2];
         types.extend([3, 3]);
+        tokens.extend(control.iter().map(|text| (*text).to_owned()));
+        types.extend(control.iter().map(|_| 3));
         let merges =
             [("h", "e"), ("l", "l"), ("ll", "o")].map(|(a, b)| format!("{} {}", text(a), text(b)));
         let file = ares_gguf::GgufBuilder::new()
@@ -879,7 +957,7 @@ mod tests {
             variables: Vec::new(),
             continue_final: false,
         };
-        for variable in ["ARES_TEST_QWEN35_0_8B", "ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT"] {
+        for variable in MODEL_FILES {
             let Some(path) = std::env::var_os(variable) else {
                 eprintln!("skipped: set {variable} to a model file");
                 continue;
@@ -891,21 +969,34 @@ mod tests {
             let tokens = encode(&tokenizer, &chat, None, &prompt).unwrap();
             let text = String::from_utf8(tokenizer.decode(&tokens, true).unwrap()).unwrap();
             assert!(text.contains("<tools>\n{\"type\": \"function\""), "{variable}: {text}");
-            let calls = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n\
+            let first = "<tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n\
                          </parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
-                         </tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\n\
-                         Bonn\n</parameter>\n</function>\n</tool_call><|im_end|>";
-            assert!(text.contains(calls), "{variable}: {text}");
-            assert!(text.contains("<tool_response>\n12 degrees\n</tool_response>"), "{variable}");
+                         </tool_call>";
+            let second = "<tool_call>\n<function=get_weather>\n<parameter=city>\n\
+                          Bonn\n</parameter>\n</function>\n</tool_call><|im_end|>";
+            // Qwen3.x puts a newline between two calls, Qwen4 none.
+            let calls = [format!("{first}\n{second}"), format!("{first}{second}")];
+            assert!(calls.iter().any(|calls| text.contains(calls)), "{variable}: {text}");
+            // Qwen3.x wraps a result in tags in a user turn, Qwen4 gives it a turn of its own.
+            let results = ["<tool_response>\n12 degrees\n</tool_response>", "tool\n12 degrees\n"];
+            assert!(results.iter().any(|r| text.contains(r)), "{variable}: {text}");
         }
     }
 
-    /// The tokenizers of the model files the tests name, with the name of
-    /// the variable: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B), `ARES_TEST_QWEN38_27B`,
-    /// `ARES_TEST_FLASH_NEXT`. Reading the metadata of a file needs no GPU.
+    /// The variables that name model files: `ARES_TEST_QWEN35_0_8B` (Qwen3.5-0.8B),
+    /// `ARES_TEST_QWEN38_27B`, `ARES_TEST_FLASH_NEXT`, `ARES_TEST_QWEN4_35B`.
+    const MODEL_FILES: [&str; 4] = [
+        "ARES_TEST_QWEN35_0_8B",
+        "ARES_TEST_QWEN38_27B",
+        "ARES_TEST_FLASH_NEXT",
+        "ARES_TEST_QWEN4_35B",
+    ];
+
+    /// The tokenizers of the model files the tests name ([`MODEL_FILES`]), with the name of
+    /// the variable. Reading the metadata of a file needs no GPU.
     fn model_tokenizers() -> Vec<(&'static str, Tokenizer)> {
         let mut found = Vec::new();
-        for variable in ["ARES_TEST_QWEN35_0_8B", "ARES_TEST_QWEN38_27B", "ARES_TEST_FLASH_NEXT"] {
+        for variable in MODEL_FILES {
             match std::env::var_os(variable) {
                 Some(path) => found.push((
                     variable,
@@ -951,12 +1042,17 @@ mod tests {
             assert!(continued.ends_with("The user wants"), "{variable}: {continued:?}");
             assert!(turn(&continued).contains("<think>"), "{variable}: {continued:?}");
             assert!(!turn(&continued).contains("</think>"), "{variable}: {continued:?}");
-            // The tags of the thinking print, so the engine finds them in a prompt.
+            // The tags of the thinking print, so the engine finds them in a prompt: as the text
+            // of their tokens, or (Qwen4's control tokens) as the tags the format preserves.
+            let preserved = preserved_tags(&tokenizer, &chat_format(&tokenizer, &chat));
             for tag in ["<think>", "</think>"] {
                 let id = tokenizer
                     .encode(tag, EncodeOptions { add_special: false, parse_special: true });
                 let mut text = Vec::new();
-                piece(&tokenizer, id[0], &mut text);
+                match preserved.contains(&id[0]) {
+                    true => text.extend_from_slice(tokenizer.piece(id[0], true).unwrap()),
+                    false => piece(&tokenizer, id[0], &mut text),
+                }
                 assert_eq!((id.len(), text.as_slice()), (1, tag.as_bytes()), "{variable}");
             }
             // A last message that is not the assistant's has nothing to continue.

@@ -111,7 +111,14 @@ pub(crate) struct Vocab {
     /// The token of each single byte, which every word starts from.
     pub(crate) byte_token: [u32; 256],
     pub(crate) merges: Merges,
+    /// The token of each text in the byte alphabet, by the bytes it stands
+    /// for: what [`Pre::Qwen4`] looks a word up in before BPE. Empty for the
+    /// other pre-tokenizers.
+    pub(crate) whole_words: WordMap,
 }
+
+/// The tokens of whole words, by their bytes.
+pub(crate) type WordMap = HashMap<Box<[u8]>, u32, BuildHasherDefault<FastHasher>>;
 
 /// The characters GPT-2's byte-level BPE writes bytes as: printable ASCII and
 /// Latin-1 stand for themselves, the other 68 bytes are moved to U+0100 and up.
@@ -159,7 +166,7 @@ fn decode_alphabet(text: &[u8], out: &mut Vec<u8>) -> bool {
 /// A hasher for byte strings that is fast and needs no protection against
 /// hostile keys: the keys here are the tokens of a model file.
 #[derive(Default)]
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl Hasher for FastHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -227,6 +234,10 @@ fn token_id(gguf: &Gguf, key: &'static str, n_tokens: usize) -> Result<Option<u3
 pub(crate) enum Pre {
     /// The Qwen3.5 family and everything that builds on it.
     Qwen35,
+    /// Qwen4 (`qwen4`): the words of Qwen3.5's pre-tokenizer, and a word that
+    /// is a token of the vocabulary is that token, whatever the merges would
+    /// build (llama.cpp's `ignore_merges`, as its tiktoken encoder does).
+    Qwen4,
 }
 
 impl Vocab {
@@ -240,6 +251,7 @@ impl Vocab {
             .ok_or(Error::MissingKey { key: "tokenizer.ggml.pre" })?;
         let pre = match pre_name {
             "qwen35" => Pre::Qwen35,
+            "qwen4" => Pre::Qwen4,
             other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
         };
         // These change the text before the vocabulary sees it, and only for other
@@ -351,6 +363,10 @@ impl Vocab {
         }
 
         let merges = load_merges(gguf, &by_bytes)?;
+        let whole_words: WordMap = match pre {
+            Pre::Qwen35 => WordMap::default(),
+            Pre::Qwen4 => by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect(),
+        };
 
         let mut special = SpecialTokens {
             bos: token_id(gguf, "tokenizer.ggml.bos_token_id", n_tokens)?,
@@ -451,6 +467,7 @@ impl Vocab {
             add_eos,
             byte_token,
             merges,
+            whole_words,
         };
         Ok((vocab, pre))
     }

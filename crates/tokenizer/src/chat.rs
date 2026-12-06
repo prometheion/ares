@@ -109,7 +109,7 @@ impl Default for ChatOptions {
 /// Templates are written for Python's Jinja and run by llama.cpp's own
 /// interpreter, which differs from Python's in small ways that change the
 /// prompt: `{{ true }}` writes `True`, `{{ none }}` writes nothing, `|trim` strips
-/// ASCII white space only, `|length` of a string counts bytes, `|tojson` writes
+/// what Python's `str.isspace()` calls white space, `|length` of a string counts bytes, `|tojson` writes
 /// `{"a": 1, "b": [1, 2]}` like Python's `json.dumps`. This crate runs templates
 /// the same way, and only those that stay inside what it has verified:
 ///
