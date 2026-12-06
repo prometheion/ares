@@ -164,6 +164,8 @@ one setup on the date given, not general claims.
 | Qwen3.8 Flash-Next IQ2_XS | the same two 12 GiB cards | `--ram 8G`, MTP block from its file | 2026-11-16 | at `--ram 8G` a quarter of the experts were only on the SSD |
 | Qwen3.8 Flash-Next UD-Q3_K_XL | one RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G`, MTP block from its file | 2026-11-22 | the model's context of 262144 tokens, the K and V beyond 28,544 tokens in RAM |
 | Qwen3.8 Flash-Next UD-Q4_K_XL, 104 GiB | the same RTX 4060 Ti 16 GB, 62 GiB of RAM | `--ram 40G` | 2026-11-22 | the file is larger than RAM: the experts that VRAM and RAM do not hold are read from the SSD while it runs |
+| Qwen4 35B-A3B UD-Q4_K_XL, 33.8 GiB | RTX 4070 + RTX 3060, 12 GiB each, with peer access, 31 GiB of RAM | `--ram 8G`, the model's context of 1048576 tokens, no drafter | 2026-12-06 | ready in 19 to 21 s (weights 3.1 s); 88 % of the experts in VRAM, 3.3 GiB of RAM tier; a prompt of 9637 tokens at 1471 to 1578 tokens/s, decode 75 to 78 tokens/s (tensor split; by layers 1515 and 62) |
+| Qwen4 35B-A3B UD-Q4_K_XL | the RTX 4070 alone, 31 GiB of RAM | `--ram 8G`, no drafter | 2026-12-06 | ready in 16 s; 32 % of the experts in VRAM, 7.9 GiB of RAM tier; prompt 1359 tokens/s, decode 39 tokens/s (with its MTP block 28.5: the block's experts take slots) |
 
 ## Recommended settings
 
