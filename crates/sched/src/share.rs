@@ -49,11 +49,15 @@
 //!   of short prompts is read in one step (the planner serves the shortest
 //!   first) and then pays once.
 //!
-//! Priorities (see [`Admission`](crate::Admission)): a prompt that has
-//! started and outranks every sequence that generates owes them nothing and
-//! is read in pieces at once, the generating sequences riding along; the
-//! planner gives it the rows of the piece first. Prompts that do not outrank
-//! them, of any priority, take turns with them as above.
+//! Priorities (see [`Admission`](crate::Admission)), which a [`Standing`]
+//! tells: a prompt that has started and outranks every sequence that
+//! generates owes them nothing and is read in pieces at once, the generating
+//! sequences riding along; the planner gives it the rows of the piece first.
+//! A prompt of the same priority takes turns with them as above, at the
+//! floor. A prompt of a worse priority than a sequence that generates takes
+//! less: the sequence is owed [`BEHIND_OWED`] times the prompt's time in
+//! rounds, so that it keeps its pace above the floor (the floor still holds
+//! when it asks for more).
 //!
 //! A prompt that is read alone (nobody generates, no other prompt waits)
 //! takes the widest step there is, which may borrow memory for its time (the
@@ -87,10 +91,34 @@ pub struct Pending<'a> {
     pub piece_rows: u32,
     /// The most rows of a step: what a prompt read alone takes.
     pub max_rows: u32,
+    /// How the prompts that have started stand to the sequences that generate.
+    pub standing: Standing,
+}
+
+/// The priority of the prompts that have started, against that of the
+/// sequences that generate (a lower number is better): the best of each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standing {
     /// A prompt that has started has a better priority than every sequence
     /// that generates: it is not held back by what is owed to them.
-    pub ahead: bool,
+    Ahead,
+    /// The best of the two is of the same priority (and so is every request
+    /// of a server whose requests name none): the prompts take turns with
+    /// generation at its floor.
+    #[default]
+    Level,
+    /// A sequence that generates has a better priority than every prompt that
+    /// has started: the prompts take less, so that it keeps its pace above
+    /// the floor.
+    Behind,
 }
+
+/// The rounds, in milliseconds, that a step for prompts of a worse priority
+/// owes for every millisecond it takes: generation of a better priority gets
+/// half of the time while such a prompt is read, which is the most a floor
+/// leaves it (see [`Share::rounds_for`]) and what a request in line for a
+/// place already gets.
+pub const BEHIND_OWED: f64 = 1.0;
 
 /// How many rounds of the last ones the measured rate of rounds stands for,
 /// about: each round weighs this much less than the one after it.
@@ -131,8 +159,15 @@ impl Share {
     /// The milliseconds of rounds that work for prompts of `ms` milliseconds
     /// leaves owed, in which each generating sequence got `riding` tokens:
     /// what brings their rate over both back to the floor, and at most `ms`
-    /// (half of the time).
-    pub fn rounds_for(&self, ms: f64, riding: f64) -> f64 {
+    /// (half of the time). For prompts of a worse priority than a generating
+    /// sequence ([`Standing::Behind`]) at least [`BEHIND_OWED`] times `ms`.
+    pub fn rounds_for(&self, ms: f64, riding: f64, standing: Standing) -> f64 {
+        let owed = self.rounds_to_floor(ms, riding);
+        if standing == Standing::Behind { owed.max(ms * BEHIND_OWED) } else { owed }
+    }
+
+    /// What brings the rate over both back to the floor, at most `ms`.
+    fn rounds_to_floor(&self, ms: f64, riding: f64) -> f64 {
         let need = self.floor * ms - riding;
         if need <= 0.0 {
             return 0.0;
@@ -160,13 +195,13 @@ impl Share {
             // the planner gives the shortest prompt first.
             return Turn::Piece { rows: if started == 1 { pending.max_rows } else { piece } };
         }
-        if self.owed_ms <= 0.0 || pending.ahead {
+        if self.owed_ms <= 0.0 || pending.standing == Standing::Ahead {
             return Turn::Piece { rows };
         }
         let completes = pending.prompts.iter().any(|&left| left > 0 && left <= rows);
         // What one whole piece leaves owed: a short prompt may go ahead of
         // that, and of no more.
-        if completes && self.owed_ms <= self.rounds_for(price(piece), 1.0) {
+        if completes && self.owed_ms <= self.rounds_for(price(piece), 1.0, pending.standing) {
             return Turn::Piece { rows };
         }
         Turn::Round
@@ -179,12 +214,20 @@ impl Share {
     /// `crowded` says that a request waits in line for a place: the generating
     /// sequences, which give places back, then get half of the time whatever
     /// the floor, as a prompt's own request does not end before its reply.
-    pub fn prompts_ran(&mut self, ms: f64, riding: f64, generating: u32, crowded: bool) {
+    /// `standing` is that of the prompts against the sequences.
+    pub fn prompts_ran(
+        &mut self,
+        ms: f64,
+        riding: f64,
+        generating: u32,
+        crowded: bool,
+        standing: Standing,
+    ) {
         if generating == 0 {
             self.owed_ms = 0.0;
             return;
         }
-        self.owed_ms += if crowded { ms } else { self.rounds_for(ms, riding) };
+        self.owed_ms += if crowded { ms } else { self.rounds_for(ms, riding, standing) };
     }
 
     /// Books a round that took `ms` milliseconds (its drafts' step included)
@@ -219,7 +262,7 @@ mod tests {
     }
 
     fn pending(generating: u32, prompts: &[u32]) -> Pending<'_> {
-        Pending { generating, prompts, piece_rows: 256, max_rows: 512, ahead: false }
+        Pending { generating, prompts, piece_rows: 256, max_rows: 512, standing: Standing::Level }
     }
 
     /// A share whose rounds have given a generating sequence 2.31 tokens in
@@ -253,7 +296,7 @@ mod tests {
                         left -= take;
                     }
                     let ms = price(rows - left + 1);
-                    share.prompts_ran(ms, 1.0, 1, false);
+                    share.prompts_ran(ms, 1.0, 1, false, Standing::Level);
                     time += ms;
                     got += 1.0;
                     pieces += 1;
@@ -293,7 +336,7 @@ mod tests {
         // more, which rounds bring in 100 ms beyond the floor's own share.
         let mut share = measured(20.0);
         assert!((share.rate().unwrap() - 0.07).abs() < 1e-9);
-        share.prompts_ran(300.0, 1.0, 1, false);
+        share.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
         assert!((share.owed_ms() - 100.0).abs() < 1e-6, "{}", share.owed_ms());
         let long = pending(1, &[5000]);
         assert_eq!(share.next(&long, price), Turn::Round);
@@ -305,14 +348,14 @@ mod tests {
 
         // A higher floor owes more; a floor the rounds cannot reach, half.
         let mut thirty = measured(30.0);
-        thirty.prompts_ran(300.0, 1.0, 1, false);
+        thirty.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
         assert!((thirty.owed_ms() - 200.0).abs() < 1e-6, "{}", thirty.owed_ms());
         let mut unreachable = measured(80.0);
-        unreachable.prompts_ran(300.0, 1.0, 1, false);
+        unreachable.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
         assert_eq!(unreachable.owed_ms(), 300.0);
         // So does a piece before any round was measured.
         let mut fresh = Share::new(20.0);
-        fresh.prompts_ran(300.0, 1.0, 1, false);
+        fresh.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
         assert_eq!(fresh.owed_ms(), 300.0);
     }
 
@@ -322,7 +365,7 @@ mod tests {
         // one, a piece leaves its own time owed, at a floor of 20 as of none.
         for floor in [0.0, 20.0] {
             let mut share = measured(floor);
-            share.prompts_ran(300.0, 1.0, 1, true);
+            share.prompts_ran(300.0, 1.0, 1, true, Standing::Level);
             assert_eq!(share.owed_ms(), 300.0, "floor {floor}");
         }
     }
@@ -330,12 +373,12 @@ mod tests {
     #[test]
     fn a_floor_of_nothing_or_one_the_riding_tokens_keep_owes_nothing() {
         let mut none = measured(0.0);
-        none.prompts_ran(300.0, 1.0, 2, false);
+        none.prompts_ran(300.0, 1.0, 2, false, Standing::Level);
         assert_eq!(none.owed_ms(), 0.0);
         assert_eq!(none.next(&pending(1, &[5000]), price), Turn::Piece { rows: 255 });
         // One token in a piece of 100 ms is 10 tokens a second.
         let mut low = measured(10.0);
-        low.prompts_ran(100.0, 1.0, 1, false);
+        low.prompts_ran(100.0, 1.0, 1, false, Standing::Level);
         assert_eq!(low.owed_ms(), 0.0);
     }
 
@@ -344,29 +387,101 @@ mod tests {
         let mut share = measured(20.0);
         let piece = Turn::Piece { rows: 254 };
         // One whole piece's debt.
-        share.prompts_ran(price(256), 1.0, 2, false);
+        share.prompts_ran(price(256), 1.0, 2, false, Standing::Level);
         let both = pending(2, &[5000, 60]);
         assert_eq!(share.next(&both, price), piece, "the short prompt jumps the line");
         // Its own debt is added: the next short prompt waits.
-        share.prompts_ran(price(60), 1.0, 2, false);
+        share.prompts_ran(price(60), 1.0, 2, false, Standing::Level);
         assert_eq!(share.next(&pending(2, &[5000, 60]), price), Turn::Round);
         // And a long prompt alone always waits for the debt.
         let mut share = measured(20.0);
-        share.prompts_ran(price(256), 1.0, 2, false);
+        share.prompts_ran(price(256), 1.0, 2, false, Standing::Level);
         assert_eq!(share.next(&pending(2, &[5000]), price), Turn::Round);
     }
 
     #[test]
     fn a_prompt_that_outranks_every_generating_sequence_does_not_wait_for_the_debt() {
         let mut share = Share::new(20.0);
-        share.prompts_ran(900.0, 1.0, 2, false);
+        share.prompts_ran(900.0, 1.0, 2, false, Standing::Level);
         let long = pending(2, &[5000]);
         assert_eq!(share.next(&long, price), Turn::Round);
-        let ahead = Pending { ahead: true, ..long };
+        let ahead = Pending { standing: Standing::Ahead, ..long };
         assert_eq!(share.next(&ahead, price), Turn::Piece { rows: 254 });
         // Its pieces are owed all the same, to the prompts that come after it.
-        share.prompts_ran(300.0, 1.0, 2, false);
+        share.prompts_ran(300.0, 1.0, 2, false, Standing::Level);
         assert_eq!(share.owed_ms(), 1200.0);
+    }
+
+    #[test]
+    fn a_prompt_of_a_worse_priority_owes_generation_half_of_the_time_at_least() {
+        // 0.07 tokens a millisecond in rounds against a floor of 0.02: a piece
+        // of 300 ms owes 100 ms at the floor, 300 ms behind a better sequence.
+        let mut level = measured(20.0);
+        level.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
+        assert!((level.owed_ms() - 100.0).abs() < 1e-6, "{}", level.owed_ms());
+        let mut behind = measured(20.0);
+        behind.prompts_ran(300.0, 1.0, 1, false, Standing::Behind);
+        assert!((behind.owed_ms() - 300.0 * BEHIND_OWED).abs() < 1e-6, "{}", behind.owed_ms());
+        // A floor that asks for more than that still holds.
+        let mut high = measured(80.0);
+        high.prompts_ran(300.0, 1.0, 1, false, Standing::Behind);
+        assert!(high.owed_ms() >= 300.0, "{}", high.owed_ms());
+        // Nobody generating means nobody is owed, whoever outranks whom.
+        let mut alone = measured(20.0);
+        alone.prompts_ran(300.0, 0.0, 0, false, Standing::Behind);
+        assert_eq!(alone.owed_ms(), 0.0);
+        // A floor of nothing keeps nothing for a prompt of the same priority,
+        // and still something for a better sequence.
+        let mut none = measured(0.0);
+        none.prompts_ran(300.0, 1.0, 1, false, Standing::Level);
+        assert_eq!(none.owed_ms(), 0.0);
+        none.prompts_ran(300.0, 1.0, 1, false, Standing::Behind);
+        assert!(none.owed_ms() > 0.0);
+    }
+
+    #[test]
+    fn a_long_prompt_of_a_worse_priority_leaves_the_better_generation_more_than_the_floor() {
+        // Rounds of 33 ms that give 2.31 tokens: 70 tokens a second alone; the
+        // floor of 20 leaves 20 beside a prompt of the same priority.
+        let rate = |standing| {
+            let mut share = measured(20.0);
+            let mut prompts = [8192u32];
+            let (mut time, mut got) = (0.0, 0.0);
+            while prompts[0] > 0 {
+                let pending = Pending { standing, ..pending(1, &prompts) };
+                match share.next(&pending, price) {
+                    Turn::Round => {
+                        share.round_ran(33.0, 2.31, 1, true);
+                        time += 33.0;
+                        got += 2.31;
+                    }
+                    Turn::Piece { rows } => {
+                        prompts[0] -= rows.min(prompts[0]);
+                        let ms = price(rows + 1);
+                        share.prompts_ran(ms, 1.0, 1, false, standing);
+                        time += ms;
+                        got += 1.0;
+                    }
+                }
+            }
+            (got / time * 1e3, time)
+        };
+        let (level, level_time) = rate(Standing::Level);
+        let (behind, behind_time) = rate(Standing::Behind);
+        assert!((level - 20.0).abs() < 1.0, "{level:.1}");
+        // Half of the time in rounds of 70 tokens a second: 35 and the rows
+        // that ride along.
+        assert!(behind > 34.0, "{behind:.1}");
+        assert!(behind_time > level_time, "the prompt takes longer: {behind_time} {level_time}");
+    }
+
+    #[test]
+    fn a_prompt_that_outranks_a_generating_sequence_is_not_held_by_the_rank_of_others() {
+        // The standing is the best priority of each side, as the caller says.
+        let mut share = measured(20.0);
+        share.prompts_ran(900.0, 1.0, 2, false, Standing::Level);
+        let behind = Pending { standing: Standing::Behind, ..pending(2, &[5000]) };
+        assert_eq!(share.next(&behind, price), Turn::Round);
     }
 
     #[test]
@@ -377,17 +492,17 @@ mod tests {
         }
         assert_eq!(share.owed_ms(), 0.0);
         // A prompt that comes then is not read ahead of the debt it makes.
-        share.prompts_ran(300.0, 1.0, 2, false);
+        share.prompts_ran(300.0, 1.0, 2, false, Standing::Level);
         assert_eq!(share.next(&pending(2, &[5000]), price), Turn::Round);
     }
 
     #[test]
     fn nobody_generating_means_nobody_is_owed() {
         let mut share = Share::new(20.0);
-        share.prompts_ran(300.0, 1.0, 2, false);
-        share.prompts_ran(600.0, 0.0, 0, false);
+        share.prompts_ran(300.0, 1.0, 2, false, Standing::Level);
+        share.prompts_ran(600.0, 0.0, 0, false, Standing::Level);
         assert_eq!(share.owed_ms(), 0.0);
-        share.prompts_ran(300.0, 1.0, 2, false);
+        share.prompts_ran(300.0, 1.0, 2, false, Standing::Level);
         share.round_ran(30.0, 2.0, 0, true);
         assert_eq!(share.owed_ms(), 0.0);
     }
@@ -417,7 +532,7 @@ mod tests {
         // three pieces, with the generating sequence owed one piece's rounds.
         let mut share = measured(20.0);
         let mut prompts = [6000u32 - 3 * 256, 50];
-        share.prompts_ran(price(256), 1.0, 1, false);
+        share.prompts_ran(price(256), 1.0, 1, false, Standing::Level);
         let mut waited = 0.0;
         loop {
             match share.next(&pending(1, &prompts), price) {
