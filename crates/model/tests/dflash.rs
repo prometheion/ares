@@ -157,6 +157,13 @@ fn read_f32(buf: &DeviceBuffer, at: u64, n: usize) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
+/// The reference with its activations rounded where the device's weight kernels round them: for
+/// quantized matrices, which multiply 8-bit activations; float matrices (BF16) take them as they
+/// are.
+fn like_the_device(reference: Reference<'_>) -> Reference<'_> {
+    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding() } else { reference }
+}
+
 /// One drafter on the device against the reference: a prompt of 50 rows, a
 /// window of 8 rows of which 3 are accepted (the 5 rejected cells stay in the
 /// ring and must not be read), and a pass after it.
@@ -189,7 +196,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // The reference: the kept rows only, its activations rounded as the
     // device's weight kernels round them (the exact one differs from both by
     // that rounding, which grows over the five layers).
-    let reference = Reference::new(c.clone(), w.clone()).rounding();
+    let reference = like_the_device(Reference::new(c.clone(), w.clone()));
     let mut cells = Cells::default();
     let kept: Vec<f32> = tap_rows[..PROMPT + KEPT].concat();
     let positions: Vec<u32> = (0..(PROMPT + KEPT) as u32).collect();
@@ -255,7 +262,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // The pass after its first layer and after two: the conv, attention and
     // feed-forward parts on their own, before rounding differences grow.
     for layers in [1, 2] {
-        let mut part = Reference::new(c.clone(), w.clone()).rounding();
+        let mut part = like_the_device(Reference::new(c.clone(), w.clone()));
         part.layers = layers;
         let want = part.pass(&cells, 0, position, newest, (&anchor, &mask), &head_of, None);
         drafter.run_layers(layers);
@@ -304,7 +311,11 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     drafts.read(0, &mut drafted).unwrap();
     let drafted: Vec<u32> =
         drafted.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-    let mut same = 0;
+    // The drafts are the reference's up to the first that is not; that one must be a near tie of
+    // the reference's walk (at least half the share of the reference's pick in the softmax of its
+    // row), and after it the walks follow other predecessors.
+    let mut parted = None;
+    let mut before = 0;
     for j in 0..c.drafts() {
         let tokens: Vec<u32> = got[j * stride..j * stride + k].iter().map(|t| *t as u32).collect();
         let shared = overlap(&tokens, &lattice.tokens[j]);
@@ -317,9 +328,24 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
             chain[j].1
         );
         assert!(shared + 3 >= k, "position {}: {tokens:?} against {:?}", j + 1, lattice.tokens[j]);
-        same += usize::from(drafted[j] == chain[j].0);
+        if parted.is_some() {
+            continue;
+        }
+        let row = &lattice.scores[j][before];
+        let index = |t: u32| lattice.tokens[j].iter().position(|c| *c == t);
+        if drafted[j] != chain[j].0 {
+            let at = index(drafted[j]).expect("the device's draft is a candidate of the reference");
+            let best = index(chain[j].0).unwrap();
+            let share = (row[at] - row[best]).exp();
+            println!(
+                "  parted at position {}: the device's draft has {share:.3} of its pick",
+                j + 1
+            );
+            assert!(share >= 0.5, "position {}: not a near tie ({share})", j + 1);
+            parted = Some(j);
+        }
+        before = index(chain[j].0).unwrap();
     }
-    assert!(same + 1 >= c.drafts(), "{same} of {} drafts are the reference's", c.drafts());
 }
 
 #[test]
@@ -351,7 +377,10 @@ fn layer_zero(
     use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_activations};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
-    let mul = |m, x: &[f32]| product(m, &round_activations(x));
+    let rounds = w.layers[0].q.ty().is_quantized();
+    let mul = |m, x: &[f32]| {
+        if rounds { product(m, &round_activations(x)) } else { product(m, x) }
+    };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
         x.extend_from_slice(rows.1);
