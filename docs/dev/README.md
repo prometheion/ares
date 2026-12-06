@@ -19,6 +19,7 @@ repository and are not needed to build, run or test Ares.
 | File | What it holds |
 | --- | --- |
 | [`overview.md`](architecture/overview.md) | Aims and scope decisions, principles, crates, the shared model layer, a step, threads, what is taken from where, open questions |
+| [`pipelines.md`](architecture/pipelines.md) | The dense and the mixture pipeline: where their code lives, what is written twice, the target and the steps to it |
 | [`sequence-state.md`](architecture/sequence-state.md) | Pages, K/V formats, the reference for attention, what this prepares for Qwen4 |
 | [`prompt-cache.md`](architecture/prompt-cache.md) | The prompt cache's levels in RAM and on SSD |
 | [`speculation.md`](architecture/speculation.md) | The draft policy, prices, the chain, the n-gram drafter, the MTP driver, drafter kinds, DFlash |
