@@ -189,6 +189,23 @@ impl Layout {
         self.mtp.filter(|(on, _)| *on == device).map_or(0, |(_, bytes)| bytes)
     }
 
+    /// The bytes for slots in VRAM of each device of `placement` whose room for slots is
+    /// `room`: its experts and a 64th more (the MTP block's too, on its device), or its room
+    /// where that is less. What the store plans its tiers with ([`Layout::ram_wanted`]).
+    pub(super) fn slot_vram(&self, placement: &Placement, room: &[u64]) -> Vec<u64> {
+        (0..placement.n_devices())
+            .map(|d| {
+                let own = self.mtp_bytes(d)
+                    + if placement.tensor.is_some() {
+                        self.expert_bytes
+                    } else {
+                        placement.devices[d].experts
+                    };
+                room.get(d).copied().unwrap_or(0).min(own + (own >> 6))
+            })
+            .collect()
+    }
+
     /// The most bytes a tier in host memory can use: one slot per expert that
     /// has none in VRAM is all it ever holds, and a slot is the expert and a
     /// few blocks of the file.

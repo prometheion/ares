@@ -366,6 +366,68 @@ llama.cpp reads its experts through the page cache, which the cgroup holds to wh
 11 GiB, so a prompt reads every expert from the drive again for each batch of 512 rows (353 GiB
 for 9 653 tokens); Ares reads a prompt layer by layer in passes, and decodes from its tiers.
 
+## The memory plan (2026-12-06, branch `model/memory-plan`)
+
+Builds: `base` is main at 48d5eb29 (K and V of the first 26 368 tokens in VRAM, the prompt
+cache's floor keeping one request's far pages from the tier); `r2` is 8397ef5d (every page but
+page 0 in RAM, the floor without far pages (#200), the give-way that unlocks its places (#197),
+a short prompt step after a history in RAM as a pass that copies the far cells to a loan (#195),
+the context that follows the RAM). The RTX 4070 alone, UD-Q4_K_XL, `--parallel 1 --drafters
+none`, `followup.sh` of the speed35 branch (a long prompt, then three turns of 320-410 new
+tokens on the same history, each with a message of its own).
+
+**The context follows the RAM** (`--devices 0 --parallel 1`, no `--context`, 17:39, loads 25-31,
+`quiet.sh shared`; the model's own context is 1 048 576 tokens):
+
+| `--ram` | Context | Why (the log) |
+| --- | --- | --- |
+| 8G | 385 024 | the RAM holds the K and V of 385 024 tokens: 3.90 GiB, half of the 7.81 GiB the engine may lock beside what it needs to run (the tier of experts can use 12.57 GiB) |
+| 4G | 187 392 | the same at half of 3.81 GiB |
+| 3G, `--context 262144` | 262 144, with a warning | its K and V take up to 2.66 GiB of 2.81, which leaves 160.9 MiB for the tier and the prompt cache |
+| 2G, `--context 262144` | refused | K and V of 2.66 GiB, the engine may lock 1.81 GiB |
+
+All loads answered.
+
+**A short turn after a long history** (#195; A B A B, `quiet.sh exclusive`, `--ram 15G
+--context 262144`, 18:09-18:31, loads 7.7, 4.1, 7.1 and 2.6 at the starts; the time of the
+new prompt tokens, ms):
+
+| Build | After 30 437 tokens: turns 1, 2, 3 | Decode tok/s |
+| --- | --- | --- |
+| base | 777, 746, 591 | 47-52 |
+| r2 | 802, 738, 558 | 49-51 |
+| base | 754, 749, 590 | 48-54 |
+| r2 | 775, 730, 545 | 46-51 |
+
+Equal: the speed35 branch (K and V in RAM, the turn's step reading the far cells over the link)
+took 1 032, 1 128, 936 and 1 045, 1 121, 933 ms. The step of the turn now runs as a pass of one
+micro-batch whose loan holds a copy of each layer's far cells.
+
+**A request of 121 332 tokens after a 30k conversation** (#197): `base` ended it with a 507 in
+both of its runs (the place chunks of its own prompt's checkpoints stayed locked after the
+cache gave them up); `r2` answered it in both.
+
+**What a next turn costs when the far pages rank below the tier** (#200). The 121 316-token
+prompt alone, then three follow-ups, `--ram 15G` (18:37-18:52, `quiet.sh exclusive`, loads 4.6
+and 7.0):
+
+| Build | Follow-ups: found in the cache, time of the prompt |
+| --- | --- |
+| base | 121 363 tokens each, 944 / 986 / 783 ms |
+| r2 | 42 368 / 42 496 / 42 496 tokens, all of them replayed (no checkpoint among them), 55.3 / 55.3 / 55.3 s |
+
+At `--ram 15G` the tier of experts wants 14.1 GiB (every expert without a VRAM slot) and holds
+12.96; the books at the trim after the prompt (`probe128.sh` with a build that logged them,
+19:40): the limit 15.00 GiB, required 53.1
+MiB, the far K and V 1.31 GiB of which the prompt cache's 1.23, the tier 12.96 GiB, the prompt
+cache's places 189.3 MiB, and the cache's allowance 694 MiB: what the tier does not want. So the
+cache keeps 380 of the 948 far pages and the history's last checkpoints go with the rest; the
+follow-up computes 72-79k tokens again. At `--ram 20G` (the tier has all it wants) the same
+follow-up found 121 363 tokens and took 1.2 s. Before #200 the floor kept the far pages of one
+request from the tier, which therefore never grew to its want. With `--cache` the pages and
+checkpoints that go are written to the drive and come back from there (host test
+`follow_ups_of_one_history_beside_a_hungry_tier_come_back_from_ssd`).
+
 ## The MTP block in the tiers (2026-12-06, branch `model/mtp-mixtures`)
 
 The block's 256 experts became a drafter's layer of the tiers (a link leaves out what VRAM does not

@@ -30,7 +30,7 @@ use ares_model::qwen4exp::device::{
     DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
     Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
     page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows,
-    step_rows_for,
+    step_rows_for, tier_want,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -248,14 +248,16 @@ pub(super) fn load(
             "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
              grow into it (booked in --ram above the tier of experts, which gives the memory up; \
              in VRAM only page 0, which the page tables name before a sequence writes them), the \
-             indexer's keys all in VRAM; of the K and V in RAM that only the prompt cache holds, \
-             up to {} (one request's of {longest} tokens) stay above the tier of experts, so that \
-             the next turn of a conversation finds them",
+             indexer's keys all in VRAM; the K and V in RAM that only the prompt cache holds \
+             rank below the tier of experts and give it their memory when it wants more ({} for \
+             a request of {longest} tokens): a conversation's next turn then reads its history \
+             again{}",
             context.tokens,
             Bytes(
                 u64::from(longest.div_ceil(plan::CELLS_PER_PAGE).saturating_sub(near))
                     * context.far_page
             ),
+            if options.cache.is_some() { ", or brings it back from the drive" } else { "" },
         ),
         None => tracing::info!(
             "context: {} tokens of sequence state, all of it in VRAM",
@@ -593,19 +595,32 @@ impl Planning<'_> {
 
     /// The context: the operator's (`--context`, for all sequences together;
     /// a request holds at most the model's own), or without a number from the
-    /// operator the model's own (the owner's rule of 2026-11-22). A step reads
-    /// only the cells the indexer picks, so the K and V of every page but the
-    /// first lie in page-locked RAM as the sequences grow into them
-    /// (`ares_model::blocks::far`, [`plan::NEAR_PAGES`]) and the VRAM is the
-    /// experts'; the indexer's keys of every page stay in VRAM. A named
-    /// context whose keys do not fit beside the slots' floors is refused; of
-    /// the model's own the devices hold as much as its keys fit in half of
-    /// the room above the floors ([`plan::KEYS_SHARE`]).
+    /// operator the model's own (the owner's rule of 2026-11-22), as far as the
+    /// devices and the RAM hold it. Where the attention is indexed (the file's
+    /// metadata, [`plan::AttentionKind`]) a step reads only the cells the indexer
+    /// picks, so the K and V of every page but the first lie in page-locked RAM as
+    /// the sequences grow into them (`ares_model::blocks::far`,
+    /// [`plan::NEAR_PAGES`]) and the VRAM is the experts'; the indexer's keys of
+    /// every page stay in VRAM. A named context whose keys do not fit beside the
+    /// slots' floors is refused, and one whose K and V the RAM cannot hold at all;
+    /// one whose K and V take more than the plan gives them loads with a warning
+    /// that says what is left for the tier of experts and the prompt cache. Of
+    /// the model's own the devices hold as much as its keys fit in half of the
+    /// room above the floors ([`plan::KEYS_SHARE`]) and its K and V in what the
+    /// tier of experts leaves of the free RAM, at least half of it
+    /// ([`plan::KvRam::share`]).
     fn context(&self, config: &Config, spread: Spread) -> Result<Context, LoadError> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
         let gguf = Gguf::open(&self.options.model)?;
+        let kind = plan::AttentionKind::of(&gguf);
+        if !kind.kv_in_ram() {
+            return Err(refuse(
+                "this model's attention layers name no indexer (attention.indexer.top_k), and \
+                 the mixture pipeline keeps the K and V of an indexed attention only",
+            ));
+        }
         let trial_options =
             self.session(trial, plan::pool_pages(trial, parallel), None, spread, self.own_rows);
         let (placement, page_bytes) =
@@ -623,11 +638,29 @@ impl Planning<'_> {
         let floors = slot_floors(config, &placement);
         let parts =
             page_parts(&gguf, self.devices, &trial_options, &placement).map_err(model_error)?;
+        // The MTP block's K and V of a far page lie in host memory beside the model's.
+        let block = match self.asked.mtp {
+            Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
+            None => 0,
+        };
+        let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
+        let context = self.options.context.unwrap_or(model_context);
+        let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
+        let ram = kv_ram(
+            self.options,
+            &gguf,
+            mtp,
+            &placement,
+            (&slots, &parts),
+            context,
+            far_page,
+            parallel,
+        )?;
         let asked = self.options.context;
         let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
         let fit = plan::key_pages(&slots, &floors, &parts, share);
         let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
-        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, true);
+        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
             join(
@@ -656,22 +689,43 @@ impl Planning<'_> {
             return Err(short(self.site, error));
         }
         if let Some(least) = plan.too_short() {
-            let error = refuse(format!(
-                "the devices have room for the indexer's keys of {} tokens beside the experts' \
-                 slots, fewer than the {least} a model is served with; name a smaller context \
-                 with --context to take it all the same ({})",
-                plan.context(),
-                numbers()
-            ));
+            let error = refuse(match plan.bound {
+                plan::Bound::Vram => format!(
+                    "the devices have room for the indexer's keys of {} tokens beside the \
+                     experts' slots, fewer than the {least} a model is served with; name a \
+                     smaller context with --context to take it all the same ({})",
+                    plan.context(),
+                    numbers()
+                ),
+                plan::Bound::Ram => format!(
+                    "the RAM holds the K and V of {} tokens ({}), fewer than the {least} a model \
+                     is served with; name a smaller context with --context to take it all the \
+                     same, or a larger --ram",
+                    plan.context(),
+                    plan.why()
+                ),
+            });
             return Err(short(self.site, error));
         }
-        let near = plan::NEAR_PAGES.min(all);
-        // The MTP block's K and V of a far page lie in host memory beside the model's.
-        let block = match self.asked.mtp {
-            Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
-            None => 0,
-        };
-        let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
+        match plan.ram_verdict(parallel) {
+            Some(Err(why)) => {
+                let error = refuse(format!(
+                    "--context {}: {why}; name a smaller context or a larger --ram",
+                    plan.wanted
+                ));
+                return Err(short(self.site, error));
+            }
+            Some(Ok(verdict)) if !verdict.within => tracing::warn!(
+                "--context {}: {}; the tier of experts and the prompt cache give way to K and V \
+                 as the sequences grow into them",
+                plan.wanted,
+                verdict.said
+            ),
+            Some(Ok(verdict)) => tracing::info!("plan: {}", verdict.said),
+            None => {}
+        }
+        let near_pages = kind.near_pages(all);
+        let near = near_pages.unwrap_or(all);
         let far_most = far_page * u64::from(all - near);
         tracing::info!(
             "plan: the context takes {} of the bytes for expert slots (the indexer's keys of \
@@ -698,7 +752,7 @@ impl Planning<'_> {
         Ok(Context {
             tokens: plan.context(),
             pages: all,
-            near: (near < all).then_some(near),
+            near: near_pages,
             far_most,
             far_page,
             why: plan.why(),
@@ -796,6 +850,44 @@ impl Planning<'_> {
     }
 }
 
+/// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
+/// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
+/// ([`super::ram::lockable`]) beside one checkpoint of recurrent state, and the tier of experts
+/// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `slots[d]`
+/// for slots and keys, of which the indexer's keys of `context` tokens and the K and V of the
+/// near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
+/// `per_page` is what a page's K and V take in RAM.
+#[allow(clippy::too_many_arguments)]
+fn kv_ram(
+    options: &LoadOptions,
+    gguf: &Gguf,
+    mtp: Option<&Gguf>,
+    placement: &Placement,
+    (slots, parts): (&[u64], &[(u64, u64)]),
+    context: u32,
+    per_page: u64,
+    parallel: u32,
+) -> Result<plan::KvRam, LoadError> {
+    let pages = plan::pool_pages(context, parallel);
+    let near = u64::from(plan::NEAR_PAGES.min(pages));
+    let room: Vec<u64> = slots
+        .iter()
+        .zip(parts)
+        .map(|(room, (kv, keys))| {
+            room.saturating_sub(keys.saturating_mul(u64::from(pages)) + kv.saturating_mul(near))
+        })
+        .collect();
+    let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
+    let checkpoint =
+        placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
+    Ok(plan::KvRam::new(
+        super::ram::lockable(options.ram),
+        checkpoint,
+        (tier.want, tier.floor),
+        per_page,
+    ))
+}
+
 /// What a load of a model would come to on devices that are not open.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Outlook {
@@ -870,7 +962,17 @@ pub(super) fn outlook(
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
-    let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, true);
+    // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
+    // VRAM alone bound its context.
+    let ram = options.ram.map(|_| {
+        let per_page = parts.iter().map(|(kv, _)| kv).sum();
+        let context = options.context.unwrap_or(model_context);
+        // The drafters' files are not open here: the MTP block's experts count in
+        // `drafter_bytes` alone.
+        kv_ram(options, gguf, None, &placement, (&slots, &parts), context, per_page, parallel)
+    });
+    let ram = ram.transpose()?;
+    let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
     let all = plan::pool_pages(context.context(), parallel);
     if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {
         return Err(LoadError::NoRoom(
