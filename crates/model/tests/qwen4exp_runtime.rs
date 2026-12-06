@@ -1266,15 +1266,17 @@ fn a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy() {
         for near in [None, Some(1)] {
             let (runtime, model) = start_passing_near(&path, placement, 512, 64, near);
             let _ = ask(&runtime, 1, &history, 4);
-            let before = model.take_store_stats().expect("the parts are open").scratch_loans;
+            let before = model.passes().expect("the parts are open");
             let got = ask(&runtime, 2, &turn, 16);
-            let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+            let passes = model.passes().expect("the parts are open") - before;
             runtime.shutdown();
-            // With every page in VRAM the turn runs on the own scratch; with the far pages in
-            // host memory it takes a loan for the copy.
-            assert_eq!(loans > before, near.is_some(), "{placement:?}, near {near:?}");
-            answers.push(got);
+            answers.push((got, passes));
         }
+        // With the far pages in host memory the turn's step of its own rows is a pass of one
+        // micro-batch more, with a copy of the far K and V on its loan; with every page in VRAM
+        // it runs on the own scratch. (The history's pass is counted as the turn begins.)
+        assert_eq!(answers[1].1, answers[0].1 + 1, "{placement:?}: {answers:?}");
+        let answers: Vec<Vec<u32>> = answers.into_iter().map(|(got, _)| got).collect();
         eprintln!(
             "SHORT TURN {placement:?}: {} of {} tokens as with every page in VRAM",
             leading(&answers[1], &answers[0]),
