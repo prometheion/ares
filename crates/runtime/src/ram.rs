@@ -497,11 +497,11 @@ impl PinnedRam {
         Ok(ContextRegion { ram: self.clone(), device: device.into(), map })
     }
 
-    fn book_context(&self, bytes: u64) -> Result<(), u64> {
+    pub(crate) fn book_context(&self, bytes: u64) -> Result<(), u64> {
         self.books().grow(User::Context, bytes)
     }
 
-    fn release_context(&self, bytes: u64) {
+    pub(crate) fn release_context(&self, bytes: u64) {
         self.books().shrink(User::Context, bytes);
     }
 
@@ -601,7 +601,7 @@ impl PinnedRam {
         books.grow(user, bytes).map_err(|_| books.refusal(bytes, what))
     }
 
-    fn book_experts(&self, bytes: u64) -> Result<(), String> {
+    pub(crate) fn book_experts(&self, bytes: u64) -> Result<(), String> {
         let mut books = self.books();
         books
             .grow(User::Experts, bytes)
@@ -610,7 +610,7 @@ impl PinnedRam {
         Ok(())
     }
 
-    fn release_experts(&self, bytes: u64) {
+    pub(crate) fn release_experts(&self, bytes: u64) {
         let mut books = self.books();
         books.shrink(User::Experts, bytes);
         books.experts_stuck = 0;

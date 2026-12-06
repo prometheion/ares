@@ -49,7 +49,13 @@ last goes last (`give_up_index_checkpoint`), and a tier that wants more than the
 limit leaves takes the far pages' memory once their request has ended. The next
 turn of such a conversation reads its history again, or brings it back from the
 drive with `--cache`; what that costs is measured in
-[`qwen4-35b.md`](../experiments/qwen4-35b.md). The far pages the cache holds are
+[`qwen4-35b.md`](../experiments/qwen4-35b.md). A cut that takes the end of a history takes
+its checkpoint with it, and for a model with recurrent state the pages left beyond the deepest
+checkpoint the cache keeps lead nowhere: a prompt that finds them replays all of them. Without
+`--cache` every trim gives them up first, whatever the allowance (`Cache::dead_far`, #198:
+the 35B at `--ram 15G` kept 380 such pages, 505 MiB, that every follow-up found and replayed);
+with `--cache` the drive may hold the state of any of them, and they stay. The far pages the
+cache holds are
 no room for its place: the checkpoint budget (`Cache::policy_now`) leaves them
 out, so the floor keeps its place whatever else the cache holds on the devices.
 Until 2026-11-28 it counted them: four pages beyond the floor's twenty left the

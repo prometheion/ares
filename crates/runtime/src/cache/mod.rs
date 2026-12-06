@@ -609,9 +609,15 @@ impl Cache {
     /// the allowance has room, and otherwise nowhere: it never waits for the
     /// drive ([`Cache::push_leaving`]). Whether one went.
     fn evict_far(&mut self, pool: &mut PagePool) -> bool {
+        self.evict_far_where(pool, |_| true)
+    }
+
+    /// [`Cache::evict_far`] of a far page that `which` takes.
+    fn evict_far_where(&mut self, pool: &mut PagePool, which: impl Fn(PageId) -> bool) -> bool {
         let Some(far) = self.far else { return false };
         let left_behind = self.left_behind();
-        let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first) else {
+        let Some(evicted) = self.index.evict_where(pool, |page| page.0 >= far.first && which(page))
+        else {
             return false;
         };
         self.leave_cards(evicted, &left_behind);
@@ -621,6 +627,89 @@ impl Cache {
             books.set_context_cached(self.far_held);
         }
         true
+    }
+
+    /// The far pages only the index holds from which no start can resume, for a model with
+    /// recurrent state and no level on SSD: no checkpoint lies at such a page or deeper on its
+    /// chain, in the index or in RAM, so a prompt that finds them replays every one of them
+    /// (#198: after a trim cut the end of a 121k history with its checkpoint, the prompt cache
+    /// of the 35B at `--ram 15G` kept 380 such pages, 505 MiB, and every follow-up found 42k
+    /// tokens and replayed all of them). Empty while a checkpoint is on its way to a place
+    /// (a save or a restore the next record carries), and for a model without recurrent state,
+    /// whose pages are found without a checkpoint, and with a level on SSD, which may hold
+    /// the state of any of them.
+    fn dead_far(&self, pool: &PagePool) -> HashSet<PageId> {
+        let Some(far) = self.far else { return HashSet::new() };
+        if !self.recurrent
+            || self.ssd.is_some()
+            || !self.saves.is_empty()
+            || !self.restores.is_empty()
+        {
+            return HashSet::new();
+        }
+        let pages = self.index.cached_pages();
+        // What each page and each page in RAM goes on from.
+        let mut parent: HashMap<ChainHash, ChainHash> =
+            pages.iter().map(|page| (page.hash, page.parent)).collect();
+        // Where a start can resume: a checkpoint of the index, of a tail (at the page it hangs
+        // under), or in RAM.
+        let mut ends: Vec<ChainHash> =
+            pages.iter().filter(|page| page.checkpoint.is_some()).map(|page| page.hash).collect();
+        ends.extend(self.index.cached_tails().iter().map(|tail| tail.prior));
+        if let Some(ram) = &self.in_ram {
+            for hash in ram.in_order() {
+                let Some(entry) = ram.get(hash) else { continue };
+                match &entry.tail {
+                    None => {
+                        parent.entry(hash).or_insert(entry.parent);
+                        if entry.checkpoint.is_some() {
+                            ends.push(hash);
+                        }
+                    }
+                    Some(_) if entry.checkpoint.is_some() => ends.push(entry.parent),
+                    Some(_) => {}
+                }
+            }
+        }
+        // Every page a start can resume beyond: the ends and what they go on from.
+        let mut live = HashSet::new();
+        for end in ends {
+            let mut at = end;
+            while live.insert(at) {
+                match parent.get(&at) {
+                    Some(up) => at = *up,
+                    None => break,
+                }
+            }
+        }
+        pages
+            .iter()
+            .filter(|page| {
+                page.page.0 >= far.first
+                    && pool.refcount(page.page) == 1
+                    && !live.contains(&page.hash)
+            })
+            .map(|page| page.page)
+            .collect()
+    }
+
+    /// Gives up the far pages no start can resume from ([`Cache::dead_far`]), whatever the
+    /// allowance: they hold RAM that the tier of experts and the checkpoints can use, for
+    /// nothing. They find no buffer in RAM. Whether one went.
+    fn evict_dead_far(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) -> bool {
+        let dead = self.dead_far(pool);
+        if dead.is_empty() {
+            return false;
+        }
+        self.giving_way = true;
+        let mut gone = false;
+        // A dead page has only dead pages below it: they go from the chain's end.
+        while self.evict_far_where(pool, |page| dead.contains(&page)) {
+            gone = true;
+        }
+        self.settle_leaving(pool, exec);
+        self.giving_way = false;
+        gone
     }
 
     /// The policy with the budget the checkpoints have now: what the books
