@@ -54,7 +54,7 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
-use crate::qwen35::Config;
+use crate::dense::Shape;
 
 /// What the MTP block takes on its device, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,7 +106,7 @@ pub(super) struct MtpSizes {
 /// The sizes for the MTP block of `w`, whose pool starts at byte `pool` of
 /// the pages; `None` on a device without it.
 pub(super) fn sizes<B: Gpu>(
-    c: &Config,
+    c: &Shape,
     w: &DeviceWeights<B>,
     max_slots: u32,
     pages: u32,
@@ -193,7 +193,7 @@ impl<B: Gpu> Mtp<B> {
     /// whose rows the device does not keep.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
-        c: &Config,
+        c: &Shape,
         device: &B::Device,
         ledger: &mut Ledger,
         w: &DeviceWeights<B>,

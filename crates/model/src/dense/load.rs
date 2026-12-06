@@ -35,13 +35,13 @@ use ares_gpu::{
 use ares_gpu::{DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::ModelError;
 
-use super::choose::{Balance, Chooser, LayoutReport, Layouts, Prep, Shape, Usage};
+use super::choose::{Balance, Chooser, LayoutReport, Layouts, MatrixShape, Prep, Usage};
 use super::placement::{BlockSlice, DevicePlan, DraftPlan};
 pub(crate) use crate::blocks::arena::read_matrix;
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather, row_bytes};
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
-use crate::qwen35::Config;
+use crate::dense::Shape;
 use crate::qwen35::weights::{Matrix, Mixer, Weights};
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
@@ -202,7 +202,7 @@ impl<'g, B: Gpu> Layout<'g, '_, B> {
     /// block 0 is half 0).
     fn choose(
         &mut self,
-        shapes: &[Shape],
+        shapes: &[MatrixShape],
         usage: Usage,
         prep: Prep,
         half: Option<u32>,
@@ -255,19 +255,19 @@ fn one(range: Range<usize>) -> Vec<Range<usize>> {
 }
 
 /// The shape of rows `rows` of `m` as a matrix of their own.
-fn rows_shape(m: &Matrix<'_>, rows: &[Range<usize>]) -> Shape {
+fn rows_shape(m: &Matrix<'_>, rows: &[Range<usize>]) -> MatrixShape {
     (m.ty(), rows.iter().map(|r| r.len()).sum::<usize>() as u32, m.cols() as u32)
 }
 
 /// The shape of columns `columns` of `m` as a matrix of their own; they must
 /// be whole blocks of the matrix's type.
-fn columns_shape(m: &Matrix<'_>, columns: &[Range<usize>]) -> Result<Shape, ModelError> {
+fn columns_shape(m: &Matrix<'_>, columns: &[Range<usize>]) -> Result<MatrixShape, ModelError> {
     Ok((m.ty(), m.rows() as u32, columns_in(m, columns)?))
 }
 
 /// The value-head ranges that belong to key heads `keys`, each head
 /// `per_head` items wide.
-fn value_ranges(c: &Config, keys: &Range<u32>, per_head: usize) -> Vec<Range<usize>> {
+fn value_ranges(c: &Shape, keys: &Range<u32>, per_head: usize) -> Vec<Range<usize>> {
     let r = &c.recurrent;
     let keys = keys.start as usize..keys.end as usize;
     arena::value_ranges(r.n_k_heads, r.n_v_heads, &keys, per_head)
@@ -410,7 +410,7 @@ impl<B: Gpu> DeviceWeights<B> {
         kernels: &B::Kernels,
         layers: &B::LayerKernels,
         ledger: &mut Ledger,
-        c: &Config,
+        c: &Shape,
         w: &Weights<'_>,
         plan: &DevicePlan,
         draft: Option<&DraftPlan>,
@@ -518,7 +518,7 @@ impl<B: Gpu> DeviceWeights<B> {
 /// the MTP block.
 fn tables<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
-    c: &Config,
+    c: &Shape,
     w: &Weights<'g>,
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
@@ -651,7 +651,7 @@ fn head_parts<'g, B: Gpu>(
     usage: Usage,
     first_token: u32,
 ) -> Result<HeadW, ModelError> {
-    let shapes: Vec<Shape> = parts.iter().map(|rows| rows_shape(m, rows)).collect();
+    let shapes: Vec<MatrixShape> = parts.iter().map(|rows| rows_shape(m, rows)).collect();
     let n_out = shapes.iter().map(|s| s.1).sum();
     let chosen = layout.choose(&shapes, usage, Prep::Launch, None)?;
     let parts = if chosen.iter().all(|l| *l == WeightLayout::File) {
@@ -692,7 +692,7 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
 /// its heads, and the draft head as the first rows of `head`.
 fn mtp<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
-    c: &Config,
+    c: &Shape,
     w: &Weights<'g>,
     plan: &DraftPlan,
     head: &HeadW,
@@ -766,7 +766,7 @@ fn mtp<'g, B: Gpu>(
         hnorm: layout.floats(&n.hnorm),
         head_norm: layout.floats(n.shared_head_norm.as_deref().unwrap_or(&w.output_norm)),
         block: BlockW {
-            layer: c.n_layer,
+            layer: c.n_layer(),
             attn_norm: layout.floats(&b.attn_norm),
             post_norm: layout.floats(&b.post_attention_norm),
             mixer: MixerW::Attention(attention),
@@ -778,7 +778,7 @@ fn mtp<'g, B: Gpu>(
 
 fn block<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
-    c: &Config,
+    c: &Shape,
     w: &Weights<'g>,
     layer: usize,
     slice: &BlockSlice,

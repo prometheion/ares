@@ -797,22 +797,29 @@ impl Kernels {
 
         // The first pass over every candidate warms the clocks and the caches up.
         let candidates: [Vec<usize>; 4] = std::array::from_fn(|b| layouts.candidates(b));
-        let mut times = candidates.clone().map(|c| vec![f32::INFINITY; c.len()]);
-        let mut file_ms = [f32::INFINITY; 4];
-        for round in 0..=ROUNDS {
-            for (bucket, shapes) in candidates.iter().enumerate() {
-                for (i, shape) in shapes.iter().enumerate() {
-                    let ms = time(*shape, PROBE_ROWS[bucket])?;
-                    if round > 0 {
-                        times[bucket][i] = times[bucket][i].min(ms);
-                    }
-                }
-                let ms = time_file(PROBE_ROWS[bucket])?;
-                if round > 0 {
-                    file_ms[bucket] = file_ms[bucket].min(ms);
-                }
+        // A round times, bucket by bucket, its candidates and then the file's layout
+        // (`ares_core::timing::fastest`, the loop of every measurement at load).
+        let runs: Vec<(usize, Option<usize>)> = candidates
+            .iter()
+            .enumerate()
+            .flat_map(|(bucket, shapes)| {
+                shapes.iter().map(move |&shape| (bucket, Some(shape))).chain([(bucket, None)])
+            })
+            .collect();
+        let mut best = ares_core::timing::fastest(runs.len(), 1, ROUNDS, |run| {
+            let (bucket, shape) = runs[run];
+            match shape {
+                Some(shape) => time(shape, PROBE_ROWS[bucket]),
+                None => time_file(PROBE_ROWS[bucket]),
             }
-        }
+        })?
+        .into_iter();
+        let mut file_ms = [f32::INFINITY; 4];
+        let times: [Vec<f32>; 4] = std::array::from_fn(|bucket| {
+            let times = best.by_ref().take(candidates[bucket].len()).collect();
+            file_ms[bucket] = best.next().expect("a time of the file's layout per bucket");
+            times
+        });
 
         let mut picks = [[0usize; 2]; 4];
         let mut ms = [[0.0f32; 2]; 4];

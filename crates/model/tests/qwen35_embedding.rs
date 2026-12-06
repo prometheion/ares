@@ -63,11 +63,11 @@ fn spec(tied: bool, nextn: bool, matrix_type: GgmlType) -> Spec {
 }
 
 fn placement(c: &Config, drafts: &Drafts) -> Placement {
-    let single = Placement::single(c);
+    let single = Placement::single(&c.shape());
     match drafts {
         Drafts::No => single,
-        Drafts::Listed(tokens) => single.with_mtp(c, Some(tokens)).unwrap(),
-        Drafts::Any => single.with_mtp(c, None).unwrap(),
+        Drafts::Listed(tokens) => single.with_mtp(&c.shape(), Some(tokens)).unwrap(),
+        Drafts::Any => single.with_mtp(&c.shape(), None).unwrap(),
     }
 }
 
@@ -86,15 +86,15 @@ fn the_rows_a_draft_chain_picks_are_the_draft_heads_and_the_host_stages_the_rest
     let c = Config::from_gguf(&gguf).unwrap();
     // No MTP block: nothing is kept, every row of every step comes from the host.
     let none = placement(&c, &Drafts::No);
-    assert_eq!((none.kept_rows(), none.stages_rows(&c)), (0, true));
+    assert_eq!((none.kept_rows(), none.stages_rows(&c.shape())), (0, true));
     // A draft vocabulary: the rows of its tokens, no matter in which order they were listed.
     let list = listed(c.n_vocab);
     let some = placement(&c, &Drafts::Listed(list.clone()));
-    assert_eq!((some.kept_rows(), some.stages_rows(&c)), (list.len() as u32, true));
+    assert_eq!((some.kept_rows(), some.stages_rows(&c.shape())), (list.len() as u32, true));
     // Without one the chain can pick every token of the head on the device: the whole table
     // is kept, and the host stages nothing.
     let any = placement(&c, &Drafts::Any);
-    assert_eq!((any.kept_rows(), any.stages_rows(&c)), (c.n_vocab as u32, false));
+    assert_eq!((any.kept_rows(), any.stages_rows(&c.shape())), (c.n_vocab as u32, false));
 }
 
 /// The logits of the reference for `ids`, one row of the vocabulary each.
@@ -172,7 +172,8 @@ fn the_model_reads_its_prompt_from_host_rows_and_kept_rows_with_a_head_of_its_ow
                     ..Options::default()
                 };
                 let mut harness =
-                    Harness::open_placed(device, &c, &w, &placement, &opts, 1, 512).unwrap();
+                    Harness::open_placed(device, &c.shape(), &w, &placement, &opts, 1, 512)
+                        .unwrap();
                 let what = format!("{matrix_type} tied {tied} {drafts:?}");
 
                 let table_bytes = w.token_embd.bytes().len() as u64;

@@ -296,27 +296,32 @@ impl ExpertKernels {
                 end.synchronize()?;
                 Ok(end.elapsed_ms_since(&start)? * 1000.0 / BURST as f32)
             };
+            // A round times gate and up in the first shape and, where it is measured, the
+            // other; then the whole layer (gate and up in the first shape, module docs) with
+            // each way of the down product. The first round warms up
+            // (`ares_core::timing::fastest`, the loop of every measurement at load).
+            let gate_runs = [false, true]
+                .into_iter()
+                .filter(|&other| !other || (shaped && index < SHAPED_ROWS))
+                .map(|other| (Launch::GateUp, other));
+            let down_runs =
+                [false, true].into_iter().filter(|_| in_rows).map(|other| (Launch::Both, other));
+            let runs: Vec<(Launch, bool)> = gate_runs.chain(down_runs).collect();
+            let times = ares_core::timing::fastest(runs.len(), 1, ROUNDS, |run| {
+                let (launch, other) = runs[run];
+                let choice = match launch {
+                    Launch::GateUp => {
+                        ExpertChoice { gate_up_w4: [other; 4], ..ExpertChoice::DEFAULT }
+                    }
+                    _ => ExpertChoice { down_rows: [other; 4], ..ExpertChoice::DEFAULT },
+                };
+                time(&choice, launch)
+            })?;
             let mut gate_best = [f32::INFINITY; 2];
             let mut down_best = [f32::INFINITY; 2];
-            for round in 0..=ROUNDS {
-                for other in [false, true] {
-                    if other && (!shaped || index >= SHAPED_ROWS) {
-                        continue;
-                    }
-                    let choice = ExpertChoice { gate_up_w4: [other; 4], ..ExpertChoice::DEFAULT };
-                    let us = time(&choice, Launch::GateUp)?;
-                    if round > 0 {
-                        gate_best[usize::from(other)] = gate_best[usize::from(other)].min(us);
-                    }
-                }
-                // The whole layer, gate and up in the first shape (module docs).
-                for other in [false, true].into_iter().filter(|_| in_rows) {
-                    let choice = ExpertChoice { down_rows: [other; 4], ..ExpertChoice::DEFAULT };
-                    let us = time(&choice, Launch::Both)?;
-                    if round > 0 {
-                        down_best[usize::from(other)] = down_best[usize::from(other)].min(us);
-                    }
-                }
+            for (&(launch, other), us) in runs.iter().zip(times) {
+                let best = if launch == Launch::GateUp { &mut gate_best } else { &mut down_best };
+                best[usize::from(other)] = us;
             }
             let finite = |us: f32| if us.is_finite() { us } else { 0.0 };
             gate_up_us[index] = gate_best.map(finite);

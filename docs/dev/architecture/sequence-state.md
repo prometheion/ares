@@ -278,7 +278,7 @@ one array per part, indexed by page number.
     page and the state of every slot as hashes of all tokens in order, and a
     row that reads a wrong one picks another token.
 - On the devices (the shared slot block `crates/model/src/blocks/slots.rs`;
-  `qwen35` in `crates/model/src/qwen35/device/part/resume.rs`, `qwen4exp` in
+  `qwen35` in `crates/model/src/dense/part/resume.rs`, `qwen4exp` in
   `crates/model/src/qwen4exp/device/resume.rs`, see "Qwen3.8-Flash-Next
   through the runtime"), in the order the record's documentation gives (the
   commit of the step before, the saves, the page copies, the restores, the

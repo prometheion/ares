@@ -240,6 +240,13 @@ impl StepRecord {
         self.dims
     }
 
+    /// Where the token of the first row is in [`StepRecord::as_bytes`], as the header
+    /// says (`RecordView::tokens_offset` reads the same in `ares-runtime`): a step's tokens
+    /// lie there, one u32 per row.
+    pub fn tokens_offset(&self) -> u32 {
+        u32::from_le_bytes(self.bytes[20..24].try_into().expect("a header of 32 bytes"))
+    }
+
     /// Marks segment `segment`, a direct one, as a replay: its rows read the
     /// cells their sequence has cached already and write none, and the
     /// kernels that write per segment (the pooled keys of an indexer) leave
@@ -1497,4 +1504,30 @@ pub enum CommitSet {
     Direct = 1,
     /// Both.
     All = 2,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens of a step lie where the record's header says, whatever the segments in
+    /// front of them take.
+    #[test]
+    fn the_tokens_lie_at_the_offset_the_record_names() {
+        for n_segments in [1u32, 2, 5] {
+            let segments: Vec<Segment> = (0..n_segments)
+                .map(|i| Segment { row0: i, n_rows: 1, slot: i, pos0: 7, direct: true })
+                .collect();
+            let tokens: Vec<u32> = (0..n_segments).map(|i| 1000 + i).collect();
+            let record = StepRecord::new(&segments, &tokens, None, &[0]).unwrap();
+            let at = record.tokens_offset() as usize;
+            let read: Vec<u32> = record.as_bytes()[at..at + 4 * tokens.len()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            assert_eq!(read, tokens);
+        }
+    }
 }

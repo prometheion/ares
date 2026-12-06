@@ -10,6 +10,7 @@
 
 use ares_gguf::Gguf;
 
+use crate::dense::shape::{LayerKind, Shape};
 use crate::files::{Keys, vocabulary};
 use crate::qwen35::error::{Error, Result};
 
@@ -39,71 +40,9 @@ const KNOWN_KEYS: &[&str] = &[
     "nextn_predict_layers",
 ];
 
-/// Rotary position embedding of the attention blocks.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Rope {
-    /// The number of leading values of a head that are rotated, in pairs
-    /// `(i, i + dim / 2)` (`rope.dimension_count`). The rest of the head is
-    /// not touched.
-    pub dim: usize,
-    /// How many of the `dim / 2` rotated pairs belong to each kind of position
-    /// (`rope.dimension_sections`: time, height, width, extra). Text uses the
-    /// token position for the first three kinds and zero for the extra one.
-    pub sections: [usize; 4],
-    /// The base of the geometric series of rotation frequencies
-    /// (`rope.freq_base`).
-    pub freq_base: f32,
-}
-
-/// The attention blocks (every `full_attention_interval`-th block).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Attention {
-    /// Query heads (`attention.head_count`).
-    pub n_head: usize,
-    /// Key and value heads (`attention.head_count_kv`); each serves
-    /// `n_head / n_head_kv` consecutive query heads.
-    pub n_head_kv: usize,
-    /// The width of a query, key and value head (`attention.key_length`, which
-    /// must equal `attention.value_length`).
-    pub head_dim: usize,
-    /// Rotary embedding.
-    pub rope: Rope,
-}
-
-/// The recurrent blocks: a gated delta rule with a short convolution in front.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Recurrent {
-    /// The width of the convolution window (`ssm.conv_kernel`).
-    pub conv_kernel: usize,
-    /// The number of query and key heads (`ssm.group_count`).
-    pub n_k_heads: usize,
-    /// The number of value heads, which is also the number of state matrices
-    /// (`ssm.time_step_rank`). A multiple of `n_k_heads`.
-    pub n_v_heads: usize,
-    /// The width of a query and key head (`ssm.state_size`).
-    pub head_k_dim: usize,
-    /// The width of a value head: `ssm.inner_size / ssm.time_step_rank`, which
-    /// must equal `ssm.state_size`.
-    pub head_v_dim: usize,
-}
-
-impl Recurrent {
-    /// The width of the query part, and of the key part, of the projection:
-    /// `n_k_heads * head_k_dim`.
-    pub fn key_dim(&self) -> usize {
-        self.n_k_heads * self.head_k_dim
-    }
-
-    /// The width of the value part, `ssm.inner_size`: `n_v_heads * head_v_dim`.
-    pub fn value_dim(&self) -> usize {
-        self.n_v_heads * self.head_v_dim
-    }
-
-    /// The channels of the convolution, query, key and value together.
-    pub fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.value_dim()
-    }
-}
+/// The parts of the shape a `qwen35` model shares with every dense model: the
+/// dense pipeline's (`crate::dense::shape`), which [`Config::shape`] fills.
+pub use crate::dense::shape::{Attention, Recurrent, Rope};
 
 /// Everything a `qwen35` model is made of that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
@@ -248,6 +187,24 @@ impl Config {
         Ok(config)
     }
 
+    /// The dense pipeline's table of this model: its layers' kinds and widths.
+    pub fn shape(&self) -> Shape {
+        let kind = |layer| {
+            if self.is_attention(layer) { LayerKind::Attention } else { LayerKind::Recurrent }
+        };
+        Shape {
+            layers: (0..self.n_layer).map(kind).collect(),
+            n_embd: self.n_embd,
+            n_ff: self.n_ff,
+            n_vocab: self.n_vocab,
+            n_ctx: self.n_ctx,
+            rms_eps: self.rms_eps,
+            n_nextn: self.n_nextn,
+            attention: self.attention.clone(),
+            recurrent: self.recurrent.clone(),
+        }
+    }
+
     /// Whether block `layer` is an attention block (otherwise it is recurrent).
     pub fn is_attention(&self, layer: usize) -> bool {
         (layer + 1).is_multiple_of(self.full_attention_interval)
@@ -263,5 +220,58 @@ impl Config {
     pub fn attention_dims(&self) -> (usize, usize) {
         let a = &self.attention;
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dense::shape::LayerKind;
+
+    /// Qwen3.8-27B's configuration: 64 blocks, every fourth with attention.
+    fn config_27b() -> Config {
+        Config {
+            n_layer: 64,
+            n_embd: 5120,
+            n_ff: 17408,
+            n_vocab: 248_320,
+            n_ctx: 262_144,
+            rms_eps: 1e-6,
+            full_attention_interval: 4,
+            n_nextn: 1,
+            attention: Attention {
+                n_head: 24,
+                n_head_kv: 4,
+                head_dim: 256,
+                rope: Rope { dim: 64, sections: [11, 11, 10, 0], freq_base: 1e7 },
+            },
+            recurrent: Recurrent {
+                conv_kernel: 4,
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_k_dim: 128,
+                head_v_dim: 128,
+            },
+        }
+    }
+
+    /// The dense pipeline reads the shape where it read the configuration:
+    /// every value it read must be the same.
+    #[test]
+    fn the_shape_says_what_the_configuration_says() {
+        let c = config_27b();
+        let s = c.shape();
+        assert_eq!(s.n_layer(), c.n_layer);
+        assert_eq!(
+            (s.n_embd, s.n_ff, s.n_vocab, s.n_ctx, s.rms_eps, s.n_nextn),
+            (c.n_embd, c.n_ff, c.n_vocab, c.n_ctx, c.rms_eps, c.n_nextn)
+        );
+        assert_eq!((&s.attention, &s.recurrent), (&c.attention, &c.recurrent));
+        for layer in 0..c.n_layer {
+            assert_eq!(s.is_attention(layer), c.is_attention(layer), "layer {layer}");
+        }
+        assert_eq!(s.layers[3], LayerKind::Attention);
+        assert_eq!(s.n_attention_layers(), c.n_attention_layers());
+        assert_eq!(s.attention_dims(), c.attention_dims());
     }
 }

@@ -92,10 +92,10 @@ impl<B: Gpu> Rig<B> {
         let kernels = B::Kernels::load(device).unwrap();
         let mut ledger =
             Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info().unwrap().0);
-        let pool = u64::from(table_stride) * page_bytes(c, placement, 0, opts);
+        let pool = u64::from(table_stride) * page_bytes(&c.shape(), placement, 0, opts);
         let ram = PinnedRam::new(0);
         let part = Part::open(
-            c,
+            &c.shape(),
             w,
             placement,
             opts,
@@ -132,10 +132,9 @@ impl<B: Gpu> Rig<B> {
     /// token array.
     fn upload(&self, segment: Segment, tokens: &[u32]) -> (StepRecord, u64) {
         let record = StepRecord::new(&[segment], tokens, None, &[]).unwrap();
-        let bytes = record.as_bytes();
-        self.record.write(0, bytes).unwrap();
-        let off_tokens = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
-        (record, u64::from(off_tokens))
+        self.record.write(0, record.as_bytes()).unwrap();
+        let off_tokens = u64::from(record.tokens_offset());
+        (record, off_tokens)
     }
 
     /// A step of `tokens` from `pos0` whose final hidden states are `hidden`;
@@ -289,9 +288,9 @@ fn mtp_block_on<D: TestDevice>() {
     let d = config.n_embd;
 
     // Only the MTP block, the embedding rows it keeps and the head on the device.
-    let mut placement = Placement::single(&config);
+    let mut placement = Placement::single(&config.shape());
     placement.devices[0].blocks = vec![None; config.n_layer];
-    let placement = placement.with_mtp(&config, vocabulary.as_deref()).unwrap();
+    let placement = placement.with_mtp(&config.shape(), vocabulary.as_deref()).unwrap();
     let draft = placement.draft.clone().unwrap();
     // The tokens the draft head can pick, for the reference.
     let draft_tokens: Vec<u32> = (0..draft.head_rows).map(|r| placement.head_token(r)).collect();
