@@ -17,6 +17,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 ares-gguf.workspace = true
+# The generator, the weight blocks and the emulation the Vulkan tests share.
+ares-testing = { path = "../testing" }
 
 [lints]
 workspace = true

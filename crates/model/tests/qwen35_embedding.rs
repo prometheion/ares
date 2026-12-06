@@ -171,9 +171,16 @@ fn the_model_reads_its_prompt_from_host_rows_and_kept_rows_with_a_head_of_its_ow
                     window_rows: if matches!(drafts, Drafts::No) { 0 } else { 8 },
                     ..Options::default()
                 };
-                let mut harness =
-                    Harness::open_placed(device, &c.shape(), &w, &placement, &opts, 1, 512)
-                        .unwrap();
+                let mut harness = Harness::open_placed(
+                    device,
+                    &c.shape(),
+                    &w.tensors(),
+                    &placement,
+                    &opts,
+                    1,
+                    512,
+                )
+                .unwrap();
                 let what = format!("{matrix_type} tied {tied} {drafts:?}");
 
                 let table_bytes = w.token_embd.bytes().len() as u64;

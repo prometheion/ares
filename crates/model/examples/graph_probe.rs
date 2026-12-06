@@ -49,8 +49,8 @@ fn main() {
     };
     let cells = (at + 256 + widest).next_multiple_of(128);
     let began = std::time::Instant::now();
-    let mut harness =
-        Harness::open(&device, &c.shape(), &w, &opts, 1, cells).expect("the model on the device");
+    let mut harness = Harness::open(&device, &c.shape(), &w.tensors(), &opts, 1, cells)
+        .expect("the model on the device");
     println!("RES {}: opened in {:.1} s", device.info().name, began.elapsed().as_secs_f64());
 
     // The context: steps of 256 rows of made-up tokens up to `at`.

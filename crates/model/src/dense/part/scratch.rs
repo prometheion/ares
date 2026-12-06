@@ -41,27 +41,28 @@ impl Carve {
     }
 }
 
-/// Offsets of the step scratch.
+/// Offsets of the step scratch. The working buffers of a layer (`w1` to `v`) are what an
+/// architecture's layer graph writes its intermediate rows to (`Part::rows`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     /// The rows of the embedding table that the host staged for the step.
     pub(super) stage: u64,
     pub(super) x: u64,
     pub(super) xn: u64,
     pub(super) p: u64,
-    pub(super) w1: u64,
-    pub(super) w2: u64,
+    pub(crate) w1: u64,
+    pub(crate) w2: u64,
     /// The gate and the up projection of the feed-forward part, which lie
     /// where the mixers' `w1` to `o` do: the two never are in use at once.
-    pub(super) gate: u64,
-    pub(super) up: u64,
-    pub(super) alpha: u64,
-    pub(super) beta: u64,
-    pub(super) q: u64,
-    pub(super) kv: u64,
-    pub(super) o: u64,
-    pub(super) k: u64,
-    pub(super) v: u64,
+    pub(crate) gate: u64,
+    pub(crate) up: u64,
+    pub(crate) alpha: u64,
+    pub(crate) beta: u64,
+    pub(crate) q: u64,
+    pub(crate) kv: u64,
+    pub(crate) o: u64,
+    pub(crate) k: u64,
+    pub(crate) v: u64,
     pub(super) rope: u64,
     pub(super) act_q: u64,
     pub(super) act_h: u64,

@@ -2,12 +2,14 @@
 //! recurrent blocks (a gated delta rule) with every fourth block of full
 //! attention. The specification is `docs/dev/studies/qwen35-architecture.md`.
 
+mod arch;
 pub mod config;
 pub mod device;
 mod error;
 pub mod reference;
 pub mod weights;
 
+pub use arch::Architecture;
 pub use config::Config;
 pub use error::{Error, Result};
 pub use reference::{

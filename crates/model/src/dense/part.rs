@@ -9,6 +9,7 @@
 //! rows) whose two outputs per block are partial sums; under a layer split it
 //! is a range of whole blocks.
 
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -28,13 +29,16 @@ use super::choose::{Balance, LayoutReport, Layouts};
 use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
+use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
-use crate::qwen35::weights::Weights;
+use crate::dense::Tensors;
+use crate::dense::arch::check_split;
 
 mod dflash;
 mod graph;
 #[path = "mtp.rs"]
 mod mtp;
+mod ops;
 mod products;
 mod profile;
 mod resume;
@@ -309,11 +313,11 @@ impl<B: Gpu> std::fmt::Debug for StepEnv<'_, B> {
 
 /// Where a recurrent block keeps its state and what a draft window keeps: a
 /// layer of the recurrent block.
-type RecurrentAt = recurrent::Layer;
+pub(crate) type RecurrentAt = recurrent::Layer;
 
 /// Where an attention block has its pool, and its geometry: a layer of its
 /// K/V group.
-type AttentionAt = kv::Layer;
+pub(crate) type AttentionAt = kv::Layer;
 
 /// A group of consecutive rows of a step that a layer split hands over on
 /// its own, or whose partial results a tensor split sums on their own: a
@@ -326,8 +330,8 @@ struct Group {
     record: u64,
 }
 
-/// One device's part of the model.
-pub struct Part<B: Gpu = Cuda> {
+/// One device's part of the model, which runs the layer graph of architecture `A`.
+pub struct Part<B: Gpu, A: DenseArchitecture> {
     index: usize,
     n_devices: usize,
     split: Split,
@@ -421,9 +425,10 @@ pub struct Part<B: Gpu = Cuda> {
     /// first block), and whether steps use them.
     graphs: StepGraphs<usize>,
     use_graphs: bool,
+    architecture: PhantomData<A>,
 }
 
-impl<B: Gpu> std::fmt::Debug for Part<B> {
+impl<B: Gpu, A: DenseArchitecture> std::fmt::Debug for Part<B, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part")
             .field("index", &self.index)
@@ -547,12 +552,12 @@ fn geometry(c: &Shape, kv: (CacheFormat, CacheFormat), kv_heads: u32) -> CacheGe
     }
 }
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Builds part `setup.index` of `placement`: uploads its weights and
     /// reserves and allocates its state and scratch.
     pub fn open(
         c: &Shape,
-        weights: &Weights<'_>,
+        weights: &Tensors<'_>,
         placement: &Placement,
         opts: &Options,
         setup: PartSetup<'_, B>,
@@ -568,7 +573,7 @@ impl<B: Gpu> Part<B> {
     /// ones that are wait for the others in vain before they decide alone.
     pub fn open_balanced(
         c: &Shape,
-        weights: &Weights<'_>,
+        weights: &Tensors<'_>,
         placement: &Placement,
         opts: &Options,
         setup: PartSetup<'_, B>,
@@ -593,6 +598,7 @@ impl<B: Gpu> Part<B> {
         if opts.max_rows == 0 || opts.logit_rows == 0 || max_slots == 0 {
             return Err(invalid("a part needs at least one row, one logit row and one slot"));
         }
+        check_split::<A>(placement.split).map_err(invalid)?;
         // The rows the matrices will be multiplied with, for the choice of
         // their layouts: a decode step is one row, and so is the probe of a
         // model that verifies windows of drafts. The layout decides the
@@ -613,6 +619,7 @@ impl<B: Gpu> Part<B> {
             kernels,
             &layers,
             ledger,
+            A::NAME,
             c,
             weights,
             plan,
@@ -642,7 +649,7 @@ impl<B: Gpu> Part<B> {
         let kv = kv::Group::new(
             device,
             ledger,
-            "qwen35 attention blocks",
+            &format!("{} attention blocks", A::NAME),
             survey.attention_at.iter().flatten().copied().collect(),
             opts.kv,
             exact_slots,
@@ -674,7 +681,7 @@ impl<B: Gpu> Part<B> {
         let table = match (table, needs_table, &w.embedding) {
             (Some(table), true, _) => Some(table),
             (None, true, Some(e)) => {
-                let m = &weights.token_embd;
+                let m = &weights.embedding;
                 let host = device.host();
                 Some(Arc::new(HostTable::pinned(&host, e.table, |bytes| read_matrix(m, bytes))?))
             }
@@ -689,17 +696,17 @@ impl<B: Gpu> Part<B> {
         let stage_bytes = embed.as_ref().map(|host| rows * host.row_bytes() as u64);
         let s = Scratch::lay_out::<B>(c, opts, &survey, &w, stage_bytes, mtp_sizes.as_ref());
 
-        ledger.reserve("qwen35 step scratch", s.len)?;
+        ledger.reserve(format!("{} step scratch", A::NAME), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
-        let state =
-            Arena::new(device, ledger, "qwen35 recurrent state", survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, "qwen35", &survey.rec_layout)?;
+        let state_label = format!("{} recurrent state", A::NAME);
+        let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
+        let rec = Recurrent::new(device, ledger, A::NAME, &survey.rec_layout)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
-        ledger.reserve("qwen35 group records", group_bytes)?;
+        ledger.reserve(format!("{} group records", A::NAME), group_bytes)?;
         let plan_bytes = plan_bytes(&survey.attention_at, placement, opts, plan_config, max_slots);
-        ledger.reserve("qwen35 attention plans", plan_bytes)?;
+        ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks {
@@ -719,7 +726,13 @@ impl<B: Gpu> Part<B> {
             ledger,
             &w,
             opts,
-            mtp::Setup { max_slots, pages, table_stride, main_exact: exact_slots > 0 },
+            mtp::Setup {
+                label: A::MTP_LABEL,
+                max_slots,
+                pages,
+                table_stride,
+                main_exact: exact_slots > 0,
+            },
             mtp_sizes,
             mtp_growth,
             table,
@@ -793,6 +806,7 @@ impl<B: Gpu> Part<B> {
             dflash,
             graphs: StepGraphs::default(),
             use_graphs: opts.graphs,
+            architecture: PhantomData,
         })
     }
 
@@ -867,7 +881,7 @@ impl<B: Gpu> Part<B> {
 
     /// Where the rows of the group being enqueued start in a buffer of the
     /// step's rows with `width` f32 values per row.
-    fn rows(&self, offset: u64, width: u32) -> DevicePtr {
+    pub(crate) fn rows(&self, offset: u64, width: u32) -> DevicePtr {
         self.at(offset + u64::from(self.row_base) * u64::from(width) * 4)
     }
 
@@ -1447,22 +1461,13 @@ impl<B: Gpu> Part<B> {
         }
         let (picked, logits) = (self.at(self.s.picked), self.at(self.s.logits));
         let parts: Vec<&Mat> = head.parts.iter().collect();
+        // The architecture reads the wanted rows into `picked`.
+        A::read_head(self, env)?;
         // SAFETY: `picked` holds `logit_rows` rows of `d` values, `logits`
         // as many rows of this device's slice of the vocabulary and, for a
         // head in parts, `logit_parts` the same; `n_out` is at most
         // `logit_rows` (checked in `check`).
         unsafe {
-            self.layers.gather_rows(
-                stream,
-                env.step,
-                dims,
-                self.at(self.s.x),
-                Some(self.w.at(self.w.output_norm)),
-                picked,
-                self.d,
-                self.eps,
-            )?;
-            self.mark(stream, Phase::Layers)?;
             self.prepare(stream, picked, self.d, dims.n_out, &parts, Prepared::default())?;
             match (parts.as_slice(), dims.n_out) {
                 ([whole], n) => self.product(stream, whole, n, logits)?,
