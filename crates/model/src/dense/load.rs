@@ -337,6 +337,7 @@ impl EmbedW {
 }
 
 /// The tables of a device's tensors: where each is in the arena.
+#[derive(Debug)]
 struct Tables {
     blocks: Vec<BlockW>,
     embedding: Option<EmbedW>,
@@ -418,29 +419,9 @@ impl<B: Gpu> DeviceWeights<B> {
         opts: LoadOptions,
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
-        let chooser = Chooser::<B>::new(
-            device,
-            kernels,
-            layers,
-            opts.layouts,
-            opts.precision,
-            opts.prompt_rows,
-        );
-        let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
-        let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
-        // The tensors are laid out twice: once for the chooser to see every
-        // matrix and what the weights take in all, and, when it has probed
-        // and decided, once more with the layouts it chose.
-        let ranges = Ranges::default();
-        let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
-        tables(&mut layout, c, w, plan, draft, index)?;
-        let Layout { len, mut chooser, ranges, .. } = layout;
-        chooser.decide(len, balance.map(|b| (b, index)))?;
-        let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
-        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } =
-            tables(&mut layout, c, w, plan, draft, index)?;
-        let Layout { items, len, chooser, .. } = layout;
-        let layouts = chooser.finish();
+        let laid = lay_out::<B>(device, kernels, layers, c, w, plan, draft, index, opts, balance)?;
+        let Laid { items, len, tables, layouts } = laid;
+        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
         ledger.reserve("qwen35 weights", bytes)?;
@@ -510,6 +491,47 @@ impl<B: Gpu> DeviceWeights<B> {
             layouts,
         })
     }
+}
+
+/// A device's arena laid out and not yet uploaded: its tensors in order, its
+/// length, the tables of where each is, and the layouts the chooser took.
+struct Laid<'g> {
+    items: Vec<Item<'g>>,
+    len: u64,
+    tables: Tables,
+    layouts: LayoutReport,
+}
+
+/// Lays out the arena of what `plan` gives device `index` ([`DeviceWeights::load`]).
+#[allow(clippy::too_many_arguments)]
+fn lay_out<'g, B: Gpu>(
+    device: &B::Device,
+    kernels: &B::Kernels,
+    layers: &B::LayerKernels,
+    c: &Shape,
+    w: &Weights<'g>,
+    plan: &DevicePlan,
+    draft: Option<&DraftPlan>,
+    index: usize,
+    opts: LoadOptions,
+    balance: Option<&Balance>,
+) -> Result<Laid<'g>, ModelError> {
+    let chooser =
+        Chooser::<B>::new(device, kernels, layers, opts.layouts, opts.precision, opts.prompt_rows);
+    let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
+    let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
+    // The tensors are laid out twice: once for the chooser to see every
+    // matrix and what the weights take in all, and, when it has probed
+    // and decided, once more with the layouts it chose.
+    let ranges = Ranges::default();
+    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    tables(&mut layout, c, w, plan, draft, index)?;
+    let Layout { len, mut chooser, ranges, .. } = layout;
+    chooser.decide(len, balance.map(|b| (b, index)))?;
+    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    let tables = tables(&mut layout, c, w, plan, draft, index)?;
+    let Layout { items, len, chooser, .. } = layout;
+    Ok(Laid { items, len, tables, layouts: chooser.finish() })
 }
 
 /// Lays out what `plan` gives device `index`: the rows of the embedding table
@@ -896,4 +918,148 @@ fn block<'g, B: Gpu>(
         })
     };
     Ok(BlockW { layer, attn_norm, post_norm, mixer, ffn })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The arenas the loader lays out, compared with the layouts recorded before the pipeline
+    //! read the tensors by role (`docs/dev/architecture/pipelines.md`, step 5). They open a GPU
+    //! (the chooser measures its paths even when the layouts are fixed), so they run only with
+    //! `ARES_TEST_CUDA=1` and the model files: `ARES_TEST_QWEN35_0_8B` (the 0.8B, no MTP block)
+    //! and `ARES_TEST_DRAFT_MODEL` (a 27B with its MTP block, for the block's layouts):
+    //!
+    //! ```sh
+    //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=... cargo test -p ares-model --lib dense::load
+    //! ```
+
+    use ares_cuda::Wait;
+    use ares_gguf::Gguf;
+    use ares_runtime::Split;
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+    use crate::dense::Placement;
+    use crate::qwen35::{Config, Weights};
+
+    /// What the arenas of the 0.8B and of the 27B with its MTP block hashed to before step 5.
+    const SMALL_BEFORE: &str = "9a529fb8982edc8ef3c51ccadf7ccacb5d6c53f923512fbc959eab0a3b842789";
+    const MTP_BEFORE: &str = "f13ababddb7541961ec801d5d159e62e3325445b5bf11f5462731291a4bc5212";
+
+    /// Feeds what `source` puts into the arena to `hash`: the bytes of the model file by where
+    /// they are in it (`base` is the start of its mapping) and which of them are taken, the
+    /// values the host made by their values.
+    fn hash_source(hash: &mut Sha256, source: &Source<'_>, base: usize) {
+        let at = |m: &Matrix<'_>| m.bytes().as_ptr() as usize - base;
+        let line = match source {
+            Source::Bytes(bytes) => {
+                format!("bytes {} {}", bytes.as_ptr() as usize - base, bytes.len())
+            }
+            Source::Rows(m, ranges) => format!("rows {} {} {ranges:?}", at(m), row_bytes(m)),
+            Source::Columns(m, ranges) => {
+                format!("columns {} {} {} {:?} {ranges:?}", at(m), m.rows(), m.cols(), m.ty())
+            }
+            Source::Floats(values) => {
+                values.iter().for_each(|v| hash.update(v.to_le_bytes()));
+                format!("floats {}", values.len())
+            }
+            Source::Words(words) => {
+                words.iter().for_each(|w| hash.update(w.to_le_bytes()));
+                format!("words {}", words.len())
+            }
+        };
+        hash.update(line);
+    }
+
+    /// Every byte the arena gets and from where, and the tables that name them: the offset,
+    /// length, rearrangement and source of each tensor, in order.
+    fn describe(laid: &Laid<'_>, base: usize) -> String {
+        let mut hash = Sha256::new();
+        for item in &laid.items {
+            hash.update(format!("\n{} {} {:?} ", item.at, item.source.len(), item.rearrange));
+            hash_source(&mut hash, &item.source, base);
+        }
+        hash.update(format!("{} {:?}", laid.len, laid.tables));
+        format!("{:x}", hash.finalize())
+    }
+
+    /// The digest of the arenas of every device of a single device, a tensor split and a layer
+    /// split of the model at `path`, with its MTP block where it has one (once with a draft
+    /// vocabulary), in the file's layout and in the device layout.
+    fn digest(path: &std::ffi::OsStr) -> String {
+        let gguf = Gguf::open(path).unwrap();
+        let base = gguf.tensors().iter().map(|t| gguf.data(t).as_ptr() as usize).min().unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let c = config.shape();
+        let w = Weights::load(&gguf, &config).unwrap();
+        let device = ares_cuda::Device::open(0, Wait::Block).unwrap();
+        let kernels = <Cuda as Gpu>::Kernels::load(&device).unwrap();
+        let layers = <Cuda as Gpu>::LayerKernels::load(&device).unwrap();
+
+        let halves = [0.5, 0.5];
+        let mut placements = vec![
+            ("single", Placement::single(&c)),
+            ("tensor", Placement::tensor(&c, &halves).unwrap()),
+            ("layer", Placement::layer(&c, &w, &halves).unwrap()),
+        ];
+        if c.n_nextn == 1 {
+            // Every seventh token, the last first: a draft vocabulary reorders the head.
+            let vocabulary: Vec<u32> = (0..c.n_vocab as u32).step_by(7).rev().collect();
+            placements = vec![
+                ("single, MTP", Placement::single(&c).with_mtp(&c, None).unwrap()),
+                ("single, MTP, vocabulary", {
+                    Placement::single(&c).with_mtp(&c, Some(&vocabulary)).unwrap()
+                }),
+                (
+                    "tensor, MTP",
+                    Placement::tensor(&c, &halves).unwrap().with_mtp(&c, None).unwrap(),
+                ),
+                ("layer, MTP", {
+                    Placement::layer(&c, &w, &halves).unwrap().with_mtp(&c, None).unwrap()
+                }),
+            ];
+        }
+        let mut all = Sha256::new();
+        for layouts in [Layouts::File, Layouts::Device] {
+            for (name, placement) in &placements {
+                let merged = placement.split == Split::Tensor && placement.n_devices() > 1;
+                for (index, plan) in placement.devices.iter().enumerate() {
+                    let opts = LoadOptions {
+                        layouts,
+                        precision: Precision::Fast,
+                        decode_rows: 1,
+                        prompt_rows: 512,
+                        merged,
+                    };
+                    let draft = placement.draft.as_ref();
+                    let laid = lay_out::<Cuda>(
+                        &device, &kernels, &layers, &c, &w, plan, draft, index, opts, None,
+                    )
+                    .unwrap();
+                    let digest = describe(&laid, base);
+                    eprintln!("{layouts:?} {name}, device {index}: {} bytes, {digest}", laid.len);
+                    all.update(digest);
+                }
+            }
+        }
+        format!("{:x}", all.finalize())
+    }
+
+    #[test]
+    fn the_arenas_are_laid_out_byte_for_byte_as_before() {
+        let Some(_) = std::env::var_os("ARES_TEST_CUDA") else {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 and the model files");
+            return;
+        };
+        for (variable, before) in
+            [("ARES_TEST_QWEN35_0_8B", SMALL_BEFORE), ("ARES_TEST_DRAFT_MODEL", MTP_BEFORE)]
+        {
+            let Some(path) = std::env::var_os(variable) else {
+                eprintln!("skipped: set {variable}");
+                continue;
+            };
+            let all = digest(&path);
+            eprintln!("{variable}: {all}");
+            assert_eq!(all, before, "the arenas of {variable} are laid out differently");
+        }
+    }
 }
