@@ -594,8 +594,10 @@ What its files differ in, read since 2026-12-04:
   ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on
-  Flash-Next, never in VRAM. llama.cpp can take the table from another file (`--ple`); Ares
-  reads it from the model's own part.
+  Flash-Next, never in VRAM and never whole in RAM: a token's rows come from the drive
+  through a cache of 16 MiB of rows (`ModelOptions::row_cache`), which the engine counts in
+  `--ram` as memory it needs to run (since 2026-12-06). llama.cpp can take the table from
+  another file (`--ple`); Ares reads it from the model's own part.
 - **Its vocabulary** names the pre-tokenizer `qwen4` (Qwen3.5's words, and a word that is a
   token is that token, `ignore_merges`), and makes `<think>`, `</think>`, `<tool_call>` and
   `</tool_call>` control tokens, which a reply writes as their text

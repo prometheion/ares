@@ -235,6 +235,11 @@ impl Qwen4Exp {
         if opts.part.prune.is_some() {
             pinned += PruneMask::bytes(config.n_layer, config.experts.count);
         }
+        // The n-gram table is read from the file row by row as tokens need them, never held
+        // whole; the cache of its rows is the engine's memory to run, counted in `--ram`.
+        if config.ngram.is_some() {
+            pinned += opts.row_cache as u64;
+        }
         let n = placement.n_devices();
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         let gguf = Arc::new(gguf);
