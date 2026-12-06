@@ -1,7 +1,7 @@
 //! Tests of the kernels of the mixture of experts (`ExpertKernels`), the twins of
 //! `crates/cuda/tests/experts.rs`: the same layers, references and bounds, so that both backends
 //! are held to one standard. The weight blocks of every type come from the CUDA tests' helper
-//! (`crates/cuda/tests/common/blocks.rs`, included by path).
+//! (`ares_testing::blocks`).
 //!
 //! They open the GPUs, so they run only with `ARES_TEST_VULKAN=1`:
 //!
@@ -37,37 +37,10 @@ use ares_vulkan::{
     RouteRecord, Stream, test_devices,
 };
 
-#[path = "../../cuda/tests/common/blocks.rs"]
-#[allow(dead_code)]
-mod blocks;
+use ares_testing::Rng;
+use ares_testing::blocks;
 
 use blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
-
-/// A small generator with a fixed sequence (xorshift), the CUDA tests' `Rng`.
-#[derive(Debug)]
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value in [-1, 1).
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-
-    /// A value of a normal distribution, occasionally an outlier.
-    fn activation(&mut self) -> f32 {
-        let u1 = (self.unit() + 1.0) * 0.5 + 1e-7;
-        let u2 = self.unit();
-        let normal = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::PI * u2).cos();
-        if self.next().is_multiple_of(400) { normal * 30.0 } else { normal }
-    }
-}
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
