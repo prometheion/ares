@@ -302,8 +302,9 @@ plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
 available less its headroom, less `plan::RUN_RAM` and one checkpoint) than the
 tier of experts leaves (the experts without a VRAM slot), and at least half of
-it (`plan::KV_RAM_SHARE`): the 35B at `--ram 8G` holds all its 262 144 tokens
-(2.66 GiB of K and V in 3.9 GiB), at `--ram 4G` about 187k. A dense model has
+it (`plan::KV_RAM_SHARE`): of the 35B's own 1 048 576 tokens, the RTX 4070 at
+`--ram 8G` holds 385 024 (3.90 GiB of K and V in half of the 7.81 GiB the engine
+may lock), at `--ram 4G` 187 392 (2026-12-06). A dense model has
 no tier and gives K and V all of it. The plan says which bound held
 (`plan::Bound`, the `context:` line of the log). A named context whose K and V
 take more than that share loads with a warning that says what is left for the

@@ -472,7 +472,8 @@ impl KvRam {
             ),
         };
         let said = format!(
-            "the K and V of the whole context take up to {} of the {} the engine may lock beside              what it needs to run{}, which leaves {} for {}{tier}",
+            "the K and V of the whole context take up to {} of the {} the engine may lock beside \
+             what it needs to run{}, which leaves {} for {}{tier}",
             Bytes(bytes),
             Bytes(self.free),
             if self.named { "" } else { " (what the machine has available, less its headroom)" },
@@ -584,7 +585,8 @@ impl ContextPlan {
         let pages = pool_pages(self.held, parallel);
         Some(ram.verdict(pages).ok_or_else(|| {
             format!(
-                "the K and V of {} tokens take up to {} of RAM, and the engine may lock {} beside                  what it needs to run{}",
+                "the K and V of {} tokens take up to {} of RAM, and the engine may lock {} beside \
+                 what it needs to run{}",
                 self.held,
                 Bytes(ram.bytes(pages)),
                 Bytes(ram.free),
@@ -624,7 +626,8 @@ impl ContextPlan {
             };
         };
         let share = format!(
-            "{} of RAM for K and V, {} of the {} the engine may lock beside what it needs to run{}",
+            "{} of RAM for K and V, {} of the {} the engine may lock beside what it needs to \
+             run{}",
             Bytes(ram.share()),
             match ram.tier {
                 0 => "all",
@@ -970,7 +973,8 @@ mod tests {
     fn the_context_follows_the_ram() {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
         // The 35B: 1.33 MiB of K and V a page in RAM (the MTP block's with the model's), 2.66 GiB
-        // for its own context of 262144 tokens; its experts without a VRAM slot take 12 GiB.
+        // for a context of 262144 tokens (a model whose own is that); its experts without a VRAM
+        // slot take 12 GiB.
         let per_page = 1_392_640;
         let ram = |free, tier| Some(KvRam { free, named: true, tier, per_page });
         let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
