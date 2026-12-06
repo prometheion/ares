@@ -10,6 +10,7 @@ use ares_gpu::{LayerKernels as _, PlanBuffers as _};
 use ares_runtime::ModelError;
 
 use super::super::load::{AttentionW, Mat, RecurrentW};
+use super::graph::Half;
 use super::profile::Phase;
 use super::scratch::Scratch;
 use super::{AttentionAt, Part, Prepared, RecurrentAt, StepEnv};
@@ -37,19 +38,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         env: &StepEnv<'_, B>,
         half: &LayerHalf<'_>,
     ) -> Result<(), ModelError> {
-        let (norm, readers, count): (u64, [&Mat; 4], usize) = match &half.kind {
-            HalfKind::Recurrent { block, weights: r, .. } => {
-                (block.attn_norm, [&r.qkv, &r.z, &r.beta, &r.alpha], 4)
+        let (block, which) = match &half.kind {
+            HalfKind::Recurrent { block, .. } | HalfKind::Attention { block, .. } => {
+                (*block, Half::Mixer)
             }
-            HalfKind::Attention { block, weights: a, .. } => {
-                (block.attn_norm, [&a.q, &a.k, &a.v, &a.v], 3)
-            }
-            HalfKind::Ffn { block, weights: f } => {
-                (block.post_norm, [&f.gate, &f.up, &f.up, &f.up], 2)
-            }
+            HalfKind::Ffn { block, .. } => (*block, Half::Ffn),
         };
+        // The half was built from the block's weights of this device, so they read it.
+        let readers =
+            self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
         // SAFETY: the weight is a norm of `d` values in this device's arena.
-        unsafe { self.normed_input(env, self.w.at(norm), &readers[..count]) }
+        unsafe { self.normed_input(env, readers.weight, readers.mats()) }
     }
 
     /// The rows whose logits are wanted, gathered from the residual stream with the output

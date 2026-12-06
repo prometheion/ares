@@ -81,6 +81,8 @@ pub struct MtpBytes {
 /// What the block needs to know of the part it is in.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Setup {
+    /// The ledger's name of the block ([`DenseArchitecture::MTP_LABEL`]).
+    pub label: &'static str,
     pub max_slots: u32,
     pub pages: u32,
     pub table_stride: u32,
@@ -204,7 +206,7 @@ impl<B: Gpu> Mtp<B> {
         step_scratch: u64,
         table: Option<Arc<HostTable>>,
     ) -> Result<Option<Self>, ModelError> {
-        let Setup { max_slots, pages, table_stride, main_exact } = setup;
+        let Setup { label, max_slots, pages, table_stride, main_exact } = setup;
         let (Some(sizes), Some(mtp)) = (sizes, w.mtp.as_ref()) else { return Ok(None) };
         let MixerW::Attention(a) = &mtp.block.mixer else {
             return Err(invalid("the MTP block is an attention block"));
@@ -241,7 +243,7 @@ impl<B: Gpu> Mtp<B> {
         s.g2 = take(rows * inner * 4);
         s.rope = take(rows * (c.attention.rope.dim as u64 / 2) * 8);
         s.len = len;
-        ledger.reserve("qwen35 MTP block: link scratch", s.len)?;
+        ledger.reserve(format!("{label}: link scratch"), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
@@ -249,7 +251,7 @@ impl<B: Gpu> Mtp<B> {
         let group = kv::Group::new(
             device,
             ledger,
-            "qwen35 MTP block",
+            label,
             vec![sizes.at],
             MTP_KV,
             exact_slots,
@@ -270,7 +272,7 @@ impl<B: Gpu> Mtp<B> {
             device,
             ledger,
             DriverSetup {
-                label: "qwen35 MTP block",
+                label,
                 width: c.n_embd as u32,
                 max_slots,
                 max_rows: opts.max_rows,

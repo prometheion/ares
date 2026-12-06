@@ -22,6 +22,7 @@ use ares_runtime::Split;
 use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
 use super::placement::{Placement, PlacementError, block_parts, matrix_bytes};
 use super::runtime::Spread;
+use crate::dense::arch::check_split;
 use crate::dense::{DenseArchitecture, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
@@ -128,6 +129,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
     ) -> std::result::Result<Placement, PlacementError> {
         let c = &self.shape;
         let placement = spread.place(c, &self.tensors)?;
+        check_split::<A>(placement.split).map_err(PlacementError)?;
         let drafts = options.window_rows > 1;
         let mtp = (c.n_nextn == 1 || options.mtp_file.is_some()) && options.mtp;
         let vocabulary = options.draft_vocabulary.as_deref();

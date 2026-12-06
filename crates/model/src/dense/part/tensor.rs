@@ -210,8 +210,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let (x, p) = (self.rows(self.s.x, self.d), self.rows(self.s.p, self.d));
         let (norm, normed) = match readers {
             None => (MergeNorm::None, Normed::No),
-            Some((weight, mats)) => {
-                let forms = self.forms(&mats, n)?;
+            Some(readers) => {
+                let weight = readers.weight;
+                let forms = self.forms(readers.mats(), n)?;
                 let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
                 let prepared = Prepared { int8: forms.int8, f16: forms.f16 };
                 match (forms.batched, forms.int8, forms.f16) {

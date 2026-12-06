@@ -30,6 +30,7 @@ pub struct Architecture;
 
 impl DenseArchitecture for Architecture {
     const NAME: &'static str = "qwen35";
+    const MTP_LABEL: &'static str = "qwen35 MTP block";
     type Config = Config;
     type Error = Error;
 

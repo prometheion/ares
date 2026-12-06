@@ -32,6 +32,7 @@ use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::Tensors;
+use crate::dense::arch::check_split;
 
 mod dflash;
 mod graph;
@@ -597,6 +598,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if opts.max_rows == 0 || opts.logit_rows == 0 || max_slots == 0 {
             return Err(invalid("a part needs at least one row, one logit row and one slot"));
         }
+        check_split::<A>(placement.split).map_err(invalid)?;
         // The rows the matrices will be multiplied with, for the choice of
         // their layouts: a decode step is one row, and so is the probe of a
         // model that verifies windows of drafts. The layout decides the
@@ -617,6 +619,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             kernels,
             &layers,
             ledger,
+            A::NAME,
             c,
             weights,
             plan,
@@ -646,7 +649,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let kv = kv::Group::new(
             device,
             ledger,
-            "qwen35 attention blocks",
+            &format!("{} attention blocks", A::NAME),
             survey.attention_at.iter().flatten().copied().collect(),
             opts.kv,
             exact_slots,
@@ -693,17 +696,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let stage_bytes = embed.as_ref().map(|host| rows * host.row_bytes() as u64);
         let s = Scratch::lay_out::<B>(c, opts, &survey, &w, stage_bytes, mtp_sizes.as_ref());
 
-        ledger.reserve("qwen35 step scratch", s.len)?;
+        ledger.reserve(format!("{} step scratch", A::NAME), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
-        let state =
-            Arena::new(device, ledger, "qwen35 recurrent state", survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, "qwen35", &survey.rec_layout)?;
+        let state_label = format!("{} recurrent state", A::NAME);
+        let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
+        let rec = Recurrent::new(device, ledger, A::NAME, &survey.rec_layout)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
-        ledger.reserve("qwen35 group records", group_bytes)?;
+        ledger.reserve(format!("{} group records", A::NAME), group_bytes)?;
         let plan_bytes = plan_bytes(&survey.attention_at, placement, opts, plan_config, max_slots);
-        ledger.reserve("qwen35 attention plans", plan_bytes)?;
+        ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks {
@@ -723,7 +726,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             ledger,
             &w,
             opts,
-            mtp::Setup { max_slots, pages, table_stride, main_exact: exact_slots > 0 },
+            mtp::Setup {
+                label: A::MTP_LABEL,
+                max_slots,
+                pages,
+                table_stride,
+                main_exact: exact_slots > 0,
+            },
             mtp_sizes,
             mtp_growth,
             table,

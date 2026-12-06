@@ -21,9 +21,22 @@ pub(super) enum Half {
     Ffn,
 }
 
-/// The norm weight of a half and the matrices that read the normalised rows
-/// (a half with fewer than four names one twice).
-pub(super) type Readers<'b> = (DevicePtr, [&'b Mat; 4]);
+/// The norm weight of a half and the matrices that read the normalised rows: the one list
+/// both the merge of a tensor split (`collect` in `tensor.rs`) and the default read of a
+/// half (`Part::normed_half`) prepare the input for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Readers<'b> {
+    pub(super) weight: DevicePtr,
+    mats: [&'b Mat; 4],
+    count: usize,
+}
+
+impl<'b> Readers<'b> {
+    /// The matrices that read the normalised rows.
+    pub(super) fn mats(&self) -> &[&'b Mat] {
+        &self.mats[..self.count]
+    }
+}
 
 impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Enqueues block `i` of this part for the rows of the step.
@@ -45,18 +58,22 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         match half {
             Half::Mixer => match &block.mixer {
                 MixerW::Recurrent(r) => {
-                    Some((self.w.at(block.attn_norm), [&r.qkv, &r.z, &r.beta, &r.alpha]))
+                    Some(self.readers_of(block.attn_norm, [&r.qkv, &r.z, &r.beta, &r.alpha], 4))
                 }
                 MixerW::Attention(a) => {
-                    Some((self.w.at(block.attn_norm), [&a.q, &a.k, &a.v, &a.v]))
+                    Some(self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &a.v], 3))
                 }
                 MixerW::Empty => None,
             },
             Half::Ffn => block
                 .ffn
                 .as_ref()
-                .map(|f| (self.w.at(block.post_norm), [&f.gate, &f.up, &f.up, &f.up])),
+                .map(|f| self.readers_of(block.post_norm, [&f.gate, &f.up, &f.up, &f.up], 2)),
         }
+    }
+
+    fn readers_of<'b>(&self, norm: u64, mats: [&'b Mat; 4], count: usize) -> Readers<'b> {
+        Readers { weight: self.w.at(norm), mats, count }
     }
 
     /// This device's partial result of `half` of block `i` for the rows of

@@ -405,13 +405,15 @@ impl<B: Gpu> DeviceWeights<B> {
 
     /// Lays out and uploads what `plan` gives device `index`; `draft` is the
     /// placement's MTP block, whose device holds it and whose order of the
-    /// head's rows every device follows.
+    /// head's rows every device follows. `name` is the architecture's
+    /// ([`super::DenseArchitecture::NAME`]), which the ledger's entry starts with.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         device: &B::Device,
         kernels: &B::Kernels,
         layers: &B::LayerKernels,
         ledger: &mut Ledger,
+        name: &str,
         c: &Shape,
         w: &Tensors<'_>,
         plan: &DevicePlan,
@@ -425,7 +427,7 @@ impl<B: Gpu> DeviceWeights<B> {
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
-        ledger.reserve("qwen35 weights", bytes)?;
+        ledger.reserve(format!("{name} weights"), bytes)?;
         let arena = B::DeviceBuffer::new(device, bytes)?;
         let begun = Instant::now();
         // A matrix in its device layout is uploaded in the file's and

@@ -26,7 +26,7 @@
 
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
-use ares_runtime::ModelError;
+use ares_runtime::{ModelError, Split};
 
 use super::load::{AttentionW, BlockW, FfnW, RecurrentW};
 use super::part::{AttentionAt, Part, RecurrentAt, StepEnv};
@@ -34,8 +34,19 @@ use super::{MtpTensors, Shape, Tensors};
 
 /// A dense architecture: what the pipeline asks of it.
 pub trait DenseArchitecture: Sized + Send + Sync + 'static {
-    /// Its name, which the state fingerprint of a model starts with.
+    /// Its name, which the state fingerprint of a model and the names of its memory in the
+    /// ledger start with.
     const NAME: &'static str;
+    /// The ledger's name of its MTP block, which starts with [`DenseArchitecture::NAME`] (the
+    /// MTP driver keeps a name that lives as long as the program).
+    const MTP_LABEL: &'static str;
+    /// Whether a model of it may run under a tensor split. The merge in front of each half of
+    /// a tensor split stands in for the default [`DenseArchitecture::read_half`] (it norms the
+    /// summed residual with the half's weight for the half's readers) and for the default
+    /// [`DenseArchitecture::write_half`] (it sums the partial results into the residual). An
+    /// architecture that overrides either one sets this to false, and the pipeline refuses a
+    /// tensor split for it by name (`check_split`).
+    const TENSOR_SPLIT: bool = true;
     /// Its configuration as the file states it.
     type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
     /// Why a file is refused.
@@ -89,6 +100,19 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     }
 }
 
+/// Refuses `split` by the architecture's name when it is a tensor split and the architecture
+/// reads or writes a half its own way ([`DenseArchitecture::TENSOR_SPLIT`]).
+pub(crate) fn check_split<A: DenseArchitecture>(split: Split) -> Result<(), String> {
+    if split == Split::Tensor && !A::TENSOR_SPLIT {
+        return Err(format!(
+            "a {} model cannot run under a tensor split: its layers read or write the residual \
+             stream their own way, which the merges of the split do not",
+            A::NAME
+        ));
+    }
+    Ok(())
+}
+
 /// A half of a layer that this device holds something of, as the pipeline hands it to the
 /// architecture: its weights on the device and where its state is.
 #[derive(Debug)]
@@ -105,4 +129,75 @@ pub(crate) enum HalfKind<'a> {
     Attention { block: &'a BlockW, weights: &'a AttentionW, state: AttentionAt },
     /// The feed-forward part of a layer.
     Ffn { block: &'a BlockW, weights: &'a FfnW },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen35;
+
+    /// An architecture that reads and writes the residual stream its own way, as one with
+    /// several streams would: `qwen35`'s graph with the split refused.
+    struct Streams;
+
+    impl DenseArchitecture for Streams {
+        const NAME: &'static str = "streams";
+        const MTP_LABEL: &'static str = "streams MTP block";
+        const TENSOR_SPLIT: bool = false;
+        type Config = <qwen35::Architecture as DenseArchitecture>::Config;
+        type Error = <qwen35::Architecture as DenseArchitecture>::Error;
+
+        fn config(gguf: &Gguf) -> Result<Self::Config, Self::Error> {
+            qwen35::Architecture::config(gguf)
+        }
+
+        fn shape(config: &Self::Config) -> Shape {
+            qwen35::Architecture::shape(config)
+        }
+
+        fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error> {
+            qwen35::Architecture::tensors(gguf, config)
+        }
+
+        fn mtp_file<'g>(
+            file: &'g Gguf,
+            config: &Self::Config,
+        ) -> Result<MtpTensors<'g>, Self::Error> {
+            qwen35::Architecture::mtp_file(file, config)
+        }
+
+        fn enqueue_half<B: Gpu>(
+            _part: &mut Part<B, Self>,
+            _env: &StepEnv<'_, B>,
+            _half: LayerHalf<'_>,
+        ) -> Result<(), ModelError> {
+            unreachable!("the test enqueues nothing")
+        }
+    }
+
+    #[test]
+    fn a_tensor_split_is_refused_by_name_for_an_architecture_with_its_own_read_or_write() {
+        let refused = check_split::<Streams>(Split::Tensor).unwrap_err();
+        assert!(
+            refused.starts_with("a streams model cannot run under a tensor split"),
+            "{refused}"
+        );
+        for split in [Split::Single, Split::Layer] {
+            assert_eq!(check_split::<Streams>(split), Ok(()), "{split:?}");
+        }
+        for split in [Split::Single, Split::Layer, Split::Tensor] {
+            assert_eq!(check_split::<qwen35::Architecture>(split), Ok(()), "{split:?}");
+        }
+    }
+
+    #[test]
+    fn the_ledger_names_of_an_architecture_start_with_its_name() {
+        let qwen35 = (qwen35::Architecture::NAME, qwen35::Architecture::MTP_LABEL);
+        let streams = (Streams::NAME, Streams::MTP_LABEL);
+        for (name, mtp) in [qwen35, streams] {
+            assert!(mtp.starts_with(name), "{mtp} does not start with {name}");
+        }
+        // Today's model keeps the names its ledger had before the builder.
+        assert_eq!(qwen35, ("qwen35", "qwen35 MTP block"));
+    }
 }
