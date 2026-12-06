@@ -1,10 +1,9 @@
 //! Tests of the quantized weight kernels (`Kernels::matvec`, `quantize_activations`).
 //!
-//! This file repeats the CPU emulation and the checks of `crates/cuda/tests/mmvq.rs`
-//! (the helpers `Rng`, `random_blocks`, `Deviation` and `check_matvec`, and the shapes
-//! of the tests), so that the two backends are held to one standard; the quantization
-//! of the activations is `ares_quant::act`, as there. The helpers are a copy for now:
-//! once the CUDA side is quiet they move to a shared place and both test files use it.
+//! The generator, the weight blocks of every type and the CPU emulation with its deviations
+//! are the ones `crates/cuda/tests/mmvq.rs` uses (`ares-testing`), and the shapes of the tests
+//! are its shapes, so that the two backends are held to one standard; the quantization of the
+//! activations is `ares_quant::act`, as there.
 //!
 //! They open the GPUs, so they run only with `ARES_TEST_VULKAN=1`, like
 //! `tests/gpu.rs`:
@@ -33,52 +32,12 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_quant::act;
+use ares_testing::Rng;
+use ares_testing::blocks::{TYPES, is_float, random_blocks};
+use ares_testing::matvec::{Deviation, deviation};
 use ares_vulkan::{
     Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, PrefillPath, Stream, test_devices,
 };
-
-/// The types with a kernel, and the byte offsets of the f16 fields of a block that must
-/// be finite for the test data to be meaningful (everything else in a block may be any
-/// bytes). The first eleven are the types of the reference model, whose kernels have the
-/// CUDA counterparts; the rest are the other types a GGUF file can carry. Types with a
-/// scale that is not a plain f16 field (IQ1_M, MXFP4, NVFP4, the float types) are
-/// handled in `random_blocks`.
-const TYPES: [(GgmlType, &[usize]); 28] = [
-    (GgmlType::Q4_K, &[0, 2]),
-    (GgmlType::Q5_K, &[0, 2]),
-    (GgmlType::Q6_K, &[208]),
-    (GgmlType::Q3_K, &[108]),
-    (GgmlType::IQ4_XS, &[0]),
-    (GgmlType::IQ4_NL, &[0]),
-    (GgmlType::IQ3_S, &[0]),
-    (GgmlType::IQ3_XXS, &[0]),
-    (GgmlType::IQ2_S, &[0]),
-    (GgmlType::IQ2_XS, &[0]),
-    (GgmlType::Q8_0, &[0]),
-    (GgmlType::Q4_0, &[0]),
-    (GgmlType::Q4_1, &[0, 2]),
-    (GgmlType::Q5_0, &[0]),
-    (GgmlType::Q5_1, &[0, 2]),
-    (GgmlType::Q2_K, &[80, 82]),
-    (GgmlType::IQ2_XXS, &[0]),
-    (GgmlType::IQ1_S, &[0]),
-    (GgmlType::IQ1_M, &[]),
-    (GgmlType::TQ1_0, &[52]),
-    (GgmlType::TQ2_0, &[64]),
-    (GgmlType::MXFP4, &[]),
-    (GgmlType::NVFP4, &[]),
-    (GgmlType::Q1_0, &[0]),
-    (GgmlType::Q2_0, &[0]),
-    (GgmlType::F32, &[]),
-    (GgmlType::F16, &[]),
-    (GgmlType::BF16, &[]),
-];
-
-/// Whether the kernel of `ty` multiplies the activations as they are (the f32 copy behind
-/// the quantized ones).
-fn is_float(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
-}
 
 /// How many of `random_blocks`'s blocks a matrix of `n_out` rows of `n_in` values takes:
 /// whole blocks, or one per value for the float types.
@@ -170,32 +129,6 @@ fn gpus() -> Option<&'static [Gpu]> {
     })
 }
 
-/// A small deterministic generator, so failures reproduce.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A value in [-1, 1).
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-
-    /// A value of a normal distribution (Box-Muller), occasionally an outlier:
-    /// real activations have a few much larger values per row.
-    fn activation(&mut self) -> f32 {
-        let u1 = (self.unit() + 1.0) * 0.5 + 1e-7;
-        let u2 = self.unit();
-        let normal = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::PI * u2).cos();
-        if self.next().is_multiple_of(400) { normal * 30.0 } else { normal }
-    }
-}
-
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -204,87 +137,6 @@ fn read_f32(buffer: &DeviceBuffer, n: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; n * 4];
     buffer.read(0, &mut bytes).unwrap();
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
-}
-
-/// `n_blocks` blocks of `ty` of random bytes, with finite f16 scales of both
-/// signs (any other bytes are valid in every one of these types), and for the types
-/// whose scale is built another way, a scale in a moderate range.
-fn random_blocks(rng: &mut Rng, ty: GgmlType, n_blocks: usize) -> Vec<u8> {
-    if is_float(ty) {
-        // n_blocks values.
-        return match ty {
-            GgmlType::F32 => (0..n_blocks).flat_map(|_| rng.unit().to_le_bytes()).collect(),
-            GgmlType::F16 => (0..n_blocks)
-                .flat_map(|_| ares_quant::f32_to_f16(rng.unit()).to_le_bytes())
-                .collect(),
-            _ => (0..n_blocks)
-                .flat_map(|_| ares_quant::f32_to_bf16(rng.unit()).to_le_bytes())
-                .collect(),
-        };
-    }
-    let (_, scales) = TYPES.iter().find(|(t, _)| *t == ty).unwrap();
-    let block = ty.block_bytes() as usize;
-    let mut bytes: Vec<u8> = (0..n_blocks * block).map(|_| (rng.next() >> 32) as u8).collect();
-    for b in 0..n_blocks {
-        let blk = &mut bytes[b * block..(b + 1) * block];
-        for &offset in *scales {
-            let scale = (0.002 + 0.02 * (rng.unit() * 0.5 + 0.5))
-                * if rng.next().is_multiple_of(4) { -1.0 } else { 1.0 };
-            blk[offset..offset + 2].copy_from_slice(&ares_quant::f32_to_f16(scale).to_le_bytes());
-        }
-        match ty {
-            // The f16 d is spread over the top nibbles of the four 16-bit scale words.
-            GgmlType::IQ1_M => {
-                let d = ares_quant::f32_to_f16(0.002 + 0.02 * (rng.unit() * 0.5 + 0.5));
-                for i in 0..4 {
-                    let at = 49 + 2 * i;
-                    blk[at] = (blk[at] & 0x0F) | ((((d >> (4 * i)) & 0xF) as u8) << 4);
-                }
-            }
-            // An E8M0 exponent near 1.
-            GgmlType::MXFP4 => blk[0] = 120 + (rng.next() >> 40) as u8 % 10,
-            // UE4M3 scales: 4 exponent bits (bias 7) and 3 mantissa bits, around 2^-3.
-            GgmlType::NVFP4 => {
-                for scale in &mut blk[..4] {
-                    *scale =
-                        ((3 + (rng.next() >> 40) as u8 % 5) << 3) | ((rng.next() >> 33) as u8 & 7);
-                }
-            }
-            _ => {}
-        }
-    }
-    bytes
-}
-
-/// How far a kernel result is from the two references.
-#[derive(Debug)]
-struct Deviation {
-    /// Largest `|have - emulation| / sum of |w x^|` over the outputs: rounding
-    /// of the f32 sums only.
-    tight: f64,
-    /// `rms(have - exact) / rms(exact)` and `max|have - exact| / max|exact|`,
-    /// with `exact` the product of the weights with the unquantized
-    /// activations: the cost of quantizing the activations.
-    loose_rms: f64,
-    loose_max: f64,
-    /// `rms(have - exact)` over the typical size of a sum of this kind,
-    /// `sqrt(sum of (w x)^2)` per output. The two above are relative to the
-    /// outputs, which for a handful of random sums can be small by chance; this
-    /// one is stable and is what the tests assert on.
-    loose_scaled: f64,
-}
-
-impl Deviation {
-    /// The numbers in one line, for the log of a run.
-    fn describe(&self) -> String {
-        format!(
-            "vs the emulation {:.1e} of the magnitude; vs the f32 product: rms {:.3}%, max {:.3}%, {:.3}% of a sum's size",
-            self.tight,
-            self.loose_rms * 100.0,
-            self.loose_max * 100.0,
-            self.loose_scaled * 100.0
-        )
-    }
 }
 
 /// Runs `Kernels::matvec` on `w` (n_out rows of n_in values of `ty`) with the
@@ -310,6 +162,8 @@ fn check_matvec(
         DeviceBuffer::new(device, Kernels::quantized_activation_bytes(n_in as u32, n_batch as u32))
             .unwrap();
     let dy = DeviceBuffer::new(device, (n_batch * n_out * 4) as u64).unwrap();
+    // NaN in every output, so that one the kernel leaves unwritten fails the comparison.
+    dy.write(0, &vec![0xFF; n_batch * n_out * 4]).unwrap();
     // SAFETY: the buffers were sized for these shapes just above.
     unsafe {
         kernels
@@ -324,60 +178,6 @@ fn check_matvec(
     let have = read_f32(&dy, n_batch * n_out);
 
     deviation(ty, w, x, n_in, n_out, n_batch, &have)
-}
-
-/// How far `have` (n_batch rows of n_out outputs) is from the two references.
-fn deviation(
-    ty: GgmlType,
-    w: &[u8],
-    x: &[f32],
-    n_in: usize,
-    n_out: usize,
-    n_batch: usize,
-    have: &[f32],
-) -> Deviation {
-    let mut weights = vec![0f32; n_in * n_out];
-    ares_quant::dequantize(ty, w, &mut weights).unwrap();
-    let mut worst_tight = 0f64;
-    let (mut err2, mut ref2, mut err_max, mut ref_max, mut scale2) = (0f64, 0f64, 0f64, 0f64, 0f64);
-    for b in 0..n_batch {
-        let xb = &x[b * n_in..][..n_in];
-        // The float types take any row length; their activations are not quantized.
-        let groups: Vec<act::Group> =
-            if is_float(ty) { Vec::new() } else { act::groups(xb).collect() };
-        for r in 0..n_out {
-            let row = &weights[r * n_in..][..n_in];
-            let (mut emulated, mut magnitude, mut exact, mut squares) = (0f64, 0f64, 0f64, 0f64);
-            for (k, weight) in row.iter().enumerate() {
-                let w = f64::from(*weight);
-                // The float kernels multiply by the activations themselves.
-                let xq = if is_float(ty) {
-                    f64::from(xb[k])
-                } else {
-                    let group = &groups[k / act::GROUP];
-                    f64::from(group.d) * f64::from(group.codes[k % act::GROUP])
-                };
-                emulated += w * xq;
-                magnitude += (w * xq).abs();
-                exact += w * f64::from(xb[k]);
-                squares += (w * f64::from(xb[k])).powi(2);
-            }
-            let h = f64::from(have[b * n_out + r]);
-            worst_tight = worst_tight.max((h - emulated).abs() / magnitude.max(1e-30));
-            err2 += (h - exact).powi(2);
-            ref2 += exact.powi(2);
-            scale2 += squares;
-            err_max = err_max.max((h - exact).abs());
-            ref_max = ref_max.max(exact.abs());
-        }
-    }
-    let n = (n_batch * n_out) as f64;
-    Deviation {
-        tight: worst_tight,
-        loose_rms: (err2 / n).sqrt() / (ref2 / n).sqrt().max(1e-30),
-        loose_max: err_max / ref_max.max(1e-30),
-        loose_scaled: (err2 / n).sqrt() / (scale2 / n).sqrt().max(1e-30),
-    }
 }
 
 /// The values of the quantizing kernel are exactly the CPU's: the int8 codes,
@@ -477,7 +277,7 @@ fn fast_matvec_computes_the_dequantized_product_on_every_type() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(0x2545f4914f6cdd1d);
     for Gpu { device, kernels } in gpus {
-        for (ty, _) in TYPES {
+        for ty in TYPES {
             let bv = unit(ty);
             let shapes = [
                 (bv, 1, 1),
@@ -530,7 +330,7 @@ fn fast_matvec_on_real_tensors() {
     let gguf = ares_gguf::Gguf::open(&path).unwrap();
     let mut rng = Rng(0x853c49e6748fea9b);
     let mut checked = Vec::new();
-    for (ty, _) in TYPES {
+    for ty in TYPES {
         let Some(tensor) = gguf
             .tensors()
             .iter()
@@ -587,7 +387,7 @@ fn a_row_gives_the_same_result_alone_and_in_a_batch() {
     let mut rng = Rng(0xda942042e4dd58b5);
     for Gpu { device, kernels } in gpus {
         let stream = Stream::new(device).unwrap();
-        for (ty, _) in TYPES {
+        for ty in TYPES {
             let bv = unit(ty);
             for n_out in [19usize, 1500] {
                 let n_in = bv * 8;
@@ -666,7 +466,7 @@ fn bad_arguments_are_refused() {
         assert!(error.contains(ty.name()) && error.contains("no fast weight kernel"), "{error}");
         assert!(error.contains("q4_K") && error.contains("iq4_xs"), "{error}");
     }
-    for (ty, _) in TYPES {
+    for ty in TYPES {
         assert!(Kernels::has_fast_matvec(ty));
     }
 
@@ -879,7 +679,7 @@ fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
     let mut failures = Vec::new();
     for Gpu { device, kernels } in gpus {
         let stream = Stream::new(device).unwrap();
-        for (ty, _) in TYPES {
+        for ty in TYPES {
             if !kernels.has_matmul(ty, PrefillPath::F16) {
                 continue;
             }

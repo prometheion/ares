@@ -1,9 +1,9 @@
-//! Weight blocks of every type for the tests of the weight kernels: the 28 weight types, and
-//! blocks of random bytes with finite scales, valid in each of them.
+//! Weight blocks of every type for the tests of the weight kernels on both backends: the 28
+//! weight types, and blocks of random bytes with finite scales, valid in each of them.
 
 use ares_core::GgmlType;
 
-use super::Rng;
+use crate::Rng;
 
 /// The weight types, in the order the tests of the decode kernels go through them: first the
 /// eleven of the first round of kernels, then the others.
@@ -203,5 +203,29 @@ pub fn blocks_of<'a>(
             at += take;
         }
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random blocks of every type decode to finite weights, in both sizes.
+    #[test]
+    fn random_blocks_of_every_type_decode_to_finite_weights() {
+        let mut rng = Rng(0x5eed);
+        for ty in TYPES {
+            let n_blocks = 4;
+            let values =
+                if is_float(ty) { n_blocks } else { n_blocks * ty.block_values() as usize };
+            let mut weights = vec![0f32; values];
+            for bytes in [
+                random_blocks(&mut rng, ty, n_blocks),
+                random_blocks_of_one_size(&mut rng, ty, n_blocks),
+            ] {
+                ares_quant::dequantize(ty, &bytes, &mut weights).unwrap();
+                assert!(weights.iter().all(|w| w.is_finite()), "{ty}");
+            }
+        }
     }
 }

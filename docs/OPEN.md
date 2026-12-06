@@ -812,12 +812,9 @@ DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB). Notes: `/var/tmp/ares
 
       llama.cpp's `mma.cuh` has Turing's paths (MIT). Its cards have 8 to 11 GiB, the T4 16 and
       the Titan RTX 24.
-- [ ] Left of cleanup phase 1, at Vulkan parity: Vulkan's draft carry
-      (`SamplerKernels::{shift,keep,commit}_hidden`, shaders `draft_{shift,keep,commit}.comp`),
-      which CUDA no longer has (no caller there, removed on `cleanup/cuda`), and its test: drop it
-      or give both a caller at parity; its delta-rule shape sweep (24 shaders); its copies of the
-      activation layout (`vulkan/src/layers.rs`) and of the quantization (`vulkan/tests/mmvq.rs`):
-      use `ares_quant::act` there.
+- [ ] Left of cleanup phase 1, at Vulkan parity (#47): its delta-rule shape sweep (24 shaders),
+      which needs timing. The draft carry is gone, the activation layout is `ares_quant::act`, and
+      the helpers of the two backends' weight-kernel tests are one crate (`crates/testing`).
 
 ### Cleanup, what phases 1 and 2 left (the owner, 2026-11-23: the code must be clean although agents wrote it)
 The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what was done:

@@ -1311,7 +1311,8 @@ and the probe reports full rate.
 
 The first weight kernel, an f32 Q4_K kernel kept as a reference (`ares_matvec_q4_K`), was
 removed on 2026-11-24: every decode kernel is held to a CPU emulation of its arithmetic and to
-`ares_quant::dequantize` (`tests/mmvq.rs`).
+`ares_quant::dequantize` (`tests/mmvq.rs` of both backends, with the emulation of
+`ares_testing::matvec`).
 
 One thing the device tests caught is worth knowing: a "synchronous" upload
 from ordinary memory returns when the data is in the driver's staging buffer,

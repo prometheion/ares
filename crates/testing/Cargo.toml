@@ -1,0 +1,18 @@
+[package]
+name = "ares-testing"
+description = "What the tests of both backends share: a generator, weight blocks of every type, and the CPU emulation of a weight product"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ares-core.workspace = true
+ares-gguf.workspace = true
+# The decoders and the activations' quantization the emulation is built from.
+ares-quant = { path = "../quant" }
+
+[lints]
+workspace = true
