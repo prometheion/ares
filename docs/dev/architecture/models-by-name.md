@@ -149,8 +149,11 @@ the block of the model file, a file the operator named, or the model's **officia
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
 `mtp` where the table says so (`Named::mtp_by_default`), else none: Qwen4 35B-A3B's block was
-measured slower than none on one 12 GiB card, so it drafts only with `--drafters mtp`, and `ares setup`
-writes the preset's `drafters` by the same field.
+measured slower than none on one 12 GiB card, and with its experts in the tiers faster on two cards
+in decode only, so it drafts only with `--drafters mtp`. `ares setup` writes `drafters = none` where
+the field is false and no `drafters` key where it is true, so that the preset loads as the model by
+name does (Flash-Next's first load with a setup weighs its block, which a named `drafters = mtp`
+would skip).
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

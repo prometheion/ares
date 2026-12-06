@@ -222,13 +222,11 @@ pub(crate) fn view(
         if machine.backend == Backend::Vulkan {
             return Err(format!("{} does not run on Vulkan yet", named.title));
         }
-        // The block the quant carries (Qwen4 35B-A3B's), as it is; or the official block as it
-        // is kept, in Q4 where its file is in Q8_0; with the rows of the embedding table it keeps
-        // beside it.
-        let carried = carried_block(named, quant);
-        let block = if carried > 0 { carried } else { named.mtp.file.bytes / 17 * 9 };
+        // What the block keeps on the device besides the experts' slots: its tensors but its
+        // experts' (which are in the tiers), and its pools and buffers.
         let gguf = hollow(false)?;
-        let drafter = if drafts { block + outlook::drafter_rows(&gguf) } else { 0 };
+        let drafter =
+            if drafts { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
         let found = outlook::experts(&gguf, options, &machine.devices, machine.peers, drafter);
         Ok(match found {
             Ok(found) => expert_view(quant, &found, options, machine),
@@ -241,16 +239,26 @@ pub(crate) fn view(
     }
 }
 
-/// The bytes of the MTP block a quant of `named` carries as its last layer (`blk.<n>.nextn.*` and
-/// the rest of that layer); 0 for a quant without one.
-fn carried_block(named: &Named, quant: &Quant) -> u64 {
+/// The bytes of the MTP block of a quant of `named` that lie on the device for good: its tensors
+/// but its experts', which are in the tiers like every layer's. Of the block the quant carries as
+/// its last layer (`blk.<n>.nextn.*` and the rest of that layer, Qwen4 35B-A3B's), as they are;
+/// of the official block, kept in Q4 where its file is in Q8_0, the share of the weights of the
+/// model's first layer that are not its experts'.
+fn block_on_device(named: &Named, quant: &Quant) -> u64 {
     let tensors = named.tensors(quant, false);
-    let Some((block, _)) = tensors.iter().find_map(|tensor| tensor.name.split_once(".nextn."))
-    else {
-        return 0;
+    let fixed = |name: &str| !name.contains("_exps");
+    if let Some((block, _)) = tensors.iter().find_map(|tensor| tensor.name.split_once(".nextn.")) {
+        let prefix = format!("{block}.");
+        let of_block = tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix));
+        return of_block.filter(|tensor| fixed(tensor.name)).map(|tensor| tensor.bytes()).sum();
+    }
+    let first: Vec<_> = tensors.iter().filter(|tensor| tensor.name.starts_with("blk.0.")).collect();
+    let elements = |only_fixed: bool| -> u64 {
+        let counted = first.iter().filter(|tensor| !only_fixed || fixed(tensor.name));
+        counted.map(|tensor| tensor.dims.iter().product::<u64>()).sum()
     };
-    let prefix = format!("{block}.");
-    tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix)).map(|t| t.bytes()).sum()
+    let block = named.mtp.file.bytes / 17 * 9;
+    (block as f64 * elements(true) as f64 / elements(false).max(1) as f64) as u64
 }
 
 /// A quant that does not load, for want of room or (`refused`) at all.
@@ -592,6 +600,27 @@ mod tests {
         assert_eq!(dense.quant, Some("UD-Q4_K_XL"), "{}", dense.why);
         let mixture = of(MIXTURE, &large);
         assert_eq!(mixture.quant, Some("UD-IQ4_XS"), "{}", mixture.why);
+    }
+
+    /// The MTP block's experts are in the tiers: what it keeps on the device is the rest.
+    #[test]
+    fn the_block_on_the_device_is_its_tensors_but_its_experts() {
+        for name in ["qwen4-35b-a3b", MIXTURE] {
+            let named = ares_hub::table::named(name).unwrap();
+            let quant = &named.quants[0];
+            let tensors = named.tensors(quant, false);
+            let carried = tensors.iter().find_map(|tensor| tensor.name.split_once(".nextn."));
+            let whole = match carried {
+                Some((block, _)) => {
+                    let prefix = format!("{block}.");
+                    let of_block = tensors.iter().filter(|tensor| tensor.name.starts_with(&prefix));
+                    of_block.map(|tensor| tensor.bytes()).sum()
+                }
+                None => named.mtp.file.bytes / 17 * 9,
+            };
+            let kept = block_on_device(named, quant);
+            assert!(kept > 0 && kept * 4 < whole, "{name}: {kept} of {whole}");
+        }
     }
 
     #[test]

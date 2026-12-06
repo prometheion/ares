@@ -99,10 +99,10 @@ the text without.
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
-| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default on the 27B when the file has one, and for the 27B and Flash-Next by name (not for Qwen4 35B-A3B: on one 12 GiB card its block decoded slower than none); refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
+| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default for a dense model file that carries one, and for a model by name but Qwen4 35B-A3B (whose block is not surely faster yet; `--drafters mtp` drafts with it); for Flash-Next by default the first load with a setup (devices, `--vram`, `--ram`, split, context, sequences, K and V) measures the model's answers, prompts and short answers with the block, without it and with it again, and leaves the block out only where both measurements say its answers are not surely faster or its prompts or short answers surely slower (three or four loads, a few minutes; a file `<model>-mtp-<source>.<hash>.pays` per setup and Ares version in `drafters`, which says the setup and the numbers; delete it to measure again); refused for a file without one whose model Ares does not know. Under a layer split the 27B drafts with no block, and none is fetched |
 | `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
-| Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts stay in VRAM: 2.49 GiB for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf` |
+| Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts are in the tiers like the model's (2.49 GiB of them for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf`); in VRAM it keeps its other tensors, and the rows of the embedding table it reads lie in page-locked RAM |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the MTP block of the model, from a file of its own | its embedding and head are left, the model's are used |
 | a file of architecture `dflash` | a DFlash2 block drafter | not under a layer split |
 | `none` | no drafter | the server does not speculate at all |
@@ -124,8 +124,9 @@ they are; the file of another model never gets it.
 
 **At the first load** of a model file with a drafter, fetched, in the model file or named, Ares writes the drafter in 4 and in 2
 bits, loads the model with the drafter as it is (a download: in 4 bits), then in 2, then if need be in 4, and
-counts the right drafts on eight fixed questions. What drafts at least 97 % as well in the fewest bits is kept, and the
-log says the numbers. A drafter never changes what the model says, only how many drafts are accepted. This first load
+counts the right drafts on eight fixed questions. What drafts at least 97 % as well in the fewest bits is kept, where
+the measurement is sure of it (one-sided 95 %, by the spread of its chains): where the counts cannot tell, the drafter
+as it is is kept. The log says the numbers. A drafter never changes what the model says, only how many drafts are accepted. This first load
 takes up to four loads and a minute of measuring; every load after it takes the kept file at once. It is in
 `drafters` of the models directory, with a `.choice` file beside it that says what was measured; delete that and the
 next load measures again. The download is deleted once both files are written and compared with it; a file

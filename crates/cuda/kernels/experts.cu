@@ -14,6 +14,7 @@
 #include "expert_ffn.cuh"
 #include "expert_down_q2.cuh"
 #include "expert_predict.cuh"
+#include "expert_drafter.cuh"
 
 // The router's logits: its matrix is F32 and multiplies the rows exactly. A warp takes one
 // expert, ARES_ROUTER_WARPS of them a block (ares_mmvf sums a row the same way whatever its

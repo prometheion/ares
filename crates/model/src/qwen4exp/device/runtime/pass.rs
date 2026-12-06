@@ -539,12 +539,19 @@ impl PassRun {
 
 impl Qwen4ExpDevice {
     /// The pass the step is, if it is one: a step of one prompt wider than the parts' own
-    /// scratch, on a model that reads such prompts layer by layer.
+    /// scratch, on a model that reads such prompts layer by layer; and a step of one prompt of
+    /// the own rows that reads K and V in host memory ([`Qwen4ExpDevice::stages_far`]).
     pub(super) fn pass_of(&self, step: &StepContext<'_>) -> Result<Option<PassKey>, ModelError> {
         let record = &step.record;
         let rows = record.rows();
-        if self.flow.pass_rows == 0 || rows <= self.flow.own_rows || record.drafts_only() {
+        if self.flow.pass_rows == 0 || record.drafts_only() {
             return Ok(None);
+        }
+        if rows <= self.flow.own_rows {
+            return Ok(self.stages_far(step).then(|| {
+                let segment = record.segment(0);
+                PassKey { slot: segment.slot, pos0: segment.pos0, rows, cuts: Vec::new() }
+            }));
         }
         if record.segments() != 1 || record.drafter(0).is_some() {
             return Err(invalid(format!(
@@ -572,6 +579,30 @@ impl Qwen4ExpDevice {
             return Err(invalid(format!("checkpoints at rows {cuts:?} of a pass of {rows}")));
         }
         Ok(Some(PassKey { slot: segment.slot, pos0: segment.pos0, rows, cuts }))
+    }
+
+    /// Whether a step of the parts' own rows runs as a pass of one micro-batch, for the copy
+    /// of each layer's far K and V that a pass keeps on its loan (#195): a step of one prompt of
+    /// more rows than a pass's micro-batch takes at least, while pages in use lie in host
+    /// memory. On its own scratch such a step's attention reads the far cells its indexer picks
+    /// over the link, every row its own cells: 1.8 times the time of a step with them in VRAM
+    /// at 32k cells and 2.2 times at 128k (512 rows, the 35B on the RTX 4070), and a short turn
+    /// after a 30k history took 1.03 s against 0.78 s with its first pages in VRAM (2026-12-06).
+    /// The copy reads each far cell of a layer once, for all rows. Steps of a few rows (decode,
+    /// drafts) read their cells in place: they read fewer than the copy would move. A step that
+    /// saves checkpoints inside its rows, of several sequences or with a drafter's rows runs on
+    /// its own scratch as before.
+    fn stages_far(&self, step: &StepContext<'_>) -> bool {
+        let record = &step.record;
+        if record.rows() < 2 * ares_cuda::MAX_BATCH
+            || record.segments() != 1
+            || record.drafter(0).is_some()
+            || record.inner_saves() > 0
+            || !record.segment(0).direct
+        {
+            return false;
+        }
+        self.flow.far_reach() > 0
     }
 
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the

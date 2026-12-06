@@ -15,7 +15,7 @@ without a limit that was named.
 | K and V of running sequences beyond VRAM (a mixture of experts: every page but page 0, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but one checkpoint place, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
 | RAM tier of MoE experts | Elastic, the highest | Gets all that is not required, as far as it can use it, and is the last to shrink: it gives pieces back only when the prompt cache has nothing left in RAM |
 | Staging of the experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up |
-| Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds beyond what one request can hold leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its one checkpoint place. The floor keeps the far pages one request can hold from the tier of experts (since 2026-11-25), so that a conversation's next turn finds what its last turn computed beyond VRAM; K and V of running sequences take them |
+| Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its one checkpoint place. The floor keeps no far pages (#200, 2026-12-06): a conversation whose far pages went reads its history again, or from the drive with `--cache` |
 
 Nothing is reserved for the K and V beyond VRAM: they take their memory when
 a sequence reaches them, from the elastic users, as the rank of required
@@ -38,16 +38,27 @@ ended, the checkpoint that hung on them went too, and the same prompt sent
 again was read again from its last checkpoint in VRAM or from its start
 (reported with a prompt of 49 965 tokens at `--ram 52G`; on the local cards a
 prompt of 32 034 tokens came back with 17 920 from the cache, all of them
-replayed). The prompt cache's floor therefore holds the far pages that one
-request can hold (`PinnedRam::keep_context_cached`: the pages of the model's
-context beyond `near`, 1.29 GiB at most for 131 072 cells in the report; since 2026-12-06
-every page but page 0), and
-of its checkpoints the one used last goes last (`give_up_index_checkpoint`):
-the tier of experts does not take them, a running sequence's K and V do. The
-far pages it holds beyond those are no part of the floor: the checkpoint
-budget (`Cache::policy_now`) counts only the floor's against its place, so the
-floor keeps its place whatever else the cache holds on the devices. Until
-2026-11-28 it counted all of them: four pages beyond the floor's twenty left the
+replayed). From then until 2026-12-06 the prompt cache's floor held the far pages that
+one request can hold (`PinnedRam::keep_context_cached`: the pages of the model's
+context beyond `near`, 1.29 GiB at most for 131 072 cells in the report, with
+every page but page 0 in RAM a whole conversation's, up to 10.4 GiB of the 35B at
+its own context), which the tier of experts did not take. By the owner's order
+(#200) the prompt cache gives way first, its far pages too: the floor is one
+checkpoint place (and with `--cache` 16 pages), of its checkpoints the one used
+last goes last (`give_up_index_checkpoint`), and a tier that wants more than the
+limit leaves takes the far pages' memory once their request has ended. The next
+turn of such a conversation reads its history again, or brings it back from the
+drive with `--cache`; what that costs is measured in
+[`qwen4-35b.md`](../experiments/qwen4-35b.md). A cut that takes the end of a history takes
+its checkpoint with it, and for a model with recurrent state the pages left beyond the deepest
+checkpoint the cache keeps lead nowhere: a prompt that finds them replays all of them. Without
+`--cache` every trim gives them up first, whatever the allowance (`Cache::dead_far`, #198:
+the 35B at `--ram 15G` kept 380 such pages, 505 MiB, that every follow-up found and replayed);
+with `--cache` the drive may hold the state of any of them, and they stay. The far pages the
+cache holds are
+no room for its place: the checkpoint budget (`Cache::policy_now`) leaves them
+out, so the floor keeps its place whatever else the cache holds on the devices.
+Until 2026-11-28 it counted them: four pages beyond the floor's twenty left the
 budget no place while the cache held less than its allowance, so nothing made
 them go, and a request whose run came back from the drive waited for it again
 and again (#98).
@@ -69,7 +80,9 @@ and the model locks the pieces of the far pools they lie in and gives back the
 others; the tier of experts gives what its allowance no longer holds (down to
 its floor). What the limit still lacks comes back as a number. The prompt
 cache then gives up what it holds, at once and without a write (its far pages,
-its pages in RAM, its checkpoints but one place: `Cache::give_way`), and the
+its pages in RAM, its checkpoints but one place: `Cache::give_way`), unlocks
+every chunk of places that holds no checkpoint any more
+(`PinnedRam::release_unused_checkpoints`), and the
 model is asked again; when nothing more can go, the request that holds the most
 pages beyond VRAM ends (the step's prompts first) with an error that says what
 was short (`EngineError::NoMemory`, HTTP 507 `insufficient_memory`), and the
@@ -84,7 +97,11 @@ refusal is no error now, `StoreError::NoRoom`); and the floor the tier found
 when every piece it tried had a busy slot stayed its floor for good, in the
 store (`at_floor`, now tried again after every step and before a step that
 needs room) and in the books (now forgotten when the tier gives or takes a
-piece).
+piece). Until 2026-12-06 the cache's give-way unlocked the chunks of the places it
+gave up only down to its allowance, as the machine's sweep does: a cache within
+its allowance kept them locked, and a request of 121 332 tokens of the 35B after a
+30k conversation at `--ram 15G` ended (507) with 14 places of 63.1 MiB booked and
+no checkpoint in them (#197).
 
 The places of the step's checkpoints take their memory as the step is handed
 over (`PinnedRam::hold_places`, from `Gpu::dispatch`), in room the limit had

@@ -259,12 +259,12 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// them. The layer's record then finds them in RAM or on their way, and drops what it did
     /// not pick.
     ///
-    /// Nothing happens between steps, for a layer whose record has arrived, or for a layer
-    /// whose experts are all resident.
+    /// Nothing happens between steps, for a layer whose record has arrived, or for a
+    /// drafter's layer.
     pub fn ahead(&mut self, layer: usize, experts: &[u32], distance: usize, rows: usize) {
         if !self.in_step
             || self.phase.get(layer) != Some(&Phase::Ahead)
-            || self.layers[layer].resident
+            || self.layers[layer].drafter
         {
             return;
         }

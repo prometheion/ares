@@ -109,11 +109,6 @@ struct Books {
     cache_want: u64,
     place_floor: u64,
     pages_floor: u64,
-    /// The most bytes of K and V beyond VRAM that only the prompt cache holds
-    /// which it keeps whatever the tier of experts wants: the far pages of a
-    /// conversation, so that its next turn finds what it computed beyond VRAM
-    /// ([`PinnedRam::keep_context_cached`]).
-    far_keep: u64,
     /// What the machine lets the tier and the prompt cache hold above their
     /// floors; no bound with a fixed limit.
     experts_allow: u64,
@@ -209,13 +204,15 @@ impl Books {
     }
 
     /// The prompt cache's floor, never more than it can use: one checkpoint
-    /// place, the pages its level on SSD moves state through, and the far pages
-    /// it holds up to [`Books::far_keep`]. The tier of experts does not take
-    /// it; the K and V of running sequences beyond VRAM do (the conductor gives
-    /// such pages up first when a step finds no room for them).
+    /// place and the pages its level on SSD moves state through. The tier of
+    /// experts does not take it; the K and V of running sequences beyond VRAM
+    /// do. The far K and V that only the prompt cache holds are no part of it:
+    /// they rank below the tier of experts, as all of the prompt cache does (the
+    /// owner's order, #200; from 2026-11-25 to 2026-12-06 the floor kept one
+    /// request's of them from the tier, with every page but page 0 in RAM a
+    /// whole conversation's, up to 10.4 GiB of the 35B at its own context).
     fn cache_floor(&self) -> u64 {
         (self.place_floor + self.pages_floor).min(self.cache_want)
-            + self.context_cached.min(self.far_keep)
     }
 
     /// What the tier of experts and the prompt cache may hold now, by rank:
@@ -403,7 +400,6 @@ impl PinnedRam {
             cache_want: 0,
             place_floor: 0,
             pages_floor: 0,
-            far_keep: 0,
             experts_allow: allow,
             cache_allow: allow,
             asked: None,
@@ -489,15 +485,6 @@ impl PinnedRam {
         self.books().context_cached = bytes;
     }
 
-    /// Of the K/V beyond VRAM that only the prompt cache holds, up to `bytes`
-    /// are part of its floor: the tier of experts leaves them, so that a
-    /// conversation that goes on finds the far pages of its last turn on the
-    /// devices (as much as one request can hold beyond VRAM). The K and V of
-    /// running sequences beyond VRAM still outrank them.
-    pub fn keep_context_cached(&self, bytes: u64) {
-        self.books().far_keep = bytes;
-    }
-
     /// `len` bytes of address space for the K/V of the context beyond VRAM
     /// on `device`, of which nothing is locked yet: [`ContextRegion::lock`]
     /// locks, maps and books pieces of it.
@@ -510,11 +497,11 @@ impl PinnedRam {
         Ok(ContextRegion { ram: self.clone(), device: device.into(), map })
     }
 
-    fn book_context(&self, bytes: u64) -> Result<(), u64> {
+    pub(crate) fn book_context(&self, bytes: u64) -> Result<(), u64> {
         self.books().grow(User::Context, bytes)
     }
 
-    fn release_context(&self, bytes: u64) {
+    pub(crate) fn release_context(&self, bytes: u64) {
         self.books().shrink(User::Context, bytes);
     }
 
@@ -614,7 +601,7 @@ impl PinnedRam {
         books.grow(user, bytes).map_err(|_| books.refusal(bytes, what))
     }
 
-    fn book_experts(&self, bytes: u64) -> Result<(), String> {
+    pub(crate) fn book_experts(&self, bytes: u64) -> Result<(), String> {
         let mut books = self.books();
         books
             .grow(User::Experts, bytes)
@@ -623,7 +610,7 @@ impl PinnedRam {
         Ok(())
     }
 
-    fn release_experts(&self, bytes: u64) {
+    pub(crate) fn release_experts(&self, bytes: u64) {
         let mut books = self.books();
         books.shrink(User::Experts, bytes);
         books.experts_stuck = 0;
@@ -863,7 +850,25 @@ impl PinnedRam {
     /// Returns the bytes released. A chunk is freed and unbooked at once when
     /// no step runs, else when the step ends ([`LockedChunk`]).
     pub fn sweep_checkpoints(&self) -> u64 {
-        let allowance = self.cache_allowance();
+        self.sweep_checkpoints_to(self.cache_allowance())
+    }
+
+    /// Releases every chunk of checkpoint places in which the conductor has no
+    /// checkpoint, whatever the allowance: the prompt cache gives way to the K
+    /// and V of running sequences ([`crate::cache::Cache::give_way`]), and the
+    /// places it gave up are what they wait for. Until 2026-12-06 it swept to the
+    /// allowance, and a cache within its allowance kept the chunks of the places
+    /// it had just given up locked, so the K and V found no room and a request
+    /// ended (#197: 14 places of 63.1 MiB of the 35B at `--ram 15G`). Returns the
+    /// bytes released.
+    pub(crate) fn release_unused_checkpoints(&self) -> u64 {
+        self.sweep_checkpoints_to(0)
+    }
+
+    /// [`PinnedRam::sweep_checkpoints`] down to `allowance`, which the prompt
+    /// cache's usage is held to: its places, its pages and the K and V beyond VRAM
+    /// that only it holds, as the allowance counts them.
+    fn sweep_checkpoints_to(&self, allowance: u64) -> u64 {
         let tables: Vec<Arc<PlaceChunks>> = {
             let all = self.shared.chunks.lock().unwrap_or_else(|e| e.into_inner());
             all.iter().filter_map(Weak::upgrade).collect()
@@ -889,7 +894,7 @@ impl PinnedRam {
                 unlocked.iter().map(|index| table.chunk_bytes(*index)).sum::<u64>()
             })
             .sum();
-        let mut held = self.prompt_cache() + coming;
+        let mut held = self.books().cache_usage() + coming;
         let mut freed = Vec::new();
         for table in &tables {
             let mut chunks = table.chunks.lock().unwrap_or_else(|e| e.into_inner());

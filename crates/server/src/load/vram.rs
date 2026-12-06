@@ -53,6 +53,12 @@ pub(crate) fn capped() -> bool {
     CAP.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// The cap as the server was started with it, in words: part of what a measurement on these
+/// devices is kept for.
+pub(crate) fn cap_said() -> String {
+    format!("{:?}", CAP.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The cap of device `ordinal`.
 fn cap_of(ordinal: u32) -> Option<u64> {
     CAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|cap| cap.of(ordinal))

@@ -147,10 +147,125 @@ fn tokens(reply: &Reply) -> Vec<serde_json::Value> {
     tokens.expect("the reply reports its tokens")
 }
 
+fn token_id(token: &serde_json::Value) -> u64 {
+    token["id"].as_u64().expect("a token id")
+}
+
+/// The log-probability a reported token gives `id` among its alternatives, if it lists it.
+fn logprob_of(token: &serde_json::Value, id: u64) -> Option<f64> {
+    let alternatives = token["top_logprobs"].as_array()?;
+    alternatives.iter().find(|a| token_id(a) == id).and_then(|a| a["logprob"].as_f64())
+}
+
+/// How far two replies of the same prompt, `a` and `b`, differ in their first `tokens` tokens
+/// where they still agree: at every such token, the gap between the token both chose and each
+/// alternative both list is measured in each, and the largest change of such a gap is the
+/// rounding the two runs differ by (the CPU serving misses where the device served them, and the
+/// other way round). 0 when they agree on no token.
+fn gap_noise(a: &[serde_json::Value], b: &[serde_json::Value], tokens: usize) -> f64 {
+    let mut noise = 0.0f64;
+    let agree = a.iter().zip(b).take_while(|(x, y)| token_id(x) == token_id(y));
+    for (x, y) in agree.take(tokens) {
+        let id = token_id(x);
+        let (Some(x_best), Some(y_best)) = (logprob_of(x, id), logprob_of(y, id)) else {
+            continue;
+        };
+        for alternative in x["top_logprobs"].as_array().into_iter().flatten() {
+            let other = token_id(alternative);
+            if other == id {
+                continue;
+            }
+            if let (Some(x_other), Some(y_other)) = (logprob_of(x, other), logprob_of(y, other)) {
+                noise = noise.max(((x_best - x_other) - (y_best - y_other)).abs());
+            }
+        }
+    }
+    noise
+}
+
+/// Where a reply with drafts (`drafted`) parts from the reply without them (`plain`), all of one
+/// server run, whether that is a near tie that rounding flips rather than a fault: the token of
+/// `drafted` is at most [`NEAR_TIE_NATS`] below the token of `plain` in `plain`'s probabilities,
+/// or the two gaps there (the one token above the other in `plain`, and the other way round in
+/// `drafted`, as each reports its own probabilities) add up to no more than twice the noise of
+/// the run: the largest change of a gap between `plain` and a second reply without drafts,
+/// `again`, over as many tokens as came before the parting ([`gap_noise`]). The noise is taken
+/// without drafts, so a fault of the drafted path that moves its probabilities before the parting
+/// does not widen what it is judged by. `None` when the replies do not part, else the verdict and
+/// what it rests on.
+fn parting(
+    drafted: &[serde_json::Value],
+    plain: &[serde_json::Value],
+    again: &[serde_json::Value],
+) -> Option<(bool, String)> {
+    let at = drafted.iter().zip(plain).position(|(a, b)| token_id(a) != token_id(b))?;
+    let (mine, theirs) = (token_id(&drafted[at]), token_id(&plain[at]));
+    let gap = |reply: &serde_json::Value, above: u64, below: u64| {
+        let above = logprob_of(reply, above).or_else(|| reply["logprob"].as_f64());
+        above.zip(logprob_of(reply, below)).map_or(f64::INFINITY, |(a, b)| a - b)
+    };
+    let behind = gap(&plain[at], theirs, mine);
+    let ahead = gap(&drafted[at], mine, theirs);
+    let noise = gap_noise(plain, again, at);
+    let near = behind <= NEAR_TIE_NATS || behind + ahead <= 2.0 * noise;
+    let said = format!(
+        "token {at} of {}: {mine} with drafts and {theirs} without, {behind:.3} nats below it \
+         without drafts and {ahead:.3} above it with them; the gaps of two replies without drafts \
+         differ by up to {noise:.3} before",
+        plain.len()
+    );
+    Some((near, said))
+}
+
+#[test]
+fn a_parting_is_judged_by_the_noise_of_the_run() {
+    let token = |id: u64, lp: f64, alternatives: &[(u64, f64)]| {
+        let top: Vec<serde_json::Value> =
+            alternatives.iter().map(|(id, lp)| json!({"id": id, "logprob": lp})).collect();
+        json!({"id": id, "logprob": lp, "top_logprobs": top})
+    };
+    // Two replies without drafts whose gaps differ by up to 0.3 on the first two tokens; the
+    // reply with drafts parts from them at gaps of 0.3 and 0.1.
+    let plain = [
+        token(1, -0.1, &[(1, -0.1), (2, -2.0)]),
+        token(3, -0.5, &[(3, -0.5), (4, -1.5)]),
+        token(5, -0.6, &[(5, -0.6), (6, -0.9)]),
+    ];
+    let again = [
+        token(1, -0.1, &[(1, -0.1), (2, -2.3)]),
+        token(3, -0.5, &[(3, -0.5), (4, -1.4)]),
+        token(5, -0.6, &[(5, -0.6), (6, -0.9)]),
+    ];
+    let drafted = [plain[0].clone(), plain[1].clone(), token(6, -0.6, &[(6, -0.6), (5, -0.7)])];
+    let (near, said) = parting(&drafted, &plain, &again).expect("they part");
+    assert!(near, "0.3 + 0.1 within twice 0.3: {said}");
+    // The same parting where the two runs without drafts do not differ: a fault.
+    let (near, said) = parting(&drafted, &plain, &plain).expect("they part");
+    assert!(!near, "{said}");
+    // A fault of the drafted path that moves its gaps before the parting widens nothing: the
+    // noise is the runs' without drafts.
+    let moved = [
+        token(1, -0.1, &[(1, -0.1), (2, -3.0)]),
+        token(3, -0.5, &[(3, -0.5), (4, -0.9)]),
+        drafted[2].clone(),
+    ];
+    let (near, said) = parting(&moved, &plain, &plain).expect("they part");
+    assert!(!near, "{said}");
+    // Only the tokens before the parting count: noise after it says nothing.
+    let late = [plain[0].clone(), plain[1].clone(), token(5, -0.6, &[(5, -0.6), (6, -3.0)])];
+    assert_eq!(gap_noise(&plain, &late, 2), 0.0);
+    // A token far below in the plain reply is a fault whatever moved before.
+    let far = [drafted[0].clone(), drafted[1].clone(), token(7, -0.6, &[(7, -0.6), (5, -0.7)])];
+    let (near, said) = parting(&far, &plain, &again).expect("they part");
+    assert!(!near, "{said}");
+    assert!(parting(&plain, &plain, &again).is_none());
+}
+
 /// The MTP block the file carries (`--drafters mtp`): the plan names it, drafts are verified
 /// and some accepted, and the greedy reply with drafts is the one without, token for token, up to
-/// where a near tie parts them: there the reply without drafts has the token of the reply with
-/// drafts at most [`NEAR_TIE_NATS`] below its own.
+/// where a near tie parts them ([`parting`]: the replies of one server run, judged by the
+/// probabilities each reports and by how far two replies without drafts differ before the
+/// parting).
 #[test]
 fn qwen4_35b_drafts_with_the_block_its_file_carries() {
     let Some(model) = model() else { return };
@@ -194,34 +309,19 @@ fn qwen4_35b_drafts_with_the_block_its_file_carries() {
     let reply = ask(HASH_TABLE, false);
     let plain = answer(&reply);
     let plain_tokens = tokens(&reply);
-    assert_eq!(client.metric("drafts_proposed_total"), proposed, "a request without drafts");
+    // A second reply without drafts: how far two runs differ without any draft (#199).
+    let again_tokens = tokens(&ask(HASH_TABLE, false));
+    assert_eq!(client.metric("drafts_proposed_total"), proposed, "requests without drafts");
     eprintln!("RES without drafts: {plain:?}");
-    let id = |token: &serde_json::Value| token["id"].as_u64().expect("a token id");
-    let parted = drafted_tokens.iter().zip(&plain_tokens).position(|(a, b)| id(a) != id(b));
-    match parted {
+    match parting(&drafted_tokens, &plain_tokens, &again_tokens) {
         None => {
             assert_eq!(drafted_tokens.len(), plain_tokens.len(), "drafts changed the length");
             assert_eq!(drafted, plain);
             eprintln!("RES with and without drafts: the same {} tokens", plain_tokens.len());
         }
-        Some(at) => {
-            let (token, there) = (id(&drafted_tokens[at]), &plain_tokens[at]);
-            let best = there["logprob"].as_f64().expect("a log-probability");
-            let alternatives = there["top_logprobs"].as_array().expect("the alternatives");
-            let its =
-                alternatives.iter().find(|a| id(a) == token).and_then(|a| a["logprob"].as_f64());
-            let behind = its.map_or(f64::INFINITY, |its| best - its);
-            eprintln!(
-                "RES with drafts the reply parts at token {at} of {}: {token} and not {}, {behind:.3} \
-                 below it without drafts",
-                plain_tokens.len(),
-                id(there)
-            );
-            assert!(
-                behind <= NEAR_TIE_NATS,
-                "drafts changed the reply at token {at}: {token}, {behind:.3} below the token \
-                 without drafts ({drafted:?} against {plain:?})"
-            );
+        Some((near, said)) => {
+            eprintln!("RES with drafts the reply parts at {said}");
+            assert!(near, "drafts changed the reply at {said} ({drafted:?} against {plain:?})");
         }
     }
     server.stop();

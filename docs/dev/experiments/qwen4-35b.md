@@ -365,3 +365,147 @@ where VRAM has no slot.
 llama.cpp reads its experts through the page cache, which the cgroup holds to what is left of
 11 GiB, so a prompt reads every expert from the drive again for each batch of 512 rows (353 GiB
 for 9 653 tokens); Ares reads a prompt layer by layer in passes, and decodes from its tiers.
+
+## The memory plan (2026-12-06, branch `model/memory-plan`)
+
+Builds: `base` is main at 48d5eb29 (K and V of the first 26 368 tokens in VRAM, the prompt
+cache's floor keeping one request's far pages from the tier); `r2` is 8397ef5d (every page but
+page 0 in RAM, the floor without far pages (#200), the give-way that unlocks its places (#197),
+a short prompt step after a history in RAM as a pass that copies the far cells to a loan (#195),
+the context that follows the RAM). The RTX 4070 alone, UD-Q4_K_XL, `--parallel 1 --drafters
+none`, `followup.sh` of the speed35 branch (a long prompt, then three turns of 320-410 new
+tokens on the same history, each with a message of its own).
+
+**The context follows the RAM** (`--devices 0 --parallel 1`, no `--context`, 17:39, loads 25-31,
+`quiet.sh shared`; the model's own context is 1 048 576 tokens):
+
+| `--ram` | Context | Why (the log) |
+| --- | --- | --- |
+| 8G | 385 024 | the RAM holds the K and V of 385 024 tokens: 3.90 GiB, half of the 7.81 GiB the engine may lock beside what it needs to run (the tier of experts can use 12.57 GiB) |
+| 4G | 187 392 | the same at half of 3.81 GiB |
+| 3G, `--context 262144` | 262 144, with a warning | its K and V take up to 2.66 GiB of 2.81, which leaves 160.9 MiB for the tier and the prompt cache |
+| 2G, `--context 262144` | refused | K and V of 2.66 GiB, the engine may lock 1.81 GiB |
+
+All loads answered.
+
+**A short turn after a long history** (#195; A B A B, `quiet.sh exclusive`, `--ram 15G
+--context 262144`, 18:09-18:31, loads 7.7, 4.1, 7.1 and 2.6 at the starts; the time of the
+new prompt tokens, ms):
+
+| Build | After 30 437 tokens: turns 1, 2, 3 | Decode tok/s |
+| --- | --- | --- |
+| base | 777, 746, 591 | 47-52 |
+| r2 | 802, 738, 558 | 49-51 |
+| base | 754, 749, 590 | 48-54 |
+| r2 | 775, 730, 545 | 46-51 |
+
+Equal: the speed35 branch (K and V in RAM, the turn's step reading the far cells over the link)
+took 1 032, 1 128, 936 and 1 045, 1 121, 933 ms. The step of the turn now runs as a pass of one
+micro-batch whose loan holds a copy of each layer's far cells.
+
+**A request of 121 332 tokens after a 30k conversation** (#197): `base` ended it with a 507 in
+both of its runs (the place chunks of its own prompt's checkpoints stayed locked after the
+cache gave them up); `r2` answered it in both.
+
+**What a next turn costs when the far pages rank below the tier** (#200). The 121 316-token
+prompt alone, then three follow-ups, `--ram 15G` (18:37-18:52, `quiet.sh exclusive`, loads 4.6
+and 7.0):
+
+| Build | Follow-ups: found in the cache, time of the prompt |
+| --- | --- |
+| base | 121 363 tokens each, 944 / 986 / 783 ms |
+| r2 | 42 368 / 42 496 / 42 496 tokens, all of them replayed (no checkpoint among them), 55.3 / 55.3 / 55.3 s |
+
+At `--ram 15G` the tier of experts wants 14.1 GiB (every expert without a VRAM slot) and holds
+12.96; the books at the trim after the prompt (`probe128.sh` with a build that logged them,
+19:40): the limit 15.00 GiB, required 53.1
+MiB, the far K and V 1.31 GiB of which the prompt cache's 1.23, the tier 12.96 GiB, the prompt
+cache's places 189.3 MiB, and the cache's allowance 694 MiB: what the tier does not want. So the
+cache keeps 380 of the 948 far pages and the history's last checkpoints go with the rest; the
+follow-up computes 72-79k tokens again. At `--ram 20G` (the tier has all it wants) the same
+follow-up found 121 363 tokens and took 1.2 s. Before #200 the floor kept the far pages of one
+request from the tier, which therefore never grew to its want. With `--cache` the pages and
+checkpoints that go are written to the drive and come back from there (host test
+`follow_ups_of_one_history_beside_a_hungry_tier_come_back_from_ssd`).
+
+## The MTP block in the tiers (2026-12-06, branch `model/mtp-mixtures`)
+
+The block's 256 experts became a drafter's layer of the tiers (a link leaves out what VRAM does not
+hold), its embedding rows went to page-locked RAM, and a mixture's first load with a setup weighs
+the block against the model without it (`ares-server`'s drafters, `.pays` per setup). UD-Q4_K_XL,
+the block kept in Q4 by the drafter choice of speed35, `quiet.sh exclusive` unless said, single
+runs of `measure.sh` (a prompt of 9637 tokens, stories of 256 tokens in English and German, three
+short answers of up to 32 tokens) in A B A B.
+
+**What the block takes.** On the RTX 4070 alone (`--ram 8G`): dense weights 38.4 MiB, K, V and
+keys 128.1 MiB, buffers 46.3 MiB, and 81 slots in VRAM and 74 in RAM of the tiers (a layer's share);
+the tier of experts has 3240 slots in VRAM against 2960 with the block resident (speed35's build),
+and the embedding rows (272.8 MiB) are in RAM. On both cards (tensor split) the block has 162 slots
+in VRAM (`drafter_rounds` 2), the tier 8920 against 9160 without the block.
+
+**Acceptance with links that leave out what VRAM does not hold.** On one card the first link was
+right 12 of 42 in the first seconds of a server (tiers by the order of the start fill), and 294 of
+530 (55 %) once the heat of the links had brought their experts into VRAM, against 240 of 470 (51 %)
+with every expert resident (speed35, `mtpfar-smoke.log`).
+
+**One card** (`--devices 0 --ram 8G`, decode drive-bound: 8 to 20 MiB a token from the drive):
+
+| Run | Load | Prompt tok/s | Decode EN / DE | Short answers (ms) |
+| --- | --- | --- | --- | --- |
+| A1 default (the block kept) | 1.6 | 1162 | 34.9 / 39.5 | 806, 1508, 2140 |
+| B1 `--drafters none` | 3.0 | 741 | 36.1 / 49.0 | 538, 1091, 1630 |
+| A2 default (weighed again: none) | 5.3 | 1371 | 24.7 / 33.2 | 1135, 1618, 2916 |
+| B2 `--drafters none` | 8.7 | 1340 | 40.1 / 44.5 | 563, 1029, 1633 |
+
+The weigh on one card disagreed with itself: without a pass that warms each load, -61 % (the
+second load found what the first had read); with it, +20.2 % for the answers (+9.7 % at the least,
+8 texts) and prompts +15.7 %; a third time, at load 5-8, -10.7 % (-17.1 % at the least) and prompts
+-24.4 %. A2 and B2 above are the same configuration (no block) and decoded 24.7 against 40.1 tokens/s:
+on one card at `--ram 8G` a load's speed depends on what the drive's cache holds from the loads
+before. Short answers were slower with the block in the one pair where it drafted (806 against
+538 ms for "Paris"): the verdict now asks for short answers too.
+
+**Two cards** (`--ram 8G`, tensor split, `--drafters mtp` against none, so that the trade shows; by
+default the weigh left the block out):
+
+| Run | Load | Prompt tok/s | Decode EN / DE | Short answers (ms) |
+| --- | --- | --- | --- | --- |
+| A1 `--drafters mtp` | 5.6 | 1289 | 86.2 / 80.8 | 129, 232, 428 |
+| B1 none | 2.7 | 1540 | 74.9 / 74.1 | 125, 275, 518 |
+| A2 `--drafters mtp` | 2.0 | 1424 | 91.3 / 84.2 | 131, 243, 434 |
+| B2 none | 4.2 | 1554 | 77.5 / 76.3 | 128, 269, 508 |
+
+The block makes answers 9 to 22 % faster and short answers as fast or faster, and prompts 8 to
+17 % slower (the block writes its keys for every prompt row, and the tier has 240 slots fewer). The
+weigh said the same: answers +31.0 % (+20.5 % at the least), short answers +19.5 %, prompts -8.4 %
+(-6.8 % at the most): surely slower prompts, so the block was left out.
+
+**The small machine** (`--devices 0 --vram 4G --ram 6G` on the RTX 4070, decode and prompts
+drive-bound at 0.5 to 1.1 GB/s): the weigh kept the block (answers +10.5 %, +7.0 % at the least, 5
+texts; prompts +10.0 % and short answers +1.0 %, both within a wide spread), and took 883 s at the
+first load (two loads, each measured after a warming pass, at 7 to 11 tokens/s). The block has 8
+slots in VRAM and 62 in RAM. One pair, loads 6-8: with the block a prompt at 41.5 tokens/s, stories
+6.9 / 11.1, short answers 3265, 4871, 8915 ms; without it 44.4, 3.3 / 11.0, 2943, 4901, 7986 ms.
+The second pair was not run (each run takes eight minutes here).
+
+**llama.cpp's own MTP on the same texts** (#186; the CUDA build of the #33626 tree,
+`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-n-min 3 --spec-draft-p-min 0`, three
+drafts verified at every step, greedy, the block the file carries, `--n-cpu-moe 40` on the RTX 4070
+in a 14 GiB memory cgroup, load 6-8): on the eight texts of the drafter choice, 830 of 2073 drafts
+accepted, 1.20 drafts of three right a step; on the two stories 164 of 651 (0.75 of three). Ares on
+the same eight texts, its drafts counted the same way at the first load (`.choice` of speed35's
+models directory): 1.28 of three for the block as it is, 1.28 for Q4. llama.cpp drafts no better
+with the block than Ares does, so the low rate of the second link is the model's block, not Ares's
+chain. Its rate per position is printed at the trace level only, which this run did not have.
+
+**What became of it (review, the same day).** None of the three setups showed the block on by
+default and never slower: on one card the weigh did not agree with itself, on two cards it left the
+block out for slower prompts, and the small machine has one pair. A step of the mixture is bound by
+the host (12 to 14 ms of a 15 to 17 ms step are enqueueing), so what MTP is worth there shows only
+after that is cut. So `Named::mtp_by_default` stays false for the 35B, and a mixture's file that
+carries its block drafts with it only when asked; the weigh stays for Flash-Next, whose block drafts
+by default. It now measures the block before and after the model without it (A B A, three loads)
+and leaves the block out only where both pairs say so, and its verdict is kept per Ares version and
+way of measuring. Its time per weigh was, with two measured loads: 159 to 194 s on one card, 60 s on
+two cards and 883 s on the small machine; the third measured load adds one load and one
+measurement.

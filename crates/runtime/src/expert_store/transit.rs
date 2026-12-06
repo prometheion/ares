@@ -250,11 +250,11 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// The transit pool of the device of `layer`: its number among the pools
     /// of the device (as [`super::StorePlan::device_pools`] lists them), the
     /// bytes from one slot to the next, and the slots. `None` when the store
-    /// has no transit there, and for a resident layer, which never misses (transit is
+    /// has no transit there, and for a drafter's layer, which never misses (transit is
     /// sized for the other layers' slots).
     pub fn transit_pool(&self, layer: usize) -> Option<(usize, u64, u32)> {
         let spec = &self.layers[layer];
-        if spec.resident {
+        if spec.drafter {
             return None;
         }
         self.transit.plan.pools.get(spec.device).copied().flatten()

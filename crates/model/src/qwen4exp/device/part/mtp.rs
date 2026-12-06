@@ -32,14 +32,22 @@
 //!   are provisional: the indexer's carried keys of a sequence are saved before
 //!   them and restored behind them ([`Part::save_slot`], [`Part::restore_slot`]);
 //!   keys and values of their cells are overwritten when the model has passed.
+//! - **Experts that VRAM may not hold.** The block's experts are a drafter's
+//!   layer of the expert store, in the tiers by their heat. A link leaves out a
+//!   pick that has no slot (the router's pruning, rule skip, the others'
+//!   weights renormalised, from the slot table at the start of every link,
+//!   `PartPrune::drafter`), and counts every pick on the device; the host
+//!   reads the counts after the step ([`Part::enqueue_pick_counts`],
+//!   [`Part::pick_counts`]) and hands them to the store as heat.
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, Stream};
+use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, PinnedBuffer, Stream};
 use ares_runtime::ModelError;
 
 use super::{Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, invalid};
 use crate::qwen4exp::Config;
 use crate::qwen4exp::device::load::{CoreW, DeviceWeights, Mat};
+use crate::qwen4exp::device::prune::PartPrune;
 use crate::qwen4exp::weights::MtpWeights;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
@@ -59,6 +67,17 @@ pub(super) struct State {
     act: u64,
     /// The state of every sequence slot as it was saved.
     saved: DeviceBuffer,
+    /// The picks of the block's router per expert since they were last read (u32 each), on
+    /// the device and as the host reads them.
+    counts: DeviceBuffer,
+    counts_host: PinnedBuffer,
+}
+
+impl State {
+    /// Where the device counts the router's picks.
+    pub(super) fn counts(&self) -> DevicePtr {
+        self.counts.ptr()
+    }
 }
 
 impl Part {
@@ -112,7 +131,10 @@ impl Part {
         let act = 3 * rows * row;
         let len = act + Kernels::quantized_activation_bytes(c.n_embd as u32, MAX_BATCH);
         let saved = part.f.slot_bytes * u64::from(opts.max_slots);
-        ledger.reserve("qwen4exp MTP block input", len + saved)?;
+        let count_bytes = c.experts.count as u64 * 4;
+        ledger.reserve("qwen4exp MTP block input", len + saved + count_bytes)?;
+        let counts = DeviceBuffer::new(device, count_bytes)?;
+        counts.write(0, &vec![0u8; count_bytes as usize])?;
         part.mtp = Some(State {
             scratch: DeviceBuffer::new(device, len)?,
             normed,
@@ -120,7 +142,10 @@ impl Part {
             input,
             act,
             saved: DeviceBuffer::new(device, saved)?,
+            counts,
+            counts_host: PinnedBuffer::new(device, count_bytes as usize)?,
         });
+        part.prune = Some(PartPrune::drafter(device, ledger, c.experts.count)?);
         part.set_inbox_ring(device, INBOX_RING)?;
         part.measure_experts(&[&w.layer.moe]);
         Ok(part)
@@ -260,6 +285,28 @@ impl Part {
         // SAFETY: as in `save_slot`.
         unsafe { stream.copy(state, saved, len)? };
         Ok(())
+    }
+
+    /// Enqueues the copy of the picks the block's router counted to where
+    /// [`Part::pick_counts`] reads them once the stream has run it, and starts
+    /// the counts again.
+    pub fn enqueue_pick_counts(&self, stream: &Stream) -> Result<(), ModelError> {
+        let block = self.mtp.as_ref().ok_or_else(|| invalid("the part is no MTP block"))?;
+        let len = block.counts_host.len();
+        // SAFETY: both buffers hold a count per expert and live as long as the part; the
+        // host reads its copy only after the stream has run the copy.
+        unsafe {
+            stream.copy_to_host(block.counts_host.as_ptr().cast_mut(), block.counts.ptr(), len)?;
+            stream.fill(block.counts.ptr(), 0, len)?;
+        }
+        Ok(())
+    }
+
+    /// The picks per expert of the block's router that the last
+    /// [`Part::enqueue_pick_counts`] copied: read once the stream has run it.
+    pub fn pick_counts(&self) -> Vec<u32> {
+        let Some(block) = &self.mtp else { return Vec::new() };
+        block.counts_host.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
     fn slot_copy(&self, slot: u32) -> Result<(DevicePtr, DevicePtr, usize), ModelError> {

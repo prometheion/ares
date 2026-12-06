@@ -328,14 +328,52 @@ pub fn pool_tokens(pages: u32, parallel: u32) -> u32 {
     pages.saturating_sub(parallel).saturating_mul(CELLS_PER_PAGE)
 }
 
-/// The pages of a mixture of experts' pools whose K and V lie in VRAM: page 0
-/// alone, which the devices' page tables name before a driver writes them
-/// (`ares_model::qwen4exp::device::Options::near_pages`). The K and V of every
-/// other page lie in page-locked RAM as the sequences grow into them
-/// (`ares_model::blocks::far`): the attention reads only the cells its indexer
-/// picks, the same bytes a step whatever the context, so K and V in RAM cost a
-/// step little, and the VRAM they took is expert slots (the owner's design of
-/// 2026-12-06). The indexer's keys of every page stay in VRAM: the block scores
+/// How the attention layers of a model read their K and V, from the metadata of its file: what
+/// decides where K and V lie, for every pipeline (a mixture's and a dense model's alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionKind {
+    /// Every cell of the context, every step: what a step reads grows with the context, so K
+    /// and V lie in VRAM, where the step reads them.
+    Full,
+    /// An indexer picks the cells a row reads (`<architecture>.attention.indexer.top_k`, the
+    /// sparse attention of the qwen4 models, QSA): a step reads the same bytes of K and V
+    /// whatever the context, and its indexer scores the keys of every cell. Its K and V lie in
+    /// page-locked RAM as the sequences grow into them, [`NEAR_PAGES`] of them in VRAM, and the
+    /// indexer's keys of every page in VRAM (the owner's design of 2026-12-06): the VRAM they
+    /// would take is the experts' on a mixture, the weights' on a dense model.
+    Indexed,
+}
+
+impl AttentionKind {
+    /// The kind of the model of `gguf`: indexed where its metadata names an indexer's budget of
+    /// cells under its architecture, full otherwise.
+    pub fn of(gguf: &ares_gguf::Gguf) -> Self {
+        let indexed = gguf
+            .architecture()
+            .is_some_and(|arch| gguf.get(&format!("{arch}.attention.indexer.top_k")).is_some());
+        if indexed { Self::Indexed } else { Self::Full }
+    }
+
+    /// Whether K and V lie in page-locked RAM (all pages but [`NEAR_PAGES`]).
+    pub fn kv_in_ram(self) -> bool {
+        self == Self::Indexed
+    }
+
+    /// The pages of a pool of `pages` whose K and V lie in VRAM when the rest lie in RAM, or
+    /// `None` when all of them lie in VRAM.
+    pub fn near_pages(self, pages: u32) -> Option<u32> {
+        let near = NEAR_PAGES.min(pages);
+        (self.kv_in_ram() && near < pages).then_some(near)
+    }
+}
+
+/// The pages of a pool whose K and V lie in VRAM where the attention is indexed
+/// ([`AttentionKind::Indexed`]): page 0 alone, which the devices' page tables name before a
+/// driver writes them (`ares_model::qwen4exp::device::Options::near_pages`). The K and V of every
+/// other page lie in page-locked RAM as the sequences grow into them (`ares_model::blocks::far`):
+/// the attention reads only the cells its indexer picks, the same bytes a step whatever the
+/// context, so K and V in RAM cost a step little, and the VRAM they took is expert slots (the
+/// owner's design of 2026-12-06). The indexer's keys of every page stay in VRAM: the block scores
 /// read all of them.
 pub const NEAR_PAGES: u32 = 1;
 
@@ -362,6 +400,138 @@ pub fn key_pages(room: &[u64], floor: &[u64], parts: &[(u64, u64)], share: u64) 
         .unwrap_or(u32::MAX)
 }
 
+/// The part of the free RAM ([`KvRam::free`]) that the K and V of the context take at least when
+/// the operator named no context and the tier of experts wants more than they leave it: half, and
+/// the tier and the prompt cache the other half. A dense model has no tier, and its K and V take
+/// all of the free RAM: the prompt cache has what the sequences do not use.
+pub const KV_RAM_SHARE: u64 = 2;
+
+/// What the engine needs of its RAM to run beside one checkpoint of recurrent state, as the
+/// context is planned (before the model is built): the step record, the read-back buffers and the
+/// parts' page-locked buffers. The loads measured took 1.6 to 85 MiB (2026-12-06, every model);
+/// the budget that follows counts them exactly and says so ([`too_little_ram`]).
+pub const RUN_RAM: u64 = 128 << 20;
+
+/// Host RAM for the K and V of a model whose K and V lie in RAM ([`AttentionKind::Indexed`]):
+/// what decides its context with the indexer's keys in VRAM ([`ContextPlan::new`]), the same for
+/// a mixture and a dense model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvRam {
+    /// What the engine may page-lock beside what it needs to run (its step buffers and the prompt
+    /// cache's floor): `--ram`, or what the machine has available less its headroom.
+    pub free: u64,
+    /// Whether `free` follows `--ram` (else the machine), for the log.
+    pub named: bool,
+    /// What the tier of experts can use, as the store books its want; 0 for a dense model.
+    pub tier: u64,
+    /// What the tier of experts keeps however short the RAM is (its staging slots and the
+    /// fewest slots of its layers): the K and V of running sequences cannot take it.
+    pub tier_floor: u64,
+    /// The K and V of one page in RAM, over all devices.
+    pub per_page: u64,
+}
+
+impl KvRam {
+    /// The RAM for K and V of a model whose K and V lie in RAM, for every pipeline: `ram` is what
+    /// the engine may lock and whether `--ram` named it (else what the machine has available,
+    /// less its headroom), less what the engine needs to run ([`RUN_RAM`] and one `checkpoint`
+    /// of recurrent state, the prompt cache's floor); `tier` and `tier_floor` what the tier of
+    /// experts wants and keeps (0 for a dense model); `per_page` what a page's K and V take in
+    /// RAM over all devices.
+    pub fn new(
+        (ram, named): (u64, bool),
+        checkpoint: u64,
+        (tier, tier_floor): (u64, u64),
+        per_page: u64,
+    ) -> Self {
+        Self {
+            free: ram.saturating_sub(RUN_RAM + checkpoint),
+            named,
+            tier,
+            tier_floor: tier_floor.min(tier),
+            per_page,
+        }
+    }
+
+    /// The RAM the K and V of the context get when the operator names no context: what the tier
+    /// of experts leaves, and at least a [`KV_RAM_SHARE`]th of the free RAM where the tier wants
+    /// more, never the tier's floor.
+    pub fn share(&self) -> u64 {
+        let most = self.free.saturating_sub(self.tier_floor);
+        self.free.saturating_sub(self.tier).max(self.free / KV_RAM_SHARE).min(most)
+    }
+
+    /// What the K and V of a pool of `pages` take in RAM at most.
+    pub fn bytes(&self, pages: u32) -> u64 {
+        u64::from(pages.saturating_sub(NEAR_PAGES)) * self.per_page
+    }
+
+    /// The most pages whose K and V `bytes` of RAM hold.
+    pub fn pages_in(&self, bytes: u64) -> u32 {
+        match self.per_page {
+            0 => u32::MAX,
+            per_page => {
+                u32::try_from(bytes / per_page).unwrap_or(u32::MAX).saturating_add(NEAR_PAGES)
+            }
+        }
+    }
+
+    /// What a pool of `pages` leaves the tier of experts and the prompt cache once its K and V
+    /// are all in use, and what it costs them: `None` when its K and V do not fit at all beside
+    /// the tier's floor (they are required memory, and the tier keeps its floor: a request that
+    /// reached them would end with a 507), else whether the pool is within [`KvRam::share`] and
+    /// a line for the log that says what it costs.
+    pub fn verdict(&self, pages: u32) -> Option<RamVerdict> {
+        let bytes = self.bytes(pages);
+        let left = self.free.checked_sub(bytes).filter(|left| *left >= self.tier_floor)?;
+        let within = bytes <= self.share();
+        let tier = match self.tier {
+            0 => String::new(),
+            want => format!(
+                " (the tier of experts can use {}, {})",
+                Bytes(want),
+                if left >= want {
+                    "all of it".to_owned()
+                } else {
+                    format!("{} of it", Bytes(left))
+                }
+            ),
+        };
+        let said = format!(
+            "the K and V of the whole context take up to {} of the {} the engine may lock beside \
+             what it needs to run{}, which leaves {} for {}{tier}",
+            Bytes(bytes),
+            Bytes(self.free),
+            if self.named { "" } else { " (what the machine has available, less its headroom)" },
+            Bytes(left),
+            if self.tier > 0 {
+                "the tier of experts and the prompt cache"
+            } else {
+                "the prompt cache"
+            },
+        );
+        Some(RamVerdict { within, said })
+    }
+}
+
+/// What a context costs the RAM ([`KvRam::verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamVerdict {
+    /// Whether its K and V are within what the plan gives them by default ([`KvRam::share`]).
+    pub within: bool,
+    /// What it costs, for the log.
+    pub said: String,
+}
+
+/// What bounds the context of the model's own a load holds less of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The pages that fit in VRAM: all of the state, or the indexer's keys.
+    Vram,
+    /// The K and V that the RAM holds ([`KvRam::share`]).
+    Ram,
+}
+
 /// The context a model is served with: what was wanted and how much of it
 /// the devices hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,36 +541,45 @@ pub struct ContextPlan {
     /// length, the owner's rule of 2026-11-22) when none was named.
     pub wanted: u32,
     /// The tokens the pools are made for: what was wanted, or of the model's
-    /// own context what the devices hold when it does not fit (a context that
-    /// was asked for and does not fit is refused).
+    /// own context what the devices and the RAM hold when it does not fit (a
+    /// context that was asked for and does not fit in VRAM is refused; one whose
+    /// K and V are more than RAM gives them loads with a warning).
     pub held: u32,
     /// Whether the operator named the context.
     pub asked: bool,
-    /// Whether the K and V lie in RAM and only the indexer's keys in VRAM
-    /// (a mixture of experts, [`NEAR_PAGES`]), or all of the state in VRAM.
-    pub in_ram: bool,
+    /// Where the K and V lie: in RAM (indexed attention, [`NEAR_PAGES`] near), with the RAM
+    /// they have, or all of the state in VRAM (`None`).
+    pub ram: Option<KvRam>,
+    /// What bounds the model's own context where the plan holds less of it.
+    pub bound: Bound,
 }
 
 impl ContextPlan {
     /// The plan for `asked` tokens (`None`: the model's own context,
     /// `model_context`) when `pages_fit` pages fit on the devices beside the
     /// model with `parallel` sequences: in VRAM, or for a model whose K and V
-    /// lie in RAM (`in_ram`) the pages whose indexer keys fit there. A context
-    /// that was asked for is what was asked: one that does not fit is refused
-    /// as it was asked. What fits of the model's own is rounded down to whole
-    /// thousands of tokens (1024) when it is not all of it, so that the
-    /// estimate behind it has a little slack.
+    /// lie in RAM (`ram`) the pages whose indexer keys fit there; the K and V of
+    /// the model's own context then take no more than [`KvRam::share`] of RAM. A
+    /// context that was asked for is what was asked: one that does not fit in
+    /// VRAM is refused as it was asked, and one whose K and V take more than the
+    /// share warns ([`ContextPlan::ram_verdict`]). What fits of the model's own is
+    /// rounded down to whole thousands of tokens (1024) when it is not all of it,
+    /// so that the estimate behind it has a little slack.
     pub fn new(
         asked: Option<u32>,
         model_context: u32,
         pages_fit: u32,
         parallel: u32,
-        in_ram: bool,
+        ram: Option<KvRam>,
     ) -> Self {
         match asked {
-            Some(context) => Self { wanted: context, held: context, asked: true, in_ram },
+            Some(context) => {
+                Self { wanted: context, held: context, asked: true, ram, bound: Bound::Vram }
+            }
             None => {
-                let fits = pool_tokens(pages_fit, parallel);
+                let ram_fit = ram.map_or(u32::MAX, |ram| ram.pages_in(ram.share()));
+                let bound = if ram_fit < pages_fit { Bound::Ram } else { Bound::Vram };
+                let fits = pool_tokens(pages_fit.min(ram_fit), parallel);
                 let held = if fits >= model_context {
                     model_context
                 } else if fits >= 2048 {
@@ -408,7 +587,7 @@ impl ContextPlan {
                 } else {
                     fits
                 };
-                Self { wanted: model_context, held, asked: false, in_ram }
+                Self { wanted: model_context, held, asked: false, ram, bound }
             }
         }
     }
@@ -416,6 +595,39 @@ impl ContextPlan {
     /// The tokens the pool is made for.
     pub fn context(&self) -> u32 {
         self.held
+    }
+
+    /// Whether the K and V lie in RAM.
+    pub fn in_ram(&self) -> bool {
+        self.ram.is_some()
+    }
+
+    /// What the context's K and V cost the RAM, for a model whose K and V lie in RAM: `None`
+    /// for one whose state is all in VRAM, `Some(Err)` when the RAM cannot hold them at all
+    /// (the load is refused: K and V are required memory), `Some(Ok)` with what they cost
+    /// otherwise.
+    pub fn ram_verdict(&self, parallel: u32) -> Option<Result<RamVerdict, String>> {
+        let ram = self.ram?;
+        let pages = pool_pages(self.held, parallel);
+        Some(ram.verdict(pages).ok_or_else(|| {
+            format!(
+                "the K and V of {} tokens take up to {} of RAM, and the engine may lock {} beside \
+                 what it needs to run{}{}",
+                self.held,
+                Bytes(ram.bytes(pages)),
+                Bytes(ram.free),
+                match ram.tier_floor {
+                    0 => String::new(),
+                    floor =>
+                        format!(", of which the tier of experts keeps {} whatever", Bytes(floor)),
+                },
+                if ram.named {
+                    ""
+                } else {
+                    " (what the machine has available, less its headroom; --ram names a limit)"
+                }
+            )
+        }))
     }
 
     /// The least context a model is served with when the devices hold less of
@@ -432,20 +644,43 @@ impl ContextPlan {
     pub fn why(&self) -> String {
         const RAM: &str = "K and V in page-locked RAM as the sequences grow into it, the \
                            indexer's keys of all of it in VRAM";
-        match (self.asked, self.held == self.wanted, self.in_ram) {
-            (true, _, false) => "as asked".into(),
-            (true, _, true) => format!("as asked; {RAM}"),
-            (false, true, false) => "the model's own context, all of it in VRAM".into(),
-            (false, true, true) => format!("the model's own context; {RAM}"),
-            (false, false, false) => format!(
-                "the model's own context is {} tokens and the devices' VRAM holds {} of them; \
-                 this model's K and V do not move to RAM, so the context is what VRAM holds",
-                self.wanted, self.held
-            ),
-            (false, false, true) => format!(
+        let Some(ram) = self.ram else {
+            return match (self.asked, self.held == self.wanted) {
+                (true, _) => "as asked".into(),
+                (false, true) => "the model's own context, all of it in VRAM".into(),
+                (false, false) => format!(
+                    "the model's own context is {} tokens and the devices' VRAM holds {} of \
+                     them; this model's K and V do not move to RAM, so the context is what VRAM \
+                     holds",
+                    self.wanted, self.held
+                ),
+            };
+        };
+        let share = format!(
+            "{} of RAM for K and V, {} of the {} the engine may lock beside what it needs to \
+             run{}",
+            Bytes(ram.share()),
+            match ram.tier {
+                0 => "all",
+                tier if ram.free.saturating_sub(tier) < ram.free / KV_RAM_SHARE => "half",
+                _ => "what the tier of experts leaves",
+            },
+            Bytes(ram.free),
+            if ram.named { "" } else { " (what the machine has available, less its headroom)" },
+        );
+        match (self.asked, self.held == self.wanted, self.bound) {
+            (true, _, _) => format!("as asked; {RAM}"),
+            (false, true, _) => format!("the model's own context; {RAM}"),
+            (false, false, Bound::Vram) => format!(
                 "the model's own context is {} tokens, and the indexer's keys of {} of them \
                  fit in VRAM beside the experts' slots (at most half of the room above the \
                  slots' floor); {RAM}; name a context with --context to take more",
+                self.wanted, self.held
+            ),
+            (false, false, Bound::Ram) => format!(
+                "the model's own context is {} tokens, and the RAM holds the K and V of {} of \
+                 them ({share}); {RAM}; name a context with --context to take more, or a larger \
+                 --ram",
                 self.wanted, self.held
             ),
         }
@@ -677,12 +912,18 @@ mod tests {
 
     #[test]
     fn the_default_context_is_the_models_own_or_what_of_it_fits() {
-        let plan = |pages| ContextPlan::new(None, 262_144, pages, 2, false);
+        let plan = |pages| ContextPlan::new(None, 262_144, pages, 2, None);
         // 700 pages for two sequences: 698 * 128 = 89344 tokens, rounded down,
         // of the model's 262144.
         assert_eq!(
             plan(700),
-            ContextPlan { wanted: 262_144, held: 89_088, asked: false, in_ram: false }
+            ContextPlan {
+                wanted: 262_144,
+                held: 89_088,
+                asked: false,
+                ram: None,
+                bound: Bound::Vram
+            }
         );
         assert!(plan(700).why().contains("262144 tokens and the devices' VRAM holds 89088"));
         // Room for more than the model's own context: the model's own, all in VRAM.
@@ -694,7 +935,7 @@ mod tests {
         assert_eq!(plan(5).context(), 384);
         assert_eq!(plan(1).context(), 0);
         // A context that was asked for is what was asked, whatever fits.
-        let asked = ContextPlan::new(Some(500_000), 262_144, 10, 2, false);
+        let asked = ContextPlan::new(Some(500_000), 262_144, 10, 2, None);
         assert_eq!(
             (asked.wanted, asked.held, asked.why().as_str()),
             (500_000, 500_000, "as asked")
@@ -706,40 +947,42 @@ mod tests {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
         // Flash-Next's pages: 1.67 MB of K and V and 0.19 MB of keys.
         let parts = [(1_671_168, 196_608)];
+        // RAM enough for the K and V of any context here.
+        let plenty = Some(KvRam::new((64 * gib + RUN_RAM, true), 0, (0, 0), parts[0].0));
         // A card with 10 GiB for slots and a floor of 1 GiB holds the keys of
         // the model's own context in half of the 9 GiB above the floor, and of
         // twice as many pages for a context that was named.
         let own = key_pages(&[10 * gib], &[gib], &parts, KEYS_SHARE);
         assert_eq!(own, (9 * gib / 2 / 196_608) as u32);
         assert_eq!(key_pages(&[10 * gib], &[gib], &parts, 1), 2 * own);
-        let plan = ContextPlan::new(None, 262_144, own, 1, true);
+        let plan = ContextPlan::new(None, 262_144, own, 1, plenty);
         assert_eq!(plan.context(), 262_144);
         assert!(plan.why().starts_with("the model's own context; K and V in page-locked RAM"));
         // A small card: the keys of the model's own context do not fit in half of
         // what is above the floor, so the context is what does, in whole thousands.
         let small = key_pages(&[gib], &[600 * mib], &parts, KEYS_SHARE);
-        let plan = ContextPlan::new(None, 262_144, small, 4, true);
+        let plan = ContextPlan::new(None, 262_144, small, 4, plenty);
         assert_eq!(plan.context(), pool_tokens(small, 4) / 1024 * 1024);
         assert!(plan.context() < 262_144 && plan.context() > 100_000, "{plan:?}");
         assert!(plan.why().contains("--context"), "{}", plan.why());
         // A context that was asked for, larger than the model's own as a total of
         // four sequences of 128k cells each, is what was asked.
-        let asked = ContextPlan::new(Some(524_288), 262_144, own, 4, true);
+        let asked = ContextPlan::new(Some(524_288), 262_144, own, 4, plenty);
         assert!(asked.asked && asked.context() == 524_288, "{asked:?}");
         // Of the model's own context the devices must hold the least a model is
         // served with; a context that was named may be smaller than that (a
         // small machine leaves its RAM to the experts) and is what was asked.
         let holding = |tokens| pool_pages(tokens, 1);
         assert_eq!(plan.too_short(), None);
-        assert_eq!(ContextPlan::new(None, 262_144, holding(8192), 1, true).too_short(), None);
+        assert_eq!(ContextPlan::new(None, 262_144, holding(8192), 1, plenty).too_short(), None);
         assert_eq!(
-            ContextPlan::new(None, 262_144, holding(4096), 1, true).too_short(),
+            ContextPlan::new(None, 262_144, holding(4096), 1, plenty).too_short(),
             Some(SINGLE_DEVICE_MIN_CONTEXT)
         );
-        assert_eq!(ContextPlan::new(None, 4096, holding(4096), 1, true).too_short(), None);
-        assert_eq!(ContextPlan::new(None, 4096, holding(2048), 1, true).too_short(), Some(4096));
+        assert_eq!(ContextPlan::new(None, 4096, holding(4096), 1, plenty).too_short(), None);
+        assert_eq!(ContextPlan::new(None, 4096, holding(2048), 1, plenty).too_short(), Some(4096));
         for small in [2048, 4096] {
-            let named = ContextPlan::new(Some(small), 262_144, holding(small), 1, true);
+            let named = ContextPlan::new(Some(small), 262_144, holding(small), 1, plenty);
             assert_eq!((named.context(), named.too_short()), (small, None));
         }
         assert!(asked.why().starts_with("as asked; K and V in page-locked RAM"), "{}", asked.why());
@@ -750,6 +993,83 @@ mod tests {
         );
         // No room above the floor: no keys.
         assert_eq!(key_pages(&[gib], &[2 * gib], &parts, 1), 0);
+    }
+
+    /// The context follows the RAM (the owner, 2026-12-06): without `--context` the K and V of
+    /// the model's own context take what the tier of experts leaves of the free RAM, at least
+    /// half of it; a dense model has no tier and gives them all. A named context that takes more
+    /// loads with a warning that says what is left, and is refused only where RAM cannot hold
+    /// its K and V at all.
+    #[test]
+    fn the_context_follows_the_ram() {
+        let (gib, mib) = (1u64 << 30, 1u64 << 20);
+        // The 35B: 1.33 MiB of K and V a page in RAM (the MTP block's with the model's), 2.66 GiB
+        // for a context of 262144 tokens (a model whose own is that); its experts without a VRAM
+        // slot take 12 GiB.
+        let per_page = 1_392_640;
+        let ram = |free, tier| Some(KvRam { free, named: true, tier, tier_floor: 0, per_page });
+        let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
+        // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
+        // 3.9 GiB, which holds the model's own context.
+        let eight = own(ram(8 * gib - 200 * mib, 12 * gib));
+        assert_eq!(eight.context(), 262_144);
+        assert!(eight.ram_verdict(1).unwrap().unwrap().within);
+        // `--ram 4G`: half of 3.8 GiB holds about 187k tokens, rounded down to thousands.
+        let free = 4 * gib - 200 * mib;
+        let four = own(ram(free, 12 * gib));
+        let fits = pool_tokens(ram(free, 0).unwrap().pages_in(free / 2), 1);
+        assert_eq!(four.context(), fits / 1024 * 1024);
+        assert!((150_000..200_000).contains(&four.context()), "{four:?}");
+        assert_eq!(four.bound, Bound::Ram);
+        assert!(four.why().contains("the RAM holds the K and V of"), "{}", four.why());
+        assert!(four.why().contains("half of the"), "{}", four.why());
+        // A tier that wants little leaves K and V more than half: 1 GiB of 3 for the tier.
+        let little = own(ram(3 * gib, gib)).context();
+        assert!(little > own(ram(3 * gib, 12 * gib)).context(), "{little}");
+        // A dense model (no tier) gives K and V all of it.
+        let dense = ram(2 * gib, 0).unwrap();
+        assert_eq!(dense.share(), 2 * gib);
+        assert!(own(Some(dense)).why().contains("all of the"));
+        // The keys in VRAM still bound it where they hold less.
+        let keys = ContextPlan::new(None, 262_144, 300, 1, ram(64 * gib, 0));
+        assert_eq!((keys.context(), keys.bound), (pool_tokens(300, 1) / 1024 * 1024, Bound::Vram));
+        // A named context above the share loads, and the warning says what is left.
+        let named = ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, ram(3 * gib, 12 * gib));
+        let verdict = named.ram_verdict(1).unwrap().unwrap();
+        assert!(!verdict.within);
+        assert!(
+            verdict.said.contains("which leaves") && verdict.said.contains("tier of experts"),
+            "{}",
+            verdict.said
+        );
+        // One whose K and V the RAM cannot hold at all is refused.
+        let too_much = ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, ram(gib, 0));
+        let refused = too_much.ram_verdict(1).unwrap().unwrap_err();
+        assert!(refused.contains("take up to"), "{refused}");
+        // The tier of experts keeps its floor: a named context whose K and V would take it is
+        // refused, not loaded to end with a 507 when a request reaches it (review 1 of the memory
+        // plan: 48.6 MiB on the 35B).
+        let pages = pool_pages(262_144, 1);
+        let bytes = ram(gib, 0).unwrap().bytes(pages);
+        let floored = |floor| {
+            let ram =
+                KvRam::new((bytes + RUN_RAM + 20 * mib, true), 0, (12 * gib, floor), per_page);
+            ContextPlan::new(Some(262_144), 262_144, u32::MAX, 1, Some(ram)).ram_verdict(1).unwrap()
+        };
+        assert!(floored(10 * mib).is_ok());
+        let refused = floored(48 * mib).unwrap_err();
+        assert!(refused.contains("keeps 48.0 MiB"), "{refused}");
+        // A model whose state is all in VRAM has no verdict.
+        assert_eq!(ContextPlan::new(Some(4096), 4096, 100, 1, None).ram_verdict(1), None);
+    }
+
+    #[test]
+    fn the_attention_kind_is_read_from_the_metadata() {
+        assert!(AttentionKind::Indexed.kv_in_ram());
+        assert!(!AttentionKind::Full.kv_in_ram());
+        assert_eq!(AttentionKind::Indexed.near_pages(2049), Some(NEAR_PAGES));
+        assert_eq!(AttentionKind::Indexed.near_pages(1), None);
+        assert_eq!(AttentionKind::Full.near_pages(2049), None);
     }
 
     #[test]

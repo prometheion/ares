@@ -174,6 +174,90 @@ fn a_model_by_name_that_drafts_with_none_by_default_fetches_its_block_only_when_
     assert!(said.contains("MTP/mtp.gguf of someone/Model-GGUF"), "{said}");
 }
 
+/// A mixture's block by default is measured against the model without it at the first load with
+/// a setup, and kept or left out as that said; a block named by `--drafters` is used.
+#[test]
+fn a_mixtures_block_by_default_is_weighed_once_for_each_setup() {
+    let w = world("weighed");
+    w.fetch().unwrap();
+    let first = plan_of(&w.options, Mode::Decide);
+    let (files, setup) = first.weigh.as_ref().expect("the first load measures");
+    assert!(!first.open.is_empty() || !first.settled.is_empty());
+    // Measured slower: the block is left out.
+    files.keep_paid(false, setup, "answers -3 %").unwrap();
+    let none = plan(&w.options, Mode::Decide, &STOP).unwrap();
+    assert!(
+        none.as_ref()
+            .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none()),
+        "{none:?}"
+    );
+    let text = fs::read_to_string(files.pays_file(setup)).unwrap();
+    assert!(text.starts_with("none\nsetup ") && text.contains("answers -3 %"), "{text}");
+    // Another setup is measured for itself, and leaves this one's verdict as it was.
+    let other = LoadOptions { parallel: Some(2), ..w.options.clone() };
+    let (_, other_setup) = plan_of(&other, Mode::Decide).weigh.expect("measured for itself");
+    files.keep_paid(true, &other_setup, "answers +5 %").unwrap();
+    assert!(plan_of(&other, Mode::Decide).weigh.is_none());
+    assert!(plan(&w.options, Mode::Decide, &STOP).unwrap().is_none_or(|p| p.weigh.is_none()));
+    assert_ne!(files.pays_file(setup), files.pays_file(&other_setup));
+    // Measured faster: the block drafts and nothing is measured.
+    files.keep_paid(true, setup, "answers +12 %").unwrap();
+    let drafts = plan_of(&w.options, Mode::Decide);
+    assert!(drafts.weigh.is_none() && !(drafts.open.is_empty() && drafts.settled.is_empty()));
+    // Named, the block is used whatever was measured.
+    files.keep_paid(false, setup, "answers -3 %").unwrap();
+    let named = LoadOptions { drafters: Some(vec![Drafter::Mtp]), ..w.options.clone() };
+    let used = plan_of(&named, Mode::Decide);
+    assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
+}
+
+/// A mixture's file that carries its block, loaded by path, drafts with no block by default:
+/// the block of a mixture drafts by default only where its table says so. Named, it drafts.
+#[test]
+fn a_mixtures_file_with_its_block_drafts_by_default_only_by_name() {
+    let root = scratch("drafters-carried");
+    let model = synthetic();
+    let carried = model.bytes_with_mtp(EXPERTS.unwrap());
+    let by_default = by_path(&root, &carried, None);
+    let gguf = Gguf::open(&by_default.model).unwrap();
+    assert!(Full::mtp(&gguf).is_some() && mixture(&gguf));
+    assert!(
+        plan(&by_default, Mode::Decide, &STOP)
+            .unwrap()
+            .is_none_or(|p| p.settled.is_empty() && p.open.is_empty() && p.weigh.is_none())
+    );
+    let named = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
+    let used = plan_of(&named, Mode::Decide);
+    assert!(used.weigh.is_none() && !(used.open.is_empty() && used.settled.is_empty()));
+    // A mixture by its metadata, whatever its architecture's name.
+    let dense = root.join("no-experts.gguf");
+    ares_gguf::GgufBuilder::new().str("general.architecture", "qwen4exp").write(&dense).unwrap();
+    assert!(!mixture(&Gguf::open(&dense).unwrap()));
+}
+
+/// The block is measured before and after the model without it: where the two disagree the
+/// default stands, and the verdict is kept per build and way of measuring.
+#[test]
+fn a_weigh_drops_the_block_only_where_both_measurements_say_so() {
+    let of = |decode: f64, prompt: f64| acceptance::Speed {
+        decode: (0..6).map(|at| (at, decode * (1.0 + 0.01 * at as f64))).collect(),
+        prompt: vec![prompt, prompt * 1.01, prompt * 0.99],
+        short: Vec::new(),
+    };
+    let without = of(30.0, 1000.0);
+    let (fast, slow) = (of(36.0, 1000.0), of(27.0, 1000.0));
+    let verdict = |first, second| weigh_verdict(first, &without, second);
+    assert!(verdict(&fast, &fast).0);
+    let (pays, said) = verdict(&slow, &slow);
+    assert!(!pays && said.starts_with("it does not surely pay in either"), "{said}");
+    for (first, second) in [(&fast, &slow), (&slow, &fast)] {
+        let (pays, said) = verdict(first, second);
+        assert!(pays && said.contains("the default stands"), "{said}");
+    }
+    let said = setup(&LoadOptions::new(""));
+    assert!(said.starts_with(&format!("ares {} weigh {WEIGH} ", env!("CARGO_PKG_VERSION"))));
+}
+
 fn plan_of(options: &LoadOptions, mode: Mode) -> Plan {
     plan(options, mode, &STOP).unwrap().expect("drafters")
 }
@@ -504,7 +588,7 @@ struct Scripted {
 impl Scripted {
     fn new(right: &[Option<f64>]) -> Self {
         let right = right.to_vec();
-        Self { right, chains: 600, stop_at: usize::MAX, loads: 0, done: Vec::new() }
+        Self { right, chains: 6000, stop_at: usize::MAX, loads: 0, done: Vec::new() }
     }
 }
 
@@ -651,7 +735,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     let text = fs::read_to_string(files.choice()).unwrap();
     assert!(text.starts_with("q2\nencoder 1\n"), "{text}");
     assert!(text.contains("the drafter as it is: 0.80 drafts of three are right"), "{text}");
-    assert!(text.contains("Q2: 0.79 drafts of three are right, of 600 chains"), "{text}");
+    assert!(text.contains("Q2: 0.79 drafts of three are right (± 0.01), of 6000 chains"), "{text}");
     assert!(files.level(Level::Q2).exists() && !files.level(Level::Q4).exists());
 
     // Nothing decided: nothing is written and nothing removed.
