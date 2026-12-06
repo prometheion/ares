@@ -821,8 +821,7 @@ impl<B: Gpu> Drafter<B> {
         seqs: &[PassSeq],
         embed: &dyn Fn(u32) -> Vec<f32>,
     ) -> Result<(DevicePtr, u32), ModelError> {
-        let c = self.c.clone();
-        let (b, d) = (c.block as u32, c.n_embd as u32);
+        let c = &self.c;
         if seqs.len() > self.setup.max_slots as usize {
             return Err(invalid("more sequences draft than the drafter has slots"));
         }
@@ -834,56 +833,76 @@ impl<B: Gpu> Drafter<B> {
         self.clock[0].record(stream)?;
         self.pass = seqs.to_vec();
         let n = seqs.len() as u32;
-        let rows = n * b;
-        // The records: positions, inputs, sequences.
+        self.stage_pass(seqs, embed)?;
+        self.upload_pass(stream, n)?;
+        for l in 0..self.layers_run {
+            self.pass_layer(kernels, stream, l, n)?;
+        }
+        self.pass_norm(kernels, stream, n)
+    }
+
+    /// Writes the records of a pass of `seqs` on the host: the positions of
+    /// every row of their blocks, the inputs (the embedding of the newest token,
+    /// the mask row after it), and per sequence its ring and what it selects.
+    fn stage_pass(
+        &mut self,
+        seqs: &[PassSeq],
+        embed: &dyn Fn(u32) -> Vec<f32>,
+    ) -> Result<(), ModelError> {
+        let (b, width) = (self.c.block as u32, self.c.n_embd);
         let back = self.back();
-        {
-            let host: &mut [u8] = &mut self.host;
-            let mut at = self.pass_positions as usize;
-            for s in seqs {
-                for r in 0..b {
-                    host[at..at + 4].copy_from_slice(&(s.position + r).to_le_bytes());
+        let host: &mut [u8] = &mut self.host;
+        let mut at = self.pass_positions as usize;
+        for s in seqs {
+            for r in 0..b {
+                host[at..at + 4].copy_from_slice(&(s.position + r).to_le_bytes());
+                at += 4;
+            }
+        }
+        let mut at = self.pass_x as usize;
+        for s in seqs {
+            let row = embed(s.newest);
+            if row.len() != width {
+                return Err(invalid("the model's embedding row has another width"));
+            }
+            for r in 0..b {
+                let values = if r == 0 { &row } else { &self.mask_row };
+                for v in values {
+                    host[at..at + 4].copy_from_slice(&v.to_le_bytes());
                     at += 4;
                 }
             }
-            let mut at = self.pass_x as usize;
-            for s in seqs {
-                let row = embed(s.newest);
-                if row.len() != c.n_embd {
-                    return Err(invalid("the model's embedding row has another width"));
-                }
-                for r in 0..b {
-                    let values = if r == 0 { &row } else { &self.mask_row };
-                    for v in values {
-                        host[at..at + 4].copy_from_slice(&v.to_le_bytes());
-                        at += 4;
-                    }
-                }
-            }
-            let mut at = self.pass_seqs as usize;
-            for s in seqs {
-                let ring = self.rings[s.slot as usize];
-                // A ring that does not reach the newest position, or reaches
-                // further than a window past it, holds nothing of this
-                // sequence's last cells.
-                let holds = s.position <= ring.end && s.position + back >= ring.end;
-                let from = if holds { ring.from } else { s.position };
-                let seq = DflashSeq { slot: s.slot, position: s.position, from };
-                host[at..at + DflashSeq::BYTES].copy_from_slice(&seq.to_bytes());
-                at += DflashSeq::BYTES;
-            }
-            let mut at = self.pass_select as usize;
-            for s in seqs {
-                let sel = DflashSelect {
-                    newest: s.newest,
-                    record_row: s.record_row,
-                    wanted: s.wanted,
-                    place: s.place,
-                };
-                host[at..at + DflashSelect::BYTES].copy_from_slice(&sel.to_bytes());
-                at += DflashSelect::BYTES;
-            }
         }
+        let mut at = self.pass_seqs as usize;
+        for s in seqs {
+            let ring = self.rings[s.slot as usize];
+            // A ring that does not reach the newest position, or reaches
+            // further than a window past it, holds nothing of this
+            // sequence's last cells.
+            let holds = s.position <= ring.end && s.position + back >= ring.end;
+            let from = if holds { ring.from } else { s.position };
+            let seq = DflashSeq { slot: s.slot, position: s.position, from };
+            host[at..at + DflashSeq::BYTES].copy_from_slice(&seq.to_bytes());
+            at += DflashSeq::BYTES;
+        }
+        let mut at = self.pass_select as usize;
+        for s in seqs {
+            let sel = DflashSelect {
+                newest: s.newest,
+                record_row: s.record_row,
+                wanted: s.wanted,
+                place: s.place,
+            };
+            host[at..at + DflashSelect::BYTES].copy_from_slice(&sel.to_bytes());
+            at += DflashSelect::BYTES;
+        }
+        Ok(())
+    }
+
+    /// Uploads the records of a pass of `n` sequences ([`Drafter::stage_pass`])
+    /// and puts the inputs of its rows into the residual stream.
+    fn upload_pass(&self, stream: &B::Stream, n: u32) -> Result<(), ModelError> {
+        let rows = n * self.c.block as u32;
         let from = self.pass_positions;
         let end = self.pass_select + u64::from(n) * DflashSelect::BYTES as u64;
         // SAFETY: the range is inside both buffers; the pinned bytes stay
@@ -897,9 +916,26 @@ impl<B: Gpu> Drafter<B> {
             stream.copy(
                 self.at(self.s.x),
                 self.rec(self.pass_x),
-                rows as usize * d as usize * 4,
+                rows as usize * self.c.n_embd * 4,
             )?;
         }
+        Ok(())
+    }
+
+    /// Layer `l` of a pass of `n` sequences: attention over the rows of each
+    /// block and the sequence's ring, and the feed-forward part, each between
+    /// its two convolutions.
+    fn pass_layer(
+        &self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        l: usize,
+        n: u32,
+    ) -> Result<(), ModelError> {
+        let c = &self.c;
+        let layer = &self.w.layers[l];
+        let (b, d) = (c.block as u32, c.n_embd as u32);
+        let rows = n * b;
         let ring = self.ring_view();
         let s = self.s;
         let (x, xn, xc, dynamic) = (self.at(s.x), self.at(s.xn), self.at(s.xc), self.at(s.dynamic));
@@ -909,98 +945,102 @@ impl<B: Gpu> Drafter<B> {
         let positions = self.rec(self.pass_positions);
         let group = c.conv_group as u32;
         let kernel = c.conv_kernel as u32;
-        for (l, layer) in self.w.layers.iter().enumerate().take(self.layers_run) {
-            // SAFETY: every buffer holds `rows` rows of its width (sized for
-            // every slot drafting at once); the arena holds the weights.
-            unsafe {
-                kernels.rms_norm_f32(
-                    stream,
-                    x,
-                    self.weight(layer.attn_norm),
-                    xn,
-                    d,
-                    rows,
-                    c.eps,
-                )?;
-                self.product(kernels, stream, &layer.attn_conv_proj, xn, rows, dynamic)?;
-                let base = self.weight(layer.attn_conv_base);
-                self.kernels.conv(stream, xn, dynamic, base, xc, d, group, kernel, 0, b, rows)?;
-                self.product(kernels, stream, &layer.q, xc, rows, q)?;
-                self.product(kernels, stream, &layer.k, xc, rows, k)?;
-                self.product(kernels, stream, &layer.v, xc, rows, v)?;
-                let (hd, base_r) = (c.head_dim as u32, c.rope_base);
-                let qn = Some(self.weight(layer.q_norm));
-                let kn = Some(self.weight(layer.k_norm));
-                self.kernels.head_norm_rope(
-                    stream,
-                    q,
-                    qn,
-                    c.n_head as u32,
-                    hd,
-                    positions,
-                    base_r,
-                    c.eps,
-                    rows,
-                )?;
-                self.kernels.head_norm_rope(
-                    stream,
-                    k,
-                    kn,
-                    c.n_head_kv as u32,
-                    hd,
-                    positions,
-                    base_r,
-                    c.eps,
-                    rows,
-                )?;
-                self.kernels.attend(
-                    stream,
-                    q,
-                    k,
-                    v,
-                    &ring,
-                    o,
-                    self.rec(self.pass_seqs),
-                    l as u32,
-                    c.window as u32,
-                    b,
-                    c.n_head as u32,
-                    c.n_head_kv as u32,
-                    n,
-                )?;
-                self.product(kernels, stream, &layer.out, o, rows, xn)?;
-                self.kernels.conv(stream, xn, dynamic, base, a, d, group, kernel, 1, b, rows)?;
-                // The feed-forward part reads x + attention.
-                stream.copy(ffn_in, x, rows as usize * d as usize * 4)?;
-                kernels.add_f32(stream, ffn_in, a, rows * d)?;
-                kernels.rms_norm_f32(
-                    stream,
-                    ffn_in,
-                    self.weight(layer.ffn_norm),
-                    xn,
-                    d,
-                    rows,
-                    c.eps,
-                )?;
-                self.product(kernels, stream, &layer.ffn_conv_proj, xn, rows, dynamic)?;
-                let fbase = self.weight(layer.ffn_conv_base);
-                self.kernels.conv(stream, xn, dynamic, fbase, xc, d, group, kernel, 0, b, rows)?;
-                self.product(kernels, stream, &layer.gate, xc, rows, g1)?;
-                self.product(kernels, stream, &layer.up, xc, rows, g2)?;
-                let ff = c.n_ff as u32;
-                self.kernels.swiglu(stream, g1, g2, g1, rows * ff)?;
-                self.product(kernels, stream, &layer.down, g1, rows, xn)?;
-                self.kernels.conv(stream, xn, dynamic, fbase, a, d, group, kernel, 1, b, rows)?;
-                stream.copy(x, ffn_in, rows as usize * d as usize * 4)?;
-                kernels.add_f32(stream, x, a, rows * d)?;
-            }
+        // SAFETY: every buffer holds `rows` rows of its width (sized for
+        // every slot drafting at once); the arena holds the weights.
+        unsafe {
+            kernels.rms_norm_f32(stream, x, self.weight(layer.attn_norm), xn, d, rows, c.eps)?;
+            self.product(kernels, stream, &layer.attn_conv_proj, xn, rows, dynamic)?;
+            let base = self.weight(layer.attn_conv_base);
+            self.kernels.conv(stream, xn, dynamic, base, xc, d, group, kernel, 0, b, rows)?;
+            self.product(kernels, stream, &layer.q, xc, rows, q)?;
+            self.product(kernels, stream, &layer.k, xc, rows, k)?;
+            self.product(kernels, stream, &layer.v, xc, rows, v)?;
+            let (hd, base_r) = (c.head_dim as u32, c.rope_base);
+            let qn = Some(self.weight(layer.q_norm));
+            let kn = Some(self.weight(layer.k_norm));
+            self.kernels.head_norm_rope(
+                stream,
+                q,
+                qn,
+                c.n_head as u32,
+                hd,
+                positions,
+                base_r,
+                c.eps,
+                rows,
+            )?;
+            self.kernels.head_norm_rope(
+                stream,
+                k,
+                kn,
+                c.n_head_kv as u32,
+                hd,
+                positions,
+                base_r,
+                c.eps,
+                rows,
+            )?;
+            self.kernels.attend(
+                stream,
+                q,
+                k,
+                v,
+                &ring,
+                o,
+                self.rec(self.pass_seqs),
+                l as u32,
+                c.window as u32,
+                b,
+                c.n_head as u32,
+                c.n_head_kv as u32,
+                n,
+            )?;
+            self.product(kernels, stream, &layer.out, o, rows, xn)?;
+            self.kernels.conv(stream, xn, dynamic, base, a, d, group, kernel, 1, b, rows)?;
+            // The feed-forward part reads x + attention.
+            stream.copy(ffn_in, x, rows as usize * d as usize * 4)?;
+            kernels.add_f32(stream, ffn_in, a, rows * d)?;
+            kernels.rms_norm_f32(
+                stream,
+                ffn_in,
+                self.weight(layer.ffn_norm),
+                xn,
+                d,
+                rows,
+                c.eps,
+            )?;
+            self.product(kernels, stream, &layer.ffn_conv_proj, xn, rows, dynamic)?;
+            let fbase = self.weight(layer.ffn_conv_base);
+            self.kernels.conv(stream, xn, dynamic, fbase, xc, d, group, kernel, 0, b, rows)?;
+            self.product(kernels, stream, &layer.gate, xc, rows, g1)?;
+            self.product(kernels, stream, &layer.up, xc, rows, g2)?;
+            let ff = c.n_ff as u32;
+            self.kernels.swiglu(stream, g1, g2, g1, rows * ff)?;
+            self.product(kernels, stream, &layer.down, g1, rows, xn)?;
+            self.kernels.conv(stream, xn, dynamic, fbase, a, d, group, kernel, 1, b, rows)?;
+            stream.copy(x, ffn_in, rows as usize * d as usize * 4)?;
+            kernels.add_f32(stream, x, a, rows * d)?;
         }
-        // The final norm of the rows that make drafts: rows 1 .. block of
-        // each block, gathered.
+        Ok(())
+    }
+
+    /// The final norm of a pass of `n` sequences, of the rows that make drafts:
+    /// rows 1 .. block of each block, gathered. Returns where they are and how
+    /// many.
+    fn pass_norm(
+        &self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        n: u32,
+    ) -> Result<(DevicePtr, u32), ModelError> {
+        let c = &self.c;
+        let (b, d) = (c.block as u32, c.n_embd as u32);
+        let (s, x) = (self.s, self.at(self.s.x));
         let drafted = c.drafts() as u32;
         let h = self.at(s.h);
         for i in 0..n {
-            // SAFETY: as above; `h` holds `drafted` rows per sequence.
+            // SAFETY: `x` holds the rows of every block of the pass, `h` `drafted` rows
+            // per sequence; the arena holds the weights.
             unsafe {
                 let src = x.offset((u64::from(i) * u64::from(b) + 1) * u64::from(d) * 4);
                 let dst = h.offset(u64::from(i) * u64::from(drafted) * u64::from(d) * 4);
