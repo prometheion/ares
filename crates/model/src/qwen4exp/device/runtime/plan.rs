@@ -9,12 +9,13 @@ use ares_runtime::expert_store::StoreConfig;
 
 use super::super::feed::Layout;
 use super::super::options::ModelOptions;
-use super::super::part::{Frame, Options, PartShape};
+use super::super::part::{Frame, MTP_KV, Options, PartShape};
 use super::super::placement::{
     Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
 };
 use super::OpenError;
 use crate::qwen4exp::Config;
+use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
 
 /// The rows of a step to open the model with on `devices`: as many as the scratch of a step
@@ -27,10 +28,25 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 /// Flash-Next, 2048 rows (1.4 GiB of scratch on a 12 GiB card) cost a third to a half of the
 /// generation speed through the slots they took. The scratch grows with the rows, about 0.7 MiB
 /// a row for Flash-Next; `opts` supplies the other choices of the part, whose `max_rows` is
-/// ignored.
+/// ignored. A device under the operator's cap (`--vram`, [`ares_cuda::vram`]) counts as a
+/// device of that size, as a card that small would size its step: under a cap of 4 GiB on a
+/// 12 GiB card a step of 512 rows took 571 MiB of the 4 GiB.
 pub fn step_rows(gguf: &Gguf, devices: &[Device], opts: &Options) -> Result<u32, OpenError> {
-    let total: Vec<u64> = devices.iter().map(|d| d.info().total_memory).collect();
+    let total: Vec<u64> = devices
+        .iter()
+        .map(|d| memory_of(d.info().total_memory, ares_cuda::vram::vram_limit(d.ordinal())))
+        .collect();
     step_rows_for(&Config::from_gguf(gguf)?, &total, opts)
+}
+
+/// The memory a device of `total` bytes counts with for the rows of a step under `limit`: the
+/// cap where the operator named one, otherwise all of it (a reserve for other programs is no
+/// smaller card).
+pub fn memory_of(total: u64, limit: Option<ares_cuda::vram::VramLimit>) -> u64 {
+    match limit {
+        Some(ares_cuda::vram::VramLimit::Cap(cap)) => total.min(cap),
+        _ => total,
+    }
 }
 
 /// [`step_rows`] on devices that are not open: `total` is the memory each has.
@@ -90,15 +106,16 @@ pub fn drafter_bytes(
 }
 
 /// The bytes of expert slots each device of `placement` cannot do without: a
-/// row's picks and the free slots of every layer it holds slots for (what the
-/// store gives a layer when the CPU serves what VRAM cannot take) and a tenth
-/// more for the rounding of slots. The drafters' bytes on the device with the
-/// head ([`drafter_bytes`]) are no slots: the placement took them out of that
-/// device's room already ([`Options::drafter_bytes`]).
+/// row's picks of every layer it holds slots for (what the store gives a layer
+/// when the CPU serves what VRAM cannot take, [`StoreConfig::vram_floor`]) and
+/// a tenth more for the rounding of slots. The drafters' bytes on the device
+/// with the head ([`drafter_bytes`]) are no slots: the placement took them out
+/// of that device's room already ([`Options::drafter_bytes`]).
 pub fn slot_floors(config: &Config, placement: &Placement) -> Vec<u64> {
     let all: u64 = placement.devices.iter().map(|d| d.experts).sum();
-    let reserve = StoreConfig::VRAM_RESERVE as u64;
-    let per_slot = (config.experts.used as u64 + reserve) * 11 / 10;
+    let mut store = StoreConfig::new(1, config.experts.used as u32, Vec::new(), 0);
+    store.cpu_serves = true;
+    let per_slot = (store.vram_floor() as u64 * 11).div_ceil(10);
     placement
         .devices
         .iter()
@@ -262,6 +279,31 @@ pub fn page_parts(
     page_parts_for(&Config::from_gguf(gguf)?, &multiprocessors, &opts.part, placement)
 }
 
+/// The options of the MTP block's part beside a head's part opened with `part`:
+/// one layer that drafts up to the decode kernels' rows, in the block's cache
+/// format.
+pub(super) fn mtp_block_options(part: &Options) -> Options {
+    Options {
+        kv: MTP_KV,
+        max_rows: MAX_BATCH,
+        logit_rows: MAX_BATCH,
+        window_rows: 0,
+        host_logits: false,
+        profile: None,
+        ..part.clone()
+    }
+}
+
+/// The bytes of K and V the MTP block adds to a page beyond VRAM, in host
+/// memory beside the model's ([`page_parts`]), when the model's parts are
+/// opened with `opts`.
+pub fn mtp_page_bytes(config: &Config, opts: &Options) -> Result<u64, OpenError> {
+    let block = mtp_config(config);
+    let frame =
+        Frame::new(&block, &mtp_block_options(opts), &PartShape::whole(&block, 0..1, true), 1)?;
+    Ok(frame.page_parts().0)
+}
+
 /// [`page_parts`] on devices that are not open, of which the multiprocessors
 /// are known.
 pub fn page_parts_for(
@@ -335,5 +377,21 @@ mod widest_tests {
         assert_eq!(widest_rows(512, 1000, fits(999)), Ok(768));
         // A part that keeps scratch for fewer rows than the grain takes its own as the grain.
         assert_eq!(widest_rows(8, 32, fits(20)), Ok(16));
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use ares_cuda::vram::VramLimit;
+
+    #[test]
+    fn a_device_under_a_cap_sizes_its_step_as_a_card_of_that_size() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_of(12 * GIB, None), 12 * GIB);
+        assert_eq!(memory_of(12 * GIB, Some(VramLimit::Cap(4 * GIB))), 4 * GIB);
+        assert_eq!(memory_of(12 * GIB, Some(VramLimit::Cap(16 * GIB))), 12 * GIB);
+        // A reserve for other programs is no smaller card.
+        assert_eq!(memory_of(12 * GIB, Some(VramLimit::Reserve(GIB))), 12 * GIB);
     }
 }

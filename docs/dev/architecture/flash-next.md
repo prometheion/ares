@@ -279,18 +279,22 @@ the device for the sampler.
 default both cards on every layer when each can write the other's memory), the
 context, and the RAM. The dense parts take 2.9 GiB on the first card and 0.4
 on the second; what the cards have left is slots for experts. The context
-costs slots; without `--context` it is the model's own all the same (the
-owner's rule of 2026-11-22, for both models), 262 144 cells, and what of it
-does not fit in VRAM overflows into RAM (see "K and V beyond VRAM" below): the
-indexer's keys of every page stay in VRAM, the K and V of the first pages up
-to a thirty-second of the room for slots (`plan::near_pages`; what the context
-in VRAM cost before 2026-11-22, 17 408 to 18 432 tokens for two sequences on
-this machine), those of the rest in page-locked RAM as sequences grow into
-them. A context named with `--context` (for all sequences together, so it may
-be larger than the model's own: four sequences of 131 072 cells are
-`--context 524288`; a request still holds at most the model's own) is placed
-the same way (the owner, 2026-11-24). The plan says what was wanted and how
-much of it is in VRAM (`plan::ContextPlan::overflowing`). Options that mean nothing for the
+costs slots; without `--context` it is the model's own (the owner's rule of
+2026-11-22, for both models; 262 144 cells for Flash-Next) as far as its keys
+fit, see below. Its K and V lie
+in page-locked RAM as sequences grow into them, all but those of page 0 (see
+"K and V beyond VRAM" below, `plan::NEAR_PAGES`), and the indexer's keys of
+every page in VRAM. A context named with `--context` (for all sequences
+together, so it may be larger than the model's own: four sequences of 131 072
+cells are `--context 524288`; a request still holds at most the model's own)
+is placed the same way (the owner, 2026-11-24), and refused when its keys do
+not fit beside the fewest slots the layers need. Of the model's own context the
+keys may take at most half of the room above those slots (`plan::key_pages`,
+`plan::KEYS_SHARE`): a card of 4 GiB holds the keys of 104 448 of the 35B's
+1 048 576 tokens, and the plan says so (`plan::ContextPlan::why`). What fits
+of the model's own must be at least 8192 tokens (`plan::ContextPlan::too_short`);
+a context named with `--context` may be smaller (a small machine may leave its
+RAM to the experts) and fails only where its keys do not fit. Options that mean nothing for the
 model are errors that name them: `--shares`, `--draft-vocab`, more sequences than the eight rows of a
 generating step (`--parallel`), and `--window` without a drafter or beyond
 the eight rows of a step that verifies. `--drafters mtp` with a file that carries no block takes
@@ -305,8 +309,13 @@ only the cells picked from there, where every page of K and V in VRAM is
 expert slots fewer: the model's own context took 3.56 GiB, a fifth of the
 slots, and decode was 11 to 22 % slower for it ("What the second card is
 for"). One mechanism serves both the context beyond VRAM and the VRAM it gave
-the tier: the K and V of a context never take more VRAM than the plan's share,
-so nothing idle in VRAM needs lending.
+the tier. Until 2026-12-06 the K and V of the first pages stayed in VRAM, up to
+a thirty-second of the room for slots; since then (the owner's design: the
+VRAM is the experts') only page 0's do, which the page tables name before a
+driver writes them (`Options::near_pages` is at least 1), and the K and V of
+every other page lie in RAM whatever the context. What that costs a step and
+gives the tier is measured in
+[`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md).
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the
@@ -319,11 +328,18 @@ so nothing idle in VRAM needs lending.
   its converted pool and read the same bytes from either (`conv_entry` in
   `attn_layout.cuh`): the arithmetic is the same, so is the output. The
   indexer's pooled keys of every page stay in VRAM (the block scores read all
-  of them), and so do the exact entries of the tile formats and the MTP
-  block's K and V (one layer, `q4`).
+  of them), and so do the exact entries of the tile formats. The MTP block's
+  K and V (one layer, `q4`) lie where the model's do since 2026-12-06: its
+  part opens a far pool of its own (`MtpBlock::open_far`), which the flow locks
+  with the parts' (`Flow::far`), and the load counts them in the K and V
+  beyond VRAM that it says `--ram` must hold (`mtp_page_bytes`). Before, the block kept all pages in VRAM:
+  720 MiB with its keys for the 35B's context of 1 048 576 tokens on one
+  RTX 4070, 128 MiB since.
 - *Which pages are far.* The pool hands out its lowest free page first
-  (`PagePool`), so a short sequence lies in VRAM and a long one overflows from
-  its `near`-th page on. Its newest cells are then written over the link
+  (`PagePool`), so a sequence's cells lie in VRAM up to the `near`-th page of
+  the pool and in RAM from there on. With `plan::NEAR_PAGES` 1 (a mixture
+  since 2026-12-06) only page 0 is near, and every sequence's K and V lie in
+  RAM. Its newest cells are then written over the link
   (12 x 1088 bytes a decode row: nothing).
 - *Memory.* The far pool is address space (`MAP_NORESERVE`), of which pieces
   of about 64 MiB over all layers are locked and mapped for the device
@@ -343,7 +359,11 @@ so nothing idle in VRAM needs lending.
   step and answered no command for half a minute while the next request
   waited (seen in the merge check of 2026-11-23; `cache/tests.rs`
   `far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive`).
-  The flow
+  One request's worth of them is the prompt cache's floor all the same
+  (`Books::far_keep`), which the tier of experts does not take, so that the
+  next turn of a conversation finds its pages; with page 0 alone near that is
+  all of a request's K and V (1.33 GiB after 128k tokens of the 35B), and the
+  load says how much it may be (the `context:` line). The flow
   keeps the books of which pages the tables name (and which a transfer
   brings in), and the conductor locks the pieces the step reaches before it
   hands the step over (`Model::before_step`, `Flow::before_step`,
@@ -447,9 +467,14 @@ another pick. With the experts of UD-Q4_K_XL (3.0 MiB a slot in VRAM) that is 12
 per card on one card or with both cards on every layer (each card holds a share of all 48
 layers), and the plan refused. Where the CPU computes misses (every `--serve` but `stream`), a card
 whose bytes do not hold that many now gives each of its layers as many slots as they hold
-(at least a row's ten picks and the eight free), and the RAM tier keeps the rest of a step
-for the CPU: each layer's floor in RAM is the step's picks and the free slots less its
-VRAM slots, so the two tiers of a layer together hold a step. During a step an upload
+(at least a row's picks, `StoreConfig::vram_floor`), and the RAM tier keeps a row's picks
+beyond them for the CPU. Until 2026-12-06 the floor in VRAM was a row's picks and the eight
+free slots, and each layer's floor in RAM the step's picks and the free slots less its VRAM
+slots, so that the two tiers of a layer held a step: with the CPU the store keeps no slot
+free between steps (`ExpertStore::kept_free`), and the CPU takes the RAM slots of the experts
+it has done for those still to be read (#71), so neither is needed. The old floors refused
+Qwen4-35B-A3B on a card of 4 GiB (1.32 GiB of slots against the 1.14 its bytes had), and
+under a limit of 6 GiB its RAM tier could not give up 5.8 GiB for K and V. During a step an upload
 takes only a slot whose expert the step did not pick (`SlotSet::room`), the misses beyond
 those go to the CPU whatever the cost model said, and the VRAM tier never evicts a pick
 (`SlotSet::keep_picks`; it used to, as a last resort that the old floor never reached).
@@ -580,8 +605,10 @@ What its files differ in, read since 2026-12-04:
   ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on
-  Flash-Next, never in VRAM. llama.cpp can take the table from another file (`--ple`); Ares
-  reads it from the model's own part.
+  Flash-Next, never in VRAM and never whole in RAM: a token's rows come from the drive
+  through a cache of 16 MiB of rows (`ModelOptions::row_cache`), which the engine counts in
+  `--ram` as memory it needs to run (since 2026-12-06). llama.cpp can take the table from
+  another file (`--ple`); Ares reads it from the model's own part.
 - **Its vocabulary** names the pre-tokenizer `qwen4` (Qwen3.5's words, and a word that is a
   token is that token, `ignore_merges`), and makes `<think>`, `</think>`, `<tool_call>` and
   `</tool_call>` control tokens, which a reply writes as their text

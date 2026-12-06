@@ -82,7 +82,7 @@ impl<B: Gpu> Rig<B> {
             Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info().unwrap().0);
         let ram = PinnedRam::new(1 << 30);
         let part = Part::open(
-            c,
+            &c.shape(),
             w,
             placement,
             &options,
@@ -100,7 +100,7 @@ impl<B: Gpu> Rig<B> {
             },
         )
         .unwrap();
-        let pool = u64::from(pages) * page_bytes(c, placement, 0, &options);
+        let pool = u64::from(pages) * page_bytes(&c.shape(), placement, 0, &options);
         Self {
             stream: B::Stream::new(device).unwrap(),
             part,
@@ -239,7 +239,7 @@ fn a_replay_writes_no_cell_and_rebuilds_the_recurrent_state() {
 fn a_replay_writes_no_cell_and_rebuilds_the_recurrent_state_on<D: TestDevice>() {
     let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
-    let placement = Placement::single(&s.config);
+    let placement = Placement::single(&s.config.shape());
     let mut rig =
         Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let rows = 2 * PAGE as usize;
@@ -300,7 +300,7 @@ fn a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly() {
 fn a_state_saved_at_a_page_boundary_restores_into_another_slot_exactly_on<D: TestDevice>() {
     let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
-    let placement = Placement::single(&s.config);
+    let placement = Placement::single(&s.config.shape());
     let mut rig =
         Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let page = PAGE as usize;
@@ -354,7 +354,7 @@ fn a_copied_page_is_read_as_the_page_it_copies() {
 fn a_copied_page_is_read_as_the_page_it_copies_on<D: TestDevice>() {
     let Some(s) = setup::<D>() else { return };
     let weights = Weights::load(&s.gguf, &s.config).unwrap();
-    let placement = Placement::single(&s.config);
+    let placement = Placement::single(&s.config.shape());
     let mut rig =
         Rig::<D::Gpu>::open(ares_gpu::device_of(&s.device), &s.config, &weights, &placement);
     let page = PAGE as usize;

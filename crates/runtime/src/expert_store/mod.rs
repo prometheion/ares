@@ -242,11 +242,16 @@ impl StoreConfig {
         (rows * self.top_k) as usize + self.vram_reserve
     }
 
-    /// The fewest slots a layer keeps in VRAM: a decode step's, or where the
-    /// CPU computes what VRAM cannot take ([`StoreConfig::cpu_serves`]) a
-    /// row's.
+    /// The fewest slots a layer keeps in VRAM: a decode step's and the free
+    /// ones, or where the CPU computes what VRAM cannot take
+    /// ([`StoreConfig::cpu_serves`]) a row's picks alone. With the CPU no miss
+    /// waits for a free slot (the store keeps none free between steps), so a
+    /// small card gives its slots to experts instead of to free ones.
     pub fn vram_floor(&self) -> usize {
-        self.slots_for(if self.cpu_serves { 1 } else { self.max_rows })
+        match self.cpu_serves {
+            true => self.top_k as usize,
+            false => self.slots_for(self.max_rows),
+        }
     }
 }
 
@@ -683,23 +688,27 @@ fn resident_bytes(layers: &[LayerSpec], device: usize, n_experts: usize) -> u64 
 /// layer keeps `vram_reserve` slots free for experts that arrive before it runs: that many
 /// slots in VRAM let every miss of a step be uploaded. Where the CPU computes what VRAM
 /// cannot take ([`StoreConfig::cpu_serves`]) and a device's bytes do not hold that many for
-/// each of its layers, its layers have as many as the bytes hold, at least a row's picks and
-/// the free ones, and the RAM tier keeps the rest of a step for the CPU: the two floors of a
-/// layer together hold a step's picks.
+/// each of its layers, its layers have as many as the bytes hold, at least a row's picks
+/// ([`StoreConfig::vram_floor`]), and the RAM tier keeps a row's picks beyond them for the
+/// CPU. A step of more rows takes the RAM slots of the experts the CPU has done for those it
+/// still has to read (`poll_cpu`, #71), so the floors need not hold a step's picks: until
+/// 2026-12-06 they did, and on a card of 4 GiB, whose layers held 8 slots each in VRAM, the
+/// RAM tier of the 35B could not give up 5.8 GiB of a limit of 6 GiB, and a request found no
+/// room for its K and V.
 struct Floors {
     /// Per layer.
     vram: Vec<usize>,
     ram: Vec<usize>,
     /// A step's picks and the free slots.
     step: usize,
-    /// A row's picks and the free slots.
+    /// A row's picks: the least a layer keeps where the CPU serves.
     least: usize,
 }
 
 impl Floors {
     fn new(config: &StoreConfig, layers: &[LayerSpec], budget: &[u64], n_experts: usize) -> Self {
         let step = config.slots_for(config.max_rows);
-        let least = config.slots_for(1).min(step);
+        let least = config.vram_floor().min(step);
         let device_floor: Vec<usize> = (0..budget.len())
             .map(|device| {
                 let fit = Self::fit(layers, budget, device, n_experts);
@@ -707,7 +716,17 @@ impl Floors {
             })
             .collect();
         let vram: Vec<usize> = layers.iter().map(|s| device_floor[s.device]).collect();
-        let ram = vram.iter().map(|v| step.saturating_sub(*v).max(2)).collect();
+        let ram = vram
+            .iter()
+            .map(|v| {
+                let beyond = step.saturating_sub(*v);
+                match config.cpu_serves {
+                    true => beyond.min(config.top_k as usize),
+                    false => beyond,
+                }
+                .max(2)
+            })
+            .collect();
         Self { vram, ram, step, least }
     }
 
@@ -750,9 +769,9 @@ impl Floors {
         let floor = floor_of(device);
         let why = if config.cpu_serves {
             format!(
-                "each needs at least {floor} slots there, the {} experts a row picks and {} free \
-                 (the CPU computes from RAM what a step of more rows picks beyond them)",
-                config.top_k, config.vram_reserve
+                "each needs at least {floor} slots there, the {} experts a row picks (the CPU \
+                 computes from RAM what a step of more rows picks beyond them)",
+                config.top_k
             )
         } else {
             format!(
@@ -792,19 +811,19 @@ impl Floors {
             .filter(|(_, spec)| !spec.resident)
             .map(|(((_, stride), floor), _)| stride * *floor as u64)
             .sum();
-        let short = layers.iter().zip(&self.vram).find(|(_, v)| **v < self.step);
+        let short =
+            layers.iter().zip(&self.vram).zip(&self.ram).find(|((_, v), _)| **v < self.step);
         match short {
-            Some((spec, vram)) => format!(
+            Some(((spec, vram), ram)) => format!(
                 "the RAM budget ({:.0} MiB for the tier of experts) does not hold the slots the \
                  CPU needs: device {} holds {vram} slots per layer in VRAM, fewer than the {} a \
                  step of {} rows can pick with the free ones, and the CPU computes the rest from \
-                 RAM, so each of those layers needs {} slots in RAM ({:.0} MiB in all; a row \
+                 RAM, so each of those layers needs {ram} slots in RAM ({:.0} MiB in all; a row \
                  alone needs {} in VRAM)",
                 mib(budget),
                 spec.device,
                 self.step,
                 config.max_rows,
-                self.step - vram,
                 mib(needed),
                 self.least
             ),

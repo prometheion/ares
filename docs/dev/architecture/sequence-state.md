@@ -278,7 +278,7 @@ one array per part, indexed by page number.
     page and the state of every slot as hashes of all tokens in order, and a
     row that reads a wrong one picks another token.
 - On the devices (the shared slot block `crates/model/src/blocks/slots.rs`;
-  `qwen35` in `crates/model/src/qwen35/device/part/resume.rs`, `qwen4exp` in
+  `qwen35` in `crates/model/src/dense/part/resume.rs`, `qwen4exp` in
   `crates/model/src/qwen4exp/device/resume.rs`, see "Qwen3.8-Flash-Next
   through the runtime"), in the order the record's documentation gives (the
   commit of the step before, the saves, the page copies, the restores, the
@@ -540,7 +540,7 @@ Qwen4 handover map as follows.
 | Handover item | In this engine |
 | --- | --- |
 | Sparse attention on index lists (the indexer's selection should be what attention reads, not a mask over all cells) | Attention reads through an id list and the page table by design. The page size is a multiple of the indexer block, and the pooled key of a block is a per-page part of the layout. The selection and attention kernels come with the model. |
-| Sparse KV offload (K/V in pinned RAM, keys and a page cache on the GPU, fetch only missing selected pages) | Built for `qwen4exp` (2026-11-22, "K and V beyond VRAM"): the pooled keys of every page stay on the GPU, the K and V of the first pages too, those of the rest lie in page-locked RAM and the attention reads the picked cells there over the link; a wide step and a pass read a copy of a layer's far entries in lent VRAM. No page cache: a page is near or far by its number. |
+| Sparse KV offload (K/V in pinned RAM, keys and a page cache on the GPU, fetch only missing selected pages) | Built for `qwen4exp` (2026-11-22, "K and V beyond VRAM"): the pooled keys of every page stay on the GPU, the K and V of every page but page 0 lie in page-locked RAM (since 2026-12-06; until then those of the first pages stayed on the GPU) and the attention reads the picked cells there over the link; a wide step and a pass read a copy of a layer's far entries in lent VRAM. No page cache: a page is near or far by its number. |
 | Ragged one-pass verification (drafts of unequal length in one batch) | `plan` puts windows of any lengths in one step. Recurrent kernels take per-sequence segments from the step record. |
 | Graph cache for batch shapes | Not needed: there is no per-shape graph. |
 | Adaptive draft length | `choose` maximises expected tokens per millisecond of the whole step from measured acceptance per position (or the n-gram drafter's confidence) and the measured price of a step by its rows. The same number chooses between drafters and accounts for the rows a draft costs other sequences. |

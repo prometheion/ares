@@ -28,8 +28,9 @@ use ares_gguf::Gguf;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
-    Spread, TensorChoice, batch_rows, drafter_bytes, page_parts, page_parts_for, place, place_for,
-    profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for,
+    Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
+    page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows,
+    step_rows_for,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -244,11 +245,17 @@ pub(super) fn load(
     log_taken(&model, &config, &held, options.ram)?;
     match near {
         Some(near) => tracing::info!(
-            "context: {} tokens of sequence state; K and V of {} tokens in VRAM, of the rest in \
-             page-locked RAM as the sequences grow into it (booked in --ram above the tier of \
-             experts, which gives the memory up), the indexer's keys all in VRAM",
+            "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
+             grow into it (booked in --ram above the tier of experts, which gives the memory up; \
+             in VRAM only page 0, which the page tables name before a sequence writes them), the \
+             indexer's keys all in VRAM; of the K and V in RAM that only the prompt cache holds, \
+             up to {} (one request's of {longest} tokens) stay above the tier of experts, so that \
+             the next turn of a conversation finds them",
             context.tokens,
-            plan::pool_tokens(near, parallel)
+            Bytes(
+                u64::from(longest.div_ceil(plan::CELLS_PER_PAGE).saturating_sub(near))
+                    * context.far_page
+            ),
         ),
         None => tracing::info!(
             "context: {} tokens of sequence state, all of it in VRAM",
@@ -517,6 +524,8 @@ struct Context {
     near: Option<u32>,
     /// What the K and V of the pages beyond VRAM take at their most.
     far_most: u64,
+    /// What the K and V of one page beyond VRAM take, the MTP block's with the model's.
+    far_page: u64,
     /// Why, for the log.
     why: String,
     /// The spread with the split a trial placement measured pinned.
@@ -589,12 +598,14 @@ impl Planning<'_> {
 
     /// The context: the operator's (`--context`, for all sequences together;
     /// a request holds at most the model's own), or without a number from the
-    /// operator the model's own (the owner's rule of 2026-11-22). Every page of
-    /// K and V in VRAM is expert slots fewer, and a step reads only the cells
-    /// the indexer picks, so the indexer's keys of every page stay in VRAM,
-    /// the K and V of the first pages up to a share of the room for slots, and
-    /// those of the pages beyond in RAM, as far as the sequences grow into them
-    /// (`ares_model::blocks::far`); a named context is placed the same way.
+    /// operator the model's own (the owner's rule of 2026-11-22). A step reads
+    /// only the cells the indexer picks, so the K and V of every page but the
+    /// first lie in page-locked RAM as the sequences grow into them
+    /// (`ares_model::blocks::far`, [`plan::NEAR_PAGES`]) and the VRAM is the
+    /// experts'; the indexer's keys of every page stay in VRAM. A named
+    /// context whose keys do not fit beside the slots' floors is refused; of
+    /// the model's own the devices hold as much as its keys fit in half of
+    /// the room above the floors ([`plan::KEYS_SHARE`]).
     fn context(&self, config: &Config, spread: Spread) -> Result<Context, LoadError> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
@@ -618,25 +629,59 @@ impl Planning<'_> {
         let parts =
             page_parts(&gguf, self.devices, &trial_options, &placement).map_err(model_error)?;
         let asked = self.options.context;
-        let all = plan::pool_pages(asked.unwrap_or(model_context), parallel);
-        let Some(near) = plan::near_pages(&slots, &floors, &parts, all) else {
-            let error = refuse(match asked {
-                Some(context) => format!(
-                    "--context {context}: the devices have no room for the indexer's keys of so \
-                     many tokens next to the experts' slots; name a smaller context"
+        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
+        let fit = plan::key_pages(&slots, &floors, &parts, share);
+        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, true);
+        let all = plan::pool_pages(plan.context(), parallel);
+        let numbers = || {
+            join(
+                self.held.iter().zip(slots.iter().zip(&floors)).zip(&parts).map(
+                    |((h, (room, floor)), (_, keys))| {
+                        format!(
+                            "device {} has {} for expert slots and keys, of which the fewest \
+                             slots its layers need take {} and the keys {}",
+                            h.device.ordinal(),
+                            Bytes(*room),
+                            Bytes(*floor),
+                            Bytes(keys * u64::from(wanted))
+                        )
+                    },
                 ),
-                None => "the devices have no room for the indexer's keys of the model's context \
-                         next to the experts' slots; name a context with --context"
-                    .to_owned(),
-            });
-            return Err(short(self.site, error));
+                "; ",
+            )
         };
-        let plan = plan::ContextPlan::overflowing(asked, model_context, all, near, parallel);
-        let far_most = parts.iter().map(|(kv, _)| kv).sum::<u64>() * u64::from(all - near);
+        if asked.is_some() && fit < wanted {
+            let error = refuse(format!(
+                "--context {}: the devices have no room for the indexer's keys of so many tokens \
+                 next to the experts' slots ({}); name a smaller context",
+                plan.wanted,
+                numbers()
+            ));
+            return Err(short(self.site, error));
+        }
+        if let Some(least) = plan.too_short() {
+            let error = refuse(format!(
+                "the devices have room for the indexer's keys of {} tokens beside the experts' \
+                 slots, fewer than the {least} a model is served with; name a smaller context \
+                 with --context to take it all the same ({})",
+                plan.context(),
+                numbers()
+            ));
+            return Err(short(self.site, error));
+        }
+        let near = plan::NEAR_PAGES.min(all);
+        // The MTP block's K and V of a far page lie in host memory beside the model's.
+        let block = match self.asked.mtp {
+            Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
+            None => 0,
+        };
+        let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
+        let far_most = far_page * u64::from(all - near);
         tracing::info!(
             "plan: the context takes {} of the bytes for expert slots (the indexer's keys of \
-             every page and K and V of {} pages; at least {} stay for the fewest slots each layer \
-             needs){}",
+             every page{}; at least {} stay for the fewest slots each layer needs); K and V of \
+             the other {} pages in RAM as sequences grow into them, {} at most",
             join(
                 parts.iter().zip(&slots).map(|((kv, keys), room)| format!(
                     "{} of {}",
@@ -645,24 +690,22 @@ impl Planning<'_> {
                 )),
                 " and "
             ),
-            near,
-            join(floors.iter().map(|b| Bytes(*b).to_string()), " and "),
-            if plan.overflow {
-                format!(
-                    "; K and V of the other {} pages in RAM as sequences grow into them, {} at \
-                     most",
-                    all - near,
-                    Bytes(far_most)
-                )
+            if near == 1 {
+                " and K and V of page 0, which the page tables name before a sequence writes them"
+                    .to_owned()
             } else {
-                String::new()
+                format!(" and K and V of {near} pages")
             },
+            join(floors.iter().map(|b| Bytes(*b).to_string()), " and "),
+            all - near,
+            Bytes(far_most)
         );
         Ok(Context {
             tokens: plan.context(),
             pages: all,
-            near: plan.overflow.then_some(near),
+            near: (near < all).then_some(near),
             far_most,
+            far_page,
             why: plan.why(),
             spread,
         })
@@ -804,7 +847,10 @@ pub(super) fn outlook(
         drafter_bytes,
         ..Options::default()
     };
-    let total: Vec<u64> = devices.iter().map(|device| device.total).collect();
+    let total: Vec<u64> = devices
+        .iter()
+        .map(|device| memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal)))
+        .collect();
     let rows = match options.ubatch {
         Some(rows) => rows,
         None => step_rows_for(&config, &total, &base).map_err(failed)?,
@@ -827,14 +873,18 @@ pub(super) fn outlook(
         .map(|(device, (kv, keys))| device.slots + (kv + keys) * u64::from(trial_pages))
         .collect();
     let floors = slot_floors(&config, &placement);
-    let all = plan::pool_pages(options.context.unwrap_or(model_context), parallel);
-    let near = plan::near_pages(&slots, &floors, &parts, all).ok_or_else(|| {
-        LoadError::NoRoom(
+    let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
+    let fit = plan::key_pages(&slots, &floors, &parts, share);
+    let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, true);
+    let all = plan::pool_pages(context.context(), parallel);
+    if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {
+        return Err(LoadError::NoRoom(
             "the devices have no room for the indexer's keys next to the experts' slots".to_owned(),
-        )
-    })?;
+        ));
+    }
+    let near = plan::NEAR_PAGES.min(all);
     let opts = Options {
-        cells: options.context.unwrap_or(model_context).min(model_context),
+        cells: context.context().min(model_context),
         pool_pages: all,
         near_pages: (near < all).then_some(near),
         ..base

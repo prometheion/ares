@@ -155,7 +155,10 @@ card the same holds for F16Flush. So the path is measured per type, on every car
 when a model is loaded (`Kernels::measure_prefill_path`,
 `kernels/paths.rs`): a probe matrix of the type with rows of 4096 values, as many rows
 as make it larger than L2, 512 activation rows (a prompt step: four activation tiles of
-the large shape in a group), every path timed in turn, and of the paths within 5 % of
+the large shape in a group), every path timed in turn (one round to warm up, four that
+count, the fastest run of each: `kernels/timing.rs` on `ares_core::timing::fastest`, the
+one timing loop of every measurement at load on both backends and in the dense chooser),
+and of the paths within 5 % of
 the fastest the most exact kept for `prefill_path_for` (f16, then F16Flush, then
 int8). 50 to 150 ms per type, once per device and process: kernels of a device loaded
 again (Flash-Next's parts opened for the trial of the second card's role and then for

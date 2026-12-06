@@ -12,7 +12,7 @@ without a limit that was named.
 | User | Kind | When memory is short |
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the floor of the prompt cache for a model with recurrent state (one checkpoint place, and with `--cache` 16 pages); with `--cache` the buffers that checkpoints pass through on their way to the drive and back (ordinary memory) | Required | Never gives way. A limit below it is refused at load |
-| K and V of running sequences beyond VRAM (Flash-Next: the pages from the plan's `near` on, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but one checkpoint place, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
+| K and V of running sequences beyond VRAM (a mixture of experts: every page but page 0, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but one checkpoint place, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
 | RAM tier of MoE experts | Elastic, the highest | Gets all that is not required, as far as it can use it, and is the last to shrink: it gives pieces back only when the prompt cache has nothing left in RAM |
 | Staging of the experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up |
 | Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds beyond what one request can hold leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its one checkpoint place. The floor keeps the far pages one request can hold from the tier of experts (since 2026-11-25), so that a conversation's next turn finds what its last turn computed beyond VRAM; K and V of running sequences take them |
@@ -40,7 +40,8 @@ again was read again from its last checkpoint in VRAM or from its start
 prompt of 32 034 tokens came back with 17 920 from the cache, all of them
 replayed). The prompt cache's floor therefore holds the far pages that one
 request can hold (`PinnedRam::keep_context_cached`: the pages of the model's
-context beyond `near`, 1.29 GiB at most for 131 072 cells in the report), and
+context beyond `near`, 1.29 GiB at most for 131 072 cells in the report; since 2026-12-06
+every page but page 0), and
 of its checkpoints the one used last goes last (`give_up_index_checkpoint`):
 the tier of experts does not take them, a running sequence's K and V do. The
 far pages it holds beyond those are no part of the floor: the checkpoint

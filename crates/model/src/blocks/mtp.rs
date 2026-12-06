@@ -1161,8 +1161,7 @@ impl<B: Gpu> Driver<B> {
             }
             let buf: &mut [u8] = &mut self.host;
             buf[at_record as usize..at_record as usize + bytes.len()].copy_from_slice(bytes);
-            let off_tokens =
-                u32::from_le_bytes(bytes[20..24].try_into().expect("the record's header"));
+            let off_tokens = record.tokens_offset();
             let mut at = at_params;
             for chain in &chains {
                 buf[at as usize..at as usize + SampleRow::BYTES]

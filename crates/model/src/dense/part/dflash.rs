@@ -18,17 +18,17 @@ use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
 use super::{Part, Prepared, StepEnv, invalid};
+use crate::dense::Options;
+use crate::dense::Shape;
+use crate::dense::placement::Placement;
 use crate::dflash::{Drafter, DrafterSetup, PassSeq};
-use crate::qwen35::Config;
-use crate::qwen35::device::Options;
-use crate::qwen35::device::placement::Placement;
 use crate::qwen35::weights::Weights;
 
 /// Opens the drafter of `opts` on device `index` when that is the device of
 /// the draft plan; `None` on any other device or without a drafter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open<B: Gpu>(
-    c: &Config,
+    c: &Shape,
     weights: &Weights<'_>,
     placement: &Placement,
     opts: &Options,
@@ -48,7 +48,7 @@ pub(super) fn open<B: Gpu>(
         window_rows: opts.window_rows,
         head_rows: plan.head_rows,
     };
-    let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer, c.n_vocab);
+    let (n_embd, n_layer, n_vocab) = (c.n_embd, c.n_layer(), c.n_vocab);
     Ok(Some(file.open_drafter(n_embd, n_layer, n_vocab, device, ledger, setup, mask_row)?))
 }
 

@@ -477,7 +477,7 @@ vocabulary or head of its own, a norm per tap. Everything stateful is the
 drafter's: the fusion, the ring, the pass, the selector, the walk, the list.
 A model gives three things:
 
-| | the 27B (`qwen35/device/part/dflash.rs`) | Flash-Next (`qwen4exp/device/part/dflash.rs`) |
+| | the 27B (`dense/part/dflash.rs`) | Flash-Next (`qwen4exp/device/part/dflash.rs`) |
 | --- | --- | --- |
 | tap | the residual `x` before each target block; under a tensor split every device holds it after the merge, the drafter's device reads its own | the mean of the four hyper-connection streams before each target layer: the residual after the read of the layer's first mixer (the read applies the write before it), `hc` streams of `n` values per row |
 | embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |

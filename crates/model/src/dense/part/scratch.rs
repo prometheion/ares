@@ -1,0 +1,379 @@
+//! The memory of a step on a device: the buffers of the scratch, laid out for
+//! the widest block of the part ([`Survey`], [`Scratch`]), the records of a
+//! step's groups, and the room for its attention plans ([`plan_bytes`],
+//! [`stage_plan`]).
+
+use ares_cuda::MAX_BATCH;
+use ares_gpu::{CacheGeometry, Gpu, PrefillPath};
+use ares_gpu::{Kernels as _, Plan as _};
+use ares_runtime::Split;
+
+use super::super::load::{DeviceWeights, MixerW};
+use super::super::placement::Placement;
+use super::{AttentionAt, Options, RecurrentAt, geometry, mtp, partial_state_bytes};
+use crate::blocks::recurrent::{self};
+use crate::blocks::slots::SlotLayout;
+use crate::dense::Shape;
+
+/// The line of the devices' caches buffers of activations start on (CUDA's
+/// `Kernels::ACTIVATION_LINE`, which holds on the other backends' devices too).
+pub(super) const ACTIVATION_LINE: u64 = ares_cuda::Kernels::ACTIVATION_LINE;
+
+/// Hands out the buffers of a scratch, one behind the other, each from the
+/// start of a line of the devices' caches ([`ACTIVATION_LINE`]).
+///
+/// The f16 activations have to start there: a step of the tile kernels reads
+/// one line of each of their rows from a start on a line and two from a start
+/// between two, which made a prompt on the second device of a tensor split
+/// 1 % slower when 64 bytes came to lie in front of its buffers. So where a
+/// buffer starts does not depend on the sizes of the ones in front of it.
+#[derive(Debug, Default)]
+pub(super) struct Carve {
+    pub(super) len: u64,
+}
+
+impl Carve {
+    /// The offset of the next buffer, of `bytes` bytes (at least 16).
+    pub(super) fn take(&mut self, bytes: u64) -> u64 {
+        let at = self.len;
+        self.len = (at + bytes.max(16)).next_multiple_of(ACTIVATION_LINE);
+        at
+    }
+}
+
+/// Offsets of the step scratch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Scratch {
+    /// The rows of the embedding table that the host staged for the step.
+    pub(super) stage: u64,
+    pub(super) x: u64,
+    pub(super) xn: u64,
+    pub(super) p: u64,
+    pub(super) w1: u64,
+    pub(super) w2: u64,
+    /// The gate and the up projection of the feed-forward part, which lie
+    /// where the mixers' `w1` to `o` do: the two never are in use at once.
+    pub(super) gate: u64,
+    pub(super) up: u64,
+    pub(super) alpha: u64,
+    pub(super) beta: u64,
+    pub(super) q: u64,
+    pub(super) kv: u64,
+    pub(super) o: u64,
+    pub(super) k: u64,
+    pub(super) v: u64,
+    pub(super) rope: u64,
+    pub(super) act_q: u64,
+    pub(super) act_h: u64,
+    pub(super) picked: u64,
+    pub(super) logits: u64,
+    pub(super) logit_parts: u64,
+    pub(super) attn_state: u64,
+    pub(super) attn_state_bytes: u64,
+    pub(super) status: u64,
+    pub(super) len: u64,
+}
+
+/// What the blocks of a part ask of the step's buffers and of the pools, read
+/// off its weights: the widest row of each kind of buffer, where each block
+/// keeps its recurrent state or its K and V, and the bytes of the pools and of
+/// the attention's partial states.
+pub(super) struct Survey {
+    /// The widest convolution, value and key rows and the most value heads of
+    /// a recurrent block, the widest query and K/V rows of an attention block,
+    /// and the widest feed-forward row.
+    pub(super) cd: u64,
+    pub(super) vd: u64,
+    pub(super) kd: u64,
+    pub(super) nv: u64,
+    pub(super) hq: u64,
+    pub(super) hkv: u64,
+    pub(super) f: u64,
+    pub(super) recurrent_at: Vec<Option<RecurrentAt>>,
+    pub(super) attention_at: Vec<Option<AttentionAt>>,
+    pub(super) slot: SlotLayout,
+    pub(super) rec_layout: recurrent::Layout,
+    pub(super) pool: u64,
+    pub(super) state_slots: u64,
+}
+
+impl Survey {
+    /// The survey of the blocks of `w`, with pools of `pages` pages and
+    /// `exact_slots` exact entries for `max_slots` sequences.
+    pub(super) fn of<B: Gpu>(
+        c: &Shape,
+        w: &DeviceWeights<B>,
+        opts: &Options,
+        pages: u32,
+        exact_slots: u32,
+        max_slots: u32,
+        plan_config: B::PlanConfig,
+    ) -> Self {
+        let mut v = Self {
+            cd: 0,
+            vd: 0,
+            kd: 0,
+            nv: 0,
+            hq: 0,
+            hkv: 0,
+            f: 0,
+            recurrent_at: Vec::new(),
+            attention_at: Vec::new(),
+            slot: SlotLayout::new(),
+            rec_layout: recurrent::Layout::new(opts.state, opts.window_rows),
+            pool: 0,
+            state_slots: 0,
+        };
+        let mut exact_at = 0u64;
+        for block in &w.blocks {
+            let (mut r_at, mut a_at) = (None, None);
+            match &block.mixer {
+                MixerW::Recurrent(r) => {
+                    let s = r.shape;
+                    v.cd = v.cd.max(u64::from(s.conv_dim()));
+                    v.vd = v.vd.max(u64::from(s.value_dim()));
+                    v.kd = v.kd.max(u64::from(s.key_dim()));
+                    v.nv = v.nv.max(u64::from(s.n_v_heads));
+                    r_at = Some(v.rec_layout.layer(s, &mut v.slot));
+                }
+                MixerW::Attention(a) => {
+                    let geo = geometry(c, opts.kv, a.n_kv);
+                    v.hq = v.hq.max(u64::from(a.n_head) * u64::from(geo.head_dim));
+                    v.hkv = v.hkv.max(u64::from(a.n_kv) * u64::from(geo.head_dim));
+                    a_at = Some(AttentionAt { geo, pool: v.pool, exact: exact_at });
+                    v.pool += u64::from(pages) * geo.converted_entry_bytes();
+                    exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
+                    let partial = partial_state_bytes(plan_config, &geo, opts, max_slots);
+                    v.state_slots = v.state_slots.max(partial);
+                }
+                MixerW::Empty => {}
+            }
+            if let Some(ffn) = &block.ffn {
+                v.f = v.f.max(u64::from(ffn.gate.n_out));
+            }
+            v.recurrent_at.push(r_at);
+            v.attention_at.push(a_at);
+        }
+        v
+    }
+}
+
+impl Scratch {
+    /// The scratch of a step of `opts.max_rows` rows for blocks as `survey`
+    /// found them (with the MTP block's needs in it), the rows the host staged
+    /// in front when the part stages them (`stage`, their bytes), and room for
+    /// the MTP block's activations (`mtp`).
+    pub(super) fn lay_out<B: Gpu>(
+        c: &Shape,
+        opts: &Options,
+        survey: &Survey,
+        w: &DeviceWeights<B>,
+        stage: Option<u64>,
+        mtp: Option<&mtp::MtpSizes>,
+    ) -> Self {
+        let Survey { cd, vd, kd, nv, hq, hkv, f, state_slots, .. } = *survey;
+        let (d, rows) = (c.n_embd as u64, u64::from(opts.max_rows));
+        let mut s = Scratch::default();
+        let mut carve = Carve::default();
+        let mut take = |bytes: u64| carve.take(bytes);
+        let rope_pairs = (c.attention.rope.dim / 2) as u64;
+        // The rows of the embedding table the host staged (`blocks/rows.rs`).
+        // A part that stages none has no such buffer: nothing in front of the
+        // others.
+        s.stage = stage.map_or(0, &mut take);
+        s.x = take(rows * d * 4);
+        s.xn = take(rows * d * 4);
+        s.p = take(rows * d * 4);
+        // The buffers of a mixer (the projections, the queries and keys, the
+        // output) and the two of the feed-forward part (gate and up) are in use
+        // in turn, so they share one region: the larger of the two sets. A head
+        // in parts also computes in it, after the last block.
+        let logit_rows = u64::from(opts.logit_rows);
+        let head_rows = w.head.as_ref().map_or(0, |h| u64::from(h.n_out));
+        let in_parts = w.head.as_ref().is_some_and(|h| h.parts.len() > 1);
+        let widths = [cd.max(2 * hq), vd.max(hkv), kd.max(hq), (kd + vd).max(hq), vd.max(hq)];
+        let place = |width: u64| (rows * width * 4).next_multiple_of(64);
+        let mixer: u64 = widths.iter().map(|w| place(*w)).sum();
+        let region = take(mixer.max(2 * place(f)).max(if in_parts {
+            logit_rows * head_rows * 4
+        } else {
+            0
+        }));
+        s.w1 = region;
+        s.w2 = s.w1 + place(widths[0]);
+        s.q = s.w2 + place(widths[1]);
+        s.kv = s.q + place(widths[2]);
+        s.o = s.kv + place(widths[3]);
+        s.gate = region;
+        s.up = region + place(f);
+        s.logit_parts = region;
+        s.alpha = take(rows * nv * 4);
+        s.beta = take(rows * nv * 4);
+        s.k = take(rows * hkv * 4);
+        s.v = take(rows * hkv * 4);
+        s.rope = take(rows * rope_pairs * 8);
+        let widest = d.max(vd).max(hq).max(f);
+        // The decode kernels in several launches (`Part::in_batches`) read the rows in batches
+        // of `MAX_BATCH`, each batch with its scales behind it: room for the last, partial one
+        // as for a whole batch, and for the padding between the batches.
+        s.act_q = take(
+            B::Kernels::quantized_activation_bytes(
+                widest as u32,
+                opts.max_rows.next_multiple_of(MAX_BATCH),
+            )
+            .max(B::Kernels::quantized_activation_bytes(
+                d as u32,
+                opts.logit_rows.next_multiple_of(MAX_BATCH),
+            ))
+            .max(mtp.map_or(0, |sizes| sizes.act_q))
+                + 256,
+        );
+        s.act_h = take(
+            B::Kernels::prefill_activation_bytes(
+                PrefillPath::F16,
+                widest as u32,
+                opts.max_rows.max(opts.logit_rows),
+            )
+            .max(mtp.map_or(0, |sizes| sizes.act_h)),
+        );
+        s.picked = take(logit_rows * d * 4);
+        s.logits = take(logit_rows * head_rows * 4);
+        s.attn_state = take(state_slots);
+        s.attn_state_bytes = state_slots;
+        s.status = take(16);
+        s.len = carve.len;
+        s
+    }
+}
+
+/// The bytes of the records of the groups of a step: per group a header, its
+/// segments, and a token and four positions per row.
+pub(super) fn group_bytes(placement: &Placement, opts: &Options, max_slots: u32) -> u64 {
+    if placement.split != Split::Single && opts.pipeline_rows > 0 {
+        let groups = u64::from(opts.max_rows.div_ceil(opts.pipeline_rows));
+        let rows = u64::from(opts.max_rows);
+        (groups * (96 + 32 * u64::from(max_slots)) + 24 * rows).next_multiple_of(64)
+    } else {
+        64
+    }
+}
+
+/// Room for the attention plans of a step: one per group of rows and number
+/// of KV heads a block of the part has (`attention_at`), each as large as a plan
+/// of a step can be (`PlanConfig::plan_bytes_bound`, with the rows alone and the
+/// sequences of the partial states' bound), on a line of its own. A step puts
+/// its plans there ([`stage_plan`]) and never allocates or waits for the device
+/// for one: an allocation or a blocking copy inside a step can wait for a kernel
+/// that waits for the other device's thread, the libcuda deadlock of
+/// `ares_cuda::gate`.
+pub(super) fn plan_bytes<C: ares_gpu::PlanConfig>(
+    attention_at: &[Option<AttentionAt>],
+    placement: &Placement,
+    opts: &Options,
+    config: C,
+    slots: u32,
+) -> u64 {
+    let mut geos: Vec<CacheGeometry> = attention_at.iter().flatten().map(|a| a.geo).collect();
+    geos.sort_unstable_by_key(|geo| geo.kv_heads);
+    geos.dedup_by_key(|geo| geo.kv_heads);
+    let groups = match (placement.split, opts.pipeline_rows) {
+        (Split::Single, _) | (_, 0) => 1,
+        (_, per) => u64::from(opts.max_rows.div_ceil(per)),
+    };
+    let alone = opts.window_rows.max(slots);
+    let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
+    let plan = |geo: &CacheGeometry| {
+        config
+            .plan_bytes_bound(geo.kv_heads, geo.q_per_kv, opts.max_rows, alone, slots, mean)
+            .next_multiple_of(PLAN_LINE)
+    };
+    (groups * geos.iter().map(plan).sum::<u64>()).max(PLAN_LINE)
+}
+
+/// Where each plan of a step starts in the room for plans ([`plan_bytes`]).
+pub(super) const PLAN_LINE: u64 = 64;
+
+/// Writes `plan` into `room` (page-locked memory that one copy of the step
+/// sends to the device) after the `used` bytes the step's plans took before,
+/// and returns where it starts, a multiple of [`PLAN_LINE`]; `used` then covers
+/// it. `None` when the plan does not fit: the room holds every plan a step of
+/// the part can make, and a step neither allocates nor waits for the device
+/// for one that is larger (`Plan::upload` would do both).
+pub(super) fn stage_plan<B: Gpu>(room: &mut [u8], used: &mut usize, plan: &B::Plan) -> Option<u64> {
+    let at = used.next_multiple_of(PLAN_LINE as usize);
+    let bytes = plan.bytes() as usize;
+    plan.write(room.get_mut(at..at.checked_add(bytes)?)?);
+    *used = at + bytes;
+    Some(at as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_gpu::{CacheFormat, Cuda, ENTRY_CELLS};
+
+    use super::*;
+
+    /// A step's plans go into the room for plans one after the other, each on a line; one
+    /// larger than what is left is refused and leaves the room as it was, so a step never
+    /// takes the path that allocates and waits for the device (`Plan::upload`, the libcuda
+    /// deadlock of `ares_cuda::gate`).
+    #[test]
+    fn a_plan_larger_than_the_room_is_refused_not_uploaded() {
+        let geo = CacheGeometry {
+            k: CacheFormat::Q8,
+            v: CacheFormat::Q8,
+            head_dim: 256,
+            kv_heads: 4,
+            kv_total: 4,
+            first_kv_head: 0,
+            q_per_kv: 6,
+        };
+        let config = ares_cuda::PlanConfig::for_multiprocessors(46);
+        let plan = |rows: u32, pos0: u32| {
+            let entries: Vec<u32> = (0..(pos0 + rows).div_ceil(ENTRY_CELLS)).collect();
+            let mut planner = ares_cuda::Planner::new(geo, config, rows);
+            planner.dense(0, &entries, 0, rows, pos0);
+            planner.finish()
+        };
+        let (small, large) = (plan(8, 300), plan(256, 20_000));
+        let small_bytes = small.layout().bytes as usize;
+        assert!(large.layout().bytes as usize > 2 * small_bytes);
+        let mut room = vec![0u8; 2 * small_bytes.next_multiple_of(PLAN_LINE as usize)];
+        let mut used = 0;
+        assert_eq!(stage_plan::<Cuda>(&mut room, &mut used, &small), Some(0));
+        assert_eq!(used, small_bytes);
+        let before = room.clone();
+        assert_eq!(
+            stage_plan::<Cuda>(&mut room, &mut used, &large),
+            None,
+            "the large plan is refused"
+        );
+        assert_eq!((used, &room), (small_bytes, &before), "a refused plan leaves the room");
+        let at =
+            stage_plan::<Cuda>(&mut room, &mut used, &small).expect("a second small plan fits");
+        assert_eq!(at, small_bytes.next_multiple_of(PLAN_LINE as usize) as u64);
+        let mut written = vec![0u8; small_bytes];
+        small.write(&mut written);
+        assert_eq!(&room[at as usize..at as usize + small_bytes], &written[..]);
+    }
+
+    /// Every buffer of a scratch starts on a line, whatever the sizes of the
+    /// buffers in front of it, and none reaches into the next.
+    #[test]
+    fn the_buffers_of_a_scratch_start_on_a_line() {
+        let line = ACTIVATION_LINE;
+        let sizes = [0, 1, 16, 63, 64, 65, 127, 128, 192, 2200, 17600, 1_126_400, 10_485_760];
+        for first in sizes {
+            let mut carve = Carve::default();
+            let mut end = 0;
+            for bytes in std::iter::once(first).chain(sizes) {
+                let at = carve.take(bytes);
+                assert_eq!(at % line, 0, "{bytes} bytes behind {first} start at {at}");
+                assert!(at >= end, "{bytes} bytes at {at} lie in the buffer that ends at {end}");
+                end = at + bytes.max(16);
+            }
+            assert!(carve.len >= end);
+            assert_eq!(carve.len % line, 0);
+        }
+    }
+}
