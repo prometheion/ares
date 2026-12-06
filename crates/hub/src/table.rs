@@ -32,8 +32,12 @@ pub struct Named {
     /// The official MTP block, for the files that carry none.
     pub mtp: Single,
     /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
-    /// `ares setup` writes `drafters = mtp`): not for Qwen4 35B-A3B, whose block was measured
-    /// slower than none on one 12 GiB card (`docs/dev/experiments/qwen4-35b.md`).
+    /// `ares setup` writes no `drafters` key; else `drafters = none`). Where a mixture's block
+    /// drafts by default, its first load with a setup measures whether it pays there
+    /// (`ares-server`'s drafters). Not for Qwen4 35B-A3B: its block was measured slower than none
+    /// on one 12 GiB card, and with its experts in the tiers (2026-12-06) it was faster on two
+    /// cards only in decode, while a step of the mixture is bound by the host
+    /// (`docs/dev/experiments/qwen4-35b.md`).
     pub mtp_by_default: bool,
     /// The official DFlash drafter, where there is one.
     pub dflash: Option<Single>,

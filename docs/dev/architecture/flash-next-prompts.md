@@ -248,7 +248,7 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   token run after run on a prompt without such a tie.
 
 The estimate (`batch_rows`) counts what the drafters take of the bytes for slots on the
-device with the head (the MTP block's experts stay resident there) since 2026-11-22: without
+device with the head (until 2026-12-06 the MTP block's experts were resident there) since 2026-11-22: without
 it, on the 16 GB card with the MTP block, the parts were opened for 8192 rows (their buffers
 for good 160 MiB larger, 48 slots fewer) and the store then lent 4096 all the same.
 

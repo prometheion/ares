@@ -49,7 +49,7 @@ fn every_entry_is_a_pinned_file() {
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
-    // Qwen4 35B-A3B's block was measured slower than none on one 12 GiB card.
+    // Qwen4 35B-A3B's block is not surely faster than none on any setup measured yet.
     let by_default = |name| table::named(name).unwrap().mtp_by_default;
     assert!(by_default("qwen3.8-27b") && by_default("qwen3.8-flash-next"));
     assert!(!by_default("qwen4-35b-a3b"));

@@ -73,7 +73,11 @@ does and never alone (see [Speculation](speculation.md)).
   device and written into the next link's record, whose embedding the device
   gathers from the rows of the embedding table it keeps (the head view's
   tokens: the whole table without a draft vocabulary, 337 MiB; the vocabulary's
-  rows with one); the newest tokens' rows come staged from the mapped file. The
+  rows with one); the newest tokens' rows come staged from the mapped file.
+  Since 2026-12-06 the kept rows lie in page-locked RAM mapped for the device
+  (`PinnedBuffer::mapped`), which a link reads one row of over the bus, and the
+  model counts them in what it needs of `--ram`: on one card they took 272.8 MiB
+  of the 35B's VRAM (Flash-Next 497 MiB without a draft vocabulary). The
   part of the block sends its steps' records and plans from a ring of buffers,
   so the host enqueues a chain whole and reads the drafts once, when the step
   that only drafts has ended (until 2026-11-17 the host waited for every link's
@@ -83,26 +87,40 @@ does and never alone (see [Speculation](speculation.md)).
   is the model's ordinary step of up to eight rows with the drafts as tokens;
   the block does not write again the newest cells its chains wrote. The step
   that only drafts is no step of the expert store (its routing is the block's,
-  whose experts are resident, so the store reads none of its route records),
+  which leaves out what VRAM does not hold, so the store reads none of its route
+  records; it hears the picks as counts when the step has ended, see below),
   and when it has ended the host asks for the rows of the n-gram table that the
   round's rows will need (the newest token and the drafts made), so that they
   are read while the conductor decides. The rows
   that are rejected leave no trace in the recurrent layers, the n-gram
   history and the indexer's keys (`Part::enqueue_commit`, which existed), and
   their keys and values are overwritten.
-- *Its experts are resident in VRAM*, as layer 0 of the expert store in front of
-  the model's layers, read from the block's file when the store is built: all
-  512 of them, in a pool of their own outside the tiers (`LayerSpec::resident`),
-  675 MiB on the card with the head that the tiers do not get (2.49 GiB with the Q8_0
-  experts of the model's own `shared-Q8_0` file). The placement counts them, with the
-  rest of the drafters' bytes, on the device that takes the head (`Options::drafter_bytes`,
-  since 2026-11-30), where it used to give the head's card a range as if the block took
-  nothing (with the Q8_0 block on the RTX 4070, 25 % of its layers' experts in VRAM against
-  50 % on the RTX 3060). The block's layer never misses, so transit (the slots a wide step's
-  misses pass through) is sized by the other layers' slots, not by the block's larger
-  experts (since 2026-11-30; before, Unsloth's Q8_0 block made every transit slot on its card
-  5 MiB instead of 1.4, about 0.5 GiB more). The drafters' bytes count the rows of the
-  embedding table the block keeps (497 MiB without a draft vocabulary), and a split by layers
+- *Its experts are a drafter's layer of the tiers* (since 2026-12-06, #192), layer 0 of
+  the expert store in front of the model's layers (`LayerSpec::drafter`). It gets its
+  slots as any layer does (one in every round of a slot per layer; a pool of its own
+  where its experts are of another size), and they hold what the chains use: a link
+  routes with the router's pruning, rule skip, from the bytes of the layer's slot table
+  at the start of every link (`ares_expert_present`, `PartPrune::drafter`), so a pick
+  without a slot in VRAM is left out and the others' weights are renormalised, and the
+  chain never waits; the device counts every pick of the router (`ares_expert_count_picks`),
+  and when the step that only drafts has ended the host hands the counts to the store
+  (`ExpertStore::drafter_picked`): heat of the layer, by which promotions bring its
+  experts from RAM into VRAM between steps, and reads into RAM, as guesses, of the picks no
+  tier holds. While a step that only drafts runs nothing of the layer is evicted and the
+  VRAM tier gives up no piece of memory (`ExpertStore::drafting`, `shrink_vram`): the links
+  read the slots their table names. Before, all of
+  its experts were resident in a pool of their own outside the tiers (675 MiB of
+  Flash-Next's Q2_0 block, 2.49 GiB with the Q8_0 experts of the model's own `shared-Q8_0`
+  file, 432 MiB of the 35B's on one card), and on one RTX 4070 the 35B decoded 7 % and read
+  prompts 17 % slower with its block than without (#192). Until 2026-11-16 the block had
+  the slots of a layer once before, but a link that missed waited for the store (5.4 to
+  8.1 ms a link); it leaves the expert out now. The placement counts the block's other
+  tensors with the rest of the drafters' bytes on the device that takes the head
+  (`Options::drafter_bytes`, since 2026-11-30), where it used to give the head's card a
+  range as if the block took nothing. The block's layer never misses, so transit (the
+  slots a wide step's misses pass through) is sized by the other layers' slots, not by the
+  block's larger experts (since 2026-11-30; before, Unsloth's Q8_0 block made every
+  transit slot on its card 5 MiB instead of 1.4, about 0.5 GiB more). A split by layers
   counts the inbox of the residual on every device after the first (two parcels of a step's
   rows, 640 MiB with steps of 8192 rows), both since 2026-11-30; before, the head's card ran
   its layers with 1.6 GiB fewer slots than the split balanced for (with the Q8_0 block: 31 %
@@ -311,8 +329,8 @@ no tier and gives K and V all of it. The plan says which bound held
 (`plan::Bound`, the `context:` line of the log). A named context whose K and V
 take more than that share loads with a warning that says what is left for the
 tier and the prompt cache (`plan::KvRam::verdict`); one whose K and V the free
-RAM cannot hold beside the tier's floor (its staging slots and two slots of every layer, which
-it never gives up) is refused (they are required memory, and a request that reached them would
+RAM cannot hold beside the tier's floor (its staging slots and two slots of every layer, the MTP
+block's too, which it never gives up) is refused (they are required memory, and a request that reached them would
 end with a 507). The numbers above were measured before the plan took the store's want (it
 took the experts without a VRAM slot, 2.5 GiB less on the 35B at `--ram 15G`); with it the
 default context at `--ram 8G` and `4G` stays half of the free RAM, as the tier wants more. The
@@ -633,8 +651,8 @@ What its files differ in, read since 2026-12-04:
   unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it
   only when asked (`--drafters mtp`), as a file and as a model by name
   (`Named::mtp_by_default` false, and `ares setup` writes `drafters = none`): on one 12 GiB
-  card the block's experts take slots from the model's, and the decode was slower with it
-  ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
+  card the decode was slower with it, and with its experts in the tiers it was faster on two
+  cards in decode only ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on
   Flash-Next, never in VRAM and never whole in RAM: a token's rows come from the drive

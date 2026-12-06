@@ -625,6 +625,8 @@ pub struct ExpertKernels {
     pick_pruned: Function,
     predict_logits: Function,
     predict_pick: Function,
+    present: Function,
+    count_picks: Function,
     /// Per type of [`TYPES`]: the gate and up kernel and the down kernel, for steps of up
     /// to 1, 2, 4 and 8 rows ([`EXPERT_ROWS`]): a kernel issues the loads and products of
     /// all its rows for every expert, whether a row picked it or not.
@@ -692,6 +694,8 @@ impl ExpertKernels {
             pick_pruned: module.function("ares_expert_pick_pruned")?,
             predict_logits: module.function("ares_expert_predict_logits")?,
             predict_pick: module.function("ares_expert_predict_pick")?,
+            present: module.function("ares_expert_present")?,
+            count_picks: module.function("ares_expert_count_picks")?,
             typed,
             down_fields,
             gate_up_w4,
@@ -1052,6 +1056,56 @@ impl ExpertKernels {
             .u32(token);
         // SAFETY: the argument list matches ares_expert_predict_pick.
         unsafe { self.predict_pick.launch(stream, [n, 1, 1], [threads, 1, 1], 0, args) }
+    }
+
+    /// Writes a byte per expert of a layer into `present`: 1 where `slot_table` names a slot,
+    /// 0 where it has none. A drafter's layer routes with it as the pruning's bytes
+    /// ([`ExpertKernels::route_pruned`] with [`PruneRule::Skip`]): its steps run on the device
+    /// alone and leave out what VRAM does not hold (`kernels/expert_drafter.cuh`).
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `slot_table` the layer's
+    /// `n_experts` entries (4-byte aligned), `present` `n_experts` bytes.
+    pub unsafe fn present(
+        &self,
+        stream: &Stream,
+        slot_table: DevicePtr,
+        present: DevicePtr,
+        n_experts: u32,
+    ) -> Result<()> {
+        check_align("slot table", slot_table, 4)?;
+        let args = Args::new().ptr(slot_table).ptr(present).u32(n_experts);
+        let blocks = n_experts.div_ceil(256).max(1);
+        // SAFETY: the argument list matches ares_expert_present; the ranges are the caller's.
+        unsafe { self.present.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Adds the router's picks of the record at `record` (for `n_rows` rows) to `counts`, a
+    /// u32 per expert: whether pruning left them out or not, as the router made them. The host
+    /// learns a drafter layer's picks from these after the step.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `record` a route record of
+    /// `n_rows` rows of `shape` (4-byte aligned) that the router has written before on the
+    /// stream, `counts` `shape.n_experts` u32 (4-byte aligned).
+    pub unsafe fn count_picks(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        record: DevicePtr,
+        counts: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        shape.check()?;
+        check_rows(n_rows)?;
+        check_align("route record", record, 4)?;
+        check_align("pick counts", counts, 4)?;
+        let cap = shape.top_k * n_rows;
+        let args = Args::new().ptr(record).u32(cap).u32(shape.n_experts).ptr(counts);
+        // SAFETY: the argument list matches ares_expert_count_picks.
+        unsafe { self.count_picks.launch(stream, [cap.div_ceil(64), 1, 1], [64, 1, 1], 0, args) }
     }
 
     /// The router's logits for any number of rows, from activations in the layout of

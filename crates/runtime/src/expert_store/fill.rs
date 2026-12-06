@@ -172,7 +172,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// where the store keeps them free between steps: none in a layer that
     /// holds all its experts.
     fn kept_free(&self, layer: usize) -> usize {
-        match self.serve() == Serve::Stream && !self.layers[layer].resident {
+        match self.serve() == Serve::Stream && !self.layers[layer].drafter {
             true => self.config.vram_reserve,
             false => 0,
         }
@@ -327,7 +327,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     ///
     /// A read that cannot be submitted or a copy that cannot be enqueued.
     pub fn advance_fill(&mut self, fill: &mut TierFill, pace: FillPace) -> Result<(), StoreError> {
-        if self.in_step {
+        if self.in_step || self.drafting {
             return Ok(());
         }
         self.poll()?;

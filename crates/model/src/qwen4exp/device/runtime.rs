@@ -837,7 +837,12 @@ impl Model for Qwen4Exp {
     }
 
     fn pinned_ram(&self) -> u64 {
-        self.pinned + self.text.pinned_ram()
+        // The MTP block reads the embedding row of a drafted token from page-locked RAM.
+        let kept = match self.mtp {
+            Some(_) => u64::from(self.view.rows) * self.rows.shape().row_bytes(),
+            None => 0,
+        };
+        self.pinned + self.text.pinned_ram() + kept
     }
 
     fn expert_stats(&self) -> Option<ExpertStats> {

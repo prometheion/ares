@@ -365,12 +365,7 @@ impl Asked {
             Some(path) => Some(read_vocabulary(path)?),
             None => None,
         };
-        let drafter_bytes = drafter_bytes(
-            gguf,
-            mtp.as_ref().map(|(_, file)| file),
-            dflash.as_deref(),
-            vocabulary.as_ref().map(|list| list.len() as u32),
-        );
+        let drafter_bytes = drafter_bytes(mtp.as_ref().map(|(_, file)| file), dflash.as_deref());
         let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
         if parallel > MAX_ROWS {
             return Err(refuse(format!(
@@ -1009,10 +1004,11 @@ pub(super) fn outlook(
     })
 }
 
-/// What the MTP block keeps on the device with the head besides its own tensors: the rows of the
-/// model's embedding table, its pools and its buffers.
+/// What the MTP block keeps on the device with the head besides its dense tensors: its pools
+/// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
+/// page-locked RAM).
 pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
-    drafter_bytes(gguf, Some(gguf), None, None) - MtpWeights::file_bytes(gguf)
+    drafter_bytes(Some(gguf), None) - MtpWeights::dense_file_bytes(gguf)
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is

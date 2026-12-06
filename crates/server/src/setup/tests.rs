@@ -6,7 +6,6 @@ use ares_hub::table;
 
 use super::*;
 use crate::load::DeviceFacts;
-use crate::plan::Drafter;
 use crate::recommend::DriveFacts;
 
 /// A scripted terminal: the lines to type, and all that was written.
@@ -182,13 +181,15 @@ fn enter_alone_fetches_the_recommended_quant_loads_it_once_and_writes_a_preset()
     let recommended = load.quant.clone().unwrap();
     assert!(recommended.starts_with("UD-"), "{recommended}");
     assert_eq!(load.models_dir.as_deref(), Some(steps.dir().as_path()));
-    assert_eq!(load.drafters, Some(vec![Drafter::Mtp]));
+    // The 27B drafts with its block by default: the preset leaves the drafters to the load.
+    assert_eq!(load.drafters, None);
     assert_eq!(steps.fetched.len(), 1);
     assert_eq!(steps.fetched[0].load.quant.as_deref(), Some(recommended.as_str()));
     assert_eq!(steps.loaded[0].load, steps.fetched[0].load);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# written by ares setup, ares "), "{text}");
     assert!(text.contains(", 2026-12-02\n[*]\n"), "{text}");
+    assert!(!text.contains("drafters"), "{text}");
 }
 
 #[test]
@@ -220,6 +221,11 @@ fn numbers_choose_and_a_wrong_answer_is_asked_again() {
     let presets = read(&path);
     assert_eq!(presets.models[0].options.load.quant.as_deref(), Some(views[first].quant));
     assert_eq!(presets.models[0].id, "qwen3.8-flash-next");
+    // Flash-Next drafts with its block by default: no `drafters` key, so that its first load
+    // weighs the block for the setup as a load by name does.
+    assert_eq!(presets.models[0].options.load.drafters, None);
+    assert_eq!(steps.loaded[0].load.drafters, None);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("drafters"));
 }
 
 /// Qwen4 35B-A3B drafts with no block by default (`Named::mtp_by_default`): its preset and its

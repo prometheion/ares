@@ -38,16 +38,21 @@ pages) and comes with the runtime.
   and shows the new one when its data has arrived. On a synthetic workload whose topic changes every 500
   tokens, re-election serves 79 % of the picks from a tier of a quarter of the
   experts where a tier filled once serves 29 %.
-- **The experts of a drafter stay resident.** A layer of the expert store can
-  be resident (`LayerSpec::resident`): every one of its experts has a VRAM
-  slot in a pool of its own for as long as the store lives, outside the
-  tiers. Its bytes come out of the device's budget before the tiers get
-  theirs (a budget that does not hold them is refused with what they need),
-  a few RAM slots pass its experts through from the file when the store is
-  filled, and nothing evicts them or moves its slots. A model's MTP block
-  is such a layer: its router runs in every link of every chain, and a link
-  that waits for an expert costs what a token costs. Flash-Next's block has
-  512 experts in Q2_0, 675 MiB on the device with the output head.
+- **The experts of a drafter are in the tiers, and never waited for.** A
+  layer of the expert store can be a drafter's (`LayerSpec::drafter`, since
+  2026-12-06): its slots are planned as any layer's, but its steps run on the
+  device alone, a chain of links that the host neither waits for nor reads
+  before the step ends. A link leaves out a pick that has no slot in VRAM (the
+  router's pruning, rule skip, from the layer's slot table), so the layer
+  never misses: it takes no transit, reads nothing ahead, lends no VRAM and
+  keeps no free slot. The store learns its picks as counts after a step that
+  only drafted (`ExpertStore::drafter_picked`): heat, by which promotions
+  bring its experts into VRAM, and reads into RAM of what no tier holds; and
+  while such a step runs nothing of the layer is evicted
+  (`ExpertStore::drafting`). A model's MTP block is such a layer. Until
+  2026-12-06 its experts were resident, all of them in a pool of their own
+  outside the tiers (Flash-Next's 512 in Q2_0, 675 MiB on the device with the
+  output head).
 - **A row that verifies a draft waits for the file only while it is worth
   it.** The model tells the store the windows of a step that verify drafts
   and what each row of the step is worth (`ExpertStore::set_windows`, from
