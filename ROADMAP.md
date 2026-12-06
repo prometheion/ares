@@ -38,6 +38,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #198 a second turn that replays the history;
   - #194 prompts on a card that cannot lend VRAM.
 - **Speed:** #193 the stream mixers' bandwidth, #196 two cards slower than one on long prompts.
+- **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208) and a small draft model (#23), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
 - **Choice and prompts:**
   - #187 a quant cap for mixtures;
   - #28 expert pruning's table of similar experts;
