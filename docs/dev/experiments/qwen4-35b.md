@@ -200,6 +200,12 @@ is an answer about a train's duration with the preset's sampling.
 | speed35's, `context = 524288` | none | 43.7 s | 1099 | 49.6 / 67.2 | 62.5 | 11 667 / 11 653 | 8.3-9.1 |
 
 On both cards the MTP block drafted faster in every pair (prose +1 to +88 %, thinking +41 to
-+173 %), so the preset drafts; on the RTX 4070 alone it did not pay (above). Decode on two cards
-here (45-73 tokens/s without drafts) is below the 75-78 of the table above (`--ram 8G`, the
-model's own context, load 2-7): not settled at these loads. The stop took 1.1-1.2 s, once 15.3 s.
++173 %); on the RTX 4070 alone it did not pay (above). The proposed preset still says `drafters =
+none`: these are single pairs at load 5.9-8.4, and on two cards the drafts test parted from the
+plain reply 0.304 nats below (above) while how far plain parts from plain is not measured. Decode on
+two cards here (45-73 tokens/s without drafts) is below the 75-78 of the table above (`--ram 8G`,
+the model's own context, load 2-7): not settled at these loads. The stop took 1.1-1.2 s, once 15.3
+s. The engine stays within `ram = 16G` at any context: K and V beyond VRAM (2.43 GiB at most for
+262144 tokens) are booked inside it, above the tier of experts, which gives memory up; the
+process's own memory comes on top. A full context with `parallel = 4` under the preset is not
+measured; the processes here held 7.9-10.4 GiB with prompts of 9.6k tokens.
