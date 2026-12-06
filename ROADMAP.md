@@ -127,7 +127,6 @@ When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qw
 
 - #20 image tower levers.
 - #23 a draft model as a drafter.
-- #39 remote image URLs.
 - #45 LoRA and adapters per task.
 - #46 audio, video and Gemma 4.
 - #85 batch-invariant answers.
