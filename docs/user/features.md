@@ -27,6 +27,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | --- | --- |
 | Speculative decoding | model drafts and the n-gram drafter; a step verifies as many drafts as pay, by their probability and the measured price of a step |
 | Drafters by kind | `--drafters mtp` or `dflash`: fetched from the official source where the model file carries none, written in 4 and 2 bits, the one that drafts as well in the fewest bits kept ([models.md](models.md#drafters)) |
+| DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one (safetensors and `config.json`, such as RadixArk's for Qwen4 35B-A3B) as a `dflash` file in BF16 and Q8_0, and Q4_K_M through llama.cpp's quantizer; causal drafters run beside Inco AI's ([models.md](models.md#drafters)) |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists (prose, code, shell) for the models' tokenizer, and an example that makes and checks one on your own text, in any language ([draft-vocab.md](draft-vocab.md)) |
 | Prompts beside generation | prompts are read in pieces between rounds (Flash-Next: a long prompt layer by layer, paused for the rounds, and a second long prompt after it); each generating request keeps `--generation-floor` tokens/s (20) |
