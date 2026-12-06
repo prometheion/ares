@@ -299,11 +299,20 @@ fn split_spills(out: &Outcome) -> (Vec<u32>, Vec<u32>) {
 /// One run. `clip` is the output a request is charged for at most: with a
 /// small one the reservation is thin, many requests run next to each other
 /// and the pool runs short often, which is what exercises the spills.
-/// Arrivals take one of `priorities` priorities at random (from -1 up).
-fn run(seed: u64, capacity: u32, clip: u32, priorities: u64, passes: u32, totals: &mut Totals) {
+/// Arrivals take one of `priorities` priorities at random (from -1 up), and a
+/// running request gives way to a better one only by `gap`.
+fn run(
+    seed: u64,
+    capacity: u32,
+    clip: u32,
+    (priorities, gap): (u64, u32),
+    passes: u32,
+    totals: &mut Totals,
+) {
     let mut rng = Rng(seed);
     let mut config = AdmissionConfig::new(capacity, PER_PAGE);
     config.output_clip = clip;
+    config.priority_gap = gap;
     config.starvation_passes = STARVATION;
     let mut a = Admission::new(config);
     let mut world = World { capacity, docs: BTreeMap::new(), next_doc: 0, reqs: BTreeMap::new() };
@@ -498,7 +507,8 @@ fn run(seed: u64, capacity: u32, clip: u32, priorities: u64, passes: u32, totals
         if !spilled.is_empty() || out.exhausted.is_some() {
             assert!(out.admit.is_empty() && out.resume.is_empty(), "{context}");
         }
-        // A running request gives way to a newcomer of a better priority only.
+        // A running request gives way to a newcomer of a better priority, by
+        // the gap, only.
         let best_seated = out
             .resume
             .iter()
@@ -507,7 +517,11 @@ fn run(seed: u64, capacity: u32, clip: u32, priorities: u64, passes: u32, totals
             .min()
             .unwrap_or(i32::MAX);
         for seq in &outranked {
-            assert!(world.reqs[seq].priority > best_seated, "{context}: {seq} outranked");
+            let priority = i64::from(world.reqs[seq].priority);
+            assert!(
+                priority >= i64::from(best_seated) + i64::from(gap),
+                "{context}: {seq} outranked"
+            );
         }
         // What the outranked let go of is room for the newcomers.
         let released: u32 = outranked.iter().map(|seq| world.releasable(*seq)).sum();
@@ -758,22 +772,24 @@ fn admission_never_overcommits_and_never_starves() {
         outranked: 0,
         overtaken_max: 0,
     };
-    for (seed, capacity, clip, priorities) in [
-        (1u64, 48u32, 256u32, 1u64),
-        (0x9e3779b97f4a7c15, 96, 256, 1),
-        (0xdeadbeef, 24, 256, 1),
-        (77, 200, 256, 1),
-        (4242, 12, 256, 1),
-        (9, 64, 256, 1),
-        (5, 64, 16, 1),
-        (6, 160, 16, 1),
-        (7, 32, 16, 1),
-        (11, 48, 256, 3),
-        (12, 96, 16, 3),
-        (13, 24, 256, 2),
-        (14, 160, 16, 3),
+    for (seed, capacity, clip, priorities, gap) in [
+        (1u64, 48u32, 256u32, 1u64, 1u32),
+        (0x9e3779b97f4a7c15, 96, 256, 1, 1),
+        (0xdeadbeef, 24, 256, 1, 1),
+        (77, 200, 256, 1, 1),
+        (4242, 12, 256, 1, 1),
+        (9, 64, 256, 1, 1),
+        (5, 64, 16, 1, 1),
+        (6, 160, 16, 1, 1),
+        (7, 32, 16, 1, 1),
+        (11, 48, 256, 3, 1),
+        (12, 96, 16, 3, 1),
+        (13, 24, 256, 2, 1),
+        (14, 160, 16, 3, 1),
+        (15, 48, 256, 4, 2),
+        (16, 96, 16, 4, 3),
     ] {
-        run(seed, capacity, clip, priorities, 8000, &mut totals);
+        run(seed, capacity, clip, (priorities, gap), 8000, &mut totals);
     }
     // The run exercised every path it is meant to check.
     assert!(totals.admitted > 2000, "admitted {}", totals.admitted);

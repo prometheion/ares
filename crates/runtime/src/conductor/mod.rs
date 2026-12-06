@@ -920,6 +920,7 @@ impl Conductor {
             output_clip: config.output_clip,
             initial_ratio: config.output_ratio,
             max_running: config.max_slots,
+            priority_gap: config.priority_gap,
             ..AdmissionConfig::new(config.pages, config.cells_per_page)
         };
         let vision = model.vision();
