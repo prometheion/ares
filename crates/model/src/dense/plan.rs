@@ -1,5 +1,5 @@
 //! What the server asks of the model before it opens it: where a spread puts
-//! the weights (the placement [`Qwen35::new`] makes) and what each device
+//! the weights (the placement [`Dense::new`] makes) and what each device
 //! would take, estimated without a device.
 //!
 //! The runtime reserves the pages of sequence state before the parts are
@@ -13,7 +13,7 @@
 //! where the KV heads of the attention blocks go for a context
 //! ([`Estimate::attention_for_context`]).
 //!
-//! [`Qwen35::new`]: super::Qwen35::new
+//! [`Dense::new`]: super::Dense::new
 
 use ares_core::units::MIB;
 use ares_gguf::Gguf;
@@ -22,10 +22,7 @@ use ares_runtime::Split;
 use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
 use super::placement::{Placement, PlacementError, block_parts, matrix_bytes};
 use super::runtime::Spread;
-use crate::dense::Shape;
-use crate::dense::Tensors;
-use crate::qwen35::weights::mtp_of_file;
-use crate::qwen35::{Config, Result, Weights};
+use crate::dense::{DenseArchitecture, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,38 +60,38 @@ pub struct Whole {
     pub per_device: u64,
 }
 
-/// A model file read for the plan: its configuration, the shape the
-/// pipeline reads, and its tensors by role (no weight is read).
-pub struct Estimate<'a> {
-    config: Config,
+/// A model file of architecture `A` read for the plan: its configuration, the
+/// shape the pipeline reads, and its tensors by role (no weight is read).
+pub struct Estimate<'a, A: DenseArchitecture> {
+    config: A::Config,
     shape: Shape,
     tensors: Tensors<'a>,
 }
 
-impl std::fmt::Debug for Estimate<'_> {
+impl<A: DenseArchitecture> std::fmt::Debug for Estimate<'_, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Estimate").field("config", &self.config).finish_non_exhaustive()
     }
 }
 
-impl<'a> Estimate<'a> {
+impl<'a, A: DenseArchitecture> Estimate<'a, A> {
     /// Reads the configuration and the tensor table of `gguf`.
-    pub fn new(gguf: &'a Gguf) -> Result<Self> {
-        let config = Config::from_gguf(gguf)?;
-        let tensors = Weights::load(gguf, &config)?.into();
-        Ok(Self { shape: config.shape(), config, tensors })
+    pub fn new(gguf: &'a Gguf) -> Result<Self, A::Error> {
+        let config = A::config(gguf)?;
+        let tensors = A::tensors(gguf, &config)?;
+        Ok(Self { shape: A::shape(&config), config, tensors })
     }
 
-    /// The same with the MTP block of `file` (architecture
+    /// The same with the MTP block of `file` (for `qwen35`, architecture
     /// [`crate::qwen35::MTP_ARCHITECTURE`]) in place of the model file's: a
     /// file that is no MTP block of this model is refused by what it is.
-    pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self> {
-        self.tensors.mtp = Some(mtp_of_file(file, &self.config)?.into());
+    pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self, A::Error> {
+        self.tensors.mtp = Some(A::mtp_file(file, &self.config)?);
         Ok(self)
     }
 
     /// [`Estimate::new`] with the MTP block's file that `options` names.
-    pub fn for_options(gguf: &'a Gguf, options: &'a Options) -> Result<Self> {
+    pub fn for_options(gguf: &'a Gguf, options: &'a Options) -> Result<Self, A::Error> {
         let estimate = Self::new(gguf)?;
         match &options.mtp_file {
             Some(file) => estimate.with_mtp_file(file),
@@ -103,7 +100,7 @@ impl<'a> Estimate<'a> {
     }
 
     /// The model's configuration.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &A::Config {
         &self.config
     }
 
@@ -520,7 +517,7 @@ mod tests {
         let pages = context.div_ceil(ares_cuda::ENTRY_CELLS) + parallel;
         for (kv, fits) in [(CacheFormat::Q5, true), (CacheFormat::F16, false)] {
             let options = options(kv);
-            let estimate = Estimate::new(&gguf).unwrap();
+            let estimate = crate::qwen35::device::Estimate::new(&gguf).unwrap();
             let attention = estimate
                 .attention_for_context(
                     &options,

@@ -1,0 +1,108 @@
+//! What a dense architecture gives the dense pipeline (`docs/dev/architecture/pipelines.md`):
+//! its name, how its configuration, shape and tensors are read from its file, and its layer
+//! graph, as llama.cpp's `llm_build_*` functions are builders over shared operations. The
+//! pipeline is generic over it ([`super::Part`], [`super::Dense`]) and monomorphized: a step
+//! makes no dynamic call into the architecture.
+//!
+//! A layer is two halves, its mixer and its feed-forward part. For each half the pipeline
+//! asks the architecture three things, in this order:
+//!
+//! - [`DenseArchitecture::read_half`]: the half's input from the residual stream, prepared for
+//!   the half's products. By default the RMS norm with the half's weight (`qwen35`); an
+//!   architecture with a residual of several streams reads it through its stream mixer.
+//! - [`DenseArchitecture::enqueue_half`]: what the half computes from that input into the
+//!   part's partial rows, from the operations the part offers (`part/ops.rs`): the product of
+//!   a matrix, the gated norm, SwiGLU, the attention's preparation, the K/V group's append and
+//!   attend, the recurrent block's window, and a mark for the profile.
+//! - [`DenseArchitecture::write_half`]: the half's result into the residual stream. By default
+//!   the sum (`qwen35`); under a tensor split the pipeline's merges write it.
+//!
+//! and before the head, [`DenseArchitecture::read_head`]: the final norm of the rows whose
+//! logits are wanted. Which kinds of layer there are comes from the shape table
+//! ([`super::LayerKind`]), never from the model's name; the two halves, the merges, the groups,
+//! the splits, the graphs of steps and the head stay in the pipeline. A layer kind the pipeline
+//! does not know (an attention with an indexer, a block in front of a mixer) is a new kind of
+//! [`LayerHalf`] and new operations there, not code in a model (pipelines.md, "Qwen4 dense").
+
+use ares_gguf::Gguf;
+use ares_gpu::Gpu;
+use ares_runtime::ModelError;
+
+use super::load::{AttentionW, BlockW, FfnW, RecurrentW};
+use super::part::{AttentionAt, Part, RecurrentAt, StepEnv};
+use super::{MtpTensors, Shape, Tensors};
+
+/// A dense architecture: what the pipeline asks of it.
+pub trait DenseArchitecture: Sized + Send + Sync + 'static {
+    /// Its name, which the state fingerprint of a model starts with.
+    const NAME: &'static str;
+    /// Its configuration as the file states it.
+    type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
+    /// Why a file is refused.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// The configuration of `gguf`, refused by name when the file is not of this architecture.
+    fn config(gguf: &Gguf) -> Result<Self::Config, Self::Error>;
+
+    /// The shape the pipeline reads.
+    fn shape(config: &Self::Config) -> Shape;
+
+    /// The tensors of `gguf` by role, checked against the configuration.
+    fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error>;
+
+    /// The MTP layer of `file`, a file of the block alone, for a model of `config`.
+    fn mtp_file<'g>(file: &'g Gguf, config: &Self::Config) -> Result<MtpTensors<'g>, Self::Error>;
+
+    /// Reads the input of `half` from the residual stream and prepares it for the half's
+    /// products: by default its RMS norm, which under a tensor split the merge in front of
+    /// the half has made already.
+    fn read_half<B: Gpu>(
+        part: &mut Part<B, Self>,
+        env: &StepEnv<'_, B>,
+        half: &LayerHalf<'_>,
+    ) -> Result<(), ModelError> {
+        part.normed_half(env, half)
+    }
+
+    /// Enqueues what `half` computes on this device for the rows of the step, from what
+    /// [`DenseArchitecture::read_half`] prepared: its result, or under a tensor split its
+    /// partial result, into the part's partial rows.
+    fn enqueue_half<B: Gpu>(
+        part: &mut Part<B, Self>,
+        env: &StepEnv<'_, B>,
+        half: LayerHalf<'_>,
+    ) -> Result<(), ModelError>;
+
+    /// Writes the result of a half into the residual stream when the part holds the whole
+    /// half (no tensor split): by default the sum.
+    fn write_half<B: Gpu>(
+        part: &mut Part<B, Self>,
+        env: &StepEnv<'_, B>,
+    ) -> Result<(), ModelError> {
+        part.merge(env)
+    }
+
+    /// Reads the rows whose logits are wanted from the residual stream, normed for the head,
+    /// into the head's input: by default the gather of those rows with the output norm.
+    fn read_head<B: Gpu>(part: &mut Part<B, Self>, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        part.normed_head(env)
+    }
+}
+
+/// A half of a layer that this device holds something of, as the pipeline hands it to the
+/// architecture: its weights on the device and where its state is.
+#[derive(Debug)]
+pub struct LayerHalf<'a> {
+    pub(crate) kind: HalfKind<'a>,
+}
+
+/// What [`LayerHalf`] is.
+#[derive(Debug)]
+pub(crate) enum HalfKind<'a> {
+    /// The mixer of a recurrent layer, and the layer's recurrent state.
+    Recurrent { block: &'a BlockW, weights: &'a RecurrentW, state: RecurrentAt },
+    /// The mixer of an attention layer, and the layer's K/V pool.
+    Attention { block: &'a BlockW, weights: &'a AttentionW, state: AttentionAt },
+    /// The feed-forward part of a layer.
+    Ffn { block: &'a BlockW, weights: &'a FfnW },
+}

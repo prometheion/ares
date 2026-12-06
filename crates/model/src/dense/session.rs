@@ -15,7 +15,8 @@ use ares_runtime::{
 
 use ares_sampler::{LogprobOut, Logprobs, SampleParams};
 
-use super::runtime::Qwen35;
+use super::runtime::Dense;
+use crate::dense::DenseArchitecture;
 
 /// The rows of one sequence in a step.
 #[derive(Clone, Copy, Debug)]
@@ -74,8 +75,8 @@ pub struct StepTime {
 }
 
 /// A model on its devices, stepped by hand.
-pub struct Session {
-    model: Arc<Qwen35>,
+pub struct Session<A: DenseArchitecture> {
+    model: Arc<Dense<A>>,
     /// The executor on the devices' backend.
     exec: Box<dyn Executor>,
     out: StepOutput,
@@ -90,17 +91,17 @@ pub struct Session {
     last: StepTime,
 }
 
-impl std::fmt::Debug for Session {
+impl<A: DenseArchitecture> std::fmt::Debug for Session<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").field("model", &self.model).finish_non_exhaustive()
     }
 }
 
-impl Session {
+impl<A: DenseArchitecture> Session<A> {
     /// Opens `model` on `devices` for `slots` sequences of up to `cells`
     /// positions each, leaving `headroom` bytes of each device unreserved.
     pub fn start<D: GpuDevice>(
-        model: Arc<Qwen35>,
+        model: Arc<Dense<A>>,
         devices: Vec<D>,
         slots: u32,
         cells: u32,
@@ -143,7 +144,7 @@ impl Session {
     }
 
     /// The model.
-    pub fn model(&self) -> &Arc<Qwen35> {
+    pub fn model(&self) -> &Arc<Dense<A>> {
         &self.model
     }
 
@@ -305,7 +306,7 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl<A: DenseArchitecture> Drop for Session<A> {
     fn drop(&mut self) {
         self.exec.shutdown();
     }

@@ -1,7 +1,7 @@
 //! The smallest driver of a device part: one device, one thread, every step
 //! waited for. Tests and measurements use it to run steps, single blocks and
 //! commits without the runtime, and to put state on the device and read it
-//! back. The runtime drives the same [`Part`] through `Qwen35`.
+//! back. The runtime drives the same [`Part`] through [`super::Dense`].
 
 use ares_core::Ledger;
 use ares_cuda::{Segment, StepRecord};
@@ -11,15 +11,16 @@ use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
 use super::placement::Placement;
+use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::Tensors;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]
-pub struct Harness<B: Gpu = Cuda> {
+pub struct Harness<B: Gpu, A: DenseArchitecture> {
     device: B::Device,
     stream: B::Stream,
-    part: Part<B>,
+    part: Part<B, A>,
     record: B::DeviceBuffer,
     tables: B::DeviceBuffer,
     pages: B::DeviceBuffer,
@@ -38,7 +39,7 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-impl<B: Gpu> Harness<B> {
+impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
     /// Opens the whole model on `device` for `slots` sequences of up to
     /// `cells` positions each. Every sequence owns its pages from the start.
     pub fn open<D: GpuDevice<Gpu = B>>(
@@ -125,7 +126,7 @@ impl<B: Gpu> Harness<B> {
     }
 
     /// The part.
-    pub fn part(&self) -> &Part<B> {
+    pub fn part(&self) -> &Part<B, A> {
         &self.part
     }
 
@@ -479,7 +480,7 @@ impl<B: Gpu> Harness<B> {
     }
 }
 
-impl Harness {
+impl<A: DenseArchitecture> Harness<Cuda, A> {
     /// The device time of one step of `segments` three ways, `repeats` times each in turn:
     /// launched kernel by kernel on the stream, as the part runs it (its blocks in pieces
     /// recorded as CUDA graphs, [`Part::set_graphs`]), and recorded whole into one graph. A

@@ -1,0 +1,262 @@
+//! The operations a dense architecture's layer graph is built from ([`DenseArchitecture`]),
+//! besides the products, the gated norm and SwiGLU of `products.rs`: where a half's input
+//! and result are, the half's normed input and the head's, the recurrent block's inputs and
+//! window, and the attention's preparation, append and attend. Each wraps the pipeline's state
+//! (the step's scratch, the recurrent state's arena, the K/V group and the step's plans) so
+//! that the graph names only what it computes.
+
+use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape};
+use ares_gpu::{LayerKernels as _, PlanBuffers as _};
+use ares_runtime::ModelError;
+
+use super::super::load::{AttentionW, Mat, RecurrentW};
+use super::profile::Phase;
+use super::scratch::Scratch;
+use super::{AttentionAt, Part, Prepared, RecurrentAt, StepEnv};
+use crate::blocks::invalid;
+use crate::blocks::recurrent::Inputs;
+use crate::dense::DenseArchitecture;
+use crate::dense::arch::{HalfKind, LayerHalf};
+
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+    /// The offsets of the step's scratch, whose working buffers a layer graph writes its
+    /// intermediate rows to ([`Part::rows`]).
+    pub(crate) fn buffers(&self) -> Scratch {
+        self.s
+    }
+
+    /// Where a half's result goes: the partial rows of the rows being enqueued.
+    pub(crate) fn partial(&self) -> DevicePtr {
+        self.rows(self.s.p, self.d)
+    }
+
+    /// The RMS norm of the residual stream with the weight of `half`, prepared for the half's
+    /// products ([`DenseArchitecture::read_half`]'s default).
+    pub(crate) fn normed_half(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        half: &LayerHalf<'_>,
+    ) -> Result<(), ModelError> {
+        let (norm, readers, count): (u64, [&Mat; 4], usize) = match &half.kind {
+            HalfKind::Recurrent { block, weights: r, .. } => {
+                (block.attn_norm, [&r.qkv, &r.z, &r.beta, &r.alpha], 4)
+            }
+            HalfKind::Attention { block, weights: a, .. } => {
+                (block.attn_norm, [&a.q, &a.k, &a.v, &a.v], 3)
+            }
+            HalfKind::Ffn { block, weights: f } => {
+                (block.post_norm, [&f.gate, &f.up, &f.up, &f.up], 2)
+            }
+        };
+        // SAFETY: the weight is a norm of `d` values in this device's arena.
+        unsafe { self.normed_input(env, self.w.at(norm), &readers[..count]) }
+    }
+
+    /// The rows whose logits are wanted, gathered from the residual stream with the output
+    /// norm into the head's input ([`DenseArchitecture::read_head`]'s default).
+    pub(crate) fn normed_head(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        let (stream, dims) = (env.stream, env.dims);
+        // SAFETY: `picked` holds `logit_rows` rows of `d` values and `n_out` is at most
+        // `logit_rows` (checked in `check`); `x` holds the step's rows; the norm is `d` values
+        // of the arena.
+        unsafe {
+            self.layers.gather_rows(
+                stream,
+                env.step,
+                dims,
+                self.at(self.s.x),
+                Some(self.w.at(self.w.output_norm)),
+                self.at(self.s.picked),
+                self.d,
+                self.eps,
+            )?;
+        }
+        self.mark(stream, Phase::Layers)
+    }
+
+    /// Where the recurrent block of `state` reads its inputs from and writes them to, for a
+    /// layer of `shape`: a step that verifies drafts keeps them until its commit, any other
+    /// step uses the scratch every layer shares.
+    pub(crate) fn recurrent_inputs(
+        &self,
+        env: &StepEnv<'_, B>,
+        state: &RecurrentAt,
+        shape: RecurrentShape,
+    ) -> Result<Inputs, ModelError> {
+        let s = self.s;
+        let deferred = env.segments.iter().any(|s| !s.direct);
+        let scratch = Inputs {
+            qkv: self.rows(s.w1, shape.conv_dim()),
+            kv: self.rows(s.kv, shape.key_dim() + shape.value_dim()),
+            alpha: self.rows(s.alpha, shape.n_v_heads),
+            beta: self.rows(s.beta, shape.n_v_heads),
+        };
+        self.rec.inputs(state, deferred, scratch)
+    }
+
+    /// The recurrent block's window over the rows of the step: the convolution (into `q` and
+    /// `io.kv`) and the delta rule (into `out`), with the layer's weights `r`, on the state of
+    /// every sequence.
+    ///
+    /// # Safety
+    ///
+    /// `io` must hold what the products wrote for the rows of the step ([`Part::recurrent_inputs`]),
+    /// and `q` and `out` must address the rows of the step of the layer's keys and values.
+    pub(crate) unsafe fn recurrent_window(
+        &self,
+        env: &StepEnv<'_, B>,
+        state: &RecurrentAt,
+        io: &Inputs,
+        q: DevicePtr,
+        out: DevicePtr,
+        r: &RecurrentW,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's contract; the state arena has a slot per sequence (the segments
+        // were checked in `check`), the weights are in the arena.
+        unsafe {
+            self.rec.window(
+                &self.layers,
+                env.stream,
+                env.step,
+                env.dims,
+                state,
+                self.eps,
+                io,
+                q,
+                out,
+                self.w.at(r.taps),
+                self.w.at(r.dt_bias),
+                self.w.at(r.ssm_a),
+                self.state.ptr(),
+                self.state.slot_bytes(),
+            )
+        }
+    }
+
+    /// The attention's preparation of the rows of the step: the queries and their gate out of
+    /// `qg` and the keys out of `k_raw`, normed with the layer's weights `a` and rotated at the
+    /// rows' positions, into `q`, `gate` and `k`.
+    ///
+    /// # Safety
+    ///
+    /// The buffers must address the rows of the step of the widths `shape` gives them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn attention_prep(
+        &self,
+        env: &StepEnv<'_, B>,
+        shape: AttentionShape,
+        qg: DevicePtr,
+        k_raw: DevicePtr,
+        a: &AttentionW,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        k: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let rope = self.rows(self.s.rope, self.rope.dim);
+        // SAFETY: the caller's contract; the rotary rows are the step's (`enqueue_rope`).
+        unsafe {
+            self.layers.attn_prep(
+                env.stream,
+                env.step,
+                env.dims,
+                shape,
+                self.rope.dim,
+                self.eps,
+                qg,
+                k_raw,
+                self.w.at(a.q_norm),
+                self.w.at(a.k_norm),
+                rope,
+                q,
+                gate,
+                k,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The K/V group's part of an attention layer for the rows of the step: the keys `k` and
+    /// values `v` appended to the pool of `state` (a replay's rows append none), then the
+    /// attention of the queries `q` over every sequence's cells into `out`, gated by `gate`,
+    /// with the scores scaled by `scale`. `n_kv` is this device's KV heads of the layer.
+    ///
+    /// # Safety
+    ///
+    /// The buffers must address the rows of the step of the layer's widths; the tables of the
+    /// step hold the entries its plan names.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn append_and_attend(
+        &self,
+        env: &StepEnv<'_, B>,
+        state: &AttentionAt,
+        n_kv: u32,
+        k: DevicePtr,
+        v: DevicePtr,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        out: DevicePtr,
+        scale: f32,
+    ) -> Result<(), ModelError> {
+        let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
+        let plan = self
+            .plans
+            .iter()
+            .find(|(group, heads, _)| *group == self.group && *heads == n_kv)
+            .map(|(_, _, plan)| plan)
+            .ok_or_else(|| invalid("the step has no attention plan"))?;
+        // SAFETY: the caller's contract; the pool holds the pages the tables name.
+        unsafe {
+            self.kv.append(
+                &kernels,
+                env.stream,
+                state,
+                plan.rows(),
+                k,
+                v,
+                env.tables,
+                env.pages,
+                self.at(self.s.status),
+                env.replay,
+                self.row_base,
+                env.dims.n_rows,
+            )?;
+            self.kv.attend(
+                &kernels,
+                env.stream,
+                state,
+                plan,
+                env.tables,
+                env.pages,
+                q,
+                gate,
+                out,
+                self.at(self.s.attn_state),
+                scale,
+                None,
+            )
+        }
+    }
+
+    /// The scale of the attention's scores of this model: one over the root of its head size.
+    pub(crate) fn attention_scale(&self) -> f32 {
+        1.0 / (self.attn_head_dim as f32).sqrt()
+    }
+
+    /// Prepares `n` rows of `n_in` values at `x` for the products with `mats`, by a launch of
+    /// its own.
+    ///
+    /// # Safety
+    ///
+    /// `x` must address `n * n_in` f32 values on the stream's device.
+    pub(crate) unsafe fn prepare_for(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        n_in: u32,
+        n: u32,
+        mats: &[&Mat],
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's contract.
+        unsafe { self.prepare(stream, x, n_in, n, mats, Prepared::default()) }
+    }
+}

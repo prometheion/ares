@@ -54,6 +54,7 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
+use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 
 /// What the MTP block takes on its device, in bytes.
@@ -300,12 +301,12 @@ impl<B: Gpu> Mtp<B> {
 }
 
 /// The layer with the part around it, as the driver drives it.
-struct PartLayer<'a, B: Gpu> {
-    part: &'a mut Part<B>,
+struct PartLayer<'a, B: Gpu, A: DenseArchitecture> {
+    part: &'a mut Part<B, A>,
     layer: &'a mut Layer<B>,
 }
 
-impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
+impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
     fn lag(&self) -> u32 {
         0
     }
@@ -559,15 +560,15 @@ impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
 
 /// What a closure over the MTP block gets: the driver, the layer with the
 /// part around it, and the part's layer kernels.
-type WithMtp<'a, 'b, B> =
-    (&'a mut Driver<B>, &'a mut PartLayer<'b, B>, &'a <B as Gpu>::LayerKernels);
+type WithMtp<'a, 'b, B, A> =
+    (&'a mut Driver<B>, &'a mut PartLayer<'b, B, A>, &'a <B as Gpu>::LayerKernels);
 
-impl<B: Gpu> Part<B> {
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Runs `f` with the MTP driver and the layer with the part around it;
     /// `None` without the block.
     fn with_mtp<T>(
         &mut self,
-        f: impl FnOnce(WithMtp<'_, '_, B>) -> Result<T, ModelError>,
+        f: impl FnOnce(WithMtp<'_, '_, B, A>) -> Result<T, ModelError>,
     ) -> Result<Option<T>, ModelError> {
         let Some(mut m) = self.mtp.take() else { return Ok(None) };
         let layers = self.layers.clone();
