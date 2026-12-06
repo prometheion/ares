@@ -1,103 +1,188 @@
-# Ares
+<h1 align="center">Ares</h1>
 
-An inference server for large language models on one to a few consumer GPUs,
-written in Rust. It reads GGUF models, runs them through CUDA on Linux and
-serves them over the OpenAI and Anthropic HTTP APIs.
+<p align="center">
+  <b>Fast local LLM serving for the newest models, on the GPUs people own.</b><br>
+  Linux · NVIDIA (CUDA 13) · AMD and Intel (Vulkan) · Rust · Apache 2.0
+</p>
 
-> **Ares is experimental.** There is no release. Options, the shape of the API,
-> the files it keeps on disk and the code itself change without notice. Run it
-> beside a server you trust, such as llama.cpp, not in place of one.
+<p align="center">
+  <a href="LICENSE"><img alt="Licence" src="https://img.shields.io/badge/licence-Apache%202.0-blue"></a>
+  <a href="https://github.com/prometheion/ares/issues"><img alt="Issues" src="https://img.shields.io/github/issues/prometheion/ares"></a>
+</p>
 
-## Why Ares
+Ares is an inference server for large language models on one to a few consumer
+GPUs. It reads GGUF files and serves them over the OpenAI and Anthropic HTTP
+APIs, so Claude Code and other agent tools work against it.
 
-Ares exists for five reasons, and every piece of work is weighed against them:
+> **Ares is experimental.** There is no release yet. Options, the API's shape,
+> the files it keeps on disk and the code change without notice.
 
-1. **Speed**, always.
-2. **Parallel requests.** llama.cpp serves several requests at once poorly, and
-   vLLM needs a lot of VRAM to do it well.
-3. **Efficient use of VRAM and RAM.**
-4. **Large mixtures of experts streamed from the SSD:** a model larger than RAM,
-   in a 4- or 5-bit quantization, without a large loss of speed.
-5. **Room for experiments:** new ways to read experts ahead, to draft, to read
-   prompts and to prune experts.
+## How it works
 
-It supports the newest model architectures only and keeps no options for
-compatibility: llama-server's option names are not accepted.
+Ares has two pipelines, and every model runs through one of them.
 
-The first statement of the goals is
-[issue 1](https://github.com/prometheion/ares/issues/1) (2026-11-09). Some of
-it has been decided differently since, for example the GPUs CUDA runs on;
-[`docs/OPEN.md`](docs/OPEN.md) holds the current decisions.
+- **The dense pipeline** keeps a model wholly on the GPUs. One card or several,
+  split by tensors or by layers.
+- **The mixture pipeline** is for mixtures of experts that are larger than the
+  VRAM. Its experts live in three tiers:
+  - VRAM holds the hot experts;
+  - RAM holds the warm ones;
+  - the SSD holds the rest.
 
-## Status
+  The CPU computes the experts that are missing while the GPU runs the step. The
+  aim is a 35B mixture on a machine with 16 GB of RAM and a small card: K and V
+  move to RAM so that the VRAM is left for experts (in work, see the
+  [roadmap](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md)).
+- **Drafting:** the model's own MTP block drafts tokens ahead. The engine checks
+  them in one step and keeps the drafts only where they pay.
+- **The prompt cache** keeps conversations in VRAM, in RAM and on the SSD. The
+  next turn of a chat or an agent starts from where the last one ended.
 
-There is no release. What runs on `main`:
+Ares supports only the newest architectures, and it keeps nothing for
+compatibility. An unknown model, option or GPU is refused by name.
 
-| | |
-| --- | --- |
-| Models | Qwen3.8 27B (`qwen35`, dense) and Qwen3.8 Flash-Next (`qwen4exp`, a mixture of experts whose experts live in VRAM, RAM and on the SSD), as GGUF files in any of the 28 GGUF weight types; images through the model's projector ([models](docs/user/models.md)) |
-| GPUs | CUDA on NVIDIA Ampere (8.6, RTX 30), Ada (8.9, RTX 40) and Blackwell (12.0, RTX 50), one card or two (a Blackwell card alone so far); other GPUs are refused and are meant to run through the Vulkan backend later ([hardware](docs/user/hardware.md)) |
-| System | Linux only |
-| APIs | OpenAI chat, completions and Responses; Anthropic Messages, so Claude Code works against Ares; Prometheus metrics ([API](docs/user/api.md)) |
+| Feature | What it does |
+|---|---|
+| **Models by name** | `ares --model qwen3.8-27b` picks a quant for the machine, fetches it from Hugging Face and serves it. `ares setup` asks and writes a preset |
+| **Parallel requests** | Several sequences at once, on paged K and V with priorities. A long prompt does not hold up the others |
+| **APIs** | OpenAI chat, completions and Responses; Anthropic Messages; streaming, tools, structured output and grammars, reasoning, images |
+| **Memory** | One limit for host memory (`--ram`). K and V of running requests come first, the expert tier next, the prompt cache last. Nothing spills silently |
+| **Self-check** | `ares --self-check` checks every GPU against the CPU reference, times the machine and writes a hardware report |
+| **Metrics** | Prometheus counters and a per-request log in llama.cpp's style |
 
-[`docs/user/features.md`](docs/user/features.md) lists what Ares does, one line
-each; [`docs/OPEN.md`](docs/OPEN.md) what is open and in work.
+## Models
 
-## Getting started
+| Name | Kind | Files |
+|---|---|---|
+| `qwen4-35b-a3b` | mixture, 35B with 3B active | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| `qwen3.8-27b` | dense | [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
+| `qwen3.8-flash-next` | mixture | [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) |
+
+Other GGUF files of these architectures load too (`qwen35`, `qwen4exp`). Every
+GGUF weight type is supported ([models](docs/user/models.md)).
+
+## Get started
+
+You need:
+- Linux;
+- Rust (`rust-toolchain.toml` picks it);
+- for NVIDIA cards, the CUDA 13 toolkit;
+- for the Vulkan shaders, a current `glslc`.
+
+[The quickstart](docs/user/quickstart.md) has the details.
 
 ```sh
 cargo build --release
+target/release/ares setup
+```
+
+`ares setup` says what the machine has and asks for a model and a quant. Its
+recommendation is the default. It fetches the files, writes `ares.ini`, and
+then:
+
+```sh
+target/release/ares --models-preset ares.ini
+```
+
+Or name a model, or a file of your own:
+
+```sh
+target/release/ares --model qwen4-35b-a3b
 target/release/ares --model ~/models/Qwen3.8-27B-UD-Q4_K_S.gguf
 ```
 
-[`docs/user/quickstart.md`](docs/user/quickstart.md) has what the build needs,
-both models, a first request and Claude Code; [`docs/README.md`](docs/README.md)
-lists every document, for running Ares and for developing it. The rules for
-changing Ares, for people and coding agents, are in [`AGENTS.md`](AGENTS.md).
+The server answers on `127.0.0.1:8000`:
+
+```sh
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "Qwen3.8-27B-UD-Q4_K_S",
+  "messages": [{"role": "user", "content": "Hello"}]
+}'
+```
+
+<details>
+<summary><b>Claude Code against Ares</b></summary>
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=unused
+export ANTHROPIC_DEFAULT_OPUS_MODEL=Qwen3.8-27B-UD-Q4_K_S \
+  ANTHROPIC_DEFAULT_SONNET_MODEL=Qwen3.8-27B-UD-Q4_K_S \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL=Qwen3.8-27B-UD-Q4_K_S
+export API_TIMEOUT_MS=1800000
+claude --model Qwen3.8-27B-UD-Q4_K_S
+```
+
+</details>
+
+## GPUs
+
+| GPU | Backend | State |
+|---|---|---|
+| NVIDIA RTX 30, 40, 50 (Ampere, Ada, Blackwell) | CUDA 13 | tested, one card or two |
+| AMD, Intel, older NVIDIA | Vulkan | dense models on one card; mixtures and several cards to come |
+
+Other NVIDIA classes are refused by the CUDA build and run through Vulkan
+([hardware](docs/user/hardware.md)).
 
 ## Measured
 
-What Ares does on real machines, beside llama.cpp and Strata where they ran on the same machine,
-is in one table: [`docs/user/results.md`](docs/user/results.md). Testers add to it with
-`ares --self-check` and the "Hardware report" issue form.
+Every number belongs to a build. [The results table](docs/user/results.md) has
+one row for each run, with its commit, the machine, and llama.cpp or Strata on
+the same machine. Two rows from it:
+
+| Machine | Model | Ares | llama.cpp, same machine |
+|---|---|---|---|
+| RTX 4080 16 GB | Qwen3.8 27B IQ3_XXS, MTP | 111 tok/s | 78 tok/s |
+| RTX 4070 + RTX 3060 | Qwen3.8 27B Q4_K_S, 262k context, MTP | 113 tok/s after a 96k prompt | – |
+
+To add a row, run `ares --self-check` and send the report through the
+"Hardware report" issue form ([self-check](docs/user/self-check.md)).
+
+## Documentation
+
+| For | Where |
+|---|---|
+| Running Ares: options, models, hardware, the API, features | [docs/user/](docs/user/quickstart.md) |
+| How Ares works, and changing it: architecture, kernels, experiments | [docs/dev/](docs/dev/README.md) |
+| What comes next | [ROADMAP.md](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md) and the [issues](https://github.com/prometheion/ares/issues) |
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) holds the rules for every change, by people and coding
+agents alike:
+- nothing gets slower;
+- outputs are checked against the CPU reference;
+- nothing is tuned to one machine;
+- no options kept for compatibility.
 
 ## Thanks
 
-Ares takes what works best from the engines that came before it. Most of it
-was learned from reading their code and measuring against them; only ggml's
-quantization code is ported (see [`THIRD-PARTY-NOTICES`](THIRD-PARTY-NOTICES)).
-With thanks to:
+Ares takes what works best from the engines before it. Most of it was learned by
+reading their code and measuring against them, and the code it ports is named in
+[THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
 
-- [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp): GGUF and its
-  weight types (`ares-quant` is a port of ggml's quantization code), the shape of
-  many kernels, the server's API shapes, and the reference every test is held to.
-- [Piggidragon/llama.cpp](https://github.com/Piggidragon/llama.cpp), the llama.cpp
-  fork Ares grew out of: quantized flash attention, tensor split with peer-to-peer sums, MTP and
-  DSpark drafts, the drafts' price rule and the conversation cache, which Ares
-  set out to beat.
-- [Strata](https://github.com/Niko1221/Strata): the reference for mixtures of
-  experts on consumer cards: experts in VRAM, RAM and on the SSD, the CPU for
-  the misses, large prompt chunks on borrowed slots, the usage profile.
-- [TokenWing](https://github.com/runmyai/tokenwing) (Run My AI): prompts read
-  layer by layer, experts streamed from the SSD, the routers of the next layers
-  as a prediction.
-- [vLLM](https://github.com/vllm-project/vllm), [SGLang](https://github.com/sgl-project/sglang)
-  and [FlashInfer](https://github.com/flashinfer-ai/flashinfer): paged K and V,
-  the prefix cache, scheduling and preemption by priority.
-- [ktransformers](https://github.com/kvcache-ai/ktransformers),
-  [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) and the MoE offload
-  papers: experts split between GPU and CPU.
-- TensorFold, [DFlash](https://huggingface.co/z-lab) and DSpark: drafting with
-  trees and block drafters; [Basalt](https://github.com/jesdga95/basalt),
-  [Flide](https://github.com/OmniJev/Flide), [beellama.cpp](https://github.com/Anbeeld/beellama.cpp)
-  (KVarN) and [TheCodacus' llama.cpp fork](https://github.com/thecodacus/llama.cpp)
-  for their ideas.
-- [Unsloth](https://huggingface.co/unsloth) for the GGUF files, and the Qwen team
-  for the models.
+- [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) gave GGUF and its
+  weight types (`ares-quant` ports ggml's quantization code). They also gave the
+  shape of many kernels and the server's API, and every test is held to them.
+- [Piggidragon/llama.cpp](https://github.com/Piggidragon/llama.cpp) is the fork
+  Ares grew out of: quantized flash attention, tensor split with peer-to-peer
+  sums, MTP drafts and the conversation cache.
+- [Strata](https://github.com/Niko1221/Strata) showed experts in VRAM, RAM and on
+  the SSD on consumer cards.
+- [TokenWing](https://github.com/runmyai/tokenwing) showed prompts read layer by
+  layer and experts streamed.
+- [vLLM](https://github.com/vllm-project/vllm),
+  [SGLang](https://github.com/sgl-project/sglang) and
+  [FlashInfer](https://github.com/flashinfer-ai/flashinfer) showed paged K and V,
+  the prefix cache and scheduling.
+- [ktransformers](https://github.com/kvcache-ai/ktransformers) and
+  [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) split experts between
+  GPU and CPU.
+- [DFlash](https://huggingface.co/z-lab) showed block drafters.
+- [Unsloth](https://huggingface.co/unsloth) made the GGUF files, and the Qwen team
+  made the models.
 
-## License
+## Licence
 
-Apache-2.0; see [`LICENSE`](LICENSE).
-
-Code ported from other projects keeps its own license; see
-[`THIRD-PARTY-NOTICES`](THIRD-PARTY-NOTICES).
+Ares is under the [Apache License 2.0](LICENSE). Code ported from other projects
+keeps its own licence: see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
