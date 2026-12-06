@@ -42,7 +42,8 @@ use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gath
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
-use crate::qwen35::weights::{Matrix, Mixer, Weights};
+use crate::dense::tensors::{MixerTensors, Tensors};
+use crate::files::Matrix;
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
 /// offset `at` of the arena, in `layout`.
@@ -337,6 +338,7 @@ impl EmbedW {
 }
 
 /// The tables of a device's tensors: where each is in the arena.
+#[derive(Debug)]
 struct Tables {
     blocks: Vec<BlockW>,
     embedding: Option<EmbedW>,
@@ -403,47 +405,29 @@ impl<B: Gpu> DeviceWeights<B> {
 
     /// Lays out and uploads what `plan` gives device `index`; `draft` is the
     /// placement's MTP block, whose device holds it and whose order of the
-    /// head's rows every device follows.
+    /// head's rows every device follows. `name` is the architecture's
+    /// ([`super::DenseArchitecture::NAME`]), which the ledger's entry starts with.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         device: &B::Device,
         kernels: &B::Kernels,
         layers: &B::LayerKernels,
         ledger: &mut Ledger,
+        name: &str,
         c: &Shape,
-        w: &Weights<'_>,
+        w: &Tensors<'_>,
         plan: &DevicePlan,
         draft: Option<&DraftPlan>,
         index: usize,
         opts: LoadOptions,
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
-        let chooser = Chooser::<B>::new(
-            device,
-            kernels,
-            layers,
-            opts.layouts,
-            opts.precision,
-            opts.prompt_rows,
-        );
-        let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
-        let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
-        // The tensors are laid out twice: once for the chooser to see every
-        // matrix and what the weights take in all, and, when it has probed
-        // and decided, once more with the layouts it chose.
-        let ranges = Ranges::default();
-        let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
-        tables(&mut layout, c, w, plan, draft, index)?;
-        let Layout { len, mut chooser, ranges, .. } = layout;
-        chooser.decide(len, balance.map(|b| (b, index)))?;
-        let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
-        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } =
-            tables(&mut layout, c, w, plan, draft, index)?;
-        let Layout { items, len, chooser, .. } = layout;
-        let layouts = chooser.finish();
+        let laid = lay_out::<B>(device, kernels, layers, c, w, plan, draft, index, opts, balance)?;
+        let Laid { items, len, tables, layouts } = laid;
+        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
-        ledger.reserve("qwen35 weights", bytes)?;
+        ledger.reserve(format!("{name} weights"), bytes)?;
         let arena = B::DeviceBuffer::new(device, bytes)?;
         let begun = Instant::now();
         // A matrix in its device layout is uploaded in the file's and
@@ -512,6 +496,47 @@ impl<B: Gpu> DeviceWeights<B> {
     }
 }
 
+/// A device's arena laid out and not yet uploaded: its tensors in order, its
+/// length, the tables of where each is, and the layouts the chooser took.
+struct Laid<'g> {
+    items: Vec<Item<'g>>,
+    len: u64,
+    tables: Tables,
+    layouts: LayoutReport,
+}
+
+/// Lays out the arena of what `plan` gives device `index` ([`DeviceWeights::load`]).
+#[allow(clippy::too_many_arguments)]
+fn lay_out<'g, B: Gpu>(
+    device: &B::Device,
+    kernels: &B::Kernels,
+    layers: &B::LayerKernels,
+    c: &Shape,
+    w: &Tensors<'g>,
+    plan: &DevicePlan,
+    draft: Option<&DraftPlan>,
+    index: usize,
+    opts: LoadOptions,
+    balance: Option<&Balance>,
+) -> Result<Laid<'g>, ModelError> {
+    let chooser =
+        Chooser::<B>::new(device, kernels, layers, opts.layouts, opts.precision, opts.prompt_rows);
+    let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
+    let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
+    // The tensors are laid out twice: once for the chooser to see every
+    // matrix and what the weights take in all, and, when it has probed
+    // and decided, once more with the layouts it chose.
+    let ranges = Ranges::default();
+    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    tables(&mut layout, c, w, plan, draft, index)?;
+    let Layout { len, mut chooser, ranges, .. } = layout;
+    chooser.decide(len, balance.map(|b| (b, index)))?;
+    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    let tables = tables(&mut layout, c, w, plan, draft, index)?;
+    let Layout { items, len, chooser, .. } = layout;
+    Ok(Laid { items, len, tables, layouts: chooser.finish() })
+}
+
 /// Lays out what `plan` gives device `index`: the rows of the embedding table
 /// the draft chain picks and the head first (the largest matrices find room
 /// behind them in the arena to be rearranged from), then the blocks, then
@@ -519,7 +544,7 @@ impl<B: Gpu> DeviceWeights<B> {
 fn tables<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
     index: usize,
@@ -541,7 +566,7 @@ fn tables<'g, B: Gpu>(
         None => one(0..d.head_rows as usize),
     });
     let own_rows = match (&chain_tokens, tied) {
-        (Some(rows), false) => Some(layout.kept(&w.token_embd, rows.clone())),
+        (Some(rows), false) => Some(layout.kept(&w.embedding, rows.clone())),
         _ => None,
     };
     // The head's logits are wanted for the rows of a decode step and for
@@ -599,7 +624,7 @@ fn tables<'g, B: Gpu>(
     // tokens, and for the MTP block's device (the last one of a layer split),
     // which keeps the rows its chain picks.
     let embedding = (plan.embedding || kept.is_some()).then(|| EmbedW {
-        table: table_shape(&w.token_embd),
+        table: table_shape(&w.embedding),
         kept,
         embeds: plan.embedding,
     });
@@ -693,14 +718,14 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
 fn mtp<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     plan: &DraftPlan,
     head: &HeadW,
 ) -> Result<MtpW, ModelError> {
-    let n = w.nextn.as_ref().ok_or_else(|| {
+    let n = w.mtp.as_ref().ok_or_else(|| {
         ModelError::Invalid("the model has no next-token-prediction block".into())
     })?;
-    if n.embed_tokens.is_some() || n.shared_head_head.is_some() {
+    if n.embedding.is_some() || n.head.is_some() {
         return Err(ModelError::Invalid(
             "a next-token-prediction block with an embedding table or a head of its own is not \
              implemented"
@@ -709,7 +734,7 @@ fn mtp<'g, B: Gpu>(
     }
     let draft_head = draft_head_of(plan, head)?;
     let (d, ac) = (c.n_embd, &c.attention);
-    let (a, b) = (&n.attention, &n.block);
+    let a = &n.attention;
     // A link of a chain is one row per sequence that drafts. The projections
     // and the keys and values also follow the model through every row of a
     // step, a prompt's included; the rest runs in the chains only. Every
@@ -741,34 +766,34 @@ fn mtp<'g, B: Gpu>(
         q_norm: layout.floats(&a.q_norm),
         k_norm: layout.floats(&a.k_norm),
     };
-    let (gate, up) = (&b.ffn_gate, &b.ffn_up);
+    let (gate, up) = (&n.ffn.gate, &n.ffn.up);
     let inner = layout.choose(
         &[rows_shape(gate, &whole(gate)), rows_shape(up, &whole(up))],
         chain,
         Prep::Launch,
         None,
     )?;
-    let down_shape = columns_shape(&b.ffn_down, &all(&b.ffn_down))?;
+    let down_shape = columns_shape(&n.ffn.down, &all(&n.ffn.down))?;
     let down = layout.choose(&[down_shape], chain, Prep::Swiglu, None)?;
     let ffn = FfnW {
         gate: layout.rows(gate, whole(gate), inner[0]),
         up: layout.rows(up, whole(up), inner[1]),
-        down: layout.columns(&b.ffn_down, all(&b.ffn_down), down[0]),
+        down: layout.columns(&n.ffn.down, all(&n.ffn.down), down[0]),
     };
     let halves =
-        [columns_shape(&n.eh_proj, &one(0..d))?, columns_shape(&n.eh_proj, &one(d..2 * d))?];
+        [columns_shape(&n.projection, &one(0..d))?, columns_shape(&n.projection, &one(d..2 * d))?];
     let proj_e = layout.choose(&halves[..1], follows, Prep::Launch, None)?;
     let proj_h = layout.choose(&halves[1..], follows, Prep::Launch, None)?;
     Ok(MtpW {
-        proj_e: layout.columns(&n.eh_proj, one(0..d), proj_e[0]),
-        proj_h: layout.columns(&n.eh_proj, one(d..2 * d), proj_h[0]),
-        enorm: layout.floats(&n.enorm),
-        hnorm: layout.floats(&n.hnorm),
-        head_norm: layout.floats(n.shared_head_norm.as_deref().unwrap_or(&w.output_norm)),
+        proj_e: layout.columns(&n.projection, one(0..d), proj_e[0]),
+        proj_h: layout.columns(&n.projection, one(d..2 * d), proj_h[0]),
+        enorm: layout.floats(&n.embedding_norm),
+        hnorm: layout.floats(&n.hidden_norm),
+        head_norm: layout.floats(n.head_norm.as_deref().unwrap_or(&w.output_norm)),
         block: BlockW {
             layer: c.n_layer(),
-            attn_norm: layout.floats(&b.attn_norm),
-            post_norm: layout.floats(&b.post_attention_norm),
+            attn_norm: layout.floats(&n.mixer_norm),
+            post_norm: layout.floats(&n.ffn_norm),
             mixer: MixerW::Attention(attention),
             ffn: Some(ffn),
         },
@@ -779,7 +804,7 @@ fn mtp<'g, B: Gpu>(
 fn block<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Weights<'g>,
+    w: &Tensors<'g>,
     layer: usize,
     slice: &BlockSlice,
 ) -> Result<BlockW, ModelError> {
@@ -788,12 +813,12 @@ fn block<'g, B: Gpu>(
     // The half blocks of this block: the devices of a tensor split meet
     // after each.
     let (mixer_half, ffn_half) = (Some(2 * layer as u32), Some(2 * layer as u32 + 1));
-    let attn_norm = layout.floats(&l.block.attn_norm);
-    let post_norm = layout.floats(&l.block.post_attention_norm);
+    let attn_norm = layout.floats(&l.mixer_norm);
+    let post_norm = layout.floats(&l.ffn_norm);
     let heads = slice.heads.start as usize..slice.heads.end as usize;
     let mixer = match &l.mixer {
         _ if heads.is_empty() => MixerW::Empty,
-        Mixer::Recurrent(r) => {
+        MixerTensors::Recurrent(r) => {
             let rc = &c.recurrent;
             let (dk, kd) = (rc.head_k_dim, rc.key_dim());
             let values = value_ranges(c, &slice.heads, rc.head_v_dim);
@@ -844,7 +869,7 @@ fn block<'g, B: Gpu>(
                 ssm_norm: layout.floats(&r.norm),
             })
         }
-        Mixer::Attention(a) => {
+        MixerTensors::Attention(a) => {
             let ac = &c.attention;
             let (h, per_kv) = (ac.head_dim, ac.n_head / ac.n_head_kv);
             let q_heads = heads.start * per_kv..heads.end * per_kv;
@@ -882,7 +907,7 @@ fn block<'g, B: Gpu>(
     let ffn = if rows.is_empty() {
         None
     } else {
-        let (gate, up, down) = (&l.block.ffn_gate, &l.block.ffn_up, &l.block.ffn_down);
+        let (gate, up, down) = (&l.ffn.gate, &l.ffn.up, &l.ffn.down);
         let rows = one(rows);
         // Gate and up read the norm of the residual stream; down reads what
         // SwiGLU writes for it.
@@ -896,4 +921,148 @@ fn block<'g, B: Gpu>(
         })
     };
     Ok(BlockW { layer, attn_norm, post_norm, mixer, ffn })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The arenas the loader lays out, compared with the layouts recorded before the pipeline
+    //! read the tensors by role (`docs/dev/architecture/pipelines.md`, step 5). They open a GPU
+    //! (the chooser measures its paths even when the layouts are fixed), so they run only with
+    //! `ARES_TEST_CUDA=1` and the model files: `ARES_TEST_QWEN35_0_8B` (the 0.8B, no MTP block)
+    //! and `ARES_TEST_DRAFT_MODEL` (a 27B with its MTP block, for the block's layouts):
+    //!
+    //! ```sh
+    //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=... cargo test -p ares-model --lib dense::load
+    //! ```
+
+    use ares_cuda::Wait;
+    use ares_gguf::Gguf;
+    use ares_runtime::Split;
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+    use crate::dense::Placement;
+    use crate::qwen35::{Config, Weights};
+
+    /// What the arenas of the 0.8B and of the 27B with its MTP block hashed to before step 5.
+    const SMALL_BEFORE: &str = "9a529fb8982edc8ef3c51ccadf7ccacb5d6c53f923512fbc959eab0a3b842789";
+    const MTP_BEFORE: &str = "f13ababddb7541961ec801d5d159e62e3325445b5bf11f5462731291a4bc5212";
+
+    /// Feeds what `source` puts into the arena to `hash`: the bytes of the model file by where
+    /// they are in it (`base` is the start of its mapping) and which of them are taken, the
+    /// values the host made by their values.
+    fn hash_source(hash: &mut Sha256, source: &Source<'_>, base: usize) {
+        let at = |m: &Matrix<'_>| m.bytes().as_ptr() as usize - base;
+        let line = match source {
+            Source::Bytes(bytes) => {
+                format!("bytes {} {}", bytes.as_ptr() as usize - base, bytes.len())
+            }
+            Source::Rows(m, ranges) => format!("rows {} {} {ranges:?}", at(m), row_bytes(m)),
+            Source::Columns(m, ranges) => {
+                format!("columns {} {} {} {:?} {ranges:?}", at(m), m.rows(), m.cols(), m.ty())
+            }
+            Source::Floats(values) => {
+                values.iter().for_each(|v| hash.update(v.to_le_bytes()));
+                format!("floats {}", values.len())
+            }
+            Source::Words(words) => {
+                words.iter().for_each(|w| hash.update(w.to_le_bytes()));
+                format!("words {}", words.len())
+            }
+        };
+        hash.update(line);
+    }
+
+    /// Every byte the arena gets and from where, and the tables that name them: the offset,
+    /// length, rearrangement and source of each tensor, in order.
+    fn describe(laid: &Laid<'_>, base: usize) -> String {
+        let mut hash = Sha256::new();
+        for item in &laid.items {
+            hash.update(format!("\n{} {} {:?} ", item.at, item.source.len(), item.rearrange));
+            hash_source(&mut hash, &item.source, base);
+        }
+        hash.update(format!("{} {:?}", laid.len, laid.tables));
+        format!("{:x}", hash.finalize())
+    }
+
+    /// The digest of the arenas of every device of a single device, a tensor split and a layer
+    /// split of the model at `path`, with its MTP block where it has one (once with a draft
+    /// vocabulary), in the file's layout and in the device layout.
+    fn digest(path: &std::ffi::OsStr) -> String {
+        let gguf = Gguf::open(path).unwrap();
+        let base = gguf.tensors().iter().map(|t| gguf.data(t).as_ptr() as usize).min().unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let c = config.shape();
+        let w: Tensors<'_> = Weights::load(&gguf, &config).unwrap().into();
+        let device = ares_cuda::Device::open(0, Wait::Block).unwrap();
+        let kernels = <Cuda as Gpu>::Kernels::load(&device).unwrap();
+        let layers = <Cuda as Gpu>::LayerKernels::load(&device).unwrap();
+
+        let halves = [0.5, 0.5];
+        let mut placements = vec![
+            ("single", Placement::single(&c)),
+            ("tensor", Placement::tensor(&c, &halves).unwrap()),
+            ("layer", Placement::layer(&c, &w, &halves).unwrap()),
+        ];
+        if c.n_nextn == 1 {
+            // Every seventh token, the last first: a draft vocabulary reorders the head.
+            let vocabulary: Vec<u32> = (0..c.n_vocab as u32).step_by(7).rev().collect();
+            placements = vec![
+                ("single, MTP", Placement::single(&c).with_mtp(&c, None).unwrap()),
+                ("single, MTP, vocabulary", {
+                    Placement::single(&c).with_mtp(&c, Some(&vocabulary)).unwrap()
+                }),
+                (
+                    "tensor, MTP",
+                    Placement::tensor(&c, &halves).unwrap().with_mtp(&c, None).unwrap(),
+                ),
+                ("layer, MTP", {
+                    Placement::layer(&c, &w, &halves).unwrap().with_mtp(&c, None).unwrap()
+                }),
+            ];
+        }
+        let mut all = Sha256::new();
+        for layouts in [Layouts::File, Layouts::Device] {
+            for (name, placement) in &placements {
+                let merged = placement.split == Split::Tensor && placement.n_devices() > 1;
+                for (index, plan) in placement.devices.iter().enumerate() {
+                    let opts = LoadOptions {
+                        layouts,
+                        precision: Precision::Fast,
+                        decode_rows: 1,
+                        prompt_rows: 512,
+                        merged,
+                    };
+                    let draft = placement.draft.as_ref();
+                    let laid = lay_out::<Cuda>(
+                        &device, &kernels, &layers, &c, &w, plan, draft, index, opts, None,
+                    )
+                    .unwrap();
+                    let digest = describe(&laid, base);
+                    eprintln!("{layouts:?} {name}, device {index}: {} bytes, {digest}", laid.len);
+                    all.update(digest);
+                }
+            }
+        }
+        format!("{:x}", all.finalize())
+    }
+
+    #[test]
+    fn the_arenas_are_laid_out_byte_for_byte_as_before() {
+        let Some(_) = std::env::var_os("ARES_TEST_CUDA") else {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 and the model files");
+            return;
+        };
+        for (variable, before) in
+            [("ARES_TEST_QWEN35_0_8B", SMALL_BEFORE), ("ARES_TEST_DRAFT_MODEL", MTP_BEFORE)]
+        {
+            let Some(path) = std::env::var_os(variable) else {
+                eprintln!("skipped: set {variable}");
+                continue;
+            };
+            let all = digest(&path);
+            eprintln!("{variable}: {all}");
+            assert_eq!(all, before, "the arenas of {variable} are laid out differently");
+        }
+    }
 }

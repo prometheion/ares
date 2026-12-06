@@ -56,16 +56,16 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 
 | Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`) | Kind |
 | --- | --- | --- | --- |
-| The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Qwen35`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
+| The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Dense<A>`; `qwen35::device::Qwen35` names `Dense<qwen35::Architecture>`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
-| The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`Qwen35Device`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
+| The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
 | Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or both devices on every layer, with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
 | Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `Mat`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `Mat`, `DeviceWeights`) | Twice (`Layout::{push, floats, rows, columns}`, `value_ranges`, `Mat`). Which tensor goes where is the architecture's |
 | The layouts of the weights, measured at load | `choose.rs` (`Chooser`, `Layouts`, `Balance`) | none: every dense matrix in the file's layout | Pipeline in a model. The mixture lacks it |
 | Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime/meeting.rs` (`Meeting<T>`) | Twice (issue #50) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
-| The layer graph | `part.rs`: `enqueue_block`, `recurrent`, `attend`, `ffn`; `part/tensor.rs`: `readers`, `half` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
+| The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
 | Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
 | Profile of a step's kernels | `part.rs` (`Marks`, `Profile`, 6 phases) | `part.rs` (`Marks`, `Profile`, 8 phases) | Twice (issue #50) |
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
@@ -147,21 +147,45 @@ operations.
   head size), or neither; its feed-forward width; the MTP layers. The placement, the
   estimate, the page bytes, the checkpoint bytes and the scratch read only this (since step
   4). The feed-forward width is one for all layers today, as in every dense file Ares reads.
-- **The tensors of a layer by role** (`dense::LayerTensors`: the norms, the mixer's
-  products, the FFN's products, the head, the MTP layer). How a role is cut under a tensor
+- **The tensors of a layer by role** (`dense::Tensors` and its `LayerTensors`: the norms, the
+  mixer's products, the FFN's products, the head, the MTP layer; since step 5). How a role is cut under a tensor
   split (rows by heads, columns, whole) is the pipeline's, from the role's kind.
-- **The layer graph** (`DenseArchitecture::enqueue_half`): what a half of a layer computes
-  between two merges, from the operations the part offers: the product of a matrix, the
-  normed input, the gated norm, SwiGLU, the K/V group's append and attend, the recurrent
-  block's window, and a mark for the profile. The two halves (mixer, feed-forward), the
-  merges, the groups, the tensor split, the graphs and the head stay in the pipeline. A
-  layer kind the pipeline does not know is a new operation there, not code in the model.
-- **Its name for the state fingerprint**, its tokenizer and template (already
-  `chat::ModelText`), and its CPU reference for the tests.
+- **The layer graph** (`DenseArchitecture`, `dense/arch.rs`, since step 6). A layer is two
+  halves, its mixer and its feed-forward part; for each half the pipeline asks the
+  architecture, in this order:
+  - `read_half`: the half's input from the residual stream, prepared for its products. By
+    default the RMS norm with the half's weight, which a tensor split's merge has made already;
+  - `enqueue_half`: what the half computes from that input into the part's partial rows, from
+    the operations the part offers (`dense/part/ops.rs` and `products.rs`): the product of a
+    matrix, the preparation of rows for products, the gated norm, SwiGLU, the attention's
+    preparation, the K/V group's append and attend, the recurrent block's inputs and window, and
+    a mark for the profile;
+  - `write_half`: the half's result into the residual stream. By default the sum; under a
+    tensor split the pipeline's merges write it;
 
-Qwen3.5 and Qwen3.8 dense fill all of this today, so the first dense builder is what
-`dense/part/graph.rs` holds in `enqueue_block`, `recurrent`, `attend` and `ffn`
-(190 lines) and what `dense/load.rs` does in `block` and `mtp`.
+  and before the head `read_head`, by default the gather of the wanted rows with the output
+  norm. The pipeline hands a half over as a `LayerHalf` (recurrent, attention, or
+  feed-forward), from the device's weights, which follow the shape table: the kinds of layer
+  come from the shape, never from the model's name. A half the device holds nothing of is a
+  partial result of zero, the pipeline's. The merges, the groups, the splits, the graphs of
+  steps and the head's products stay in the pipeline. A layer kind the pipeline does not know
+  is a new kind of `LayerHalf` and new operations there, not code in the model.
+- **How its file is read**: `DenseArchitecture::config`, `shape`, `tensors` and `mtp_file`, with
+  the architecture's own `Config` and `Error`. `Dense<A>` (the `Model`), `Estimate<'_, A>`,
+  `Part<B, A>`, `Harness<B, A>` and `Session<A>` are generic over the architecture and
+  monomorphized; `qwen35::device` names them with `qwen35`'s filled in (`Qwen35`, `Part`,
+  `Harness`, `Estimate`, `Session`), so the server and the tests did not change.
+- **Its name for the state fingerprint** (`DenseArchitecture::NAME`: `qwen35 state 1` as
+  before), its tokenizer and template (already `chat::ModelText`), and its CPU reference for
+  the tests.
+
+Qwen3.5 and Qwen3.8 dense fill all of this: `qwen35/arch.rs` (`qwen35::Architecture`) holds
+what `dense/part/graph.rs` held in `recurrent`, `attend` and `ffn`, and takes the defaults
+for the read and write of a half and the head. How `dense/load.rs` lays out a layer (`block`
+and `mtp`) is the pipeline's since step 5: it reads the roles, and the architecture fills them.
+What is still `qwen35`'s inside the pipeline: the MTP layer's adapter (`dense/mtp.rs`
+`PartLayer`), whose attention is the gated attention; it moves behind the trait with the first
+architecture whose MTP layer differs ("Qwen4 dense" below).
 
 ### What a mixture architecture provides
 
@@ -209,18 +233,38 @@ green; a step that moves code changes no arithmetic and no order of launches.
    widths, the attention's and the recurrent block's shapes, the MTP layers) is filled by
    `qwen35::Config::shape`; placement, plan, page and checkpoint bytes, the scratch, the
    part, MTP, DFlash and the harness read it. `qwen35::Config` stays only where the
-   architecture's own code is called (`Weights::load`, `with_mtp_file`) and in
-   `Estimate::config` and `Qwen35::config`, which the server reads; the server is not
-   touched. `Attention`, `Recurrent` and `Rope` are the pipeline's types now, and
+   architecture's own code is called and in `Estimate::config` and `Qwen35::config`, which the
+   server reads; the server is not touched. Since step 6 the pipeline calls that code through
+   the architecture (`A::config`, `A::shape`, `A::tensors`, `A::mtp_file`), and the
+   configuration it hands back is `A::Config` (`Estimate::config`, `Dense::config`). `Attention`, `Recurrent` and `Rope` are the pipeline's types now, and
    `qwen35::config` names them. Tests: every formula is the same code reading the same
    values; a host test checks that the shape says what the configuration says for the 27B,
    and the placement and plan tests run on the shape.
-5. **The layer tensors by role.** `dense::LayerTensors` replaces `qwen35::Weights` in
-   `load.rs`; `qwen35` fills it. The arena's layout stays byte for byte (a test compares the
-   layouts of the 0.8B before and after).
-6. **The builder.** `DenseArchitecture` with `enqueue_half` and the name; `Part<B, A>` and
-   `Dense<A>` generic over it, monomorphized (no dynamic call in a step). `qwen35/arch.rs`
-   holds what `dense/part/graph.rs` holds. Time a 27B decode A B A B.
+5. **The layer tensors by role** (done): `dense::Tensors` (`dense/tensors.rs`: the embedding,
+   the head, and per layer `LayerTensors`, its two norms, its mixer, recurrent or attention, and
+   its feed-forward part; the MTP layer) replaces `qwen35::Weights` in `load.rs`, placement,
+   the estimate, the part, the harness and DFlash. `qwen35` fills it (`Weights::tensors`, and
+   `Tensors::from` without a copy); its file names, the checks of their shapes and its CPU
+   reference stay on `qwen35::Weights`. Tests: a host test that every role is the file's tensor;
+   a GPU test (`dense::load`'s) that hashes every device's arena (each tensor's offset, length,
+   rearrangement and source, and the tables) for one device, the tensor split and the layer
+   split, in both layouts, for the 0.8B and for a 27B with its MTP block (with and without a
+   draft vocabulary). The digests recorded before the step are the digests after it.
+6. **The builder** (done): `DenseArchitecture` (`dense/arch.rs`) with its name, how its file is
+   read, and its layer graph as `read_half`, `enqueue_half`, `write_half` and `read_head` (the
+   section above); `Part<B, A>`, `Dense<A>` (the `Model` that was `Qwen35`), `Estimate<'_, A>`,
+   `Harness<B, A>` and `Session<A>` generic over it, monomorphized (no dynamic call in a step).
+   `qwen35/arch.rs` holds what `dense/part/graph.rs` held; `dense/part/graph.rs` keeps the
+   pipeline's side (the halves, the zero partials, the readers of a tensor split's merge) and
+   `dense/part/ops.rs` the operations a graph is built from. The same launches in the same
+   order. The norm weight and the matrices that read a half's input are one list
+   (`Part::readers`), which both the tensor split's merge and the default `read_half` use. The
+   merge stands in for the default `read_half` and `write_half`, so an architecture that
+   overrides either sets `DenseArchitecture::TENSOR_SPLIT` to false and the estimate and the
+   part refuse a tensor split for it by name. The ledger's names start with the
+   architecture's name (`A::NAME`, `A::MTP_LABEL`); for `qwen35` they are what they were. Tests: the host suite and the dense GPU suites on CUDA and Vulkan; the 27B decode
+   A B A B, 23.635 against 23.637 ms a step: no difference
+   ([experiments/pipelines.md](../experiments/pipelines.md)).
 7. **The backend interface's cleanup** (#47, #48): one timing loop for the measurements at load
    (done: `ares_core::timing::fastest`, below both backends, for `ares-cuda`'s `kernels/timing.rs`
    and expert shapes, `ares-vulkan`'s layouts and the dense chooser's layouts and preparations,
@@ -250,10 +294,102 @@ green; a step that moves code changes no arithmetic and no order of launches.
 14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).
 
+### Qwen4 dense
+
+Qwen4-27B (announced, not released) is a dense model of the architecture of Qwen4-35B-A3B:
+Gated DeltaNet, Qwen Sparse Attention (QSA: attention whose cells an indexer picks), a
+residual of several streams with a stream mixer in front of each half and of the head (hc),
+an MTP block, and a dense SwiGLU in place of the experts; most likely no n-gram table.
+llama.cpp converts it to the same GGUF architecture, `qwen4exp`, with `feed_forward_length`
+and `blk.N.ffn_{gate,up,down}` in place of the expert tensors. The design, its facts and its
+sums: `/var/tmp/ares-qwen4dense/design.md` (2026-12-06, with its review), whose facts about
+the model belong in a study under `docs/dev/studies/`.
+
+**One architecture, two pipelines, shared blocks.** `qwen4exp` stays one architecture (its
+configuration, tensors, reference and made-up models). A file whose layers have experts runs
+in the mixture pipeline, one without in the dense pipeline: decided by the file, never by the
+name. This answers the question below: `Shape` and the tensors by role are one table for both
+pipelines, with the feed-forward of a layer either dense or experts. What the architecture
+computes outside the feed-forward is **one builder used by both pipelines**, made of blocks
+that neither pipeline owns:
+
+- the gated delta rule (`blocks/recurrent.rs`, shared already; Qwen4 takes the sigmoid output
+  gate, so the shape carries the gate: the dense products hard-code SiLU today);
+- QSA's indexer: its pooled keys, key table, carry in the slot, window, commit, block scores,
+  selection and hand-over, out of `qwen4exp/device` into `blocks/indexer.rs`, as `blocks/kv.rs`
+  is for K and V;
+- the stream mixer (hc): the read of a half (the fused read with the previous half's pending
+  write), the write, and the read before the head, out of the mixture's `Part::read`,
+  `take_write` and `end` into `blocks/mixer.rs`;
+- the n-gram table (if a dense file ever has one): the host feed and its waits into
+  `blocks/ngram.rs`, as an optional block in front of a layer's mixer;
+- MTP: the shared driver (`blocks/mtp.rs`) with the builder's layer as its adapter, one for
+  both pipelines in place of `dense/mtp.rs`'s `PartLayer` and the mixture's `BlockLayer`.
+
+The feed-forward half is the pipeline's: SwiGLU in the dense pipeline, the experts and their
+tiers in the mixture. **K and V placement is a property of the attention kind** (QSA reads a
+bounded number of cells a row, so its far pages can lie in RAM), decided by the attention kind
+and the metadata through memplan's rule, called by both pipelines with what competes for their
+VRAM as its input; never a second policy keyed on the pipeline. Whether a dense model's near
+pages are the first or the newest is measured, not assumed.
+
+**What step 6 leaves room for.** A builder reads and writes its halves itself (`read_half`,
+`write_half`) and reads the residual before the head (`read_head`): a residual of several
+streams is a builder's read and write, with a wider residual in the shape. An attention with
+an indexer is a new kind of `LayerHalf` (and `LayerKind::Attention` gets the indexer's shape);
+a block in front of a layer's mixer is a kind of half the pipeline runs before the mixer. None
+of that exists in the dense pipeline yet, and none of it bakes in `qwen35`'s attention or its
+single stream.
+
+**The steps**, each a pull request with its test (the design's D-items; owners in
+parentheses where an agent runs now):
+
+- **Q1** (docs): this section (done) and the study of the model's facts.
+- **Q2** (`ares-gpu`, `ares-cuda`): traits for the indexer (`indexer_window`, `indexer_commit`,
+  `block_scores`, `select`, `hand_over`), the stream mixer (`read_down`, `read_up`,
+  `stream_norm`, `stream_write_norm`, `squash`, `mix_quant`) and the n-gram block, with
+  `ares-cuda`'s names, `Cuda` forwarding; the Vulkan side comes with `vkmix`'s shaders. This
+  brings part of step 11 forward. Test: the q4 kernel tests through the traits on CUDA.
+- **Q3** (`qwen4exp/synthetic.rs`): a small made-up dense `qwen4exp` model and one of the 35B's
+  widths with a dense feed-forward, for every test below; it becomes the small model of the
+  tests when `qwen35` retires. Test: the file carries the dense keys and no expert keys.
+- **Q4** (`dense/`, after this round): `Shape` with the number of streams, the mixer's rank,
+  `LayerKind::Attention` with an indexer, a feed-forward width per layer, and the bytes that
+  follow (a wide residual's scratch, the indexer's key pages, carries in the slot). `qwen35`
+  fills one stream and no indexer. Test: `qwen35`'s estimates, pages and checkpoints byte for
+  byte as before; the 27B decode A B A B.
+- **Q5** (`qwen4exp`, after `memplan` and `mtpmix`): the configuration with a feed-forward kind
+  per layer (`feed_forward_length`), the tensors and the MTP block with either, the reference's
+  dense feed-forward. The mixture refuses a dense file by name, the server too until Q8. Test:
+  the reference against llama.cpp's on Q3's files; every mixture test unchanged.
+- **Q6** (`blocks/indexer.rs`, `blocks/mixer.rs`, beside step 9): the indexer and the stream
+  mixer out of `qwen4exp/device` into blocks over Q2's traits; the mixture calls them. Test: the
+  `qwen4exp` GPU suites give the same bits; the 35B decode A B A B.
+- **Q7** (`qwen4exp`): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
+  as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
+  through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
+  shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
+  replays, checkpoints, the layer split); MTP drafts change no token.
+- **Q8** (`ares-server`): a `qwen4exp` file without experts goes to the dense load; the
+  self-check's roles and `ares setup`'s rule count the indexer's keys in VRAM and K and V in
+  `--ram`. Test: the dispatch and the refusals on the host.
+- **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`
+  capability, the `before_step` and `make_room` hooks in the shared frame (step 9), the dense
+  prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense
+  pipeline's input; the context from RAM. Test: far pages forced give the bits of all near;
+  the measurements of a 27B-shaped file at 1 k, 32 k and 128 k on the three links.
+- **Q10** (later): the tensor split for Qwen4 dense (the mixers whole or cut by rank, the
+  indexer on both cards or once), chosen by measurement; the n-gram block in the dense pipeline
+  only when a dense file has one.
+
+The shortest path to a 27B that answers on CUDA (one card or the layer split, its whole
+context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `memplan` and `mtpmix`.
+
 ## What is not decided
 
 - Whether the mixture's dense parts take the dense pipeline's tensor split, or the mixture
   keeps its roles. Step 12 measures it.
-- Whether `Shape` and `LayerTensors` are one table for both pipelines, with the experts as an
-  extra kind of feed-forward. The dense steps keep them in `dense/` until the mixture's step 10
-  shows how much they share.
+- Where `Shape` and the tensors by role live once they are one table for both pipelines
+  ("Qwen4 dense": yes, with the feed-forward dense or experts): they stay in `dense/` until the
+  mixture's step 10 moves them to `pipeline/`.
+- How the tensor split cuts Qwen4's stream mixers and its indexer (Q10 measures).

@@ -20,6 +20,8 @@ thiserror.workspace = true
 # The test of page-locked memory locks a mapping of its own.
 libc.workspace = true
 ares-gguf = { path = "../gguf" }
+# The generator, the weight blocks and the emulation the CUDA tests share.
+ares-testing = { path = "../testing" }
 
 [lints]
 workspace = true

@@ -73,7 +73,8 @@ fn every_block_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
             (Precision::Fast, CacheFormat::Q8),
         ] {
             let opts = Options { kv: (kv, kv), ..options(precision) };
-            let mut harness = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+            let mut harness =
+                Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
             // One row (decode kernels), eight (their limit), 21 (odd, tensor cores).
             for n in [1usize, 8, 21] {
                 let tokens = &ids[history..history + n];
@@ -228,7 +229,8 @@ fn forward_pass_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
                     continue;
                 }
                 let opts = Options { state: state_format, ..options(precision) };
-                let mut harness = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+                let mut harness =
+                    Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
                 // Rows in steps of 16, every row picked.
                 let (picks, last) = feed(&mut harness, &ids, 0, 16, true);
                 let agree_ref = picks.iter().zip(&ref_rows).filter(|(p, r)| **p == r.0).count();
@@ -273,7 +275,8 @@ fn forward_pass_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
                 );
 
                 // The same prompt as one wide step: only the last row's logits.
-                let mut wide = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+                let mut wide =
+                    Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
                 let (wide_pick, wide_last) = feed(&mut wide, &ids, 0, 256, false);
                 eprintln!(
                     "ERR logits_last one step of {n} rows {tag}: {:.2e} from the reference, pick {} (reference {})",
@@ -309,7 +312,8 @@ fn steps_in_graphs_give_the_bits_of_their_launches() {
     ] {
         let opts = Options { layouts, ..options(precision) };
         let run = |graphs: bool| {
-            let mut harness = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+            let mut harness =
+                Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
             harness.set_graphs(graphs);
             let bits = |logits: Vec<f32>| logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             let mut out = Vec::new();
@@ -376,7 +380,7 @@ fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
     for precision in [Precision::Exact, Precision::Fast] {
         let opts = options(precision);
         // The direct run: the prompt, then eight more tokens one at a time.
-        let mut plain = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+        let mut plain = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
         feed(&mut plain, &ids[..prompt], 0, 64, false);
         let mut want = Vec::new();
         for i in 0..8 {
@@ -384,7 +388,7 @@ fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, capture: &Path) {
         }
         // With drafts: a window of six rows of which three are accepted (the
         // rejected rows carry wrong tokens), then a window of five, all accepted.
-        let mut drafted = Harness::open(device, &c.shape(), &w, &opts, 1, 512).unwrap();
+        let mut drafted = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
         feed(&mut drafted, &ids[..prompt], 0, 64, false);
         let mut first: Vec<u32> = ids[prompt..prompt + 3].to_vec();
         first.extend([11u32, 12, 13]);

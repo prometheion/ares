@@ -10,6 +10,9 @@
 
 use ares_gguf::Gguf;
 
+use crate::dense::tensors::{
+    AttentionTensors, FfnTensors, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, Tensors,
+};
 pub use crate::files::Matrix;
 use crate::files::Table;
 use crate::qwen35::config::Config;
@@ -211,33 +214,110 @@ impl<'g> Weights<'g> {
     /// if it has one. A copy of the model's embedding, head and last norm in
     /// the file is left: the block uses the model's.
     pub fn with_mtp_file(mut self, file: &'g Gguf, c: &Config) -> Result<Self> {
-        let arch = file.architecture().unwrap_or("none");
-        if !is_mtp_file(file) {
-            return Err(Error::NotAnMtpFile { found: arch.to_owned() });
-        }
-        let key = |what: &str| file.u64(&format!("{arch}.{what}"));
-        let (blocks, width) = (key("block_count"), key("embedding_length"));
-        if blocks != Some(c.n_layer as u64 + 1) || width != Some(c.n_embd as u64) {
-            return Err(Error::MtpFileShape {
-                blocks: blocks.unwrap_or(0),
-                width: width.unwrap_or(0),
-                n_layer: c.n_layer,
-                n_embd: c.n_embd,
-            });
-        }
-        let mut table = Table::new(file);
-        self.nextn = Some(nextn(&mut table, c, c.n_layer)?);
-        for copy in ["token_embd.weight", "output.weight"] {
-            table.find(copy, &[c.n_embd as u64, c.n_vocab as u64])?;
-        }
-        table.find("output_norm.weight", &[c.n_embd as u64])?;
-        table.finish(OF, |_| true)?;
+        self.nextn = Some(mtp_of_file(file, c)?);
         Ok(self)
     }
 
     /// The matrix that turns the final hidden state into logits.
     pub fn head(&self) -> &Matrix<'g> {
         self.output.as_ref().unwrap_or(&self.token_embd)
+    }
+
+    /// The tensors by role, as the dense pipeline reads them: a copy of the small vectors,
+    /// the matrices still borrowed from the file. [`Tensors::from`] takes them without a copy.
+    pub fn tensors(&self) -> Tensors<'g> {
+        self.clone().into()
+    }
+}
+
+/// The MTP block of `file`, a file of its own ([`is_mtp_file`]), for a model of configuration
+/// `c`; refused by what it is when it is no such file or its shape is not the model's.
+pub(crate) fn mtp_of_file<'g>(file: &'g Gguf, c: &Config) -> Result<NextnWeights<'g>> {
+    let arch = file.architecture().unwrap_or("none");
+    if !is_mtp_file(file) {
+        return Err(Error::NotAnMtpFile { found: arch.to_owned() });
+    }
+    let key = |what: &str| file.u64(&format!("{arch}.{what}"));
+    let (blocks, width) = (key("block_count"), key("embedding_length"));
+    if blocks != Some(c.n_layer as u64 + 1) || width != Some(c.n_embd as u64) {
+        return Err(Error::MtpFileShape {
+            blocks: blocks.unwrap_or(0),
+            width: width.unwrap_or(0),
+            n_layer: c.n_layer,
+            n_embd: c.n_embd,
+        });
+    }
+    let mut table = Table::new(file);
+    let block = nextn(&mut table, c, c.n_layer)?;
+    for copy in ["token_embd.weight", "output.weight"] {
+        table.find(copy, &[c.n_embd as u64, c.n_vocab as u64])?;
+    }
+    table.find("output_norm.weight", &[c.n_embd as u64])?;
+    table.finish(OF, |_| true)?;
+    Ok(block)
+}
+
+// What the dense pipeline reads of a `qwen35` model is its tensors by role
+// (`crate::dense::tensors`): the names of the file stay here.
+
+impl<'g> From<Weights<'g>> for Tensors<'g> {
+    fn from(w: Weights<'g>) -> Self {
+        Tensors {
+            embedding: w.token_embd,
+            output_norm: w.output_norm,
+            output: w.output,
+            layers: w.layers.into_iter().map(LayerTensors::from).collect(),
+            mtp: w.nextn.map(MtpTensors::from),
+        }
+    }
+}
+
+impl<'g> From<Layer<'g>> for LayerTensors<'g> {
+    fn from(l: Layer<'g>) -> Self {
+        let mixer = match l.mixer {
+            Mixer::Recurrent(r) => MixerTensors::Recurrent(r.into()),
+            Mixer::Attention(a) => MixerTensors::Attention(a.into()),
+        };
+        let (mixer_norm, ffn_norm, ffn) = block_roles(l.block);
+        LayerTensors { mixer_norm, ffn_norm, mixer, ffn }
+    }
+}
+
+/// The norms in front of the two halves of a block, and its feed-forward part.
+fn block_roles(b: Block<'_>) -> (Vec<f32>, Vec<f32>, FfnTensors<'_>) {
+    let ffn = FfnTensors { gate: b.ffn_gate, up: b.ffn_up, down: b.ffn_down };
+    (b.attn_norm, b.post_attention_norm, ffn)
+}
+
+impl<'g> From<RecurrentWeights<'g>> for RecurrentTensors<'g> {
+    fn from(r: RecurrentWeights<'g>) -> Self {
+        let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
+        RecurrentTensors { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out }
+    }
+}
+
+impl<'g> From<AttentionWeights<'g>> for AttentionTensors<'g> {
+    fn from(a: AttentionWeights<'g>) -> Self {
+        let AttentionWeights { q, k, v, out, q_norm, k_norm } = a;
+        AttentionTensors { q, k, v, out, q_norm, k_norm }
+    }
+}
+
+impl<'g> From<NextnWeights<'g>> for MtpTensors<'g> {
+    fn from(n: NextnWeights<'g>) -> Self {
+        let (mixer_norm, ffn_norm, ffn) = block_roles(n.block);
+        MtpTensors {
+            mixer_norm,
+            ffn_norm,
+            attention: n.attention.into(),
+            ffn,
+            projection: n.eh_proj,
+            embedding_norm: n.enorm,
+            hidden_norm: n.hnorm,
+            head_norm: n.shared_head_norm,
+            embedding: n.embed_tokens,
+            head: n.shared_head_head,
+        }
     }
 }
 
