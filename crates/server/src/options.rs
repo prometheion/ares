@@ -368,7 +368,8 @@ pub const OPTIONS: &[Opt] = &[
          recurrent state that let a conversation continue from what was computed. Below the \
          limit the engine holds what the machine has available less a small headroom, and \
          gives memory back when other programs need it, the prompt cache first [default: \
-         all the machine has]",
+         all the machine has, or the memory limit of the server's control group where that \
+         is lower]",
     )
     .heading("Host memory."),
     Opt::model(

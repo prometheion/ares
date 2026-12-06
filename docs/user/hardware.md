@@ -102,7 +102,8 @@ place of the system's `libcuda.so.1`. The log names the library it loaded.
 ## RAM
 
 `--ram` is one upper limit for all page-locked host memory of the engine, for
-all loaded models together. The default is all the machine has.
+all loaded models together. The default is all the machine has, or the memory limit of the
+container or systemd scope the server runs in (cgroup `memory.max`) where that is lower.
 
 | Part | What it holds |
 | --- | --- |

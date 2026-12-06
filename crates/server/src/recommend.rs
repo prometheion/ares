@@ -100,13 +100,13 @@ impl Machine {
             && devices.len() == 2
             && peer(devices[0].ordinal, devices[1].ordinal)
             && peer(devices[1].ordinal, devices[0].ordinal);
-        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         Self {
             backend,
             devices,
             peers,
             refused,
-            ram: crate::selfcheck::machine::meminfo(&info, "MemTotal"),
+            // What the machine has, or its control group's limit where that is lower.
+            ram: ares_runtime::Meminfo::total(),
             drive: DriveFacts {
                 rotational: dir.and_then(crate::selfcheck::drive::rotational),
                 random: None,

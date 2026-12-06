@@ -51,6 +51,7 @@
 //! behind a lock; a booking is recorded in the same call that grants it, and
 //! a chunk gives its bytes back when it is dropped.
 
+mod cgroup;
 mod machine;
 
 use std::any::Any;

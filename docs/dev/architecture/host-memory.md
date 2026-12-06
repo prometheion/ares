@@ -1,7 +1,9 @@
 # Host memory
 
 There is one setting for RAM: the most the whole engine may use (`--ram`;
-without it, all the machine has). Inside that limit the users of memory make
+without it, all the machine has, or the memory limit of the control group the
+server runs in where that is lower: a container, a systemd scope with
+`MemoryMax`; `crates/runtime/src/ram/cgroup.rs`). Inside that limit the users of memory make
 room for each other; nobody is given a fixed share. The limit only caps what
 the engine holds. What it really holds follows the machine: page-locked
 memory is the one kind the kernel cannot take back (it is neither swapped nor
@@ -135,7 +137,14 @@ so the broker went.)
 
 **The rule** (`crates/runtime/src/ram/machine.rs`: `Rule`, `Follow`,
 `Machine`). One watch per process reads `MemAvailable` every 50 ms, and every
-5 ms while a release is under way.
+5 ms while a release is under way. Inside a control group with a memory limit
+it takes the lower of that and what the group still allows (`Meminfo`): per
+group, its own and every one above it, the limit (`memory.max` or
+`memory.high` of cgroup v2, `memory.limit_in_bytes` of v1) less what the group
+holds beyond its inactive page cache (`memory.current` and `inactive_file`).
+The kernel counts page-locked memory against the group, and kills a process
+whose group holds more than its limit; `/proc/meminfo` says only what the
+machine has.
 
 - *The headroom* is what the engine leaves available. It is not a round
   number but the sum of two things that can be stated. First, what the kernel
@@ -287,7 +296,8 @@ SSD, which reads checkpoints out of the places and writes them back in; the
 rules for that are under "In RAM" and "On SSD".
 
 The limit is `GpuConfig::ram_limit`, which the server sets from `--ram`
-(default: all the machine has; the log states it, what the machine has
+(default: all the machine has, or the control group's limit where that is lower; the log
+states it, what the machine has
 available and the headroom at that moment), less the most the buffers of
 checkpoints in transit to the drive take when `--cache` is given, since those
 are host memory of the engine that the books do not hold. For a model with a

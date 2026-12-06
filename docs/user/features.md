@@ -48,7 +48,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Claude Code's billing stamp | pinned on `/v1/messages` as upstream llama.cpp does, so its turns hit the cache |
 | Prompt cache in RAM | inside `--ram`, the lowest user of it; one checkpoint place is always kept, as the cards lock it (a chunk of 32 MiB per card for small places) |
 | Prompt cache on SSD | `--cache <DIR>`, `--cache-size`; a conversation resumes after an unload and a restart, and an earlier turn asked again resumes from its own checkpoint |
-| One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it |
+| One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it; in a container or a systemd scope it keeps to the group's memory limit (cgroup v2 and v1) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a device that drives a display or that other programs use keeps a reserve for them without asking |
 | Usage profile | Flash-Next fills its expert tiers from a profile of use at the start |
 

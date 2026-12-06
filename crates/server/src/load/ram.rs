@@ -295,7 +295,8 @@ impl Budget {
 }
 
 /// The most host RAM the engine may use: what the operator named, or all the
-/// machine has. Below that limit the engine follows the machine
+/// machine has (the limit of the process's control group where that is lower:
+/// [`Meminfo::total`]). Below that limit the engine follows the machine
 /// ([`Machine`]): its elastic memory is what is available less a headroom.
 /// `needs` is what the engine must page-lock to run at all (its step buffers,
 /// and what else a model or the prompt cache cannot do without), by what it
@@ -330,7 +331,15 @@ fn ram_limit_of(
         None => match Meminfo::total() {
             Some(total) => (
                 total.max(required),
-                format!("all the machine has; {follows}; --ram sets a lower limit"),
+                match Meminfo::group_limit() {
+                    Some(limit) if limit <= total => format!(
+                        "the memory limit of the control group the server runs in ({} of \
+                         memory.max or memory.high, below what the machine has); {follows}; \
+                         --ram sets a lower limit",
+                        Bytes(limit)
+                    ),
+                    _ => format!("all the machine has; {follows}; --ram sets a lower limit"),
+                },
             ),
             None => (
                 required,
