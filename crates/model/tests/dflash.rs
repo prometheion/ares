@@ -126,7 +126,7 @@ fn a_causal_drafter_attends_only_the_rows_of_the_block_up_to_its_own() {
         assert_eq!(c.causal, causal);
         let reference = Reference::new(c.clone(), Weights::load(&gguf, &c).unwrap());
         let d = c.n_embd;
-        let mut rng = Normal(0xca05_a1);
+        let mut rng = Normal(0x00ca_05a1);
         const CONTEXT: u32 = 10;
         let mut cells = Cells::default();
         let taps = rng.vec(CONTEXT as usize * c.tap_values(), 1.0);
