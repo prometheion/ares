@@ -19,7 +19,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #186 the MTP block's second link;
   - #171 the first links of a chain at every step;
   - #17 a window priced by its rows' misses;
-  - #21 the drafted rows' experts read ahead, and draft trees;
+  - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #164 the drafter chosen at load by a margin;
   - #192 the MTP block's experts in the tiers;
   - #199 a drafts test that tells a fault from noise.
@@ -53,7 +53,10 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 
 ## 3. DFlash and the prompt cache on mixtures
 
-- **DFlash:** #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
+- **Draft trees, in this order:**
+  1. #14 few-row kernels: a step of 8 to 16 rows should cost little more than one. Trees and chains gain only when that holds, on dense and mixture models alike.
+  2. #21 draft trees as a shared block: one verification for every drafter (DFlash, MTP, n-gram) and both pipelines, the tree filled from the DFlash lattice with MTP links mixed in, and on mixtures the tree's experts read ahead.
+  3. DFlash on mixtures: #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
 - **The prompt cache:**
   - #161 resume a prompt at its end: an agent turn asked again;
   - #77 a shared system prompt with one checkpoint place;
@@ -74,7 +77,7 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 
 ## 5. Kernels and dense models
 
-- **Few-row steps, the 27B's gaps and prompt attention:** #14, #18, #15.
+- **The 27B's gaps and prompt attention:** #18, #15. (Few-row steps, #14, moved to step 3.)
 - **Measured choices:** #150, #57.
 - **Experts with gate and up in two types:** #27.
 - **GPU classes:** #25 (Blackwell beyond one card, FP4/FP8), #26 (Turing, help wanted).
