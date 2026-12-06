@@ -1719,7 +1719,15 @@ impl Part {
         }
         self.mark(stream, Phase::Other)?;
         if let Some(prune) = self.prune.as_ref().filter(|_| n <= MAX_BATCH) {
-            prune.begin(stream)?;
+            if prune.from_table() {
+                // A drafter's layer: what its slot table names now is what the step reads.
+                let table = self.expert_at[0].table;
+                let n_experts = self.w.layers[0].moe.shape.n_experts;
+                // SAFETY: the table is the store's for the layer, the bytes the pruning's.
+                unsafe { self.experts.present(stream, table, prune.layer(0).cached, n_experts)? };
+            } else {
+                prune.begin(stream)?;
+            }
         }
         // The predictions of the step before read rows this step writes again.
         self.predictions_done(stream)?;
@@ -2742,6 +2750,10 @@ impl Part {
                     let owner = owner.ptr().offset(i as u64 * u64::from(w.shape.n_experts));
                     self.q4.route_split(stream, full, owner, record, to, zero, cap)?;
                 }
+            }
+            if let Some(block) = &self.mtp {
+                // The store learns a drafter's picks from these, after the step.
+                self.experts.count_picks(stream, &w.shape, record, block.counts(), rows)?;
             }
             self.routed[i].record(stream)?;
             if self.role != Role::Worker {

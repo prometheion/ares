@@ -173,8 +173,7 @@ fn build(
         ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
     let reader = Reader::open_gguf(&gguf, reader).unwrap();
     let layers =
-        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, resident: false };
-            LAYERS];
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
     // What a RAM slot takes is the plan's business; ask it with a large
     // budget first.
     let mut config =

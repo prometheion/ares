@@ -51,65 +51,74 @@ fn a_missing_pick_comes_from_the_file_into_a_slot() {
 }
 
 #[test]
-fn a_resident_layer_holds_all_its_experts_outside_the_tiers_and_never_misses() {
+fn a_drafters_layer_is_in_the_tiers_and_reads_what_its_links_pick_and_keeps_its_slots_while_it_drafts()
+ {
     let dir = Scratch::new();
     let gguf = model(&dir);
     let map =
         ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
     let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
-    // Layer 0 is a drafter's: all 16 experts stay in VRAM. The other two
-    // share what is left, 4 slots each.
+    // Layer 0 is a drafter's: in the tiers like the others, 4 slots each.
     let mut layers =
-        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, resident: false };
-            LAYERS];
-    layers[0].resident = true;
-    let vram = (16 + 2 * 4) * SLOT_BYTES;
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    layers[0].drafter = true;
+    let vram = 3 * 4 * SLOT_BYTES;
     let mut config = StoreConfig::new(1, 2, vec![vram], u64::MAX / 4);
     config.vram_reserve = 1;
-    config.rebalance_every = 1;
     recent_first(&mut config);
     let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
     config.ram_bytes = 64 * probe.ram_slot_bytes(1);
-    let plan = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
-    assert_eq!(plan.slots(0).0, 16, "every expert of the resident layer");
-    assert_eq!((plan.slots(1).0, plan.slots(2).0), (4, 4));
+    let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+    assert_eq!((plan.slots(0).0, plan.slots(1).0, plan.slots(2).0), (4, 4, 4));
     assert_eq!(plan.vram_bytes(0), vram);
-    // A budget that does not hold the resident experts and the others' floor
-    // is refused, and says why.
-    let small = StoreConfig { vram_bytes: vec![15 * SLOT_BYTES], ..config.clone() };
-    let refused = StorePlan::new(small, &map, &reader, &layers, None).unwrap_err().to_string();
-    assert!(refused.contains("resident"), "{refused}");
-    let short = StoreConfig { vram_bytes: vec![17 * SLOT_BYTES], ..config.clone() };
-    assert!(StorePlan::new(short, &map, &reader, &layers, None).is_err());
 
     let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
     let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
     let mut rig =
         Rig { store: ExpertStore::new(plan, map, reader, vec![device], region).unwrap(), dir };
-    assert!(rig.store.is_resident(0) && !rig.store.is_resident(1));
-    // Filled once, through the few RAM slots the layer passes its experts
-    // through.
-    rig.fill(0, &(0..EXPERTS).collect::<Vec<_>>());
-    for expert in 0..EXPERTS {
-        rig.assert_usable(0, expert);
-    }
+    assert!(rig.store.is_drafter(0) && !rig.store.is_drafter(1));
+    // A drafter's layer never misses and has no transit.
+    assert_eq!(rig.store.transit_pool(0), None);
+    // Filled from a list as far as its slots go, the rest into RAM: experts 8 to 15 are in
+    // no tier.
+    rig.fill(0, &(0..8).collect::<Vec<_>>());
+    let held: Vec<u32> = (0..EXPERTS).filter(|e| rig.store.in_vram(0, *e)).collect();
+    assert_eq!(held, [0, 1, 2, 3]);
+    assert!(!rig.store.in_ram(0, 12) && !rig.store.in_vram(0, 12));
     rig.store.take_stats();
-    // Steps that use every expert of the other layers in turn, with heat that
-    // forgets fast and slots that move between layers at every step: the
-    // resident layer gives up nothing and finds every pick.
-    for round in 0..8u32 {
-        let others = [round * 2 % EXPERTS, (round * 2 + 1) % EXPERTS];
-        rig.step(&[&[round % EXPERTS, (round + 5) % EXPERTS][..], &others[..], &others[..]]);
-    }
+
+    // The links of a step that only drafted picked experts 12 and 13: the store hears of it
+    // as counts after the step, and reads them from the file into RAM as guesses, from where
+    // the steps after can promote them into VRAM by their heat.
+    let mut counts = vec![0u32; EXPERTS as usize];
+    counts[12] = 3;
+    counts[13] = 2;
+    counts[1] = 4;
+    rig.store.drafting(true);
+    rig.store.drafting(false);
+    rig.store.drafter_picked(0, &counts);
+    rig.settle();
+    assert!(rig.store.in_ram(0, 12) && rig.store.in_ram(0, 13), "read by what the links picked");
     let stats = rig.store.take_stats();
-    assert!(stats.evictions > 0, "the other layers churn: {stats:?}");
-    for expert in 0..EXPERTS {
-        rig.assert_usable(0, expert);
+    assert_eq!(stats.picks, 0, "a drafter's picks are no misses or hits: {stats:?}");
+
+    // While a step that only drafts runs, nothing of the drafter's layer is evicted: a fill
+    // that would bring hotter experts waits for its end.
+    let before: Vec<u32> = (0..EXPERTS).filter(|e| rig.store.in_vram(0, *e)).collect();
+    let mut counts = vec![0u32; EXPERTS as usize];
+    counts[5] = 50;
+    counts[6] = 50;
+    rig.store.record_counts(0, &counts, 1.0);
+    rig.store.drafting(true);
+    let mut fill = rig.store.plan_listed_fill(&[(0, vec![5, 6])], FillOrder::File);
+    rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+    rig.settle();
+    let during: Vec<u32> = (0..EXPERTS).filter(|e| rig.store.in_vram(0, *e)).collect();
+    assert_eq!(during, before, "nothing of the layer moves while it drafts");
+    for expert in &before {
+        rig.assert_usable(0, *expert);
     }
-    assert_eq!(rig.store.slots(0).0, 16);
-    rig.store.begin_step();
-    assert_eq!(rig.store.routed(0, &[1, 7, 15]).unwrap(), 0);
-    rig.store.end_step().unwrap();
+    rig.store.drafting(false);
 }
 
 #[test]
@@ -586,7 +595,7 @@ mod hybrid {
             device: 0,
             offsets: [0, SHAPE.up_offset().unwrap(), SHAPE.down_offset().unwrap()],
             slot_bytes,
-            resident: false,
+            drafter: false,
         };
         (dir, map, reader, [spec; LAYERS])
     }
@@ -907,6 +916,55 @@ mod hybrid {
         rig.store.end_step().unwrap();
         assert_eq!(rig.store.stats().promotions, before + 1);
         assert_eq!(rig.store.device(0).entry(layer, expert), -1, "the device has not run");
+    }
+
+    /// A drafter's layer has no misses to bring its experts in: the heat of its links' picks
+    /// promotes them from RAM into VRAM between steps, as the heat of any layer does.
+    #[test]
+    fn a_drafters_layer_promotes_what_its_links_pick() {
+        let (dir, map, reader, mut layers) = model();
+        layers[0].drafter = true;
+        let slot_bytes = layers[0].slot_bytes;
+        let mut config = StoreConfig::new(1, 2, vec![4 * slot_bytes * LAYERS as u64], u64::MAX / 4);
+        config.vram_reserve = 0;
+        config.rebalance_every = 0;
+        let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+        config.ram_bytes = 8 * probe.ram_slot_bytes(0) * LAYERS as u64;
+        let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+        assert_eq!(plan.slots(0), (4, 8));
+        let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
+        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+        let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+        let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], Serve::Cpu).unwrap();
+        let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+        let mut rig = Rig { store, act: quantize_activations(&x, 256), _dir: dir };
+        fast_link(&mut rig);
+        let mut fill = rig.store.plan_listed_fill(&[(0, (0..10).collect())], FillOrder::File);
+        rig.until("the fill", |store| store.is_settled() && store.device(0).waiting() == 0);
+        while !fill.is_done() {
+            rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+            rig.until("the fill", |store| store.is_settled() && store.device(0).waiting() == 0);
+        }
+        assert!((0..4).all(|e| rig.store.in_vram(0, e)));
+        assert!(rig.store.in_ram(0, 8) && !rig.store.in_vram(0, 8));
+        // The chains pick 8 and 9 again and again; the steps of the model run between.
+        let mut counts = vec![0u32; EXPERTS as usize];
+        counts[8] = 3;
+        counts[9] = 3;
+        for _ in 0..4 {
+            rig.store.drafting(true);
+            rig.store.drafting(false);
+            rig.store.drafter_picked(0, &counts);
+            rig.store.begin_step();
+            rig.store.end_step().unwrap();
+            rig.until("the uploads", |store| store.device(0).waiting() == 0 && store.is_settled());
+        }
+        rig.until("the entries", |store| {
+            store.device(0).entry(0, 8) >= 0 && store.device(0).entry(0, 9) >= 0
+        });
+        assert!(rig.store.in_vram(0, 8) && rig.store.in_vram(0, 9), "promoted by their heat");
+        assert!(rig.store.stats().promotions >= 2);
     }
 
     /// An expert of the running step gets a table entry or a claim, never
@@ -1400,7 +1458,7 @@ mod device {
             device: 0,
             offsets: [0, up_offset, down_offset],
             slot_bytes,
-            resident: false,
+            drafter: false,
         };
         let layers = [spec; LAYERS];
         // Slots for what one step of eight rows can pick, which is half of
@@ -2000,10 +2058,10 @@ fn a_store_without_transit_says_so() {
     rig.store.transit_guess(0, &[1], None).unwrap();
 }
 
-/// A resident layer (a drafter's experts, in more bits than the model's) never misses: the
-/// transit slots of its device are as wide as the other layers' slots, and its own misses
-/// have no transit. Sized by the resident layer, transit took 3.5 times the bytes on the
-/// device with Unsloth's Q8_0 MTP block (5 MiB experts against 1.4) out of its slots.
+/// A drafter's layer (its experts in more bits than the model's) never misses: the transit
+/// slots of its device are as wide as the other layers' slots, and its own misses have no
+/// transit. Sized by the drafter's layer, transit took 3.5 times the bytes on the device with
+/// Unsloth's Q8_0 MTP block (5 MiB experts against 1.4) out of its slots.
 #[test]
 fn transit_is_sized_by_the_layers_that_can_miss() {
     let dir = Scratch::new();
@@ -2012,10 +2070,10 @@ fn transit_is_sized_by_the_layers_that_can_miss() {
         ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
     let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
     let mut layers =
-        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, resident: false };
-            LAYERS];
-    layers[0] = LayerSpec { slot_bytes: 4 * SLOT_BYTES, resident: true, ..layers[0] };
-    let vram = (16 * 4 + 2 * 4 + 2) * SLOT_BYTES;
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    layers[0] = LayerSpec { slot_bytes: 4 * SLOT_BYTES, drafter: true, ..layers[0] };
+    // Four rounds of a slot in every layer (4 + 1 + 1 slots' bytes each) and the transit.
+    let vram = (4 * 6 + 2) * SLOT_BYTES;
     let mut config = StoreConfig::new(1, 2, vec![vram], u64::MAX / 4);
     config.vram_reserve = 1;
     config.transit_slots = vec![2];
@@ -2024,13 +2082,12 @@ fn transit_is_sized_by_the_layers_that_can_miss() {
     config.ram_bytes = 64 * probe.ram_slot_bytes(1);
     let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
     assert_eq!(plan.transit_bytes(0), 2 * SLOT_BYTES, "two slots of the missing layers' width");
-    assert_eq!(plan.slots(0).0, 16, "every expert of the resident layer");
-    assert_eq!((plan.slots(1).0, plan.slots(2).0), (4, 4), "the rest of the budget");
+    assert_eq!((plan.slots(0).0, plan.slots(1).0, plan.slots(2).0), (4, 4, 4), "by rounds");
     let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
     let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
     let mut rig =
         Rig { store: ExpertStore::new(plan, map, reader, vec![device], region).unwrap(), dir };
-    assert!(rig.store.transit_pool(0).is_none(), "the resident layer has no transit");
+    assert!(rig.store.transit_pool(0).is_none(), "the drafter's layer has no transit");
     assert!(rig.store.transit_want(0, &[1]).is_err());
     let (_, stride, slots) = rig.store.transit_pool(1).unwrap();
     assert_eq!((stride, slots), (SLOT_BYTES, 2));
@@ -2508,7 +2565,7 @@ fn give_up_pieces_of_two_pools(
         device: 0,
         offsets: [0, len, 2 * len],
         slot_bytes: 3 * len,
-        resident: false,
+        drafter: false,
     };
     let layers: Vec<LayerSpec> =
         (0..5).map(|layer| spec(if layer < 4 { SMALL } else { LARGE } as u64)).collect();
@@ -2945,7 +3002,7 @@ fn a_loan_takes_the_last_slots_of_every_pool_it_asks_and_gives_them_back() {
         device: 0,
         offsets: [0, len, 2 * len],
         slot_bytes: 3 * len,
-        resident: false,
+        drafter: false,
     };
     let layers: Vec<LayerSpec> =
         (0..5).map(|layer| spec(if layer < 4 { SMALL } else { LARGE } as u64)).collect();

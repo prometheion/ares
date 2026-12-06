@@ -16,9 +16,16 @@
 //!   ([`Part::enqueue_keys`]), in steps of up to [`MAX_BATCH`] rows.
 //! - **Links.** The whole layer, the final mixer and the draft head: the first
 //!   rows of the model's output head as the head view orders them. The
-//!   block's experts are resident in VRAM (layer 0 of the expert store), so a
-//!   link never waits for the store, and the chain stays on the device: the
-//!   host neither waits for a link nor reads its picks before the step ends.
+//!   block's experts are layer 0 of the expert store, a drafter's layer in the
+//!   tiers by its heat: a link leaves out a pick that VRAM does not hold
+//!   (`kernels/expert_drafter.cuh`), so it never waits for the store, and the
+//!   chain stays on the device: the host neither waits for a link nor reads
+//!   its picks before the step ends. The store learns the links' picks from
+//!   counts the device keeps, after the step ([`MtpBlock::take_picks`]).
+//! - **The embedding of a drafted token.** The next link starts from the row
+//!   of the embedding table of the token the link before drafted, which only
+//!   the device knows: the rows of every token a link can pick lie in
+//!   page-locked RAM, and a link reads its one row over the bus.
 //! - **State that is put back.** The indexer's carried keys of a sequence are
 //!   saved behind link 0 and put back behind the last link; keys and values of
 //!   the links' cells are written again when the model has passed them.
@@ -45,7 +52,8 @@ use std::sync::Arc;
 
 use ares_core::Ledger;
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, KeptRows, LayerKernels, MAX_BATCH, Segment, Stream,
+    Device, DeviceBuffer, DevicePtr, KeptRows, LayerKernels, MAX_BATCH, PinnedBuffer, Segment,
+    Stream,
 };
 use ares_runtime::ModelError;
 
@@ -72,8 +80,8 @@ pub struct MtpReport {
     pub pools: u64,
     /// Bytes of its scratch, carries, tables and step records.
     pub buffers: u64,
-    /// Rows of the embedding table kept on the device for the tokens a link
-    /// can pick (the head view's), and their bytes.
+    /// Rows of the embedding table kept in page-locked RAM for the tokens a
+    /// link can pick (the head view's), and their bytes.
     pub kept_rows: u32,
     pub kept_bytes: u64,
 }
@@ -121,15 +129,18 @@ pub(super) struct MtpBlock {
     layers: LayerKernels,
     /// Keys, values and indexer keys of the block's cells, for every page.
     pools: DeviceBuffer,
-    /// The rows of the embedding table of the tokens a link can pick, and
-    /// their tokens when they are not the first ones: the driver reads them.
-    _kept: DeviceBuffer,
+    /// The rows of the embedding table of the tokens a link can pick, in
+    /// page-locked RAM the device reads over the bus, and their tokens when
+    /// they are not the first ones: the driver reads them.
+    _kept: PinnedBuffer,
     _kept_tokens: Option<DeviceBuffer>,
     serial: u32,
     wide: u64,
     head_rows: u32,
     watch: Arc<std::sync::Mutex<Watch>>,
     asked: Vec<Asked>,
+    /// The step that ran last counted the picks of its links.
+    counted: bool,
     report: MtpReport,
 }
 
@@ -285,15 +296,14 @@ impl MtpBlock {
         let pool_bytes = part.pool_bytes();
         ledger.reserve("qwen4exp MTP block K, V and keys", pool_bytes)?;
         let pools = DeviceBuffer::new(device, pool_bytes.max(64))?;
-        // The rows of the embedding table of the tokens a link can pick.
+        // The rows of the embedding table of the tokens a link can pick, in
+        // page-locked RAM (the model counts them in what it needs of `--ram`):
+        // a link reads one row of them over the bus.
         let shape = table.shape();
         let tokens = view.draft_tokens();
         let kept_bytes = u64::from(view.rows) * shape.row_bytes();
-        ledger.reserve("qwen4exp MTP block: kept embedding rows", kept_bytes)?;
-        let kept = DeviceBuffer::new(device, kept_bytes.max(64))?;
-        let mut bytes = vec![0u8; kept_bytes as usize];
-        table.stage(&tokens, &mut bytes)?;
-        kept.write(0, &bytes)?;
+        let (mut kept, kept_at) = PinnedBuffer::mapped(device, kept_bytes.max(64) as usize)?;
+        table.stage(&tokens, &mut kept[..kept_bytes as usize])?;
         let kept_tokens = if view.order.is_none() {
             None
         } else {
@@ -304,7 +314,7 @@ impl MtpBlock {
         };
         let wide = c.wide() as u64;
         let kept_rows = KeptRows {
-            rows: kept.ptr(),
+            rows: kept_at,
             tokens: kept_tokens.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr),
             count: view.rows,
         };
@@ -331,7 +341,7 @@ impl MtpBlock {
             index,
             weights,
             pools: pool_bytes,
-            buffers: ledger.reserved() - before - weights - pool_bytes - kept_bytes,
+            buffers: ledger.reserved() - before - weights - pool_bytes,
             kept_rows: view.rows,
             kept_bytes,
         };
@@ -347,6 +357,7 @@ impl MtpBlock {
             head_rows: view.rows,
             watch,
             asked: Vec::new(),
+            counted: false,
             report,
         })
     }
@@ -490,7 +501,23 @@ impl MtpBlock {
                 pools,
                 only,
             )
-        })
+        })?;
+        // The picks of the step's links, for the store once the step has run.
+        if !self.asked.is_empty() {
+            self.part.enqueue_pick_counts(stream)?;
+            self.counted = true;
+        }
+        Ok(())
+    }
+
+    /// The picks per expert of the links of the step that ran last, for the
+    /// store's heat of the block's layer; empty when it ran no link. Call it
+    /// once the step has ended on the device.
+    pub(super) fn take_picks(&mut self) -> Vec<u32> {
+        match std::mem::take(&mut self.counted) {
+            true => self.part.pick_counts(),
+            false => Vec::new(),
+        }
     }
 
     /// The step's list of drafts, which every drafter of the device writes at

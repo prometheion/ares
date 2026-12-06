@@ -89,9 +89,8 @@ impl<D: SlotDevice> ExpertStore<D> {
                 pools.push(PoolPieces::default());
                 continue;
             };
-            let resident = members.iter().any(|l| self.layers[*l].resident);
             let (piece, n) = self.devices[pool.place].pieces(self.layers[*first].device_pool);
-            let elastic = !resident && piece > 0 && n > 0 && pool.slots > 0;
+            let elastic = piece > 0 && n > 0 && pool.slots > 0;
             pools.push(PoolPieces {
                 elastic,
                 piece,

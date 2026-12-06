@@ -99,7 +99,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             .filter(|p| pools[*p].place == device)
             .map(|p| {
                 let members: Vec<usize> = (0..self.layers.len())
-                    .filter(|l| self.vram.pool_of[*l] == p && !self.layers[*l].resident)
+                    .filter(|l| self.vram.pool_of[*l] == p && !self.layers[*l].drafter)
                     .collect();
                 (p, members)
             })

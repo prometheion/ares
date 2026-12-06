@@ -527,9 +527,14 @@ impl Flow {
                 self.lend(&mut feed)?;
             }
             self.on_loan.store(wide, Ordering::Release);
-            if let Some((windows, worth)) = windows {
-                feed.begin_step(rows)?;
-                feed.store.set_windows(windows, worth);
+            match windows {
+                Some((windows, worth)) => {
+                    feed.begin_step(rows)?;
+                    feed.store.set_windows(windows, worth);
+                }
+                // The links read the drafter's slots that its table names when each begins:
+                // none of them is evicted until the step has ended.
+                None => feed.store.drafting(true),
             }
             self.begun.store(step, Ordering::Release);
         }
@@ -881,6 +886,15 @@ impl Flow {
         }
     }
 
+    /// The links of the MTP block of the step that only drafted picked
+    /// `counts[e]` times expert `e` of the block's layer (store layer 0): heat of
+    /// that layer, which brings into VRAM what the chains use.
+    pub(super) fn drafter_picked(&self, counts: &[u32]) {
+        if counts.iter().any(|n| *n > 0) {
+            self.lock_feed().store.drafter_picked(0, counts);
+        }
+    }
+
     /// A part has ended its step on the device: the last of them ends it for
     /// the store, unless it only drafted (`store` false).
     pub(super) fn finish(&self, store: bool) -> Result<(), ModelError> {
@@ -890,6 +904,9 @@ impl Flow {
                 HostClock::add(&self.host.finish, began);
             });
             let mut feed = self.lock_feed();
+            // A step that only drafted has ended on every device: its links read the
+            // drafter's slots no more.
+            feed.store.drafting(false);
             if store {
                 // What the watch over the devices' memory allows now: the end
                 // of the step gives what is above it.

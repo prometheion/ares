@@ -199,7 +199,10 @@ types). Where they come from (`blocks/rows.rs`):
   nothing). A device without an MTP block keeps no row. The newest token of
   a chain, which the host knows, is staged with the MTP block's records.
   The gather takes a row from the kept rows when they hold its token and
-  from the staged row of its position otherwise.
+  from the staged row of its position otherwise. A mixture's MTP block keeps
+  them in page-locked RAM mapped for the device instead (since 2026-12-06), a
+  row a link over the bus, beside the expert slots they would cost
+  ([`flash-next.md`](flash-next.md)).
 - **A tied head** (a file without `output.weight`, whose head is the table)
   is a head like any other: its rows are laid out as the head's rows, in the
   layout that measures faster, and the embedding adds nothing. With a draft

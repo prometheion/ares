@@ -79,29 +79,16 @@ pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
 }
 
 /// What the drafters take of the bytes for expert slots on the device with
-/// the head of `model`, for the plan of the context: the tensors of the MTP
-/// block in `mtp` (its experts stay resident there) and the rows of the
-/// model's embedding table it keeps there (those of the draft vocabulary of
-/// `draft_rows` tokens, or of every token: 497 MiB for Flash-Next), and the
-/// weights of the DFlash drafter `dflash`, each with a margin of 128 MiB for
-/// its pools and buffers.
-pub fn drafter_bytes(
-    model: &Gguf,
-    mtp: Option<&Gguf>,
-    dflash: Option<&crate::dflash::File>,
-    draft_rows: Option<u32>,
-) -> u64 {
+/// the head, for the plan of the context: the tensors of the MTP block in
+/// `mtp` but its experts (which are in the tiers of the expert store, a layer
+/// of it), and the weights of the DFlash drafter `dflash`, each with a margin
+/// of 128 MiB for its pools and buffers. The rows of the embedding table the
+/// MTP block reads for the tokens it drafts lie in page-locked RAM, which the
+/// model counts in what it needs to run (272.8 MiB for Qwen4-35B-A3B, 497 MiB
+/// for Flash-Next, fewer with a draft vocabulary).
+pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -> u64 {
     const MARGIN: u64 = 128 << 20;
-    let kept_rows = || {
-        model.tensor(crate::blocks::rows::TOKEN_EMBD).map_or(0, |t| {
-            let dims = t.dims.as_slice();
-            let n_embd = dims.first().copied().unwrap_or(0);
-            let n_vocab: u64 = dims.iter().skip(1).product();
-            let row = t.ty.bytes_for(n_embd).unwrap_or(0);
-            draft_rows.map_or(n_vocab, |rows| u64::from(rows).min(n_vocab)) * row
-        })
-    };
-    mtp.map_or(0, |file| MtpWeights::file_bytes(file) + kept_rows() + MARGIN)
+    mtp.map_or(0, |file| MtpWeights::dense_file_bytes(file) + MARGIN)
         + dflash.map_or(0, |file| file.bytes() + MARGIN)
 }
 
@@ -178,9 +165,8 @@ pub fn widest_rows<E>(
 /// good, which the slots lose, as do the parcels a split by layers hands the
 /// residual over in (80 KiB a row on the receiving device); what is estimated
 /// here leaves a tenth of the lendable room spare for what the plan of the
-/// store takes besides (transit). What the drafters take on the device with the head (the
-/// MTP block's experts stay resident there) the placement has taken out of that device's
-/// slots already ([`Options::drafter_bytes`]).
+/// store takes besides (transit). What the drafters take on the device with the head the
+/// placement has taken out of that device's slots already ([`Options::drafter_bytes`]).
 pub fn batch_rows(
     gguf: &Gguf,
     devices: &[Device],
@@ -203,7 +189,7 @@ pub fn batch_rows(
     let rounds: Vec<(u64, Vec<u64>)> = (0..devices.len())
         .map(|d| {
             let mut sizes: Vec<(u64, u64)> = Vec::new();
-            for spec in layout.specs.iter().filter(|s| s.device == d && !s.resident) {
+            for spec in layout.specs.iter().filter(|s| s.device == d && !s.drafter) {
                 match sizes.iter_mut().find(|(size, _)| *size == spec.slot_bytes) {
                     Some((_, sum)) => *sum += spec.slot_bytes,
                     None => sizes.push((spec.slot_bytes, spec.slot_bytes)),
