@@ -270,8 +270,10 @@ async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
         );
     }
     // It is prose, which no JSON value is, and which the schema would have
-    // refused from its first character.
-    assert!(thinking.len() > 40, "the model did not think: {ruled}");
+    // refused from its first character. How long is the model's business:
+    // Qwen4-35B-A3B thinks one line about this question ("Simple arithmetic:
+    // 3 + 4 = 7.", 29 bytes).
+    assert!(thinking.trim().len() > 10, "the model did not think: {ruled}");
     assert!(serde_json::from_str::<Value>(thinking.trim()).is_err(), "{thinking:?}");
 
     // The answer obeys once the thinking is over. When that is, is the
@@ -312,8 +314,8 @@ async fn with_thinking_on_the_thinking_is_free_and_the_answer_obeys() {
     let reasoning = reasoning_of(&choice);
     let text = message["content"].as_str().unwrap_or_default();
     // The thinking came first and is the start of the free thinking above, or
-    // all of it.
-    assert!(reasoning.len() > 40, "the reply left its thinking at once: {message}");
+    // all of it (as above, the 35B's is one line).
+    assert!(reasoning.trim().len() > 10, "the reply left its thinking at once: {message}");
     let shared = reasoning.len().min(thinking.len());
     let same = reasoning.is_char_boundary(shared)
         && thinking.is_char_boundary(shared)
