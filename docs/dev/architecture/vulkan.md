@@ -413,13 +413,13 @@ same references.
 | Family (CUDA) | Entry points | What | Vulkan |
 | --- | --- | --- | --- |
 | Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | the attention, recurrent and shared-expert matrices | has (the dense model's) |
-| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | missing |
+| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | has for the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the types the files store these matrices in); other types refused by name |
 | Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
-| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below); `read_down`, `read_up` missing |
+| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below): a read runs unfused (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`); `read_down`, `read_up` missing |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | has (below) |
 | N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has; the rows in the floats, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL (the files' tables), other types refused by name |
@@ -506,4 +506,11 @@ reference selection and every list of its own kind of entry; the hand-over's pie
 cells from their start and add up to the lists. The plain data of `Q4Kernels` (the indexer's and
 the n-gram block's shapes, the hand-over record) are twins of `ares-cuda`'s, held to each other
 by `crates/gpu/tests/q4_twins.rs`.
+
+**The exact products** (`Kernels::matvec_exact`, `shaders/mmvx.glsl` with the decoder
+`shaders/exact_value.glsl`, which the n-gram rows share): the float kernel (`mmvf.glsl`, which
+takes the decoder through two macros) with each weight decoded as ggml decodes it, so its sums run
+in the float kernel's order. Tested on both cards: the bits of the F32 kernel on the decoded
+matrix for Q8_0, Q4_0, Q5_0, IQ4_NL and BF16, within 1e-6 for Q4_1 and Q5_1, and within 1e-5 of
+the product in f64.
 

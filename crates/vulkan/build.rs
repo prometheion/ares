@@ -158,6 +158,12 @@ const EXPERT_ROWS: [u32; 4] = [1, 2, 4, 8];
 const EXPERT_ROLES: [(&str, &str, u32, u32); 2] =
     [("gate_up", "EXPERT_GATE_UP", 8, 1), ("down", "EXPERT_DOWN", 4, 2)];
 
+/// The quantized types of the weight kernel that multiplies unquantized activations
+/// (`shaders/mmvx.glsl`, `Kernels::matvec_exact`): the name and the ggml type id. The types the
+/// files store the matrices of qwen4exp's stream mixers and n-gram block in that are not floats.
+const EXACT_TYPES: [(&str, u32); 6] =
+    [("q4_0", 2), ("q4_1", 3), ("q5_0", 6), ("q5_1", 7), ("q8_0", 8), ("iq4_nl", 20)];
+
 /// The shape of the kernel `name` (`mmvq_q4_K`, ...). `ARES_SWEEP=rows,per_batch,unroll`
 /// (for example `4,1,0`) gives it to every kernel, for measuring the choices.
 fn shape_of(name: &str) -> Shape {
@@ -325,6 +331,38 @@ fn main() {
             }
             listing.push((name, rows, variants));
         }
+    }
+    // The exact weight kernels: a source per type, compiled for each number of rows as the
+    // float kernels are.
+    for (ty, id) in EXACT_TYPES {
+        let name = format!("mmvx_{ty}");
+        let source = generated.join(format!("{name}.comp"));
+        fs::write(
+            &source,
+            format!(
+                "#version 450\n#include \"mmvq_common.glsl\"\n#define EXACT_TY {id}u\n\
+                 #include \"mmvx.glsl\"\n"
+            ),
+        )
+        .expect("write a generated shader");
+        let mut variants = Vec::new();
+        for n in 1..=8 {
+            let variant = format!("{name}_b{n}");
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{variant}.spv")),
+                rows: 0,
+                batch: 0,
+                unroll: 0,
+                defines: vec![
+                    format!("-DARES_MMVQ_WARPS={MMVQ_WARPS}"),
+                    format!("-DARES_MMVQ_ROWS={}", DEFAULT_SHAPE.rows),
+                    format!("-DARES_NB={n}"),
+                ],
+            });
+            variants.push(variant);
+        }
+        listing.push((name, DEFAULT_SHAPE.rows, variants));
     }
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<String>> = Mutex::new(None);

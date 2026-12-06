@@ -12,8 +12,9 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    AttnItem, AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, KeyFormat,
-    ListHandOver, NgramShape, Q4Kernels, Segment, SelectionRule, StepRecord, Stream, test_devices,
+    AttnItem, AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, Kernels,
+    KeyFormat, ListHandOver, NgramShape, Q4Kernels, Segment, SelectionRule, StepRecord, Stream,
+    test_devices,
 };
 
 struct Rng(u64);
@@ -1068,5 +1069,110 @@ fn the_selection_follows_the_rule_and_hands_its_lists_over() {
                 }
             }
         }
+    }
+}
+
+/// The exact weight kernel (`Kernels::matvec_exact`, the stream mixers' and the n-gram block's
+/// products) of every type it decodes gives the bits the F32 kernel gives for the decoded
+/// matrix (within an ulp of a weight for the types with an offset), and the definition within
+/// f32 rounding; a type it has no decoder for is refused by name.
+#[test]
+fn the_exact_products_are_those_of_the_decoded_matrix() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(23);
+    for gpu in gpus {
+        let d = &gpu.device;
+        let kernels = Kernels::load(d).unwrap();
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::IQ4_NL,
+            GgmlType::BF16,
+        ] {
+            for (n_in, n_out, n_batch) in [(2560u32, 40u32, 1u32), (320, 77, 3), (10240, 9, 8)] {
+                let rows: Vec<Vec<u8>> =
+                    (0..n_out).map(|_| random_row(&mut rng, ty, n_in)).collect();
+                let w = upload(d, &rows.concat());
+                let mut decoded = vec![0.0f32; (n_in * n_out) as usize];
+                for (row, bytes) in decoded.chunks_mut(n_in as usize).zip(&rows) {
+                    ares_quant::dequantize(ty, bytes, row).unwrap();
+                }
+                let w_f32 = upload_f32(d, &decoded);
+                let x = rng.floats((n_in * n_batch) as usize, 2.0);
+                let act = upload(d, &ares_quant::act::quantize(&x));
+                let y = DeviceBuffer::new(d, 4 * u64::from(n_out * n_batch)).unwrap();
+                let y_f32 = DeviceBuffer::new(d, 4 * u64::from(n_out * n_batch)).unwrap();
+                // SAFETY: the buffers have the sizes the launches read and write.
+                unsafe {
+                    kernels
+                        .matvec_exact(
+                            &gpu.stream,
+                            ty,
+                            w.ptr(),
+                            act.ptr(),
+                            y.ptr(),
+                            n_in,
+                            n_out,
+                            n_batch,
+                        )
+                        .unwrap();
+                    kernels
+                        .matvec(
+                            &gpu.stream,
+                            GgmlType::F32,
+                            w_f32.ptr(),
+                            act.ptr(),
+                            y_f32.ptr(),
+                            n_in,
+                            n_out,
+                            n_batch,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let (got, want) = (
+                    read_f32(&y, (n_out * n_batch) as usize),
+                    read_f32(&y_f32, (n_out * n_batch) as usize),
+                );
+                if matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) {
+                    let want64: Vec<f64> = want.iter().map(|v| f64::from(*v)).collect();
+                    assert!(rel_max(&got, &want64) < 1e-6, "{ty} {n_in}x{n_out}x{n_batch}");
+                } else {
+                    assert_eq!(
+                        got, want,
+                        "{ty} {n_in}x{n_out}x{n_batch}: the bits of the decoded copy"
+                    );
+                }
+                let exact: Vec<f64> = (0..(n_out * n_batch) as usize)
+                    .map(|i| {
+                        let (b, o) = (i / n_out as usize, i % n_out as usize);
+                        (0..n_in as usize)
+                            .map(|k| {
+                                f64::from(decoded[o * n_in as usize + k])
+                                    * f64::from(x[b * n_in as usize + k])
+                            })
+                            .sum()
+                    })
+                    .collect();
+                assert!(rel_max(&got, &exact) < 1e-5, "{ty}: the product");
+            }
+        }
+        // SAFETY: the launch is refused before anything runs.
+        let refused = unsafe {
+            kernels.matvec_exact(
+                &gpu.stream,
+                GgmlType::Q6_K,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                256,
+                1,
+                1,
+            )
+        };
+        assert!(refused.unwrap_err().to_string().contains("q6_K"));
     }
 }
