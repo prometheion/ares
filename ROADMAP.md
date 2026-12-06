@@ -95,7 +95,6 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 
 - #20 image tower levers.
 - #23 a draft model as a drafter.
-- #37 a container image.
 - #39 remote image URLs.
 - #45 LoRA and adapters per task.
 - #46 audio, video and Gemma 4.
