@@ -5,7 +5,8 @@
 //! the model's official drafter, which [`fetch`] brings. Of every drafter two smaller files are
 //! written into the models directory (`ares_model::drafters`); the first load of a model with it
 //! loads the model with each in turn and counts the drafts that are accepted ([`super::acceptance`]),
-//! and the smallest that drafts as well as the drafter as it is is kept ([`decide`]). Every load after
+//! and the smallest that surely drafts as well as the drafter as it is is kept ([`decide`],
+//! [`Measured::is_as_good_as`]: by a margin beyond the spread of its chains). Every load after
 //! that takes the kept file without looking further.
 //!
 //! What a drafter decides is how many drafts are accepted, never what the model says. So a drafter

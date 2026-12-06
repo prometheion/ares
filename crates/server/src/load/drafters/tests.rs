@@ -504,7 +504,7 @@ struct Scripted {
 impl Scripted {
     fn new(right: &[Option<f64>]) -> Self {
         let right = right.to_vec();
-        Self { right, chains: 600, stop_at: usize::MAX, loads: 0, done: Vec::new() }
+        Self { right, chains: 6000, stop_at: usize::MAX, loads: 0, done: Vec::new() }
     }
 }
 
@@ -651,7 +651,7 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     let text = fs::read_to_string(files.choice()).unwrap();
     assert!(text.starts_with("q2\nencoder 1\n"), "{text}");
     assert!(text.contains("the drafter as it is: 0.80 drafts of three are right"), "{text}");
-    assert!(text.contains("Q2: 0.79 drafts of three are right, of 600 chains"), "{text}");
+    assert!(text.contains("Q2: 0.79 drafts of three are right (± 0.01), of 6000 chains"), "{text}");
     assert!(files.level(Level::Q2).exists() && !files.level(Level::Q4).exists());
 
     // Nothing decided: nothing is written and nothing removed.

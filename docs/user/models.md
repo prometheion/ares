@@ -124,8 +124,9 @@ they are; the file of another model never gets it.
 
 **At the first load** of a model file with a drafter, fetched, in the model file or named, Ares writes the drafter in 4 and in 2
 bits, loads the model with the drafter as it is (a download: in 4 bits), then in 2, then if need be in 4, and
-counts the right drafts on eight fixed questions. What drafts at least 97 % as well in the fewest bits is kept, and the
-log says the numbers. A drafter never changes what the model says, only how many drafts are accepted. This first load
+counts the right drafts on eight fixed questions. What drafts at least 97 % as well in the fewest bits is kept, where
+the measurement is sure of it (one-sided 95 %, by the spread of its chains): where the counts cannot tell, the drafter
+as it is is kept. The log says the numbers. A drafter never changes what the model says, only how many drafts are accepted. This first load
 takes up to four loads and a minute of measuring; every load after it takes the kept file at once. It is in
 `drafters` of the models directory, with a `.choice` file beside it that says what was measured; delete that and the
 next load measures again. The download is deleted once both files are written and compared with it; a file

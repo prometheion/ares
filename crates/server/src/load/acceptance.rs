@@ -42,9 +42,15 @@ const LIMIT: Duration = Duration::from_secs(45);
 /// The chains below which nothing can be said.
 const LEAST: u64 = 100;
 
-/// A drafter is as good as another that gets so much more right: less is within what the number of
-/// chains resolves, and worth less than the memory and the time the smaller one saves.
+/// A drafter is as good as another that gets so much more right: less is worth less than the memory
+/// and the time the smaller one saves.
 const AS_GOOD: f64 = 0.97;
+
+/// How sure the measurement must be that a drafter is as good as another before the other is
+/// traded for it: the standard errors of the difference by which it must clear [`AS_GOOD`], one-sided
+/// 95 % (#164: the 27B kept its Q4 block at 1.24 against 1.22 of three for the exact one, a
+/// difference well inside the spread of 500 chains).
+const SURE: f64 = 1.645;
 
 /// What a drafter got right.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -73,9 +79,33 @@ impl Measured {
         self.tested[0] >= LEAST
     }
 
-    /// Whether it drafts as well as `other`, measured on the same texts.
+    /// The standard error of [`Measured::right`]: each place's share accepted is a count of
+    /// chains with its binomial spread, carried through the products (the delta method).
+    pub fn spread(&self) -> f64 {
+        let share: Vec<(f64, f64)> = self
+            .tested
+            .iter()
+            .zip(self.accepted)
+            .map(|(tested, accepted)| match *tested {
+                0 => (0.0, 0.0),
+                n => {
+                    let p = accepted as f64 / n as f64;
+                    (p, p * (1.0 - p) / n as f64)
+                }
+            })
+            .collect();
+        // right = p1 + p1 p2 + p1 p2 p3: its slope by each share.
+        let (p1, p2, p3) = (share[0].0, share[1].0, share[2].0);
+        let slopes = [1.0 + p2 + p2 * p3, p1 + p1 * p3, p1 * p2];
+        slopes.iter().zip(&share).map(|(slope, (_, var))| slope * slope * var).sum::<f64>().sqrt()
+    }
+
+    /// Whether it drafts as well as `other`, measured on the same texts: at least [`AS_GOOD`] of
+    /// what `other` gets right, by more than the measurements' spread says it could be off
+    /// ([`SURE`]). Where the chains cannot tell, the other is kept.
     pub fn is_as_good_as(&self, other: &Self) -> bool {
-        self.counts() && self.right() >= AS_GOOD * other.right()
+        let spread = self.spread().hypot(AS_GOOD * other.spread());
+        self.counts() && self.right() - AS_GOOD * other.right() >= SURE * spread
     }
 }
 
@@ -87,9 +117,10 @@ impl std::fmt::Display for Measured {
         let [first, second, third] = self.tested;
         write!(
             f,
-            "{:.2} drafts of three are right, of {first} chains ({second} and {third} of them tested \
-             the second and the third draft)",
-            self.right()
+            "{:.2} drafts of three are right (± {:.2}), of {first} chains ({second} and {third} of \
+             them tested the second and the third draft)",
+            self.right(),
+            self.spread()
         )
     }
 }
@@ -242,16 +273,26 @@ mod tests {
         assert_eq!(of([500, 0, 0], [0, 0, 0]).right(), 0.0);
         // A window of two has one draft.
         assert!((of([200, 0, 0], [100, 0, 0]).right() - 0.5).abs() < 1e-9);
-        let says = "1.70 drafts of three are right, of 500 chains (400 and 300 of them tested";
+        let says =
+            "1.70 drafts of three are right (± 0.05), of 500 chains (400 and 300 of them tested";
         assert!(measured.to_string().starts_with(says), "{measured}");
     }
 
     #[test]
-    fn as_good_is_up_to_three_percent_less_of_enough_chains() {
+    fn as_good_is_up_to_three_percent_less_beyond_the_spread() {
         let base = of([500, 400, 300], [400, 300, 150]);
-        assert!(base.is_as_good_as(&base));
-        assert!(of([500, 396, 295], [396, 295, 147]).is_as_good_as(&base));
-        assert!(!of([500, 380, 270], [380, 270, 130]).is_as_good_as(&base));
+        // The same counts are not surely within three percent of 500 chains.
+        assert!(!base.is_as_good_as(&base), "{base}");
+        // Ten times the chains are.
+        let many = of([5000, 4000, 3000], [4000, 3000, 1500]);
+        assert!(many.is_as_good_as(&many));
+        assert!(of([5000, 4000, 3000], [4000, 3000, 1480]).is_as_good_as(&many));
+        assert!(!of([5000, 3800, 2700], [3800, 2700, 1300]).is_as_good_as(&many));
+        // #164: 1.24 against 1.22 of three, of about 500 chains each, is within the spread.
+        let exact = of([517, 320, 192], [320, 192, 110]);
+        let q4 = of([512, 322, 196], [322, 196, 114]);
+        assert!((exact.right() - 1.22).abs() < 0.05 && q4.right() > exact.right());
+        assert!(!q4.is_as_good_as(&exact), "{q4} against {exact}");
         let few = of([99, 90, 80], [90, 80, 70]);
         assert!(!few.counts() && !few.is_as_good_as(&base), "better, and of too few chains");
         assert!(few.to_string().contains("only 99 chains"), "{few}");
