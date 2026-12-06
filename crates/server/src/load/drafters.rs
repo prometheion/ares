@@ -125,11 +125,12 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
 /// is no drafter at all is left to the load, which says what it is: it is in the second list.
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
+    // A file that carries its block drafts with it by default, whatever its kind: a mixture's
+    // where its first load measured it faster (`weigh_block`).
     let block = Full::mtp(gguf).is_some();
-    let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if options.named.is_some_and(|named| named.mtp_by_default) || (dense && block) => {
+        None if options.named.is_some_and(|named| named.mtp_by_default) || block => {
             vec![Drafter::Mtp]
         }
         None => Vec::new(),
@@ -184,6 +185,7 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     }
     // A layer split has no place for the 27B's block: nothing is fetched or chosen for it, and what is
     // there is left to the load, which says so.
+    let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
     let placeless = dense && options.split == Some(SplitKind::Layer);
     let (mut found, mut others) = (Vec::new(), Vec::new());
     for (drafter, kind) in list.into_iter().zip(kinds) {
