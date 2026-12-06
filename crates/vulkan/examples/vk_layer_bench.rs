@@ -20,6 +20,9 @@
 //! lines whose names start with `LAYERS_ONLY` (default `delta_window f32`; `delta_` for the
 //! windows and commits in both state formats).
 //!
+//! `quantize_activations` takes at most `MAX_BATCH` (8) rows in one launch, so it is timed for the
+//! configurations of up to 8 rows only (a dash in the others); the prompt table has no line for it.
+//!
 //! The int8 form of activations counts its bytes as `ares_quant::act::Layout` lays them out (the
 //! codes, the scales and sums, and the f32 copy of the values), the f16 form 2 bytes a value.
 
@@ -31,8 +34,8 @@ use ares_core::GgmlType;
 use ares_quant::act;
 use ares_vulkan::{
     AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
-    Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment,
-    StateFormat, StepDims, StepRecord, Stream, devices,
+    Kernels, LayerKernels, MAX_BATCH, NormKind, OutputGate, RecurrentShape, Result, RopeParams,
+    Segment, StateFormat, StepDims, StepRecord, Stream, devices,
 };
 
 const D: u32 = 5120;
@@ -503,10 +506,20 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
             (us, gbs(f64::from(c.rows() * FF) * (8.0 + 2.0), us))
         });
     }
+    // One launch of `quantize_activations` takes at most MAX_BATCH rows (the server calls it in
+    // chunks of that), so a configuration of more rows has no time for it and shows a dash; a table
+    // of nothing but such configurations has no line.
+    let decode_sized = configs.iter().any(|c| c.rows() <= MAX_BATCH);
     for (name, n_in, x) in
         [("quantize_activations (5120)", D, &hidden), ("quantize_activations (17408)", FF, &gate)]
     {
+        if !decode_sized {
+            continue;
+        }
         add(name, &mut |c| {
+            if c.rows() > MAX_BATCH {
+                return (f64::NAN, f64::NAN);
+            }
             let us = rig.time(iters(c), |_| unsafe {
                 rig.kernels
                     .quantize_activations(&rig.stream, x.ptr(), act_ff.ptr(), n_in, c.rows())
