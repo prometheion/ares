@@ -397,3 +397,45 @@ GPU that CUDA 13 does not run on.
   shader compiler thread was still working after hundreds of pipelines had
   been created. The tests leave without destroying their devices; the
   engine needs the same care at shutdown.
+
+## The mixture models' kernels (#42)
+
+The plan of 2026-12-06 ([pipelines.md](pipelines.md), steps 10 and 11): both pipelines call the
+devices only through `ares-gpu`, so the host logic of the mixture (the tiers, K and V in RAM,
+drafting, the prompt cache) comes to Vulkan with them, and what Vulkan itself lacks is the
+kernels `qwen4exp` launches (Qwen3.8-Flash-Next, Qwen4-35B-A3B). They are written in
+`ares-vulkan` beside the pipeline work, each with the arguments of its CUDA entry point, so
+that a trait can sit over both, and step 11 only wires them in. This is every device kernel
+`qwen4exp` launches on CUDA (`crates/model/src/qwen4exp/device`, on main 4d754006) and where
+Vulkan stands; "has" means the entry point exists with CUDA's arguments and is held to the
+same references.
+
+| Family (CUDA) | Entry points | What | Vulkan |
+| --- | --- | --- | --- |
+| Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | the attention, recurrent and shared-expert matrices | has (the dense model's) |
+| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | missing |
+| Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
+| Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
+| Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | see below |
+| Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | see below |
+| Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
+| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | missing |
+| Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | missing |
+| Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | missing |
+| N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | missing |
+| Two devices on every layer (`Q4Kernels`) | `swap`, `route_split`, `route_recv` | partials and route records pushed into the peer's memory with flags | missing; they need a peer route, which this machine's Vulkan driver does not have (see the mesh above) |
+| MTP block | `stream_norm`, `stream_write`, the router and experts (layer 0 of the store, resident), the attention and indexer | the draft block's layer | nothing beyond the families above |
+| Sampler and drafts (`SamplerKernels`) | the chain, `draft_put`, `draft_rows` | the device-side draft chain | has |
+
+What is CUDA's only and stays so for now: the tensor split's push merges, the DFlash drafter
+and the image tower (none is the mixture's own).
+
+One difference of the platform shapes the expert kernels. CUDA's decode kernels wait on the
+device for an expert the host is still uploading or computing: the host writes the table entry
+or the claim from another stream while the kernel polls. On Vulkan a device has one queue, so
+no second stream runs beside the waiting kernel, and on this machine's NVIDIA driver a kernel
+that polls host memory never sees the CPU's write (above). The Vulkan kernels keep CUDA's
+arguments and rules and poll with atomics, bounded by a number of polls the caller gives (a
+group that never arrives is NaN, as on CUDA); what reaches them in time on a device is the
+wiring's question (step 11): a step on Vulkan hands the experts' launch a record whose missing
+experts were uploaded or claimed before it was submitted.
