@@ -240,7 +240,12 @@ except `high` and `medium` (Anthropic's and OpenAI's defaults), which then mean 
 template's default (Flash-Next's template knows `low`, `medium` and `xhigh`, its
 default; Qwen4-35B-A3B's knows `low`, `high`, its default, `xhigh` and `off`, so
 `medium` is its `high`); Messages takes `high` always, as the template's default.
-A request that turns thinking off is served without the level of `--reasoning-effort`.
+`chat_template_kwargs.reasoning_effort`, as Qwen4's model card sets it, is taken by the same
+rule when the template reads an effort (`reasoning_effort` wins when both are given). A
+request that names a level thinks, also on a server started without thinking. A request
+that turns thinking off is served without a level: the one of `--reasoning-effort` and one
+it names beside it are dropped (Messages: `thinking.type: "disabled"` wins over
+`output_config.effort`).
 `"none"` is a 400 when the template cannot switch thinking off. A budget is a bound: when it is
 spent, the budget's message and the end of the thinking are written and the
 answer follows. A budget on a model without thinking is refused.

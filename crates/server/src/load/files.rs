@@ -194,6 +194,12 @@ pub(crate) fn chat_options(
 /// OpenAI's or Anthropic's API that the template does not know leaves the
 /// template's default (said in the log), and any other level the template
 /// refuses refuses the load by name, instead of every request failing.
+///
+/// A level for a template that reads no effort, or a model that does not
+/// think, is left as it was, unused, and the log says so: `--reasoning-effort`
+/// of a preset's `[*]` or of the command line applies to every model of the
+/// preset, and a model without efforts among them still loads. So does one
+/// whose template cannot switch thinking off, asked for `none` or `off`.
 fn settle_effort(
     chat: &mut ChatOptions,
     tokenizer: &ares_tokenizer::Tokenizer,
@@ -218,8 +224,17 @@ pub(crate) fn settle_effort_for(
     }) else {
         return Ok(());
     };
-    let settled = crate::reasoning::effort(thinking, &asked)
-        .map_err(|why| LoadError::Options(format!("--reasoning-effort {asked}: {why}")))?;
+    let reads = thinking.is_some_and(|format| format.effort);
+    let settled = match crate::reasoning::effort(thinking, &asked) {
+        Ok(settled) => settled,
+        Err(why) if reads && !crate::reasoning::OFF_EFFORTS.contains(&asked.as_str()) => {
+            return Err(LoadError::Options(format!("--reasoning-effort {asked}: {why}")));
+        }
+        Err(why) => {
+            tracing::warn!(effort = %asked, "--reasoning-effort has no effect on this model: {why}");
+            return Ok(());
+        }
+    };
     match settled {
         Effort::Level(_) => return Ok(()),
         Effort::TemplateDefault => tracing::info!(

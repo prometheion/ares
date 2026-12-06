@@ -527,6 +527,53 @@ fn qwen4_renders_a_request_without_thinking_beside_the_level_of_the_start() {
     assert!(rig.tokenizer.render_chat(&rig.question(), &[], &options).is_err());
 }
 
+/// Qwen4's template with the start of the proposed preset (`reasoning = on`,
+/// `reasoning-effort = high`) and of `--reasoning-effort off`, rendering what
+/// the server plans for requests that set the effort as its model card does
+/// (`chat_template_kwargs.reasoning_effort`) or as a field: none of them is a
+/// conflict of the template's.
+#[test]
+fn qwen4_renders_the_efforts_of_requests_over_the_start_of_a_preset() {
+    let Some(rig) = qwen4() else { return };
+    let render = |start: &ChatOptions, members: &[(&str, ares_api::Json)]| {
+        let format = ares_model::chat::chat_format(&rig.tokenizer, start);
+        let fields: Vec<(String, ares_api::Json)> =
+            members.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect();
+        let asked = asked(&crate::openai::request::Fields(&fields)).unwrap();
+        let plan = plan(&asked, format.thinking.as_ref(), ReasoningFormat::Auto).unwrap();
+        let options = ares_model::chat::with_variables(start, &plan.variables);
+        rig.tokenizer.render_chat(&rig.question(), &[], &options)
+    };
+    let kwargs = |level: &str| {
+        let members = vec![("reasoning_effort".to_owned(), ares_api::Json::String(level.into()))];
+        ("chat_template_kwargs", ares_api::Json::Object(members))
+    };
+    let mut preset = rig.options(true);
+    preset.variables.push(("enable_thinking".into(), ares_api::Json::Bool(true)));
+    preset.variables.push(("reasoning_effort".into(), ares_api::Json::String("high".into())));
+    for off in ["off", "none"] {
+        let text = render(&preset, &[kwargs(off)]).unwrap();
+        assert!(
+            text.contains("Reasoning effort is set to off.") && text.ends_with("<think></think>")
+        );
+    }
+    let default = render(&preset, &[]).unwrap();
+    assert!(default.contains("Reasoning effort is set to high.") && default.ends_with("<think>"));
+    assert_eq!(render(&preset, &[kwargs("medium")]).unwrap(), default);
+    assert!(render(&preset, &[kwargs("low")]).unwrap().contains("Reasoning effort is set to low."));
+    // `--reasoning-effort off`, as the load settles it: a level of a request thinks.
+    let mut variables = rig.options(true).variables;
+    variables.push(("reasoning_effort".into(), ares_api::Json::String("off".into())));
+    let format = ares_model::chat::chat_format(&rig.tokenizer, &rig.options(true));
+    crate::load::files::settle_effort_for(&mut variables, format.thinking.as_ref()).unwrap();
+    let start_off = ChatOptions { variables, ..ChatOptions::default() };
+    let text = render(&start_off, &[]).unwrap();
+    assert!(text.contains("Reasoning effort is set to off.") && text.ends_with("<think></think>"));
+    let low = render(&start_off, &[("reasoning_effort", ares_api::Json::String("low".into()))]);
+    let text = low.unwrap();
+    assert!(text.contains("Reasoning effort is set to low.") && text.ends_with("<think>"));
+}
+
 #[test]
 fn qwen4s_replies_are_repeated_by_the_next_prompt() {
     let Some(rig) = qwen4() else { return };
