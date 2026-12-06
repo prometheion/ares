@@ -357,7 +357,9 @@ async fn thinking_is_switched_by_the_request_and_comes_back_as_a_block() {
     assert_eq!(variables(&submitted(enabled.clone()).await), on);
     assert_eq!(variables(&submitted(json!({"thinking": {"type": "adaptive"}})).await), on);
     let off = submitted(json!({"thinking": {"type": "disabled"}})).await;
-    assert_eq!(variables(&off), [("enable_thinking".to_owned(), Json::Bool(false))]);
+    // Without thinking no level of effort the server started with reaches the prompt.
+    let no_level = ("reasoning_effort".to_owned(), Json::Null);
+    assert_eq!(variables(&off), [("enable_thinking".to_owned(), Json::Bool(false)), no_level]);
 
     // A model that thinks: the reasoning is a block of its own, signed with
     // the text that says there is no signature.
