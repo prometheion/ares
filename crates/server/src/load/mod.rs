@@ -35,7 +35,7 @@ mod acceptance;
 mod devices;
 mod drafters;
 mod fetch;
-mod files;
+pub(crate) mod files;
 mod host;
 mod placement;
 mod products;

@@ -459,7 +459,9 @@ async fn reasoning_is_switched_by_the_request_and_comes_back_as_an_item() {
     let low = submitted(json!({"reasoning": {"effort": "low", "summary": "auto"}})).await;
     assert_eq!(variables(&low), [("reasoning_effort".to_owned(), Json::String("low".into()))]);
     let off = submitted(no_thinking()).await;
-    assert_eq!(variables(&off), [("enable_thinking".to_owned(), Json::Bool(false))]);
+    // Without thinking no level of effort the server started with reaches the prompt.
+    let no_level = ("reasoning_effort".to_owned(), Json::Null);
+    assert_eq!(variables(&off), [("enable_thinking".to_owned(), Json::Bool(false)), no_level]);
     // What Codex sends: the include, and a reasoning that may say nothing.
     let codex = json!({"reasoning": null, "include": ["reasoning.encrypted_content"]});
     assert!(variables(&submitted(codex).await).is_empty());

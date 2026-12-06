@@ -2,9 +2,9 @@
 //! models they run on, built here once (the 0.8B on the test device, the 27B
 //! over both cards), the routes of the server over an engine, and the model
 //! the suites of the routes (`real_tools`, `real_structured`,
-//! `real_messages`, `real_responses`) run on in place of the 0.8B when
-//! `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next (the first part of its
-//! split file) or the 27B.
+//! `real_messages`, `real_responses`, `real_systemone`, `real_webui`) run on in
+//! place of the 0.8B when `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next or
+//! Qwen4-35B-A3B (the first part of the split file), or the 27B.
 //!
 //! That model is loaded the way `ares --model <file>` loads it
 //! (`ares_server::load`), on the devices the server would take, under the id
@@ -210,10 +210,22 @@ pub fn api_path() -> Option<PathBuf> {
     std::env::var_os("ARES_TEST_API_MODEL").map(PathBuf::from)
 }
 
-/// A model loaded as the server loads it.
+/// A model loaded as the server loads it, unloaded as the server unloads it
+/// when it is dropped: the next test's load finds the devices as this one
+/// found them (a dropped engine gives its memory back later, on its threads,
+/// and a load of a mixture on two cards that came before that was refused for
+/// want of room).
 pub struct ApiModel {
-    pub loaded: Loaded,
+    loaded: Option<Loaded>,
     pub path: PathBuf,
+}
+
+impl Drop for ApiModel {
+    fn drop(&mut self) {
+        if let Some(loaded) = self.loaded.take() {
+            loaded.unload();
+        }
+    }
 }
 
 impl ApiModel {
@@ -253,11 +265,11 @@ impl ApiModel {
             path.display(),
             architecture.as_deref().unwrap_or("?")
         );
-        Self { loaded, path: path.to_owned() }
+        Self { loaded: Some(loaded), path: path.to_owned() }
     }
 
     pub fn engine(&self) -> Arc<dyn Engine> {
-        self.loaded.engine()
+        self.loaded.as_ref().expect("the model is loaded until it is dropped").engine()
     }
 }
 

@@ -8,6 +8,8 @@
 //! The server runs in this process over the real engine (requests go through
 //! the router without a socket). Needs `ARES_TEST_CUDA=1` and
 //! `ARES_TEST_QWEN35_0_8B`; `ARES_TEST_DEVICE` names the device (default 0).
+//! With `ARES_TEST_API_MODEL` the tests run on that file instead, loaded as
+//! `ares --model` loads it (Flash-Next, Qwen4-35B-A3B, the 27B: see `gpu/mod.rs`).
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
