@@ -1043,8 +1043,8 @@ mod hybrid {
     }
 
     /// Where the CPU computes what VRAM cannot take, a layer may have fewer VRAM slots than
-    /// a step can pick, and RAM keeps the rest; without the CPU the plan is refused, and the
-    /// refusal names the device and what each layer needs.
+    /// a step can pick, and RAM keeps a row's picks beyond them; without the CPU the plan is
+    /// refused, and the refusal names the device and what each layer needs.
     #[test]
     fn a_plan_with_fewer_vram_slots_than_a_step_keeps_the_rest_in_ram() {
         let (_dir, map, reader, layers) = model();
@@ -1076,10 +1076,17 @@ mod hybrid {
         for layer in 0..LAYERS {
             let (vram, ram) = plan.slots(layer);
             assert_eq!(vram, 2);
-            assert!(ram >= 6, "layer {layer} has {ram} slots in RAM");
+            assert!(ram >= 2, "layer {layer} has {ram} slots in RAM");
         }
+        // With the CPU no slot is kept free between steps, so the free ones are no part of the
+        // floor: a row's picks are, and a card with room for them alone holds the model.
+        let ram = 16 * ram_slot * LAYERS as u64;
+        let reserved = StoreConfig { vram_reserve: 8, ..config(true, ram) };
+        assert_eq!(reserved.vram_floor(), 2);
+        let plan = StorePlan::new(reserved, &map, &reader, &layers, None).unwrap();
+        assert!((0..LAYERS).all(|layer| plan.slots(layer).0 == 2));
         let error = StorePlan::new(
-            config(true, 4 * ram_slot * LAYERS as u64),
+            StoreConfig { vram_bytes: vec![slot_bytes * LAYERS as u64], ..config(true, 0) },
             &map,
             &reader,
             &layers,
@@ -1087,7 +1094,16 @@ mod hybrid {
         )
         .unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("the RAM budget") && text.contains("needs 6 slots in RAM"), "{text}");
+        assert!(text.contains("at least 2 slots there, the 2 experts a row picks"), "{text}");
+        // The RAM tier keeps a row's picks beyond VRAM, not a step's: the CPU takes the slots
+        // of the experts it has done for those still to be read (#71).
+        StorePlan::new(config(true, 2 * ram_slot * LAYERS as u64), &map, &reader, &layers, None)
+            .unwrap();
+        let error =
+            StorePlan::new(config(true, ram_slot * LAYERS as u64), &map, &reader, &layers, None)
+                .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("the RAM budget") && text.contains("needs 2 slots in RAM"), "{text}");
     }
 
     /// Two promotions chosen at the end of one step, in a layer whose RAM

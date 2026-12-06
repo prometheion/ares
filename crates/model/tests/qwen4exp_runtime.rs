@@ -3114,6 +3114,99 @@ fn drafts_change_no_token_in_any_placement() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// [`start_drafting`] (with the MTP block when `draft`, else [`start`]) with page 0 alone in
+/// VRAM: the K and V of every other page, the model's and the block's, lie in page-locked
+/// host memory, as a mixture is served (`plan::NEAR_PAGES` in `ares-server`).
+fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Qwen4Exp>) {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let pages = 16;
+    let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
+    opts.part.near_pages = Some(1);
+    let mut inner =
+        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    if draft {
+        inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");
+    }
+    let inner = Arc::new(inner);
+    let config =
+        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    // Room for the tier of experts and the K and V beyond VRAM next to what the
+    // executor needs.
+    gpu.ram_limit += 512 << 20;
+    gpu.vram_headroom = 512 << 20;
+    (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
+}
+
+/// The MTP block's K and V lie in host memory where the model's do (its far pool, chained
+/// into the flow's with the parts' pools, 2026-12-06): with page 0 alone in VRAM, a greedy
+/// reply with drafts is the reply without, token for token, in every placement. The prompt
+/// spans three pages, so the block writes its far pool and reads it back in every link. The
+/// made-up block's own drafts are rejected and rolled back; the same prompt asked again
+/// finds its prefix in the cache and the n-gram drafter's drafts of the first answer, which
+/// are accepted and which the block then follows; the next turn of the conversation finds
+/// the first in the cache too. Each is the same with drafts as without.
+#[test]
+fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token() {
+    if !enabled() {
+        return;
+    }
+    let first = prompt(300, 7);
+    let mut failures = Vec::new();
+    for placement in placements() {
+        let mut replies = Vec::new();
+        for draft in [false, true] {
+            let (runtime, model) = start_far(2, placement, draft);
+            warm(&model);
+            let answer = ask(&runtime, 1, &first, 40);
+            let again = ask(&runtime, 2, &first, 40);
+            let mut next = first.clone();
+            next.extend_from_slice(&answer);
+            next.extend(prompt(20, 9));
+            let resumed = ask(&runtime, 3, &next, 40);
+            assert_nothing_missed(&model, "the answers with filled tiers");
+            let counters = runtime.snapshot().expect("the runtime is running").counters;
+            runtime.shutdown();
+            eprintln!(
+                "FAR MTP {placement:?}, drafts {draft}: {}, {} and {} tokens; draft rows {}, \
+                 accepted {}, rejected {}, the block made {} links; prefix hits {}, rows \
+                 replayed {}",
+                answer.len(),
+                again.len(),
+                resumed.len(),
+                counters.draft_rows,
+                counters.drafts_accepted,
+                counters.drafts_rejected,
+                counters.model_draft_links,
+                counters.prefix_hits,
+                counters.replay_rows,
+            );
+            assert!(answer.len() > 12, "{placement:?}: the answer is {} tokens", answer.len());
+            assert!(counters.prefix_hits >= 2, "{placement:?}: a turn found no prefix");
+            if draft {
+                assert!(counters.model_draft_links > 0, "{placement:?}: the block drafted nothing");
+                assert!(counters.drafts_accepted > 0, "{placement:?}: no draft was accepted");
+                assert!(counters.drafts_rejected > 0, "{placement:?}: no draft was rejected");
+            }
+            replies.push([answer, again, resumed]);
+        }
+        for (i, what) in
+            ["the first turn", "the same prompt again", "the next turn"].iter().enumerate()
+        {
+            let (plain, drafted) = (&replies[0][i], &replies[1][i]);
+            if plain != drafted {
+                failures.push(format!(
+                    "{placement:?}: {what} with drafts is {drafted:?} and not {plain:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The log-probability `probs` reports for `token`: its own or an alternative's.
 fn logprob_of(probs: &TokenProbs, token: u32) -> Option<f32> {
     if probs.token == token {

@@ -147,3 +147,159 @@ page-locked RAM. An image of a red circle and a blue square, 448 x 336: "The ima
 red circle on the left and a blue square on the right, both set against a white background."
 and "Ich sehe einen roten Kreis und ein blaues Quadrat." (178 tokens of prompt at 334
 tokens/s with the image).
+
+## The mixture pipeline on one card (2026-12-06, branch `model/qwen4-35b-speed`)
+
+The owner's direction of 2026-12-06: the 35B runs through the mixture pipeline as Flash-Next
+does, its K and V in RAM and its VRAM for the experts, and it must run on one card and on a
+machine of 16 GiB of RAM and about 4 GiB of VRAM. Builds: `base` is main at 48d5eb29; `kvram`
+has K and V in RAM and the lower slot floors (5cbc335c, e3c6dc08); `mtpfar` adds the MTP
+block's K and V in RAM (764a01a3). Loads at the start of each run are given; another
+project's builds and other agents' runs shared the machine and its drive, and a load below
+1.5 was not reached.
+
+**K and V in RAM: what a decode step pays** (`qwen4exp_run --devices 0 --cells 140000
+--ram-gib 15 --rows 512 --decode-at 1000,32000,128000 --decode-steps 64 --breakdown`, the
+RTX 4070 alone; `--ram-gib 15` holds every expert in VRAM or RAM, so no step waits for the
+drive; 12:33 at load 8.0, and 12:40 at load 6.9 with `--near-pages 1`). Device time of the
+attention per decode step, and the median step (two runs of 64 steps each):
+
+| Context | Attention, K and V in VRAM | Attention, K and V in RAM | Step, in VRAM | Step, in RAM |
+| --- | --- | --- | --- | --- |
+| 1 000 | 0.35 ms | 0.76 ms | 16.6 / 16.6 ms | 16.6 / 15.1 ms |
+| 32 000 | 1.07 ms | 2.23 ms | 15.6 / 15.4 ms | 17.6 / 18.6 ms (2.2 ms of n-gram rows from the drive) |
+| 128 000 | 1.96 ms | 3.16 ms | 16.4 / 17.5 ms | 16.7 / 18.2 ms |
+
+The attention reads the picked cells over the link: 0.4 ms more a step at 1 000 tokens and
+1.2 ms at 32 000 and beyond, 2 to 7 % of a step. The tool reads its prompt in steps of 512
+rows that read the far cells in place (32 000 tokens in 77.5 s against 43.1 s, 128 000 in
+237 s against 110 s); the server reads a long prompt in passes that copy them into lent VRAM
+once per layer, and its prompts were as fast as before (below).
+
+**What the VRAM gives the experts** (the server, the RTX 4070 alone, `--ram 8G`): 3 440 slots
+instead of 3 280 (+160, +4.9 %); the context's share of the bytes for slots fell from 1.51 GiB
+(the indexer's keys of every page and K and V of 25 344 tokens) to 1.25 GiB (the keys alone).
+Decode through the server at depth (`depth.sh`: a request that reads a log of 1k, 32k or 128k
+tokens and writes 200 tokens, A B A B, 12:17 to 12:45, loads 9.2, 4.3, 2.0, 3.5):
+
+| Build | 1k: prompt / decode tok/s | 32k | 128k |
+| --- | --- | --- | --- |
+| base (A1) | 294 / 40.0 | 2229 / 27.6 | 2089 / 15.6 |
+| kvram (B1) | 94 / 7.7 | 2253 / 23.7 | 2091 / 16.3 |
+| base (A2) | 305 / 15.0 | 1263 / 9.3 | 1965 / 16.2 |
+| kvram (B2) | 315 / 21.0 | 2255 / 22.8 | 2085 / 16.6 |
+
+At `--ram 8G` a third of the experts are on the drive, and the drive was shared: a request of
+1k tokens read 4.7 to 11 GiB from it, and the same build decoded at 40.0 and 15.0 tokens/s.
+These runs do not resolve the difference of the placement; at 128k, where both builds read
+most of the cells from RAM (base kept the first 25 344 tokens in VRAM), they agree (15.6 to
+16.6).
+
+**A short turn after a long history** (review of 2026-12-06; `followup.sh`: a request reads the
+log and writes 32 tokens, then three turns of the history and a new message of 320 to 429
+tokens write 64 each; the RTX 4070 alone, `--context 262144 --parallel 1 --drafters none`;
+base 48d5eb29 against the branch with the fixes of the review, A B A B). Such a turn's prompt
+is not wide, so its steps run on the parts' own scratch and read the far cells in place:
+
+| History | `--ram` | base: new prompt of a turn, ms | branch | Loads |
+| --- | --- | --- | --- | --- |
+| 30 437 tokens | 15G | 988, 818, 634; 760, 767, 714 | 1 032, 1 128, 936; 1 045, 1 121, 933 | 11.1, 7.2, 5.5, 4.1 (15:40-15:48) |
+| 121 316 tokens | 8G | 6 581; 5 067 | 6 008; 5 250 | 3.0, 5.6, 9.6, 4.1 (15:49-16:20) |
+
+After 30k tokens, where base had nearly all of the history in VRAM, a turn of 300 to 400 tokens
+takes about 0.25 s more with K and V in RAM (1.03 s against 0.78 s on average, +32 %); its
+decode is the same (47 to 55 tokens/s both). After 121k tokens base read most cells from RAM
+too, and at `--ram 8G` the drive decides: the first turn is equal. The second and third turn
+after 121k replayed all 121 344 rows of the history on both builds (no checkpoint near their
+start was left), as a prompt read in passes: base 85.0, 80.9, 74.8, 76.9 s, the branch 71.7,
+71.1, 71.8, 70.7 s. At `--ram 15G` the request of 121k tokens after the 30k conversation was
+refused on both builds (507: the tier of experts held 12.96 GiB and gave none of it to the
+K and V of the running request). Unload took 0.46 to 0.80 s in every run of both builds.
+
+**The MTP block on one card** (`measure.sh`: the prompt of 9 637 tokens, then a story in
+English and one in German of 256 tokens, greedy; the RTX 4070 alone, `--ram 8G`; build
+`mtpfar`, `--drafters none` against `--drafters mtp` with the block in Q4, as the first load
+chose it: 1.28 drafts of three right as it is, 1.28 in Q4, 1.17 in Q2; A B A B, 12:58 to 13:12,
+loads 5.0, 8.1, 7.3, 4.9):
+
+| Drafters | Slots in VRAM | Prompt tok/s | Decode tok/s, English / German | Drafts right |
+| --- | --- | --- | --- | --- |
+| none | 3 440 | 1364 | 32.3 / 41.7 | |
+| MTP | 2 960 | 1101 | 35.2 / 40.7 | 78 of 182, 11 of 39 |
+| none | 3 440 | 1365 | 39.3 / 46.8 | |
+| MTP | 2 960 | 1160 | 31.5 / 41.3 | 4 of 12, 36 of 98 |
+
+The block's K, V and keys took 720.4 MiB of VRAM for the model's own context (all pages) and
+take 128.1 MiB in RAM's place now; the block costs the trunk 480 slots instead of 760. What
+it still holds on the card: its 256 experts (432 MiB, resident: a link never waits for the
+store), the embedding rows of every token a link can pick (272.8 MiB), K and V of page 0 and
+the keys of every page (128.1 MiB), dense weights and buffers (84.7 MiB). On a story the
+drafts pay less than those slots cost: decode is 7 % slower with the block (means 33.4 / 41.0
+against 35.8 / 44.3) and the prompt 17 % slower. The block therefore stays off by default for
+the 35B (`Named::mtp_by_default`). With `--ram 15G` (every expert in RAM) the block drafted
+72 of 112 at 1k tokens of context (66.8 tokens/s) and 43 of 70 at 32k (41.0 tokens/s).
+
+**Flash-Next and the 27B, before and after** (`measure.sh`, as above, both cards, the server's
+defaults; Flash-Next is Swift's IQ2_XS with `--ram 8G`, the 27B UD-Q4_K_S with its MTP block;
+`base` against `mtpfar`, A B A B, 13:1x to 13:45, loads 4.4 to 7.7):
+
+| Model, build | Ready | Prompt tok/s | Decode tok/s, English / German | Slots in VRAM |
+| --- | --- | --- | --- | --- |
+| Flash-Next, base | 53.0 s, 33.6 s | 553, 639 | 19.6 / 28.4, 27.8 / 35.3 | 13 056 |
+| Flash-Next, mtpfar | 36.4 s, 33.4 s | 667, 643 | 30.0 / 37.2, 27.9 / 35.1 | 13 248 |
+| 27B, base | 97.1 s, 20.5 s | 1131, 1148 | 67.0 / 56.9, 68.7 / 55.0 | |
+| 27B, mtpfar | 20.6 s, 20.5 s | 1144, 1151 | 70.9 / 54.3, 70.3 / 55.0 | |
+
+The first run of each (A1) found the drive and the page cache cold. Flash-Next gains 192 slots
+and decodes as before; its answers are the same up to near ties. The 27B is unchanged.
+
+**The small machine** (a card of 4 GiB: `--vram 4G`; 16 GiB of RAM: `--ram 6G`, half of what
+such a machine has available, and for the RTX 3060 the whole process inside
+`systemd-run --scope -p MemoryMax=14G`). Before this branch the load was refused: the layers'
+floor of slots (16 a layer: a row's picks and eight free) took 1.32 GiB of the 1.14 left, and
+the indexer's keys of the model's own context (1.24 GiB) did not fit either. Now the floor is a
+row's picks, the context is what the keys hold in half of the room above the floor, and the
+RAM tier keeps a row's picks beyond VRAM:
+
+| Card | Context | Slots in VRAM / RAM tier | Prompt | Decode tok/s | Read from the drive a token | VRAM | RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| RTX 4070 (11:00, load 22.9, shared) | 104 448 | 320 / 5.89 GiB | 9 637 tokens at 22.6 tok/s, 343 GiB read | 6.6, 11.6 | 171, 91 MiB | 3 805 MiB | 6.1 GiB |
+| RTX 3060 (13:27, load 4.4, shared) | 128 000 | 360 / 5.89 GiB | 847 tokens at 27.1 tok/s, 46 GiB read | 13.7, 14.7 | 59, 56 MiB | 3 867 MiB | 6.7 GiB |
+
+It loads in 15 s, answers in German and English, and decodes at the drive's pace (about
+0.7 to 1.0 GiB/s here): 70 % of the experts are on the drive. A prompt is the weak point: with
+no VRAM to lend, a prompt is read in steps of 128 rows, and each step reads nearly every
+expert of every layer (40 x 256 x 1.86 MiB) again: 36 to 55 MiB of the drive a prompt token. The
+n-gram table is read row by row through a cache of 16 MiB, which `--ram` now counts.
+
+**Where a decode step goes** (the measuring tool as above, the RTX 4070 alone, K and V in
+VRAM, no expert on the drive; device time per step by kind, then the host):
+
+| Model, context | Step (median) | Dense | Mixers | Experts | Attention | Recurrent | Host: launches / held back by the lead |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 35B, 1k | 16.6 ms | 5.68 | 3.99 | 5.32 | 0.35 | 0.50 | 1.3-1.9 / 4.3-4.8 ms |
+| 35B, 32k | 15.5 ms | 5.68 | 4.01 | 3.82 | 1.07 | 0.50 | 1.8-2.0 / 3.7-3.9 ms |
+| Flash-Next IQ2_XS, 1k (14:04, load 2.5) | 24.0-27.2 ms | 6.36 | 4.25 | 11.99 | 0.50 | 0.75 | 2.3-2.7 / 6.4-7.3 ms |
+| Flash-Next IQ2_XS, 32k | 25.5-26.0 ms | 6.40 | 4.23 | 15.29 | 1.06 | 0.76 | 2.0-2.7 / 8.2-9.3 ms |
+
+The dense weights (2.27 GiB) are read near the card's bandwidth (5.7 ms against 4.8 at
+504 GB/s). The stream mixers are not: their 644 MiB of Q8_0 take 4.0 ms, 168 GB/s, a third of
+the bandwidth; that is the largest cost a kernel could cut (about 2.5 ms, 15 % of a step).
+The experts are the 35B's eight picks of 1.86 MiB in each of 40 layers, and the CPU's share
+where VRAM has no slot.
+
+**llama.cpp at the same memory** (the CUDA build of ggml-org/llama.cpp#33626 in
+`/var/tmp/ares-survey/src/llama.cpp-qwen4`, `llama-server -ngl 99 --n-cpu-moe N -dev CUDA0
+-c 32768 --jinja -t 8`, thinking off, inside `systemd-run --scope -p MemoryMax=11G`: Ares's
+`--ram 8G` holds a process of 9.6 GiB; the same `measure.sh` requests; 14:14 to 14:55, loads
+5.1 and 6.8; `--n-cpu-moe 22` and `26` ran out of VRAM, at load and at the first request):
+
+| Engine | Experts on the card | Prompt tok/s | Decode tok/s, English / German | Read from the drive a token | VRAM |
+| --- | --- | --- | --- | --- | --- |
+| llama.cpp, `--n-cpu-moe 40` (`-ot exps=CPU`) | none | 27.9 | 2.5 / 7.5 | 440, 20 MiB | 4 127 MiB |
+| llama.cpp, `--n-cpu-moe 30` | 10 layers | 108.7 | 8.9 / 22.8 | 108, 36 MiB | 9 749 MiB |
+| Ares, `--ram 8G` (mtpfar, above) | 3 440 slots | 1 364 | 32.3-39.3 / 41.7-46.8 | 13-18, 9-12 MiB | 11 719 MiB |
+
+llama.cpp reads its experts through the page cache, which the cgroup holds to what is left of
+11 GiB, so a prompt reads every expert from the drive again for each batch of 512 rows (353 GiB
+for 9 653 tokens); Ares reads a prompt layer by layer in passes, and decodes from its tiers.

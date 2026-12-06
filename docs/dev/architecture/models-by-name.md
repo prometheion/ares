@@ -128,7 +128,7 @@ so that a later Ares that would recommend another fetches nothing new.
 
 `recommend.rs` asks the planner about every quant: for the dense model `Planning` of `load/qwen35.rs`, which
 works on `DeviceFacts` and so decides a load and an outlook with the same code; for the mixture the
-placement of `ares-model` (`place_for`, `page_parts_for`, `step_rows_for`) and the rule of the near pages.
+placement of `ares-model` (`place_for`, `page_parts_for`, `step_rows_for`) and the rule of the indexer's keys (`plan::key_pages`).
 What a load measures has a nominal stand-in: two devices that share every layer get the faster one as
 the mixer and half the recurrent heads each. The facts are the driver's and NVML's, without a device being
 opened: free memory less the reserve of a device that others use, or the cap of `--vram`, less 256 MiB for
