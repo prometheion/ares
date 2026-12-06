@@ -169,9 +169,10 @@ pub struct ModelFound {
     pub name: &'static str,
     /// The files found, in the order they are tried.
     pub files: Vec<Candidate>,
-    /// Where to download it, and the file to take.
+    /// Where to download it, and the file to take: of a model by name the first file of the quant
+    /// recommended for the machine, `null` where none is.
     pub source: &'static str,
-    pub download: &'static str,
+    pub download: Option<&'static str>,
 }
 
 /// One placement of the correctness run.
@@ -330,17 +331,20 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     let mut found = tokio::task::spawn_blocking(move || found::search(&places))
         .await
         .map_err(|e| format!("the search for models failed: {e}"))?;
-    progress.report.models = models_found(&found);
+    progress.report.models = models_found(&found, &[]);
     progress.report.passed_over = found.passed_over.clone();
+
+    progress.report.drive = drive_test(options, &found, &mut progress).await;
+    progress.report.recommendations = recommendations(options, &mut progress).await;
+
+    // After the recommendations: a model that is missing is pointed to the quant recommended here.
+    progress.report.models = models_found(&found, &progress.report.recommendations);
     // The 0.8B is fetched below where a device would run it and there is where to keep it.
     let fetches =
         hub.is_some() && models_dir.is_some() && runs_somewhere(options, &progress.report.machine);
     for model in &progress.report.models {
-        say(&found_line(model, fetches));
+        say(&found_line(model, fetches, &progress.report.recommendations));
     }
-
-    progress.report.drive = drive_test(options, &found, &mut progress).await;
-    progress.report.recommendations = recommendations(options, &mut progress).await;
 
     kernel_checks(options, &mut progress).await;
 
@@ -363,8 +367,9 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
 }
 
 /// What the terminal says of a model after the search: its first file, or that it is missing.
-/// `fetches`: a missing 0.8B is fetched before the correctness run.
-fn found_line(model: &ModelFound, fetches: bool) -> String {
+/// `fetches`: a missing 0.8B is fetched before the correctness run; `recommendations` say which quant
+/// of a model by name is the one to get.
+fn found_line(model: &ModelFound, fetches: bool, recommendations: &[Recommendation]) -> String {
     match model.files.first() {
         Some(file) => format!("{}: {}", model.name, file.path.display()),
         None if model.role == Role::Small && fetches => format!(
@@ -372,8 +377,9 @@ fn found_line(model: &ModelFound, fetches: bool) -> String {
             model.name
         ),
         None => format!(
-            "{}: not found; it is skipped (download {} from {})",
-            model.name, model.download, model.source
+            "{}: not found; it is skipped ({})",
+            model.name,
+            found::how_to_get(model.role, recommendations)
         ),
     }
 }
@@ -402,7 +408,7 @@ async fn small_step(
         Ok(path) => {
             say(&format!("Qwen3.5 0.8B: fetched to {}", path.display()));
             found.candidates.extend(found::search(&[path]).candidates);
-            progress.report.models = models_found(found);
+            progress.report.models = models_found(found, &progress.report.recommendations);
             None
         }
         Err(why) => {
@@ -412,8 +418,9 @@ async fn small_step(
     }
 }
 
-/// What was found of each model, with where to get it.
-fn models_found(found: &Found) -> Vec<ModelFound> {
+/// What was found of each model, with where to get it: for a model by name the first file of the
+/// quant that `recommendations` give for the machine.
+fn models_found(found: &Found, recommendations: &[Recommendation]) -> Vec<ModelFound> {
     Role::ALL
         .iter()
         .map(|&role| ModelFound {
@@ -421,7 +428,7 @@ fn models_found(found: &Found) -> Vec<ModelFound> {
             name: role.name(),
             files: found.of(role).into_iter().cloned().collect(),
             source: role.source(),
-            download: role.known()[0],
+            download: found::download(role, recommendations),
         })
         .collect()
 }
@@ -893,8 +900,8 @@ async fn benchmark(
     };
     let candidates = found.of(role);
     if candidates.is_empty() {
-        run.skipped =
-            Some(format!("not found: download {} from {}", role.known()[0], role.source()));
+        let how = found::how_to_get(role, &progress.report.recommendations);
+        run.skipped = Some(format!("not found: {how}"));
         return run;
     }
     let drafter = match role {
@@ -1076,6 +1083,46 @@ mod tests {
         assert_eq!(vulkan_placements(&[&igpu]), vec![(0, None)]);
         igpu.sampler_unsupported = Some("it lacks shaderFloat64".into());
         assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
+    }
+
+    fn recommended(model: &'static str, quant: Option<&'static str>) -> Recommendation {
+        let why = "it fits the cards".to_owned();
+        Recommendation { model, title: "A model", quant, why, quants: Vec::new() }
+    }
+
+    /// #160: a model that is missing is pointed to the quant recommended for this machine, by name,
+    /// and not to a fixed file.
+    #[test]
+    fn a_missing_model_is_pointed_to_the_quant_recommended_here() {
+        let recommendations =
+            [recommended("qwen3.8-27b", Some("UD-IQ3_XXS")), recommended("qwen4-35b-a3b", None)];
+        let how = found::how_to_get(Role::Dense, &recommendations);
+        assert!(how.contains("`ares setup`"), "{how}");
+        assert!(how.contains("--model qwen3.8-27b --quant UD-IQ3_XXS"), "{how}");
+        assert!(how.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"), "{how}");
+        assert!(!how.contains("Q4_K_S"), "{how}");
+        // No quant runs here: it says so, with the reason.
+        let none = found::how_to_get(Role::Qwen4, &recommendations);
+        assert!(none.contains("no quant of qwen4-35b-a3b is recommended here: it fits"), "{none}");
+        // Not asked (the recommendations are not there yet): still by name.
+        let asked = found::how_to_get(Role::FlashNext, &recommendations);
+        assert!(asked.contains("--model qwen3.8-flash-next"), "{asked}");
+        // The 0.8B and the MTP block are no models by name: their files, as before.
+        let small = found::how_to_get(Role::Small, &recommendations);
+        assert!(small.starts_with("download Qwen3.5-0.8B-Q4_K_M.gguf from "), "{small}");
+
+        // The report's file to take is the recommended quant's first file.
+        let file = found::download(Role::Dense, &recommendations).unwrap();
+        let named = ares_hub::table::named("qwen3.8-27b").unwrap();
+        assert_eq!(file, named.quant("UD-IQ3_XXS").unwrap().files[0].path);
+        assert_eq!(found::download(Role::Qwen4, &recommendations), None);
+        assert_eq!(found::download(Role::Small, &[]), Some("Qwen3.5-0.8B-Q4_K_M.gguf"));
+
+        // The line of the terminal and the reason of the benchmark say it.
+        let models = models_found(&Found::default(), &recommendations);
+        let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
+        assert!(found_line(dense, false, &recommendations).contains("--quant UD-IQ3_XXS"));
+        assert_eq!(dense.download, Some(file));
     }
 
     /// #129: a device the server would not serve on (an integrated GPU beside a discrete one) is
@@ -1353,7 +1400,7 @@ mod tests {
         fn report(cards: u32) -> Report {
             let mut report = blank_report();
             report.machine.cuda.devices = (0..cards).map(card).collect();
-            report.models = models_found(&Found::default());
+            report.models = models_found(&Found::default(), &[]);
             report
         }
 
@@ -1467,16 +1514,20 @@ mod tests {
 
         #[test]
         fn a_0_8b_that_is_fetched_is_not_said_to_be_skipped() {
-            let models = models_found(&Found::default());
+            let models = models_found(&Found::default(), &[]);
             let small = models.iter().find(|m| m.role == Role::Small).unwrap();
             let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
             assert_eq!(
-                found_line(small, true),
+                found_line(small, true, &[]),
                 "Qwen3.5 0.8B: not found; it is fetched into the models directory before the \
                  correctness run"
             );
-            assert!(found_line(small, false).starts_with("Qwen3.5 0.8B: not found; it is skipped"));
-            assert!(found_line(dense, true).starts_with("Qwen3.8 27B: not found; it is skipped"));
+            assert!(
+                found_line(small, false, &[]).starts_with("Qwen3.5 0.8B: not found; it is skipped")
+            );
+            assert!(
+                found_line(dense, true, &[]).starts_with("Qwen3.8 27B: not found; it is skipped")
+            );
         }
     }
 }

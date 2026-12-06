@@ -47,8 +47,12 @@ it was in. Post that one too, with the `.log`: it says where the machine stops.
 
 The check looks for three models in the places named and in the models
 directory, and tells them apart by what their GGUF files say, not by their
-names. A model that is not there is skipped, and the check says which file to
-get and where; the 0.8B alone it fetches itself:
+names. A model that is not there is skipped, and the check says how to get it: a
+model by name with the quant recommended for this machine (`ares setup`, or
+`--model <name> --quant <quant>`; where no quant runs here it says that, with the
+reason), the 0.8B and the MTP block with the file and where it is. The 0.8B alone
+the check fetches itself. The files below are the ones it tries first where
+several are there:
 
 | Model | File to download | From |
 | --- | --- | --- |
@@ -168,7 +172,7 @@ milliseconds as named.
 | `machine.cuda` | `driver_api` (the CUDA version of the driver), `kernel_module` (the NVIDIA driver's version), `library` (`ARES_LIBCUDA`), `error`, `built_classes`; `devices[]`: `ordinal`, `name`, `compute_capability`, `class`, `runs`, `refused`, `vram_bytes`, `multiprocessors`, `memory_bus_bits`, `memory_clock_mhz`, `l2_cache_bytes`, `pci`, `pcie` (`speed`, `width`, `max_speed`, `max_width`), `display`, `others_bytes` (what other programs held); `links[]`: `from`, `to`, `peer_access`, `rank` |
 | `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
 | `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error` |
-| `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` |
+| `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` (of a model by name the first file of the quant recommended here, `null` where none is) |
 | `passed_over` | files that were no model of the check, or could not be read |
 | `recommendations[]` | per model by name: `model`, `title`, `quant` (the recommended one, `null` where none runs here), `why`, `quants[]` (`quant`, `download_bytes`, `fits`, `refused` (why this build does not load it at all), `context` and `bits` a weight for the 27B, `vram_share` and `ram_share` of the experts for Flash-Next and the 35B, `text`) |
 | `kernels[]` | per device: `backend`, `device`, `name`, `status` (`passed`, `failed`, `error`, `skipped`), `reason`, `not_used` (why the server would not serve on the device; then no part of `result`), `activations_exact`, `types[]` (`type`, `tight`: the worst difference from the CPU's product of the same numbers, relative to the sum of magnitudes, bound 5e-5; `loose`: from the product with unquantized activations, relative to a sum's size, bound 0.03; both over the outputs that are numbers; `non_finite`: outputs that were NaN or infinite, any of which fails the type; `passed`) |
