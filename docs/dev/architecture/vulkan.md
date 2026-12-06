@@ -514,3 +514,9 @@ in the float kernel's order. Tested on both cards: the bits of the F32 kernel on
 matrix for Q8_0, Q4_0, Q5_0, IQ4_NL and BF16, within 1e-6 for Q4_1 and Q5_1, and within 1e-5 of
 the product in f64.
 
+**Their speed** (first versions, one timing each against CUDA's on the RTX 4070 and the RTX 3060,
+[`../experiments/vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md)): the
+router 1.5 to 2.0 times CUDA's time, the experts 1.3 to 1.8, the mixer's norm and gated mean 1.2
+to 1.5, the exact Q8_0 product 1.05 to 2.8, the selection 0.9 to 1.8, and the block scores 3.8 to
+11 (an invocation per block, where CUDA spreads a block over a warp): the first to rework.
+
