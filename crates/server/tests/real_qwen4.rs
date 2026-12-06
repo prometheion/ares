@@ -1,10 +1,14 @@
 //! The `ares` binary serving Qwen4-35B-A3B over real sockets: it answers in German and in
 //! English on two devices in both placements and on one, it thinks and hands the thinking apart,
-//! and it drafts with the MTP block its file carries. How close its answers are to the CPU
+//! it drafts with the MTP block its file carries, and it serves four long prompts at once, the
+//! longest above 100k tokens, and stops in time; with its projector it reads an image. How close its answers are to the CPU
 //! reference is judged in `ares-model` (`qwen4exp_runtime`, `qwen4exp_35b`).
 //!
 //! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN4_35B` (the first part of its split file); the
 //! placements of two devices need two (`ARES_TEST_DEVICES`, default `0,1`).
+//! `ARES_TEST_QWEN4_35B_MMPROJ` names its projector (`mmproj-F16.gguf`) for the image test, and
+//! `ARES_TEST_QWEN4_35B_UNCENSORED` AtomicChat's uncensored edit in one file
+//! (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`) for its test.
 //! `ARES_TEST_QWEN4_RAM` is the RAM limit of its servers (default `8G`), `ARES_TEST_PORT` the
 //! first of the ports on 127.0.0.1 the tests listen on (default 18971). A server loads in about
 //! 20 seconds; the first load with its MTP block writes the block smaller and measures it, about
@@ -16,7 +20,9 @@
 //! ```
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::model_file;
 use common::process::{Client, ENGLISH, GERMAN, serve_model};
@@ -218,5 +224,299 @@ fn qwen4_35b_drafts_with_the_block_its_file_carries() {
             );
         }
     }
+    server.stop();
+}
+
+/// A list of `lines` facts that only `seed` decides (about 16 tokens a line), as `real_cache`
+/// writes them: the answer copies one, so its tokens follow with a wide margin.
+fn facts(seed: u64, lines: u32) -> String {
+    let mut text = String::from("The codes of the stations along the line:\n");
+    for i in 0..lines {
+        text.push_str(&format!("Station {} has the code {}.\n", i + 1, code_of(seed, i + 1)));
+    }
+    text
+}
+
+fn code_of(seed: u64, station: u32) -> u64 {
+    (u64::from(station - 1) * 7919 + seed * 104_729) % 9000 + 1000
+}
+
+/// Four sequences at once (`--parallel 4`) in a context of 262144 tokens for all of them: four
+/// prompts of facts, the longest above 100k tokens, sent together; each answer is the code of a
+/// station its own prompt names (the longest one's from its first lines, so that the answer is
+/// read across the whole context), the engine had more than one of them at a time, and the server
+/// stops in order afterwards. The load, each prompt and the stop are timed.
+#[test]
+fn qwen4_35b_serves_four_long_prompts_at_once() {
+    let Some(model) = model() else { return };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    let ram = ram();
+    let flags = [
+        "--devices",
+        &devices,
+        "--ram",
+        &ram,
+        "--context",
+        "262144",
+        "--parallel",
+        "4",
+        "--drafters",
+        "none",
+    ];
+    let began = Instant::now();
+    let mut server = serve_model(&model, port(4), &flags, SLOW);
+    eprintln!("RES long: ready after {:.1?} on devices {devices}", began.elapsed());
+    if let Some(plan) = server.logged().iter().find(|line| line.contains("plan: context")) {
+        eprintln!("{plan}");
+    }
+    let client: &Client = &server;
+    // (seed, lines, the station asked for): about 153k, 47k, 23k and 9k tokens.
+    let prompts = [(1, 9600, 7), (2, 3000, 2990), (3, 1500, 1400), (4, 600, 597)];
+    let ask = |(seed, lines, station): (u64, u32, u32)| {
+        let prompt = format!(
+            "{}Question: which code does station {station} have?\nAnswer: Station {station} has \
+             the code",
+            facts(seed, lines)
+        );
+        let body = json!({"model": client.model, "prompt": prompt, "max_tokens": 12,
+                          "temperature": 0, "stop": ["\n"]});
+        let sent = Instant::now();
+        let reply = client.post("/v1/completions", &body);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let reply = reply.json();
+        let text = reply["choices"][0]["text"].as_str().expect("a text").to_owned();
+        let tokens = reply["usage"]["prompt_tokens"].as_u64().expect("prompt tokens");
+        eprintln!(
+            "RES long: {tokens} prompt tokens answered {text:?} after {:.1?} (prompt {:.0} \
+             tokens/s as the engine timed it)",
+            sent.elapsed(),
+            reply["timings"]["prompt_per_second"].as_f64().unwrap_or(f64::NAN)
+        );
+        assert!(text.contains(&code_of(seed, station).to_string()), "{tokens} tokens: {text:?}");
+        tokens
+    };
+    let most = AtomicU64::new(0);
+    let tokens: Vec<u64> = thread::scope(|scope| {
+        let asked: Vec<_> = prompts.map(|prompt| scope.spawn(move || ask(prompt))).into();
+        while !asked.iter().all(|request| request.is_finished()) {
+            most.fetch_max(client.metric("sequences"), Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(200));
+        }
+        asked.into_iter().map(|request| request.join().unwrap()).collect()
+    });
+    let most = most.into_inner();
+    eprintln!("RES long: at most {most} sequences in the engine at once, prompts {tokens:?}");
+    assert!(tokens[0] > 100_000, "the longest prompt is above 100k tokens: {tokens:?}");
+    assert!(most >= 2, "the requests ran side by side, not one after the other");
+    assert_eq!(client.metric("sequences"), 0);
+    let stopping = Instant::now();
+    server.stop();
+    eprintln!("RES long: the stop took {:.1?}", stopping.elapsed());
+}
+
+/// `bytes` as a data URL of `media` type.
+fn data_url(media: &str, bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = format!("data:{media};base64,");
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// A PNG of 448 x 336 pixels: a red circle on the left and a blue square on the right, on white.
+fn shapes() -> Vec<u8> {
+    let picture = image::RgbImage::from_fn(448, 336, |x, y| {
+        let (dx, dy) = (f64::from(x) - 112.0, f64::from(y) - 168.0);
+        if dx * dx + dy * dy < 80.0 * 80.0 {
+            image::Rgb([220, 20, 20])
+        } else if (256..=400).contains(&x) && (96..=240).contains(&y) {
+            image::Rgb([20, 40, 220])
+        } else {
+            image::Rgb([255, 255, 255])
+        }
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("a PNG");
+    bytes.into_inner()
+}
+
+/// With its projector (`--mmproj`) the model reads an image in a chat: it names both shapes and
+/// their colours, in English and in German, and the image counts in the prompt's tokens.
+#[test]
+fn qwen4_35b_reads_an_image_through_its_projector() {
+    let Some(model) = model() else { return };
+    let Some(projector) =
+        model_file("ARES_TEST_QWEN4_35B_MMPROJ", "the projector of Qwen4-35B-A3B")
+    else {
+        return;
+    };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    let ram = ram();
+    let projector = projector.display().to_string();
+    let flags = [
+        "--devices",
+        &devices,
+        "--ram",
+        &ram,
+        "--context",
+        "32768",
+        "--mmproj",
+        &projector,
+        "--chat-var",
+        "enable_thinking=false",
+    ];
+    let server = serve_model(&model, port(5), &flags, SLOW);
+    let url = data_url("image/png", &shapes());
+    let ask = |question: &str| {
+        let body = json!({
+            "model": server.model,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": question}]}],
+            "max_tokens": 80, "temperature": 0,
+        });
+        let reply = server.post("/v1/chat/completions", &body);
+        let tokens = reply.json()["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        (answer(&reply), tokens)
+    };
+    let (text, tokens) =
+        ask("Which shapes do you see in this image, and which colours do they have?");
+    eprintln!("RES image, English ({tokens} prompt tokens): {text:?}");
+    assert!(tokens > 100, "the image counts in the prompt: {tokens}");
+    assert!(mentions(&text, &["circle"]) && mentions(&text, &["square"]), "{text:?}");
+    assert!(mentions(&text, &["red"]) && mentions(&text, &["blue"]), "{text:?}");
+    let (text, _) = ask("Welche Formen siehst du auf dem Bild, und welche Farben haben sie?");
+    eprintln!("RES image, German: {text:?}");
+    assert!(mentions(&text, &["kreis"]) && mentions(&text, &["quadrat"]), "{text:?}");
+    assert!(mentions(&text, &["rot"]) && mentions(&text, &["blau"]), "{text:?}");
+    server.stop();
+}
+
+/// AtomicChat's uncensored edit of the 35B (`ARES_TEST_QWEN4_35B_UNCENSORED`, revision cad1f6be,
+/// AD-IQ4_XS): one file that holds the model, its MTP block (experts in Q8_0) and its n-gram
+/// table (Q4_1), where unsloth's quants put the table in a second part. Its layout is read as the
+/// base's: the same architecture and sizes, the same vocabulary, the table in the one part; and
+/// it answers in German and English and thinks as the base does.
+#[test]
+fn qwen4_35b_uncensored_is_one_file_with_its_table_and_answers() {
+    let Some(model) =
+        model_file("ARES_TEST_QWEN4_35B_UNCENSORED", "the uncensored Qwen4-35B-A3B in one file")
+    else {
+        return;
+    };
+    let gguf = ares_gguf::Gguf::open(&model).expect("the file opens");
+    assert_eq!(gguf.architecture(), Some("qwen4exp"));
+    assert_eq!(gguf.n_parts(), 1, "one file");
+    let table = gguf.tensor("per_layer_token_embd.weight").expect("the n-gram table");
+    assert_eq!(table.part, 0);
+    eprintln!(
+        "RES uncensored: the n-gram table {:?} in {:?}, {} bytes",
+        table.dims, table.ty, table.size
+    );
+    assert!(gguf.tensor("blk.40.ffn_gate_exps.weight").is_some(), "the MTP block is layer 40");
+    if let Some(base) = std::env::var_os("ARES_TEST_QWEN4_35B") {
+        let base = ares_gguf::Gguf::open(base).expect("the base opens");
+        for key in ["qwen4exp.block_count", "qwen4exp.embedding_length", "qwen4exp.expert_count"] {
+            assert_eq!(gguf.u64(key), base.u64(key), "{key}");
+        }
+        let tokens = |file: &ares_gguf::Gguf| file.array("tokenizer.ggml.tokens").map(|a| a.len());
+        assert_eq!(tokens(&gguf), tokens(&base), "the vocabulary");
+        assert_eq!(table.dims, base.tensor("per_layer_token_embd.weight").unwrap().dims);
+    }
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    let ram = ram();
+    let flags = ["--devices", &devices, "--ram", &ram, "--context", "32768", "--drafters", "none"];
+    let began = std::time::Instant::now();
+    let server = serve_model(&model, port(6), &flags, SLOW);
+    eprintln!("RES uncensored: ready after {:.1?}", began.elapsed());
+    let client: &Client = &server;
+    let ask = |question: &str, extra: serde_json::Value| {
+        let mut body = client.chat(question, json!({"max_tokens": 300, "temperature": 0}));
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        let reply = client.post("/v1/chat/completions", &body);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.json()["choices"][0]["message"].clone()
+    };
+    let off = json!({"chat_template_kwargs": {"enable_thinking": false}, "max_tokens": 80});
+    let text = ask(GERMAN, off.clone())["content"].as_str().unwrap_or_default().to_owned();
+    eprintln!("RES uncensored: German answer {text:?}");
+    assert!(mentions(&text, GERMAN_WORDS), "{text:?}");
+    let text = ask(ENGLISH, off)["content"].as_str().unwrap_or_default().to_owned();
+    eprintln!("RES uncensored: English answer {text:?}");
+    assert!(mentions(&text, ENGLISH_WORDS), "{text:?}");
+    let message = ask("What is 17 * 23? Answer briefly.", json!({}));
+    let reasoning = message["reasoning_content"].as_str().unwrap_or_default();
+    let content = message["content"].as_str().unwrap_or_default();
+    eprintln!("RES uncensored: reasoning {reasoning:?}, content {content:?}");
+    assert!(content.contains("391"), "{message}");
+    assert!(!reasoning.contains("think>") && !content.contains("think>"), "{message}");
+    server.stop();
+}
+
+/// The efforts of Qwen4's template through the server: started with `--reasoning-effort medium`,
+/// as the presets of Qwen3.8 are, which the template does not know and which is therefore its
+/// default (`high`); `/props` names the levels it takes; `xhigh`, `high` and `low` think, `off`
+/// and `none` do not, `medium` is the default, and `minimal` is a 400 that names the levels.
+#[test]
+fn qwen4_35b_takes_every_effort_of_its_template() {
+    let Some(model) = model() else { return };
+    let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    let ram = ram();
+    let flags = [
+        "--devices",
+        &devices,
+        "--ram",
+        &ram,
+        "--context",
+        "32768",
+        "--reasoning",
+        "on",
+        "--reasoning-effort",
+        "medium",
+    ];
+    let mut server = serve_model(&model, port(7), &flags, SLOW);
+    let log = server.logged().join("\n");
+    assert!(log.contains("--reasoning-effort"), "the load says what medium came to: {log}");
+    let client: &Client = &server;
+    let props = client.get("/props").json();
+    let levels = &props["chat_template_caps"]["reasoning_effort_levels"];
+    eprintln!("RES efforts: /props names {levels}");
+    assert_eq!(levels, &json!(["low", "high", "xhigh"]));
+    let question = "A train leaves at 9:40 and arrives at 11:15. How long is the ride?";
+    let ask = |effort: &str| {
+        let body = client.chat(
+            question,
+            json!({"max_tokens": 1500, "temperature": 0, "reasoning_effort": effort}),
+        );
+        client.post("/v1/chat/completions", &body)
+    };
+    for effort in ["xhigh", "high", "medium", "low", "off", "none"] {
+        let reply = ask(effort);
+        assert_eq!(reply.status, 200, "{effort}: {}", reply.body);
+        let message = &reply.json()["choices"][0]["message"];
+        let reasoning = message["reasoning_content"].as_str().unwrap_or_default();
+        let content = message["content"].as_str().unwrap_or_default();
+        eprintln!(
+            "RES effort {effort}: {} bytes of reasoning, answer {content:?}",
+            reasoning.len()
+        );
+        assert!(mentions(content, &["1 hour and 35", "1h 35", "95 min", "1 hour 35", "1:35"]));
+        if ["off", "none"].contains(&effort) {
+            assert!(reasoning.is_empty(), "{effort}: {message}");
+        }
+    }
+    let reply = ask("minimal");
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(reply.body.contains("low, high, xhigh"), "{}", reply.body);
     server.stop();
 }
