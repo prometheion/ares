@@ -224,7 +224,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
    between the backends' tests goes to one place; the names of the decoders and of `q4`; the
    large files split. The renames reach into `qwen4exp`, so they wait for step 10.
 8. **What is twice and lies outside `qwen4exp`** (#50): the record's token offset by an
-   accessor (done: `StepRecord::tokens_offset`), the large functions of DFlash.
+   accessor (done: `StepRecord::tokens_offset`), the large function of DFlash (done:
+   `Drafter::pass_layers` in its stages). Timing of steps 2, 3 and 7:
+   [experiments/pipelines.md](../experiments/pipelines.md).
 
 ### After `speed35`
 
