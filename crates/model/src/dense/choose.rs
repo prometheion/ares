@@ -217,7 +217,7 @@ pub(crate) enum Prep {
 }
 
 /// The type, rows and columns of a matrix.
-pub(crate) type Shape = (GgmlType, u32, u32);
+pub(crate) type MatrixShape = (GgmlType, u32, u32);
 
 /// One probed shape and what was measured for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,7 +435,7 @@ struct Timed {
 /// The matrices that read one input, as the loader asked for their layouts.
 #[derive(Clone, Debug)]
 struct Group {
-    shapes: Vec<Shape>,
+    shapes: Vec<MatrixShape>,
     usage: Usage,
     prep: Prep,
     /// The half block of the model the group belongs to, under a tensor
@@ -480,7 +480,7 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
     /// measured with the groups'.
     loose_types: Vec<GgmlType>,
     measured_types: Vec<GgmlType>,
-    timed: HashMap<(Shape, [u32; 2]), Timed>,
+    timed: HashMap<(MatrixShape, [u32; 2]), Timed>,
     /// Milliseconds of preparing rows of a width in each form
     /// (`[int8, f16]`), by how, width and rows.
     preps: HashMap<(Prep, u32, u32), [f32; 2]>,
@@ -547,7 +547,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
     /// tensor split meet after every half.
     pub fn group(
         &mut self,
-        shapes: &[Shape],
+        shapes: &[MatrixShape],
         usage: Usage,
         prep: Prep,
         half: Option<u32>,
@@ -566,14 +566,14 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         }
     }
 
-    fn eligible(&self, shape: Shape) -> bool {
+    fn eligible(&self, shape: MatrixShape) -> bool {
         let (ty, n_out, n_in) = shape;
         n_out > 0 && self.kernels.layout_for(ty, n_in) == WeightLayout::Device
     }
 
     /// Every group with its matrices in `layout` where they can have it.
     fn all(&self, layout: WeightLayout) -> Vec<Vec<WeightLayout>> {
-        let of = |s: &Shape| if self.eligible(*s) { layout } else { WeightLayout::File };
+        let of = |s: &MatrixShape| if self.eligible(*s) { layout } else { WeightLayout::File };
         self.groups.iter().map(|g| g.shapes.iter().map(of).collect()).collect()
     }
 
@@ -842,7 +842,12 @@ impl<'a, B: Gpu> Chooser<'a, B> {
     }
 
     /// The probe of a shape at `rows`: measured once.
-    fn timed(&mut self, shape: Shape, rows: [u32; 2], room: u64) -> Result<Timed, ModelError> {
+    fn timed(
+        &mut self,
+        shape: MatrixShape,
+        rows: [u32; 2],
+        room: u64,
+    ) -> Result<Timed, ModelError> {
         if let Some(t) = self.timed.get(&(shape, rows)) {
             return Ok(*t);
         }
@@ -995,15 +1000,11 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             }
             Ok(())
         };
-        let mut best = [f32::INFINITY; 2];
-        for round in 0..=ROUNDS {
-            for (i, as_f16) in [false, true].into_iter().enumerate() {
-                let ms = probe.run(BURST_FEW, |probe| launch(&probe.stream, as_f16))?;
-                if round > 0 {
-                    best[i] = best[i].min(ms);
-                }
-            }
-        }
+        // Int8, then f16, in every round; the first warms up.
+        let best = ares_core::timing::fastest(2, 1, ROUNDS, |i| {
+            probe.run(BURST_FEW, |probe| launch(&probe.stream, i == 1))
+        })?;
+        let best = [best[0], best[1]];
         self.preps.insert((prep, n_in, n), best);
         if prep == Prep::Launch {
             self.report.preparations.push((n_in, n, best));
@@ -1153,32 +1154,26 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             // in turn measured the file's layout 2 to 4 microseconds slower
             // at one row than runs of its own, on both cards, and the model's
             // steps agree with the latter.)
-            let mut best_file = f32::INFINITY;
-            for round in 0..=ROUNDS {
-                if !file_runs {
-                    break;
-                }
-                let ms = probe.run(burst, |probe| {
-                    let w = probe.place(w_bytes);
-                    file(&probe.stream, w)
-                })?;
-                if round > 0 {
-                    best_file = best_file.min(ms);
-                }
-            }
-            let mut best_device = if eligible { f32::INFINITY } else { best_file };
-            for round in 0..=ROUNDS {
-                if !eligible {
-                    break;
-                }
-                let ms = probe.run(burst, |probe| {
-                    let w = probe.place(w_bytes);
-                    rearranged(&probe.stream, w)
-                })?;
-                if round > 0 {
-                    best_device = best_device.min(ms);
-                }
-            }
+            let best_file = if file_runs {
+                ares_core::timing::fastest(1, 1, ROUNDS, |_| {
+                    probe.run(burst, |probe| {
+                        let w = probe.place(w_bytes);
+                        file(&probe.stream, w)
+                    })
+                })?[0]
+            } else {
+                f32::INFINITY
+            };
+            let best_device = if eligible {
+                ares_core::timing::fastest(1, 1, ROUNDS, |_| {
+                    probe.run(burst, |probe| {
+                        let w = probe.place(w_bytes);
+                        rearranged(&probe.stream, w)
+                    })
+                })?[0]
+            } else {
+                best_file
+            };
             (file_ms[i], device_ms[i]) = (best_file, best_device);
         }
         Ok((file_ms, device_ms))

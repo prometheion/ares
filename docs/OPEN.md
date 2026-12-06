@@ -236,7 +236,7 @@ marks a line that only a GPU run can settle or check.
       "full" from other agents' work. A fresh process loads fast meanwhile, so the reload path is
       suspect (the page-locked staging taken anew on a machine whose memory is fragmented, the
       model file read again). Logs `/var/tmp/ares-fixserver/bench/run2-Qwen3.8-27B--A1.log` and
-      `--B1.log`. Files: `crates/server/src/load/start.rs`, `crates/model/src/qwen35/device/`.
+      `--B1.log`. Files: `crates/server/src/load/start.rs`, `crates/model/src/dense/`.
 - [ ] With several checkpoint places to a chunk (a device part whose checkpoint is under 16 MiB,
       `CHUNK_BYTES` 32 MiB: the 0.8B split over two cards, the synthetic test models; the 27B and
       Flash-Next have one place a chunk), the cache counts the places it uses and the books whole
@@ -411,7 +411,7 @@ Wrong behaviour:
       the same request again, its prefix from the cache, are different tokens (hashes
       4d9a1bef2efe92d9 and c1f7796b6753a9e5), with drafts and without; at 160 tokens all agree.
       Not looked into (a cache replay runs as wide rows, which round differently from single rows,
-      but then 160 tokens should differ too). Files: `crates/model/src/qwen35/device/`,
+      but then 160 tokens should differ too). Files: `crates/model/src/dense/`,
       `crates/runtime/src/cache/`, `crates/server/tests/real_drafts.rs`.
       *Looked at on `fix/model-sweep` (2026-11-25, main a8920d61, the local RTX 4070, one card,
       no drafts, `/var/tmp/ares-fixmodel/ab/d8.sh`): a near tie, not a defect by the owner's rule.*
@@ -452,7 +452,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
 ### Model, runtime, kernels
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are
       still decoded on the host for every pass (both models). Files:
-      `crates/model/src/dflash/device.rs` (`pass_layers`), `qwen35/device/part/dflash.rs`,
+      `crates/model/src/dflash/device.rs` (`pass_layers`), `dense/part/dflash.rs`,
       `qwen4exp/device/part/dflash.rs`, `crates/model/src/blocks/rows.rs`.
       *Not done on `fix/model-sweep` (2026-11-25):* what it takes: `pass_layers` writes a pass's
       `block` rows per sequence on the host (the newest token's row decoded through the `embed`
@@ -823,8 +823,7 @@ DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB). Notes: `/var/tmp/ares
 ### Cleanup, what phases 1 and 2 left (the owner, 2026-11-23: the code must be clean although agents wrote it)
 The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what was done:
 [`dev/history.md`](dev/history.md), 2026-11-24.
-- [ ] CUDA (moved to phase 2, not done): one `time_best` for the five timing loops at load (they
-      decide measured choices, so a merge is a change of measurements); the names
+- [ ] CUDA (moved to phase 2, not done): the names
       (`Eng*`/`EngMm*`/`Er*`/`AresCodes*` decoders, `q4` for qwen4exp beside the Q4 types, tile
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).

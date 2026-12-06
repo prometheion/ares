@@ -13,9 +13,10 @@
 //! test over two devices needs `ARES_TEST_QWEN38_27B_IQ2` (Qwen3.8-27B
 //! IQ2_XXS), which it splits over devices 0 and 1 with K and V in `q5`, the
 //! formats that keep new pages in another form than old ones; with one device
-//! it skips. The test of
-//! Qwen3.8-Flash-Next needs `ARES_TEST_FLASH_NEXT` (the first of its two
-//! files) and both devices.
+//! it skips. The test of a mixture of experts runs on each one named:
+//! Qwen3.8-Flash-Next (`ARES_TEST_FLASH_NEXT`, the first of its two files) and
+//! Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`, the first part of its split file), on
+//! the devices of `ARES_TEST_DEVICES` (default both).
 //!
 //! ```sh
 //! ARES_TEST_CUDA=1 ARES_TEST_QWEN35_0_8B=Qwen3.5-0.8B-Q4_K_M.gguf \
@@ -312,23 +313,39 @@ fn a_model_that_was_unloaded_resumes_from_ssd_when_it_is_loaded_again() {
     assert_eq!(stores, 2, "the store was opened by both loads: {log:#?}");
 }
 
-/// Qwen3.8-Flash-Next on two devices with a RAM limit of 8 GiB, most of which
-/// the tier of experts takes: a conversation of about 8k tokens is computed
-/// from nothing, goes on from the cards, comes back after other conversations
-/// took the pool (from RAM where the tier leaves the prompt cache room, from
-/// the drive otherwise), and after a restart from the drive. Every reply of
-/// the second turn is the one a server that never saw the conversation gives
-/// (a list of facts: the tokens follow with a wide margin). The time to the
-/// first token of each is reported.
+/// The mixtures of experts named for the tests, each with the tag of its
+/// scratch directory and its lines: Qwen3.8-Flash-Next (`ARES_TEST_FLASH_NEXT`)
+/// and Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`), which run the same pipeline.
+fn mixtures() -> Vec<(&'static str, PathBuf)> {
+    [
+        ("flash", "ARES_TEST_FLASH_NEXT", "the first file of Qwen3.8-Flash-Next"),
+        ("qwen4", "ARES_TEST_QWEN4_35B", "the first part of Qwen4-35B-A3B"),
+    ]
+    .into_iter()
+    .filter_map(|(tag, variable, what)| Some((tag, model_file(variable, what)?)))
+    .collect()
+}
+
+/// A mixture of experts (each one named, [`mixtures`]) with a RAM limit of 8
+/// GiB, most of which the tier of experts takes: a conversation of about 8k
+/// tokens is computed from nothing, goes on from the cards, is asked again as
+/// an agent's client asks a turn again (#161), comes back after other
+/// conversations took the pool (from RAM where the tier leaves the prompt cache
+/// room, from the drive otherwise), and after a restart from the drive. Every
+/// reply of the second turn is the one a server that never saw the
+/// conversation gives (a list of facts: the tokens follow with a wide margin).
+/// The time to the first token of each is reported.
 #[test]
-fn flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
-    let Some(model) = model_file("ARES_TEST_FLASH_NEXT", "the first file of Qwen3.8-Flash-Next")
-    else {
-        return;
-    };
-    let dir = scratch("cache-flash");
+fn a_mixture_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
+    for (tag, model) in mixtures() {
+        mixture_resumes_a_conversation(tag, &model);
+    }
+}
+
+fn mixture_resumes_a_conversation(tag: &str, model: &Path) {
+    let dir = scratch(&format!("cache-{tag}"));
     let cache = dir.display().to_string();
-    let name = name_of(&model);
+    let name = name_of(model);
     // About 8k tokens of facts; a context that holds two such conversations.
     let lines = 660;
     // The devices as `real_flash_next` takes them: `ARES_TEST_DEVICES`, else both cards.
@@ -338,26 +355,26 @@ fn flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
     let first = format!("{}{}", facts(1, lines), question(7));
     let report = |what: &str, said: &Said| {
         eprintln!(
-            "RES flash {what}: {} of {} prompt tokens from the cache, first token after {:.0} ms",
+            "RES {tag} {what}: {} of {} prompt tokens from the cache, first token after {:.0} ms",
             said.cached_tokens, said.prompt_tokens, said.first_ms
         );
     };
 
     // A server that never saw the conversation: the second turn computed
     // from nothing is the reference.
-    let plain = serve(&args(&model, &flags), port(3));
+    let plain = serve(&args(model, &flags), port(3));
     let one = complete(&plain, &name, &first, 12);
     assert!(one.text.contains(&code_of(1, 7).to_string()), "{one:?}");
     plain.stop();
     let second = format!("{first}{}\n{}", one.text, question(lines - 3));
-    let plain = serve(&args(&model, &flags), port(3));
+    let plain = serve(&args(model, &flags), port(3));
     let cold = complete(&plain, &name, &second, 12);
     assert!(cold.text.contains(&code_of(1, lines - 3).to_string()), "{cold:?}");
     assert_eq!(cold.cached_tokens, 0);
     report("cold", &cold);
     plain.stop();
 
-    let mut server = serve(&args(&model, &with_cache), port(3));
+    let mut server = serve(&args(model, &with_cache), port(3));
     let plan = server.logged().iter().find(|line| line.contains("plan: RAM")).cloned();
     eprintln!("{plan:?}");
     let again = complete(&server, &name, &first, 12);
@@ -373,6 +390,15 @@ fn flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
     // replayed, not the rows from an earlier checkpoint on.
     assert!(replayed < 256, "{replayed} rows replayed for the second turn");
 
+    // The same turn asked again, as an agent's client does after an error
+    // (#161): the same reply, from the cache.
+    let replayed = server.metric("replayed_rows_total");
+    let repeated = complete(&server, &name, &second, 12);
+    let replayed = server.metric("replayed_rows_total") - replayed;
+    report(&format!("asked again ({replayed} rows replayed)"), &repeated);
+    assert_eq!(repeated.text, cold.text, "the second turn asked again");
+    assert!(repeated.cached_tokens >= cards.cached_tokens, "{repeated:?} after {cards:?}");
+
     // Two other conversations take the pool.
     for seed in 2..4 {
         let other = format!("{}{}", facts(seed, lines), question(5));
@@ -386,7 +412,7 @@ fn flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
     let from_ssd = server.metric("cache_ssd_pages_read_total") - ssd_before;
     report(&format!("after eviction ({from_ram} pages from RAM, {from_ssd} from SSD)"), &back);
     eprintln!(
-        "RES flash: checkpoints in RAM {} bytes, pages in RAM {} bytes",
+        "RES {tag}: checkpoints in RAM {} bytes, pages in RAM {} bytes",
         server.metric("checkpoint_ram_bytes"),
         server.metric("cache_ram_bytes")
     );
@@ -395,7 +421,7 @@ fn flash_next_resumes_a_conversation_from_the_cards_from_ram_and_from_ssd() {
     server.stop();
 
     // A new process: the drive has what the last one wrote when it stopped.
-    let server = serve(&args(&model, &with_cache), port(3));
+    let server = serve(&args(model, &with_cache), port(3));
     let restart = complete(&server, &name, &second, 12);
     report("after a restart", &restart);
     assert_eq!(restart.text, cold.text, "the second turn after a restart");

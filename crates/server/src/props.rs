@@ -97,21 +97,6 @@ fn slots_of(app: &App, name: &str) -> u32 {
         .unwrap_or(crate::plan::DEFAULT_PARALLEL)
 }
 
-/// The levels of `reasoning_effort` the template honors, from the lowest to the
-/// highest (llama.cpp's `reasoning_effort_levels`): the usual values it does
-/// not refuse, and `high`, which is the template's default when it refuses it
-/// (a request for it is then served: see `reasoning::DEFAULT_EFFORT`). None for
-/// a template that does not read an effort.
-fn effort_levels(thinking: &ares_api::ThinkingFormat) -> Vec<&'static str> {
-    if !thinking.effort {
-        return Vec::new();
-    }
-    ["minimal", "low", "medium", "high", "xhigh"]
-        .into_iter()
-        .filter(|level| *level == "high" || !thinking.refused_efforts.iter().any(|r| r == level))
-        .collect()
-}
-
 /// What `/props` says of a server of several models when no model is named.
 fn router_body() -> Json {
     Json::object([
@@ -161,7 +146,7 @@ fn body_of(
         ("thinks_by_default", thinking.is_some_and(|t| t.on_by_default).into()),
     ]);
     if let Some(thinking) = thinking {
-        let levels = effort_levels(thinking);
+        let levels = crate::reasoning::effort_levels(thinking);
         caps.insert("reasoning_effort_levels", levels.into());
     }
     let mut body = Json::object([

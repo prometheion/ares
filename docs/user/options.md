@@ -178,7 +178,7 @@ These have llama-server's names. A request can change each of them for itself
 | --- | --- | --- |
 | `-rea`, `--reasoning <on\|off\|auto>` | Whether the model thinks before it answers (the template variable `enable_thinking`); `auto` leaves it to the chat template. | `auto` |
 | `--reasoning-format <FORMAT>` | `auto`: the thinking goes to `reasoning_content`, in streamed deltas too. `none`: the thinking stays in `content`, tags and all. | `auto` |
-| `--reasoning-effort <LEVEL>` | A level the chat template knows (the variable `reasoning_effort`), such as `low` or `medium`; `default` leaves it to the template. | `default` |
+| `--reasoning-effort <LEVEL>` | A level the chat template knows (the variable `reasoning_effort`), such as `low` or `medium`; `default` leaves it to the template; `none` or `off` switch thinking off. `medium` or `high` for a template that does not know them is the template's default (Qwen4-35B-A3B knows `xhigh`, `high`, `low` and `off`: `medium` is its `high`); another level the template does not know refuses the load. A model whose template reads no effort, or that does not think, loads with the level unused, and the log says so. | `default` |
 | `--reasoning-preserve`, `--no-reasoning-preserve` | Whether the thinking of earlier turns, as a client sends it back in `reasoning_content`, stays in the prompt. It must, for a conversation to continue from the prompt cache. | on |
 
 ## Defaults of request fields

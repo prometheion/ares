@@ -148,6 +148,68 @@ red circle on the left and a blue square on the right, both set against a white 
 and "Ich sehe einen roten Kreis und ein blaues Quadrat." (178 tokens of prompt at 334
 tokens/s with the image).
 
+## What production asks, on one card and on two (2026-12-06, branch `server/qwen4-35b-production`)
+
+The suites of the server with the 35B (UD-Q4_K_XL) in place of the models they were written
+for, release build, `--ram 8G`; loads 2-8 (other agents' work beside it), single runs.
+
+- **The RTX 4070 alone** (`--devices 0`, the API suites with `--context 65536`): real_messages,
+  real_responses, real_systemone, real_webui, real_tools and real_structured pass;
+  `real_qwen4` passes all its tests; the prompt cache's test of a mixture passes.
+- **Both cards** (tensor split): the same, but for `real_qwen4`'s test of drafts, whose replies
+  with and without drafts parted at token 26 with the drafted token 0.304 nats below (the test
+  allows 0.25; it passed on one card at 0.161). The router's test of a mixture passes (the 35B
+  loaded, unloaded, loaded again, giving way to the 27B and back).
+- **Four prompts at once** (`--parallel 4 --context 262144`, `real_qwen4`): 152522, 46928,
+  22928 and 8925 tokens, each answered with its own fact (the longest from its first lines).
+  On the 4070 alone they were answered after 110, 35, 16 and 6 s, at 1397, 1386, 1535 and 1847
+  prompt tokens/s as the engine timed them; on both cards after 146, 47, 19 and 6 s, at 1050,
+  1032, 1276 and 1676: slower on two cards. The stop took 0.63 and 0.93 s.
+- **The prompt cache** (`real_cache`, a second turn of 9851 tokens, `--context 20480
+  --parallel 2`), time to the first token on one card / two: cold 4477 / 6317 ms, from the
+  cards 422 / 907, the same turn asked again (#161) 514 / 408 (99 / 0 rows replayed), after
+  other conversations took the pool 285 / 264 (68 pages from the drive / 69 from RAM), after a
+  restart 401 / 316.
+- **Efforts**: started with `--reasoning-effort medium`, `/props` names low, high and xhigh;
+  thinking on a train's duration took 105 bytes at `low` and 207-229 at `high`, `medium`
+  (its default) and `xhigh`; `off` and `none` none.
+- **The thinking is short.** On "Anna has 3 apples and buys 4 more" the 35B thinks one line
+  ("Simple arithmetic: 3 + 4 = 7."), where the suites had asked for more than 40 bytes.
+- **German.** Twice an English word stood in a German answer ("much stärker" on the 4070 alone,
+  "Margareth Already auf" on both cards), as the experiments above found.
+
+## The proposed production preset (2026-12-06)
+
+`devices = 0,1`, `split = tensor`, `context = 262144`, `parallel = 4`, `kv = q8`, `ram = 16G`,
+the model card's sampling, `reasoning-effort = high`, against `drafters = none` and `mtp`, A B
+A B, served from a preset file as llama-swap starts it (the model loaded by the first request),
+on both cards; loads 5.9-8.4. The first request includes the load, the tiers filled and the
+price of a step measured. The decodes are 256 tokens of a story with thinking off; "thinking"
+is an answer about a train's duration with the preset's sampling.
+
+| Binary | Drafters | First request | Prompt 9637 tokens | Decode EN / DE | Thinking | VRAM 0 / 1 | RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| this branch | none | 26.7 s | 895 tok/s | 58.8 / 72.7 | 75.4 | 11 709 / 11 651 MiB | 7.9-8.7 GiB |
+| this branch | mtp | 55.4 s (the drafters written) | 1291 | 73.5 / 81.7 | 106.0 | 11 747 / 11 655 | 9.5-10.3 |
+| this branch | none | 34.1 s | 1076 | 47.6 / 67.2 | 60.1 | 11 709 / 11 651 | 8.1-8.8 |
+| this branch | mtp | 43.3 s | 1122 | 56.1 / 67.9 | 85.9 | 11 681 / 11 657 | 9.6-10.4 |
+| speed35's, K and V in RAM | none | 40.5 s | 1085 | 48.1 / 63.5 | 60.2 | 11 681 / 11 651 | 7.8-8.6 |
+| speed35's | mtp | 82.9 s (the drafters written) | 1029 | 70.8 / 75.8 | 107.5 | 11 755 / 11 655 | 9.2-10.1 |
+| speed35's | none | 40.5 s | 1004 | 45.4 / 47.9 | 39.3 | 11 681 / 11 651 | 7.8-8.6 |
+| speed35's | mtp | 60.0 s | 1303 | 85.2 / 88.1 | 107.4 | 11 755 / 11 655 | 9.2-10.1 |
+| speed35's, `context = 524288` | none | 43.7 s | 1099 | 49.6 / 67.2 | 62.5 | 11 667 / 11 653 | 8.3-9.1 |
+
+On both cards the MTP block drafted faster in every pair (prose +1 to +88 %, thinking +41 to
++173 %); on the RTX 4070 alone it did not pay (above). The proposed preset still says `drafters =
+none`: these are single pairs at load 5.9-8.4, and on two cards the drafts test parted from the
+plain reply 0.304 nats below (above) while how far plain parts from plain is not measured. Decode on
+two cards here (45-73 tokens/s without drafts) is below the 75-78 of the table above (`--ram 8G`,
+the model's own context, load 2-7): not settled at these loads. The stop took 1.1-1.2 s, once 15.3
+s. The engine stays within `ram = 16G` at any context: K and V beyond VRAM (2.43 GiB at most for
+262144 tokens) are booked inside it, above the tier of experts, which gives memory up; the
+process's own memory comes on top. A full context with `parallel = 4` under the preset is not
+measured; the processes here held 7.9-10.4 GiB with prompts of 9.6k tokens.
+
 ## The mixture pipeline on one card (2026-12-06, branch `model/qwen4-35b-speed`)
 
 The owner's direction of 2026-12-06: the 35B runs through the mixture pipeline as Flash-Next

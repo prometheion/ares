@@ -11,7 +11,7 @@ use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
 use super::placement::Placement;
-use crate::qwen35::Config;
+use crate::dense::Shape;
 use crate::qwen35::weights::Weights;
 
 /// A model on one device, driven step by step.
@@ -43,7 +43,7 @@ impl<B: Gpu> Harness<B> {
     /// `cells` positions each. Every sequence owns its pages from the start.
     pub fn open<D: GpuDevice<Gpu = B>>(
         device: &D,
-        c: &Config,
+        c: &Shape,
         w: &Weights<'_>,
         opts: &Options,
         slots: u32,
@@ -56,7 +56,7 @@ impl<B: Gpu> Harness<B> {
     /// possibly with the MTP block ([`Placement::with_mtp`]).
     pub fn open_placed<D: GpuDevice<Gpu = B>>(
         device: &D,
-        c: &Config,
+        c: &Shape,
         w: &Weights<'_>,
         placement: &Placement,
         opts: &Options,
