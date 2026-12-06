@@ -195,6 +195,27 @@ These runs do not resolve the difference of the placement; at 128k, where both b
 most of the cells from RAM (base kept the first 25 344 tokens in VRAM), they agree (15.6 to
 16.6).
 
+**A short turn after a long history** (review of 2026-12-06; `followup.sh`: a request reads the
+log and writes 32 tokens, then three turns of the history and a new message of 320 to 429
+tokens write 64 each; the RTX 4070 alone, `--context 262144 --parallel 1 --drafters none`;
+base 48d5eb29 against the branch with the fixes of the review, A B A B). Such a turn's prompt
+is not wide, so its steps run on the parts' own scratch and read the far cells in place:
+
+| History | `--ram` | base: new prompt of a turn, ms | branch | Loads |
+| --- | --- | --- | --- | --- |
+| 30 437 tokens | 15G | 988, 818, 634; 760, 767, 714 | 1 032, 1 128, 936; 1 045, 1 121, 933 | 11.1, 7.2, 5.5, 4.1 (15:40-15:48) |
+| 121 316 tokens | 8G | 6 581; 5 067 | 6 008; 5 250 | 3.0, 5.6, 9.6, 4.1 (15:49-16:20) |
+
+After 30k tokens, where base had nearly all of the history in VRAM, a turn of 300 to 400 tokens
+takes about 0.25 s more with K and V in RAM (1.03 s against 0.78 s on average, +32 %); its
+decode is the same (47 to 55 tokens/s both). After 121k tokens base read most cells from RAM
+too, and at `--ram 8G` the drive decides: the first turn is equal. The second and third turn
+after 121k replayed all 121 344 rows of the history on both builds (no checkpoint near their
+start was left), as a prompt read in passes: base 85.0, 80.9, 74.8, 76.9 s, the branch 71.7,
+71.1, 71.8, 70.7 s. At `--ram 15G` the request of 121k tokens after the 30k conversation was
+refused on both builds (507: the tier of experts held 12.96 GiB and gave none of it to the
+K and V of the running request). Unload took 0.46 to 0.80 s in every run of both builds.
+
 **The MTP block on one card** (`measure.sh`: the prompt of 9 637 tokens, then a story in
 English and one in German of 256 tokens, greedy; the RTX 4070 alone, `--ram 8G`; build
 `mtpfar`, `--drafters none` against `--drafters mtp` with the block in Q4, as the first load
