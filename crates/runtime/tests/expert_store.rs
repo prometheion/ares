@@ -21,6 +21,52 @@ mod expert_rig;
 use expert_rig::*;
 
 #[test]
+fn the_vram_tier_gives_no_piece_while_a_step_only_drafts() {
+    let dir = Scratch::new();
+    let gguf = model(&dir);
+    let map =
+        ExpertMap::discover(&gguf, &["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]).unwrap();
+    let reader = Reader::open_gguf(&gguf, Config::default()).unwrap();
+    // Layer 0 is a drafter's; its pool's VRAM comes in pieces of 4 slots.
+    let mut layers =
+        [LayerSpec { device: 0, offsets: OFFSETS, slot_bytes: SLOT_BYTES, drafter: false }; LAYERS];
+    layers[0].drafter = true;
+    let mut config = StoreConfig::new(1, 2, vec![8 * SLOT_BYTES * LAYERS as u64], u64::MAX / 4);
+    config.vram_reserve = 1;
+    config.rebalance_every = 0;
+    let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+    config.ram_bytes = 16 * LAYERS as u64 * probe.ram_slot_bytes(0);
+    let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+    let piece = 4 * SLOT_BYTES;
+    let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS).with_pieces(piece);
+    let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+    let mut rig =
+        Rig { store: ExpertStore::new(plan, map, reader, vec![device], region).unwrap(), dir };
+    rig.fill(0, &(0..8).collect::<Vec<_>>());
+    let entries = |rig: &Rig| -> Vec<(u32, i32)> {
+        (0..EXPERTS).map(|e| (e, rig.store.device(0).entry(0, e))).filter(|x| x.1 >= 0).collect()
+    };
+    let before = entries(&rig);
+    assert!(!before.is_empty());
+
+    // A step that only drafts runs: its links read the slots the table names now. The watch
+    // over the devices' memory lowers the target meanwhile (another program took VRAM).
+    rig.store.drafting(true);
+    let (whole, _) = rig.store.vram_elastic(0);
+    rig.store.set_vram_target(0, whole - 2 * piece);
+    assert_eq!(rig.store.shrink_vram(0, Duration::from_secs(1)).unwrap(), 0);
+    rig.settle();
+    assert_eq!(entries(&rig), before, "the drafter's slots moved while a step only drafted");
+    assert!(rig.store.device(0).is_mapped(0, 0) && rig.store.device(0).is_mapped(0, 1));
+
+    // Once it has ended on the device, the tier gives what is above the target.
+    rig.store.drafting(false);
+    assert!(rig.store.shrink_vram(0, Duration::from_secs(1)).unwrap() > 0);
+    rig.settle();
+    assert!(rig.store.vram_elastic(0).0 <= whole - 2 * piece);
+}
+
+#[test]
 fn a_missing_pick_comes_from_the_file_into_a_slot() {
     let mut rig = rig(4, 4, |_| {});
     rig.store.begin_step();

@@ -1263,7 +1263,8 @@ impl<D: SlotDevice> ExpertStore<D> {
 
     /// A step that only drafts begins (`on`) or has ended on the devices. Its links route a
     /// drafter's layer on the device and read the slots the table names then, so while it
-    /// runs nothing of such a layer is evicted, and no fill starts.
+    /// runs nothing of such a layer is evicted, no fill starts and the VRAM tier gives up no
+    /// piece ([`ExpertStore::shrink_vram`]).
     pub fn drafting(&mut self, on: bool) {
         self.drafting = on;
     }
