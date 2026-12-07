@@ -10,7 +10,8 @@ use std::collections::{HashMap, VecDeque};
 
 use ares_core::Ledger;
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, HostShare, PinnedBuffer, Stream,
+    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, FarExpert, HostShare, PinnedBuffer,
+    Stream,
 };
 
 use super::StoreError;
@@ -100,6 +101,35 @@ pub trait SlotDevice {
         Ok(())
     }
 
+    /// Publishes `record` for `expert` of `layer` in the layer's table of experts in RAM
+    /// (`ares_cuda::FarExpert`, #219): the kernels read the expert where it lies from then on.
+    /// With `now` the record is enqueued at once, in the order of the uploads and table
+    /// entries (a step may wait for it); otherwise with the next [`SlotDevice::flush_far`],
+    /// which the store makes before the next step. A device whose kernels do not read RAM
+    /// refuses.
+    fn publish(
+        &mut self,
+        _layer: usize,
+        _expert: u32,
+        _record: FarExpert,
+        _now: bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Plan("the device reads no experts in RAM".into()))
+    }
+
+    /// Withdraws the record of `expert` of `layer`: with the next [`SlotDevice::flush_far`],
+    /// which a step's [`CudaSlots::fence`] waits for. Between steps only: no kernel of the
+    /// layer may be reading the expert.
+    fn withdraw(&mut self, _layer: usize, _expert: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Enqueues what [`SlotDevice::publish`] and [`SlotDevice::withdraw`] left for it.
+    /// Between steps only.
+    fn flush_far(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// The pieces the memory of pool `pool` is given back and taken in: the
     /// bytes of a piece (the last one may be shorter) and how many. `(0, 0)`:
     /// the pool's memory stays as it is.
@@ -166,7 +196,27 @@ pub struct CudaSlots {
     /// Whether `fence` has been recorded at all.
     removed: bool,
     shares: Option<Shares>,
+    /// The layers' tables of experts in RAM, which hold records only where the store has the
+    /// device read its misses there (`far.rs`).
+    far: Option<FarTables>,
 }
+
+/// The tables of experts in RAM of the layers on a device (`ares_cuda::FarExpert`), and their
+/// copy in pinned memory, which the host writes and the device's copies read.
+#[derive(Debug)]
+struct FarTables {
+    device: DeviceBuffer,
+    mirror: PinnedBuffer,
+    /// The range of records written since the last flush, in records.
+    dirty: Option<(usize, usize)>,
+    /// What a record published at once was copied from: a ring of records in pinned memory
+    /// that is reused only after the stream has been waited for, as the ring of entries.
+    ring: PinnedBuffer,
+    next: usize,
+}
+
+/// Records of the ring of [`FarTables`].
+const FAR_RING: usize = 1 << 12;
 
 /// The host shares of the layers on a device, and what feeds them.
 #[derive(Debug)]
@@ -227,7 +277,7 @@ impl CudaSlots {
                 .push((DeviceRegion::new(device, bytes.max(16), VRAM_PIECE, &writers)?, *stride));
         }
         stream.synchronize()?;
-        Ok(Self {
+        Self {
             down: Stream::new(device, 0)?,
             going_down: HashMap::new(),
             stream,
@@ -243,7 +293,69 @@ impl CudaSlots {
             fence: Event::new(device)?,
             removed: false,
             shares: None,
-        })
+            far: None,
+        }
+        .with_far_tables(vram, pinned)
+    }
+
+    /// Gives the layers tables of experts in RAM (32 bytes an expert of every layer, empty),
+    /// after reserving them in the ledgers: the expert kernels read an expert of the RAM tier
+    /// where it lies, over the link, where its record is published (#219, `far.rs`). The
+    /// memory of the RAM tier is mapped for the device at its host addresses.
+    fn with_far_tables(
+        mut self,
+        vram: &mut Ledger,
+        pinned: &mut Ledger,
+    ) -> Result<Self, StoreError> {
+        let device = self.stream.device().clone();
+        let n_layers = self.tables.len() / (4 * u64::from(self.n_experts));
+        let bytes = n_layers * u64::from(self.n_experts) * FarExpert::BYTES;
+        vram.reserve("expert tables in RAM", bytes)?;
+        pinned.reserve(
+            format!("expert tables in RAM CUDA{}", device.ordinal()),
+            bytes + FarExpert::BYTES * FAR_RING as u64,
+        )?;
+        let table = DeviceBuffer::new(&device, bytes.max(16))?;
+        // SAFETY: the whole buffer, on this stream's device.
+        unsafe { self.stream.fill(table.ptr(), 0, bytes.max(16) as usize)? };
+        let mut mirror = PinnedBuffer::new(&device, bytes.max(16) as usize)?;
+        // SAFETY: the whole of the pinned buffer, which nothing reads yet.
+        unsafe { std::ptr::write_bytes(mirror.as_mut_ptr(), 0, bytes.max(16) as usize) };
+        self.stream.synchronize()?;
+        self.far = Some(FarTables {
+            device: table,
+            mirror,
+            dirty: None,
+            ring: PinnedBuffer::new(&device, FarExpert::BYTES as usize * FAR_RING)?,
+            next: 0,
+        });
+        Ok(self)
+    }
+
+    /// The table of experts in RAM of `layer`, for the expert kernels: its records are
+    /// published only where the store has the device read its misses there.
+    pub fn far(&self, layer: usize) -> Option<DevicePtr> {
+        let stride = u64::from(self.n_experts) * FarExpert::BYTES;
+        self.far.as_ref().map(|far| far.device.ptr().offset(layer as u64 * stride))
+    }
+
+    /// Writes `record` into the pinned copy of the tables (record `at`).
+    fn far_mirror(&mut self, at: usize, record: FarExpert) -> Result<(), StoreError> {
+        let far = self.far.as_mut().ok_or_else(|| {
+            StoreError::Plan("a record in RAM for a device that reads none there".into())
+        })?;
+        let bytes = record.to_bytes();
+        // SAFETY: `at` is a record of the tables (the store's layer and expert), inside the
+        // pinned copy; a copy that may still read it reads either value, see `flush_far`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                far.mirror.as_mut_ptr().add(at * FarExpert::BYTES as usize),
+                bytes.len(),
+            );
+        }
+        far.dirty = Some(far.dirty.map_or((at, at + 1), |(a, b)| (a.min(at), b.max(at + 1))));
+        Ok(())
     }
 
     /// Gives every layer a host share of `share_bytes` bytes
@@ -418,6 +530,70 @@ impl SlotDevice for CudaSlots {
             self.fence.record(&self.stream)?;
             self.removed = true;
         }
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        layer: usize,
+        expert: u32,
+        record: FarExpert,
+        now: bool,
+    ) -> Result<(), StoreError> {
+        let at = layer * self.n_experts as usize + expert as usize;
+        self.far_mirror(at, record)?;
+        if !now {
+            return Ok(());
+        }
+        if self.far.as_ref().is_some_and(|far| far.next == FAR_RING) {
+            // Every record of the ring has a copy that may not have run yet.
+            self.stream.synchronize()?;
+            if let Some(far) = self.far.as_mut() {
+                far.next = 0;
+            }
+        }
+        let Some(far) = self.far.as_mut() else { return Ok(()) };
+        let cell = far.next;
+        far.next += 1;
+        let bytes = record.to_bytes();
+        let target = far.device.ptr().offset(at as u64 * FarExpert::BYTES);
+        // SAFETY: the cell is inside the pinned ring and no enqueued copy reads it any more
+        // (the ring was waited for when it wrapped); the record is inside the tables. `up` and
+        // `down` go first, `gate` behind them: a kernel that sees `gate` reads the others.
+        unsafe {
+            let src = far.ring.as_mut_ptr().add(cell * FarExpert::BYTES as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), src, bytes.len());
+            let rest = FarExpert::REST_OFFSET;
+            self.stream.copy_from_host(target.offset(rest), src.add(rest as usize), 16)?;
+            self.stream.copy_from_host(target, src, 8)?;
+        }
+        Ok(())
+    }
+
+    fn withdraw(&mut self, layer: usize, expert: u32) -> Result<(), StoreError> {
+        let at = layer * self.n_experts as usize + expert as usize;
+        self.far_mirror(at, FarExpert::default())
+    }
+
+    fn flush_far(&mut self) -> Result<(), StoreError> {
+        let Some(far) = self.far.as_mut() else { return Ok(()) };
+        let Some((first, end)) = far.dirty.take() else { return Ok(()) };
+        let size = FarExpert::BYTES as usize;
+        // SAFETY: the range is inside both copies of the tables. The pinned copy may be written
+        // again before the copy runs: a record published at once later, which the copy then
+        // takes a step early, or one withdrawn at the next flush, which copies it again; no
+        // kernel runs between the steps, and the next step's expert kernels wait for this copy
+        // (`fence`).
+        unsafe {
+            self.stream.copy_from_host(
+                far.device.ptr().offset((first * size) as u64),
+                far.mirror.as_ptr().add(first * size),
+                (end - first) * size,
+            )?;
+        }
+        // What `fence` waits for: the records withdrawn with it.
+        self.fence.record(&self.stream)?;
+        self.removed = true;
         Ok(())
     }
 

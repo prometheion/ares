@@ -17,7 +17,9 @@ use ares_runtime::expert_store::{
 use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
 
 use super::super::board::Board;
-use super::super::feed::{MtpExperts, build_store, cpu_pool, device_slots, expert_map, places};
+use super::super::feed::{
+    MtpExperts, build_store, cpu_pool, decide_in_ram, device_slots, expert_map, places,
+};
 use super::super::flow::{Flow, Routing};
 use super::super::invalid;
 use super::super::misses::SpanPicks;
@@ -469,6 +471,13 @@ impl Qwen4Exp {
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
+        let devices: Vec<ares_cuda::Device> = build.devices.iter().flatten().cloned().collect();
+        let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram)?;
+        if let Some(log) = &self.log {
+            for line in &lines {
+                log(line);
+            }
+        }
         let ram_fixed = store.ram_fixed_bytes();
         self.lend(build, &store)?;
         // The slots that the steps on lent VRAM take stay when the tier gives
@@ -493,6 +502,8 @@ impl Qwen4Exp {
             build.mtp_place = Some(ExpertAt {
                 table: slots.table(0),
                 pool: slots.pool(pool).0,
+                // A drafter's links leave out what VRAM does not hold.
+                far: None,
                 host: slots.host_share(0),
             });
         }

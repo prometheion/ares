@@ -29,8 +29,8 @@ use ares_cuda::{
 };
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
-    LayerOut, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup, RoleMemory, Rows,
-    Session, SessionOptions, Spread, Wanted,
+    InRam, LayerOut, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup, RoleMemory,
+    Rows, Session, SessionOptions, Spread, Wanted,
 };
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
@@ -970,6 +970,25 @@ fn run_with_misses_tuned(
 fn experts_uploaded_for_a_step_change_nothing() {
     let Some(devices) = devices() else { return };
     let worst = run_with_misses(&devices, Serve::Stream);
+    assert_eq!(worst, 0.0);
+}
+
+/// An expert that is in no slot but in the RAM tier is read there by the decode kernels, over
+/// the link (#219): no upload, no job of the CPU, and the logits are, to the bit, those of a
+/// run with every expert in its slot (the same products in the same order, from the same
+/// bytes). Steps of eight rows and of one.
+#[test]
+fn experts_read_where_they_lie_in_ram_change_nothing() {
+    let Some(devices) = devices() else { return };
+    let (worst, stats) = run_with_misses_tuned(&devices, Serve::Stream, "-in-ram", |_, o| {
+        o.model.in_ram = InRam::Always;
+    });
+    eprintln!(
+        "  read where they lie: {}, records published: {}",
+        stats.far_reads, stats.far_published
+    );
+    assert!(stats.far_reads > 100, "{stats:?}");
+    assert_eq!(stats.uploads, 0, "{stats:?}");
     assert_eq!(worst, 0.0);
 }
 

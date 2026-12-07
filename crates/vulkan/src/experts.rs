@@ -1136,6 +1136,9 @@ impl ExpertKernels {
     /// see on Vulkan). If any group was claimed, the down kernel waits for the host's sums and
     /// adds them to `out` ([`HostShare`]).
     ///
+    /// `far` is CUDA's table of experts read where they lie in RAM (`ares_cuda::FarExpert`,
+    /// #219); Vulkan reads none there yet (#214) and refuses one.
+    ///
     /// # Safety
     ///
     /// On the stream's device and alive until the launches have run: `pool` must address the
@@ -1154,6 +1157,7 @@ impl ExpertKernels {
         shape: &ExpertShape,
         pool: DevicePtr,
         slot_table: DevicePtr,
+        far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -1164,6 +1168,9 @@ impl ExpertKernels {
     ) -> Result<()> {
         shape.check()?;
         check_rows(n_rows)?;
+        if far.is_some() {
+            return Err(Error::invalid("expert kernels", "Vulkan reads no experts in RAM"));
+        }
         let host = host.unwrap_or(DevicePtr::NULL);
         check_alignment("host share", host, 16)?;
         let geometry = || Error::invalid("expert shape", "sizes overflow");

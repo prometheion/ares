@@ -322,6 +322,7 @@ fn main() -> Result<()> {
                                 slot_tables
                                     .ptr()
                                     .offset(u64::from(copy) * 4 * u64::from(shape.n_experts)),
+                                None,
                                 records.ptr().offset(u64::from(b) * rec_stride),
                                 old_act.ptr(),
                                 old_hidden.ptr(),

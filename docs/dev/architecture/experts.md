@@ -86,6 +86,28 @@ model, as Strata's `expert_profile_save` and Run My AI's table of usage do
 steps run, what VRAM holds changes slowly and by heat, and the link still serves misses
 beside the CPU where that is sooner:
 
+- *A miss read where it lies in RAM* (#219, `expert_store/far.rs`, since 2026-12-07). The RAM
+  tier's memory is page-locked and mapped for the devices at its host addresses, and each layer
+  has a table of experts in RAM beside its slot table (`ares_cuda::FarExpert`: the addresses of
+  an expert's three matrices, 32 bytes an expert, 0.31 MiB of VRAM for the 35B's 40 layers and
+  0.75 MiB for Flash-Next's 48, the same in page-locked RAM). The decode kernels read an expert
+  from its VRAM slot, else where its record is published, else wait on the device for either
+  (`kernels/expert_layout.cuh`); the two hold the same bytes, so the logits are those of a run
+  with every expert in a slot, bit for bit (`qwen4exp_device`,
+  `experts_read_where_they_lie_in_ram_change_nothing`). On a device that reads so, such a miss
+  needs no host: no route record waited for, no upload, no CPU job. Between steps the store
+  publishes what the RAM tier holds and VRAM does not, holds it in its RAM slot
+  (`SlotSet::hold`) and withdraws what VRAM took; a layer keeps `top_k` RAM slots (at most a
+  quarter of them) free of records for the reads a step waits for, the coldest records giving
+  way. In a step a pick in RAM without a record is published at once, and a pick from the file
+  when its read lands. Withdrawals wait for the step's end, behind the fence of the next step;
+  before the tier gives pieces back every record is withdrawn. Wide steps keep their way
+  (transit and the CPU); a drafter's layer leaves out what VRAM does not hold. *Whether a
+  device reads so* is measured at load (`decide_in_ram`, `ExpertKernels::price_in_ram`): what
+  one expert read in place adds to a layer of one row, against its upload and the CPU's job
+  of it (the cost model's calibration); the host's round trip, which both of those take on top,
+  is not counted. The load logs it (`experts in RAM on CUDA0: ...`). Strata's engine serves its
+  misses the same way (q4_lite: a pointer per expert into VRAM or page-locked host memory).
 - *A miss* is served by the CPU or over the link, per layer and step by the measured costs
   (`CostModel`: a CPU job by the types of the layer's experts and its pairs, timed at load and
   by every job; an upload by device, timed by every upload), so that the later of the two ends

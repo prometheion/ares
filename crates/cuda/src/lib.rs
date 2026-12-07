@@ -66,8 +66,9 @@ pub use error::{Error, Result};
 pub use escape::Escape;
 pub use experts::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,
-    ExpertShape, HostShare, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
-    ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
+    ExpertShape, FarExpert, HostShare, InRamPrice, NearEntry, PredictedList, Prune, PruneLayer,
+    PruneRule, PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan,
+    RowsPlanLayout, hidden_position,
 };
 pub use graph::{Graph, GraphExec};
 pub use kernels::{

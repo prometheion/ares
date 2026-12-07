@@ -121,7 +121,7 @@ pub fn rig_reading(
     reader: Config,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
-    build(vram_slots, ram_slots, pieces, reader, None, None, tune)
+    build(vram_slots, ram_slots, pieces, reader, None, None, false, tune)
 }
 
 /// [`rig`] whose device has the memory of its pools in pieces of `piece`
@@ -132,7 +132,7 @@ pub fn rig_vram_in_pieces(
     piece: u64,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
-    build(vram_slots, ram_slots, None, Config::default(), None, Some((piece, false)), tune)
+    build(vram_slots, ram_slots, None, Config::default(), None, Some((piece, false)), false, tune)
 }
 
 /// [`rig_vram_in_pieces`] whose device runs the copies out of slots behind the uploads and
@@ -143,7 +143,7 @@ pub fn rig_vram_lagging(
     piece: u64,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
-    build(vram_slots, ram_slots, None, Config::default(), None, Some((piece, true)), tune)
+    build(vram_slots, ram_slots, None, Config::default(), None, Some((piece, true)), false, tune)
 }
 
 /// [`rig_in_pieces`] whose RAM tier `locker` locks, as the books of the RAM
@@ -155,9 +155,23 @@ pub fn rig_locked(
     locker: Box<dyn Locker>,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
-    build(vram_slots, ram_slots, Some(pieces), Config::default(), Some(locker), None, tune)
+    build(vram_slots, ram_slots, Some(pieces), Config::default(), Some(locker), None, false, tune)
 }
 
+/// [`rig_in_pieces`] whose device's kernels read the experts of the RAM tier where they lie
+/// ([`HostSlots::reading_in_ram`]), which the store has it do.
+pub fn rig_in_ram(
+    vram_slots: u64,
+    ram_slots: u64,
+    pieces: Option<(usize, usize)>,
+    tune: impl FnOnce(&mut StoreConfig),
+) -> Rig {
+    let mut rig = build(vram_slots, ram_slots, pieces, Config::default(), None, None, true, tune);
+    rig.store.read_in_ram(0, true).unwrap();
+    rig
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build(
     vram_slots: u64,
     ram_slots: u64,
@@ -165,6 +179,7 @@ fn build(
     reader: Config,
     locker: Option<Box<dyn Locker>>,
     vram_piece: Option<(u64, bool)>,
+    in_ram: bool,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
     let dir = Scratch::new();
@@ -207,6 +222,7 @@ fn build(
         Some((piece, true)) => device.with_pieces(piece).lagging(),
         None => device,
     };
+    let device = if in_ram { device.reading_in_ram() } else { device };
     let mut region = match locker {
         Some(locker) => HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), locker).unwrap(),
         None => HostRegion::unpinned(plan.ram_bytes(), plan.block()),
@@ -252,7 +268,7 @@ impl Rig {
 
     /// One step that routes `picks[l]` in layer `l`.
     pub fn step(&mut self, picks: &[&[u32]]) {
-        self.store.begin_step();
+        self.store.begin_step().unwrap();
         for (layer, picks) in picks.iter().enumerate() {
             self.store.routed(layer, picks).unwrap();
             self.settle();

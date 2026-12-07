@@ -41,7 +41,7 @@ use ares_runtime::expert_store::{
 };
 
 use super::Error;
-use super::feed::{Feed, Fill, Layout, build_store, cpu_pool, device_slots, places};
+use super::feed::{Feed, Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places};
 use super::flow::{Flow, Routing, Turn, wide_layer};
 use super::misses::WideStats;
 use super::ngram::NgramFeed;
@@ -410,7 +410,8 @@ impl<'g> Session<'g> {
         let cpu = (model.serve != ares_runtime::expert_store::Serve::Stream)
             .then(|| cpu_pool(model.cpu_workers, 1).map(|pool| (pool, model.serve)))
             .transpose()?;
-        let store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
+        let mut store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
+        decide_in_ram(&mut store, &devices, &layout, model.in_ram)?;
         for (index, part) in parts.iter_mut().enumerate() {
             let layers = part.layer_range();
             part.set_experts(places(&store, layers, &layout, index))?;

@@ -77,6 +77,7 @@ mod ahead;
 pub mod cpu;
 mod device;
 mod elastic;
+mod far;
 mod fill;
 mod hybrid;
 mod near;
@@ -383,6 +384,8 @@ struct Wanted {
     /// missed it, into the slot of a member that is worth nothing or the
     /// coldest one, without being worth a member's place itself.
     loan: bool,
+    /// Read by the device where it lies in RAM once its bytes are there (`far.rs`).
+    far: bool,
 }
 
 #[derive(Debug)]
@@ -459,6 +462,10 @@ pub struct StoreStats {
     /// Experts copied into VRAM slots.
     pub uploads: u64,
     pub upload_bytes: u64,
+    /// Misses the devices read where they lie in RAM (`far.rs`), and records published for
+    /// them.
+    pub far_reads: u64,
+    pub far_published: u64,
     /// Experts copied from a VRAM slot back to RAM when they were evicted.
     pub demotions: u64,
     pub demote_bytes: u64,
@@ -624,6 +631,8 @@ pub struct ExpertStore<D: SlotDevice> {
     /// for last (an index of [`WAITED_FOR`]).
     waits: Vec<(usize, Instant, usize)>,
     hybrid: Option<hybrid::Hybrid>,
+    /// The experts the devices read where they lie in RAM (`far.rs`).
+    far: far::Far,
     transit: Transit,
     pieces: Pieces,
     /// The running step's windows that verify drafts, and the rows left.
@@ -1032,6 +1041,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             wants: Vec::new(),
             waits: Vec::new(),
             hybrid: None,
+            far: far::Far::new(devices.len(), layers.len(), n_experts, config.top_k as usize),
             transit: Transit::new(transit),
             pieces,
             windows: windows::Windows::default(),
@@ -1159,7 +1169,10 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// A step starts: its routers have not run. Call it before the step is
     /// enqueued, and make the step's streams wait for what the store has
     /// enqueued so far (`CudaSlots::fence`).
-    pub fn begin_step(&mut self) {
+    pub fn begin_step(&mut self) -> Result<(), StoreError> {
+        // What the RAM tier took in between the steps (a fill, the copies down of the step
+        // before) is read where it lies from this step on.
+        self.far_settle()?;
         self.in_step = true;
         self.step_began = Some(Instant::now());
         self.phase.fill(Phase::Ahead);
@@ -1167,6 +1180,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.cpu_begin_step();
         self.transit_begin_step();
         self.ahead_begin_step();
+        Ok(())
     }
 
     /// The windows of the step just begun that verify drafts, as (first row,
@@ -1250,6 +1264,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 source,
                 cpu: false,
                 loan: false,
+                far: false,
             });
             missing += 1;
         }
@@ -1440,6 +1455,31 @@ impl<D: SlotDevice> ExpertStore<D> {
         while at < self.wants.len() {
             let want = self.wants[at];
             let (layer, expert) = (want.layer, want.expert);
+            if want.far {
+                // The kernels wait for its record in RAM, or for a slot a promotion brings.
+                if self.vram.sets[layer].contains(expert)
+                    || self.far_publish(layer, expert, true)?
+                {
+                    let ms = want.since.elapsed().as_secs_f32() * 1e3;
+                    self.stats.miss_ms.push(ms);
+                    if want.source == Source::Disk {
+                        self.stats.disk_miss_ms.push(ms);
+                    }
+                    if let Some(wait) = self.waits.iter_mut().find(|w| w.0 == layer) {
+                        wait.2 = want.source.waited();
+                    }
+                    self.stats.far_reads += 1;
+                    self.wants.swap_remove(at);
+                    continue;
+                }
+                if self.ram.sets[layer].is_loading(expert) {
+                    self.hurry(layer, expert);
+                } else {
+                    self.read_demanded(layer, expert)?;
+                }
+                at += 1;
+                continue;
+            }
             if want.cpu {
                 // The CPU waits for its bytes in RAM, nothing else.
                 if self.ram.sets[layer].contains(expert) {

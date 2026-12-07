@@ -1138,8 +1138,16 @@ impl Locker for ExpertPieces {
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
         // Given back as it is dropped when the registration fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
+        // Mapped for the devices: those that read the misses where they lie in RAM read
+        // the tier at its host addresses (`expert_store/far.rs`, #219).
         // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { HostRegistration::new(&self.device, ptr, len, false)? };
+        let (registration, at) = unsafe { HostRegistration::mapped(&self.device, ptr, len)? };
+        if at.as_raw() != ptr as u64 {
+            return Err(StoreError::Plan(format!(
+                "the device maps the tier of experts at {:#x}, not at its host address {ptr:p}",
+                at.as_raw()
+            )));
+        }
         Ok(Box::new(ExpertPiece(Some((registration, booking)))))
     }
 }

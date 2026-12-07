@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
-    Device, ExpertShape, MAX_BATCH, PredictedList, RouteGroup, RouteRecord, WeightRange,
+    Device, ExpertKernels, ExpertShape, MAX_BATCH, PredictedList, RouteGroup, RouteRecord,
+    WeightRange,
 };
 use ares_gguf::Gguf;
 use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
@@ -26,6 +27,7 @@ use ares_weights::{Lookahead, LookaheadRule};
 use super::Error;
 use super::board::Board;
 use super::misses::WideStats;
+use super::options::InRam;
 use super::part::ExpertAt;
 use super::placement::Placement;
 use super::prune::{PruneMask, PruneStats};
@@ -362,6 +364,7 @@ pub(super) fn places(
             ExpertAt {
                 table: slots.table(at),
                 pool: slots.pool(pool).0,
+                far: slots.far(at),
                 host: slots.host_share(at),
             }
         })
@@ -714,7 +717,7 @@ impl Feed {
         self.rows = rows;
         self.followed.fill(0);
         self.ahead_followed.fill(0);
-        self.store.begin_step();
+        self.store.begin_step()?;
         if let Some(prune) = self.prune.as_ref().filter(|_| rows <= MAX_BATCH) {
             prune.mask.build(&self.store, &self.layout, prune.paused);
         }
@@ -993,6 +996,62 @@ pub(super) fn build_store(
         store.enable_cpu(pool, layout.shapes.clone(), serve)?;
     }
     Ok(store)
+}
+
+/// Decides for every device of `store` (`devices[d]` its device) whether its decode kernels read
+/// the misses the RAM tier holds where they lie, over the link (#219, `expert_store/far.rs`),
+/// and has the store do so where they do. With [`InRam::Measured`] (the engine's way) a device
+/// reads in place where an expert read so costs a layer of one row no more than its upload
+/// would, nor the CPU's job of it, as measured on the device and by the store's cost model;
+/// the round trip through the host that both of those take on top is not counted. Only where
+/// the store serves its misses by the measured costs ([`Serve::Measured`]). Returns a line for
+/// the log per device.
+pub(super) fn decide_in_ram(
+    store: &mut ExpertStore<CudaSlots>,
+    devices: &[Device],
+    layout: &Layout,
+    in_ram: InRam,
+) -> Result<Vec<String>, Error> {
+    let mut lines = Vec::new();
+    for (d, device) in devices.iter().enumerate() {
+        // The shape of the device's first layer of the model (not a drafter's).
+        let Some(shape) = layout
+            .specs
+            .iter()
+            .zip(&layout.shapes)
+            .find(|(spec, _)| spec.device == d && !spec.drafter)
+            .map(|(_, shape)| *shape)
+        else {
+            continue;
+        };
+        let on = match in_ram {
+            InRam::Always => true,
+            InRam::Never => false,
+            InRam::Measured if store.serve() != Serve::Measured => false,
+            InRam::Measured => {
+                let price = ExpertKernels::load(device)?.price_in_ram(&shape)?;
+                let cpu = store
+                    .cost_model()
+                    .and_then(|m| m.job_time((shape.gate_ty, shape.down_ty), 1))
+                    .unwrap_or(f64::INFINITY);
+                let on = price.in_place <= price.upload.min(cpu);
+                lines.push(format!(
+                    "experts in RAM on CUDA{}: one read where it lies costs a layer {:.0} us,                      its upload {:.0} us and the CPU's job {:.0} us ({:.2} MiB an expert): {}",
+                    device.ordinal(),
+                    price.in_place * 1e6,
+                    price.upload * 1e6,
+                    cpu * 1e6,
+                    price.expert_bytes as f64 / (1 << 20) as f64,
+                    if on { "read where they lie" } else { "uploaded or computed" }
+                ));
+                on
+            }
+        };
+        if on {
+            store.read_in_ram(d, true)?;
+        }
+    }
+    Ok(lines)
 }
 
 impl FeedPrune {

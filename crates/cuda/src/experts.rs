@@ -58,7 +58,7 @@ use crate::stream::Stream;
 
 mod measure;
 
-pub use measure::ExpertSample;
+pub use measure::{ExpertSample, InRamPrice};
 
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
@@ -194,6 +194,38 @@ impl HostShare {
     /// Byte offset of the claim word of group `group` of a record.
     pub fn claim_offset(group: u32) -> u64 {
         4 * u64::from(group)
+    }
+}
+
+/// An expert of the RAM tier that the decode kernels read where it lies, over the link
+/// (`AresFarExpert` of `kernels/expert_layout.cuh`, #219): a layer's table of these lies next
+/// to its slot table, one record per expert, and names the addresses of the expert's three
+/// matrices in page-locked host memory that is mapped for the device. A record is published by
+/// writing `up` and `down` and then `gate` (a kernel that finds `gate` set reads the others), and
+/// withdrawn by writing `gate` as 0 while no kernel of the layer runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FarExpert {
+    /// The device's addresses of gate, up and down; 0 for gate: not published.
+    pub gate: u64,
+    pub up: u64,
+    pub down: u64,
+}
+
+impl FarExpert {
+    /// Bytes of a record.
+    pub const BYTES: u64 = 32;
+    /// Byte offset of `gate`, the word that publishes a record.
+    pub const GATE_OFFSET: u64 = 0;
+    /// Byte offset of `up` and `down`, which go first.
+    pub const REST_OFFSET: u64 = 8;
+
+    /// The record as the device reads it.
+    pub fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0; 32];
+        out[0..8].copy_from_slice(&self.gate.to_le_bytes());
+        out[8..16].copy_from_slice(&self.up.to_le_bytes());
+        out[16..24].copy_from_slice(&self.down.to_le_bytes());
+        out
     }
 }
 
@@ -1232,11 +1264,13 @@ impl ExpertKernels {
     /// knows it; `None` launches for the most a step of `n_rows` rows can
     /// have, and the surplus blocks return at once.
     ///
-    /// An expert of the record whose table entry is -1 is waited for on the
-    /// device until the entry is written, or, with a `host` share, until the
-    /// host has claimed its group there; only its own blocks wait. If any
-    /// group was claimed, the launch ends with a wait for the host's sums,
-    /// which it adds to `out` ([`HostShare`]).
+    /// An expert of the record whose table entry is -1 is read where it lies
+    /// in RAM when `far` publishes it there ([`FarExpert`]), and otherwise
+    /// waited for on the device until the entry is written or the record is
+    /// published, or, with a `host` share, until the host has claimed its
+    /// group there; only its own blocks wait. If any group was claimed, the
+    /// launch ends with a wait for the host's sums, which it adds to `out`
+    /// ([`HostShare`]).
     ///
     /// # Safety
     ///
@@ -1245,7 +1279,9 @@ impl ExpertKernels {
     /// 16-byte aligned, each expert's matrices at the offsets the shape
     /// gives; `slot_table` `n_experts` i32 whose entries name slots of the
     /// pool that hold the expert (or are negative), and that change only by
-    /// the rules of `kernels/expert_layout.cuh`; `record` the record that
+    /// the rules of `kernels/expert_layout.cuh`; `far`, if given, the
+    /// layer's `n_experts` [`FarExpert`] records, under the same rules, whose
+    /// published addresses the device can read; `record` the record that
     /// [`ExpertKernels::route`] wrote for these rows and this table; `act` the
     /// same activations; `hidden` [`ExpertShape::hidden_bytes`] bytes of
     /// scratch, 16-byte aligned; `out` `n_rows * n_embd` f32; `host`, if
@@ -1259,6 +1295,7 @@ impl ExpertKernels {
         shape: &ExpertShape,
         pool: DevicePtr,
         slot_table: DevicePtr,
+        far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -1275,6 +1312,7 @@ impl ExpertKernels {
                 shape,
                 pool,
                 slot_table,
+                far,
                 record,
                 act,
                 hidden,
@@ -1301,6 +1339,7 @@ impl ExpertKernels {
         shape: &ExpertShape,
         pool: DevicePtr,
         slot_table: DevicePtr,
+        far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -1315,6 +1354,8 @@ impl ExpertKernels {
         check_rows(n_rows)?;
         let host = host.unwrap_or(DevicePtr::NULL);
         check_align("host share", host, 16)?;
+        let far = far.unwrap_or(DevicePtr::NULL);
+        check_align("experts in RAM", far, 8)?;
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let stride = shape.slot_bytes().ok_or_else(geometry)?;
         let up_offset =
@@ -1351,6 +1392,7 @@ impl ExpertKernels {
             .u64(stride)
             .u32(up_offset)
             .ptr(slot_table)
+            .ptr(far)
             .ptr(record)
             .ptr(act)
             .ptr(hidden)
@@ -1378,6 +1420,7 @@ impl ExpertKernels {
             .u64(stride)
             .u32(down_offset)
             .ptr(slot_table)
+            .ptr(far)
             .ptr(record)
             .ptr(hidden)
             .ptr(hidden_scales)

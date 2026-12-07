@@ -1,0 +1,152 @@
+//! The misses a device reads where they lie in RAM (#219, `expert_store/far.rs`): what the
+//! store publishes in the tables of experts in RAM, what it holds in the RAM tier for them,
+//! and when it withdraws them. On slots in ordinary memory (`HostSlots`), whose tables of
+//! experts in RAM hold the host addresses a device would read.
+
+mod expert_rig;
+
+use std::time::Duration;
+
+use ares_cuda::{MAX_BATCH, RouteGroup};
+use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram};
+
+/// The groups of a decode step of one row that picks `experts`.
+fn groups(experts: &[u32]) -> Vec<RouteGroup> {
+    experts
+        .iter()
+        .map(|e| {
+            let mut weight = [0.0; MAX_BATCH as usize];
+            weight[0] = 1.0 / experts.len() as f32;
+            RouteGroup { expert: *e, slot: None, rows: 1, weight }
+        })
+        .collect()
+}
+
+/// The route record of every layer of a decode step that picks `experts`; returns the picks
+/// that waited.
+fn route(rig: &mut Rig, token: u32, experts: &[u32]) -> usize {
+    (0..LAYERS)
+        .map(|layer| rig.store.routed_rows(layer, token, 1, &groups(experts), &[]).unwrap())
+        .sum()
+}
+
+/// The device reads `expert` of `layer` where it lies in RAM, and the record names its bytes.
+fn assert_read_in_ram(rig: &Rig, layer: usize, expert: u32) {
+    let record = rig
+        .store
+        .device(0)
+        .far_record(layer, expert)
+        .unwrap_or_else(|| panic!("layer {layer} expert {expert} is not published"));
+    for (part, at) in [record.gate, record.up, record.down].into_iter().enumerate() {
+        // SAFETY: the record names bytes of the store's RAM tier, which the rig keeps in
+        // ordinary memory while the store lives.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, LENS[part]) };
+        let want: Vec<u8> = (0..LENS[part]).map(|i| byte(layer, part, expert, i)).collect();
+        assert_eq!(bytes, want, "layer {layer} expert {expert}, matrix {part}");
+    }
+    assert!(rig.store.is_published(layer, expert));
+}
+
+#[test]
+fn a_miss_is_read_where_it_lies_in_ram_and_is_not_uploaded() {
+    let mut rig = rig_in_ram(3, 4, None, |_| {});
+    rig.store.begin_step().unwrap();
+    // Only in the file: the kernels wait for the records, which come with the reads.
+    assert_eq!(route(&mut rig, 1, &[3, 5]), 2 * LAYERS);
+    rig.settle();
+    for layer in 0..LAYERS {
+        for expert in [3, 5] {
+            assert_read_in_ram(&rig, layer, expert);
+            assert_eq!(rig.store.device(0).entry(layer, expert), -1, "nothing was uploaded");
+        }
+    }
+    rig.store.end_step().unwrap();
+    rig.settle();
+    // The next step reads them in place and waits for nothing.
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 2, &[3, 5]), 0);
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    assert_eq!(stats.uploads, 0, "{stats:?}");
+    assert_eq!(stats.far_reads, 4 * LAYERS as u64, "{stats:?}");
+}
+
+#[test]
+fn published_experts_keep_their_slots_and_the_coldest_give_way_to_reads() {
+    // Four RAM slots a layer; one of them is kept free of records between steps.
+    let mut rig = rig_in_ram(3, 4, None, recent_first);
+    for (token, picks) in [[0, 1], [2, 3]].iter().enumerate() {
+        rig.store.begin_step().unwrap();
+        route(&mut rig, token as u32, picks);
+        rig.settle();
+        rig.store.end_step().unwrap();
+        rig.settle();
+    }
+    for layer in 0..LAYERS {
+        for expert in 0..4 {
+            assert_read_in_ram(&rig, layer, expert);
+        }
+    }
+    // The tier is full of records: the step withdraws the coldest of each layer before it
+    // begins, and a read takes its slot, not one a record names.
+    rig.store.begin_step().unwrap();
+    rig.store.device_mut(0).run(usize::MAX);
+    for layer in 0..LAYERS {
+        let withdrawn: Vec<u32> = (0..2).filter(|e| !rig.store.is_published(layer, *e)).collect();
+        assert_eq!(withdrawn.len(), 1, "layer {layer}: the coldest of 0 and 1 gives way");
+        assert!(rig.store.device(0).far_record(layer, withdrawn[0]).is_none());
+    }
+    assert_eq!(route(&mut rig, 3, &[6]), LAYERS);
+    rig.settle();
+    for layer in 0..LAYERS {
+        let kept: Vec<u32> =
+            (0..4).filter(|e| rig.store.is_published(layer, *e)).chain([6]).collect();
+        assert_eq!(kept.len(), 4, "layer {layer}: {kept:?}");
+        for expert in kept {
+            assert_read_in_ram(&rig, layer, expert);
+        }
+    }
+    rig.store.end_step().unwrap();
+    rig.settle();
+}
+
+#[test]
+fn the_tier_withdraws_every_record_before_it_gives_memory_back() {
+    // Eight slots a layer in pieces of three.
+    let mut rig = rig_in_ram(3, 8, Some((3, 8)), recent_first);
+    let whole = rig.store.ram_bytes().0;
+    for (token, picks) in [[0, 1], [2, 3], [4, 5], [6, 7]].iter().enumerate() {
+        rig.store.begin_step().unwrap();
+        route(&mut rig, token as u32, picks);
+        rig.settle();
+        rig.store.end_step().unwrap();
+        rig.settle();
+    }
+    assert!((0..8).filter(|e| rig.store.is_published(0, *e)).count() >= 6);
+    // Half of the memory goes: the experts that stay move out of the pieces that go, so no
+    // record may name where they lay.
+    rig.store.set_ram_target(whole / 2);
+    assert!(rig.store.shrink_ram(Duration::ZERO).unwrap() > 0);
+    drop(rig.store.take_released());
+    rig.store.device_mut(0).run(usize::MAX);
+    for layer in 0..LAYERS {
+        for expert in 0..8 {
+            assert!(!rig.store.is_published(layer, expert));
+            assert!(rig.store.device(0).far_record(layer, expert).is_none());
+        }
+    }
+    // The next step publishes what stayed, where it lies now.
+    rig.store.begin_step().unwrap();
+    rig.store.device_mut(0).run(usize::MAX);
+    let mut published = 0;
+    for layer in 0..LAYERS {
+        for expert in (0..8).filter(|e| rig.store.is_published(layer, *e)) {
+            assert_read_in_ram(&rig, layer, expert);
+            published += 1;
+        }
+    }
+    assert!(published >= LAYERS, "{published}");
+    rig.store.end_step().unwrap();
+    rig.settle();
+}

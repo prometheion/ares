@@ -106,6 +106,7 @@ impl Bench<'_> {
                 &self.shape,
                 self.pool(layer),
                 self.table(layer),
+                None,
                 self.record(layer),
                 self.act.ptr(),
                 self.hidden.ptr(),
