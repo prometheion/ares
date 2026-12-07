@@ -81,6 +81,8 @@
 //! array ([`AttnRow`]). All launches are `unsafe`: the device trusts the
 //! addresses it is given.
 
+use std::sync::{Arc, Mutex};
+
 use ares_core::GgmlType;
 use ares_core::ggml_type::ALL_TYPES;
 
@@ -373,6 +375,10 @@ pub struct Q4Kernels {
     /// The pair that decodes every type by its id at run time, and `inject` of any type,
     /// with the same.
     read_any: Read,
+    /// What the read kernels can have on a multiprocessor, found once per kernel and block
+    /// size: (`down` or `up`, the kernel's type and whether it decodes by the type at run
+    /// time, threads, blocks wanted).
+    rooms: Arc<Mutex<Vec<(RoomKey, Room)>>>,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -404,8 +410,9 @@ impl Q4Kernels {
             ngram_gate: module.function("ares_q4_ngram_gate")?,
             ngram_window: module.function("ares_q4_ngram_window")?,
             ngram_commit: module.function("ares_q4_ngram_commit")?,
-            reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?)?,
-            read_any: Read::load(&module, "_any")?,
+            reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?, device)?,
+            read_any: Read::load(&module, "_any", device)?,
+            rooms: Arc::default(),
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
@@ -421,9 +428,9 @@ impl Q4Kernels {
     /// one that decodes by the type at run time from `module`, those of the types whose read
     /// has its decoder inlined (`TypeInfo::inlined_read`) from `typed`, by the names
     /// `kernels/q4_reads.cu` gives them.
-    fn load_reads(module: &Module, typed: &Module) -> Result<Vec<Read>> {
-        let float = Read::load(module, "")?;
-        let any = Read::load(module, "_any")?;
+    fn load_reads(module: &Module, typed: &Module, device: &Device) -> Result<Vec<Read>> {
+        let float = Read::load(module, "", device)?;
+        let any = Read::load(module, "_any", device)?;
         ALL_TYPES
             .into_iter()
             .filter(|ty| ty.is_weight())
@@ -431,13 +438,33 @@ impl Q4Kernels {
                 let read = if is_float(ty) {
                     float.clone()
                 } else if types::info(ty).is_some_and(|t| t.inlined_read) {
-                    Read::load(typed, &format!("_{}", ty.name()))?
+                    Read::load(typed, &format!("_{}", ty.name()), device)?
                 } else {
                     any.clone()
                 };
                 Ok(Read { ty, ..read })
             })
             .collect()
+    }
+
+    /// [`Room::of`] for a read kernel, remembered.
+    fn room(
+        &self,
+        up: bool,
+        rows: u32,
+        read: &Read,
+        threads: u32,
+        blocks: Option<u32>,
+    ) -> Result<Room> {
+        let any = std::ptr::eq(read, &self.read_any);
+        let key = (up, rows == 1, read.ty.id(), any, threads, blocks);
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, room)) = rooms.iter().find(|(k, _)| *k == key) {
+            return Ok(*room);
+        }
+        let room = Room::of(read.function(up, rows), &self.device, threads, blocks)?;
+        rooms.push((key, room));
+        Ok(room)
     }
 
     /// The pair of the fused read for a matrix of `ty`.
@@ -1180,24 +1207,33 @@ impl MixerMatrix {
 #[derive(Clone, Debug)]
 struct Read {
     ty: GgmlType,
-    down: Function,
-    up: Function,
+    /// The two launches for one row of activations, and for up to eight.
+    one: [Function; 2],
+    rows: [Function; 2],
+    /// The most threads a block of the first launches can have on the device (what their
+    /// registers leave).
     max_threads: u32,
-    max_threads_up: u32,
 }
 
 impl Read {
-    /// The pair `ares_q4_read_down{suffix}`, `ares_q4_read_up{suffix}` of `module`.
-    fn load(module: &Module, suffix: &str) -> Result<Self> {
-        let down = module.function(&format!("ares_q4_read_down{suffix}"))?;
-        let up = module.function(&format!("ares_q4_read_up{suffix}"))?;
-        Ok(Self {
-            ty: GgmlType::F32,
-            max_threads: down.max_threads()?,
-            max_threads_up: up.max_threads()?,
-            down,
-            up,
-        })
+    /// The launches `ares_q4_read_{down,up}{suffix}` and `ares_q4_read_rows_{down,up}{suffix}`
+    /// of `module`, each allowed as much dynamic shared memory as the device gives a block.
+    fn load(module: &Module, suffix: &str, device: &Device) -> Result<Self> {
+        let function = |name: &str| -> Result<Function> {
+            let f = module.function(&format!("ares_q4_read_{name}{suffix}"))?;
+            let limit = device.info().max_shared_per_block_optin;
+            f.allow_dynamic_shared(limit.saturating_sub(f.resources()?.1))?;
+            Ok(f)
+        };
+        let one = [function("down")?, function("up")?];
+        let rows = [function("rows_down")?, function("rows_up")?];
+        let max_threads = one[0].max_threads()?.min(rows[0].max_threads()?);
+        Ok(Self { ty: GgmlType::F32, one, rows, max_threads })
+    }
+
+    /// The first (`up` false) or second launch for `rows` rows.
+    fn function(&self, up: bool, rows: u32) -> &Function {
+        &(if rows == 1 { &self.one } else { &self.rows })[usize::from(up)]
     }
 }
 
@@ -1239,13 +1275,34 @@ pub struct Departure {
     pub token: u32,
 }
 
-/// The most rows of `down` one block of the read's first launch computes
-/// (`ARES_Q4_TILE`).
-const READ_TILE: u32 = 32;
 /// The most residual streams and the largest rank the fused read takes
 /// (`ARES_Q4_MAX_STREAMS`, `ARES_Q4_MAX_RANK`).
 const READ_MAX_STREAMS: u32 = 8;
 const READ_MAX_RANK: u32 = 1024;
+/// The most values of a stream the fused read takes: a stage of one row of `down` in F32 must
+/// fit three times in a block's shared memory beside the kernel's own arrays.
+const READ_MAX_VALUES: u32 = 4096;
+/// The most stages of weights on their way at once in a block (`ARES_Q4_MAX_RING`), the most
+/// rows of `down` in one (`ARES_Q4_STAGE_ROWS`), and the most bytes of a unit of `up`.
+const READ_MAX_RING: u32 = 8;
+const READ_STAGE_ROWS: u32 = 8;
+const READ_STAGE_BYTES: u32 = 12 << 10;
+/// The threads of a block of the second launch (`ARES_Q4_UP_THREADS`).
+const READ_UP_THREADS: u32 = 256;
+/// The most rows a fused read takes (`ARES_MAX_BATCH`).
+const READ_MAX_ROWS: u32 = 8;
+
+/// Threads of a block of the first launch: two float4 chunks of a stream of `n` values per
+/// thread (`ARES_Q4_RESIDENT`), whole warps, at least two.
+fn read_block(what: &'static str, n: u32) -> Result<u32> {
+    if n == 0 || !n.is_multiple_of(32) || n > READ_MAX_VALUES {
+        return Err(invalid(
+            what,
+            format!("streams of {n} values (a multiple of 32, at most {READ_MAX_VALUES})"),
+        ));
+    }
+    Ok((n / 8).next_multiple_of(32).max(64))
+}
 
 /// Threads of a block that keeps a row of `n` values in registers, a float4
 /// per thread and resident chunk (`ARES_Q4_RESIDENT` is 2).
@@ -1259,6 +1316,129 @@ fn row_block(what: &'static str, n: u32) -> Result<u32> {
     Ok(threads)
 }
 
+/// The values (1, 32 or 256) and the bytes of a block of `ty`.
+fn block_of(ty: GgmlType) -> (u32, u32) {
+    let values = ty.block_values();
+    (values, ty.bytes_for(u64::from(values)).unwrap_or(4) as u32)
+}
+
+/// How the read kernels walk a matrix of `ty`: the values of a block in the low byte (0 for
+/// 256), its bytes in the next.
+fn block_code(ty: GgmlType) -> u32 {
+    let (values, bytes) = block_of(ty);
+    debug_assert!(bytes < 256);
+    (values & 0xff) | (bytes << 8)
+}
+
+/// The bytes between two rows of a stage of the first launch for a matrix of `ty`: the run of
+/// blocks that holds `n` values of a row wherever they begin, rounded up to 16 bytes, and 16
+/// bytes for where the run begins within its first 16.
+fn stage_pitch(ty: GgmlType, n: u32) -> u32 {
+    let (values, bytes) = block_of(ty);
+    ((n.div_ceil(values) + 1) * bytes).next_multiple_of(16) + 16
+}
+
+/// How the first launch of a read is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownPlan {
+    /// Tiles of the rows of `down` per stream (`inject`, when there is one, is a tile more).
+    tiles: u32,
+    /// Rows of `down` per tile.
+    tile_rows: u32,
+    /// Rows per stage, the bytes between two of them, and the stages on their way at once.
+    stage_rows: u32,
+    pitch: u32,
+    ring: u32,
+}
+
+impl DownPlan {
+    /// The plan for `blocks` blocks over all `hc` streams of `n` values, each with `shared`
+    /// bytes of shared memory for its stages: tiles of `down`'s `rank` rows, as many per stream
+    /// as fill the blocks with the tile of `inject` when there is one; then as many of a tile's
+    /// rows on their way at once as the shared memory holds, in up to `ARES_Q4_MAX_RING`
+    /// stages.
+    fn new(
+        blocks: u32,
+        shared: u32,
+        (hc, n, rank): (u32, u32, u32),
+        down: GgmlType,
+        inject: Option<GgmlType>,
+    ) -> Self {
+        let per_stream = blocks.div_ceil(hc).max(1);
+        let tiles = per_stream.saturating_sub(u32::from(inject.is_some())).max(1);
+        let tile_rows = rank.div_ceil(tiles).max(rank.div_ceil(255)).max(hc);
+        let pitch = inject.map_or(0, |ty| stage_pitch(ty, n)).max(stage_pitch(down, n));
+        let in_flight = (shared / pitch).clamp(1, tile_rows);
+        let stage_rows = in_flight.min(READ_STAGE_ROWS);
+        let ring = (in_flight / stage_rows).clamp(1, READ_MAX_RING);
+        Self { tiles: rank.div_ceil(tile_rows), tile_rows, stage_rows, pitch, ring }
+    }
+
+    /// The dynamic shared memory of a block.
+    fn shared(&self) -> u32 {
+        self.ring * self.stage_rows * self.pitch
+    }
+
+    /// `tile_rows`, `stage_rows` and `ring` as the kernel takes them.
+    fn code(&self) -> u32 {
+        self.tile_rows | (self.stage_rows << 16) | (self.ring << 24)
+    }
+}
+
+/// How the second launch of a read stages `up` for `rows` rows: rows per unit (a divisor of
+/// 32: a unit holds rows of one stream), the units on their way at once, as many as `shared`
+/// bytes hold beside the launch's sums, and the bytes of a unit's buffer.
+fn up_plan(up: GgmlType, (hc, rank): (u32, u32), rows: u32, shared: u32) -> (u32, u32, u32) {
+    let row_bytes = up.bytes_for(u64::from(rank)).unwrap_or(4 * u64::from(rank)) as u32;
+    let mut unit_rows = 32;
+    while unit_rows > 1 && unit_rows * row_bytes > READ_STAGE_BYTES {
+        unit_rows /= 2;
+    }
+    let unit_bytes = (unit_rows * row_bytes).next_multiple_of(16) + 16;
+    let units = hc * (32 / unit_rows);
+    let room = shared.saturating_sub(up_fixed_bytes(hc, rank, rows));
+    let ring = (room / unit_bytes).clamp(1, READ_MAX_RING).min(units);
+    (unit_rows, ring, unit_bytes)
+}
+
+/// The shared memory of the second launch beside its stages: the squashed sums and the gated
+/// values of every row.
+fn up_fixed_bytes(hc: u32, rank: u32, rows: u32) -> u32 {
+    4 * rows * (rank + 32 * hc)
+}
+
+type RoomKey = (bool, bool, u32, bool, u32, Option<u32>);
+
+/// What a launch of `threads` threads of a function can have on a multiprocessor: blocks, and
+/// the dynamic shared memory each of that many blocks can have.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    blocks: u32,
+    shared: u32,
+}
+
+impl Room {
+    /// `blocks` blocks of `threads` threads at once, or as many as the function's registers
+    /// allow when `blocks` is `None`; the shared memory is found from the driver's occupancy
+    /// (to 256 bytes).
+    fn of(function: &Function, device: &Device, threads: u32, blocks: Option<u32>) -> Result<Self> {
+        let most = function.blocks_per_multiprocessor(threads, 0)?.max(1);
+        let blocks = blocks.map_or(most, |b| b.clamp(1, most));
+        let limit =
+            device.info().max_shared_per_block_optin.saturating_sub(function.resources()?.1);
+        let (mut low, mut high) = (0u32, limit / 256);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if function.blocks_per_multiprocessor(threads, mid * 256)? >= blocks {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Ok(Self { blocks, shared: low * 256 })
+    }
+}
+
 impl Q4Kernels {
     /// Whether [`Q4Kernels::read_down`] and [`Q4Kernels::read_up`] can run a
     /// mixer of these sizes and types; otherwise a read takes the separate
@@ -1267,7 +1447,7 @@ impl Q4Kernels {
     /// in rows of `rank`, as the file stores them.
     pub fn reads_fused(hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
         (1..=READ_MAX_STREAMS).contains(&hc)
-            && row_block("mixer", n).is_ok()
+            && read_block("mixer", n).is_ok()
             && rank > 0
             && rank <= READ_MAX_RANK
             && rank.is_multiple_of(4)
@@ -1320,8 +1500,8 @@ impl Q4Kernels {
         rank: u32,
         eps: f32,
     ) -> Result<()> {
-        let threads = row_block("read", n)?;
-        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 {
+        let threads = read_block("read", n)?;
+        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 || rows > READ_MAX_ROWS {
             return Err(invalid("read", format!("{rows} rows of {hc} streams")));
         }
         let null = DevicePtr::NULL;
@@ -1331,39 +1511,48 @@ impl Q4Kernels {
         };
         let (peer_out, peer_flags, token) =
             peer.map_or((null, null, 0), |p| (p.data, p.flags, p.token));
-        let mut function = &self.reads_of(GgmlType::F32)?.down;
-        let (weights, xn, down, inject, types, tiles) = match norm {
+        let mut function = self.reads_of(GgmlType::F32)?.function(false, rows);
+        let mut plan = DownPlan { tiles: 1, tile_rows: 1, stage_rows: 1, pitch: 16, ring: 1 };
+        let mut shared = 0;
+        let (weights, xn, down, inject, types, codes) = match norm {
             Some((weights, xn, down, inject)) => {
                 let down_ty = down.code(hc * n)?;
                 let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?;
-                // The read of `down`'s type takes a float `inject` and blocks as wide as its
-                // registers allow; any other takes the read that decodes everything by its type.
-                let read = self.reads_of(down.ty)?;
-                let float_inject = inject.is_none_or(|m| is_float(m.ty));
-                function = if float_inject && threads <= read.max_threads {
-                    &read.down
-                } else {
-                    &self.read_any.down
-                };
+                // The read of `down`'s type, which decodes another type of `inject` by its id;
+                // the read that decodes everything by its type where its registers do not
+                // allow blocks this wide.
+                let mut read = self.reads_of(down.ty)?;
+                if threads > read.max_threads {
+                    read = &self.read_any;
+                }
+                function = read.function(false, rows);
                 if rank == 0 || rank > READ_MAX_RANK {
                     return Err(invalid("read", format!("a mixer of rank {rank}")));
                 }
-                // The fewest tiles of `down` the kernel's 32 rows allow: a
-                // block has a fixed cost (the norm of its stream, the sums
-                // of its rows over the block), and more blocks than that
-                // made a read slower on both cards measured (27 to 45 us and
-                // 80 to 91 us with every multiprocessor filled).
-                let tiles = rank.div_ceil(READ_TILE);
+                // As many blocks as the device keeps at once, cut into tiles of rows: each
+                // block multiplies its stream's part of its rows, which it reads once for a
+                // group of rows of activations, and the blocks' copies of their rows into
+                // shared memory, all started at once where they fit, fill the bus.
+                let room = self.room(false, rows, read, threads, None)?;
+                let blocks = room.blocks * self.device.info().multiprocessors;
+                plan = DownPlan::new(
+                    blocks,
+                    room.shared,
+                    (hc, n, rank),
+                    down.ty,
+                    inject.map(|m| m.ty),
+                );
+                shared = plan.shared();
                 (
                     weights,
                     xn,
                     down.ptr,
                     inject.map_or(null, |m| m.ptr),
                     down_ty | (inject_ty.unwrap_or(0) << 8),
-                    tiles,
+                    (block_code(down.ty), inject.map_or(0, |m| block_code(m.ty))),
                 )
             }
-            None => (null, null, null, null, 0, 1),
+            None => (null, null, null, null, 0, (0, 0)),
         };
         check_all_aligned("read", &[r_src, r_dst, own, peer_out, weights, xn, down, inject], 16)?;
         let args = Args::new()
@@ -1379,13 +1568,18 @@ impl Q4Kernels {
             .ptr(down)
             .ptr(inject)
             .ptr(partials)
-            .u32(types | (hc << 16) | (tiles << 24))
+            .u32(types | (hc << 16) | (plan.tiles << 24))
             .u32(n)
             .u32(rank)
-            .f32(eps);
+            .f32(eps)
+            .u32(rows)
+            .u32(plan.code())
+            .u32(plan.pitch)
+            .u32(codes.0 | (codes.1 << 16));
+        let blocks = hc * (plan.tiles + u32::from(inject != DevicePtr::NULL));
         // SAFETY: the argument list matches the ares_q4_read_down kernels (one per type of
         // `down`); the ranges are the caller's guarantee.
-        unsafe { function.launch(stream, [hc * tiles, rows, 1], [threads, 1, 1], 0, args) }
+        unsafe { function.launch(stream, [blocks, 1, 1], [threads, 1, 1], shared, args) }
     }
 
     /// The second launch of a fused read: `lo = silu(down / hc)`, `gate = up
@@ -1419,17 +1613,16 @@ impl Q4Kernels {
         rank: u32,
     ) -> Result<()> {
         let up_ty = up.code(rank)?;
-        if !Self::reads_fused(hc, n, rank, &[]) || rows == 0 {
+        if !Self::reads_fused(hc, n, rank, &[]) || rows == 0 || rows > READ_MAX_ROWS {
             return Err(invalid("read", format!("{rows} rows, {hc} streams of {n}, rank {rank}")));
         }
-        // As many threads per row of `up` as divide the rank, in blocks of
-        // up to 512 threads: more threads per row shorten the chain of reads
-        // each makes, more threads per block than that put fewer blocks on a
-        // multiprocessor at once.
-        let mut tpr = 1u32;
-        while tpr < 32 && 64 * hc * tpr <= 512 && rank.is_multiple_of(8 * tpr) {
-            tpr *= 2;
-        }
+        // A block per group of 32 values: as many on a multiprocessor as the groups need, each
+        // with the shared memory that leaves it.
+        let read = self.reads_of(up.ty)?;
+        let wanted = (n / 32).div_ceil(self.device.info().multiprocessors);
+        let room = self.room(true, rows, read, READ_UP_THREADS, Some(wanted))?;
+        let (unit_rows, ring, unit_bytes) = up_plan(up.ty, (hc, rank), rows, room.shared);
+        let shared = up_fixed_bytes(hc, rank, rows) + ring * unit_bytes;
         let null = DevicePtr::NULL;
         let (peer_act, peer_flags, token) =
             peer.map_or((null, null, 0), |p| (p.data, p.flags, p.token));
@@ -1447,13 +1640,20 @@ impl Q4Kernels {
             .u32(hc)
             .u32(n)
             .u32(rank)
-            .u32(tpr);
-        let read = self.reads_of(up.ty)?;
-        let fits = 32 * hc * tpr <= read.max_threads_up;
-        let function = if fits { &read.up } else { &self.read_any.up };
+            .u32(rows)
+            .u32(unit_rows | (ring << 8) | (unit_bytes << 12))
+            .u32(block_code(up.ty));
         // SAFETY: the argument list matches the ares_q4_read_up kernels (one per type of
         // `up`).
-        unsafe { function.launch(stream, [n / 32, rows, 1], [32 * hc * tpr, 1, 1], 0, args) }
+        unsafe {
+            read.function(true, rows).launch(
+                stream,
+                [n / 32, 1, 1],
+                [READ_UP_THREADS, 1, 1],
+                shared,
+                args,
+            )
+        }
     }
 
     /// The worker's side of an exchange between two devices, either half or

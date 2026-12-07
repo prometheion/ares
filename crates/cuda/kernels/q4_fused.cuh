@@ -45,6 +45,7 @@
 // and fenced, before its flag.
 #pragma once
 
+#include "attn_ptx.cuh"
 #include "common.cuh"
 #include "expert_layout.cuh"
 #include "layer_math.cuh"
@@ -56,14 +57,21 @@
 #define ARES_Q4_F16 1u
 #define ARES_Q4_BF16 30u
 
-// The most rows of `down` one block of ares_q4_read_down computes.
-#define ARES_Q4_TILE 32
+// float4 chunks of a stream a thread of the first launch keeps per row: a block has n / 8
+// threads.
+#define ARES_Q4_RESIDENT 2
 // The most residual streams.
 #define ARES_Q4_MAX_STREAMS 8
-// float4 chunks of a stream a thread keeps in registers.
-#define ARES_Q4_RESIDENT 2
 // The largest rank of a mixer.
 #define ARES_Q4_MAX_RANK 1024
+// The most stages of a launch's weights in shared memory: the host chooses how many are on their
+// way at once (the ring), as many as the block's share of the multiprocessor's shared memory
+// holds.
+#define ARES_Q4_MAX_RING 8
+// The most rows of `down` in a stage of the first launch.
+#define ARES_Q4_STAGE_ROWS 8
+// The threads of a block of the second launch: eight warps, of which warp t quantizes row t.
+#define ARES_Q4_UP_THREADS 256
 // As ARES_MERGE_PUSH_MAX_POLLS: a peer that never arrives gives NaN instead
 // of a device that hangs for good.
 #define ARES_Q4_MAX_POLLS 0xF0000000u
@@ -73,10 +81,7 @@ static __device__ __forceinline__ uint32_t ares_q4_value_bytes(uint32_t ty) {
 }
 
 // Four consecutive values of a row of a float matrix. `p` is aligned to the
-// bytes of the four. (Loads of eight values past the cache, four issued
-// before the first is used, as the weight kernels read, were measured too:
-// a read in the model took 9 % longer on an RTX 4070 and 16 % longer on an
-// RTX 3060 than with these.)
+// bytes of the four.
 static __device__ __forceinline__ float4 ares_q4_load4(const uint8_t* p, uint32_t ty) {
     if (ty == ARES_Q4_F32) {
         return *reinterpret_cast<const float4*>(p);
@@ -94,69 +99,101 @@ static __device__ __forceinline__ float4 ares_q4_load4(const uint8_t* p, uint32_
                        __half2float(__ushort_as_half(static_cast<unsigned short>(b >> 48))));
 }
 
-// How the read kernels find the values of a matrix of rows of `row_values` values: `at(m, r,
-// row_values, first, ty)` is a cursor at value `first` of row `r`, and `load4(cursor, k, ty)`
-// gives the values `first + k` to `first + k + 3` (`first` and `k` multiples of 4). The
-// offsets are integers of the caller's width, so that the float reader computes its addresses
-// as the read did before it took other types (the same instructions).
+// How the read kernels decode the weights they copied into shared memory: `run4(s, j, ty)` is
+// values `j` to `j + 3` (`j` a multiple of 4) of a run of whole blocks of type `ty` that starts
+// at `s`, at the alignment the run has in the matrix.
 //
 // The float types, by their type at run time.
 struct AresQ4Float {
-    using Cursor = const uint8_t*;
-    static __device__ __forceinline__ Cursor at(const uint8_t* m, size_t r, size_t row_values, size_t first,
-                                                uint32_t ty) {
-        return m + (r * row_values + first) * ares_q4_value_bytes(ty);
-    }
-    template <class K>
-    static __device__ __forceinline__ float4 load4(Cursor c, K k, uint32_t ty) {
-        return ares_q4_load4(c + k * ares_q4_value_bytes(ty), ty);
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t ty) {
+        return ares_q4_load4(s + static_cast<size_t>(j) * ares_q4_value_bytes(ty), ty);
     }
 };
 
-// A type of blocks known at compile time (ggml type id `TY`): the cursor is the row and the
-// first value.
+// A type of blocks known at compile time (ggml type id `TY`).
 template <uint32_t TY>
 struct AresQ4Blocks {
-    struct Cursor {
-        const uint8_t* row;
-        uint32_t first;
-    };
-    static __device__ __forceinline__ Cursor at(const uint8_t* m, size_t r, size_t row_values, size_t first,
-                                                uint32_t) {
-        return {m + r * (row_values / AresWeight<TY>::VALUES) * AresWeight<TY>::BYTES,
-                static_cast<uint32_t>(first)};
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        return ares_weight4<TY>(s, j);
     }
-    template <class K>
-    static __device__ __forceinline__ float4 load4(Cursor c, K k, uint32_t) {
-        return ares_weight4<TY>(c.row, c.first + static_cast<uint32_t>(k));
+};
+
+// Q8_0: the four values are four bytes of one block, two bytes past a 2-byte boundary: two
+// 2-byte loads and one of the scale instead of a load per value and scale. A byte becomes a
+// float without the conversion unit: 2^23 + (q + 128) in a float's bits, less 2^23 + 128, is q
+// exactly. The products are those of `AresWeight<8>::value`.
+template <>
+struct AresQ4Blocks<8> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 34;
+        const float d = ares_f16_at(b);
+        const uint16_t* q = reinterpret_cast<const uint16_t*>(b + 2 + (j & 31));
+        const uint32_t u = (static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16)) ^ 0x80808080u;
+        const float bias = 8388736.0f;
+        return make_float4((__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540)) - bias) * d,
+                           (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7541)) - bias) * d,
+                           (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7542)) - bias) * d,
+                           (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7543)) - bias) * d);
     }
 };
 
 // Any weight type, known at run time.
 struct AresQ4Any {
-    struct Cursor {
-        const uint8_t* row;
-        uint32_t first;
-    };
     static __device__ __forceinline__ bool is_float(uint32_t ty) {
         return ty == ARES_Q4_F32 || ty == ARES_Q4_F16 || ty == ARES_Q4_BF16;
     }
-    static __device__ __forceinline__ Cursor at(const uint8_t* m, size_t r, size_t row_values, size_t first,
-                                                uint32_t ty) {
-        if (is_float(ty)) {
-            return {AresQ4Float::at(m, r, row_values, first, ty), 0};
-        }
-        return {m + r * ares_weight_row_bytes(ty, row_values), static_cast<uint32_t>(first)};
-    }
-    template <class K>
-    static __device__ __forceinline__ float4 load4(Cursor c, K k, uint32_t ty) {
-        return is_float(ty) ? AresQ4Float::load4(c.row, k, ty)
-                            : ares_weight4_any(c.row, ty, c.first + static_cast<uint32_t>(k));
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t ty) {
+        return is_float(ty) ? AresQ4Float::run4(s, j, ty) : ares_weight4_any(s, ty, j);
     }
 };
 
 static __device__ __forceinline__ float ares_q4_dot4(float4 a, float4 b) {
     return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
+}
+
+// Starts the copy of the `len` bytes at `src` into shared memory at `dst` by the threads of the
+// block, in 16-byte pieces from the 16-byte boundary at or before `src` to the one at or after
+// its end (a piece that holds a byte of the matrix lies in its allocation), and gives where
+// byte `src` lands: the run keeps its alignment. `dst` is 16-byte aligned with room for
+// `len + 30` bytes.
+static __device__ __forceinline__ const uint8_t* ares_q4_stage(uint8_t* dst, const uint8_t* src, uint32_t len) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t first = a & ~static_cast<uintptr_t>(15);
+    const uint32_t span = static_cast<uint32_t>(((a + len + 15) & ~static_cast<uintptr_t>(15)) - first);
+    for (uint32_t o = threadIdx.x * 16; o < span; o += blockDim.x * 16) {
+        cp_async16(dst + o, reinterpret_cast<const uint8_t*>(first) + o);
+    }
+    return dst + (a & 15);
+}
+
+// Waits until at most `pending` of the groups of copies this thread started are on their way.
+static __device__ __forceinline__ void ares_q4_wait_copies(uint32_t pending) {
+    switch (pending) {
+    case 0:
+        cp_async_wait<0>();
+        break;
+    case 1:
+        cp_async_wait<1>();
+        break;
+    case 2:
+        cp_async_wait<2>();
+        break;
+    case 3:
+        cp_async_wait<3>();
+        break;
+    case 4:
+        cp_async_wait<4>();
+        break;
+    case 5:
+        cp_async_wait<5>();
+        break;
+    case 6:
+        cp_async_wait<6>();
+        break;
+    default:
+        cp_async_wait<7>();
+        break;
+    }
 }
 
 // Waits until `flag` holds `token` or a later number. False when it never did.
@@ -171,11 +208,76 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
     return true;
 }
 
-// The first launch of a read. Grid (hc * tiles, rows): block (c * tiles + t,
-// row) has stream c of the row and tile t of the rows of `down`, a tile being
-// ceil(rank / tiles) rows, at most ARES_Q4_TILE.
-// `n / 4 <= ARES_Q4_RESIDENT * blockDim.x`, `blockDim.x >= 64`; n is a
-// multiple of 32.
+// The shared memory of the read kernels beyond their fixed arrays: the stages of weights, and
+// in the second launch the squashed sums and the gated values in front of them.
+extern __shared__ __align__(16) uint8_t ares_q4_dynamic[];
+
+// The products of one stage of the first launch: `nr` rows of the matrix (in shared memory at
+// `base`, `pitch` bytes apart, row `jj` at byte `(first + jj * step) & 15` of its place, where
+// its run of blocks begins, value `skip` of which is the stream's first) against the normed
+// values `v` of the group's rows, summed over the block into `out[t * stride + jj]`. The sums
+// run in an order that does not depend on the type: per thread over its chunks, then over the
+// lanes of a warp, then over the warps in order.
+template <class R, int G>
+static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, uint32_t first, uint32_t step,
+                                                          uint32_t pitch, uint32_t nr, uint32_t skip, uint32_t ty,
+                                                          uint32_t chunks, uint32_t rows,
+                                                          const float4 (&v)[G][ARES_Q4_RESIDENT],
+                                                          float (*red)[ARES_Q4_STAGE_ROWS * G], float* out,
+                                                          size_t stride) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (uint32_t jj = 0; jj < nr; jj++) {
+        const uint8_t* w = base + jj * pitch + ((first + jj * step) & 15);
+        float acc[G];
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            acc[t] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
+            const uint32_t i = threadIdx.x + k * blockDim.x;
+            if (i < chunks) {
+                const float4 x = R::run4(w, skip + 4 * i, ty);
+#pragma unroll
+                for (int t = 0; t < G; t++) {
+                    if (G == 1 || static_cast<uint32_t>(t) < rows) {
+                        acc[t] += ares_q4_dot4(x, v[t][k]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            if (G == 1 || static_cast<uint32_t>(t) < rows) {
+                const float s = ares_warp_sum(acc[t]);
+                if (lane == 0) {
+                    red[warp][jj * G + t] = s;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const uint32_t q = threadIdx.x;
+    const uint32_t jj = q / G, t = q % G;
+    if (jj < nr && t < rows) {
+        const uint32_t n_warps = blockDim.x >> 5;
+        float s = 0.0f;
+        for (uint32_t w = 0; w < n_warps; w++) {
+            s += red[w][q];
+        }
+        out[t * stride + jj] = s;
+    }
+}
+
+// The first launch of a read. Grid (hc * (tiles + 1 when inject is not null)): block
+// c * (that) + tile has stream c of every row, and a tile of the rows of `down` (`tile_rows`
+// each; tile `tiles` is the `hc` rows of `inject`). Each block copies the part of its rows
+// that multiplies its stream into shared memory in stages of `stage_rows` rows `pitch` bytes
+// apart, `ring` stages on their way at once, and multiplies the rows of activations with
+// them, `G` at a time (in its registers): the weights are read once for that many.
+// `blockDim.x` is n / 8 rounded up to whole warps, at least 64; n is a multiple of 32; rows at
+// most ARES_MAX_BATCH.
 //
 //   write (block_out or peer_out not null):
 //     r_dst[row][c] = r_src[row][c] + (block_out[row] + peer_out[row]) * 2 * sigmoid(inj[row][c] / hc)
@@ -189,243 +291,340 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
 //   The sums over c of `downp` and `injp` are the two products of the read;
 //   ares_q4_read_up adds them.
 //
-// `downp` is followed by `injp` (at rows * hc * rank values). `shape` holds
-// the type of `down` in its lowest byte, the type of `inject` in the next (ggml
-// type ids), then hc, then tiles; the grid's height is the number of rows. `W`
-// reads `down` and `I` reads `inject`.
-template <class W, class I>
+// `downp` is followed by `injp` (at rows * hc * rank values). `shape` holds the type of `down`
+// in its lowest byte, the type of `inject` in the next (ggml type ids), then hc, then tiles;
+// `plan` the tile rows in its low half, the stage rows and the ring in the two bytes above.
+// `blocks` holds, for `down` in its low half and `inject` in its high half, the values of a
+// block of the type (the low byte) and its bytes (the high byte). `W` reads `down`, and
+// `inject` when it is of the same type; another type of `inject` is decoded by its id at run
+// time.
+template <class W, int G>
 static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, float* r_dst, const float* block_out,
                                                            const float* peer_out, const uint32_t* peer_flags,
                                                            uint32_t token, const float* inj, const float* norm,
                                                            float* xn, const uint8_t* down, const uint8_t* inject,
                                                            float* downp, uint32_t shape, uint32_t n, uint32_t rank,
-                                                           float eps) {
-    const uint32_t rows = gridDim.y;
+                                                           float eps, uint32_t rows, uint32_t plan, uint32_t pitch,
+                                                           uint32_t blocks) {
     const uint32_t hc = (shape >> 16) & 0xffu;
     const uint32_t tiles = shape >> 24;
+    const uint32_t all_tiles = tiles + (inject != nullptr ? 1u : 0u);
     float* injp = downp + static_cast<size_t>(rows) * hc * rank;
-    __shared__ float partial[32];
-    __shared__ float sums[32][ARES_Q4_TILE + ARES_Q4_MAX_STREAMS];
-    __shared__ uint32_t arrived;
-    const uint32_t row = blockIdx.y;
-    const uint32_t c = blockIdx.x / tiles;
-    const uint32_t tile = blockIdx.x % tiles;
+    __shared__ float part[32][G];
+    __shared__ float red[32][ARES_Q4_STAGE_ROWS * G];
+    __shared__ uint32_t arrived[ARES_MAX_BATCH];
+    const uint32_t c = blockIdx.x / all_tiles;
+    const uint32_t tile = blockIdx.x - c * all_tiles;
     const uint32_t chunks = n >> 2;
-    const size_t at = (static_cast<size_t>(row) * hc + c) * chunks;
     const bool write = block_out != nullptr || peer_out != nullptr;
-
-    bool ok = true;
-    if (peer_out != nullptr) {
-        if (threadIdx.x == 0) {
-            const bool there = ares_q4_wait(&peer_flags[row], token);
-            __threadfence();
-            arrived = there ? 1u : 0u;
-        }
-        __syncthreads();
-        ok = arrived != 0;
-    }
-    const float factor =
-        write ? 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc)) : 0.0f;
-    const float4* src4 = reinterpret_cast<const float4*>(r_src) + at;
-    const float4* own4 = reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks;
-    const float4* peer4 = reinterpret_cast<const float4*>(peer_out) + static_cast<size_t>(row) * chunks;
-
-    float4 v[ARES_Q4_RESIDENT];
-    float ssq = 0.0f;
-#pragma unroll
-    for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
-        const uint32_t i = threadIdx.x + k * blockDim.x;
-        v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (i < chunks) {
-            float4 x = src4[i];
-            if (write) {
-                float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (block_out != nullptr) {
-                    o = own4[i];
-                }
-                if (peer_out != nullptr) {
-                    const float4 p = peer4[i];
-                    o = make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w);
-                }
-                x = make_float4(fmaf(o.x, factor, x.x), fmaf(o.y, factor, x.y), fmaf(o.z, factor, x.z),
-                                fmaf(o.w, factor, x.w));
-                if (!ok) {
-                    const float nan = __int_as_float(0x7fc00000);
-                    x = make_float4(nan, nan, nan, nan);
-                }
-                if (tile == 0) {
-                    (reinterpret_cast<float4*>(r_dst) + at)[i] = x;
-                }
-            }
-            v[k] = x;
-            ssq += (x.x * x.x + x.y * x.y) + (x.z * x.z + x.w * x.w);
-        }
-    }
-    if (norm == nullptr) {
-        return;
-    }
-    ssq = ares_block_sum(ssq, partial);
-    const float scale = rsqrtf(ssq / static_cast<float>(n) + eps);
-    const float4* w4 = reinterpret_cast<const float4*>(norm) + static_cast<size_t>(c) * chunks;
-#pragma unroll
-    for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
-        const uint32_t i = threadIdx.x + k * blockDim.x;
-        if (i < chunks) {
-            const float4 w = w4[i];
-            v[k] = make_float4(v[k].x * scale * w.x, v[k].y * scale * w.y, v[k].z * scale * w.z,
-                               v[k].w * scale * w.w);
-            if (tile == 0) {
-                (reinterpret_cast<float4*>(xn) + at)[i] = v[k];
-            }
-        }
-    }
-
-    // The tile's rows of `down`, and in tile 0 the rows of `inject`, against
-    // this stream's values: every thread has its values in registers and
-    // reads its columns of each row.
-    const uint32_t down_ty = shape & 0xffu;
-    const uint32_t inject_ty = (shape >> 8) & 0xffu;
-    // The rows of a tile: the host cuts `down` into tiles of at most
-    // ARES_Q4_TILE rows.
-    const uint32_t tile_rows = (rank + tiles - 1) / tiles;
-    const uint32_t j0 = tile * tile_rows;
-    const uint32_t nj = j0 >= rank ? 0u : (rank - j0 < tile_rows ? rank - j0 : tile_rows);
-    const uint32_t nk = tile == 0 && inject != nullptr ? hc : 0u;
-    const size_t row_values = static_cast<size_t>(hc) * n;
-    const size_t first = static_cast<size_t>(c) * n;
-    float acc[ARES_Q4_TILE + ARES_Q4_MAX_STREAMS];
-#pragma unroll
-    for (int j = 0; j < ARES_Q4_TILE; j++) {
-        float a = 0.0f;
-        if (static_cast<uint32_t>(j) < nj) {
-            const auto w = W::at(down, j0 + j, row_values, first, down_ty);
-#pragma unroll
-            for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
-                const uint32_t i = threadIdx.x + k * blockDim.x;
-                if (i < chunks) {
-                    a += ares_q4_dot4(W::load4(w, static_cast<size_t>(i) * 4, down_ty), v[k]);
-                }
-            }
-        }
-        acc[j] = a;
-    }
-#pragma unroll
-    for (int j = 0; j < ARES_Q4_MAX_STREAMS; j++) {
-        float a = 0.0f;
-        if (static_cast<uint32_t>(j) < nk) {
-            const auto w = I::at(inject, j, row_values, first, inject_ty);
-#pragma unroll
-            for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
-                const uint32_t i = threadIdx.x + k * blockDim.x;
-                if (i < chunks) {
-                    a += ares_q4_dot4(I::load4(w, static_cast<size_t>(i) * 4, inject_ty), v[k]);
-                }
-            }
-        }
-        acc[ARES_Q4_TILE + j] = a;
-    }
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int j = 0; j < ARES_Q4_TILE + ARES_Q4_MAX_STREAMS; j++) {
-        const float s = ares_warp_sum(acc[j]);
-        if (lane == 0) {
-            sums[warp][j] = s;
+    const uint32_t n_warps = blockDim.x >> 5;
+
+    // The block's rows, a tile of `down` or the rows of `inject`, and the run of blocks of each
+    // that holds the values of stream c.
+    const uint32_t down_ty = shape & 0xffu;
+    const uint32_t inject_ty = (shape >> 8) & 0xffu;
+    const bool is_inject = tile == tiles;
+    const uint32_t ty = is_inject ? inject_ty : down_ty;
+    const uint32_t code = is_inject ? blocks >> 16 : blocks & 0xffffu;
+    const uint32_t bv = code & 0xffu ? code & 0xffu : 256u, bb = code >> 8;
+    const uint32_t first_block = c * n / bv;
+    const uint32_t skip = c * n - first_block * bv;
+    const uint32_t run_bytes = ((c + 1) * n + bv - 1) / bv * bb - first_block * bb;
+    const size_t row_bytes = static_cast<size_t>(hc) * n / bv * bb;
+    const uint32_t tile_rows = plan & 0xffffu;
+    const uint32_t stage_rows = (plan >> 16) & 0xffu;
+    const uint32_t ring = plan >> 24;
+    const uint32_t j0 = is_inject ? 0u : tile * tile_rows;
+    const uint32_t nj = is_inject ? hc : (j0 >= rank ? 0u : min(rank - j0, tile_rows));
+    const uint8_t* rows0 = (is_inject ? inject : down) + j0 * row_bytes + static_cast<size_t>(first_block) * bb;
+    const uint32_t step = static_cast<uint32_t>(row_bytes & 15);
+    const uint32_t n_stages = norm == nullptr ? 0u : (nj + stage_rows - 1) / stage_rows;
+    const uint32_t stage_bytes = stage_rows * pitch;
+    // Starts the copies of stage `s` into buffer `buf`.
+    auto issue = [&](uint32_t s, uint32_t buf) {
+        if (s < n_stages) {
+            uint8_t* base = ares_q4_dynamic + buf * stage_bytes;
+            const uint32_t r0 = s * stage_rows;
+            const uint32_t nr = min(stage_rows, nj - r0);
+            const uint8_t* src = rows0 + r0 * row_bytes;
+            for (uint32_t jj = 0; jj < nr; jj++) {
+                ares_q4_stage(base + jj * pitch, src + jj * row_bytes, run_bytes);
+            }
         }
+        cp_async_commit();
+    };
+
+    if (peer_out != nullptr) {
+        if (threadIdx.x < rows) {
+            const bool there = ares_q4_wait(&peer_flags[threadIdx.x], token);
+            __threadfence();
+            arrived[threadIdx.x] = there ? 1u : 0u;
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    const uint32_t j = threadIdx.x;
-    const bool is_down = j < nj;
-    const bool is_inject = j >= ARES_Q4_TILE && j < ARES_Q4_TILE + nk;
-    if (is_down || is_inject) {
-        const uint32_t n_warps = blockDim.x >> 5;
-        float s = 0.0f;
-        for (uint32_t w = 0; w < n_warps; w++) {
-            s += sums[w][j];
+    float* out = is_inject ? injp + static_cast<size_t>(c) * hc : downp + static_cast<size_t>(c) * rank + j0;
+    const size_t stride = is_inject ? static_cast<size_t>(hc) * hc : static_cast<size_t>(hc) * rank;
+    const bool own_type = !is_inject || inject_ty == down_ty;
+    const float4* w4 = reinterpret_cast<const float4*>(norm) + static_cast<size_t>(c) * chunks;
+    for (uint32_t g0 = 0; g0 < rows; g0 += G) {
+        const uint32_t group_rows = min(static_cast<uint32_t>(G), rows - g0);
+        // The first stages are on their way while the streams are written and normed.
+        for (uint32_t s = 0; s < ring; s++) {
+            issue(s, s);
         }
-        const size_t stream = static_cast<size_t>(row) * hc + c;
-        if (is_down) {
-            downp[stream * rank + j0 + j] = s;
-        } else {
-            injp[stream * hc + (j - ARES_Q4_TILE)] = s;
+        float4 w[ARES_Q4_RESIDENT];
+#pragma unroll
+        for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
+            const uint32_t i = threadIdx.x + k * blockDim.x;
+            w[k] = norm != nullptr && i < chunks ? w4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
+        float4 v[G][ARES_Q4_RESIDENT];
+        float ssq[G];
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            ssq[t] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
+                v[t][k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (G > 1 && static_cast<uint32_t>(t) >= group_rows) {
+                continue;
+            }
+            const uint32_t row = g0 + t;
+            const size_t at = (static_cast<size_t>(row) * hc + c) * chunks;
+            const bool ok = peer_out == nullptr || arrived[row] != 0;
+            const float factor =
+                write ? 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc)) : 0.0f;
+            const float4* src4 = reinterpret_cast<const float4*>(r_src) + at;
+            const float4* own4 = reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks;
+            const float4* peer4 = reinterpret_cast<const float4*>(peer_out) + static_cast<size_t>(row) * chunks;
+#pragma unroll
+            for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
+                const uint32_t i = threadIdx.x + k * blockDim.x;
+                if (i < chunks) {
+                    float4 x = src4[i];
+                    if (write) {
+                        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (block_out != nullptr) {
+                            o = own4[i];
+                        }
+                        if (peer_out != nullptr) {
+                            const float4 p = peer4[i];
+                            o = make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w);
+                        }
+                        x = make_float4(fmaf(o.x, factor, x.x), fmaf(o.y, factor, x.y), fmaf(o.z, factor, x.z),
+                                        fmaf(o.w, factor, x.w));
+                        if (!ok) {
+                            const float nan = __int_as_float(0x7fc00000);
+                            x = make_float4(nan, nan, nan, nan);
+                        }
+                        if (tile == 0) {
+                            (reinterpret_cast<float4*>(r_dst) + at)[i] = x;
+                        }
+                    }
+                    v[t][k] = x;
+                    ssq[t] += (x.x * x.x + x.y * x.y) + (x.z * x.z + x.w * x.w);
+                }
+            }
+        }
+        if (norm == nullptr) {
+            continue;
+        }
+        // The sums of squares of the rows over the block: per warp, then over the warps.
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            if (G == 1 || static_cast<uint32_t>(t) < group_rows) {
+                const float s = ares_warp_sum(ssq[t]);
+                if (lane == 0) {
+                    part[warp][t] = s;
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            if (G > 1 && static_cast<uint32_t>(t) >= group_rows) {
+                continue;
+            }
+            const float total = ares_warp_sum(lane < n_warps ? part[lane][t] : 0.0f);
+            const float scale = rsqrtf(total / static_cast<float>(n) + eps);
+            const size_t at = (static_cast<size_t>(g0 + t) * hc + c) * chunks;
+#pragma unroll
+            for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
+                const uint32_t i = threadIdx.x + k * blockDim.x;
+                if (i < chunks) {
+                    v[t][k] = make_float4(v[t][k].x * scale * w[k].x, v[t][k].y * scale * w[k].y,
+                                          v[t][k].z * scale * w[k].z, v[t][k].w * scale * w[k].w);
+                    if (tile == 0) {
+                        (reinterpret_cast<float4*>(xn) + at)[i] = v[t][k];
+                    }
+                }
+            }
+        }
+
+        // The block's rows against the group's values, a stage at a time.
+        const uint32_t first = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rows0) & 15);
+        uint32_t buf = 0;
+        for (uint32_t s = 0; s < n_stages; s++) {
+            ares_q4_wait_copies(ring - 1);
+            __syncthreads();
+            const uint8_t* base = ares_q4_dynamic + buf * stage_bytes;
+            const uint32_t r0 = s * stage_rows;
+            const uint32_t nr = min(stage_rows, nj - r0);
+            const uint32_t at = first + r0 * step;
+            float* stage_out = out + g0 * stride + r0;
+            if (own_type) {
+                ares_q4_down_stage<W, G>(base, at, step, pitch, nr, skip, ty, chunks, group_rows, v, red, stage_out,
+                                         stride);
+            } else {
+                ares_q4_down_stage<AresQ4Any, G>(base, at, step, pitch, nr, skip, ty, chunks, group_rows, v, red,
+                                                 stage_out, stride);
+            }
+            // Every thread is past its reads of the buffer (the stage ends with a barrier).
+            issue(s + ring, buf);
+            buf = buf + 1 == ring ? 0 : buf + 1;
+        }
+        cp_async_wait<0>();
+        __syncthreads();
     }
 }
 
-// The second launch of a read. Grid (n / 32, rows): block (g, row) computes
-// the values [32 g, 32 g + 32) of the row's mixed input and quantizes them as
-// one group. blockDim.x = 32 * hc * tpr: `tpr` threads share a row of `up`
-// (a power of two up to 32; `rank` is a multiple of 4 * tpr).
+// The second launch of a read. Grid (n / 32): block g computes the values [32 g, 32 g + 32)
+// of the mixed input of every row and quantizes them as one group per row. ARES_Q4_UP_THREADS
+// threads; rows at most G (at most ARES_MAX_BATCH). The rows c * n + 32 g + i of `up` are copied
+// into shared memory in units of `plan & 0xff` rows (a divisor of 32), each in a buffer of
+// `plan >> 12` bytes, `(plan >> 8) & 0xf` units on their way at once; eight lanes share a row.
 //
-//   lo[j]      = silu(sum_c downp[row][c][j] / hc)
-//   gate[c][i] = sum_j up[c * n + i][j] * lo[j]
-//   m[i]       = (1 / hc) * sum_c xn[row][c][i] * sigmoid(gate[c][i])
-//   act        the activations of all rows in the layout of ares_quantize_act
-//              over rows * n values
-//   inj[row][k] = sum_c injp[row][c][k]        when inj is not null
-//   peer_act   the same activations once more, in the peer's memory, with
-//              flag `row * (n / 32) + g` of `peer_flags` set to `token` behind
-//              them; null for none
-// `W` reads `up`, of type `up_ty`.
-template <class W>
+//   lo[row][j]      = silu(sum_c downp[row][c][j] / hc)
+//   gate[row][c][i] = sum_j up[c * n + i][j] * lo[row][j]
+//   m[row][i]       = (1 / hc) * sum_c xn[row][c][i] * sigmoid(gate[row][c][i])
+//   act             the activations of all rows in the layout of ares_quantize_act
+//                   over rows * n values
+//   inj[row][k]     = sum_c injp[row][c][k]        when inj is not null
+//   peer_act        the same activations once more, in the peer's memory, with
+//                   flag `row * (n / 32) + g` of `peer_flags` set to `token` behind
+//                   them; null for none
+// `W` reads `up`, of type `up_ty` (`block` as for the first launch, in the low half).
+template <class W, int G>
 static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const float* downp, const uint8_t* up,
                                                          int8_t* act, float* inj, int8_t* peer_act,
                                                          uint32_t* peer_flags, uint32_t token, uint32_t up_ty,
-                                                         uint32_t hc, uint32_t n, uint32_t rank, uint32_t tpr) {
-    const uint32_t rows = gridDim.y;
+                                                         uint32_t hc, uint32_t n, uint32_t rank, uint32_t rows,
+                                                         uint32_t plan, uint32_t block) {
     const float* injp = downp + static_cast<size_t>(rows) * hc * rank;
-    __shared__ float lo[ARES_Q4_MAX_RANK];
-    __shared__ float mixed[ARES_Q4_MAX_STREAMS][32];
-    const uint32_t row = blockIdx.y;
+    float* lo = reinterpret_cast<float*>(ares_q4_dynamic);
+    float* mixed = lo + static_cast<size_t>(rows) * rank;
+    uint8_t* stages = reinterpret_cast<uint8_t*>(mixed + static_cast<size_t>(rows) * hc * 32);
     const uint32_t group = blockIdx.x;
     const float count = static_cast<float>(hc);
-    for (uint32_t j = threadIdx.x; j < rank; j += blockDim.x) {
-        float d = 0.0f;
-        for (uint32_t c = 0; c < hc; c++) {
-            d += downp[(static_cast<size_t>(row) * hc + c) * rank + j];
+    const uint32_t unit_rows = plan & 0xffu;
+    const uint32_t ring = (plan >> 8) & 0xfu;
+    const uint32_t unit_bytes = plan >> 12;
+    const uint32_t bv = block & 0xffu ? block & 0xffu : 256u;
+    const uint32_t row_bytes = rank / bv * (block >> 8);
+    // Units of a stream: a power of two.
+    const uint32_t shift = 5 - (31 - __clz(unit_rows));
+    const uint32_t n_units = hc << shift;
+    const uint8_t* rows0 = up + static_cast<size_t>(group) * 32 * row_bytes;
+    auto src_of = [&](uint32_t u) {
+        const uint32_t c = u >> shift;
+        const uint32_t i0 = (u & ((1u << shift) - 1)) * unit_rows;
+        return rows0 + (static_cast<size_t>(c) * n + i0) * row_bytes;
+    };
+    auto issue = [&](uint32_t u, uint32_t buf) {
+        if (u < n_units) {
+            ares_q4_stage(stages + buf * unit_bytes, src_of(u), unit_rows * row_bytes);
         }
-        lo[j] = ares_silu(d / count);
+        cp_async_commit();
+    };
+    for (uint32_t u = 0; u < ring; u++) {
+        issue(u, u);
     }
-    if (group == 0 && inj != nullptr && threadIdx.x < hc) {
-        float s = 0.0f;
-        for (uint32_t c = 0; c < hc; c++) {
-            s += injp[(static_cast<size_t>(row) * hc + c) * hc + threadIdx.x];
+    for (uint32_t t = 0; t < rows; t++) {
+        for (uint32_t j = threadIdx.x; j < rank; j += blockDim.x) {
+            float d = 0.0f;
+            for (uint32_t c = 0; c < hc; c++) {
+                d += downp[(static_cast<size_t>(t) * hc + c) * rank + j];
+            }
+            lo[t * rank + j] = ares_silu(d / count);
         }
-        inj[static_cast<size_t>(row) * hc + threadIdx.x] = s;
     }
-    __syncthreads();
+    if (group == 0 && inj != nullptr) {
+        for (uint32_t t = 0; t < rows; t++) {
+            if (threadIdx.x < hc) {
+                const uint32_t k = threadIdx.x;
+                float s = 0.0f;
+                for (uint32_t c = 0; c < hc; c++) {
+                    s += injp[(static_cast<size_t>(t) * hc + c) * hc + k];
+                }
+                inj[static_cast<size_t>(t) * hc + k] = s;
+            }
+        }
+    }
 
-    // Thread (c, i, part) reads its part of row c * n + 32 g + i of `up`.
-    const uint32_t part = threadIdx.x % tpr;
-    const uint32_t u = threadIdx.x / tpr;
-    const uint32_t i = u & 31;
-    const uint32_t c = u >> 5;
-    const uint32_t value = group * 32 + i;
-    const uint32_t span = rank / tpr;
-    const auto w = W::at(up, static_cast<size_t>(c) * n + value, rank, part * span, up_ty);
-    const float* l = lo + part * span;
-    float g = 0.0f;
-    for (uint32_t k = 0; k < span; k += 4) {
-        const float4 d = W::load4(w, k, up_ty);
-        g += (d.x * l[k] + d.y * l[k + 1]) + (d.z * l[k + 2] + d.w * l[k + 3]);
+    // Lanes 8 r to 8 r + 7 of warp w share row 4 w + r of a unit, each the chunks of four
+    // values p, p + 8, ... of it.
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t ii = warp * 4 + (lane >> 3);
+    const uint32_t p = lane & 7;
+    const float4* lo4 = reinterpret_cast<const float4*>(lo);
+    const uint32_t chunks = rank >> 2;
+    uint32_t buf = 0;
+    for (uint32_t u = 0; u < n_units; u++) {
+        ares_q4_wait_copies(ring - 1);
+        __syncthreads();
+        const uint32_t c = u >> shift;
+        const uint32_t i0 = (u & ((1u << shift) - 1)) * unit_rows;
+        float acc[G];
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            acc[t] = 0.0f;
+        }
+        if (ii < unit_rows) {
+            const uint8_t* row =
+                stages + buf * unit_bytes + (reinterpret_cast<uintptr_t>(src_of(u)) & 15) + ii * row_bytes;
+            for (uint32_t k = p; k < chunks; k += 8) {
+                const float4 x = W::run4(row, 4 * k, up_ty);
+#pragma unroll
+                for (int t = 0; t < G; t++) {
+                    if (G == 1 || static_cast<uint32_t>(t) < rows) {
+                        acc[t] += ares_q4_dot4(x, lo4[t * chunks + k]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < G; t++) {
+            if (G == 1 || static_cast<uint32_t>(t) < rows) {
+                float g = acc[t];
+                g += __shfl_xor_sync(0xffffffffu, g, 4);
+                g += __shfl_xor_sync(0xffffffffu, g, 2);
+                g += __shfl_xor_sync(0xffffffffu, g, 1);
+                if (ii < unit_rows && p == 0) {
+                    const uint32_t i = i0 + ii;
+                    mixed[(t * hc + c) * 32 + i] =
+                        xn[(static_cast<size_t>(t) * hc + c) * n + group * 32 + i] * ares_sigmoid(g);
+                }
+            }
+        }
+        __syncthreads();
+        issue(u + ring, buf);
+        buf = buf + 1 == ring ? 0 : buf + 1;
     }
-    for (uint32_t offset = tpr >> 1; offset > 0; offset >>= 1) {
-        g += __shfl_xor_sync(0xffffffffu, g, offset);
-    }
-    if (part == 0) {
-        mixed[c][i] = xn[(static_cast<size_t>(row) * hc + c) * n + value] * ares_sigmoid(g);
-    }
+    cp_async_wait<0>();
     __syncthreads();
-    if (threadIdx.x >= 32) {
+    if (warp >= rows) {
         return;
     }
 
-    // The first warp has the group: lane i its value i. The arithmetic of
-    // ares_quantize_act.
-    const uint32_t lane = threadIdx.x;
+    // Warp t has row t's group: lane i its value i. The arithmetic of ares_quantize_act.
+    const uint32_t t = warp;
     float m = 0.0f;
     for (uint32_t s = 0; s < hc; s++) {
-        m += mixed[s][lane];
+        m += mixed[(t * hc + s) * 32 + lane];
     }
     m /= count;
     float amax = fabsf(m);
@@ -440,7 +639,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
     packed |= __shfl_xor_sync(0xffffffffu, packed, 1);
     packed |= __shfl_xor_sync(0xffffffffu, packed, 2);
     const size_t n_values = static_cast<size_t>(rows) * n;
-    const size_t index = static_cast<size_t>(row) * n + group * 32 + lane;
+    const size_t index = static_cast<size_t>(t) * n + group * 32 + lane;
 #pragma unroll
     for (int target = 0; target < 2; target++) {
         uint8_t* base = reinterpret_cast<uint8_t*>(target == 0 ? act : peer_act);
@@ -460,29 +659,38 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
         if (lane == 0) {
             // The data must be on its way before the flag that announces it.
             __threadfence_system();
-            *reinterpret_cast<volatile uint32_t*>(&peer_flags[static_cast<size_t>(row) * (n >> 5) + group]) = token;
+            *reinterpret_cast<volatile uint32_t*>(&peer_flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
         }
     }
 }
 
-// The two launches of a read for one reader of `down` and `up` (`W`) and one of `inject`
-// (`I`): `SUFFIX` names them (`ares_q4_read_down##SUFFIX`, `ares_q4_read_up##SUFFIX`), and
-// `BOUNDS` is empty or the launch bounds of the first.
-#define ARES_Q4_READS(SUFFIX, W, I, BOUNDS)                                                                   \
-    extern "C" __global__ void BOUNDS ares_q4_read_down##SUFFIX(                                              \
-        const float* r_src, float* r_dst, const float* block_out, const float* peer_out,                     \
-        const uint32_t* peer_flags, uint32_t token, const float* inj, const float* norm, float* xn,           \
-        const uint8_t* down, const uint8_t* inject, float* downp, uint32_t shape, uint32_t n, uint32_t rank,  \
-        float eps) {                                                                                          \
-        ares_q4_read_down_t<W, I>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down,  \
-                                  inject, downp, shape, n, rank, eps);                                        \
-    }                                                                                                         \
-    ARES_KERNEL ares_q4_read_up##SUFFIX(const float* xn, const float* downp, const uint8_t* up, int8_t* act,  \
-                                        float* inj, int8_t* peer_act, uint32_t* peer_flags, uint32_t token,   \
-                                        uint32_t up_ty, uint32_t hc, uint32_t n, uint32_t rank,               \
-                                        uint32_t tpr) {                                                       \
-        ares_q4_read_up_t<W>(xn, downp, up, act, inj, peer_act, peer_flags, token, up_ty, hc, n, rank, tpr);  \
+// The launches of a read for one reader of `down` and `up` (`W`): `SUFFIX` names them, the
+// launches of one row (`ares_q4_read_down##SUFFIX`, `ares_q4_read_up##SUFFIX`) and those of
+// up to ARES_MAX_BATCH (`ares_q4_read_rows_down##SUFFIX`, `ares_q4_read_rows_up##SUFFIX`, four
+// rows of activations at a time in the first). `BOUNDS` is empty or the launch bounds of the
+// first launches.
+#define ARES_Q4_READ_DOWN(NAME, W, G, BOUNDS)                                                                    \
+    extern "C" __global__ void BOUNDS NAME(const float* r_src, float* r_dst, const float* block_out,             \
+                                           const float* peer_out, const uint32_t* peer_flags, uint32_t token,    \
+                                           const float* inj, const float* norm, float* xn, const uint8_t* down,  \
+                                           const uint8_t* inject, float* downp, uint32_t shape, uint32_t n,      \
+                                           uint32_t rank, float eps, uint32_t rows, uint32_t plan,               \
+                                           uint32_t pitch, uint32_t blocks) {                                    \
+        ares_q4_read_down_t<W, G>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down,     \
+                                  inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks);                \
     }
+#define ARES_Q4_READ_UP(NAME, W, G)                                                                              \
+    ARES_KERNEL NAME(const float* xn, const float* downp, const uint8_t* up, int8_t* act, float* inj,            \
+                     int8_t* peer_act, uint32_t* peer_flags, uint32_t token, uint32_t up_ty, uint32_t hc,        \
+                     uint32_t n, uint32_t rank, uint32_t rows, uint32_t plan, uint32_t block) {                  \
+        ares_q4_read_up_t<W, G>(xn, downp, up, act, inj, peer_act, peer_flags, token, up_ty, hc, n, rank, rows,  \
+                                plan, block);                                                                    \
+    }
+#define ARES_Q4_READS(SUFFIX, W, BOUNDS)                                 \
+    ARES_Q4_READ_DOWN(ares_q4_read_down##SUFFIX, W, 1, BOUNDS)           \
+    ARES_Q4_READ_DOWN(ares_q4_read_rows_down##SUFFIX, W, 4, BOUNDS)      \
+    ARES_Q4_READ_UP(ares_q4_read_up##SUFFIX, W, 1)                       \
+    ARES_Q4_READ_UP(ares_q4_read_rows_up##SUFFIX, W, ARES_MAX_BATCH)
 
 // The worker's side of an exchange, either half or both. One block per row,
 // `n / 4 <= ARES_Q4_RESIDENT * blockDim.x`.
