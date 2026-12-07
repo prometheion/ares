@@ -588,6 +588,10 @@ pub struct StoreStats {
     pub scratch_moves: u64,
     /// Slots of a drafter's layer that loans took ([`ExpertStore::drafter_on_loan`]).
     pub drafter_slots_lent: u64,
+    /// Steps that only draft begun while a loan held a drafter's slots: their links found
+    /// none of its experts. The model pauses its drafts while a loan holds them
+    /// (`Model::drafters_paused`), so this stays 0 unless that pause is broken.
+    pub drafting_on_loan: u64,
 }
 
 /// The expert tiers of a model and the work that feeds them.
@@ -1286,6 +1290,9 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// runs nothing of such a layer is evicted, no fill starts and the VRAM tier gives up no
     /// piece ([`ExpertStore::shrink_vram`]).
     pub fn drafting(&mut self, on: bool) {
+        if on && self.drafter_on_loan() {
+            self.stats.drafting_on_loan += 1;
+        }
         self.drafting = on;
     }
 

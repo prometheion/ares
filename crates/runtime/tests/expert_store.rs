@@ -1061,6 +1061,10 @@ mod hybrid {
         assert!((2..6).all(|e| !rig.store.in_vram(0, e) && rig.store.in_ram(0, e)));
         assert!(rig.store.drafter_on_loan());
         assert_eq!(rig.store.stats().drafter_slots_lent, 4);
+        // A step that drafts while the loan holds them is counted: the model's pause failed.
+        rig.store.drafting(true);
+        rig.store.drafting(false);
+        assert_eq!(rig.store.stats().drafting_on_loan, 1);
 
         // Back: the drafter's slots fill with its hottest experts from RAM.
         rig.store.return_scratch(0).unwrap();
@@ -1072,6 +1076,9 @@ mod hybrid {
                 && (2..6).all(|e| store.in_vram(0, e))
         });
         assert!((0..6).all(|e| rig.store.device(0).entry(0, e) >= 0));
+        rig.store.drafting(true);
+        rig.store.drafting(false);
+        assert_eq!(rig.store.stats().drafting_on_loan, 1, "drafting with the slots back");
     }
 
     /// An expert of the running step gets a table entry or a claim, never
