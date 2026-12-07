@@ -199,7 +199,11 @@ and after a restart of the server. Nothing is written as it is computed.
   of the checkpoint written last keeps it until a buffer is wanted, and a
   prompt that wants it back takes it from there without a read
   (`Ssd::kept`), as it takes one that waits unwritten: a chat's next question resumes from the anchor written
-  ahead while the reply was computed. A request's end state is
+  ahead while the reply was computed. The writer writes checkpoints in the
+  order they left, so the one that left last is the one kept: until
+  2026-12-07 a checkpoint that came as the hold ended went ahead of those
+  held back, and the next turn read it from the drive now and then (CI run
+  47833921234). A request's end state is
   not written when the index gives it up (since 2026-11-30): the next turn
   that keeps the reply resumes there while it is in its place, and the
   index gives it up for that turn's anchor or for one of a turn that parts

@@ -376,7 +376,17 @@ fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>
                 break;
             }
         };
-        if job.kind == Kind::State && shared.hold.load(Ordering::Acquire) {
+        // A checkpoint that comes as the hold ends goes behind those held back before it, which
+        // the top of the loop writes first: the one that left last is written last, and the
+        // buffer it was written from keeps it for a prompt that wants it back (`Cache::written`).
+        // Until 2026-12-07 it was written at once, ahead of them, and such a prompt read it from
+        // the drive.
+        let hold = shared.hold.load(Ordering::Acquire);
+        if job.kind == Kind::State && !hold && !held.is_empty() {
+            held.push_back(job);
+            continue;
+        }
+        if job.kind == Kind::State && hold {
             shared.held.fetch_add(1, Ordering::Relaxed);
             held.push_back(job);
             // When it holds every buffer, the oldest goes: a prompt that
