@@ -35,7 +35,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #245 the near pages of K and V for the running request, not idle conversations;
   - #246 a long conversation's next turn that loses its tail, and says nothing;
   - #248 a RAM tier that holds every expert the RAM allows, so prompts stop reading the drive.
-- **Correctness first:** #237 the far pages of a history need room at the prompt cache's floor.
+- **Correctness first:** #237 the far pages of a history need room at the prompt cache's floor; #260 a checkpoint's parent deeper than itself.
 - **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #251 the delta rule in prompts in chunks on tensor cores, #196 two cards slower than one on long prompts.
 - **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
@@ -110,7 +110,7 @@ Other open issues:
 
 ## Tests
 
-Hardware checks run between the steps above, not as a step of their own. Test fixes: #155, #168, #221, #224, #225, #235.
+Hardware checks run between the steps above, not as a step of their own. Test fixes: #155, #168, #221, #224, #225, #235, #259.
 
 ## When Qwen4 is complete
 
