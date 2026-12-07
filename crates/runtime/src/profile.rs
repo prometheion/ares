@@ -26,6 +26,22 @@ impl fmt::Debug for ProfileLog {
     }
 }
 
+/// The host's side of one step of a device thread, for [`StepProfile::add`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepTimes {
+    /// When the device thread began the step, and whether the engine was idle before it.
+    pub start: Instant,
+    pub after_idle: bool,
+    pub rows: u32,
+    /// The device thread's time recording the upload of the record and the page tables'
+    /// changes, then the model's and the sampler's commands, and waiting for the device.
+    pub upload_ns: u64,
+    pub enqueue_ns: u64,
+    pub wait_ns: u64,
+    /// The conductor's time from the end of the step before to this one's dispatch.
+    pub conductor_ns: u64,
+}
+
 /// What one device thread has measured since its last line.
 #[derive(Debug)]
 pub(crate) struct StepProfile {
@@ -38,9 +54,15 @@ pub(crate) struct StepProfile {
     /// that followed another without the engine being idle in between.
     interval_ns: u64,
     intervals: u64,
-    /// The device thread's time in a step: recording it, and waiting for the device.
+    /// The device thread's time in a step: recording it (the upload of the record and the
+    /// page tables' changes, then the model's and the sampler's commands), and waiting for the
+    /// device.
+    upload_ns: u64,
     enqueue_ns: u64,
     wait_ns: u64,
+    /// The conductor's time between steps (its record of the next step and its bookkeeping),
+    /// over the steps that followed another.
+    conductor_ns: u64,
     work: WorkProfile,
     /// Whether the backend measured the device's side.
     measured: bool,
@@ -56,37 +78,34 @@ impl StepProfile {
             rows: 0,
             interval_ns: 0,
             intervals: 0,
+            upload_ns: 0,
             enqueue_ns: 0,
             wait_ns: 0,
+            conductor_ns: 0,
             work: WorkProfile::default(),
             measured: false,
             last_start: None,
         }
     }
 
-    /// Adds a step that started at `start` (after an idle engine when `after_idle`) with `rows`
-    /// rows, the host's times of it, and what the device measured, if it did. Logs a line when
-    /// the steps of one are together.
-    pub(crate) fn add(
-        &mut self,
-        start: Instant,
-        after_idle: bool,
-        rows: u32,
-        enqueue_ns: u64,
-        wait_ns: u64,
-        work: Option<WorkProfile>,
-    ) {
+    /// Adds a step: the host's times of it, and what the device measured, if it did. Logs a
+    /// line when the steps of one are together.
+    pub(crate) fn add(&mut self, step: &StepTimes, work: Option<WorkProfile>) {
+        let after_idle = step.after_idle;
         if let Some(last) = self.last_start
             && !after_idle
         {
-            self.interval_ns += start.duration_since(last).as_nanos() as u64;
+            self.interval_ns += step.start.duration_since(last).as_nanos() as u64;
             self.intervals += 1;
+            self.conductor_ns += step.conductor_ns;
         }
+        let start = step.start;
         self.last_start = Some(start);
         self.steps += 1;
-        self.rows += u64::from(rows);
-        self.enqueue_ns += enqueue_ns;
-        self.wait_ns += wait_ns;
+        self.rows += u64::from(step.rows);
+        self.upload_ns += step.upload_ns;
+        self.enqueue_ns += step.enqueue_ns;
+        self.wait_ns += step.wait_ns;
         if let Some(mut work) = work {
             // The device's time before a step that followed an idle engine was the engine's
             // wait for a request, not the host's.
@@ -121,10 +140,19 @@ impl StepProfile {
             ));
         }
         line.push_str(&format!(
-            "; host {:.2} ms recording and {:.2} ms waiting a step",
+            "; host {:.2} ms recording and {:.2} ms waiting a step (recording: {:.2} ms the \
+             record and the page tables, {:.2} ms the model and the sampler)",
+            ms(self.upload_ns + self.enqueue_ns),
+            ms(self.wait_ns),
+            ms(self.upload_ns),
             ms(self.enqueue_ns),
-            ms(self.wait_ns)
         ));
+        if self.intervals > 0 {
+            line.push_str(&format!(
+                ", the conductor {:.2} ms between steps",
+                self.conductor_ns as f64 / self.intervals as f64 / 1e6
+            ));
+        }
         if self.measured {
             line.push_str("; ");
             line.push_str(&self.work.summary(self.steps, self.config.top));
@@ -152,18 +180,36 @@ mod tests {
         let mut profile = StepProfile::new(config, "device 0".into());
         let t0 = Instant::now();
         let work = WorkProfile { dispatches: 10, busy_ns: 2e6, ..WorkProfile::default() };
-        profile.add(t0, true, 1, 1_000_000, 3_000_000, Some(work.clone()));
+        let step =
+            |at: u64, after_idle, rows, upload_ns, enqueue_ns, wait_ns, conductor_ns| StepTimes {
+                start: t0 + Duration::from_millis(at),
+                after_idle,
+                rows,
+                upload_ns,
+                enqueue_ns,
+                wait_ns,
+                conductor_ns,
+            };
+        // The conductor's time before a step after an idle engine is no time between steps.
+        profile.add(&step(0, true, 1, 250_000, 750_000, 3_000_000, 9_000_000), Some(work.clone()));
         assert!(lines.lock().unwrap().is_empty());
-        profile.add(t0 + Duration::from_millis(5), false, 3, 1_000_000, 1_000_000, Some(work));
+        profile.add(&step(5, false, 3, 250_000, 750_000, 1_000_000, 500_000), Some(work));
         let logged = lines.lock().unwrap().clone();
         assert_eq!(logged.len(), 1);
         let line = &logged[0];
         assert!(line.starts_with("step profile of device 0: 2 steps of 2.0 rows"), "{line}");
         assert!(line.contains("one every 5.00 ms"), "{line}");
-        assert!(line.contains("host 1.00 ms recording and 2.00 ms waiting a step"), "{line}");
+        assert!(
+            line.contains(
+                "host 1.00 ms recording and 2.00 ms waiting a step (recording: 0.25 ms the record \
+                 and the page tables, 0.75 ms the model and the sampler), the conductor 0.50 ms \
+                 between steps"
+            ),
+            "{line}"
+        );
         assert!(line.contains("device 2.00 ms a step: commands 2.00 ms (10.0 a step"), "{line}");
         // The next line starts afresh, its first interval from the step that ended the last.
-        profile.add(t0 + Duration::from_millis(9), false, 1, 0, 0, None);
+        profile.add(&step(9, false, 1, 0, 0, 0, 0), None);
         assert!(profile.line().contains("1 steps of 1.0 rows, one every 4.00 ms"));
         assert!(!profile.line().contains("commands"), "{}", profile.line());
     }

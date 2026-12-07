@@ -43,6 +43,9 @@ pub struct StepMeta {
     /// Whether the engine was idle before this step, so the devices waited
     /// for a request and not for the host.
     pub after_idle: bool,
+    /// The conductor's time from the end of the step before to this dispatch: the record of
+    /// this step and its bookkeeping (0 after an idle engine), for the step profile.
+    pub conductor_ns: u64,
 }
 
 /// The pick of one row: the token, and its logit when it is the most probable

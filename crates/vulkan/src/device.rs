@@ -198,6 +198,16 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A device's counts of its submissions and host waits since it was opened ([`Device::counts`]),
+/// with the host's nanoseconds in each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub submits: u64,
+    pub submit_ns: u64,
+    pub host_waits: u64,
+    pub host_wait_ns: u64,
+}
+
 /// Every device the process opened, while it is open ([`Device::open_devices`]).
 static OPEN: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
@@ -234,8 +244,10 @@ pub(crate) struct Inner {
     /// Whether streams made from now on take a profile of their commands
     /// ([`Device::profile_streams`]).
     profiled: AtomicBool,
-    /// Submissions to the queue, host waits for a timeline, and the nanoseconds they took.
+    /// Submissions to the queue and the nanoseconds the host spent in them, host waits for a
+    /// timeline and the nanoseconds they took.
     submits: AtomicU64,
+    submit_ns: AtomicU64,
     host_waits: AtomicU64,
     host_wait_ns: AtomicU64,
 }
@@ -424,6 +436,7 @@ impl Device {
             semaphore_fd,
             profiled: AtomicBool::new(false),
             submits: AtomicU64::new(0),
+            submit_ns: AtomicU64::new(0),
             host_waits: AtomicU64::new(0),
             host_wait_ns: AtomicU64::new(0),
         }));
@@ -461,14 +474,15 @@ impl Device {
         self.0.profiled.load(Ordering::Relaxed)
     }
 
-    /// The device's submissions to its queue, host waits for a timeline and nanoseconds
-    /// waited, since it was opened.
-    pub(crate) fn counts(&self) -> [u64; 3] {
-        [
-            self.0.submits.load(Ordering::Relaxed),
-            self.0.host_waits.load(Ordering::Relaxed),
-            self.0.host_wait_ns.load(Ordering::Relaxed),
-        ]
+    /// The device's submissions to its queue and host waits for a timeline, with the host's
+    /// nanoseconds in each, since it was opened.
+    pub(crate) fn counts(&self) -> Counts {
+        Counts {
+            submits: self.0.submits.load(Ordering::Relaxed),
+            submit_ns: self.0.submit_ns.load(Ordering::Relaxed),
+            host_waits: self.0.host_waits.load(Ordering::Relaxed),
+            host_wait_ns: self.0.host_wait_ns.load(Ordering::Relaxed),
+        }
     }
 
     pub fn info(&self) -> &DeviceInfo {
@@ -592,11 +606,16 @@ impl Device {
             .signal_semaphores(&signal_semaphores)
             .push_next(&mut timeline);
         let queue = lock(&self.0.queue);
-        self.0.submits.fetch_add(1, Ordering::Relaxed);
+        // The host's time in the driver's submission, for the step profile: on RADV it grows
+        // with the bytes of host memory the device imports (#182).
+        let begun = std::time::Instant::now();
         // SAFETY: the queue is externally synchronised by the lock; every
         // handle in the batch is alive, and the caller keeps the command
         // buffers and semaphores alive until the batch has finished.
-        unsafe { self.0.raw.queue_submit(*queue, &[submit], fence) }.check("vkQueueSubmit")
+        let submitted = unsafe { self.0.raw.queue_submit(*queue, &[submit], fence) };
+        self.0.submit_ns.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.0.submits.fetch_add(1, Ordering::Relaxed);
+        submitted.check("vkQueueSubmit")
     }
 
     /// Waits until the timeline `semaphore` has reached `value`, in the way

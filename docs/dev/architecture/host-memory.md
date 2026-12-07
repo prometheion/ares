@@ -248,10 +248,13 @@ look by look. The users:
 - the prompt cache in RAM, one user in the books (`PinnedRam::want_cache`,
   `cache_allowance`, `on_cache`): its pages, a buffer per device share of a
   page that the cache locks when a page leaves the devices
-  (`PinnedRam::cache_buffer`, `cuMemHostAlloc` for that device; kept for the
+  (`PinnedRam::cache_buffer`, `cuMemHostAlloc` for that device, on Vulkan the
+  device's own memory that the host maps, which costs RADV's submissions
+  nothing where an import of host pages costs each of them, #182; kept for the
   next page and given back when the allowance falls), and the checkpoints of
   recurrent state, locked for each device part in chunks of at least 32 MiB
-  when a place is first used (`PlaceChunks`), before the step or transfer that
+  (for that part's device only, as the pages) when a place is first used
+  (`PlaceChunks`), before the step or transfer that
   uses it is handed to the devices (`PinnedRam::hold_places`). The conductor keeps no more
   than the allowance holds: it takes nothing new when the allowance has no
   room, gives up what goes for nothing first when it falls and writes what
@@ -281,7 +284,9 @@ look by look. The users:
   back (`--cache`): ordinary memory, aligned for direct I/O, allocated when
   first used and kept. They are not in the books; the server takes their
   most (`SsdConfig::transit_ram`) off the limit before it hands the rest to
-  the books.
+  the books. Neither is the store's own transit buffer, 1 MiB for each thread
+  that writes or reads memory the kernel cannot pin for direct I/O (Vulkan's
+  page-locked memory on amdgpu, `prompt-cache.md`).
 
 Both elastic users meet in the books of a Flash-Next engine: the tier of
 experts, and the prompt cache of its recurrent state (`Model::prefix_cache`,

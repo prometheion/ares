@@ -107,7 +107,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 
-use crate::device::{Device, lock};
+use crate::device::{Counts, Device, lock};
 use crate::error::{Check, Error, Result};
 use crate::memory::{DevicePtr, StagingBuffer};
 use crate::module::{Args, Function};
@@ -294,8 +294,8 @@ struct Profiling {
     end: Option<u64>,
     /// Whether the next batch read is the first since a take.
     first_of_take: bool,
-    /// The device's counts of submissions, waits and nanoseconds waited at the last take.
-    seen: [u64; 3],
+    /// The device's counts of submissions and waits at the last take.
+    seen: Counts,
 }
 
 /// One thing a submission waits for.
@@ -690,9 +690,11 @@ impl StreamInner {
         let counts = self.device.counts();
         let profile = state.profile.as_mut().expect("a profiled stream");
         let mut taken = std::mem::take(&mut profile.read);
-        taken.submits = counts[0].saturating_sub(profile.seen[0]);
-        taken.host_waits = counts[1].saturating_sub(profile.seen[1]);
-        taken.host_wait_ns = counts[2].saturating_sub(profile.seen[2]);
+        let seen = profile.seen;
+        taken.submits = counts.submits.saturating_sub(seen.submits);
+        taken.submit_ns = counts.submit_ns.saturating_sub(seen.submit_ns);
+        taken.host_waits = counts.host_waits.saturating_sub(seen.host_waits);
+        taken.host_wait_ns = counts.host_wait_ns.saturating_sub(seen.host_wait_ns);
         profile.seen = counts;
         profile.first_of_take = true;
         Ok(Some(taken))

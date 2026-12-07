@@ -459,8 +459,8 @@ impl Qwen4Exp {
         let PlanBox { plan, map, reader, ram_start } =
             build.plan.take().ok_or_else(|| invalid("no plan was made"))?;
         let slots: Vec<CudaSlots> = build.slots.iter_mut().filter_map(Option::take).collect();
-        for d in 0..n {
-            build.slot_bytes[d] = plan.vram_bytes(d);
+        for (d, bytes) in build.slot_bytes.iter_mut().enumerate().take(n) {
+            *bytes = plan.vram_bytes(d);
         }
         let reach = plan.ram_bytes() as u64;
         let devices: Vec<ares_cuda::Device> = build.devices.iter().flatten().cloned().collect();
@@ -485,8 +485,8 @@ impl Qwen4Exp {
         self.lend(build, &store)?;
         // The slots that the steps on lent VRAM take stay when the tier gives
         // VRAM back to the device.
-        for d in 0..n {
-            store.keep_for_loans(d, &build.kept[d]);
+        for (d, kept) in build.kept.iter().enumerate().take(n) {
+            store.keep_for_loans(d, kept);
         }
         for d in 0..n {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
@@ -569,8 +569,8 @@ impl Qwen4Exp {
     fn lend(&self, build: &mut Build, store: &ExpertStore<CudaSlots>) -> Result<(), ModelError> {
         let (c, o, n) = (&self.config, &self.opts.part, self.placement.n_devices());
         let own = o.own_rows();
-        for d in 0..n {
-            build.lendable[d] = store.lendable_pieces(d);
+        for (d, lendable) in build.lendable.iter_mut().enumerate().take(n) {
+            *lendable = store.lendable_pieces(d);
         }
         let lent_of = |build: &Build, d: usize, rows: u32| {
             let PartPlan { role, first, shares, head } = self.placement.part(c, d);

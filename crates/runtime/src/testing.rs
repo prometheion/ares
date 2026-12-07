@@ -1441,7 +1441,12 @@ mod tests {
             writer.copies(states, pages).unwrap();
             let used = writer.finish().unwrap();
             self.host
-                .dispatch(&StepMeta { step: self.step, record_bytes: used, after_idle: false })
+                .dispatch(&StepMeta {
+                    step: self.step,
+                    record_bytes: used,
+                    after_idle: false,
+                    conductor_ns: 0,
+                })
                 .unwrap();
             let mut out = StepOutput::default();
             self.host.collect(Duration::ZERO, &mut out).unwrap();
