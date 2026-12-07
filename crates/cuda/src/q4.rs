@@ -1445,7 +1445,8 @@ impl Room {
 impl Q4Kernels {
     /// Whether [`Q4Kernels::read_down`] and [`Q4Kernels::read_up`] can run a
     /// mixer of these sizes and types; otherwise a read takes the separate
-    /// kernels.
+    /// kernels: up to eight streams of a multiple of 32 values, at most 4096, and a rank of
+    /// at most 1024 that is a multiple of 4.
     /// Every weight type is read: `down` and `inject` in rows of `hc * n` values, `up`
     /// in rows of `rank`, as the file stores them.
     pub fn reads_fused(hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
@@ -1477,8 +1478,12 @@ impl Q4Kernels {
     ///   `rms(r[row][c])` times `weights[c]`, and per stream the partial sums
     ///   of `down @ xn` and of
     ///   `inject @ xn` into `partials` ([`Q4Kernels::read_partials`] f32),
-    ///   which [`Q4Kernels::read_up`] adds up. Without `norm` the launch is
-    ///   the write alone.
+    ///   which [`Q4Kernels::read_up`] adds up, for at most eight rows. Without `norm`
+    ///   the launch is the write alone, of any number of rows.
+    ///
+    /// The blocks copy their parts of `down` and `inject` into shared memory and multiply
+    /// all rows with them (`kernels/q4_fused.cuh`); how the launch is cut is found once
+    /// per kernel and block size from the driver's occupancy on this device.
     ///
     /// # Safety
     ///
@@ -1786,5 +1791,72 @@ impl Q4Kernels {
             .u32(cap);
         // SAFETY: the argument list matches ares_q4_route_recv.
         unsafe { self.route_recv.launch(stream, [1, 1, 1], [32, 1, 1], 0, args) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stage_row_holds_its_run_of_blocks_wherever_it_begins() {
+        // Q8_0: 2048 values are 64 blocks of 34 bytes, one more where a stream begins inside
+        // a block, rounded up to 16 bytes, and 16 for where the run begins in its first 16.
+        assert_eq!(
+            stage_pitch(GgmlType::Q8_0, 2048),
+            (65 * 34usize).next_multiple_of(16) as u32 + 16
+        );
+        assert_eq!(stage_pitch(GgmlType::BF16, 2560), 2561 * 2 / 16 * 16 + 16 + 16);
+        assert_eq!(block_code(GgmlType::Q8_0), 32 | (34 << 8));
+        // 256 values are written as 0 in the byte, which the kernels read as 256.
+        assert_eq!(block_code(GgmlType::Q6_K), 210 << 8);
+        assert_eq!(block_code(GgmlType::F32), 1 | (4 << 8));
+        for ty in ALL_TYPES.into_iter().filter(|t| t.is_weight()) {
+            assert!(block_of(ty).1 < 256, "{ty}: a block's bytes fit a byte");
+        }
+    }
+
+    #[test]
+    fn the_first_launch_is_cut_into_the_blocks_the_device_keeps_and_its_tiles_fit_shared_memory() {
+        // The 35B's mixers on 46 multiprocessors, three blocks on each, 32 KiB each.
+        let plan =
+            DownPlan::new(138, 32 << 10, (4, 2048, 256), GgmlType::Q8_0, Some(GgmlType::Q8_0));
+        assert_eq!(plan.tiles, 32);
+        assert_eq!(plan.tile_rows, 8);
+        assert_eq!(4 * (plan.tiles + 1), 132, "the blocks, with inject's tile per stream");
+        // A tile's eight rows fit at once: one stage of eight.
+        assert_eq!((plan.stage_rows, plan.ring), (8, 1));
+        assert!(plan.shared() <= 32 << 10);
+        // Flash-Next's BF16 mixers with room for three rows of a tile of 30: one stage of three.
+        let plan =
+            DownPlan::new(46, 16 << 10, (4, 2560, 320), GgmlType::BF16, Some(GgmlType::BF16));
+        assert_eq!((plan.tiles, plan.tile_rows), (11, 30));
+        assert_eq!((plan.stage_rows, plan.ring), (3, 1));
+        assert!(plan.shared() <= 16 << 10);
+        // With room for 17 rows, two stages of eight.
+        let plan =
+            DownPlan::new(46, 88 << 10, (4, 2560, 320), GgmlType::BF16, Some(GgmlType::BF16));
+        assert_eq!((plan.stage_rows, plan.ring), (8, 2));
+        // Every row of `down` is in a tile, and the kernel's fields hold the plan.
+        for (blocks, rank) in [(1, 1024), (500, 1024), (92, 260), (7, 4)] {
+            let plan = DownPlan::new(blocks, 48 << 10, (4, 2048, rank), GgmlType::Q4_K, None);
+            assert!(plan.tiles * plan.tile_rows >= rank && plan.tiles <= 255, "{blocks} {rank}");
+            assert!(plan.stage_rows <= READ_STAGE_ROWS && plan.ring <= READ_MAX_RING);
+            assert_eq!(plan.code() & 0xffff, plan.tile_rows);
+        }
+    }
+
+    #[test]
+    fn the_second_launch_stages_whole_rows_of_one_stream() {
+        // Q8_0 rows of 256 values: 32 rows of a stream in a unit, all four streams at once.
+        let (rows, ring, bytes) = up_plan(GgmlType::Q8_0, (4, 256), 1, 48 << 10);
+        assert_eq!((rows, ring), (32, 4));
+        assert_eq!(bytes, (32 * 272u32).next_multiple_of(16) + 16);
+        // BF16 rows of 320 values are 640 bytes: 16 rows a unit, as many units as fit.
+        let (rows, ring, bytes) = up_plan(GgmlType::BF16, (4, 320), 8, 40 << 10);
+        assert_eq!(rows, 16);
+        assert!(up_fixed_bytes(4, 320, 8) + ring * bytes <= 40 << 10 || ring == 1);
+        // F32 rows of 1024 values: a unit of two rows, one on its way when nothing more fits.
+        assert_eq!(up_plan(GgmlType::F32, (8, 1024), 8, 0), (2, 1, 2 * 4096 + 16));
     }
 }

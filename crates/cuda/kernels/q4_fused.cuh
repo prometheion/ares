@@ -11,16 +11,24 @@
 //                       and its quantization
 //
 // The three matrices of a mixer multiply unquantized values. They may be of
-// any weight type: each thread decodes the values it multiplies (weight_value.cuh)
-// and the sums are those of the same matrix in F32. The two launches come in one
-// kernel per reader of `down` and `up`: `ares_q4_read_down` and `ares_q4_read_up`
-// for the float types, `_<type>` for the common quantized types (q4_reads.cu) and
-// `_any` for every type by its id at run time. `inject` (a few rows, F32 in the
-// files) is a float type for all of them but `_any`, which takes it in any type:
-// a quantized `inject` takes the `_any` read whatever `down` is. (A call to the
-// run-time decoder inside the unrolled read keeps many values live across it:
-// the first launch took 110 registers instead of 72 with it, too many for 640
-// threads; the `_any` launch is bounded to 1024 threads and spills.)
+// any weight type: each thread decodes the values it multiplies (weight_value.cuh,
+// four at a time for the inlined types below) and the sums are those of the same
+// matrix in F32. The launches come in one kernel per reader of `down` and `up`:
+// `ares_q4_read_down` and `ares_q4_read_up` for the float types, `_<type>` for the
+// common quantized types (q4_reads.cu) and `_any` for every type by its id at run
+// time; `inject` is read by the reader of `down` when its type is the same, else by
+// its id. Each comes for one row and for up to eight (`ares_q4_read_rows_*`).
+//
+// **Bandwidth.** A read is short (a 35B mixer is 4.5 MB in Q8_0), so it is bound by
+// how many bytes are in flight and by the instructions per value, not by the bus
+// alone. Each block copies its part of a matrix into shared memory with 16-byte
+// cp.async copies, as many as its share of the multiprocessor holds, all started
+// before it waits for any; the copies are 16-byte pieces of the matrix's own bytes,
+// so every type is read at the full width whatever the alignment of its blocks
+// (Q8_0's 34). The values are decoded from shared memory and multiplied with every
+// row of the step, so the weights are read once for all rows. The first launch has
+// as many blocks as the device keeps at once (the driver's occupancy, so no shape is
+// fixed to a card).
 //
 // **Two devices.** One device, the mixer, holds the residual streams and runs
 // every read. The other, the worker, gets the mixed input of each half block
