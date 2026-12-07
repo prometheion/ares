@@ -1,0 +1,40 @@
+#version 450
+// Two pointwise kernels of qwen4exp, CUDA's `ares_q4_squash` and `ares_q4_gate_scale`
+// (kernels/q4_mixer.cuh), one invocation per value:
+//   mode 0, squash:      lo[i] = silu(down[i] / hc)          (the low-rank activation of a read)
+//   mode 1, gate_scale:  out[i] = y[i] * sigmoid(s[i / n])   (the shared expert's scalar gate)
+// In place is allowed for both.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t s;
+    uint64_t y;
+    uint mode;
+    uint n_values;
+    uint n;
+    float hc;
+} pc;
+
+float sigmoid(float x) {
+    precise float d = 1.0 + exp(-x);
+    return 1.0 / d;
+}
+
+void main() {
+    const uint64_t i = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (i >= pc.n_values) {
+        return;
+    }
+    const float x = FloatRef(pc.x + 4 * i).v[0];
+    float y;
+    if (pc.mode == 0) {
+        const float v = x / pc.hc;
+        y = v * sigmoid(v);
+    } else {
+        y = x * sigmoid(FloatRef(pc.s + 4 * (i / pc.n)).v[0]);
+    }
+    FloatRef(pc.y + 4 * i).v[0] = y;
+}

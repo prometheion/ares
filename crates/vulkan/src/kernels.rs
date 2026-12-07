@@ -481,6 +481,36 @@ impl Kernels {
         }
     }
 
+    /// `y[b] = W x[b]` as [`Kernels::matvec`], with the activations as they are: the f32 section
+    /// of the prepared rows at `q` (the layout of [`Kernels::quantize_activations`]; its int8
+    /// codes are not read). The float types take their kernel of [`Kernels::matvec`], which reads
+    /// the same section; every quantized type takes a kernel that decodes each weight as ggml
+    /// does (`shaders/weight_value.glsl`) and sums in f32 in the order of the float kernel, so
+    /// its product is that of its decoded copy in F32. `ares_cuda::Kernels::matvec_exact`, for
+    /// the matrices the engine multiplies exactly whatever their type: the stream mixers and the
+    /// n-gram block of qwen4exp.
+    ///
+    /// # Safety
+    ///
+    /// As [`Kernels::matvec`], except that only the f32 section of `q` is read and that `w` need
+    /// only be 2-byte aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_exact(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        let limit = self.grid_limit();
+        // SAFETY: the caller's guarantee is the one of the function it forwards to.
+        unsafe { self.quantized()?.matvec_exact(stream, ty, w, q, y, n_in, n_out, n_batch, limit) }
+    }
+
     /// `y[b] = W x[b]` for a matrix `w` of type `ty` with `n_out` rows and `n_in`
     /// columns and `n_batch` (1 to [`MAX_BATCH`]) rows of activations that
     /// [`Kernels::quantize_activations`] has quantized into `q`. The weights are

@@ -1,0 +1,71 @@
+#version 450
+// The gated mean of a read of the stream mixer, written as quantized activations for the
+// products that follow, CUDA's `ares_q4_mix_quant` (kernels/q4_mixer.cuh):
+//   m[row][i] = (1/hc) * sum_c xn[row][c][i] * sigmoid(gate[row][c][i])
+// in the layout of quantize_act.comp over rows * n values (int8 codes, a (scale, scale * sum of
+// codes) pair per 32 values, the f32 values) and with its arithmetic, so that the codes are the
+// CPU's for the same values. One invocation per 4 values of m; a group of 32 values is 8
+// invocations, a cluster of the subgroup. n is a multiple of 32.
+#include "mmvq_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t xn;
+    uint64_t gate;
+    uint64_t act;
+    uint rows;
+    uint hc;
+    uint n;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WordOut { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer CopyOut { vec4 v[]; };
+
+float sigmoid(float x) {
+    precise float d = 1.0 + exp(-x);
+    return 1.0 / d;
+}
+
+void main() {
+    const uint64_t chunk = ares_group() * 256 + gl_LocalInvocationID.x;
+    const uint per_row = pc.n >> 2;
+    const uint64_t n_values = uint64_t(pc.rows) * pc.n;
+    const bool live = chunk < uint64_t(pc.rows) * per_row;
+    precise vec4 m = vec4(0.0);
+    if (live) {
+        const uint64_t row = chunk / per_row;
+        const uint k = uint(chunk % per_row);
+        for (uint c = 0; c < pc.hc; c++) {
+            const uint64_t at = 16 * ((row * pc.hc + c) * per_row + k);
+            const vec4 x = ldf4(pc.xn + at);
+            const vec4 g = ldf4(pc.gate + at);
+            m += x * vec4(sigmoid(g.x), sigmoid(g.y), sigmoid(g.z), sigmoid(g.w));
+        }
+        const float count = float(pc.hc);
+        m = vec4(div_rn(m.x, count), div_rn(m.y, count), div_rn(m.z, count), div_rn(m.w, count));
+    }
+    float amax = max(max(abs(m.x), abs(m.y)), max(abs(m.z), abs(m.w)));
+    amax = subgroupClusteredMax(amax, 8);
+    const float d = div_rn(amax, 127.0);
+    vec4 code = vec4(0.0);
+    if (amax != 0.0) {
+        code = vec4(round_away(div_rn(m.x, d)), round_away(div_rn(m.y, d)), round_away(div_rn(m.z, d)),
+                    round_away(div_rn(m.w, d)));
+    }
+    // The codes are integers of at most 127 in magnitude: this sum is exact in any order.
+    const float sum_codes = subgroupClusteredAdd((code.x + code.y) + (code.z + code.w), 8);
+    if (live) {
+        const ivec4 q = ivec4(code);
+        WordOut(pc.act).v[uint(chunk)] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) |
+                                          ((uint(q.z) & 0xFFu) << 16) | (uint(q.w) << 24);
+        const uint64_t ds = act_ds_offset(n_values);
+        if ((gl_SubgroupInvocationID & 7u) == 0u) {
+            precise float s = d * sum_codes;
+            PairOut(pc.act + ds).v[uint(chunk >> 3)] = vec2(d, s);
+        }
+        const uint64_t values = (ds + (n_values / 32) * 8 + 15) & ~uint64_t(15);
+        CopyOut(pc.act + values).v[uint(chunk)] = m;
+    }
+}

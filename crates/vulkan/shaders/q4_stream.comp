@@ -1,0 +1,83 @@
+#version 450
+// The stream mixer of qwen4exp ("hyper-connection", section 3.3 of
+// docs/dev/studies/qwen4exp-architecture.md): the write of a block's output and the norm of the
+// next read, either or both, as CUDA's `ares_q4_stream` (kernels/q4_mixer.cuh).
+//
+//   block_out != 0:  r[row][c][i] += block_out[row][i] * 2 * sigmoid(inj[row][c] / hc)
+//   norm != 0:       xn[row][c][i] = r[row][c][i] / sqrt(mean_i(r[row][c]^2) + eps) * norm[c][i]
+//
+// One workgroup of 256 invocations per (row, stream); the sum of squares is a tree in shared
+// memory, so it needs no subgroup operation. n is a multiple of 4 and every buffer 16-byte
+// aligned.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t r;
+    uint64_t block_out;
+    uint64_t inj;
+    uint64_t norm;
+    uint64_t xn;
+    uint rows;
+    uint hc;
+    uint n;
+    float eps;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4 { vec4 v[]; };
+
+shared float partial[256];
+
+float sigmoid(float x) {
+    precise float d = 1.0 + exp(-x);
+    return 1.0 / d;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint64_t group = ares_group();
+    const uint row = uint(group / pc.hc);
+    const uint c = uint(group % pc.hc);
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint64_t at = 4 * (uint64_t(row) * pc.hc + c) * pc.n;
+    const uint chunks = pc.n >> 2;
+    const bool write = pc.block_out != 0;
+    float factor = 0.0;
+    if (write) {
+        factor = 2.0 * sigmoid(FloatRef(pc.inj).v[row * pc.hc + c] / float(pc.hc));
+    }
+    precise float ssq = 0.0;
+    for (uint k = t; k < chunks; k += 256) {
+        precise vec4 v = Vec4(pc.r + at).v[k];
+        if (write) {
+            const vec4 o = Vec4(pc.block_out + 4 * uint64_t(row) * pc.n).v[k];
+            v = v + o * factor;
+            Vec4(pc.r + at).v[k] = v;
+        }
+        ssq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    }
+    if (pc.norm == 0) {
+        return;
+    }
+    partial[t] = ssq;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            precise float sum = partial[t] + partial[t + s];
+            partial[t] = sum;
+        }
+        barrier();
+    }
+    precise float mean = partial[0] / float(pc.n) + pc.eps;
+    const float scale = inversesqrt(mean);
+    for (uint k = t; k < chunks; k += 256) {
+        // The invocation wrote this chunk itself a few instructions ago.
+        const vec4 v = Vec4(pc.r + at).v[k];
+        const vec4 w = Vec4(pc.norm + 4 * uint64_t(c) * pc.n).v[k];
+        precise vec4 y = v * scale * w;
+        Vec4(pc.xn + at).v[k] = y;
+    }
+}
