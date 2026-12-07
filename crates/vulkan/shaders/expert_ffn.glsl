@@ -1,0 +1,335 @@
+// The routed experts of a layer for the rows of a decode step, the counterpart of CUDA's
+// `kernels/expert_ffn.cuh` (read its comment for the design) with the same record, slots,
+// host share and arithmetic:
+//
+//   f(e)   = down_e @ (silu(gate_e @ m) * (up_e @ m))
+//   out[b] += sum over the experts e of row b of wt[b][e] * f(e)
+//
+// in two launches that read each picked expert's weights once, however many rows picked it,
+// with the integer dot products of the decode kernels (`mmvq.glsl`) and the decoders of the
+// weight types (`load_w`, `load_a`, `dot_acc` of a `mmvq_<type>.glsl`, or of
+// `expert_float.glsl` for F32, F16 and BF16).
+//
+// A file that includes this one defines the type first, and one of
+//   EXPERT_GATE_UP   ares_expert_gate_up: a workgroup of 8 warps per picked expert and 32 values
+//                    of its inner width; warp w computes values 4 w .. 4 w + 3 of the tile for
+//                    every row that picked the expert, then quantizes row w's 32 values for the
+//                    down product (int8 with a scale per 32, `quantize_act.comp`'s arithmetic)
+//   EXPERT_DOWN      ares_expert_down: 4 warps of ARES_MMVQ_ROWS output rows; each warp walks
+//                    the picked experts in ascending order and adds their weighted products to
+//                    the rows' outputs, so a row's experts are added in the same order whatever
+//                    else the step computes
+// and build.rs passes ARES_MMVQ_WARPS (8 and 4), ARES_MMVQ_ROWS and ARES_NB (the most rows of a
+// step the kernel takes: 1, 2, 4 or 8; the loops over the rows are unrolled to it).
+//
+// An expert that was picked and has no slot is waited for in the gate and up kernel by its
+// workgroups only, polling the table entry (and the host share's claim of its group) with
+// atomic loads, at most `polls` times; it ends with the slot, or with the host's claim (the
+// host computes the expert and the down kernel adds its sums, waiting for them as for a slot),
+// or with NaN in the rows that wanted it. What that wait can see on Vulkan is in
+// `docs/dev/architecture/vulkan.md`, "The mixture models' kernels".
+
+#extension GL_KHR_memory_scope_semantics : require
+
+#define EXPERT_ON_HOST (-2)
+#define EXPERT_HOST_SUM_OFFSET 528
+
+layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer PollRef { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer ByteOut { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
+
+const uint NB = ARES_NB;
+const uint WARPS = ARES_MMVQ_WARPS;
+
+#ifdef EXPERT_GATE_UP
+const uint NR = 2;
+layout(push_constant, std430) uniform Push {
+    uint64_t pool;
+    uint64_t stride;
+    uint64_t slot_of;
+    uint64_t record;
+    uint64_t aq;
+    uint64_t hq;
+    uint64_t hds;
+    uint64_t host;
+    uint64_t tables;
+    uint up_offset;
+    uint n_in;
+    uint n_ff;
+    uint n_rows;
+    uint k;
+    uint polls;
+} pc;
+#else
+const uint NR = ARES_MMVQ_ROWS;
+layout(push_constant, std430) uniform Push {
+    uint64_t pool;
+    uint64_t stride;
+    uint64_t slot_of;
+    uint64_t record;
+    uint64_t hq;
+    uint64_t hds;
+    uint64_t out_rows;
+    uint64_t host;
+    uint64_t tables;
+    uint down_offset;
+    uint n_ff;
+    uint n_out;
+    uint n_rows;
+    uint k;
+    uint polls;
+} pc;
+#endif
+
+uint poll(uint64_t address) {
+    // The scope of the queue family: the device scope would need vulkanMemoryModelDeviceScope,
+    // which the engine does not ask for, and the family holds the one queue the work runs on.
+    return atomicLoad(PollRef(address).v[0], gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                      gl_SemanticsAcquire);
+}
+
+uint record_word(uint at) {
+    return ld4(pc.record + 4 * uint64_t(at));
+}
+
+// Where group `g` of the record starts, in words.
+uint group_at(uint g) {
+    return (16 + 8 * pc.n_rows * pc.k + 48 * g) / 4;
+}
+
+// The index, among the pairs of a group, of row `b` (which must be in `rows`).
+uint pair_of_row(uint rows, uint b) {
+    return bitCount(rows & ((1u << b) - 1u));
+}
+
+// The dot products of the NR weight rows at `wrow` with the activation rows in `mask`, added to
+// `acc`: the inner loop of mmvq.glsl, with the activation row of batch entry b at index
+// `arow[b]` of the values at `q0` and the pairs at `ds0`.
+void dots(uint64_t wrow[NR], uint64_t q0, uint64_t ds0, uint arow[ARES_MAX_BATCH], uint mask,
+          uint n_in, uint lane, inout float acc[NR][ARES_MAX_BATCH]) {
+    const uint blocks_per_row = n_in / BLOCK_VALUES;
+    const uint groups_per_row = n_in >> 5;
+    const uint slot = lane % LANES;
+    const uint kb_step = 32 / LANES;
+    for (uint kb = lane / LANES; kb < blocks_per_row; kb += kb_step) {
+        W wr[NR];
+        [[unroll]] for (uint r = 0; r < NR; r++) {
+            wr[r] = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
+        }
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            if (((mask >> b) & 1u) != 0u) {
+                const A a = load_a(
+                    q0 + uint64_t(arow[b]) * n_in + uint64_t(kb) * BLOCK_VALUES,
+                    ds0 + 8 * (uint64_t(arow[b]) * groups_per_row + uint64_t(kb) * (BLOCK_VALUES / 32)),
+                    slot);
+                [[unroll]] for (uint r = 0; r < NR; r++) {
+                    dot_acc(acc[r][b], wr[r], a);
+                }
+            }
+        }
+    }
+}
+
+#ifdef EXPERT_GATE_UP
+
+shared float hidden[ARES_MAX_BATCH][32];
+shared int slot_found;
+
+float expert_silu(float x) {
+    precise float denominator = 1.0 + exp(-x);
+    precise float y = x / denominator;
+    return y;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint g = gl_WorkGroupID.y;
+    // Workgroups of groups past the record's count return at once, so a launch may be sized for
+    // the most groups a step can have.
+    if (g >= record_word(1)) {
+        return;
+    }
+    const uint at = group_at(g);
+    const uint expert = record_word(at);
+    const uint mask = record_word(at + 2);
+    const uint first_pair = record_word(at + 3);
+
+    if (t == 0) {
+        // The expert's slot, waited for while the expert is on its way, until it has one or the
+        // host says that it computes the expert.
+        int slot = int(poll(pc.slot_of + 4 * uint64_t(expert)));
+        if (slot < 0) {
+            const uint mine = record_word(0) + 1u;
+            uint polls = 0;
+            while (slot < 0 && polls < pc.polls) {
+                polls++;
+                if (pc.host != 0 && poll(pc.host + 4 * uint64_t(g)) == mine) {
+                    slot = EXPERT_ON_HOST;
+                    break;
+                }
+                slot = int(poll(pc.slot_of + 4 * uint64_t(expert)));
+            }
+        }
+        slot_found = slot;
+    }
+    mmvq_init(t, pc.tables);
+    barrier();
+    const int slot = slot_found;
+    if (slot == EXPERT_ON_HOST) {
+        // The host computes this expert: nothing of it is needed here.
+        return;
+    }
+
+    const uint lane = gl_SubgroupInvocationID & 31u;
+    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    mmvq_lane = lane;
+    const uint tile = gl_WorkGroupID.x;
+
+    if (slot >= 0) {
+        const uint64_t gate = pc.pool + uint64_t(slot) * pc.stride;
+        const uint64_t up = gate + pc.up_offset;
+        const uint64_t row_bytes = uint64_t(pc.n_in / BLOCK_VALUES) * BLOCK_BYTES;
+        const uint64_t ds0 = pc.aq + act_ds_offset(uint64_t(pc.n_rows) * pc.n_in);
+        uint arow[ARES_MAX_BATCH];
+        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+            arow[b] = b;
+        }
+        for (uint v = 0; v < 32 / WARPS; v++) {
+            const uint in_tile = warp * (32 / WARPS) + v;
+            const uint j = min(tile * 32 + in_tile, pc.n_ff - 1);
+            uint64_t wrow[NR];
+            wrow[0] = gate + uint64_t(j) * row_bytes;
+            wrow[1] = up + uint64_t(j) * row_bytes;
+            float acc[NR][ARES_MAX_BATCH];
+            [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+                acc[0][b] = 0.0;
+                acc[1][b] = 0.0;
+            }
+            dots(wrow, pc.aq, ds0, arow, mask, pc.n_in, lane, acc);
+            [[unroll]] for (uint b = 0; b < NB; b++) {
+                if (((mask >> b) & 1u) != 0u) {
+                    const float gv = subgroupClusteredAdd(acc[0][b], 32);
+                    const float uv = subgroupClusteredAdd(acc[1][b], 32);
+                    if (lane == 0) {
+                        precise float h = expert_silu(gv) * uv;
+                        hidden[b][in_tile] = h;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Warp b quantizes the tile's 32 values of row b, as quantize_act.comp quantizes a group.
+    const uint row = warp;
+    const bool live = row < NB && ((mask >> row) & 1u) != 0u;
+    // An expert that never arrived poisons the rows that wanted it.
+    const float v = !live ? 0.0 : (slot >= 0 ? hidden[row][lane] : uintBitsToFloat(0x7fc00000u));
+    const float amax = subgroupClusteredMax(abs(v), 32);
+    const float d = div_rn(amax, 127.0);
+    const float code = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v, d)) : 0.0;
+    // The codes are integers of at most 127 in magnitude: this sum is exact in any order.
+    const float sum_codes = subgroupClusteredAdd(code, 32);
+    if (live) {
+        const uint pair = first_pair + pair_of_row(mask, row);
+        ByteOut(pc.hq + uint64_t(pair) * pc.n_ff + tile * 32 + lane).v[0] = uint8_t(int(code));
+        if (lane == 0) {
+            precise float s = d * sum_codes;
+            PairOut(pc.hds + 8 * (uint64_t(pair) * (pc.n_ff >> 5) + tile)).v[0] = vec2(d, s);
+        }
+    }
+}
+
+#else
+
+void main() {
+    const uint64_t group = ares_group();
+    mmvq_init(gl_LocalInvocationID.x, pc.tables);
+    const uint lane = gl_SubgroupInvocationID & 31u;
+    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    mmvq_lane = lane;
+    const uint row0 = (uint(group) * WARPS + warp) * NR;
+    const uint64_t row_bytes = uint64_t(pc.n_ff / BLOCK_VALUES) * BLOCK_BYTES;
+    const uint n_groups = record_word(1);
+    const uint mine = record_word(0) + 1u;
+    const float nan = uintBitsToFloat(0x7fc00000u);
+
+    float acc[NR][ARES_MAX_BATCH];
+    [[unroll]] for (uint r = 0; r < NR; r++) {
+        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+            acc[r][b] = 0.0;
+        }
+    }
+    // Whether the host computes any of the groups: only a group without a slot can say so, so a
+    // record whose experts are all there reads nothing of the host share.
+    bool on_host = false;
+    for (uint g = 0; g < n_groups; g++) {
+        const uint at = group_at(g);
+        const uint expert = record_word(at);
+        const uint mask = record_word(at + 2);
+        const uint first_pair = record_word(at + 3);
+        const int slot = int(poll(pc.slot_of + 4 * uint64_t(expert)));
+        if (slot < 0 && pc.host != 0 && poll(pc.host + 4 * uint64_t(g)) == mine) {
+            on_host = true;
+            continue;
+        }
+        float part[NR][ARES_MAX_BATCH];
+        [[unroll]] for (uint r = 0; r < NR; r++) {
+            [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+                // No slot even now: the gate and up kernel gave up waiting.
+                part[r][b] = slot >= 0 ? 0.0 : nan;
+            }
+        }
+        if (slot >= 0) {
+            const uint64_t down = pc.pool + uint64_t(slot) * pc.stride + pc.down_offset;
+            uint64_t wrow[NR];
+            [[unroll]] for (uint r = 0; r < NR; r++) {
+                wrow[r] = down + uint64_t(min(row0 + r, pc.n_out - 1)) * row_bytes;
+            }
+            uint arow[ARES_MAX_BATCH];
+            [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+                arow[b] = first_pair + pair_of_row(mask, b);
+            }
+            dots(wrow, pc.hq, pc.hds, arow, mask, pc.n_ff, lane, part);
+        }
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            if (((mask >> b) & 1u) != 0u) {
+                const float weight = uintBitsToFloat(record_word(at + 4 + b));
+                [[unroll]] for (uint r = 0; r < NR; r++) {
+                    precise float sum = acc[r][b] + weight * part[r][b];
+                    acc[r][b] = sum;
+                }
+            }
+        }
+    }
+
+    // The host's sums, waited for like a slot, by the lane of the warp that writes the outputs.
+    // Sums that never arrive poison the rows.
+    bool host_lost = false;
+    if (on_host && lane == 0) {
+        uint polls = 0;
+        while (poll(pc.host + 4 * 128) != mine && polls < pc.polls) {
+            polls++;
+        }
+        host_lost = poll(pc.host + 4 * 128) != mine;
+    }
+    [[unroll]] for (uint r = 0; r < NR; r++) {
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            if (b < pc.n_rows) {
+                precise float total = subgroupClusteredAdd(acc[r][b], 32);
+                if (lane == 0 && row0 + r < pc.n_out) {
+                    const uint64_t at = 4 * (uint64_t(b) * pc.n_out + row0 + r);
+                    if (on_host) {
+                        total += host_lost ? nan
+                                           : ldf1(pc.host + EXPERT_HOST_SUM_OFFSET + at);
+                    }
+                    FloatRef(pc.out_rows + at).v[0] += total;
+                }
+            }
+        }
+    }
+}
+
+#endif
