@@ -1,0 +1,277 @@
+#version 450
+// The indexer of qwen4exp's sparse attention (section 3.6 of
+// docs/dev/studies/qwen4exp-architecture.md), CUDA's `ares_q4_indexer_window`,
+// `ares_q4_indexer_commit` and `ares_q4_block_scores` (kernels/q4_indexer.cuh, which says where
+// the pooled keys, the carried state and the rows lie). The configuration word: bits 0-15 ID,
+// 16-23 IH (query heads), 24-31 B (cells per block), 32-47 rot (rotated values of a head),
+// 48-51 the format of the key pool (0 f32, 1 f16).
+//
+//   mode 0, window: a workgroup per item. Items [0, n_rows * IH) are query heads,
+//     u[row][e] = rope(rms(iq[row][e]) * q_norm, row); then n_segs * max_new_blocks items, block b
+//     of the blocks segment s completes, whose pooled key
+//     P[j] = rope(rms(mean of the raw keys of its cells) * k_norm, its first cell)
+//     goes into the key pool (not for a replay, whose blocks are cached). The carried state is
+//     read, not written.
+//   mode 1, commit: a workgroup per segment; the carried raw keys of the unfinished block after
+//     the accepted rows (`which` as in layer_conv_commit.comp), and its rotation where the block
+//     begins inside the window.
+//   mode 2, scores: score[row][j] = sum_e max(0, u[row][e] . P[j]) for the blocks j < (pos + 1) / B
+//     of the rows row0 .. row0 + grid.y - 1 that see more than `dense_limit` cells; an invocation
+//     per block, the dot products in the order of the values (a first version: CUDA spreads a
+//     block over a warp).
+//
+// The sums of squares are trees in shared memory over the 64 invocations of a workgroup, so no
+// subgroup operation is needed.
+#include "layer_common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t step;
+    uint64_t attn_rows;
+    uint64_t iq;      // window: the queries; scores: u
+    uint64_t raw;     // window, commit: the raw keys
+    uint64_t q_norm;  // window; scores: the scores
+    uint64_t k_norm;
+    uint64_t rope;
+    uint64_t u_out;
+    uint64_t carry;
+    uint64_t carry_stride;
+    uint64_t key_table;
+    uint64_t key_pool;
+    uint64_t cfg;
+    uint mode;
+    float eps;
+    uint max_new_blocks;  // scores: the row of the launch's first row
+    uint which;           // scores: the stride of a row's scores
+    uint dense_limit;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer Half { uint16_t v[]; };
+
+const uint ENTRY_CELLS = 128;
+const uint MAX_ID = 256;
+const uint SEG_REPLAY = 4u;
+const uint THREADS = 64;
+
+uint g_id, g_ih, g_block, g_rot, g_fmt, g_bpe;
+uint64_t g_key_bytes, g_slot_bytes;
+
+void geometry() {
+    g_id = uint(pc.cfg & 0xffffu);
+    g_ih = uint((pc.cfg >> 16) & 0xffu);
+    g_block = uint((pc.cfg >> 24) & 0xffu);
+    g_rot = uint((pc.cfg >> 32) & 0xffffu);
+    g_fmt = uint((pc.cfg >> 48) & 0xfu);
+    g_bpe = ENTRY_CELLS / g_block;
+    g_key_bytes = uint64_t(g_id) * (g_fmt == 1u ? 2 : 4);
+    g_slot_bytes = g_key_bytes * g_bpe;
+}
+
+// The pooled key of block j of the sequence whose table starts at `table`.
+uint64_t key_at(uint table, uint j) {
+    const uint slot = ldu(pc.key_table + 4 * uint64_t(table + j / g_bpe));
+    return pc.key_pool + uint64_t(slot) * g_slot_bytes + uint64_t(j % g_bpe) * g_key_bytes;
+}
+
+uint row_table(uint row) { return ldu(pc.attn_rows + 16 * uint64_t(row)); }
+uint row_pos(uint row) { return ldu(pc.attn_rows + 16 * uint64_t(row) + 4); }
+
+shared float x[MAX_ID];
+shared float red[THREADS];
+
+// The RMS scale of x[0..ID): 1 / sqrt(mean(x^2) + eps), the sum a tree over the workgroup.
+float rms_scale() {
+    const uint t = gl_LocalInvocationID.x;
+    precise float ssq = 0.0;
+    for (uint i = t; i < g_id; i += THREADS) {
+        ssq += x[i] * x[i];
+    }
+    red[t] = ssq;
+    barrier();
+    for (uint s = THREADS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            precise float sum = red[t] + red[t + s];
+            red[t] = sum;
+        }
+        barrier();
+    }
+    precise float mean = red[0] / float(g_id) + pc.eps;
+    return inversesqrt(mean);
+}
+
+// Element i of the rotation of x, with the (cos, sin) pairs at `tab`: pair p < rot / 2 is
+// (x[p], x[p + rot / 2]).
+float rotated(uint64_t tab, uint i, uint half_rot) {
+    if (i < half_rot) {
+        const vec2 cs = vec2(ldf(tab + 8 * i), ldf(tab + 8 * i + 4));
+        precise float v = x[i] * cs.x - x[i + half_rot] * cs.y;
+        return v;
+    }
+    if (i < 2 * half_rot) {
+        const vec2 cs = vec2(ldf(tab + 8 * (i - half_rot)), ldf(tab + 8 * (i - half_rot) + 4));
+        precise float v = x[i - half_rot] * cs.y + x[i] * cs.x;
+        return v;
+    }
+    return x[i];
+}
+
+void window() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint64_t item = ares_group();
+    const uint64_t n_query = uint64_t(step_n_rows(pc.step)) * g_ih;
+    const uint half_rot = g_rot >> 1;
+    if (item < n_query) {
+        const uint64_t row = item / g_ih;
+        for (uint i = t; i < g_id; i += THREADS) {
+            x[i] = ldf(pc.iq + 4 * (item * g_id + i));
+        }
+        barrier();
+        const float scale = rms_scale();
+        for (uint i = t; i < g_id; i += THREADS) {
+            precise float v = x[i] * scale * ldf(pc.q_norm + 4 * i);
+            x[i] = v;
+        }
+        barrier();
+        const uint64_t tab = pc.rope + 8 * row * half_rot;
+        float rot_out[MAX_ID / THREADS];
+        for (uint i = t, k = 0; i < g_id; i += THREADS, k++) {
+            rot_out[k] = rotated(tab, i, half_rot);
+        }
+        // `u_out` may be `iq` itself: every value is read before any is written.
+        barrier();
+        for (uint i = t, k = 0; i < g_id; i += THREADS, k++) {
+            FloatRef(pc.u_out + 4 * (item * g_id + i)).v[0] = rot_out[k];
+        }
+        return;
+    }
+    const uint64_t pool_item = item - n_query;
+    const uint s = uint(pool_item / pc.max_new_blocks);
+    const uint b = uint(pool_item % pc.max_new_blocks);
+    if (s >= ldu(pc.step + 4)) {
+        return;
+    }
+    const Seg seg = step_seg(pc.step, s);
+    // A replay's blocks are in the key pool already, which other sequences read.
+    const uint64_t seg_at = pc.step + ldu(pc.step + 16) + 32 * uint64_t(s);
+    if (seg.n_rows == 0 || (ldu(seg_at + 20) & SEG_REPLAY) != 0u) {
+        return;
+    }
+    const uint c0 = row_pos(seg.row0);
+    const uint j = c0 / g_block + b;
+    if (j >= (c0 + seg.n_rows) / g_block) {
+        return;
+    }
+    const uint first = j * g_block;
+    const uint64_t carried = pc.carry + 4 * uint64_t(seg.slot) * pc.carry_stride;
+    const uint carried_first = (c0 / g_block) * g_block;
+    for (uint i = t; i < g_id; i += THREADS) {
+        precise float sum = 0.0;
+        for (uint m = 0; m < g_block; m++) {
+            const uint cell = first + m;
+            sum += cell < c0 ? ldf(carried + 4 * (uint64_t(cell - carried_first) * g_id + i))
+                             : ldf(pc.raw + 4 * ((uint64_t(seg.row0) + (cell - c0)) * g_id + i));
+        }
+        x[i] = sum / float(g_block);
+    }
+    barrier();
+    const float scale = rms_scale();
+    for (uint i = t; i < g_id; i += THREADS) {
+        precise float v = x[i] * scale * ldf(pc.k_norm + 4 * i);
+        x[i] = v;
+    }
+    barrier();
+    const uint64_t tab = first >= c0
+        ? pc.rope + 8 * (uint64_t(seg.row0) + (first - c0)) * half_rot
+        : carried + 4 * uint64_t(g_block - 1) * g_id;
+    const uint64_t dst = key_at(row_table(seg.row0), j);
+    for (uint i = t; i < g_id; i += THREADS) {
+        const float v = rotated(tab, i, half_rot);
+        if (g_fmt == 1u) {
+            Half(dst + 2 * i).v[0] = uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+        } else {
+            FloatRef(dst + 4 * i).v[0] = v;
+        }
+    }
+}
+
+void commit() {
+    const uint t = gl_LocalInvocationID.x;
+    const Seg seg = step_seg(pc.step, gl_WorkGroupID.x);
+    const bool direct = (seg.flags & SEG_DIRECT) != 0u;
+    if ((pc.which == 0u && direct) || (pc.which == 1u && !direct)) {
+        return;
+    }
+    const uint m = direct ? seg.n_rows : min(seg.accepted, seg.n_rows);
+    if (m == 0u) {
+        return;
+    }
+    const uint c0 = row_pos(seg.row0);
+    const uint end = c0 + m;
+    const uint first = (end / g_block) * g_block;
+    const uint64_t carried = pc.carry + 4 * uint64_t(seg.slot) * pc.carry_stride;
+    for (uint cell = max(first, c0); cell < end; cell++) {
+        const uint64_t src = pc.raw + 4 * (uint64_t(seg.row0) + (cell - c0)) * g_id;
+        const uint64_t dst = carried + 4 * uint64_t(cell - first) * g_id;
+        for (uint i = t; i < g_id; i += THREADS) {
+            FloatRef(dst + 4 * i).v[0] = ldf(src + 4 * i);
+        }
+    }
+    if (first >= c0 && first < end) {
+        const uint half_rot = g_rot >> 1;
+        const uint64_t src = pc.rope + 8 * (uint64_t(seg.row0) + (first - c0)) * half_rot;
+        const uint64_t dst = carried + 4 * uint64_t(g_block - 1) * g_id;
+        for (uint p = t; p < 2 * half_rot; p += THREADS) {
+            FloatRef(dst + 4 * p).v[0] = ldf(src + 4 * p);
+        }
+    }
+}
+
+shared float uu[4 * 128];
+
+void scores() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint row = pc.max_new_blocks + gl_WorkGroupID.y;
+    const uint pos = row_pos(row);
+    const uint n = pos + 1;
+    if (n <= pc.dense_limit) {
+        return;
+    }
+    const uint nb = n / g_block;
+    const uint j = gl_WorkGroupID.x * THREADS + t;
+    if (gl_WorkGroupID.x * THREADS >= nb) {
+        return;
+    }
+    for (uint i = t; i < g_ih * g_id; i += THREADS) {
+        uu[i] = ldf(pc.iq + 4 * (uint64_t(row) * g_ih * g_id + i));
+    }
+    barrier();
+    if (j >= nb) {
+        return;
+    }
+    const uint64_t key = key_at(row_table(row), j);
+    precise float score = 0.0;
+    for (uint e = 0; e < g_ih; e++) {
+        precise float dot = 0.0;
+        for (uint i = 0; i < g_id; i++) {
+            const float p = g_fmt == 1u ? unpackHalf2x16(uint(Half(key + 2 * i).v[0])).x
+                                        : ldf(key + 4 * i);
+            dot += uu[e * g_id + i] * p;
+        }
+        score += max(dot, 0.0);
+    }
+    FloatRef(pc.q_norm + 4 * (uint64_t(gl_WorkGroupID.y) * pc.which + j)).v[0] = score;
+}
+
+void main() {
+    geometry();
+    if (pc.mode == 0) {
+        window();
+    } else if (pc.mode == 1) {
+        commit();
+    } else {
+        scores();
+    }
+}
