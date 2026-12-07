@@ -9,11 +9,13 @@
 //!
 //! ```sh
 //! cargo run --release -p ares-cuda --example mixer_read_bench -- \
-//!     [--device N] [--rows 1,2,4,8] [--shape 4x2560x320] [--pool-mib 1024] [q8_0 bf16 ...]
+//!     [--device N] [--rows 1,2,4,8] [--shape 4x2560x320] [--inject f32] [--pool-mib 1024] \
+//!     [q8_0 bf16 ...]
 //! ```
 //!
-//! `--shape` is the streams, the values of a stream and the rank (the 35B's and Flash-Next's
-//! mixers by default). Without types it times F32, F16, BF16, Q8_0 and the other quantized
+//! `--shape` is the streams, the values of a stream and the rank (Flash-Next's mixers by
+//! default; the 35B's are `4x2048x256`). `inject` is of the type of `down`, as the files have
+//! it, unless `--inject f32`. Without types it times F32, F16, BF16, Q8_0 and the other quantized
 //! types the read inlines, and Q3_K for the read that decodes by the type at run time.
 
 use ares_core::GgmlType;
@@ -35,6 +37,7 @@ fn main() -> Result<()> {
     let mut pool_mib = 1024u64;
     let mut shape = (4u32, 2560u32, 320u32);
     let mut types = Vec::new();
+    let mut f32_inject = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,6 +51,7 @@ fn main() -> Result<()> {
             "--pool-mib" => {
                 pool_mib = args.next().expect("--pool-mib").parse().expect("--pool-mib")
             }
+            "--inject" => f32_inject = args.next().expect("--inject needs a value") == "f32",
             "--shape" => {
                 let value = args.next().expect("--shape needs a value");
                 let v: Vec<u32> = value.split('x').map(|v| v.parse().expect("--shape")).collect();
@@ -67,7 +71,7 @@ fn main() -> Result<()> {
             info.ordinal, info.name, info.multiprocessors, shape.0, shape.1, shape.2
         );
         for &ty in &types {
-            bench(&device, &kernels, ty, shape, &rows, pool_mib << 20)?;
+            bench(&device, &kernels, ty, f32_inject, shape, &rows, pool_mib << 20)?;
         }
     }
     Ok(())
@@ -104,6 +108,7 @@ fn bench(
     device: &Device,
     kernels: &Q4Kernels,
     ty: GgmlType,
+    f32_inject: bool,
     (hc, n, rank): (u32, u32, u32),
     rows: &[u32],
     pool_bytes: u64,
@@ -138,7 +143,11 @@ fn bench(
     };
     let r = floats(max_rows * wide, 7)?;
     let norm = floats(wide, 8)?;
-    let inject = floats(u64::from(hc) * wide, 9)?;
+    let inject_ty = if f32_inject { GgmlType::F32 } else { ty };
+    let inject = match inject_ty {
+        GgmlType::F32 => floats(u64::from(hc) * wide, 9)?,
+        _ => buffer(device, &random_bytes(ty.bytes_for(u64::from(hc) * wide).unwrap_or(0), 9))?,
+    };
     let xn = DeviceBuffer::new(device, max_rows * wide * 4)?;
     let partials =
         DeviceBuffer::new(device, Q4Kernels::read_partials(max_rows as u32, hc, rank) * 4)?;
@@ -165,7 +174,7 @@ fn bench(
                             norm.ptr(),
                             xn.ptr(),
                             MixerMatrix { ptr: downs[at].ptr(), ty },
-                            Some(MixerMatrix { ptr: inject.ptr(), ty: GgmlType::F32 }),
+                            Some(MixerMatrix { ptr: inject.ptr(), ty: inject_ty }),
                         )),
                         partials.ptr(),
                         rows,
