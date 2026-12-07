@@ -118,11 +118,6 @@ impl Runtime {
                 "a window has at least one row, its newest token (1: no drafts)".into(),
             ));
         }
-        if config.priority_gap == 0 {
-            return Err(RuntimeError::Config(
-                "the gap of priority before a running request gives way is at least 1".into(),
-            ));
-        }
         if !(config.generation_floor >= 0.0 && config.generation_floor.is_finite()) {
             return Err(RuntimeError::Config(format!(
                 "the rate generation keeps while a prompt is read must be 0 or more tokens a \

@@ -47,7 +47,8 @@
 //!   as many as it needs, or none when all of them would not make it fit
 //!   (SGLang's preemption, which also asks that the victims free enough; it
 //!   has a threshold of the gap between the two priorities, 10 by default,
-//!   which is [`AdmissionConfig::priority_gap`] here). They are spilled as
+//!   which has to be exceeded: [`AdmissionConfig::priority_gap`] here, with
+//!   the same default and the same strict comparison). They are spilled as
 //!   for a shortage, so that what they computed stays in the prefix cache, and
 //!   come back when there is room for them again.
 //! - **A sequence in the middle of a paused step gives way to nobody**
@@ -90,7 +91,10 @@ pub struct AdmissionConfig {
     pub max_running: u32,
     /// How much better than a running request a waiting one's priority must
     /// be for the running one to give way to it: the difference of the two
-    /// numbers, at least 1 (any gap). SGLang's threshold, 10 there.
+    /// numbers has to be more than this (10: a request 11 or more better; 0:
+    /// any better one). SGLang's `priority_scheduling_preemption_threshold`,
+    /// 10 there too, strictly exceeded there as here (the comment of
+    /// `Admission::make_way` names the source).
     pub priority_gap: u32,
 }
 
@@ -112,7 +116,7 @@ impl AdmissionConfig {
             shortage_margin: 20,
             starvation_passes: 32,
             max_running: u32::MAX,
-            priority_gap: 1,
+            priority_gap: 10,
         }
     }
 }
@@ -246,10 +250,9 @@ impl Admission {
     ///
     /// # Panics
     ///
-    /// Panics when `config.cells_per_page` or `config.priority_gap` is 0.
+    /// Panics when `config.cells_per_page` is 0.
     pub fn new(config: AdmissionConfig) -> Self {
         assert!(config.cells_per_page > 0, "a page holds at least one cell");
-        assert!(config.priority_gap > 0, "a gap of priority of at least 1");
         Self {
             config,
             ratio: config.initial_ratio.clamp(config.min_ratio, 1.0),
@@ -562,11 +565,21 @@ impl Admission {
     }
 
     /// Admits the waiting request at index `i`, which does not fit, by
-    /// spilling running requests of a worse priority (by
-    /// [`AdmissionConfig::priority_gap`] or more): the worst first, and
-    /// among those of one priority the one a shortage would spill first, as
-    /// many as it takes. Spills none and returns false when all of them would
-    /// not make it fit.
+    /// spilling running requests of a worse priority (by more than
+    /// [`AdmissionConfig::priority_gap`]): the worst first, and among those
+    /// of one priority the one a shortage would spill first, as many as it
+    /// takes. Spills none and returns false when all of them would not make
+    /// it fit.
+    ///
+    /// The threshold is SGLang's (`python/sglang/srt/managers/schedule_policy.py`,
+    /// `PrefillAdder.preempt_to_schedule`, at commit
+    /// 703e763d5f3af75ea3587275d79155c28d3c5d4f; option
+    /// `priority_scheduling_preemption_threshold`, default 10): a running
+    /// request is a victim only when `priority_diff > threshold`, strictly,
+    /// where `priority_diff` is how much better the newcomer is. SGLang takes
+    /// the higher number as better unless `--schedule-low-priority-values-first`;
+    /// Ares always takes the lower, as `docs/user/api.md` says, which is that
+    /// option's direction. Everything else is as there.
     fn make_way(
         &mut self,
         i: usize,
@@ -580,7 +593,7 @@ impl Admission {
         let mut victims: Vec<usize> = (0..self.running.len())
             .filter(|&r| {
                 let running = self.running[r];
-                i64::from(running.priority) - i64::from(w.arrival.priority) >= gap
+                i64::from(running.priority) - i64::from(w.arrival.priority) > gap
                     && Some(running.seq) != tally.kept
             })
             .collect();
@@ -930,8 +943,11 @@ mod tests {
 
     const PER_PAGE: u32 = 128;
 
+    /// The defaults, but with a threshold of 0: any better priority makes a
+    /// running request give way, which is what most tests of priorities want.
+    /// The default's own threshold is tested by itself.
     fn config(pages: u32) -> AdmissionConfig {
-        AdmissionConfig::new(pages, PER_PAGE)
+        AdmissionConfig { priority_gap: 0, ..AdmissionConfig::new(pages, PER_PAGE) }
     }
 
     fn arrival(seq: u32, prompt: u32, cached: u32, max_new: u32) -> Arrival {
@@ -1172,19 +1188,46 @@ mod tests {
                 true
             }
         };
-        // A gap of 1 is any gap, and no gap at all gives way to nobody.
-        assert!(gives_way(1, 4, 5));
-        assert!(!gives_way(1, 5, 5));
-        // Of 10, SGLang's: a difference of 9 waits, one of 10 gives way.
+        // A gap of 0 is any gap (what the gap of 1 was before it was
+        // exceeded, not reached), and no gap at all gives way to nobody.
+        assert!(gives_way(0, 4, 5));
+        assert!(!gives_way(0, 5, 5));
+        assert!(!gives_way(0, 6, 5));
+        // Of 1: a request 1 better waits, one 2 better gives way.
+        assert!(!gives_way(1, 4, 5));
+        assert!(gives_way(1, 3, 5));
+        // Of 10, SGLang's, which has to be exceeded: a difference of 10 waits,
+        // one of 11 gives way.
         assert!(!gives_way(10, 0, 5));
         assert!(!gives_way(10, -4, 5));
-        assert!(gives_way(10, -5, 5));
+        assert!(!gives_way(10, -5, 5));
+        assert!(gives_way(10, -6, 5));
         assert!(gives_way(10, -50, 5));
         // The difference is not the number's own size: -3 against 7 is 10 as well.
-        assert!(gives_way(10, -3, 7));
-        // The numbers may be as far apart as an i32 goes.
-        assert!(gives_way(u32::MAX, i32::MIN, i32::MAX));
-        assert!(!gives_way(u32::MAX, i32::MIN + 1, i32::MAX));
+        assert!(!gives_way(10, -3, 7));
+        assert!(gives_way(10, -4, 7));
+        // The numbers may be as far apart as an i32 goes (a difference of
+        // u32::MAX), and nothing is more than that.
+        assert!(gives_way(u32::MAX - 1, i32::MIN, i32::MAX));
+        assert!(!gives_way(u32::MAX, i32::MIN, i32::MAX));
+        assert!(!gives_way(u32::MAX - 1, i32::MIN + 1, i32::MAX));
+    }
+
+    #[test]
+    fn the_default_gap_is_sglangs_ten_and_is_exceeded_not_reached() {
+        assert_eq!(AdmissionConfig::new(1000, PER_PAGE).priority_gap, 10);
+        let gives_way = |waiting: i32| {
+            let cfg = AdmissionConfig { max_running: 1, ..AdmissionConfig::new(1000, PER_PAGE) };
+            let mut a = Admission::new(cfg);
+            a.enqueue(ranked(5, arrival(1, PER_PAGE, 0, 256))).unwrap();
+            assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+            a.generated(SeqId(1), 100);
+            a.enqueue(ranked(waiting, arrival(2, PER_PAGE, 0, 256))).unwrap();
+            pass(&mut a, 1000, 0).spill == [SeqId(1)]
+        };
+        assert!(!gives_way(0), "5 better");
+        assert!(!gives_way(-5), "10 better");
+        assert!(gives_way(-6), "11 better");
     }
 
     #[test]
