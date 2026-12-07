@@ -137,6 +137,158 @@ struct AresQ4Blocks<8> {
     }
 };
 
+// The other types the read inlines, four values at a time: the four are in one sub-block, so
+// the scale (and minimum) is found once and their bytes are read in two loads. Each value is
+// the product `AresWeight<TY>::value` computes, in the same order.
+//
+// Four bytes at a 2-byte boundary.
+static __device__ __forceinline__ uint32_t ares_q4_bytes4(const uint8_t* p) {
+    const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
+}
+
+// The nibbles of four bytes, low ones (`high` false) or high ones, one per byte.
+static __device__ __forceinline__ uint32_t ares_q4_nibbles(uint32_t w, bool high) {
+    return (high ? w >> 4 : w) & 0x0f0f0f0fu;
+}
+
+// Byte k of a word, as a float (the conversion unit is not needed: see AresQ4Blocks<8>).
+static __device__ __forceinline__ float ares_q4_byte(uint32_t w, uint32_t k) {
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540 | k)) - 8388608.0f;
+}
+
+// Q4_0: (nib - 8) * d
+template <>
+struct AresQ4Blocks<2> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 18;
+        const uint32_t jj = j & 31;
+        const float d = ares_f16_at(b);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 2 + (jj & 15)), jj >= 16);
+        return make_float4((ares_q4_byte(q, 0) - 8.0f) * d, (ares_q4_byte(q, 1) - 8.0f) * d,
+                           (ares_q4_byte(q, 2) - 8.0f) * d, (ares_q4_byte(q, 3) - 8.0f) * d);
+    }
+};
+
+// Q4_1: nib * d + m
+template <>
+struct AresQ4Blocks<3> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 20;
+        const uint32_t jj = j & 31;
+        const float d = ares_f16_at(b), m = ares_f16_at(b + 2);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 4 + (jj & 15)), jj >= 16);
+        return make_float4(ares_q4_byte(q, 0) * d + m, ares_q4_byte(q, 1) * d + m, ares_q4_byte(q, 2) * d + m,
+                           ares_q4_byte(q, 3) * d + m);
+    }
+};
+
+// The fifth bits of values jj to jj + 3 of a Q5 block, at bit 4 of each byte.
+static __device__ __forceinline__ uint32_t ares_q4_fifth_bits(uint32_t qh, uint32_t jj) {
+    const uint32_t h = qh >> jj;
+    return ((h & 1u) << 4) | ((h & 2u) << 11) | ((h & 4u) << 18) | ((h & 8u) << 25);
+}
+
+// Q5_0: ((nib | hi << 4) - 16) * d
+template <>
+struct AresQ4Blocks<6> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 22;
+        const uint32_t jj = j & 31;
+        const float d = ares_f16_at(b);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 6 + (jj & 15)), jj >= 16) |
+                           ares_q4_fifth_bits(ares_q4_bytes4(b + 2), jj);
+        return make_float4((ares_q4_byte(q, 0) - 16.0f) * d, (ares_q4_byte(q, 1) - 16.0f) * d,
+                           (ares_q4_byte(q, 2) - 16.0f) * d, (ares_q4_byte(q, 3) - 16.0f) * d);
+    }
+};
+
+// Q5_1: (nib | hi << 4) * d + m
+template <>
+struct AresQ4Blocks<7> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 24;
+        const uint32_t jj = j & 31;
+        const float d = ares_f16_at(b), m = ares_f16_at(b + 2);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 8 + (jj & 15)), jj >= 16) |
+                           ares_q4_fifth_bits(ares_q4_bytes4(b + 4), jj);
+        return make_float4(ares_q4_byte(q, 0) * d + m, ares_q4_byte(q, 1) * d + m, ares_q4_byte(q, 2) * d + m,
+                           ares_q4_byte(q, 3) * d + m);
+    }
+};
+
+// IQ4_NL: d * kvalues[nib]
+template <>
+struct AresQ4Blocks<20> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 5) * 18;
+        const uint32_t jj = j & 31;
+        const float d = ares_f16_at(b);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 2 + (jj & 15)), jj >= 16);
+        return make_float4(d * static_cast<float>(ares_kvalues_iq4nl[q & 0xffu]),
+                           d * static_cast<float>(ares_kvalues_iq4nl[(q >> 8) & 0xffu]),
+                           d * static_cast<float>(ares_kvalues_iq4nl[(q >> 16) & 0xffu]),
+                           d * static_cast<float>(ares_kvalues_iq4nl[q >> 24]));
+    }
+};
+
+// Q4_K: d * sc * v - dmin * mn, the scale and minimum of the 32 values the four are in.
+template <>
+struct AresQ4Blocks<12> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 8) * 144;
+        const uint32_t jj = j & 255;
+        const uint32_t chunk = jj >> 6, within = jj & 63;
+        const bool high = within >= 32;
+        int sc, mn;
+        ares_k4_scale_min(b + 4, static_cast<int>(2 * chunk + (high ? 1 : 0)), sc, mn);
+        const float a = ares_f16_at(b) * static_cast<float>(sc);
+        const float m = ares_f16_at(b + 2) * static_cast<float>(mn);
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 16 + chunk * 32 + (within & 31)), high);
+        return make_float4(a * ares_q4_byte(q, 0) - m, a * ares_q4_byte(q, 1) - m, a * ares_q4_byte(q, 2) - m,
+                           a * ares_q4_byte(q, 3) - m);
+    }
+};
+
+// Q5_K: as Q4_K, with a fifth bit per value from qh.
+template <>
+struct AresQ4Blocks<13> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 8) * 176;
+        const uint32_t jj = j & 255;
+        const uint32_t chunk = jj >> 6, within = jj & 63;
+        const bool high = within >= 32;
+        const uint32_t l = within & 31;
+        int sc, mn;
+        ares_k4_scale_min(b + 4, static_cast<int>(2 * chunk + (high ? 1 : 0)), sc, mn);
+        const float a = ares_f16_at(b) * static_cast<float>(sc);
+        const float m = ares_f16_at(b + 2) * static_cast<float>(mn);
+        const uint32_t shift = 2 * chunk + (high ? 1 : 0);
+        const uint32_t bits = ((ares_q4_bytes4(b + 16 + l) >> shift) & 0x01010101u) << 4;
+        const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 48 + chunk * 32 + l), high) + bits;
+        return make_float4(a * ares_q4_byte(q, 0) - m, a * ares_q4_byte(q, 1) - m, a * ares_q4_byte(q, 2) - m,
+                           a * ares_q4_byte(q, 3) - m);
+    }
+};
+
+// Q6_K: d * sc * (q - 32), the 16 values the four are in sharing sc.
+template <>
+struct AresQ4Blocks<14> {
+    static __device__ __forceinline__ float4 run4(const uint8_t* s, uint32_t j, uint32_t) {
+        const uint8_t* b = s + (j >> 8) * 210;
+        const uint32_t jj = j & 255;
+        const uint32_t half = jj >> 7, within = jj & 127;
+        const uint32_t part = within >> 5, l = within & 31;
+        const uint32_t lo = ares_q4_bytes4(b + half * 64 + ((part & 1) ? 32 : 0) + l);
+        const uint32_t hi = (ares_q4_bytes4(b + 128 + half * 32 + l) >> (2 * part)) & 0x03030303u;
+        const uint32_t q = ares_q4_nibbles(lo, part >= 2) | (hi << 4);
+        const int sc = static_cast<int8_t>(b[192 + half * 8 + (l >> 4) + 2 * part]);
+        const float a = ares_f16_at(b + 208) * static_cast<float>(sc);
+        return make_float4(a * (ares_q4_byte(q, 0) - 32.0f), a * (ares_q4_byte(q, 1) - 32.0f),
+                           a * (ares_q4_byte(q, 2) - 32.0f), a * (ares_q4_byte(q, 3) - 32.0f));
+    }
+};
+
 // Any weight type, known at run time.
 struct AresQ4Any {
     static __device__ __forceinline__ bool is_float(uint32_t ty) {
