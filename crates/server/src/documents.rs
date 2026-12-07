@@ -12,19 +12,20 @@
 //!   text blocks;
 //! - Responses: an `input_file` part with `file_data` (and `filename`).
 //!
-//! What is read is text: a media type of `text/...` or of a format that is text
-//! (JSON, XML, YAML, TOML, JavaScript, ...), or no media type that says
-//! otherwise, then if the bytes are UTF-8 without a zero byte. The text goes
+//! What is read is text, or a PDF. Text is a media type of `text/...` or of a
+//! format that is text (JSON, XML, YAML, TOML, JavaScript, ...), or no media
+//! type that says otherwise, then if the bytes are UTF-8 without a zero byte.
+//! The text of a PDF is taken out of its pages ([`pdf_text`]). The text goes
 //! into the message as a block with the name of the file before it and a line
 //! that ends it ([`block`]), as the web UI of llama.cpp writes the text files
 //! it attaches (`--- File: name ---`), and so that a model can tell where a
 //! document ends.
 //!
-//! A PDF is refused by its media type or its first bytes, never by the name
-//! it is given (a client may send the text it took out of `paper.pdf` under
-//! that name): its text has to be taken out of it, which is the next piece
-//! of this (a PDF crate, #40), and what the client can do until then is send
-//! the text.
+//! A PDF is known by its media type or its first bytes, never by the name it
+//! is given (a client may send the text it took out of `paper.pdf` under that
+//! name, and that is read as text). A PDF without a text layer (a scan, or
+//! pages of pictures) is refused by that name: nothing here recognizes
+//! characters in a picture.
 //! A document at a URL or by a file id is refused as an image is: the server
 //! fetches nothing and keeps no files.
 
@@ -82,15 +83,21 @@ pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document,
         }
         None => (String::new(), data),
     };
-    refuse_pdf(&refuse, &media, None)?;
-    if !media.is_empty() && !is_text(&media) && media != "application/octet-stream" {
+    if !media.is_empty()
+        && !is_text(&media)
+        && media != "application/octet-stream"
+        && media != PDF_MEDIA_TYPE
+    {
         return Err(refuse(format!(
-            "a document of the type '{media}' is not read: only text is (a PDF is not read yet)"
+            "a document of the type '{media}' is not read: only text and PDF are"
         )));
     }
     let bytes = crate::base64::decode_lenient(encoded)
         .ok_or_else(|| refuse("the base64 of the document does not decode".into()))?;
-    refuse_pdf(&refuse, &media, Some(&bytes))?;
+    if media == PDF_MEDIA_TYPE || bytes.starts_with(PDF_MAGIC) {
+        let text = pdf_text(&bytes).map_err(refuse)?;
+        return Ok(Document { name: name.map(clean_name).filter(|name| !name.is_empty()), text });
+    }
     if bytes.contains(&0) {
         return Err(refuse("the document is not text (it has zero bytes)".into()));
     }
@@ -101,22 +108,67 @@ pub(crate) fn read(at: &str, name: Option<&str>, data: &str) -> Result<Document,
     Ok(Document { name: name.map(clean_name).filter(|name| !name.is_empty()), text })
 }
 
-/// A PDF, by its media type or its first bytes. The name is not looked at: it
-/// says what the client called the file, not what the data is.
-fn refuse_pdf(
-    refuse: &dyn Fn(String) -> ApiError,
-    media: &str,
-    bytes: Option<&[u8]>,
-) -> Result<(), ApiError> {
-    let by_bytes = bytes.is_some_and(|bytes| bytes.starts_with(b"%PDF-"));
-    if media == "application/pdf" || by_bytes {
-        return Err(refuse(
-            "a PDF is not read yet (taking the text out of a PDF is not built); send the text of \
-             the document"
-                .into(),
-        ));
+/// The media type of a PDF.
+const PDF_MEDIA_TYPE: &str = "application/pdf";
+
+/// What a PDF begins with.
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+/// The text of the pages of a PDF, in the order of the pages, the text of a
+/// page apart from the one of the next by a blank line. Why not, as a message
+/// for the client, when the file cannot be read, is encrypted, or has no text
+/// layer.
+///
+/// The text is what the pages show with their fonts' own encodings: lines come
+/// out as the file's text operators place them, and tables and columns are not
+/// laid out again. The crate's reader stops a stream that inflates beyond
+/// 256 MiB. A parser meets untrusted bytes here, so a panic inside it is a
+/// refusal of the document, not a lost request.
+fn pdf_text(bytes: &[u8]) -> Result<String, String> {
+    let unreadable = |why: &dyn std::fmt::Display| {
+        format!("the PDF cannot be read ({why}); send the text of the document instead")
+    };
+    let read = std::panic::catch_unwind(|| {
+        let document = lopdf::Document::load_mem(bytes).map_err(|e| match e {
+            lopdf::Error::Decryption(_) | lopdf::Error::InvalidPassword => {
+                "a PDF with a password is not read".to_owned()
+            }
+            other => unreadable(&other),
+        })?;
+        if document.is_encrypted() {
+            return Err("a PDF with a password is not read".to_owned());
+        }
+        let mut pages = Vec::new();
+        let mut failed = 0usize;
+        for number in document.get_pages().keys() {
+            let mut page = String::new();
+            for chunk in document.extract_text_chunks(&[*number]) {
+                match chunk {
+                    Ok(text) => page.push_str(&text),
+                    Err(_) => failed += 1,
+                }
+            }
+            let page = page.trim();
+            if !page.is_empty() {
+                pages.push(page.to_owned());
+            }
+        }
+        Ok((pages, failed))
+    });
+    let (pages, failed) = match read {
+        Ok(result) => result?,
+        Err(_) => return Err(unreadable(&"the reader failed on it")),
+    };
+    if pages.is_empty() {
+        return Err(if failed > 0 {
+            unreadable(&format!("the text of {failed} parts of its pages could not be decoded"))
+        } else {
+            "the PDF has no text layer (a scan or pictures of pages): its characters are not \
+             recognized, so send the text of the document instead"
+                .to_owned()
+        });
     }
-    Ok(())
+    Ok(pages.join("\n\n"))
 }
 
 /// Whether a media type (without its parameters) is text.
@@ -228,16 +280,141 @@ mod tests {
         assert_eq!(read("at", None, &data("text/plain", b"")).unwrap().text, "");
     }
 
+    /// A PDF with one page for each of `pages`: the page's lines are shown in
+    /// Courier, one text operator for each. A page of `None` has a drawn
+    /// rectangle and no text, as the page of a scan has a picture.
+    pub(crate) fn pdf(pages: &[Option<&[&str]>]) -> Vec<u8> {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+        });
+        let resources = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font },
+        });
+        let mut kids = Vec::new();
+        for lines in pages {
+            let mut operations = Vec::new();
+            match lines {
+                Some(lines) => {
+                    operations.push(Operation::new("BT", vec![]));
+                    operations.push(Operation::new("Tf", vec!["F1".into(), 12.into()]));
+                    operations.push(Operation::new("Td", vec![50.into(), 700.into()]));
+                    for (at, line) in lines.iter().enumerate() {
+                        if at > 0 {
+                            operations.push(Operation::new("Td", vec![0.into(), (-14).into()]));
+                        }
+                        operations.push(Operation::new("Tj", vec![Object::string_literal(*line)]));
+                    }
+                    operations.push(Operation::new("ET", vec![]));
+                }
+                None => operations.push(Operation::new(
+                    "re",
+                    vec![10.into(), 10.into(), 200.into(), 200.into()],
+                )),
+            }
+            let content = Content { operations };
+            let content = document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            kids.push(
+                document
+                    .add_object(dictionary! {
+                        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+                    })
+                    .into(),
+            );
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+                "Resources" => resources,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog =
+            document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_text_of_a_pdf_is_read_page_by_page() {
+        let bytes = pdf(&[Some(&["First page", "second line"]), None, Some(&["Third page"])]);
+        assert!(bytes.starts_with(b"%PDF-"));
+        let document = read("at", Some("paper.pdf"), &data("application/pdf", &bytes)).unwrap();
+        // The page without text is left out; pages stand apart by a blank line.
+        assert_eq!(document.name.as_deref(), Some("paper.pdf"));
+        assert!(document.text.contains("First page"), "{:?}", document.text);
+        assert!(document.text.contains("second line"), "{:?}", document.text);
+        let (first, third) = (
+            document.text.find("First page").unwrap(),
+            document.text.find("Third page").unwrap(),
+        );
+        assert!(first < third && document.text[first..third].contains("\n\n"), "{document:?}");
+        assert_eq!(document.text.matches("\n\n").count(), 1, "{:?}", document.text);
+
+        // Its first bytes say it is a PDF whatever the type says, or none.
+        for media in ["application/octet-stream", "text/plain", ""] {
+            let url = if media.is_empty() {
+                let mut bare = String::new();
+                crate::base64::encode(&bytes, &mut bare);
+                bare
+            } else {
+                data(media, &bytes)
+            };
+            assert_eq!(read("at", None, &url).unwrap().text, document.text, "{media:?}");
+        }
+        // As a block of the prompt, like any document.
+        assert!(block(&document).starts_with("--- File: paper.pdf ---\nFirst page"));
+    }
+
+    #[test]
+    fn a_pdf_that_cannot_give_text_is_refused_by_what_it_lacks() {
+        // Pages that only draw: a scan, with no text layer.
+        let scan = refused(Some("scan.pdf"), &data("application/pdf", &pdf(&[None, None])));
+        assert!(scan.contains("no text layer"), "{scan}");
+        assert!(scan.starts_with("messages[0].content[1].file: "), "{scan}");
+        // A PDF with no page at all.
+        let empty = refused(None, &data("application/pdf", &pdf(&[])));
+        assert!(empty.contains("no text layer"), "{empty}");
+        // Bytes that are not a PDF under its type, and a PDF cut short.
+        let broken = refused(None, &data("application/pdf", b"%PDF-1.7 not a document"));
+        assert!(broken.contains("the PDF cannot be read"), "{broken}");
+        let whole = pdf(&[Some(&["text"])]);
+        let cut = refused(None, &data("application/pdf", &whole[..whole.len() / 2]));
+        assert!(cut.contains("PDF"), "{cut}");
+        // A PDF that asks for a password to open.
+        let mut locked = lopdf::Document::load_mem(&whole).unwrap();
+        let id = lopdf::Object::string_literal("0123456789abcdef");
+        locked.trailer.set("ID", vec![id.clone(), id]);
+        let version = lopdf::EncryptionVersion::V1 {
+            document: &locked,
+            owner_password: "owner",
+            user_password: "user",
+            permissions: lopdf::Permissions::all(),
+        };
+        let state = lopdf::EncryptionState::try_from(version).unwrap();
+        locked.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        locked.save_to(&mut bytes).unwrap();
+        let locked = refused(None, &data("application/pdf", &bytes));
+        assert!(locked.contains("password"), "{locked}");
+        let sniffed = refused(None, &data("application/octet-stream", b"%PDF-1.4 ..."));
+        assert!(sniffed.contains("the PDF cannot be read"), "{sniffed}");
+    }
+
     #[test]
     fn what_is_not_text_is_refused_by_its_type_or_its_bytes() {
-        let pdf = refused(None, &data("application/pdf", b"%PDF-1.7"));
-        assert!(pdf.contains("PDF is not read yet"), "{pdf}");
-        // By its first bytes under another type; the name does not decide: text
-        // that a client took out of a PDF may carry the PDF's name.
+        // The name does not decide: text that a client took out of a PDF may
+        // carry the PDF's name.
         let text = read("at", Some("Report.PDF"), &data("text/plain", b"extracted")).unwrap();
         assert_eq!(text, Document { name: Some("Report.PDF".into()), text: "extracted".into() });
-        assert!(refused(None, &data("application/octet-stream", b"%PDF-1.4 ...")).contains("PDF"));
         assert!(refused(None, &data("image/png", b"x")).contains("'image/png' is not read"));
+        assert!(refused(None, &data("image/svg+xml", b"<svg/>")).contains("'image/svg+xml'"));
         assert!(refused(None, &data("application/zip", b"PK")).contains("application/zip"));
         assert!(refused(None, "https://example.org/a.txt").contains("not fetched from URLs"));
         assert!(refused(None, "data:text/plain,hello").contains("only base64"));

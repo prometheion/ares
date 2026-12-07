@@ -168,7 +168,7 @@ the prompt cache:
 | `cache_control` | accepted on the body, blocks and tools, without effect: every prefix is cached anyway |
 | `metadata`, `service_tier` | accepted, without effect |
 
-Refused: `document` blocks that are a PDF, at a URL or with citations (a text document is read, see
+Refused: `document` blocks at a URL or with citations (a text document and a PDF are read, see
 [Documents](#documents)), citations, tools that Anthropic's service runs
 (`web_search_...`, `bash_...`) and their blocks, `mcp_servers`, `container`,
 `defer_loading: true`, images from a URL, and other edits of `context_management`.
@@ -203,7 +203,7 @@ and `total_tokens`; the response carries `timings` as on the chat route.
 
 Refused: `previous_response_id`, `conversation`, `item_reference`, `prompt`
 templates, `top_logprobs`, `max_tool_calls`, tools that are not functions,
-`input_audio`, files and images by `file_id`, files by `file_url`, a PDF, `text.verbosity`,
+`input_audio`, files and images by `file_id`, files by `file_url`, `text.verbosity`,
 `reasoning.summary` `concise` and `detailed`, and the chat route's own fields
 (`messages`, `max_tokens`, `response_format`, `reasoning_effort`, `top_k`, ...).
 
@@ -338,8 +338,8 @@ a body. Remote URLs are not fetched. One image becomes at most
 
 ## Documents
 
-A text document goes into the prompt where the part that carries it stands, as a block with the file's
-name before it and a line that ends it:
+A text document, or the text of a PDF, goes into the prompt where the part that carries it stands, as a block
+with the file's name before it and a line that ends it:
 
 ```
 --- File: notes.txt ---
@@ -353,10 +353,10 @@ A blank line stands between the block and the text before and after it. It works
 | Route | Form |
 | --- | --- |
 | chat | a part `{"type": "file", "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,..."}}` (OpenAI's part; the data may also be base64 alone) |
-| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
+| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` (also `application/pdf`) or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
 | Responses | a part `{"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64,..."}` in a message of the user |
 
-What is read is text:
+What is read:
 
 - **Text.** A media type of `text/...`, or of one of these formats that are text: `application/` with
   `json`, `xml`, `yaml`, `x-yaml`, `toml`, `javascript`, `x-javascript`, `typescript`, `x-typescript`,
@@ -364,11 +364,17 @@ What is read is text:
   that ends in `+json`, `+xml` or `+yaml` (`application/ld+json`, `application/atom+xml`). Also
   `application/octet-stream`, or no media type at all, when the bytes are UTF-8 without a zero byte. A
   byte order mark is dropped.
+- **A PDF.** The text of its pages, in the order of the pages with a blank line between pages, as the
+  file's text operators place it: lines and words are as the file has them, and tables and columns are
+  not laid out again. A PDF is known by its media type (`application/pdf`) or its first bytes
+  (`%PDF-`), never by its name (text that carries a `.pdf` name is read as text). Pictures in a PDF are
+  not read.
 
 Refused with a 400 that names the part:
 
-- a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the text
-  of the document; text that carries a `.pdf` name is read as text);
+- a PDF **without a text layer** (a scan, or pages that are pictures): its characters are not
+  recognized, so send the text of the document;
+- a PDF **with a password**, and one that does not parse;
 - a document of another type: `image/svg+xml` is refused too (an image type is not `application/`, even
   though SVG is XML text; send it as `text/plain` or `application/xml` to have the markup read), and so
   are `application/zip` and the like;

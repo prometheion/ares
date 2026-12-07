@@ -40,6 +40,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 futures-util = { version = "0.3", default-features = false }
 # Decoding the images of requests (JPEG, PNG, GIF, WebP, BMP) to RGB pixels.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# The text of the pages of a PDF in a request (the `documents` module); MIT. No default
+# features: its clock and its parallel iterators are not needed.
+lopdf = { version = "0.48", default-features = false }
 # The connections, with the timeouts of reading a request and of writing an
 # answer (the `listen` module); axum serves on the same.
 hyper = { version = "1", features = ["http1", "server"] }
