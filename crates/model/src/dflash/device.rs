@@ -991,6 +991,7 @@ impl<B: Gpu> Drafter<B> {
                 l as u32,
                 c.window as u32,
                 b,
+                c.causal,
                 c.n_head as u32,
                 c.n_head_kv as u32,
                 n,
