@@ -585,6 +585,8 @@ pub struct StoreStats {
     /// the lent slots into slots the layers gave.
     pub scratch_loans: u64,
     pub scratch_moves: u64,
+    /// Slots of a drafter's layer that loans took ([`ExpertStore::drafter_on_loan`]).
+    pub drafter_slots_lent: u64,
 }
 
 /// The expert tiers of a model and the work that feeds them.

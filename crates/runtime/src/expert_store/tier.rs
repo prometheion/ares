@@ -225,19 +225,23 @@ impl Tier {
     }
 
     /// Takes `slots` of a pool out of use for the pool's layers `members`, between steps,
-    /// without taking them as they lie: every layer gives slots in proportion to what it
-    /// has above its floor (`floor[i]` for `members[i]`; the largest remainders round),
-    /// each its coldest by `worth(layer)` at `step`, and what lies in `slots` and stays
+    /// without taking them as they lie: the members `first` names (a flag for each, or
+    /// none) give all they have above their floor first, then every other layer gives
+    /// slots in proportion to what it has above its floor (`floor[i]` for `members[i]`;
+    /// the largest remainders round), each its coldest by `worth(layer)` at `step`, and
+    /// what lies in `slots` and stays
     /// moves into the slots given outside them, whose numbers change hands. The owner of
     /// the tier moves the bytes and lets the evicted experts go; a slot's number in its
     /// layer never changes, only the memory behind it. The RAM tier vacates the pieces it
     /// gives back to the system (`elastic.rs`), VRAM the slots it lends to a step's scratch
     /// (`scratch.rs`); [`Tier::reopen`] brings them back.
+    #[allow(clippy::too_many_arguments)]
     pub fn vacate<'w>(
         &mut self,
         members: &[usize],
         slots: &[u32],
         floor: &[usize],
+        first: &[bool],
         step: u64,
         worth: impl Fn(usize) -> &'w [f32],
     ) -> Vacated {
@@ -248,7 +252,19 @@ impl Tier {
         if total < slots.len() {
             return vacated;
         }
-        let mut quota: Vec<usize> = spare.iter().map(|s| s * slots.len() / total).collect();
+        let is_first = |i: usize| first.get(i).copied().unwrap_or(false);
+        // The first members give what they can, up to all that is wanted.
+        let mut quota = vec![0usize; members.len()];
+        let mut wanted = slots.len();
+        for i in (0..members.len()).filter(|i| is_first(*i)) {
+            quota[i] = spare[i].min(wanted);
+            wanted -= quota[i];
+        }
+        // The others in proportion to their spare slots.
+        let rest: usize = (0..members.len()).filter(|i| !is_first(*i)).map(|i| spare[i]).sum();
+        for i in (0..members.len()).filter(|i| !is_first(*i)) {
+            quota[i] = spare[i] * wanted / rest.max(1);
+        }
         for _ in quota.iter().sum::<usize>()..slots.len() {
             let most = (0..members.len())
                 .filter(|i| spare[*i] > quota[*i])
@@ -402,6 +418,33 @@ mod tests {
         assert!(
             Tier::plan(16, &[(0, 10), (0, 10)], &[160], &[9, 8], &[], &[&wide, &narrow]).is_none()
         );
+    }
+
+    /// A member named first gives all it has above its floor before the others give any:
+    /// a loan takes a drafter's slots before the model's.
+    #[test]
+    fn a_member_named_first_gives_its_slots_before_the_others() {
+        let flat = vec![1.0f32; 8];
+        let heat: [&[f32]; 3] = [&flat, &flat, &flat];
+        let plan = || {
+            Tier::plan(8, &[(0, 10), (0, 10), (0, 10)], &[120], &[0, 1, 1], &[], &heat)
+                .expect("fits")
+        };
+        let mut tier = plan();
+        assert_eq!((tier.slots(0), tier.slots(1), tier.slots(2)), (4, 4, 4));
+        // Three slots at the end of the pool, layer 2's: layer 0 gives three of its own.
+        let moved = tier.vacate(&[0, 1, 2], &[9, 10, 11], &[0, 1, 1], &[true], 0, |_| &flat);
+        assert!(moved.moves.is_some());
+        assert_eq!((tier.slots(0), tier.slots(1), tier.slots(2)), (1, 4, 4));
+        // Six: layer 0 gives all four, the others one each.
+        let mut tier = plan();
+        let slots = [6, 7, 8, 9, 10, 11];
+        assert!(tier.vacate(&[0, 1, 2], &slots, &[0, 1, 1], &[true], 0, |_| &flat).moves.is_some());
+        assert_eq!((tier.slots(0), tier.slots(1), tier.slots(2)), (0, 3, 3));
+        // Without a first member, in proportion.
+        let mut tier = plan();
+        assert!(tier.vacate(&[0, 1, 2], &slots, &[0, 1, 1], &[], 0, |_| &flat).moves.is_some());
+        assert_eq!((tier.slots(0), tier.slots(1), tier.slots(2)), (2, 2, 2));
     }
 
     #[test]

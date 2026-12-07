@@ -884,6 +884,14 @@ impl Model for Qwen4Exp {
         step::drafters(self.mtp.is_some(), dflash, self.opts.part.window_rows)
     }
 
+    /// The MTP block's experts are lent to a prompt read alone (`expert_store/scratch.rs`):
+    /// its links would find none of them in VRAM.
+    fn drafters_paused(&self) -> bool {
+        self.flow
+            .get()
+            .is_some_and(|flow| flow.drafter_lent.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn attention_span(&self) -> u32 {
         self.config.indexer.dense_limit() as u32
     }

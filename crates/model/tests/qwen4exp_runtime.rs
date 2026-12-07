@@ -2895,6 +2895,68 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
     }
 }
 
+/// A prompt read alone in a pass beside the MTP block, in a store with the CPU half: the pass's
+/// loan takes the block's slots before the model's, the block drafts nothing while the loan
+/// holds them, and once they are back its chains draft again; the reply is the one without the
+/// block, in every placement (#192).
+#[test]
+fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(300, 3);
+    for placement in placements() {
+        let run = |draft: bool| {
+            let devices = open_devices(placement);
+            let gguf = Gguf::open(gguf_path(1)).unwrap();
+            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+            opts.pass_rows = 512;
+            opts.serve = Serve::Measured;
+            let mut inner =
+                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+            if draft {
+                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
+            }
+            let model = Arc::new(inner);
+            let config = RuntimeConfig {
+                pages: 16,
+                cells_per_page: 128,
+                max_slots: SLOTS,
+                window_rows: 8,
+                warm_up: false,
+                ..RuntimeConfig::default()
+            };
+            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            if draft {
+                runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+            }
+            model.take_mtp_chains();
+            let answer = ask(&runtime, 1, &prompt, 40);
+            let chains = model.take_mtp_chains();
+            let stats = model.take_store_stats().expect("the parts are open");
+            runtime.shutdown();
+            (answer, chains, stats)
+        };
+        let (plain, _, _) = run(false);
+        let (drafted, chains, stats) = run(true);
+        eprintln!(
+            "RES {placement:?}: {} loans, {} of the block's slots lent, {} chains",
+            stats.scratch_loans,
+            stats.drafter_slots_lent,
+            chains.len()
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass ran");
+        assert!(stats.drafter_slots_lent > 0, "{placement:?}: the loan took none of the block's");
+        assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
+        assert_eq!(drafted, plain, "{placement:?}: drafts changed the reply");
+    }
+}
+
 /// With a chain made at every step, the made-up block's first links from a few cells part from
 /// the reference's farther than a near tie, in every placement and whatever read the prompt (cells
 /// 325 and 329 here: 0.62 and 0.77 of the RMS behind, where `MTP_LOGIT_ERROR` is 0.06). Open (the

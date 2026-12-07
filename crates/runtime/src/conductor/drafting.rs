@@ -31,6 +31,8 @@ impl Conductor {
             .saturating_sub(self.active as u32)
             .min(self.model.draft_rows().saturating_sub(generating));
         let drafting = round && !self.drafters.is_empty() && self.config.window_rows > 1;
+        // What the model's drafters read may be lent for a while: they offer nothing then.
+        let model_paused = drafting && self.model.drafters_paused();
         let passes = self.drafting.passes();
         // The windows that offer nothing are rows of the step all the same:
         // the price of the step counts them in.
@@ -110,7 +112,8 @@ impl Conductor {
                     // asks for them while the rule leaves its next token
                     // free. The round verifies their drafts with their masks
                     // and corrections, as an n-gram draft's.
-                    let free = a.sampler.allows_model_drafts(&a.tokens, a.prompt_len as usize);
+                    let free = a.sampler.allows_model_drafts(&a.tokens, a.prompt_len as usize)
+                        && !model_paused;
                     let asked = |d: usize| self.measured.is_none_or(|(measured, _)| measured == d);
                     for (d, drafter) in self.drafters.iter().enumerate().filter(|(d, _)| asked(*d))
                     {

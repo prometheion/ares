@@ -197,6 +197,16 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   `ExpertStore::lend_pieces`, `StoreStats::scratch_loans`.) The first part to begin a wide step lends on every device, waits
   until nothing touches the slots of the device (no read, upload or adoption on its way) and
   the moves and copies down have run, and only then does the step begin for the store.
+- *The MTP block's slots first.* A loan takes the slots of a drafter's layer (the MTP block's
+  experts) before any of the model's: its pools come first, and in a pool it shares with the
+  model's layers it gives all it has (floor 0) before they give any (`Tier::vacate`'s first
+  members). A prompt read alone is the time no sequence drafts. While the loan holds such
+  slots the block's links would find none of its experts, so the model says its drafters are
+  paused (`ExpertStore::drafter_on_loan`, `Model::drafters_paused`) and the conductor asks
+  them for nothing; when the loan is back the promotions fill the slots with the block's
+  hottest experts from RAM (`return_scratch`). A store without the CPU half has no such
+  promotions and lends none of the drafter's slots. Until 2026-12-07 a loan took the model's
+  slots alone and the block kept its 90 to 160 slots through every prompt (#192).
 - *Steps beside a loan.* A step that runs while the slots are lent (a generating sequence's
   rounds between the pieces of a pass, or the first step after a wide one) finds a layer with
   a row's picks in VRAM, below the floor its RAM slots were planned beside (`Floors`: the two

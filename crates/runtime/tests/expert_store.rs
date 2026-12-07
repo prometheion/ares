@@ -1013,6 +1013,67 @@ mod hybrid {
         assert!(rig.store.stats().promotions >= 2);
     }
 
+    /// A loan of VRAM (a prompt read alone) takes the slots of a drafter's layer before any of
+    /// the model's, also where the two share a pool: the model's layers keep theirs, the
+    /// drafter's experts leave VRAM (its links would find none: the store says the loan holds
+    /// them, and the model's drafts pause), and once the loan is back the promotions bring the
+    /// hottest of them from RAM into its slots again.
+    #[test]
+    fn a_loan_takes_a_drafters_slots_first_and_they_come_back_filled() {
+        let (dir, map, reader, mut layers) = model();
+        layers[0].drafter = true;
+        let slot_bytes = layers[0].slot_bytes;
+        let mut config = StoreConfig::new(1, 2, vec![6 * slot_bytes * LAYERS as u64], u64::MAX / 4);
+        config.vram_reserve = 0;
+        config.rebalance_every = 0;
+        let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+        config.ram_bytes = 16 * probe.ram_slot_bytes(0) * LAYERS as u64;
+        let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+        assert_eq!(plan.slots(0), (6, 16));
+        let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
+        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+        let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+        let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], Serve::Cpu).unwrap();
+        let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+        let mut rig = Rig { store, act: quantize_activations(&x, 256), _dir: dir };
+        fast_link(&mut rig);
+        let lists = [(0, (0..6).collect()), (1, (0..6).collect())];
+        let mut fill = rig.store.plan_listed_fill(&lists, FillOrder::File);
+        while !fill.is_done() {
+            rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+            rig.until("the fill", |store| store.is_settled() && store.device(0).waiting() == 0);
+        }
+        // The drafter's links picked experts 0 to 5, the hottest first.
+        let counts: Vec<u32> = (0..EXPERTS).map(|e| 6_u32.saturating_sub(e)).collect();
+        rig.store.drafter_picked(0, &counts);
+        assert!((0..6).all(|e| rig.store.in_vram(0, e) && rig.store.in_vram(1, e)));
+        assert!(!rig.store.drafter_on_loan());
+
+        // A loan of four slots: all of them the drafter's, its coldest.
+        let loan = lend_one(&mut rig.store, 4 * slot_bytes).unwrap().expect("a loan");
+        assert_eq!(loan.slots, 4);
+        rig.until("the loan", |store| store.is_settled() && store.device(0).waiting() == 0);
+        assert!(rig.store.scratch_ready(0).unwrap());
+        assert_eq!((rig.store.slots(0).0, rig.store.slots(1).0), (2, 6));
+        assert!((0..6).all(|e| rig.store.in_vram(1, e)), "the model's layer keeps its experts");
+        assert!(rig.store.in_vram(0, 0) && rig.store.in_vram(0, 1));
+        assert!((2..6).all(|e| !rig.store.in_vram(0, e) && rig.store.in_ram(0, e)));
+        assert!(rig.store.drafter_on_loan());
+        assert_eq!(rig.store.stats().drafter_slots_lent, 4);
+
+        // Back: the drafter's slots fill with its hottest experts from RAM.
+        rig.store.return_scratch(0).unwrap();
+        assert!(!rig.store.drafter_on_loan());
+        assert_eq!(rig.store.slots(0).0, 6);
+        rig.until("the promotions", |store| {
+            store.is_settled()
+                && store.device(0).waiting() == 0
+                && (2..6).all(|e| store.in_vram(0, e))
+        });
+        assert!((0..6).all(|e| rig.store.device(0).entry(0, e) >= 0));
+    }
+
     /// An expert of the running step gets a table entry or a claim, never
     /// both. Here the promotion lands, and the store hears of it, before the
     /// record of its layer arrives: the entry is written, and the record
