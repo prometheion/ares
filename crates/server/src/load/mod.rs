@@ -345,6 +345,17 @@ impl Loaded {
                 );
             }
         }
+        // What the threads of the engine freed stays in the allocator's arenas (glibc keeps a heap of
+        // 64 MiB per thread that allocated, and gives back only the free top of each): about
+        // 0.6 GiB after a 35B with prompts of 30k and 121k tokens on one card, 2.25 GiB on an
+        // RTX 4080 after two of 256k, the same after every load (no leak), and held until the
+        // next load used it again. Under llama-swap's swaps that is memory another model or
+        // program does not get; the allocator gives it back here.
+        #[cfg(target_env = "gnu")]
+        // SAFETY: malloc_trim only walks the allocator's own arenas, under their locks.
+        unsafe {
+            libc::malloc_trim(0);
+        }
         let rss = rss_before.zip(resident());
         let seconds = begun.elapsed().as_secs_f64();
         tracing::info!(
