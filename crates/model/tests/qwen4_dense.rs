@@ -422,7 +422,8 @@ const RULE: SelectionRule = SelectionRule::WholeBlocks;
 
 /// The first six logits llama.cpp's build of #33626 computed (CPU, `f32` caches, one decode
 /// call of the 48 tokens) for rows 0, 20 and 47 of the dense model with its n-gram layer and
-/// its MTP block after the layers, seed 1 (2026-12-07).
+/// its MTP block after the layers, seed 1 (2026-12-07): upstream at the merge of #33626,
+/// commit `74e7f44650e2` of https://github.com/ggml-org/llama.cpp.
 const CAPTURED: [(usize, [f32; 6]); 3] = [
     (0, [3.81263, 0.206335, 0.701576, -0.888979, 2.037, 0.166168]),
     (20, [1.69999, -2.00909, 1.76153, -0.0255823, 1.07543, -0.923373]),
