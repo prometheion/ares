@@ -1560,7 +1560,8 @@ fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
         .groups()
         .map(|g| g.expert)
         .collect();
-    let (in_ram, in_vram): (Vec<(usize, u32)>, Vec<(usize, u32)>) =
+    type Picks = Vec<(usize, u32)>;
+    let (in_ram, in_vram): (Picks, Picks) =
         picked.iter().copied().enumerate().partition(|(i, _)| i % 2 == 0);
     for (slot, (_, expert)) in in_vram.iter().enumerate() {
         rig.put_expert(shape, slot as u32, &(layer.expert)(*expert));
