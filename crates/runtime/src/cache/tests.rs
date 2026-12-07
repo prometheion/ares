@@ -751,6 +751,50 @@ fn a_checkpoint_comes_back_from_the_buffer_it_was_written_from() {
 }
 
 #[test]
+fn a_checkpoint_that_leaves_as_the_hold_ends_is_written_after_those_held_back() {
+    // A checkpoint held back while a prompt was computed, and another that leaves as the hold
+    // ends: the writer writes them in the order they left, so the buffer of the one written last
+    // keeps the one that left last, which the next turn wants back. Until 2026-12-07 the writer
+    // wrote the second at once, ahead of the first, and the next turn read it from the drive
+    // (`ssd::a_short_text_s_checkpoint_...` failed now and then, CI run 47833921234).
+    let mut f = Following::new("held-order");
+    let mut devices = Devices::default();
+    let first = f.hashes[2];
+    assert!(f.cache.save(0, first, Owner(1), false).taken);
+    written(&mut f.cache);
+    f.cache.hold_writes(true);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    f.pumped(&mut devices);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.ssd_counters().states_held == 0 {
+        assert!(std::time::Instant::now() < deadline, "the writer did not hold it");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let hashes = f.text(1);
+    assert!(f.cache.save(0, hashes[2], Owner(2), false).taken);
+    written(&mut f.cache);
+    assert!(f.cache.give_up_index_checkpoint(false));
+    // The hold ends, and the second goes to the writer at once.
+    f.cache.hold_writes(false);
+    f.pumped(&mut devices);
+    assert_eq!(f.written().states_written, 2);
+
+    let tokens: Vec<u64> = (0..13).map(|t| 2000 + t).collect();
+    let chain = f.cache.chain(&tokens);
+    let probe = f.cache.probe(&mut f.pool, Some(&mut devices), &chain, &tokens);
+    assert_eq!(probe.found.computing.map(|(hash, _)| hash), Some(hashes[2]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.busy() {
+        assert!(std::time::Instant::now() < deadline, "the checkpoint did not come back");
+        f.cache.pump(&mut f.pool, &mut devices);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(f.cache.index.checkpoint(hashes[2]).is_some(), "it hangs on its page");
+    let counters = f.cache.ssd_counters();
+    assert_eq!((counters.states_kept, counters.states_read), (1, 0));
+}
+
+#[test]
 fn a_checkpoint_given_up_before_its_save_ran_is_neither_saved_nor_written() {
     let mut f = Following::new("unsaved");
     let mut devices = Devices::default();
