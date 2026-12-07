@@ -10,7 +10,8 @@
 // - ares_dflash_ring_write: the keys and values of rows into the ring of
 //   their sequence, in f16, at the cell of their position;
 // - ares_dflash_attend: each row of a block over the ring's cells of the last
-//   `window` positions before it and over every row of the block (not causal);
+//   `window` positions before it and over the rows of the block (every row,
+//   or with `causal` the rows up to its own);
 // - ares_dflash_swiglu: silu(gate) * up;
 // - ares_dflash_top: the best k columns of each row of logits;
 // - ares_dflash_select: the selector's scores between the candidates of
@@ -137,15 +138,16 @@ struct AresDflashSeq {
 // Attention of the rows of each block. Row r of sequence q (rows q * block +
 // r of `qv`, `kb`, `vb`) at position P = position + r, head h, reads the ring
 // cells of positions [max(from, P - window + 1), position) and the keys and
-// values of every row of its block, head h / (heads / kv_heads); out =
-// softmax(q k * scale) v. Head size 128. Grid (sequences, heads), one warp
-// per row of the block (block * 32 threads).
+// values of the rows of its block (every row; with `causal` rows 0 to r),
+// head h / (heads / kv_heads); out = softmax(q k * scale) v. Head size 128.
+// Grid (sequences, heads), one warp per row of the block (block * 32
+// threads).
 extern "C" __global__ void ares_dflash_attend(const float* qv, const float* kb, const float* vb,
                                               const __half* ring, float* out,
                                               const AresDflashSeq* seqs, uint32_t layer,
                                               uint32_t layers, uint32_t cells, uint32_t window,
                                               uint32_t block, uint32_t heads, uint32_t kv_heads,
-                                              float scale) {
+                                              uint32_t causal, float scale) {
     constexpr uint32_t DIM = 128;
     constexpr uint32_t PER = DIM / ARES_DFLASH_WARP;
     __shared__ float qs[16][DIM];
@@ -203,22 +205,23 @@ extern "C" __global__ void ares_dflash_attend(const float* qv, const float* kb, 
             for (uint32_t e = 0; e < PER; ++e) acc[e] += wj * __half2float(vr[e]);
         }
     }
-    // The rows of the block, all of them.
+    // The rows of the block: all of them, or with `causal` those up to r.
     {
+        const uint32_t seen = causal ? r + 1 : block;
         float s = -FLT_MAX;
-        if (lane < block) {
+        if (lane < seen) {
             const float* kr = kb + (uint64_t(q) * block + lane) * kv + kh * DIM;
             float dot = 0.0f;
             for (uint32_t i = 0; i < DIM; ++i) dot += kr[i] * qs[r][i];
             s = dot;
         }
         const float mn = fmaxf(m, ares_dflash_warp_max(s));
-        const float p = lane < block ? __expf(s - mn) : 0.0f;
+        const float p = lane < seen ? __expf(s - mn) : 0.0f;
         const float fix = __expf(m - mn);
         sum = sum * fix + ares_dflash_warp_sum(p);
 #pragma unroll
         for (uint32_t e = 0; e < PER; ++e) acc[e] *= fix;
-        for (uint32_t j = 0; j < block; ++j) {
+        for (uint32_t j = 0; j < seen; ++j) {
             const float wj = __shfl_sync(0xffffffffu, p, j);
             const float* vr = vb + (uint64_t(q) * block + j) * kv + kh * DIM + lane * PER;
 #pragma unroll

@@ -2110,6 +2110,7 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         _: u32,
         _: u32,
         _: u32,
+        _: bool,
         _: u32,
         _: u32,
         _: u32,

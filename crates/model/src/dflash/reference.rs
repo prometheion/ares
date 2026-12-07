@@ -9,8 +9,9 @@
 //!   at that position;
 //! - **pass**: the block `[newest token, mask x (block - 1)]` at the next
 //!   positions runs through the layers, each row attending to the stored
-//!   cells of the last `window` positions before it and to every row of the
-//!   block (not causal); the final norm, the model's head, the best `top_k`
+//!   cells of the last `window` positions before it and to the rows of the
+//!   block (every row, or with a causal drafter the rows up to its own); the
+//!   final norm, the model's head, the best `top_k`
 //!   tokens of rows 1 to `block - 1` and the selector's scores between the
 //!   candidates of neighbouring rows make the *lattice*, and the greedy walk
 //!   through it is the chain of drafts.
@@ -332,8 +333,8 @@ impl<'g> Reference<'g> {
             rope(&mut k[r * kv..(r + 1) * kv], hd, p, c.rope_base);
         }
         // Attention: row r sees the stored cells of positions above
-        // `position + r - window` (and from `from` on) and every row of the
-        // block.
+        // `position + r - window` (and from `from` on) and the rows of the
+        // block: all of them, or those up to its own when it is causal.
         let group = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
         let empty = HashMap::new();
@@ -351,7 +352,7 @@ impl<'g> Reference<'g> {
                         keys.push((&kc[kh * hd..(kh + 1) * hd], &vc[kh * hd..(kh + 1) * hd]));
                     }
                 }
-                for j in 0..b {
+                for j in 0..c.block_rows_seen(r) {
                     keys.push((
                         &k[j * kv + kh * hd..j * kv + (kh + 1) * hd],
                         &v[j * kv + kh * hd..j * kv + (kh + 1) * hd],

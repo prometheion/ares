@@ -6,7 +6,8 @@
 //!
 //! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN4_35B` (the first part of its split file); the
 //! placements of two devices need two (`ARES_TEST_DEVICES`, default `0,1`).
-//! `ARES_TEST_QWEN4_35B_MMPROJ` names its projector (`mmproj-F16.gguf`) for the image test, and
+//! `ARES_TEST_DFLASH_QWEN4_35B` names RadixArk's DFlash2 drafter (converted by
+//! `tools/dflash-gguf.py`) for its test of drafts. `ARES_TEST_QWEN4_35B_MMPROJ` names its projector (`mmproj-F16.gguf`) for the image test, and
 //! `ARES_TEST_QWEN4_35B_UNCENSORED` AtomicChat's uncensored edit in one file
 //! (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`) for its test.
 //! `ARES_TEST_QWEN4_RAM` is the RAM limit of its servers (default `8G`), `ARES_TEST_PORT` the
@@ -269,6 +270,24 @@ fn a_parting_is_judged_by_the_noise_of_the_run() {
 #[test]
 fn qwen4_35b_drafts_with_the_block_its_file_carries() {
     let Some(model) = model() else { return };
+    drafts_change_no_token(&model, "mtp", "the model's MTP block");
+}
+
+/// RadixArk's DFlash2 drafter, converted by `tools/dflash-gguf.py` and named by
+/// `ARES_TEST_DFLASH_QWEN4_35B`: the same as for the block.
+#[test]
+fn qwen4_35b_drafts_with_radixarks_dflash_drafter() {
+    let Some(model) = model() else { return };
+    let Some(drafter) = model_file("ARES_TEST_DFLASH_QWEN4_35B", "RadixArk's DFlash2 drafter")
+    else {
+        return;
+    };
+    drafts_change_no_token(&model, drafter.to_str().expect("a path"), "the DFlash drafter");
+}
+
+/// A server with `--drafters drafters`, whose plan says `plan`: drafts are verified and some
+/// accepted, and the greedy reply with drafts is the one without up to a near tie.
+fn drafts_change_no_token(model: &std::path::Path, drafters: &str, plan: &str) {
     let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
     let ram = ram();
     let flags = [
@@ -279,11 +298,11 @@ fn qwen4_35b_drafts_with_the_block_its_file_carries() {
         "--chat-var",
         "enable_thinking=false",
         "--drafters",
-        "mtp",
+        drafters,
     ];
-    let mut server = serve_model(&model, port(3), &flags, SLOW);
+    let mut server = serve_model(model, port(3), &flags, SLOW);
     let log = server.logged().join("\n");
-    assert!(log.contains("the model's MTP block"), "the plan names it: {log}");
+    assert!(log.contains(plan), "the plan names it: {log}");
     let client: &Client = &server;
     let ask = |question: &str, draft: bool| {
         let body = client.chat(
