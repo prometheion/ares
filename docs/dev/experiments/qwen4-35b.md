@@ -518,8 +518,9 @@ MiB, Q4_K_M 229 MiB on disk (754, 401 and 219 MiB of weights), 30 s for the firs
 DFlash2 of Inco AI's drafters but for one thing: its attention inside the block is causal.
 
 **Against SGLang's computation.** SGLang's `models/dflash.py` and the worker's context keys and
-values written out in numpy, on the safetensors, against Ares's CPU reference on the converted
-BF16 file (40 rows of context, random taps and a random head of 4096 rows): the block's hidden
+values written out in numpy, on the safetensors (`tools/dflash-sglang-ref.py`), against Ares's CPU
+reference on the converted BF16 file (`the_reference_computes_what_sglang_computes` in
+`crates/model/tests/dflash.rs`; 40 rows of context, random taps and a random head of 4096 rows): the block's hidden
 states 6.7e-6 apart, the 16 candidates of each of the 7 positions the same in the same order, the
 selector's scores 2.8e-6 apart, the same drafts.
 
@@ -529,29 +530,46 @@ at position 4 at a near tie (the device's pick had 0.848 of the share of the ref
 
 **Drafts right at the first load** (the server's eight questions, one card, `--ram 8G`): 0.93 of
 three as it is (± 0.07, 678 chains), 0.96 in Q4, 0.81 in Q2; the drafter as it is was kept. On the
-same build the MTP block measured 0.90 (± 0.05); with the build of "The MTP block" above, 1.25.
+same build the MTP block measured 0.90 (± 0.05) as it is, 0.88 in Q2 and 1.16 (± 0.09) in Q4, which
+was kept: the kept MTP block drafts about a quarter more right than the kept DFlash drafter (1.16
+against 0.93). With the build of "The MTP block" above, the block measured 1.25.
 RadixArk measured an AL of 4.35 in SGLang (T=1, NVFP4 target): whether the mean of the four
 streams is what the drafter was trained on is not known (its capture is in a branch of SGLang
 this survey does not have), and these numbers do not decide it.
+
+**The drafter on the card** (the ledger at the load, one card; the scratch and the ring are the
+same for every type): weights 753.9 MiB as it is (BF16), 212.3 MiB in Ares's Q4 and 124.0 MiB in
+its Q2, beside 658.2 MiB of scratch, 40.2 MiB of keys and values of the last window and 0.3 MiB of
+step records; in all 1452.6, 911.0 and 822.7 MiB. Q4_K_M (219 MiB of weights as the loader counts
+them) was checked on the device but not loaded by the server: about 918 MiB with the same scratch.
+Q3: Ares writes none of a drafter (only Q4 and Q2), and the converter makes none.
 
 **Drafts change no token** (`real_qwen4`, `qwen4_35b_drafts_with_radixarks_dflash_drafter`): one
 card, 118 drafts verified and 45 accepted, the replies parted at token 3 (" is" / " uses", 0.408
 nats behind without drafts, two replies without drafts differing by up to 2.166 before); two
 cards, 31 and 14, parted at token 3 (0.269 behind, noise 1.855). As with the MTP block, a near tie.
 
-**Speed on one card** (`measure.sh`: the prompt of 9 637 tokens, then 256 tokens of an English
-story, a German story and a Python function, greedy, thinking off; the RTX 4070, `--ram 8G`; the
-drafter as it is, BF16; A B A B with every run in its own exclusive hold; loads 1.8 to 9.0, other
-agents' builds between the runs):
+**Speed on one card, under load: not A/B-grade** (`measure.sh`: the prompt of 9 637 tokens, then 256
+tokens of an English story, a German story and a Python function, greedy, thinking off; the RTX
+4070, `--ram 8G`; the drafter as it is, BF16; A B A B with every run in its own exclusive hold). The
+machine was never quiet: the loads at the start of the runs were 1.8 to 9.0 (the rule is below 1.5),
+the 15-minute averages up to 92, with other agents' builds between the runs. The spread inside a
+cell is as large as some differences between cells (MTP's English 18.0 and 29.5, DFlash's prompt 400
+and 685). The first MTP run (its values marked *) was the first load of the MTP block: it wrote Q4
+and Q2 and measured four loads before it was ready (427 s), so its prompt rate (435 against 1208) is
+that state and not MTP's. The table says what ran; it does not say what pays. A rerun at a load
+below 1.5 with the drafters' first loads done beforehand is owed.
 
 | Drafters | Prompt tok/s | Decode tok/s, EN / DE / code (drafts accepted of verified) |
 | --- | --- | --- |
 | none | 1255, 1366 | 39.2, 38.1 / 49.8, 44.4 / 32.5, 27.2 |
-| MTP | 435, 1208 | 18.0 (32/252), 29.5 (1/13) / 25.0 (21/152), 45.7 (63/142) / 13.2 (50/362), 24.3 (83/340) |
+| MTP | 435*, 1208 | 18.0* (32/252), 29.5 (1/13) / 25.0* (21/152), 45.7 (63/142) / 13.2* (50/362), 24.3 (83/340) |
 | DFlash | 400, 685 | 24.5 (6/29), 29.9 (18/28) / 35.3 (1/13), 39.3 (1/17) / 19.8 (64/249), 20.8 (87/198) |
 | MTP and DFlash | 497, 509 | 26.7 (37/127), 24.3 (61/196) / 31.4 (55/343), 37.3 (53/205) / 18.2 (85/235), 18.7 (87/226) |
 
 The drafter costs the card 754 MiB of weights, 658 MiB of scratch and 40 MiB of ring (3 040 slots
-for experts against 3 920 without a drafter, 3 760 with the MTP block, 2 920 with both), and a prompt is no longer read layer by layer (the drafter
-reads every step's residual): the prompt at half the rate. Its drafts do not pay that back on one
-card: every decode with it was slower than without.
+for experts against 3 920 without a drafter, 3 760 with the MTP block, 2 920 with both), and a
+prompt is no longer read layer by layer (the drafter reads every step's residual), which would cost
+the prompt, as the table hints. Whether its drafts pay that back on one card these runs do not
+decide: every decode with it was slower than without, but under the load above; with acceptance as
+low as at the first load, it is not likely.
