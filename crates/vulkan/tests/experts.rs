@@ -339,6 +339,7 @@ impl<'a> Rig<'a> {
                     shape,
                     self.pool.ptr(),
                     self.table.ptr(),
+                    None,
                     self.record.ptr(),
                     self.act.ptr(),
                     self.hidden.ptr(),

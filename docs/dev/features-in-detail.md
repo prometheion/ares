@@ -158,8 +158,9 @@ Vulkan, where the kernels exist and no model runs yet.
   template refuses it (Flash-Next), on every route.
 - Priorities: `priority` (a lower number first, vLLM's) on the OpenAI routes and the header
   `x-ares-priority` on every route; the line, the places, the pages and the rows of a step go to
-  the better priority first, and running requests of a worse one give way (to the prefix cache; any gap in
-  priority is enough, no threshold, measured); a prompt of a worse priority than a generating
+  the better priority first, and running requests of a worse one give way (to the prefix cache) to a
+  request better by more than 10 (SGLang's threshold, exceeded and not reached; measured,
+  docs/dev/architecture/server.md); a prompt of a worse priority than a generating
   request takes a third of the time at most.
 - `--queue <N>`: a full line answers 503 with `Retry-After`, or takes a request of a better
   priority in place of its worst waiting one; `--timeout` for reading a request and writing an

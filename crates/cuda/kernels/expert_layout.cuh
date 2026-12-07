@@ -68,6 +68,47 @@
 // when the host has claimed the expert's group.
 #define ARES_EXPERT_ON_HOST (-2)
 
+// What the wait ends with when the expert is read where it lies in RAM (AresFarExpert).
+#define ARES_EXPERT_IN_RAM (-3)
+
+// An expert of the RAM tier that the decode kernels read where it lies, over the link (#219):
+// the addresses of its three matrices in page-locked host memory that is mapped for the device.
+// A layer that reads its misses so has a table of these next to its slot table, one per expert
+// (`far` of the kernels; null where the layer has none), which the host keeps beside the slot
+// table, under the rules of the slot table:
+//
+// - A record is published (its `gate` written, behind `up` and `down`) only once the expert's
+//   bytes are in RAM, and it is withdrawn (`gate` 0), and the RAM slot written again, only while
+//   no kernel of the layer can be reading it: between the steps.
+// - The kernels read an expert from its VRAM slot where it has one, else from RAM where its
+//   record is published, and wait for either otherwise. The two hold the same bytes.
+// - An expert the host has claimed (AresHostShare) is not published while the step is at the
+//   layer, as for a slot.
+struct AresFarExpert {
+    uint64_t gate;  // 0: the expert is not readable in RAM
+    uint64_t up;
+    uint64_t down;
+    uint64_t reserved;
+};
+
+static_assert(sizeof(AresFarExpert) == 32, "the host writes the records by offsets");
+
+// Where the down matrix of `expert` is for a kernel that runs after the gate and up kernel of the
+// same record: in its slot, or where it lies in RAM; null where it is in neither (the host
+// computes it, or it never arrived).
+static __device__ __forceinline__ const uint8_t* ares_expert_down_at(const uint8_t* pool, uint64_t stride,
+                                                                     uint32_t down_offset, const int32_t* slot_of,
+                                                                     const AresFarExpert* far, uint32_t expert) {
+    const int32_t slot = slot_of[expert];
+    if (slot >= 0) {
+        return pool + static_cast<size_t>(slot) * stride + down_offset;
+    }
+    if (far != nullptr && far[expert].gate != 0) {
+        return reinterpret_cast<const uint8_t*>(far[expert].down);
+    }
+    return nullptr;
+}
+
 // The host share of a layer. Behind it, at ARES_HOST_SUM_OFFSET, are the sums:
 // n_rows rows of n_out f32, row b's being the sum over the claimed groups
 // that row b picked of weight * expert output.

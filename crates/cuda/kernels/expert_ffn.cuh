@@ -280,6 +280,8 @@ static __device__ __forceinline__ void ares_expert_gate_up_whole_rows(
 //
 //   pool, stride, up_offset   the layer's slots (expert_layout.cuh)
 //   slot_of                   its slot table
+//   far                       its experts readable where they lie in RAM
+//                             (AresFarExpert), or null
 //   record                    the route record of the layer and step
 //   aq                        the rows' activations (quantize_act.cuh), n_rows of n_in
 //   hq, hds                   out: the hidden values of every pair, quantized:
@@ -295,7 +297,8 @@ static __device__ __forceinline__ void ares_expert_gate_up_whole_rows(
 template <class T, int NB, bool WHOLE, int WARPS = ARES_EXPERT_GU_WARPS, int P = 1>
 static __device__ __forceinline__ void ares_expert_gate_up(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,
-    const uint8_t* __restrict__ record, const int8_t* __restrict__ aq, int8_t* __restrict__ hq,
+    const AresFarExpert* far, const uint8_t* __restrict__ record, const int8_t* __restrict__ aq,
+    int8_t* __restrict__ hq,
     float2* __restrict__ hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,
     uint32_t k, uint32_t order) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
@@ -305,6 +308,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
     __shared__ float hidden[ARES_MAX_BATCH][32];
     __shared__ int32_t slot_found;
+    __shared__ const uint8_t* far_found[2];
 
     if (blockIdx.y >= ares_route_header(record)->n_groups) {
         return;
@@ -316,18 +320,32 @@ static __device__ __forceinline__ void ares_expert_gate_up(
 
     if (threadIdx.x == 0) {
         // The expert's slot, waited for if the expert is still on its way,
-        // until it has one or the host says that it computes the expert.
+        // until it has one, its bytes in RAM are published for the kernels,
+        // or the host says that it computes the expert.
         const volatile int32_t* entry = reinterpret_cast<const volatile int32_t*>(&slot_of[expert]);
         int32_t slot = *entry;
         if (slot < 0) {
             const uint32_t mine = ares_route_header(record)->token + 1u;
             const volatile uint32_t* claim =
                 host != nullptr ? reinterpret_cast<const volatile uint32_t*>(&host->claim[blockIdx.y]) : nullptr;
+            const volatile uint64_t* in_ram =
+                far != nullptr ? reinterpret_cast<const volatile uint64_t*>(&far[expert].gate) : nullptr;
             uint32_t polls = 0;
             while (slot < 0 && ++polls != ARES_EXPERT_MAX_POLLS) {
                 if (claim != nullptr && *claim == mine) {
                     slot = ARES_EXPERT_ON_HOST;
                     break;
+                }
+                if (in_ram != nullptr) {
+                    const uint64_t gate = *in_ram;
+                    if (gate != 0) {
+                        // `up` was written before `gate` (expert_layout.cuh).
+                        const volatile uint64_t* up = reinterpret_cast<const volatile uint64_t*>(&far[expert].up);
+                        far_found[0] = reinterpret_cast<const uint8_t*>(gate);
+                        far_found[1] = reinterpret_cast<const uint8_t*>(*up);
+                        slot = ARES_EXPERT_IN_RAM;
+                        break;
+                    }
                 }
                 slot = *entry;
             }
@@ -343,22 +361,23 @@ static __device__ __forceinline__ void ares_expert_gate_up(
         // The host computes this expert: nothing of it is needed here.
         return;
     }
+    // Where the expert's gate and up are: its slot, or RAM; nowhere when it never arrived.
+    const bool found = slot >= 0 || slot == ARES_EXPERT_IN_RAM;
+    const uint8_t* gate = slot >= 0 ? pool + static_cast<size_t>(slot) * stride : far_found[0];
+    const uint8_t* up = slot >= 0 ? gate + up_offset : far_found[1];
 
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t tile = blockIdx.x;
 
     if constexpr (WHOLE) {
-        if (slot >= 0) {
-            const uint8_t* gate = pool + static_cast<size_t>(slot) * stride;
+        if (found) {
             const float2* ad =
                 reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_rows) * n_in));
-            ares_expert_gate_up_whole_rows<T, NB>(gate, gate + up_offset, aq, ad, smem, mask, n_in, n_ff, tile,
-                                                  warp, lane, hidden);
+            ares_expert_gate_up_whole_rows<T, NB>(gate, up, aq, ad, smem, mask, n_in, n_ff, tile, warp, lane,
+                                                  hidden);
         }
-    } else if (slot >= 0) {
-        const uint8_t* gate = pool + static_cast<size_t>(slot) * stride;
-        const uint8_t* up = gate + up_offset;
+    } else if (found) {
         const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
         const float2* ad =
             reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_rows) * n_in));
@@ -434,7 +453,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
         // Warp b quantizes the block's 32 values of row b.
         if (((mask >> warp) & 1u) && tile * 32 + lane < n_ff) {
             // An expert that never arrived poisons the rows that wanted it.
-            const float v = slot >= 0 ? hidden[warp][lane] : __int_as_float(0x7fc00000);
+            const float v = found ? hidden[warp][lane] : __int_as_float(0x7fc00000);
             float amax = fabsf(v);
             for (int offset = 16; offset > 0; offset >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
@@ -455,7 +474,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
         for (uint32_t r = 0; r < ARES_MAX_BATCH / WARPS; r++) {
             const uint32_t row = warp + r * WARPS;
             if (((mask >> row) & 1u) && tile * 32 + lane < n_ff) {
-                const float v = slot >= 0 ? hidden[row][lane] : __int_as_float(0x7fc00000);
+                const float v = found ? hidden[row][lane] : __int_as_float(0x7fc00000);
                 float amax = fabsf(v);
                 for (int offset = 16; offset > 0; offset >>= 1) {
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
@@ -476,14 +495,15 @@ static __device__ __forceinline__ void ares_expert_gate_up(
 // Grid: ceil(n_out / (ARES_MMVQ_WARPS * ARES_MMVQ_ROWS)) blocks of
 // ARES_MMVQ_WARPS warps.
 //
-//   pool, stride, down_offset, slot_of, record   as above
+//   pool, stride, down_offset, slot_of, far, record   as above
 //   hq, hds   the pairs' hidden values, as ares_expert_gate_up wrote them
 //   out       n_rows rows of n_out f32; the experts' weighted sum is added
 //   host      the layer's host share, or null
 template <class T, int NB>
 static __device__ __forceinline__ void ares_expert_down(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,
-    const uint8_t* __restrict__ record, const int8_t* __restrict__ hq, const float2* __restrict__ hds,
+    const AresFarExpert* far, const uint8_t* __restrict__ record, const int8_t* __restrict__ hq,
+    const float2* __restrict__ hds,
     float* __restrict__ out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,
     uint32_t k) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
@@ -518,23 +538,22 @@ static __device__ __forceinline__ void ares_expert_down(
 
     for (uint32_t g = 0; g < n_groups; g++) {
         const AresExpertGroup group = groups[g];
-        const int32_t slot = slot_of[group.expert];
         const uint32_t mask = group.rows;
-        if (slot < 0 && host != nullptr && host->claim[g] == mine) {
+        if (slot_of[group.expert] < 0 && host != nullptr && host->claim[g] == mine) {
             on_host = true;
             continue;
         }
+        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
         float part[ROWS][ARES_MAX_BATCH];
 #pragma unroll
         for (int r = 0; r < ROWS; r++) {
 #pragma unroll
             for (int b = 0; b < ARES_MAX_BATCH; b++) {
                 // No slot even now: the gate and up kernel gave up waiting.
-                part[r][b] = slot >= 0 ? 0.0f : __int_as_float(0x7fc00000);
+                part[r][b] = down != nullptr ? 0.0f : __int_as_float(0x7fc00000);
             }
         }
-        if (slot >= 0) {
-            const uint8_t* down = pool + static_cast<size_t>(slot) * stride + down_offset;
+        if (down != nullptr) {
             const uint8_t* wrow[ROWS];
 #pragma unroll
             for (int r = 0; r < ROWS; r++) {
@@ -606,7 +625,8 @@ static __device__ __forceinline__ void ares_expert_down(
 template <class T, int NB, int R, int WARPS>
 static __device__ __forceinline__ void ares_expert_down_rows(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,
-    const uint8_t* __restrict__ record, const int8_t* __restrict__ hq, const float2* __restrict__ hds,
+    const AresFarExpert* far, const uint8_t* __restrict__ record, const int8_t* __restrict__ hq,
+    const float2* __restrict__ hds,
     float* __restrict__ out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,
     uint32_t k) {
     __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
@@ -639,12 +659,12 @@ static __device__ __forceinline__ void ares_expert_down_rows(
     for (uint32_t g = 0; g < n_groups; g++) {
         const AresExpertGroup& group = groups[g];
         const uint32_t mask = group.rows;
-        const int32_t slot = slot_of[group.expert];
-        if (slot < 0) {
-            if (host != nullptr && host->claim[g] == mine) {
-                on_host = true;
-                continue;
-            }
+        if (slot_of[group.expert] < 0 && host != nullptr && host->claim[g] == mine) {
+            on_host = true;
+            continue;
+        }
+        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
+        if (down == nullptr) {
             // No slot even now: the gate and up kernel gave up waiting.
 #pragma unroll
             for (int b = 0; b < NB; b++) {
@@ -657,7 +677,6 @@ static __device__ __forceinline__ void ares_expert_down_rows(
             }
             continue;
         }
-        const uint8_t* down = pool + static_cast<size_t>(slot) * stride + down_offset;
         const uint32_t first_pair = group.first_pair;
         // The expert's products of this lane's units, by row.
         float part[R][NB];
@@ -740,11 +759,11 @@ static __device__ __forceinline__ void ares_expert_down_rows(
 #define ARES_EXPERT_GATE_UP_KERNEL(NAME, T, NB)                                                 \
     extern "C" __global__ void __launch_bounds__(ARES_EXPERT_GU_WARPS * 32) NAME(              \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
-        const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
-        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
-        uint32_t order) {                                                                       \
-        ares_expert_gate_up<T, NB, false>(pool, stride, up_offset, slot_of, record, aq, hq, hds, \
-                                          host, n_in, n_ff, n_rows, k, order);                   \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
+        float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
+        uint32_t k, uint32_t order) {                                                           \
+        ares_expert_gate_up<T, NB, false>(pool, stride, up_offset, slot_of, far, record, aq, hq, \
+                                          hds, host, n_in, n_ff, n_rows, k, order);              \
     }
 
 // The same in the plain form's second shape: 4 warps of 8 values, 2 at a time, with at least
@@ -755,32 +774,34 @@ static __device__ __forceinline__ void ares_expert_down_rows(
 #define ARES_EXPERT_GATE_UP_W4_KERNEL(NAME, T, NB, MIN_BLOCKS)                                  \
     extern "C" __global__ void __launch_bounds__(4 * 32, MIN_BLOCKS) NAME(                      \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
-        const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
-        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
-        uint32_t order) {                                                                       \
-        ares_expert_gate_up<T, NB, false, 4, 2>(pool, stride, up_offset, slot_of, record, aq,   \
-                                                hq, hds, host, n_in, n_ff, n_rows, k, order);   \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
+        float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
+        uint32_t k, uint32_t order) {                                                           \
+        ares_expert_gate_up<T, NB, false, 4, 2>(pool, stride, up_offset, slot_of, far, record,  \
+                                                aq, hq, hds, host, n_in, n_ff, n_rows, k,       \
+                                                order);                                         \
     }
 
 // The same in the whole-row form.
 #define ARES_EXPERT_GATE_UP_WHOLE_KERNEL(NAME, T, NB)                                           \
     extern "C" __global__ void __launch_bounds__(ARES_EXPERT_GU_WARPS * 32) NAME(              \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
-        const uint8_t* record, const int8_t* aq, int8_t* hq, float2* hds,                       \
-        const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows, uint32_t k,   \
-        uint32_t order) {                                                                       \
-        ares_expert_gate_up<T, NB, true>(pool, stride, up_offset, slot_of, record, aq, hq, hds,  \
-                                         host, n_in, n_ff, n_rows, k, order);                    \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
+        float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
+        uint32_t k, uint32_t order) {                                                           \
+        ares_expert_gate_up<T, NB, true>(pool, stride, up_offset, slot_of, far, record, aq, hq,  \
+                                         hds, host, n_in, n_ff, n_rows, k, order);               \
     }
 
 // Defines the down kernel `NAME` for the weight type `T` and steps of up to NB rows.
 #define ARES_EXPERT_DOWN_KERNEL(NAME, T, NB)                                                    \
     extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                   \
         const uint8_t* pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,     \
-        const uint8_t* record, const int8_t* hq, const float2* hds, float* out,                 \
-        const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows, uint32_t k) {\
-        ares_expert_down<T, NB>(pool, stride, down_offset, slot_of, record, hq, hds, out, host, \
-                                n_ff, n_out, n_rows, k);                                        \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* hq, const float2* hds,    \
+        float* out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,  \
+        uint32_t k) {                                                                           \
+        ares_expert_down<T, NB>(pool, stride, down_offset, slot_of, far, record, hq, hds, out,   \
+                                host, n_ff, n_out, n_rows, k);                                  \
     }
 
 // Defines the down kernel `NAME` in rows (ares_expert_down_rows) for the weight type `T`, steps of
@@ -788,8 +809,9 @@ static __device__ __forceinline__ void ares_expert_down_rows(
 #define ARES_EXPERT_DOWN_ROWS_KERNEL(NAME, T, NB, R, WARPS)                                     \
     extern "C" __global__ void __launch_bounds__(WARPS * 32) NAME(                              \
         const uint8_t* pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,     \
-        const uint8_t* record, const int8_t* hq, const float2* hds, float* out,                 \
-        const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows, uint32_t k) {\
-        ares_expert_down_rows<T, NB, R, WARPS>(pool, stride, down_offset, slot_of, record, hq,  \
-                                               hds, out, host, n_ff, n_out, n_rows, k);         \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* hq, const float2* hds,    \
+        float* out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,  \
+        uint32_t k) {                                                                           \
+        ares_expert_down_rows<T, NB, R, WARPS>(pool, stride, down_offset, slot_of, far, record,  \
+                                               hq, hds, out, host, n_ff, n_out, n_rows, k);     \
     }

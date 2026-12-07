@@ -470,6 +470,90 @@ fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
     runtime.shutdown();
 }
 
+/// The mean host time recording a step (`host X ms recording`) of the profile lines in `lines`
+/// whose steps have one row (decode steps of one sequence without drafts).
+fn decode_recording_ms(lines: &[String]) -> Option<f64> {
+    let values: Vec<f64> = lines
+        .iter()
+        .filter(|line| line.contains(" steps of 1.0 rows"))
+        .filter_map(|line| {
+            let after = line.split("; host ").nth(1)?;
+            after.split(" ms recording").next()?.parse().ok()
+        })
+        .collect();
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// #182: the host's time recording a decode step after a long sequence has been through the
+/// engine (and left its checkpoints of recurrent state in page-locked RAM) stays near the time
+/// of a fresh engine. On an RX 9070 XT through RADV, every import of host pages cost every
+/// submission, and a step of one row took 100 ms of the host instead of 4 after a long prompt,
+/// until a restart. The 0.8B's checkpoints are smaller than the 27B's: the bound is a third
+/// more than fresh, plus 2 ms.
+#[test]
+fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines() {
+    if enabled() {
+        host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on::<Device>();
+    }
+    if vulkan_enabled() {
+        host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on::<ares_vulkan::Device>();
+    }
+}
+
+fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDevice>() {
+    eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
+    let Some(path) = env_path("ARES_TEST_QWEN35_0_8B") else {
+        return;
+    };
+    let (gguf, tokenizer) = common::opened(&path);
+    let model = Arc::new(
+        Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 8192)
+            .unwrap(),
+    );
+    // Checkpoints every 256 cells of a prompt, in up to 2 GiB of RAM: a prompt of some 6000
+    // tokens leaves about twenty of them locked.
+    let config = RuntimeConfig {
+        pages: 64,
+        cells_per_page: 128,
+        max_slots: 2,
+        cache_ram: 2 << 30,
+        checkpoint_prompt_interval: 256,
+        ..RuntimeConfig::default()
+    };
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let mut gpu = GpuConfig::new(&config, &*model);
+    let sink = lines.clone();
+    gpu.profile = Some(ares_runtime::ProfileLog {
+        steps: 16,
+        top: 0,
+        log: Arc::new(move |line| sink.lock().unwrap().push(line)),
+    });
+    let device = D::open(0);
+    let runtime = Runtime::start_gpu(model, vec![device], config, gpu).unwrap();
+    let short =
+        "Write the line 'the quick brown fox jumps over the lazy dog' four times, numbered.";
+    let take = || std::mem::take(&mut *lines.lock().unwrap());
+    ask(&runtime, 1, short, 96);
+    let fresh = decode_recording_ms(&take()).expect("profile lines of decode steps");
+    let long = "Ein Satz \u{fc}ber das Wetter am Meer, und noch einer dazu. ".repeat(450);
+    ask(&runtime, 2, &format!("{long}\nWie viele S\u{e4}tze sind das?"), 16);
+    take();
+    ask(&runtime, 3, "Count from one to forty in words, one per line.", 96);
+    let after = decode_recording_ms(&take()).expect("profile lines of decode steps");
+    if let Some(snapshot) = runtime.snapshot() {
+        eprintln!("RES counters: {:?}", snapshot.counters);
+    }
+    runtime.shutdown();
+    eprintln!(
+        "RES host recording a decode step: {fresh:.2} ms fresh, {after:.2} ms after a long sequence"
+    );
+    assert!(
+        after <= fresh * 4.0 / 3.0 + 2.0,
+        "a decode step takes the host {after:.2} ms to record after a long sequence, {fresh:.2} \
+         ms fresh"
+    );
+}
+
 /// What a request said and the probabilities it reported.
 type Answer = (String, Vec<TokenProbs>);
 

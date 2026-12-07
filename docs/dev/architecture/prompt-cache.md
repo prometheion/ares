@@ -139,7 +139,10 @@ and after a restart of the server. Nothing is written as it is computed.
   in a directory per fingerprint. A record is a header block and one part per
   device, each padded to 4096 bytes, so parts are written from and read into
   aligned buffers with direct I/O (through the page cache on a filesystem
-  without it). Pages and checkpoints lie in segment files of their own (256
+  without it). Memory the kernel refuses to pin for I/O (`EFAULT`: Vulkan's
+  page-locked memory on amdgpu, a mapping of the driver's) goes through a
+  transit buffer of 1 MiB per thread, a piece at a time, still with direct
+  I/O. Pages and checkpoints lie in segment files of their own (256
   MiB): a conversation's pages sit together, and its checkpoints, which later
   turns leave behind, age and go without taking pages along. The index is
   rebuilt from the record headers when the store is opened. One process uses

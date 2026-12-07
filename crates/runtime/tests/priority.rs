@@ -19,8 +19,10 @@ fn model() -> Arc<SyntheticModel> {
     Arc::new(SyntheticModel::new(config).unwrap())
 }
 
+/// A runtime where any better priority takes a running request's place (a gap
+/// of 0 through the config), so that the tests below can use small differences.
 fn runtime(model: &Arc<SyntheticModel>, slots: u32, queue: Option<u32>) -> Runtime {
-    runtime_with_gap(model, slots, queue, 1)
+    runtime_with_gap(model, slots, queue, 0)
 }
 
 fn runtime_with_gap(
@@ -79,15 +81,17 @@ fn a_better_priority_takes_the_place_of_a_running_request_which_comes_back_the_s
 }
 
 #[test]
-fn a_running_request_gives_way_only_to_a_priority_better_by_the_gap() {
+fn a_running_request_gives_way_only_to_a_priority_better_by_more_than_the_gap() {
     let model = model();
-    // A gap of 10: priority 0 is 5 better than the request that runs, which
-    // keeps its place and ends; priority -5 is 10 better, and takes it.
-    let rt = runtime_with_gap(&model, 1, None, 10);
+    assert_eq!(RuntimeConfig::default().priority_gap, 10, "SGLang's default");
+    // The default gap, 10: priority 0 is 5 better than the request that runs,
+    // which keeps its place and ends; so does priority -5, 10 better, as the
+    // gap has to be exceeded; priority -6, 11 better, takes the place.
+    let rt = runtime_with_gap(&model, 1, None, RuntimeConfig::default().priority_gap);
     let background = "a long answer in the background";
     let alone = alone(&rt, background, Some(600));
     let mut queued = Vec::new();
-    for (priority, outranked) in [(0, 0), (-5, 1)] {
+    for (priority, outranked) in [(0, 0), (-5, 0), (-6, 1)] {
         let long = start(&rt, ranked(background, 600, 5)).unwrap();
         let head = long.wait_for_text(20);
         let before = snapshot(&rt).counters;
@@ -99,16 +103,28 @@ fn a_running_request_gives_way_only_to_a_priority_better_by_the_gap() {
         let long = long.finish();
         assert_eq!(head + &long.text, alone.text);
     }
-    assert!(queued[0] > queued[1], "the one that waited was queued longer: {queued:?}");
+    assert!(
+        queued[0] > queued[2] && queued[1] > queued[2],
+        "the ones that waited were queued longer: {queued:?}"
+    );
 }
 
 #[test]
-fn a_gap_of_no_priority_is_refused_at_start() {
+fn a_gap_of_none_gives_way_to_any_better_priority_and_to_no_other() {
+    // What the gap of 1 did before it was exceeded, not reached: with the
+    // gap at 0 through the config a request 1 better takes the place, and one
+    // of the same priority does not.
     let model = model();
-    let host = HostExecutor::new(model.clone(), model.config().max_rows, 1);
-    let config = RuntimeConfig { priority_gap: 0, warm_up: false, ..RuntimeConfig::default() };
-    let error = Runtime::start(model.clone(), Box::new(host), config).unwrap_err();
-    assert!(error.to_string().contains("at least 1"), "{error}");
+    let rt = runtime_with_gap(&model, 1, None, 0);
+    for (priority, outranked) in [(5, 0), (4, 1)] {
+        let long = start(&rt, ranked("a long answer in the background", 600, 5)).unwrap();
+        long.wait_for_text(20);
+        let before = snapshot(&rt).counters;
+        start(&rt, ranked("an urgent question", 8, priority)).unwrap().finish();
+        let after = snapshot(&rt).counters;
+        assert_eq!(after.requests_outranked - before.requests_outranked, outranked, "{priority}");
+        long.finish();
+    }
 }
 
 #[test]

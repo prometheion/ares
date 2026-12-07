@@ -260,6 +260,8 @@ enum Source {
     /// Host memory, imported: `len` bytes at `ptr`, owned by `pages` when this crate made
     /// them (otherwise by the caller of [`DeviceBuffer::import_host_range`]).
     ImportHost { ptr: *mut u8, len: usize, pages: Option<Arc<HostPages>> },
+    /// Fresh host memory of the driver, which the host maps ([`DeviceBuffer::host`]).
+    Host,
 }
 
 /// An allocation of device memory, freed when dropped.
@@ -364,6 +366,35 @@ impl DeviceBuffer {
         Self::allocate(device, len as u64, Source::ImportHost { ptr, len, pages: None })
     }
 
+    /// `len` zeroed bytes of host memory that the driver allocates for `device` and the host
+    /// maps for the life of the buffer: the device copies from and to it and its kernels read
+    /// and write it over the bus, as an import of host pages ([`DeviceBuffer::import_host`]),
+    /// but only this device can. Returns the buffer and the start of the mapping.
+    ///
+    /// Unlike an import it costs no submission anything on RADV (#182): an import of host
+    /// pages is a buffer of the user's memory to amdgpu, which RADV names in every submission
+    /// (with buffer device addresses on, every allocation that is not the device's own is in
+    /// its list of buffers resident for every submission, `radv_amdgpu_winsys_bo_make_resident`),
+    /// and amdgpu looks up every page of every such buffer in each submission again
+    /// (`amdgpu_cs_parser_bos`, `amdgpu_ttm_tt_get_user_pages`): the host's time in a
+    /// submission grows with the bytes imported. Memory the driver allocates without export
+    /// is the device's own (`AMDGPU_GEM_CREATE_VM_ALWAYS_VALID`), in no submission's list.
+    pub(crate) fn host(device: &Device, len: usize) -> Result<(Self, NonNull<u8>)> {
+        let buffer = Self::allocate(device, len as u64, Source::Host)?;
+        let raw = device.raw();
+        // SAFETY: the memory is host-visible (the rules of `Source::Host`), bound to the
+        // buffer and not mapped yet; it stays mapped until it is freed with the buffer.
+        let mapped = unsafe {
+            raw.map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .check("vkMapMemory")?;
+        let ptr = NonNull::new(mapped.cast::<u8>())
+            .ok_or_else(|| Error::invalid("host allocation", "the driver mapped memory at null"))?;
+        // SAFETY: the mapping covers at least `len` writable bytes that nothing else uses yet.
+        unsafe { ptr.as_ptr().write_bytes(0, len) };
+        Ok((buffer, ptr))
+    }
+
     /// Exports the memory of a buffer made with
     /// [`DeviceBuffer::new_exportable`]. Every call gives a new descriptor, to
     /// be imported once by [`DeviceBuffer::import`].
@@ -391,7 +422,7 @@ impl DeviceBuffer {
         // Storage and the address are for kernels; both transfer bits for the
         // copy commands of streams and of `write` and `read`.
         let handle_type = match &source {
-            Source::Local => vk::ExternalMemoryHandleTypeFlags::empty(),
+            Source::Local | Source::Host => vk::ExternalMemoryHandleTypeFlags::empty(),
             Source::Export(kind) => kind.flag(),
             Source::ImportFd(shared) => shared.kind.flag(),
             Source::ImportHost { .. } => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
@@ -453,6 +484,7 @@ impl DeviceBuffer {
                 type_bits &= props.memory_type_bits;
                 rules = HOST_RULES;
             }
+            Source::Host => rules = HOST_RULES,
             _ => {}
         }
         let Some(memory_type) = pick_memory_type(&device.physical().memory, type_bits, rules)
@@ -468,6 +500,7 @@ impl DeviceBuffer {
             ));
         };
         let imported = matches!(source, Source::ImportFd(_) | Source::ImportHost { .. });
+        let host = matches!(source, Source::ImportHost { .. } | Source::Host);
         if !imported
             && let Err(error) = check_fits_heap(
                 &device.physical().memory,
@@ -481,7 +514,7 @@ impl DeviceBuffer {
         }
         // A large allocation of fresh memory waits for memory the driver is still giving back
         // and is described afterwards (`placement`).
-        let mut watch = (!imported && requirements.size >= LARGE_ALLOCATION)
+        let mut watch = (!host && !imported && requirements.size >= LARGE_ALLOCATION)
             .then(|| Watch::begin(device, memory_type, requirements.size));
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -554,7 +587,7 @@ impl DeviceBuffer {
                 let _ = shared.fd.into_raw_fd();
                 (None, None)
             }
-            Source::Local => (None, None),
+            Source::Local | Source::Host => (None, None),
         };
         // SAFETY: the memory is at least as large as the buffer requires and
         // is bound once, at offset 0.
@@ -569,7 +602,9 @@ impl DeviceBuffer {
         // bufferDeviceAddress feature is enabled.
         let address = unsafe { raw.get_buffer_device_address(&address_info) };
         let ptr = DevicePtr(address);
-        let reserved = if imported { 0 } else { requirements.size };
+        // Device memory that this crate allocated, for a device without a memory budget; host
+        // memory is none.
+        let reserved = if imported || host { 0 } else { requirements.size };
         device.register_buffer(ptr, buffer, len);
         device.count_allocation(reserved);
         if let Some(watch) = watch {

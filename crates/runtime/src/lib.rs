@@ -100,7 +100,7 @@ pub use model::{
 pub use profile::ProfileLog;
 pub use ram::{
     CacheBuffer, ContextLock, ContextRegion, ContextShort, LockedChunk, Look, Machine, Meminfo,
-    MemorySource, PinnedRam, PlaceChunks, Rule, Verdict,
+    MemorySource, MomentBooking, PinnedRam, PlaceChunks, Rule, Verdict,
 };
 pub use record::{
     Commit, DraftChances, FREED_PER_RECORD, ImageRun, InnerSave, PageCopy, RecordFull, RecordView,

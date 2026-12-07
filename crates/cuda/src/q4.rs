@@ -110,8 +110,15 @@ const _: () = {
     assert!(std::mem::offset_of!(AttnItem, total) == 24);
 };
 
-/// The most blocks of a sequence the selection handles: 262 144 cells of 4.
-pub const SELECT_MAX_BLOCKS: u32 = 65_536;
+/// The most blocks of a sequence the selection handles (8 388 608 cells of 4): the selection
+/// counts the digits of the scores of four threads in 16 bits (`kernels/q4_select.cuh`), and
+/// nothing else of it grows with the length. Until 2026-12-07 it was 65 536 blocks (262 144
+/// cells), which nothing checked, and a longer sequence wrote past the kernel's shared memory
+/// (#236).
+pub const SELECT_MAX_BLOCKS: u32 = 1 << 21;
+/// The most blocks a row takes ([`IndexerShape::top_k`] / [`IndexerShape::block`]): the picks of a
+/// row are a list in the selection's shared memory.
+pub const SELECT_MAX_PICKS: u32 = 4096;
 /// The most pieces a list is cut into by [`Q4Kernels::hand_over`].
 pub const HAND_OVER_MAX_PIECES: u32 = 64;
 
@@ -219,8 +226,14 @@ impl IndexerShape {
         if !matches!(self.block, 1 | 2 | 4) {
             return bad(format!("blocks of {} cells (1, 2 or 4)", self.block));
         }
-        if self.top_k == 0 || !self.top_k.is_multiple_of(self.block) || self.top_k > 32_768 {
-            return bad(format!("a budget of {} cells", self.top_k));
+        if self.top_k == 0
+            || !self.top_k.is_multiple_of(self.block)
+            || self.top_k / self.block > SELECT_MAX_PICKS
+        {
+            return bad(format!(
+                "a budget of {} cells in blocks of {} (at most {SELECT_MAX_PICKS} blocks)",
+                self.top_k, self.block
+            ));
         }
         if !self.rope_dim.is_multiple_of(2) || self.rope_dim > self.key_dim {
             return bad(format!("{} rotated values of {}", self.rope_dim, self.key_dim));
@@ -933,8 +946,10 @@ impl Q4Kernels {
             .u32(shape.top_k)
             .u32(rule as u32)
             .u32(cap);
+        // The list of a row's picks in shared memory.
+        let shared = (shape.top_k / shape.block + 2) * 4;
         // SAFETY: the argument list matches ares_q4_select.
-        unsafe { self.select.launch(stream, [n_rows, 1, 1], [256, 1, 1], 0, args) }
+        unsafe { self.select.launch(stream, [n_rows, 1, 1], [256, 1, 1], shared, args) }
     }
 
     /// Hands the lists of [`Q4Kernels::select`] to the attention kernels. The
@@ -1797,6 +1812,25 @@ impl Q4Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The budget of a row is at most [`SELECT_MAX_PICKS`] blocks: the selection keeps its picks
+    /// in a list of `top_k / block + 2` words sized by that (#236). Past it the list would
+    /// overflow, so the shape is refused; this also narrows the cells of a budget in small
+    /// blocks (blocks of 1 take at most 4096 cells).
+    #[test]
+    fn the_indexer_budget_is_at_most_the_selections_picks() {
+        let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };
+        assert!(shape.check().is_ok());
+        for block in [1, 2, 4] {
+            let most = SELECT_MAX_PICKS * block;
+            assert!(IndexerShape { block, top_k: most, ..shape }.check().is_ok(), "{block}");
+            let past = IndexerShape { block, top_k: most + block, ..shape }.check();
+            let error = past.unwrap_err().to_string();
+            assert!(error.contains("at most 4096 blocks"), "{error}");
+        }
+        assert!(IndexerShape { top_k: 0, ..shape }.check().is_err());
+        assert!(IndexerShape { top_k: 2046, ..shape }.check().is_err());
+    }
 
     #[test]
     fn a_stage_row_holds_its_run_of_blocks_wherever_it_begins() {

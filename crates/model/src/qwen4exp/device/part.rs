@@ -392,6 +392,10 @@ pub struct ExpertAt {
     pub table: DevicePtr,
     /// The pool the layer's slots are in.
     pub pool: DevicePtr,
+    /// The layer's experts that the decode kernels read where they lie in RAM
+    /// (`ares_cuda::FarExpert`, #219); `None` where the device does not read
+    /// its misses so.
+    pub far: Option<DevicePtr>,
     /// Where the host claims experts it computes itself and delivers their
     /// sums (`ares_cuda::HostShare`); `None` when every missing expert is
     /// uploaded.
@@ -2796,6 +2800,7 @@ impl Part {
                 &w.shape,
                 at.pool,
                 at.table,
+                at.far,
                 record,
                 m,
                 self.at(s.hidden),

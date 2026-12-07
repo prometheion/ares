@@ -55,6 +55,7 @@ repository and are not needed to build, run or test Ares.
 | [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back |
 | [`kernel-profile.md`](experiments/kernel-profile.md) | where the steps of both models go by kernel family on both cards, the price of a step by its rows, the ranked levers of the pass over all kernels |
 | [`vulkan-step.md`](experiments/vulkan-step.md) | where a decode step of the 27B on Vulkan goes on the RTX 4070 (the step profile): the device's time in commands and between them, the host's, the lighter barriers, sooner batches and independent products against main (#134) |
+| [`vulkan-host-after-long.md`](experiments/vulkan-host-after-long.md) | #182: the host's time of a step on Vulkan after a long sequence, short chats before and after it on the RTX 4070 with and without the fix, and the 31k-cell attention launches that sometimes take 24 times as long |
 | [`vulkan-mixture-kernels.md`](experiments/vulkan-mixture-kernels.md) | the first Vulkan kernels of the mixture models (router, experts, stream mixer, exact product, block scores, selection) timed against CUDA's on the RTX 4070 and the RTX 3060 (#42) |
 | [`merge-bits.md`](experiments/merge-bits.md) | the tensor split's merges in f32, f16, bf16, fp8 and int8 on the link: quality against the exact sum and speed |
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, the expert slots giving VRAM to a program that grows on the card, plans and speed without a cap |
@@ -78,6 +79,7 @@ repository and are not needed to build, run or test Ares.
 | [`serving-engines-code-survey.md`](studies/serving-engines-code-survey.md) | 2026-11-10 | How vLLM, SGLang, FlashInfer and others build their fast parts, read in their code |
 | [`moe-offload-survey.md`](studies/moe-offload-survey.md) | 2026-11-10 | How the engines Run My AI credits offload mixtures of experts |
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: Strata-HotRod, TokenWing and Strata in their code, a design under the drive's budget, predictors measured offline, stand-ins as a cost-aware pruning rule, a ranked plan |
+| [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels: each kernel family against Ares's, the tensor cores' rates on our cards, what GGUF can carry, ranked levers |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
 | [`kvarn-notes.md`](studies/kvarn-notes.md) | 2026-11-09 | Notes on KVarN (beellama.cpp) and TurboQuant K/V formats |

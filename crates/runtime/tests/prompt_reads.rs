@@ -75,7 +75,7 @@ fn prompt(seed: u64) -> Vec<Vec<Vec<u32>>> {
 /// rows pick that have no VRAM slot come through transit, a round at a time, and the heat
 /// learns what the rows picked.
 fn step(rig: &mut Rig, rows: &[&[Vec<u32>]]) {
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     for layer in 0..LAYERS {
         let mut counts = [0u32; EXPERTS as usize];
         for row in rows {
