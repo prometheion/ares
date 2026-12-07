@@ -376,17 +376,30 @@ as `crates/cuda/examples/far_attention_bench.rs` does), and what an expert's upl
 there. `plan::near_pages` weighs them: a page in RAM costs a decode row
 `128 x far_cell x layers` where the row reads all of it (a context within the indexer's dense
 limit, 2051 cells), and `dense_limit / n` of that at a context of `n`; its VRAM as expert
-slots spares a row `page bytes / expert bytes x used / count` misses, each an upload at most
-(the CPU computes a miss when that is cheaper, which is not known before the store ran; a
-layer's average pick rate is more than the coldest slot's). A page in VRAM pays at contexts up
-to `dense_limit x cost / gain` tokens, and that many of the first pages stay near, at least
-page 0 and at most what half of the room above the slots' floors beside the indexer's keys
-holds (`plan::NEAR_SHARE`). The costs and gains of all devices count, and the pool takes one
-number: the runtime books far pages by page (`FarPages::first`). Zero pages beyond page 0 is a
-result the log says as such. A model without experts gains nothing from the VRAM and keeps as
-many as it has room for (the dense pipeline takes the same call once it has far pools). The
-load says what it measured and decided (`plan: near pages of K and V: ...`); the outlook
-(`ares setup`, the self-check) measures nothing and counts page 0 alone.
+slots spares a row `page bytes / expert bytes x used / count` misses (a layer's average pick
+rate, more than the coldest slot's), each at the price of a miss where it is served from
+(`plan::miss_price`, review 1): an upload where the tier of experts in RAM holds all it wants,
+and for the share of its want the RAM does not hold (`KvRam::tier_held`, beside the K and V of
+the context) a read of the expert from the drive besides, at the rate the load measures on the
+model's file where the tier is short (32 MiB at random places from four threads, as the
+self-check reads; a read of 2 MiB at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a
+machine short of RAM, #194, a slot spares several times more and fewer pages stay near). The
+heat of the experts counts as even, so the drive's share of the misses is not understated, nor
+the gain. Where a device's slots beside page 0 and the keys hold every expert of its layers,
+the VRAM of its first pages spares no miss (`NearPrice::free_pages`), and those stay near. A
+page in VRAM pays at contexts up to `dense_limit x cost / gain` tokens, and that many of the
+first pages stay near, at least page 0 and at most half of what is left above the slots' floors
+once page 0 and the indexer's keys of the context wanted have their room, the keys counted at
+the share they are fitted with (`plan::near_room`, `plan::NEAR_SHARE`): so the near pages never
+shorten the context the outlook names (review 1: counted at a share of 1 while the keys were
+fitted at `KEYS_SHARE`, they cut the 35B's own 1M context to 807k to 1006k tokens on a card
+with 2.6 to 3.4 GiB above the floor). The costs and gains of all devices count, and the pool
+takes one number: the runtime books far pages by page (`FarPages::first`). Zero pages beyond
+page 0 is a result the log says as such. A model without experts gains nothing from the VRAM
+and keeps as many as it has room for (the dense pipeline takes the same call once it has far
+pools). The load says what it measured and decided (`plan: near pages of K and V: ...`, with
+what the tier holds and the drive's rate); the outlook (`ares setup`, the self-check) measures
+nothing and counts page 0 alone.
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the

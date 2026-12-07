@@ -8,9 +8,10 @@
 //! the model's geometry over the same cells once in VRAM and once in RAM, and divides the
 //! difference by the cells read: what a cell of one layer costs a decode row from RAM. A page
 //! kept in VRAM saves that for every cell of it a row reads, and takes VRAM the expert slots
-//! would have: the price of a miss they would have spared is an expert's upload over the same
-//! link, which is timed too. The CPU computes a miss when that is cheaper, which is not known
-//! before the store has run; the upload is the dearest way a miss from RAM is served.
+//! would have: a miss they would have spared costs an expert's upload over the same link, which
+//! is timed too, where the tier of experts in RAM holds the expert, and a read from the drive
+//! before it where no tier does; the server prices that part (`plan::miss_price`), from what
+//! the RAM holds of the tier's want and the drive's rate.
 //!
 //! What the measurement takes: a few MiB of VRAM and of page-locked RAM for a moment, the
 //! attention module once more, and some milliseconds per device.

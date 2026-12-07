@@ -560,6 +560,26 @@ free top is given back), reused by the next load. The unload now gives it back
 and in 4.5 and 5.1 s with it (the stop joins the threads of a model that has just answered; the
 trim is not seen in it); the loads took 6.2 to 18.4 s.
 
+**Near pages with a miss priced where it is served from** (review 1 of the branch, 06:33, RTX 4070
+alone, load 4 to 6; one load each, `--parallel 1 --drafters none`). The rule now prices a miss of
+the slots as an upload plus, for the share of the tier's want the RAM does not hold beside the
+K and V of the context, a read from the drive (measured on the model's file, 32 MiB at random
+places), and leaves the keys of the context wanted their room at the share they are fitted with:
+
+| `--ram`, context | Tier holds | Drive (measured) | A miss | Its VRAM as slots, a row | Pays up to | Near pages |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8G, 262 144 | 40 % | 995 MiB/s, 32 ms | 1296 us | 27.0 us | 6 153 tokens | 48 |
+| 15G, 262 144 | 94 % | 1.12 GiB/s, 28 ms | 191 us | 4.0 us | 41 361 tokens | 323 |
+| 15G, its own (735k) | 53 % | 1.01 GiB/s, 31 ms | 983 us | 20.5 us | 8 156 tokens | 63 |
+| 16G, 1 048 576 | 37 % | 1.02 GiB/s, 31 ms | 1281 us | 26.7 us | 5 906 tokens | 46 |
+
+A cell from RAM cost 62.8 to 63.6 ns a layer and an upload 86 us, as before; the count now follows
+the RAM: at `--ram 8G`, with 2 268 experts (4.56 GiB) on the drive, 48 pages instead of about 740.
+The tier's share is taken with the K and V of the whole pool in use (the worst case for the tier),
+so at 262 144 and `--ram 15G` 6 % of the want counts as on the drive although a short context
+leaves the tier all of it. Each load answered a short question (51 tokens/s at `--ram 15G`, 15.7
+at `--ram 8G`).
+
 **The floor of two places and the near pages together** (the final build of the branch, RTX 4070
 alone, `followup.sh`, `--ram 15G --context 262144 --parallel 1 --drafters none`, 05:10 at load 35
 with the branch's host checks building beside it, so the times are not a comparison): after the
