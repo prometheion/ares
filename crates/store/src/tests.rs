@@ -218,6 +218,67 @@ fn parts_are_read_into_aligned_buffers_outside_of_the_store() {
 }
 
 #[test]
+fn memory_the_kernel_cannot_pin_goes_through_the_transit_buffer_with_direct_io() {
+    use crate::transit_probe::{REFUSE, USED};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("transit");
+    let probe = dir.0.join("probe");
+    let direct = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+        .is_ok();
+    if !direct {
+        eprintln!("SKIP: the temp dir's filesystem has no direct I/O");
+        return;
+    }
+    let mut store = PageStore::open(&dir.0, fingerprint("t"), Config::default()).unwrap();
+    let hash = root_hash().extend(&[1; 4]);
+    // Longer than the transit buffer, so it goes in pieces.
+    let mut source = Aligned::new(5 * BLOCK);
+    for (i, byte) in source.iter_mut().enumerate() {
+        *byte = (i * 7 + i / BLOCK) as u8;
+    }
+    let len = 4 * BLOCK + 123;
+    let small = [1u8, 2, 3];
+
+    // As Vulkan's page-locked memory on amdgpu: every direct I/O on the
+    // caller's buffer fails with EFAULT.
+    REFUSE.set(true);
+    USED.set(0);
+    let mut pending =
+        store.begin(Kind::Page, hash, root_hash(), 1, &[len as u32, 3]).unwrap().unwrap();
+    pending
+        .write(&[Part { buf: &source, len, tag: 1 }, Part { buf: &small, len: 3, tag: 2 }])
+        .unwrap();
+    assert!(store.commit(pending).is_some());
+    // The aligned part and the header block; the small part is not aligned
+    // and goes through the page cache as before.
+    assert_eq!(USED.get(), 2);
+
+    let located = store.locate(Kind::Page, hash).unwrap();
+    let mut a = Aligned::new(5 * BLOCK);
+    located.read_part(0, &mut a).unwrap();
+    assert_eq!(USED.get(), 3);
+    let mut b = [0u8; 3];
+    located.read_part(1, &mut b).unwrap();
+    assert!(located.verify(&[&a[..len], &b]));
+    assert_eq!(a[..len], source[..len]);
+
+    // Without the refusal the same record reads straight into the buffer.
+    REFUSE.set(false);
+    let mut direct_read = Aligned::new(5 * BLOCK);
+    located.read_part(0, &mut direct_read).unwrap();
+    assert_eq!(USED.get(), 3);
+    assert_eq!(direct_read[..len], source[..len]);
+    drop(store);
+    let mut store = PageStore::open(&dir.0, fingerprint("t"), Config::default()).unwrap();
+    assert!(store.locate(Kind::Page, hash).is_some(), "the header written in transit");
+}
+
+#[test]
 fn the_least_recently_used_segments_go_when_the_limit_is_reached() {
     let dir = TempDir::new("limit");
     // Three records per segment, room for four segments.

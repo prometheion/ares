@@ -96,9 +96,10 @@ pub struct WorkProfile {
     /// the stream had a previous take: on a stream taken once a step, the device's time between
     /// steps.
     pub before_ns: Option<f64>,
-    /// Submissions to the device's queue and host waits for it, with their time, since the
-    /// stream's last take (device-wide: every stream of the device counts).
+    /// Submissions to the device's queue and host waits for it, with the host's time in each,
+    /// since the stream's last take (device-wide: every stream of the device counts).
     pub submits: u64,
+    pub submit_ns: u64,
     pub host_waits: u64,
     pub host_wait_ns: u64,
     /// Batches submitted whose timestamps could not be read (the driver said they were not
@@ -122,6 +123,7 @@ impl WorkProfile {
             *self.before_ns.get_or_insert(0.0) += before;
         }
         self.submits += other.submits;
+        self.submit_ns += other.submit_ns;
         self.host_waits += other.host_waits;
         self.host_wait_ns += other.host_wait_ns;
         self.unread += other.unread;
@@ -169,8 +171,10 @@ impl WorkProfile {
         }
         let _ = write!(
             line,
-            "; host: {:.1} submits and {:.1} waits a step ({:.2} ms waiting)",
+            "; host: {:.1} submits a step ({:.2} ms submitting) and {:.1} waits ({:.2} ms \
+             waiting)",
             per_step(self.submits),
+            self.submit_ns as f64 / steps.max(1) as f64 / 1e6,
             per_step(self.host_waits),
             self.host_wait_ns as f64 / steps.max(1) as f64 / 1e6,
         );
@@ -326,6 +330,7 @@ mod tests {
             busy_ns: 4e6,
             between_batches_ns: 2e6,
             submits: 6,
+            submit_ns: 500_000,
             host_waits: 2,
             host_wait_ns: 3_000_000,
             ..WorkProfile::default()
@@ -341,7 +346,12 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.contains("3.0 submits and 1.0 waits a step (1.50 ms waiting)"), "{line}");
+        assert!(
+            line.contains(
+                "3.0 submits a step (0.25 ms submitting) and 1.0 waits (1.50 ms waiting)"
+            ),
+            "{line}"
+        );
         // The timed events' stamps are no command: the shortest is the fast kernel.
         assert!(line.contains("; shortest fast 500.0 us;"), "{line}");
         assert!(line.contains("top: slow 1.50 ms (1.0x, 1500.0 us)"), "{line}");
