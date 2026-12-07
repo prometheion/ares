@@ -835,8 +835,8 @@ the model's slots count its 40 layers only):
 | both cards, `--ram 16G` | 136 / 60 | 8 720 / 8 400 (-3.7 %) | 2 000 / 2 400 |
 
 So with the block the model has fewer of its experts in VRAM and more in RAM (the RAM tier is
-larger with it, 14.56 against 13.90 GiB on one card), and short answers, which take no loan, pay
-for the VRAM share as for the RAM share.
+larger with it, 14.56 against 13.90 GiB on one card). Short answers take no loan, so they could
+pay for the VRAM share as well as for the RAM share; the VRAM share alone does not slow them (below).
 
 **A long prompt on one card** (`--devices 0 --ram 15G --context 140000 --parallel 1`, a request of
 121 324 tokens): without the block 2 194 tok/s (55 s, 4.3 GiB from the drive). With it, main and the
@@ -863,9 +863,13 @@ the drive gives from run to run.
 17:53, loads 1.44 and 1.42): the prompts of the short answers (12 to 19 new tokens) took 163 to 180
 ms without the block and 211 to 265 ms with it; their decodes took the same (17 against 20 ms, 219
 against 245, 526 against 480). The prompts read more from the drive with the block (the 9.6k prompt
-964 against 842 MiB): its embedding rows (272.8 MiB page-locked) and its experts' share of the RAM
-tier leave the model's experts less. A draft vocabulary would cut the rows; the share of the tier
-follows the block's heat.
+964 against 842 MiB). Not the VRAM the block takes from the model: without the block, a cap of
+`--vram 11.0G` that leaves the model 3 280 slots in VRAM instead of 3 640 (360 fewer, where the
+block takes 200) left the short prompts at 185, 191 and 171 ms and 173, 184 and 161 ms, against 194,
+235 and 180 and 180, 189 and 173 without the cap (`ab-vram.sh`, A B A B, 20:57 to 21:30, loads 1.38
+to 1.49 at the starts). So the RAM side is what is left to look at: the block's embedding rows
+(272.8 MiB page-locked, which the page cache loses), its 181 RAM slots and what its heat moves in
+the RAM tier. A draft vocabulary would cut the rows; the share of the tier follows the block's heat.
 
 **Drafting pauses beside a pass, main against the branch** (review of #192; `conc.sh`, both cards,
 `--ram 8G --drafters mtp`, main at 1eeb6b76 A against the branch at 1a8833d5 B, each run in its own
@@ -889,5 +893,28 @@ story right after a long prompt, when the block's slots come back empty and fill
 of it, decodes as fast as on main (85.4 and 87.9 against 87.9 and 87.6 tok/s) and reads 47 and 19
 MiB more from the drive than the run of main before it. Load and unload take the same time. So the
 drafting pause costs nothing measurable here, and the loan keeps taking the block's slots while
-sequences generate. The same pairs on one card were not run: from 18:42 the machine's load stood at
-7 to 45 (builds of other work), and the one run made then (main) is not counted.
+sequences generate.
+
+The same on the RTX 4070 alone (`--devices 0 --ram 15G --drafters mtp`, 20:06 to 20:57, loads 1.43
+to 1.49 at the starts, other work's builds running beside some of them; a run at 18:42 at load 7.4
+is not counted):
+
+| Run | Load, unload | Prompt alone | Story after it (its drafts) | The pass beside the story | The story before / during / after the pass | Its drafts |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 main | 5.8 s, 806 ms | 1 888 tok/s | 66.9 tok/s (12) | 5 738 ms | 72.9 / 17.8 / 84.9 tok/s | 926, 522 accepted |
+| B1 branch | 5.7 s, 798 ms | 1 807 | 72.8 (171) | 5 618 ms | 70.7 / 18.7 / 81.8 | 933, 471 |
+| A2 main | 5.6 s, 785 ms | 1 910 | 75.3 (170) | 5 715 ms | 71.0 / 18.7 / 83.9 | 956, 525 |
+| B2 branch | 6.0 s, 804 ms | 2 066 | 66.9 (13) | 5 590 ms | 69.2 / 19.1 / 81.5 | 857, 436 |
+
+Beside the pass the story is as fast on the branch (17.8 and 18.7 against 18.7 and 19.1 tok/s) and
+the pass 2 % faster. The story right after the first prompt drafted in one run of each and hardly at
+all in the other (the per-step choice; 66.9 tok/s without drafts, 72.8 to 75.3 with them), so it
+says nothing of the branch. Outside the pass, though, the long story decoded 2 to 4 % slower on the
+branch in both pairs (70.7 and 69.2 against 72.9 and 71.0 before it, 81.8 and 81.5 against 84.9 and
+83.9 after it), and fewer of its drafts were accepted (50 and 51 % against 56 and 55 %): on one card
+the block's slots come back from each loan empty and fill again from the 181 slots RAM holds of it
+and from the drive, and until they do its links leave out the experts they miss. On both cards, with
+160 slots in VRAM and 48 in RAM, no such difference showed (55 and 60 % accepted on main, 58 and 54
+% on the branch). That cost follows every loan, not the pause, so lending the block's slots only
+while no sequence generates would not remove it; filling the block's slots first when a loan comes
+back might (issue text in the hand-back of #192).

@@ -210,7 +210,9 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   that generates beside a pass drafts nothing until the pass is done; measured on both cards
   that cost nothing (the pass's pieces take most of the time: the sequence wrote 17 to 18
   tokens a second beside it on main and with the pause alike, and the pass ran 2 to 5 % faster:
-  `docs/dev/experiments/qwen4-35b.md`, "Drafting pauses beside a pass").
+  `docs/dev/experiments/qwen4-35b.md`, "Drafting pauses beside a pass"). What a loan does cost on
+  one card is after it: the block's slots come back empty, and until the promotions have filled
+  them a sequence decoded 2 to 4 % slower, with fewer drafts accepted (open, #192's follow-up).
 - *Steps beside a loan.* A step that runs while the slots are lent (a generating sequence's
   rounds between the pieces of a pass, or the first step after a wide one) finds a layer with
   a row's picks in VRAM, below the floor its RAM slots were planned beside (`Floors`: the two
