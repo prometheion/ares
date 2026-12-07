@@ -9,7 +9,7 @@ use ares_runtime::expert_store::StoreConfig;
 
 use super::super::feed::Layout;
 use super::super::options::ModelOptions;
-use super::super::part::{Frame, MTP_KV, Options, PartShape};
+use super::super::part::{Frame, Options, PartShape};
 use super::super::placement::{
     Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
 };
@@ -318,19 +318,10 @@ pub fn page_parts(
     )
 }
 
-/// The options of the MTP block's part beside a head's part opened with `part`:
-/// one layer that drafts up to the decode kernels' rows, in the block's cache
-/// format.
+/// The options of the MTP block's part beside a head's part opened with `part`
+/// (`device/mtp.rs`).
 pub(super) fn mtp_block_options(part: &Options) -> Options {
-    Options {
-        kv: MTP_KV,
-        max_rows: MAX_BATCH,
-        logit_rows: MAX_BATCH,
-        window_rows: 0,
-        host_logits: false,
-        profile: None,
-        ..part.clone()
-    }
+    super::super::mtp::block_options(part)
 }
 
 /// The bytes of K and V the MTP block adds to a page beyond VRAM, in host

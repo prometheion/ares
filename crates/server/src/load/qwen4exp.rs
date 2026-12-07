@@ -1404,12 +1404,14 @@ fn log_taken(
         watch_drafts(Arc::downgrade(model));
         let (vram, ram_slots) = model.mtp_slots().unwrap_or((0, 0));
         tracing::info!(
-            "MTP block, on device {}: dense weights {}, K, V and keys {}, buffers {}; its {} \
-             experts share the tiers: {vram} slots in VRAM, {ram_slots} in RAM",
+            "MTP block, on device {}: dense weights {}, K, V and keys {}, buffers {} (it \
+             follows the model in launches of up to {} rows); its {} experts share the tiers: \
+             {vram} slots in VRAM, {ram_slots} in RAM",
             held[report.index].device.ordinal(),
             Bytes(report.weights),
             Bytes(report.pools),
             Bytes(report.buffers),
+            report.key_rows,
             config.experts().count,
         );
     }

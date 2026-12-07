@@ -2895,6 +2895,155 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
     }
 }
 
+/// A prompt read alone in a pass beside the MTP block, in a store with the CPU half: the pass's
+/// loan takes the block's slots before the model's, the block drafts nothing while the loan
+/// holds them, and once they are back its chains draft again; the reply is the one without the
+/// block, in every placement (#192).
+#[test]
+fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
+    if !enabled() {
+        return;
+    }
+    let prompt = prompt(300, 3);
+    for placement in placements() {
+        let run = |draft: bool| {
+            let devices = open_devices(placement);
+            let gguf = Gguf::open(gguf_path(1)).unwrap();
+            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+            opts.pass_rows = 512;
+            opts.serve = Serve::Measured;
+            let mut inner =
+                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+            if draft {
+                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
+            }
+            let model = Arc::new(inner);
+            let config = RuntimeConfig {
+                pages: 16,
+                cells_per_page: 128,
+                max_slots: SLOTS,
+                window_rows: 8,
+                warm_up: false,
+                ..RuntimeConfig::default()
+            };
+            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            if draft {
+                runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+            }
+            model.take_mtp_chains();
+            let answer = ask(&runtime, 1, &prompt, 40);
+            let chains = model.take_mtp_chains();
+            let stats = model.take_store_stats().expect("the parts are open");
+            runtime.shutdown();
+            (answer, chains, stats)
+        };
+        let (plain, _, _) = run(false);
+        let (drafted, chains, stats) = run(true);
+        eprintln!(
+            "RES {placement:?}: {} loans, {} of the block's slots lent, {} chains",
+            stats.scratch_loans,
+            stats.drafter_slots_lent,
+            chains.len()
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass ran");
+        assert!(stats.drafter_slots_lent > 0, "{placement:?}: the loan took none of the block's");
+        assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
+        assert_eq!(drafted, plain, "{placement:?}: drafts changed the reply");
+    }
+}
+
+/// A sequence that generates with the MTP block while another's prompt is read in a pass beside
+/// it: the long prompt comes first and is read alone in a pass, whose loan takes the block's
+/// slots; a short request comes 5 ms later, the pass pauses for it, and then goes on in pieces
+/// of a millisecond (`piece_ms`) with the short one's steps between them. While the loan holds
+/// the block's slots the model says its drafters are paused (`Flow::drafter_lent`,
+/// `Model::drafters_paused`), so no step that only drafts begins (`StoreStats::drafting_on_loan`:
+/// its links would find none of the block's experts and every draft would be rejected); once
+/// the loan is back the block drafts again, and the replies are those without it, in every
+/// placement (#192, review 1).
+#[test]
+fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_not_lent() {
+    if !enabled() {
+        return;
+    }
+    let long = prompt(300, 3);
+    let short = prompt(12, 8);
+    for placement in placements() {
+        let run = |draft: bool| {
+            let devices = open_devices(placement);
+            let gguf = Gguf::open(gguf_path(1)).unwrap();
+            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+            opts.pass_rows = 512;
+            opts.serve = Serve::Measured;
+            let mut inner =
+                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+            if draft {
+                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
+            }
+            let model = Arc::new(inner);
+            let config = RuntimeConfig {
+                pages: 16,
+                cells_per_page: 128,
+                max_slots: SLOTS,
+                window_rows: 8,
+                warm_up: false,
+                piece_ms: 1.0,
+                ..RuntimeConfig::default()
+            };
+            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
+            let mut gpu = GpuConfig::new(&config, &*wrapped);
+            gpu.ram_limit += 256 << 20;
+            gpu.vram_headroom = 512 << 20;
+            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+            if draft {
+                runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+            }
+            let read = submit(&runtime, 1, &long, 8);
+            std::thread::sleep(Duration::from_millis(5));
+            let generating = submit(&runtime, 2, &short, 120);
+            let wait = |rx: mpsc::Receiver<Result<Vec<u32>, String>>| {
+                rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+            };
+            let answers = (wait(read), wait(generating));
+            let chains = model.take_mtp_chains();
+            let stats = model.take_store_stats().expect("the parts are open");
+            let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+            runtime.shutdown();
+            (answers, chains, stats, paused)
+        };
+        let (plain, _, _, _) = run(false);
+        let (drafted, chains, stats, paused) = run(true);
+        // The short request's chains: those of the slot with the most.
+        let slot =
+            (0..SLOTS).max_by_key(|s| chains.iter().filter(|c| c.slot == *s).count()).unwrap_or(0);
+        let first = chains.iter().filter(|c| c.slot == slot).map(|c| c.position).min();
+        eprintln!(
+            "RES {placement:?}: {} loans, {} of the block's slots lent, {paused} steps paused, \
+             {} steps that only drafted on the loan; {} chains, the short request's first from \
+             cell {first:?}",
+            stats.scratch_loans,
+            stats.drafter_slots_lent,
+            stats.drafting_on_loan,
+            chains.len(),
+        );
+        assert!(stats.scratch_loans >= 1, "{placement:?}: no pass ran");
+        assert!(stats.drafter_slots_lent > 0, "{placement:?}: the loan took none of the block's");
+        assert!(paused >= 1, "{placement:?}: the pass never paused for the short request");
+        assert_eq!(
+            stats.drafting_on_loan, 0,
+            "{placement:?}: the block drafted while the loan held its slots"
+        );
+        assert!(first.is_some(), "{placement:?}: the block drafts nothing after the loan");
+        assert_eq!(drafted, plain, "{placement:?}: drafts changed the replies");
+    }
+}
+
 /// With a chain made at every step, the made-up block's first links from a few cells part from
 /// the reference's farther than a near tie, in every placement and whatever read the prompt (cells
 /// 325 and 329 here: 0.62 and 0.77 of the RMS behind, where `MTP_LOGIT_ERROR` is 0.06). Open (the
@@ -2915,7 +3064,7 @@ fn the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step() {
 }
 
 /// The MTP block follows a prompt read in wide steps whose slices start at
-/// cells where its launches of eight rows do not (in the engine a hit in the
+/// cells where its launches do not (in the engine a hit in the
 /// prompt cache leaves such a cell: the first tokens of a chat). Each launch
 /// decides which of its rows write once the launches before it have given
 /// the tiles they write exact slots: every cell of the prompt gets the
@@ -2944,11 +3093,17 @@ fn the_mtp_block_follows_wide_steps_that_start_at_any_cell() {
             chains_against_the_reference(1, &chains, &prompt, &answer);
         eprintln!(
             "RES {placement:?}: {} chains; against the reference per link {agreed:?} of \
-             {compared:?}, {tied:?} near ties and {far:?} farther; {} rows only wrote keys",
+             {compared:?}, {tied:?} near ties and {far:?} farther; {} rows only wrote keys, \
+             following took {} launches",
             chains.len(),
-            times.key_rows
+            times.key_rows,
+            times.follow_launches
         );
         assert!(times.key_rows as usize >= prompt.len() - 1, "{placement:?}: {times:?}");
+        // Launches of an eighth of the steps' rows (24 here), not of eight rows: the
+        // slices of the prompt take about twenty, a generated step's rows one, and all of
+        // them fewer than launches of eight rows took for the prompt alone.
+        assert!(times.follow_launches < prompt.len() as u64 / 8, "{placement:?}: {times:?}");
         assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
         assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
     }

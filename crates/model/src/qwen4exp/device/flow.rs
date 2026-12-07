@@ -136,6 +136,10 @@ pub(super) struct Flow {
     pub(super) lent_at: Vec<Option<Pieces>>,
     /// Whether the running step runs on the loan.
     pub(super) on_loan: AtomicBool,
+    /// Whether a loan holds slots of the MTP block's experts
+    /// ([`ExpertStore::drafter_on_loan`](ares_runtime::expert_store::ExpertStore::drafter_on_loan)):
+    /// the block drafts nothing until they are back.
+    pub(super) drafter_lent: AtomicBool,
     /// Prompts read layer by layer (`runtime/pass.rs`): the most rows of one (0: none), what
     /// each part keeps of a row, the picks of a row, and the loan of the pass that runs or
     /// ran last.
@@ -257,6 +261,7 @@ impl Flow {
             lent: vec![Vec::new(); parts],
             lent_at: vec![None; parts],
             on_loan: AtomicBool::new(false),
+            drafter_lent: AtomicBool::new(false),
             pass_rows: 0,
             pass_sizes: Vec::new(),
             top_k,
@@ -524,6 +529,7 @@ impl Flow {
                 self.lend(&mut feed)?;
             }
             self.on_loan.store(wide, Ordering::Release);
+            self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
             match windows {
                 Some((windows, worth)) => {
                     feed.begin_step(rows)?;
@@ -888,6 +894,7 @@ impl Flow {
                 return;
             }
         }
+        self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
     }
 
     /// The links of the MTP block of the step that only drafted picked
@@ -936,6 +943,7 @@ impl Flow {
                 for device in 0..self.lent.len() {
                     feed.store.return_scratch(device).map_err(|e| invalid(e.to_string()))?;
                 }
+                self.drafter_lent.store(feed.store.drafter_on_loan(), Ordering::Release);
             }
         }
         Ok(())

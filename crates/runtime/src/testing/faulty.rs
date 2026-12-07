@@ -114,6 +114,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.drafters()
     }
 
+    fn drafters_paused(&self) -> bool {
+        self.inner.drafters_paused()
+    }
+
     fn prefix_cache(&self) -> Option<PrefixCache> {
         self.inner.prefix_cache()
     }
