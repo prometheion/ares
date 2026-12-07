@@ -20,7 +20,17 @@ fn model() -> Arc<SyntheticModel> {
 }
 
 fn runtime(model: &Arc<SyntheticModel>, slots: u32, queue: Option<u32>) -> Runtime {
+    runtime_with_gap(model, slots, queue, 1)
+}
+
+fn runtime_with_gap(
+    model: &Arc<SyntheticModel>,
+    slots: u32,
+    queue: Option<u32>,
+    priority_gap: u32,
+) -> Runtime {
     let config = RuntimeConfig {
+        priority_gap,
         pages: 1024,
         cells_per_page: 16,
         max_slots: slots,
@@ -66,6 +76,39 @@ fn a_better_priority_takes_the_place_of_a_running_request_which_comes_back_the_s
     assert_eq!(long.usage.output_hash, alone.usage.output_hash);
     let same = same.finish();
     assert!(same.usage.queued.unwrap() > urgent.usage.queued.unwrap());
+}
+
+#[test]
+fn a_running_request_gives_way_only_to_a_priority_better_by_the_gap() {
+    let model = model();
+    // A gap of 10: priority 0 is 5 better than the request that runs, which
+    // keeps its place and ends; priority -5 is 10 better, and takes it.
+    let rt = runtime_with_gap(&model, 1, None, 10);
+    let background = "a long answer in the background";
+    let alone = alone(&rt, background, Some(600));
+    let mut queued = Vec::new();
+    for (priority, outranked) in [(0, 0), (-5, 1)] {
+        let long = start(&rt, ranked(background, 600, 5)).unwrap();
+        let head = long.wait_for_text(20);
+        let before = snapshot(&rt).counters;
+        let urgent = start(&rt, ranked("an urgent question", 8, priority)).unwrap().finish();
+        let after = snapshot(&rt).counters;
+        assert_eq!(after.requests_outranked - before.requests_outranked, outranked, "{priority}");
+        queued.push(urgent.usage.queued.unwrap());
+        // Whichever it was, the long one says what it says alone.
+        let long = long.finish();
+        assert_eq!(head + &long.text, alone.text);
+    }
+    assert!(queued[0] > queued[1], "the one that waited was queued longer: {queued:?}");
+}
+
+#[test]
+fn a_gap_of_no_priority_is_refused_at_start() {
+    let model = model();
+    let host = HostExecutor::new(model.clone(), model.config().max_rows, 1);
+    let config = RuntimeConfig { priority_gap: 0, warm_up: false, ..RuntimeConfig::default() };
+    let error = Runtime::start(model.clone(), Box::new(host), config).unwrap_err();
+    assert!(error.to_string().contains("at least 1"), "{error}");
 }
 
 #[test]

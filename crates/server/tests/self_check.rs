@@ -64,6 +64,8 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     assert_eq!(report["models"][4]["role"], "qwen4");
     assert_eq!(report["models"][0]["role"], "small");
     assert_eq!(report["models"][0]["download"], "Qwen3.5-0.8B-Q4_K_M.gguf");
+    // A model by name has no file to take where no quant is recommended.
+    assert!(report["models"][1]["download"].is_null(), "{}", report["models"][1]);
     // Without a GPU no quant runs here, and it says so; nothing is fetched to find out.
     let recommended = report["recommendations"].as_array().unwrap();
     assert_eq!(recommended.len(), 3);
@@ -74,7 +76,14 @@ fn a_machine_without_gpus_and_models_gets_a_report_that_says_so() {
     let correctness = report["correctness"].as_array().unwrap();
     assert!(correctness.iter().all(|c| c["status"] == "skipped"), "{correctness:?}");
     for run in report["benchmarks"].as_array().unwrap() {
-        assert!(run["skipped"].as_str().unwrap().starts_with("not found: download"), "{run}");
+        let skipped = run["skipped"].as_str().unwrap();
+        assert!(skipped.starts_with("not found: "), "{run}");
+        // The 0.8B names its file; the others, no quant that is recommended on a machine like this.
+        assert!(
+            skipped.contains("download Qwen3.5-0.8B-Q4_K_M.gguf")
+                || skipped.contains("no quant of qwen"),
+            "{run}"
+        );
     }
 
     // The summary is printed and written beside the report, the log too.

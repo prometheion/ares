@@ -231,6 +231,7 @@ pub(crate) fn open(path: &Path, direct: bool) -> Result<OpenCopy> {
     // keeps the file and its alignment report the same object.
     match set_direct(&copy.file) {
         Ok(()) => {
+            write_back(&copy.file).map_err(open_err)?;
             copy.mode = IoMode::Direct;
             // One granule for everything keeps the arithmetic simple; the
             // two numbers are equal on every device seen so far (the memory
@@ -320,6 +321,40 @@ fn set_direct(file: &File) -> std::result::Result<(), i32> {
         }
     }
     Ok(())
+}
+
+/// Writes the file's pages that are still only in the page cache to the drive, and waits for
+/// them, before anything is read from it directly.
+///
+/// A direct read is meant to see what was written through the page cache: the kernel writes the
+/// dirty pages of the range back before it reads. btrfs with compression does not always manage:
+/// while the writeback of a range that was just written runs (a `sync`, the flusher), a direct
+/// read of it may succeed with zeros (#220). One buffered write of 512 KiB, a direct read 50 ms
+/// later, and another process that copied and synced beside it: 1 read in 560 to 3 000 came back
+/// all zeros, with `pread` and with `io_uring` alike (kernel 7.3, 2026-12-07); none of 12 000
+/// with `fdatasync` before the read, and none in a directory without compression. A model file
+/// that was copied moments before the engine starts is such a file, and its experts would be
+/// read as zeros. `fdatasync` writes back and waits on every filesystem (on btrfs for the
+/// compression too); on a file without dirty pages it returns at once (0.008 ms on a 37 GiB
+/// model). It works on a descriptor opened for reading.
+fn write_back(file: &File) -> std::io::Result<()> {
+    // SAFETY: `fdatasync` takes a descriptor, which `file` owns and keeps open.
+    if unsafe { libc::fdatasync(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // A file that cannot be synced (a special file) or a filesystem that is read-only has
+        // no pages to write back.
+        Some(libc::EINVAL | libc::EROFS) => Ok(()),
+        _ => Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "its pages in the page cache could not be written back before reading it \
+                 directly: {error}"
+            ),
+        )),
+    }
 }
 
 /// What the kernel says about an open file.

@@ -311,8 +311,16 @@ Here every place where the engine chooses between requests honours it:
   priority give way: the worst priority first, among those the one a
   shortage would pick (the fewest generated tokens), as many as it takes, or
   none when all of them would not make it fit (SGLang's rule, its check that
-  the victims free enough included). Any gap of priority is enough; there is
-  no threshold. The victims are spilled as for a shortage: their pages go to
+  the victims free enough included), and only when the newcomer's priority is
+  better than the victim's by `AdmissionConfig::priority_gap` (the difference
+  of the two numbers, `RuntimeConfig::priority_gap`; 1: any gap. SGLang's
+  threshold is 10 and has to be exceeded, here it has to be reached). The
+  default is 1 and there is no server option: a request that gave way lost
+  only the time of the one that took its place (0.3 s, also in the middle of
+  a 13.2k prompt; "A running request that gives way to a better priority,
+  measured" in `experiments/server.md`), so a wider gap saves no work and
+  only makes the better request wait (7 to 13 s for a difference of 5): not
+  a trade-off that a server has to choose. The victims are spilled as for a shortage: their pages go to
   the prefix cache and their state becomes a checkpoint, so they come back as
   a prefix hit, and they do not come back in the pass that made them give
   way. What they let go of is room for the newcomer except the pages of its
@@ -325,13 +333,20 @@ Here every place where the engine chooses between requests honours it:
 - *The rows of a step* (`ares_sched::plan`): the newest tokens, the rows of
   decisions, the drafts and the prompts go to the better priority first; a
   starved prompt goes before a shorter one only of its own priority.
-- *Prompts and generation* (`ares_sched::Share`): a started prompt that
-  outranks every sequence that generates owes them nothing and is read in
-  pieces at once (the generating sequences ride along with a token each); its
-  pieces are owed all the same, by the prompts after it. A prompt that does
-  not outrank them takes turns with them as before, whatever its priority:
-  the floor of generation, not the priority, bounds what a background prompt
-  costs a foreground reply (open).
+- *Prompts and generation* (`ares_sched::Share`, `Standing`): the best
+  priority of the prompts that have started against the best of the sequences
+  that generate. A started prompt that outranks every sequence that generates
+  (`Ahead`) owes them nothing and is read in pieces at once (the generating
+  sequences ride along with a token each); its pieces are owed all the same, by
+  the prompts after it. A prompt of the same priority (`Level`) takes turns with
+  them at the floor of generation. A prompt of a worse priority than a sequence
+  that generates (`Behind`) takes less: every millisecond of it owes the
+  sequences two (`BEHIND_OWED`), so they get two thirds of the time and about
+  two thirds of their pace, where the floor of 20 tokens a second left them
+  0.38 of it (measured, "A prompt of a worse priority beside generation of a better
+  one, measured" in `experiments/server.md`);
+  the floor still holds when it asks for more, and a request in line for a
+  place asks for half of the time at least, as before.
 - *A full line* (`--queue`): a request that comes when the line is full is
   decided by the conductor, which knows the line: it takes the place of the
   worst waiting request of a worse priority that has not started (the latest
@@ -348,13 +363,18 @@ priority.
 
 Tests: `ares-sched` (the line, giving way for a place and for pages, nobody
 spilled when it would not do, the shortage's victim, the rows of a step, the
-prompt that does not wait for the debt), `crates/runtime/tests/priority.rs`
-(on the synthetic model through the conductor: a request of priority 0 takes
-the one place of a long request of priority 5 and ends first, while one of
-priority 5 waits; the long one comes back and says what it says alone; a full
-line takes a better priority and refuses the worst waiting request) and
-`crates/server/tests/priority.rs` (the member and the header on all four
-routes).
+prompt that does not wait for the debt, the prompt of a worse priority that owes
+generation twice its time, the gap of priority, and the randomized test of
+admission with gaps of 1, 2 and 3), `crates/runtime/tests/priority.rs` (on the
+synthetic model through the conductor: a request of priority 0 takes the one
+place of a long request of priority 5 and ends first, while one of priority 5
+waits; the long one comes back and says what it says alone; with a gap of 10 a
+request 5 better waits and one 10 better takes the place; a full line takes a
+better priority and refuses the worst waiting request),
+`crates/runtime/tests/conductor.rs` (a prompt of a worse priority beside a
+generating sequence is owed twice its time in rounds, one of the same or a
+better priority is not) and `crates/server/tests/priority.rs` (the member and
+the header on all four routes).
 
 **The watchdog.** A device that never finishes its step leaves every request
 of its engine waiting for ever. The conductor notes when it hands a step to
@@ -531,9 +551,12 @@ writes it, and the Messages `document` block and the Responses `input_file` part
 over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
 puts the file's text at its place in the message with a header of the file's name and a line
 that ends it, and a blank line between it and the text around it. A PDF (by its media
-type or its first bytes, never by the file's name), a document at a URL and one by a file id are
-refused. The PDF is the next piece of #40: the owner decided on a crate (`lopdf`, MIT, or another
-MIT/Apache-2.0 one) and no hand-written extractor, scanned PDFs without a text layer stay out.
+type or its first bytes, never by the file's name) is read by `lopdf` (MIT, the owner's choice
+of 2026-11-29 over a hand-written extractor): the text of each page as the file's text operators
+give it, pages apart by a blank line, in the request's thread as an image is decoded. A PDF
+with a password, one that does not parse, and one without a text layer (a scan: no character
+recognition) are refused, each by its name. A parser panic is caught and refused as an
+unreadable PDF. A document at a URL and one by a file id are refused.
 
 **Several models (router mode).** `ares --models-preset <file.ini>` serves the
 models of a preset file. A model is loaded when a request names it, stays

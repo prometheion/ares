@@ -128,7 +128,9 @@ so that a later Ares that would recommend another fetches nothing new.
 
 `recommend.rs` asks the planner about every quant: for the dense model `Planning` of `load/qwen35.rs`, which
 works on `DeviceFacts` and so decides a load and an outlook with the same code; for the mixture the
-placement of `ares-model` (`place_for`, `page_parts_for`, `step_rows_for`) and the rule of the indexer's keys (`plan::key_pages`).
+placement of `ares-model` (`place_for`, `page_parts_for`, `step_rows_for`), the rule of the indexer's keys (`plan::key_pages`)
+and the context that follows the RAM (`plan::KvRam`, with the RAM the recommendation counts as the limit), whose K and V
+come off the RAM the tier of experts is counted with.
 What a load measures has a nominal stand-in: two devices that share every layer get the faster one as
 the mixer and half the recurrent heads each. The facts are the driver's and NVML's, without a device being
 opened: free memory less the reserve of a device that others use, or the cap of `--vram`, less 256 MiB for
@@ -136,7 +138,8 @@ a context that is not there yet; memory this process holds counts as free, since
 unloaded. The MTP block is counted as a fetched one is kept, in Q4, where the file has none.
 
 The rules are in [`docs/user/models.md`](../../user/models.md#models-by-name). Their numbers (131072 and the
-other rungs, 4 and 6.5 bits, 90 % of the experts, three quarters of the RAM, 500 MB/s for a slow drive)
+other rungs, 4 bits, nothing above the 8-bit quants, 90 % of the experts beside the K and V of the
+planned context, three quarters of the RAM, 500 MB/s for a slow drive)
 are judgement; whether they hold on other machines is owed a measurement. The choice is kept in
 `recommended` before the download begins, so that a start after a cut one, on a machine with other
 programs running, goes on with the same quant.

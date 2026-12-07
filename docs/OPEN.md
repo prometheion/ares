@@ -40,7 +40,7 @@ What was merged, and when, is in [`dev/history.md`](dev/history.md).
 
 | Piece | State |
 | --- | --- |
-| Parallel requests against the owner's fork at production settings (the owner, 2026-11-23: "the whole reason I am making the engine"): two generating, one generating beside a long prompt, two agent sessions, 3 to 8 at once, priorities | measured (see "Parallel requests against the owner's production"); the fixes merged 2026-11-24 (above). Open: the expert store stalling under a full loan ("Defects"), a floor that rises for a request near its end ("Features"); `--parallel` defaults to 4 (the owner, 2026-11-24) |
+| Parallel requests against the owner's fork at production settings (the owner, 2026-11-23: "the whole reason I am making the engine"): two generating, one generating beside a long prompt, two agent sessions, 3 to 8 at once, priorities | measured (see "Parallel requests against the owner's production"); the fixes merged 2026-11-24 (above). Open: the expert store stalling under a full loan ("Defects"); `--parallel` defaults to 4 (the owner, 2026-11-24) |
 | DFlash2 trees and the experts of a tree's tokens read ahead, phase 1 | measured (`flash/trees-study`, instruments only, not merged): Flash-Next +1 to 3 % with a tree of 4, larger trees lose, reading ahead from token tables or route memory +1 % (they name 1.4 to 6 % of a round's missing experts); 27B +9 % with trees of at most 8 rows; the MTP chain with its own candidates as siblings is as good as a DFlash tree of 8 nodes. The lever the data point at: a distinct expert in a few-row step costs 16.5 µs (about 80 GB/s of the cards' 360 / 500); at 5 µs chains reach about 120 tokens/s and trees then pay +15 %. Owner's decision on what to build ("Questions to the owner") |
 | Jev mode (`feat/jev`, 2026-11-25) | built and measured (what was done in [`dev/history.md`](dev/history.md), the numbers in [`dev/experiments/decisions.md`](dev/experiments/decisions.md)); what is left under "Features", "Jev mode" |
 | The push day's leftovers (`chore/leftovers`, 2026-11-25) | in work (under "Decided by the owner", the push day) |
@@ -711,18 +711,13 @@ Pieces of real work, days each, in the order of work where the owner placed them
       is built, opt-in (`--reasoning-loop-passages`), and `reasoning_control` is built (PR #62).
       Open: the real-model check of the opt-in look on a model that loops, and whether a share
       that suits models in agent work is worth naming a default for.
-- [ ] Left of priorities (S06, done 2026-11-22): a prompt of a worse priority still takes its
-      share of the time next to generation of a better one (the floor of generation, not the
-      priority, bounds it); a threshold of the gap before a running request gives way (SGLang's,
-      10 by default) is not there (any gap is enough).
 - [ ] Two prompts at once are read one after the other (shortest first, the order that gives the
       lower mean wait); the second then takes turns with the first's generation, at the floor.
       The agents' turn with a 5.8k tool result sent at once (main acb2587, two rounds, cold and
       warm): the second agent's first token 17.0 / 17.4 / 17.0 / 19.2 s before, 16.6 / 14.7 /
       18.5 / 14.9 s now (fork 9-17); the first agent's turn ends 3 to 5 s later (its 200 tokens now
       at the floor), so the two turns' ends together are even to worse: for replies this short
-      the old half was as good. Whether the floor should rise for a request near its end (its
-      tokens wanted are known) is open. Sharing a piece between two prompts would delay the first
+      the old half was as good. Sharing a piece between two prompts would delay the first
       without bringing the second forward.
 - [ ] Tool calls: a generic format for other templates; recovery of imperfect calls (T05);
       string constraints `pattern`, `minLength`, `maxLength`, `format`; forced tokens as
@@ -739,9 +734,8 @@ Image input (F11) is built, pieces 0 to 8 (2026-11-15 to 2026-11-22; [`dev/histo
 is left of it to speed up is in "Store of levers".
 - [ ] Fetching remote image URLs (backlog; refused with a 400 today).
 - [ ] Documents as input (#40): text documents are built on the three routes (`crates/server/src/documents.rs`,
-      `docs/user/api.md`, "Documents"). Open: PDF, which is the next piece (the owner chose a crate on 2026-11-29: `lopdf`, MIT, or another
-      MIT/Apache-2.0 one, no hand-written extractor; scanned PDFs without a text layer stay out of scope; a PDF is
-      refused by its media type or first bytes until then); video stays backlog.
+      `docs/user/api.md`, "Documents"). PDF text is read by `lopdf` (#40; scanned PDFs without a text
+      layer are refused by name); video stays backlog.
 - [ ] llama.cpp's web UI (#61, 2026-11-29): every route it calls was read at `f6d944f6d`
       (`docs/dev/studies/llama-webui-routes.md`) and the missing ones are built (`/slots`, `/tools`, the stream replay
       behind `X-Conversation-Id`, `n_predict: 0`, `typ_p` read as `typical_p`, the members of `/props`). Open: the page

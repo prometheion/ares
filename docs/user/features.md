@@ -31,7 +31,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one (safetensors and `config.json`, such as RadixArk's for Qwen4 35B-A3B) as a `dflash` file in BF16 and Q8_0, and Q4_K_M through llama.cpp's quantizer; causal drafters run beside Inco AI's ([models.md](models.md#drafters)) |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists (prose, code, shell) for the models' tokenizer, and an example that makes and checks one on your own text, in any language ([draft-vocab.md](draft-vocab.md)) |
-| Prompts beside generation | prompts are read in pieces between rounds (Flash-Next: a long prompt layer by layer, paused for the rounds, and a second long prompt after it); each generating request keeps `--generation-floor` tokens/s (20) |
+| Prompts beside generation | prompts are read in pieces between rounds (Flash-Next: a long prompt layer by layer, paused for the rounds, and a second long prompt after it); each generating request keeps `--generation-floor` tokens/s (20), and a request of a better priority than the prompt about two thirds of its pace |
 | Long prompts, Flash-Next | read layer by layer, each expert crosses the link once per prompt; a new request cuts in between micro-batches; long prompts that wait together are read one after the other, each layer by layer; a short prompt, one piece of at most `--ubatch-size` rows (halved until a step of them takes at most half a second: 64 rows on an RTX 4070 with IQ2_XS), is answered in between, and a longer one waits for the whole reading of the other, without a time bound while nothing generates; a long prompt of a better `priority` than the one being read is read in pieces beside it, at a small part of its rate alone |
 | Prompt kernels | the path of each weight type measured at load on every card; the attention of long prompts has a kernel of its own |
 | Experts on the CPU | Flash-Next computes a missed expert from RAM on the CPU (AVX2, AVX-VNNI) or uploads it, whichever the cost model says |
@@ -47,11 +47,12 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Prefix cache | automatic, shared by all requests, with checkpoints of the recurrent state; a request with `cache_prompt: false` keeps out of it |
 | Checkpoints | at the end of the system prompt and the tools, at every message boundary, every 8192 tokens of a prompt, and at the end of its last message where that costs no step (the page boundary before it otherwise, and on Flash-Next): a repeated prompt computes only the few tokens after its last message, also from the drive |
 | Claude Code's billing stamp | pinned on `/v1/messages` as upstream llama.cpp does, so its turns hit the cache |
-| Prompt cache in RAM | inside `--ram`, the lowest user of it; one checkpoint place is always kept, as the cards lock it (a chunk of 32 MiB per card for small places) |
+| Prompt cache in RAM | inside `--ram`, the lowest user of it; two checkpoint places are always kept, as the cards lock them (the newest checkpoint and the one its request resumed from, so that both a conversation that goes on and one that forks from the same history resume near its end) |
 | Prompt cache on SSD | `--cache <DIR>`, `--cache-size`; a conversation resumes after an unload and a restart, and an earlier turn asked again resumes from its own checkpoint |
-| One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it |
+| One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it; in a container or a systemd scope it keeps to the group's memory limit (cgroup v2 and v1) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a device that drives a display or that other programs use keeps a reserve for them without asking |
 | Usage profile | Flash-Next fills its expert tiers from a profile of use at the start |
+| K and V in RAM, near pages measured | a mixture's K and V lie in page-locked RAM as sequences grow; the first pages stay in VRAM as far as the load measures that they pay (what a cell read over the link costs a decode step against the misses their VRAM as expert slots would spare), and the log says what it measured |
 
 ## API
 
@@ -67,7 +68,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Reply length | `--max-tokens` and the cap `--max-tokens-limit` |
 | Continuing a message | a last assistant message is continued (prefill) |
 | llama.cpp's web UI | its chat page works against Ares: `/props` as it reads it, `/slots`, `/tools`, a stream that goes on after a reload and is read again from a byte (`X-Conversation-Id`), `n_predict: 0` to fill the prompt cache, `typ_p` ([api.md](api.md#llamacpps-web-ui)) |
-| Documents | text files in a prompt on the three routes, where the part stands (chat `file`, Messages `document`, Responses `input_file`); a PDF is not read yet ([api.md](api.md#documents)) |
+| Documents | text files and the text of PDFs in a prompt on the three routes, where the part stands (chat `file`, Messages `document`, Responses `input_file`); a PDF without a text layer is refused ([api.md](api.md#documents)) |
 | Prompt progress | llama.cpp's `return_progress` on streams: `prompt_progress` as the prompt is read, also through a pass of Flash-Next ([api.md](api.md#prompt-progress)) |
 | Decisions (Jev mode) | `/v1/systemone` as Flide serves it: questions about a state answered from the labels' logits, the state computed once and forked into the questions, several requests in one body |
 

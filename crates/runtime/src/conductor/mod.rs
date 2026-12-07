@@ -112,7 +112,7 @@ use ares_sampler::{SampleParams, SampleRow, TokenMask};
 use ares_sched::{
     Acceptance, Admission, AdmissionConfig, Arrival, Choice, Drafting, Estimate, Limits, Load,
     NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, PoolView, PriceTable,
-    Request, SeqId, Share, Turn, UNASKED_SEQUENCE, Want, Wish, plan,
+    Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, plan,
 };
 use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
@@ -920,6 +920,7 @@ impl Conductor {
             output_clip: config.output_clip,
             initial_ratio: config.output_ratio,
             max_running: config.max_slots,
+            priority_gap: config.priority_gap,
             ..AdmissionConfig::new(config.pages, config.cells_per_page)
         };
         let vision = model.vision();
@@ -1359,19 +1360,13 @@ impl Conductor {
         {
             piece = (piece / 2).max(MIN_PIECE);
         }
-        // A prompt of a better priority than every sequence that generates
-        // owes them nothing.
-        let best = |generating: bool| {
-            let slots = self.slots.iter().flatten();
-            slots.filter(|a| a.generating() == generating).map(|a| a.priority).min()
-        };
-        let ahead = matches!((best(false), best(true)), (Some(p), Some(g)) if p < g);
+        let standing = self.standing();
         let pending = Pending {
             generating,
             prompts: &self.prompt_rows,
             piece_rows: piece,
             max_rows: self.max_rows,
-            ahead,
+            standing,
         };
         let turn = self
             .share
@@ -1384,7 +1379,7 @@ impl Conductor {
             match self.run_tower(generating) {
                 Ok(ms) if ms > 0.0 => {
                     let crowded = !self.waiting.is_empty();
-                    self.share.prompts_ran(ms, 0.0, generating, crowded);
+                    self.share.prompts_ran(ms, 0.0, generating, crowded, standing);
                 }
                 Ok(_) => {}
                 Err(message) => return self.fail(message),
@@ -1754,6 +1749,23 @@ impl Conductor {
             Want::Window { .. } => 0,
         };
         Some(FirstPrompt { seq: first, rows, priority: request.priority })
+    }
+
+    /// How the prompts that are read stand to the sequences that generate: the
+    /// best priority of each (a lower number is better).
+    fn standing(&self) -> Standing {
+        let best = |generating: bool| {
+            let slots = self.slots.iter().flatten();
+            slots.filter(|a| a.generating() == generating).map(|a| a.priority).min()
+        };
+        match (best(false), best(true)) {
+            (Some(prompt), Some(generation)) => match prompt.cmp(&generation) {
+                std::cmp::Ordering::Less => Standing::Ahead,
+                std::cmp::Ordering::Equal => Standing::Level,
+                std::cmp::Ordering::Greater => Standing::Behind,
+            },
+            _ => Standing::Level,
+        }
     }
 
     /// The sequences that generate, besides the one in slot `besides` (the

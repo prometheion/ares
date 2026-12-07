@@ -1,7 +1,7 @@
-//! Text documents as input on the three routes: the text goes into the
-//! message where the part that carries it stands, as a block with the file's
-//! name before it and a line that ends it; what is not text is refused by its type or its bytes, and the file name
-//! decides nothing.
+//! Documents as input on the three routes, text and PDF: the text goes into
+//! the message where the part that carries it stands, as a block with the
+//! file's name before it and a line that ends it; what is neither is refused
+//! by its type or its bytes, and the file name decides nothing.
 
 mod common;
 
@@ -32,6 +32,46 @@ fn base64(bytes: &[u8]) -> String {
 
 fn data_url(media: &str, bytes: &[u8]) -> String {
     format!("data:{media};base64,{}", base64(bytes))
+}
+
+/// A PDF of one page that shows `line`, or (`None`) one that only draws a
+/// rectangle, as the page of a scan has a picture and no text.
+fn pdf(line: Option<&str>) -> Vec<u8> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut document = Document::with_version("1.5");
+    let pages = document.new_object_id();
+    let font = document.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+    });
+    let operations = match line {
+        Some(line) => vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![50.into(), 700.into()]),
+            Operation::new("Tj", vec![Object::string_literal(line)]),
+            Operation::new("ET", vec![]),
+        ],
+        None => vec![Operation::new("re", vec![10.into(), 10.into(), 99.into(), 99.into()])],
+    };
+    let content = Content { operations }.encode().unwrap();
+    let content = document.add_object(Stream::new(dictionary! {}, content));
+    let page = document.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content,
+    });
+    document.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        }),
+    );
+    let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    document.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
 }
 
 /// The text of the last message of the conversation a request put to the engine.
@@ -151,19 +191,79 @@ async fn refusal(path: &str, body: Value) -> (StatusCode, String, String) {
 }
 
 #[tokio::test]
+async fn a_pdf_is_read_on_every_route() {
+    let bytes = pdf(Some("Quarterly figures"));
+    let block = "--- File: report.pdf ---\nQuarterly figures\n--- End of file ---";
+    let chat = json!({"model": "mock", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Summarize:"},
+        {"type": "file", "file": {"filename": "report.pdf",
+         "file_data": data_url("application/pdf", &bytes)}}]}]});
+    let request = received(CHAT, &chat.to_string()).await;
+    assert_eq!(prompt_of(&request), format!("Summarize:\n\n{block}"));
+
+    let messages = |source: Value, context: Option<&str>| {
+        let mut part = json!({"type": "document", "title": "report.pdf", "source": source});
+        if let Some(context) = context {
+            part["context"] = json!(context);
+        }
+        json!({"model": "mock", "max_tokens": 16,
+               "messages": [{"role": "user", "content": [part]}]})
+        .to_string()
+    };
+    let source = json!({"type": "base64", "media_type": "application/pdf", "data": base64(&bytes)});
+    let request = received(MESSAGES, &messages(source.clone(), None)).await;
+    assert_eq!(prompt_of(&request), block);
+    // The context goes before the text taken out of the PDF.
+    let request = received(MESSAGES, &messages(source, Some("From finance."))).await;
+    assert_eq!(
+        prompt_of(&request),
+        "--- File: report.pdf ---\nFrom finance.\n\nQuarterly figures\n--- End of file ---"
+    );
+
+    let responses = json!({"model": "mock", "input": [{"role": "user", "content": [
+        {"type": "input_file", "filename": "report.pdf",
+         "file_data": data_url("application/pdf", &bytes)}]}]});
+    let request = received(RESPONSES, &responses.to_string()).await;
+    assert_eq!(prompt_of(&request), block);
+}
+
+#[tokio::test]
+async fn a_pdf_that_gives_no_text_is_refused_by_name_on_every_route() {
+    let scan = data_url("application/pdf", &pdf(None));
+    let chat = json!({"model": "mock", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "x"}, {"type": "file", "file": {"file_data": scan.clone()}}]}]});
+    let (status, param, message) = refusal(CHAT, chat).await;
+    assert_eq!((status, param.as_str()), (StatusCode::BAD_REQUEST, "messages[0].content[1].file"));
+    assert!(message.contains("no text layer"), "{message}");
+    let messages = json!({"model": "mock", "max_tokens": 16, "messages": [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+         "data": base64(&pdf(None))}}]}]});
+    let (status, _, message) = refusal(MESSAGES, messages).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.contains("no text layer"), "{message}");
+    let responses = json!({"model": "mock", "input": [{"role": "user", "content": [
+        {"type": "input_file", "filename": "a.pdf", "file_data": scan}]}]});
+    let (_, param, message) = refusal(RESPONSES, responses).await;
+    assert!(param.contains("file"), "{param}");
+    assert!(message.contains("no text layer"), "{message}");
+}
+
+#[tokio::test]
 async fn what_is_not_text_is_refused_by_its_type_or_bytes_on_every_route() {
-    let pdf = data_url("application/pdf", b"%PDF-1.7 ...");
+    let pdf = data_url("application/pdf", b"%PDF-1.7 ... not a document");
     let chat = |file: Value| {
         json!({"model": "mock", "messages": [{"role": "user", "content": [
             {"type": "text", "text": "x"}, {"type": "file", "file": file}]}]})
     };
-    // A PDF: the part that carries it is named, and the message says it waits.
+    // Bytes that are no PDF under its type: the part that carries them is named.
     let (status, param, message) = refusal(CHAT, chat(json!({"file_data": pdf}))).await;
     assert_eq!((status, param.as_str()), (StatusCode::BAD_REQUEST, "messages[0].content[1].file"));
-    assert!(message.contains("PDF is not read yet"), "{message}");
+    assert!(message.contains("the PDF cannot be read"), "{message}");
     // The first bytes say it is a PDF whatever the type says.
     let sniffed = json!({"file_data": data_url("application/octet-stream", b"%PDF-1.4 ...")});
     assert!(refusal(CHAT, chat(sniffed)).await.2.contains("PDF"));
+    let svg = json!({"file_data": data_url("image/svg+xml", b"<svg/>")});
+    assert!(refusal(CHAT, chat(svg)).await.2.contains("image/svg+xml"));
     // Files that are kept by the server, and what is no file.
     let (_, param, message) = refusal(CHAT, chat(json!({"file_id": "file-1"}))).await;
     assert_eq!(param, "messages[0].content[1].file.file_id");

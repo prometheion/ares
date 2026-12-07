@@ -1757,3 +1757,37 @@ fn the_steps_that_measure_the_prices_leave_what_the_cache_holds() {
     assert_eq!(second.run.text, first.run.text);
     e.consistent();
 }
+
+/// Follow-ups of one history, each with a message of its own, while the prompt cache has no
+/// more than its floor (a tier of experts that wants all the RAM there is; #198, the 35B where
+/// its history's far pages stayed and one place was left: every follow-up after the first replayed
+/// all of the history). The floor keeps two places (the owner, 2026-12-06): the newest checkpoint,
+/// and the one its request resumed from, so that a conversation that goes on and one that forks
+/// from the same history both resume near its end. With one place the first follow-up's own
+/// checkpoints took it from the history's end, and the second and third replayed all 209 rows.
+#[test]
+fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
+    let model = model(Some(CHECKPOINT), |_| {});
+    let ram = PinnedRam::new(1 << 30);
+    ram.want_experts(1 << 40, 0);
+    let books = ram.clone();
+    let e = engine_with(&model, config(256, 64), move |host| host.with_ram(books));
+    let history = text_of(36, 200);
+    let answer = e.ask(&history, 10);
+    let shared = format!("{history}{}", answer.run.text);
+    let mut found = Vec::new();
+    for k in 0..3 {
+        let turn = format!("{shared}{}", text_of(37 + k, 30));
+        let got = e.ask(&turn, 10);
+        assert_eq!(got.run.text, fresh(&turn, 10), "follow-up {k}");
+        found.push((got.report.cached_tokens, got.report.replayed_rows));
+    }
+    // The floor's places as the books lock them: place 0 alone and the chunk of place 1.
+    assert!(ram.checkpoints() <= 5 * CHECKPOINT, "{} at the floor", ram.checkpoints());
+    // Each finds the history and replays at most the rows after its end (the reply's).
+    for (k, (cached, replayed)) in found.iter().enumerate() {
+        assert!(*cached >= 200, "follow-up {k} found the history: {found:?}");
+        assert!(*replayed <= 2 * PAGE, "follow-up {k} replayed {replayed}: {found:?}");
+    }
+    e.consistent();
+}

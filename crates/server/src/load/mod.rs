@@ -59,6 +59,7 @@ pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
 };
 pub(crate) use drafters::chosen_since as drafters_chosen;
+pub(crate) use drafters::downloading as drafters_downloading;
 pub(crate) use fetch::get as fetch_files;
 #[cfg(test)]
 pub(crate) use fetch::hub_server;
@@ -345,6 +346,21 @@ impl Loaded {
                 );
             }
         }
+        // What the threads of the engine freed stays in the allocator's arenas (glibc keeps a heap of
+        // 64 MiB per thread that allocated, and gives back only the free top of each), held until
+        // the next load uses it again; under llama-swap's swaps it is memory another model or
+        // program does not get, so the allocator gives it back here. Measured on the RTX 4070 with
+        // the 35B (`docs/dev/experiments/qwen4-35b.md`, "What an unload leaves in RAM"): it grows
+        // with the longest prompt, not from load to load: 0.57 to 0.67 GiB after prompts of 30k
+        // and 121k tokens, 2.41 and 2.62 GiB after one of 221k at 1M context (two loads), as the
+        // 2.25 GiB an RTX 4080 machine kept after two of 256k (not measured there); with the trim
+        // 58 to 80 MiB stay. The log line below says what the trim gave back.
+        let untrimmed = resident();
+        #[cfg(target_env = "gnu")]
+        // SAFETY: malloc_trim only walks the allocator's own arenas, under their locks.
+        unsafe {
+            libc::malloc_trim(0);
+        }
         let rss = rss_before.zip(resident());
         let seconds = begun.elapsed().as_secs_f64();
         tracing::info!(
@@ -352,10 +368,17 @@ impl Loaded {
             running,
             "the engine has stopped in {:.0} ms: threads joined, devices released{}",
             seconds * 1e3,
-            match rss {
-                Some((before, after)) =>
+            match (rss, untrimmed) {
+                (Some((before, after)), Some(untrimmed)) => format!(
+                    ", {} of the process in RAM ({} before; the allocator gave back {} of what \
+                     the engine's threads freed)",
+                    Bytes(after),
+                    Bytes(before),
+                    Bytes(untrimmed.saturating_sub(after))
+                ),
+                (Some((before, after)), None) =>
                     format!(", {} of the process in RAM ({} before)", Bytes(after), Bytes(before)),
-                None => String::new(),
+                _ => String::new(),
             }
         );
         Released { devices, rss, seconds }

@@ -305,10 +305,9 @@ fn every_block_matches_an_independent_implementation() {
             // The reference stores every intermediate result as f32, the
             // independent implementation computes in f64 from the same weights.
             let mut worst = 0.0f64;
-            for block in 0..c.n_layer {
-                for row in 0..prompt.len() {
-                    let err =
-                        max_relative(window.hidden_row(block, row), &expected.hidden[block][row]);
+            for (block, hidden) in expected.hidden.iter().enumerate().take(c.n_layer) {
+                for (row, want) in hidden.iter().enumerate().take(prompt.len()) {
+                    let err = max_relative(window.hidden_row(block, row), want);
                     worst = worst.max(err);
                     assert!(
                         err < 2e-5,
@@ -316,8 +315,8 @@ fn every_block_matches_an_independent_implementation() {
                     );
                 }
             }
-            for row in 0..prompt.len() {
-                let err = max_relative(window.logits_of(row).unwrap(), &expected.logits[row]);
+            for (row, want) in expected.logits.iter().enumerate().take(prompt.len()) {
+                let err = max_relative(window.logits_of(row).unwrap(), want);
                 worst = worst.max(err);
                 assert!(err < 2e-5, "{matrix_type}: logits of row {row}: relative error {err:e}");
             }
@@ -349,10 +348,8 @@ fn a_model_with_the_other_head_layout_matches_too() {
         let window = reference.forward(&mut state, &prompt, LogitRows::Last).unwrap();
         let last = prompt.len() - 1;
         assert!(max_relative(window.logits_of(last).unwrap(), &expected.logits[last]) < 2e-5);
-        for block in 0..c.n_layer {
-            assert!(
-                max_relative(window.hidden_row(block, last), &expected.hidden[block][last]) < 2e-5
-            );
+        for (block, hidden) in expected.hidden.iter().enumerate().take(c.n_layer) {
+            assert!(max_relative(window.hidden_row(block, last), &hidden[last]) < 2e-5);
         }
     });
 }

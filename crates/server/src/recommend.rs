@@ -5,10 +5,16 @@
 //! nothing is measured. So the answer is a load's own decision, less what a load measures.
 //!
 //! - **A dense model** lives wholly on the devices. The recommended quant is the largest at the
-//!   first of the `RUNGS` that any quant meets: first enough bits and a long context, then less.
+//!   first of the `RUNGS` that any quant meets: first enough bits and a long context, then less,
+//!   never less context than the last rung (a quant that fits only with a few tokens of context is
+//!   not named).
 //! - **A mixture of experts** keeps its experts in VRAM, in RAM and on the drive. The recommended
-//!   quant is the largest of which VRAM and RAM hold `HELD`; the hot experts are there, and what is
-//!   left on the drive is seldom picked. On a drive that turns or is slow all of it has to be held.
+//!   quant is the largest of which VRAM and RAM hold `HELD` beside the K and V of the context its
+//!   plan gives (the context follows the RAM); the hot experts are there, and what is left on the
+//!   drive is seldom picked. On a drive that turns or is slow all of it has to be held.
+//!
+//! For both, no quant above the 8-bit ones is named (`ABOVE_Q8`), and none is capped by its bits
+//! below them (the owner's decision on #187, 2026-12-06).
 //!
 //! Where the header of a model is hollow, a load of it is refused (`crate::load`): it is planned
 //! with, never served.
@@ -26,14 +32,15 @@ use crate::load::{DeviceFacts, LoadError, outlook, refuse};
 use crate::plan::{Backend, LoadOptions, SplitKind};
 
 /// The rungs of a dense model, from the best: at least so many bits a weight, with room for at least
-/// so much context of all sequences together. 131072 is half of what the models were trained for,
-/// 8192 the least a device is chosen for.
-const RUNGS: &[(f64, u32)] =
-    &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536), (0.0, 32_768), (0.0, 8192)];
+/// so much context of all sequences together. 131072 is half of what the models were trained for;
+/// a quant that holds less than 65536 is not named (the owner, 2026-12-06: a realistic K and V, not
+/// a context on paper).
+const RUNGS: &[(f64, u32)] = &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536)];
 
-/// The most bits a weight of a dense model that is recommended: decoding slows with the bytes, and
-/// more bits than this are hardly better.
-const MOST_BITS: f64 = 6.5;
+/// The quants above the 8-bit ones, which are never named: half or full precision is no better than
+/// 8 bits for these models and twice the bytes (the owner's decision on #187, 2026-12-06: up to the
+/// Q8 quants, `UD-Q8_K_XL` included, for every model; no cap by bits below them).
+const ABOVE_Q8: &[&str] = &["BF16", "F16", "F32"];
 
 /// The share of a mixture's experts that VRAM and RAM hold together.
 const HELD: f64 = 0.9;
@@ -45,8 +52,8 @@ const SLOW_DRIVE: f64 = 500e6;
 /// page-locked, and the machine has other work.
 const RAM_SHARE: f64 = 0.75;
 
-/// What the engine needs of its RAM besides the tier of experts: step buffers, a checkpoint, the
-/// context beyond VRAM as it begins.
+/// What the engine needs of its RAM besides the tier of experts and the K and V of the context: step
+/// buffers, the prompt cache's floor of checkpoints, the n-gram rows.
 const RAM_TO_RUN: u64 = 2 * GIB;
 
 /// What a driver context and the kernels take of a device that is not open yet.
@@ -100,13 +107,13 @@ impl Machine {
             && devices.len() == 2
             && peer(devices[0].ordinal, devices[1].ordinal)
             && peer(devices[1].ordinal, devices[0].ordinal);
-        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         Self {
             backend,
             devices,
             peers,
             refused,
-            ram: crate::selfcheck::machine::meminfo(&info, "MemTotal"),
+            // What the machine has, or its control group's limit where that is lower.
+            ram: ares_runtime::Meminfo::total(),
             drive: DriveFacts {
                 rotational: dir.and_then(crate::selfcheck::drive::rotational),
                 random: None,
@@ -227,9 +234,11 @@ pub(crate) fn view(
         let gguf = hollow(false)?;
         let drafter =
             if drafts { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
-        let found = outlook::experts(&gguf, options, &machine.devices, machine.peers, drafter);
+        // The context follows the RAM: the plan is made with the RAM the engine would have.
+        let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
+        let found = outlook::experts(&gguf, &options, &machine.devices, machine.peers, drafter);
         Ok(match found {
-            Ok(found) => expert_view(quant, &found, options, machine),
+            Ok(found) => expert_view(quant, &found, &options, machine),
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
             Err(error) => {
                 let why = error.to_string();
@@ -329,15 +338,19 @@ fn dense_view(named: &Named, quant: &'static Quant, found: &outlook::Dense) -> V
     }
 }
 
-/// The RAM a tier of experts would have: the limit named, or a share of the machine's.
-fn tier(options: &LoadOptions, machine: &Machine) -> u64 {
+/// The RAM the engine would have for a mixture: the limit named, or a share of the machine's.
+fn engine_ram(options: &LoadOptions, machine: &Machine) -> u64 {
     let most = machine.ram.map(|bytes| (bytes as f64 * RAM_SHARE) as u64);
-    let limit = match (options.ram, most) {
+    match (options.ram, most) {
         (Some(named), Some(most)) => named.min(most),
         (Some(named), None) => named,
         (None, most) => most.unwrap_or(0),
-    };
-    limit.saturating_sub(RAM_TO_RUN)
+    }
+}
+
+/// The RAM a tier of experts would have beside the K and V of `kv_ram` bytes.
+fn tier(options: &LoadOptions, machine: &Machine, kv_ram: u64) -> u64 {
+    engine_ram(options, machine).saturating_sub(RAM_TO_RUN + kv_ram)
 }
 
 fn expert_view(
@@ -348,10 +361,15 @@ fn expert_view(
 ) -> View {
     let all = found.experts.max(1) as f64;
     let vram = found.slots.iter().sum::<u64>().min(found.experts);
-    let ram = tier(options, machine).min(found.experts - vram);
+    let ram = tier(options, machine, found.kv_ram).min(found.experts - vram);
     let left = found.experts - vram - ram;
     let percent = |bytes: u64| 100.0 * bytes as f64 / all;
-    let mut text = format!("experts: VRAM {:.0} %, RAM {:.0} %", percent(vram), percent(ram));
+    let mut text = format!(
+        "context {}, experts: VRAM {:.0} %, RAM {:.0} %",
+        thousands(found.context),
+        percent(vram),
+        percent(ram)
+    );
     if left > 0 {
         text += &format!(", {:.0} % ({}) on the drive", percent(left), Bytes(left));
         text += &match machine.drive.random {
@@ -408,9 +426,9 @@ pub(crate) fn recommend(
     Recommendation { model: named.name, title: named.title, quant, why, quants }
 }
 
-/// Whether Ares may recommend the quant: unsloth's dynamic ones.
+/// Whether Ares may recommend the quant: unsloth's dynamic ones, up to the 8-bit ones.
 fn dynamic(view: &View) -> bool {
-    view.quant.starts_with("UD-")
+    view.quant.strip_prefix("UD-").is_some_and(|kind| !ABOVE_Q8.contains(&kind))
 }
 
 fn choose_dense(views: &[View], options: &LoadOptions) -> (Option<usize>, String) {
@@ -423,7 +441,7 @@ fn choose_dense(views: &[View], options: &LoadOptions) -> (Option<usize>, String
         let meets = |view: &View| {
             dynamic(view)
                 && view.fits
-                && view.bits.is_some_and(|bits| (least_bits..=MOST_BITS).contains(&bits))
+                && view.bits.is_some_and(|bits| bits >= least_bits)
                 && view.context.is_some_and(|fits| fits >= context)
         };
         if let Some(at) = views.iter().rposition(meets) {
@@ -458,7 +476,7 @@ fn choose_experts(views: &[View], machine: &Machine) -> (Option<usize>, String) 
     let meets = |view: &View| dynamic(view) && view.fits && held(view) >= least - 1e-6;
     if let Some(at) = views.iter().rposition(meets) {
         let why = format!(
-            "{}: the largest of which VRAM and RAM hold {}",
+            "{}: the largest of which VRAM and RAM hold {} beside the K and V of its context",
             views[at].text,
             if slow { "everything, as the drive is slow" } else { "nine tenths" }
         );
@@ -552,19 +570,19 @@ mod tests {
         assert!(!view(&dense, "BF16").fits, "{}", view(&dense, "BF16").text);
         assert!(view(&dense, "BF16").text.starts_with("does not fit: "));
 
+        // The context's K and V in RAM are counted (#187): VRAM and RAM hold all of UD-Q2_0.
         let mixture = of(MIXTURE, &machine);
-        assert_eq!(mixture.quant, Some("UD-IQ2_XS"), "{}", mixture.why);
+        assert_eq!(mixture.quant, Some("UD-Q2_0"), "{}", mixture.why);
         let chosen = view(&mixture, "UD-IQ2_XS");
-        assert!(chosen.text.starts_with("experts: VRAM "), "{}", chosen.text);
+        assert!(chosen.text.contains(", experts: VRAM "), "{}", chosen.text);
         assert!(chosen.text.contains("a pick from there waits about 0."), "{}", chosen.text);
 
-        // Qwen4 35B-A3B: VRAM and RAM hold every quant up to UD-Q8_K_XL, as a mixture's rule
-        // counts them (no cap on its bits a weight).
+        // Qwen4 35B-A3B: up to UD-Q8_K_XL, no cap by bits below it (#187), the largest whose
+        // experts VRAM and RAM hold beside the K and V of the context its plan gives.
         let qwen4 = of(QWEN4, &machine);
-        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
+        assert_eq!(qwen4.quant, Some("UD-Q6_K_XL"), "{}", qwen4.why);
         assert_eq!(qwen4.quants.len(), 23);
-        assert!(view(&qwen4, "UD-Q8_K_XL").bits.is_none());
-        assert!(view(&qwen4, "UD-IQ2_XXS").text.starts_with("experts: VRAM 100 %, RAM 0 %"));
+        assert!(view(&qwen4, "UD-IQ2_XXS").text.contains("experts: VRAM 100 %, RAM 0 %"));
     }
 
     #[test]
@@ -572,9 +590,13 @@ mod tests {
         let machine = machine(vec![rtx_4060_ti(0)], false, 62);
         let dense = of(MODEL, &machine);
         assert_eq!(dense.quant, Some("UD-IQ3_S"), "{}", dense.why);
-        // UD-Q3_K_XL is held whole, and UD-IQ4_XS to a little more than nine tenths.
+        // Beside the K and V of its context in RAM, UD-Q3_K_XL is held to more than nine tenths.
         let mixture = of(MIXTURE, &machine);
-        assert_eq!(mixture.quant, Some("UD-IQ4_XS"), "{}", mixture.why);
+        assert_eq!(mixture.quant, Some("UD-Q3_K_XL"), "{}", mixture.why);
+        // The 35B: up to UD-Q8_K_XL, which VRAM and RAM hold beside the K and V of its own
+        // context of 1 048 576 tokens in RAM.
+        let qwen4 = of(QWEN4, &machine);
+        assert_eq!(qwen4.quant, Some("UD-Q8_K_XL"), "{}", qwen4.why);
     }
 
     #[test]
@@ -626,7 +648,7 @@ mod tests {
     #[test]
     fn what_is_named_changes_the_answer() {
         let machine = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31);
-        // A short context leaves room for more bits; nothing above UD-Q6_K.
+        // A short context leaves room for more bits.
         let short = LoadOptions { context: Some(8192), ..options() };
         let dense = of_with(MODEL, &machine, &short);
         let found = dense.quant.unwrap();
@@ -648,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_drive_that_turns_or_is_slow_holds_none_of_the_experts() {
-        let fast = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31);
+        let fast = machine(vec![rtx_4060_ti(0)], false, 62);
         let held = |found: &Recommendation| {
             let view = view(found, found.quant.unwrap());
             view.vram_share.unwrap() + view.ram_share.unwrap()
@@ -662,8 +684,13 @@ mod tests {
             assert!(held(&found) > 0.999, "{}", found.why);
             assert!(found.why.contains("as the drive is slow"), "{}", found.why);
         }
-        let unknown = Machine { drive: DriveFacts::default(), ..fast };
-        assert!(view(&of(MIXTURE, &unknown), "UD-IQ2_XS").text.contains("drive is not measured"));
+        let dev = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31);
+        let unknown = Machine { drive: DriveFacts::default(), ..dev };
+        let found = of(MIXTURE, &unknown);
+        let on_drive: Vec<&View> =
+            found.quants.iter().filter(|view| view.text.contains("on the drive")).collect();
+        assert!(!on_drive.is_empty(), "{found:?}");
+        assert!(on_drive.iter().all(|view| view.text.contains("drive is not measured")));
     }
 
     #[test]
@@ -720,7 +747,8 @@ mod tests {
     fn only_dynamic_quants_are_recommended_and_the_others_are_listed() {
         let large = machine(vec![card(0, 46.0, 128, 384, 10_501, 48)], false, 64);
         let found = of(MODEL, &large);
-        assert_eq!(found.quant, Some("UD-Q6_K"), "nothing above it: {}", found.why);
+        // No cap by bits below 8 (#187): the largest, UD-Q8_K_XL; BF16 never.
+        assert_eq!(found.quant, Some("UD-Q8_K_XL"), "{}", found.why);
         for other in ["Q4_0", "Q4_1", "Q8_0", "UD-Q8_K_XL"] {
             assert!(view(&found, other).fits, "{other}");
         }

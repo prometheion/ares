@@ -30,6 +30,71 @@ with two places are the time until one of the generations ends (one ran
 3000 tokens in under a second where the greedy text loops and the n-gram
 drafts take it).
 
+## A prompt of a worse priority beside generation of a better one, measured (2026-12-07)
+
+Branch `sched/priority-share-and-gap` (#31), on the local RTX 4070 alone (`--devices 0 --context 40960
+--parallel 2`, Qwen3.8-27B UD-IQ2_XXS, the build with the one number of `Share::rounds_for` read from an
+environment variable for the runs, `/var/tmp/ares-sched31/probe.py` and `measure.sh`), under the exclusive
+quiet lock, machine load 3.5 to 15.6 at the start of each series (others' work that takes no lock; the
+runs repeat to a tenth of a second where the table says so). Request A (priority -1, a prompt of 73 tokens,
+`ignore_eos`, greedy, drafts on) generates; after it has run for 4 s request B (priority 0, a prompt of
+8.8k tokens, `cache_prompt: false`, one token) comes. A's pace is its characters a second while B's
+prompt is read over its characters a second before (the text is the same in every run); B's time is the
+whole request. Two repetitions of each (A's stream of the first is 199 characters a second alone, of the
+second 221).
+
+| What owes the rounds, per millisecond of B's prompt | A's pace beside B | B's time |
+| --- | --- | --- |
+| both of priority 0, the floor of 20 tokens a second (before this change) | 0.40, 0.39 | 12.07, 12.06 s |
+| A of priority -1, 0 (the floor alone) | 0.38, 0.37 | 12.06, 12.19 s |
+| A of priority -1, 0.5 (below what the floor asks) | 0.38, 0.37 | 12.06, 12.19 s |
+| A of priority -1, 1 (half of the time) | 0.50, 0.47 | 14.9, 15.0 s |
+| A of priority -1, **2** (two thirds of the time) | 0.62, 0.65 | 22.1, 22.2 s |
+| A of priority -1, 4 | 0.67, 0.72 (A ended its 1500 tokens inside B's time: lower bounds) | 33.4, 33.5 s |
+
+The floor of 20 tokens a second keeps 0.38 of A's pace alone (so about 52 tokens a second), half of the
+time is only a little more (0.48), and the rounds owed per millisecond must be near 2 before A keeps
+about two thirds of its pace (0.63). Beyond 2 A's pace gains about 0.07 for half as much again of B's time
+(22 to 33 s). `BEHIND_OWED` is 2: a better generation gives up a third of its pace to a worse prompt, and
+that prompt is read in nearly twice the time it needs at the floor. The number is a fraction of time, not a
+property of the machine; the pace A keeps is that fraction of what its rounds give.
+
+The committed code (a release build of the merged branch, constant 2, no environment variable; RTX 4070 alone, the
+same 27B, exclusive lock, load 8.8 at the start), two runs each: A at priority -1 and B at 0 kept 0.634 and 0.622 of
+A's pace, B's 8.8k tokens took 22.0 and 22.1 s; both at 0 kept 0.395 and 0.389, B 12.05 and 12.06 s.
+
+Decided against (the owner, 2026-12-06, #31): a floor that rises for a request near its end, whose tokens wanted
+are known. Two agents' turns with a 5.8k tool result sent at once (main acb2587, two rounds, cold and warm) had the
+second agent's first token 17.0 / 17.4 / 17.0 / 19.2 s before the share and 16.6 / 14.7 / 18.5 / 14.9 s with it,
+while the first agent's turn ended 3 to 5 s later (its 200 tokens at the floor): the two turns' ends together were
+even or worse, so for replies that short the old half was as good. The floor stays as it is.
+
+## A running request that gives way to a better priority, measured (2026-12-07)
+
+The same branch and machine (RTX 4070 alone, the 27B IQ2_XXS, `--parallel 1 --context 40960`, a build that took
+the gap from a server option, since dropped; the gap 1 and 10), under the exclusive quiet lock; machine load at the start 1.4 to 9.8, and 129 for the last series
+(others' work that takes no lock; the device was exclusive). Request A (priority 5, `cache_prompt` on, 300 or
+600 tokens, a prompt of 72, 4.4k or 13.2k tokens) holds the one place; request B (priority 0, a prompt of 70
+tokens, 8 tokens out) comes while A generates (5 s after A's 20th chunk) or while A reads its prompt.
+
+| What | gap 1 (any: A gives way) | gap 10 (B is 5 better: A stays) |
+| --- | --- | --- |
+| A generates: B's time | 0.30 to 0.34 s, six runs, whatever A's prompt | 7.0, 7.4 and 7.9 s: A's remaining tokens |
+| A generates: A's longest silence | 0.31 to 0.35 s: B's own time | 0.02 s |
+| A reads a 13.2k prompt, B at 6 s and at 11 s: A's first token | 12.27, 12.40, 12.41 s and 12.32, 12.33, 12.44 s, against 11.94, 12.12, 12.12 s without B | |
+| the same: B's time | 0.25 to 0.78 s | 12.8 s: until A's 300 tokens end |
+| the same: A's whole time | 18.78 to 18.97 s, against 18.44 to 18.63 s without B | 18.5 s |
+
+A request that gave way lost the time of the one that took its place, 0.3 s here, and nothing of its own work: its
+state went to the prompt cache at the spill and came back from there, in the middle of a prompt as well. So a
+larger gap saves no work. It only keeps requests of close priorities from stopping each other, at the price of the
+better one waiting for a place (7 to 13 s here for a difference of 5). So the default is 1, the strict order that
+`priority` always had, and the threshold is no server option (the owner: an option only if it is a real
+trade-off; here the measured effect is on one side only). It stays in `AdmissionConfig::priority_gap` and
+`RuntimeConfig::priority_gap`. Not measured: a prompt cache too small to keep the state of the one that gave way
+(it would recompute from its last checkpoint, up to 8192 rows of prompt or 2048 of generation): owed; a cost
+there is what would make the threshold an option.
+
 ## The restart in place, measured (2026-11-26 and 27)
 
 On the local cards (RTX 4070 + RTX 3060), `fix/server-sweep` (debug builds of bc6f3eac and

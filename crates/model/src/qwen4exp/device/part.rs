@@ -69,7 +69,7 @@ mod wide;
 
 pub use frame::Pieces;
 pub(super) use frame::ngram_shape;
-pub(crate) use frame::{Frame, PartShape};
+pub(crate) use frame::{Frame, PartShape, geometry};
 use frame::{Scratch, kv_layer};
 pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at};
 

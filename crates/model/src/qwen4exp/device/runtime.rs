@@ -60,11 +60,13 @@ use crate::qwen4exp::{Config, Error as FileError};
 
 mod device;
 mod meeting;
+mod near;
 mod parts;
 mod pass;
 mod plan;
 
 use meeting::Meeting;
+pub use near::{NearPrice, near_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
 pub use plan::{

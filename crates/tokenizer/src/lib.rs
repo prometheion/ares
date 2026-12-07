@@ -74,6 +74,7 @@ mod bpe;
 mod cache;
 mod chat;
 mod error;
+mod fingerprint;
 mod jinja;
 mod json;
 mod pretok;
@@ -87,5 +88,6 @@ mod vocab;
 
 pub use chat::{ChatError, ChatOptions, ChatTemplate, Message};
 pub use error::{Error, Result};
+pub use fingerprint::fingerprint;
 pub use tokenizer::{EncodeOptions, TokenKind, Tokenizer};
 pub use vocab::SpecialTokens;
