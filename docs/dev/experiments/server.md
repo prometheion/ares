@@ -59,10 +59,16 @@ about two thirds of its pace (0.63). Beyond 2 A's pace gains about 0.07 for half
 that prompt is read in nearly twice the time it needs at the floor. The number is a fraction of time, not a
 property of the machine; the pace A keeps is that fraction of what its rounds give.
 
+Decided against (the owner, 2026-12-06, #31): a floor that rises for a request near its end, whose tokens wanted
+are known. Two agents' turns with a 5.8k tool result sent at once (main acb2587, two rounds, cold and warm) had the
+second agent's first token 17.0 / 17.4 / 17.0 / 19.2 s before the share and 16.6 / 14.7 / 18.5 / 14.9 s with it,
+while the first agent's turn ended 3 to 5 s later (its 200 tokens at the floor): the two turns' ends together were
+even or worse, so for replies that short the old half was as good. The floor stays as it is.
+
 ## A running request that gives way to a better priority, measured (2026-12-07)
 
-The same branch and machine (RTX 4070 alone, the 27B IQ2_XXS, `--parallel 1 --context 40960`, `--priority-gap` 1
-and 10), under the exclusive quiet lock; machine load at the start 1.4 to 9.8, and 129 for the last series
+The same branch and machine (RTX 4070 alone, the 27B IQ2_XXS, `--parallel 1 --context 40960`, a build that took
+the gap from a server option, since dropped; the gap 1 and 10), under the exclusive quiet lock; machine load at the start 1.4 to 9.8, and 129 for the last series
 (others' work that takes no lock; the device was exclusive). Request A (priority 5, `cache_prompt` on, 300 or
 600 tokens, a prompt of 72, 4.4k or 13.2k tokens) holds the one place; request B (priority 0, a prompt of 70
 tokens, 8 tokens out) comes while A generates (5 s after A's 20th chunk) or while A reads its prompt.
@@ -77,11 +83,13 @@ tokens, 8 tokens out) comes while A generates (5 s after A's 20th chunk) or whil
 
 A request that gave way lost the time of the one that took its place, 0.3 s here, and nothing of its own work: its
 state went to the prompt cache at the spill and came back from there, in the middle of a prompt as well. So a
-larger gap saves no work. It keeps requests of close priorities from stopping each other, at the price of the
-better one waiting for a place (7 to 13 s here for a difference of 5): a choice of policy, which is why the default
-is 1, the strict order that `priority` always had, and the option is there for a server whose classes are close.
-Not measured: a prompt cache too small to keep the state of the one that gave way (it would recompute from its last
-checkpoint, up to 8192 rows of prompt or 2048 of generation): owed.
+larger gap saves no work. It only keeps requests of close priorities from stopping each other, at the price of the
+better one waiting for a place (7 to 13 s here for a difference of 5). So the default is 1, the strict order that
+`priority` always had, and the threshold is no server option (the owner: an option only if it is a real
+trade-off; here the measured effect is on one side only). It stays in `AdmissionConfig::priority_gap` and
+`RuntimeConfig::priority_gap`. Not measured: a prompt cache too small to keep the state of the one that gave way
+(it would recompute from its last checkpoint, up to 8192 rows of prompt or 2048 of generation): owed; a cost
+there is what would make the threshold an option.
 
 ## The restart in place, measured (2026-11-26 and 27)
 

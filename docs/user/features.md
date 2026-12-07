@@ -37,7 +37,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Expert read-ahead | the routers of the next two layers predict picks; the store reads ahead from the SSD what pays |
 | Expert pruning | `--expert-prune` (off by default) lets a step skip or replace a weak pick that only the SSD holds; it changes the output |
 | Parallel requests | `--parallel` sequences at once (4 by default), each with its own place |
-| Priorities | `priority` or `x-ares-priority`; a better priority goes first and a worse running one gives way, when the priority is better by `--priority-gap` (1: any gap) |
+| Priorities | `priority` or `x-ares-priority`; a better priority goes first and a worse running one gives way |
 
 ## Caches and memory
 

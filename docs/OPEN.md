@@ -40,7 +40,7 @@ What was merged, and when, is in [`dev/history.md`](dev/history.md).
 
 | Piece | State |
 | --- | --- |
-| Parallel requests against the owner's fork at production settings (the owner, 2026-11-23: "the whole reason I am making the engine"): two generating, one generating beside a long prompt, two agent sessions, 3 to 8 at once, priorities | measured (see "Parallel requests against the owner's production"); the fixes merged 2026-11-24 (above). Open: the expert store stalling under a full loan ("Defects"), a floor that rises for a request near its end ("Features"); `--parallel` defaults to 4 (the owner, 2026-11-24) |
+| Parallel requests against the owner's fork at production settings (the owner, 2026-11-23: "the whole reason I am making the engine"): two generating, one generating beside a long prompt, two agent sessions, 3 to 8 at once, priorities | measured (see "Parallel requests against the owner's production"); the fixes merged 2026-11-24 (above). Open: the expert store stalling under a full loan ("Defects"); `--parallel` defaults to 4 (the owner, 2026-11-24) |
 | DFlash2 trees and the experts of a tree's tokens read ahead, phase 1 | measured (`flash/trees-study`, instruments only, not merged): Flash-Next +1 to 3 % with a tree of 4, larger trees lose, reading ahead from token tables or route memory +1 % (they name 1.4 to 6 % of a round's missing experts); 27B +9 % with trees of at most 8 rows; the MTP chain with its own candidates as siblings is as good as a DFlash tree of 8 nodes. The lever the data point at: a distinct expert in a few-row step costs 16.5 µs (about 80 GB/s of the cards' 360 / 500); at 5 µs chains reach about 120 tokens/s and trees then pay +15 %. Owner's decision on what to build ("Questions to the owner") |
 | Jev mode (`feat/jev`, 2026-11-25) | built and measured (what was done in [`dev/history.md`](dev/history.md), the numbers in [`dev/experiments/decisions.md`](dev/experiments/decisions.md)); what is left under "Features", "Jev mode" |
 | The push day's leftovers (`chore/leftovers`, 2026-11-25) | in work (under "Decided by the owner", the push day) |
@@ -717,8 +717,7 @@ Pieces of real work, days each, in the order of work where the owner placed them
       warm): the second agent's first token 17.0 / 17.4 / 17.0 / 19.2 s before, 16.6 / 14.7 /
       18.5 / 14.9 s now (fork 9-17); the first agent's turn ends 3 to 5 s later (its 200 tokens now
       at the floor), so the two turns' ends together are even to worse: for replies this short
-      the old half was as good. Whether the floor should rise for a request near its end (its
-      tokens wanted are known) is open. Sharing a piece between two prompts would delay the first
+      the old half was as good. Sharing a piece between two prompts would delay the first
       without bringing the second forward.
 - [ ] Tool calls: a generic format for other templates; recovery of imperfect calls (T05);
       string constraints `pattern`, `minLength`, `maxLength`, `format`; forced tokens as

@@ -312,13 +312,15 @@ Here every place where the engine chooses between requests honours it:
   shortage would pick (the fewest generated tokens), as many as it takes, or
   none when all of them would not make it fit (SGLang's rule, its check that
   the victims free enough included), and only when the newcomer's priority is
-  better than the victim's by `--priority-gap` (`AdmissionConfig::priority_gap`,
-  the difference of the two numbers; 1 by default: any gap. SGLang's
-  threshold is 10 and has to be exceeded, here it has to be reached). A
-  request that gave way lost only the time of the one that took its place
-  where it was measured ("Priorities of requests" in `experiments/server.md`),
-  so the default is the strict order and the gap is a choice of policy, not
-  a cost to avoid. The victims are spilled as for a shortage: their pages go to
+  better than the victim's by `AdmissionConfig::priority_gap` (the difference
+  of the two numbers, `RuntimeConfig::priority_gap`; 1: any gap. SGLang's
+  threshold is 10 and has to be exceeded, here it has to be reached). The
+  default is 1 and there is no server option: a request that gave way lost
+  only the time of the one that took its place (0.3 s, also in the middle of
+  a 13.2k prompt; "A running request that gives way to a better priority,
+  measured" in `experiments/server.md`), so a wider gap saves no work and
+  only makes the better request wait (7 to 13 s for a difference of 5): not
+  a trade-off that a server has to choose. The victims are spilled as for a shortage: their pages go to
   the prefix cache and their state becomes a checkpoint, so they come back as
   a prefix hit, and they do not come back in the pass that made them give
   way. What they let go of is room for the newcomer except the pages of its
@@ -341,7 +343,8 @@ Here every place where the engine chooses between requests honours it:
   that generates (`Behind`) takes less: every millisecond of it owes the
   sequences two (`BEHIND_OWED`), so they get two thirds of the time and about
   two thirds of their pace, where the floor of 20 tokens a second left them
-  0.38 of it (measured, "Priorities of requests" in `experiments/server.md`);
+  0.38 of it (measured, "A prompt of a worse priority beside generation of a better
+  one, measured" in `experiments/server.md`);
   the floor still holds when it asks for more, and a request in line for a
   place asks for half of the time at least, as before.
 - *A full line* (`--queue`): a request that comes when the line is full is

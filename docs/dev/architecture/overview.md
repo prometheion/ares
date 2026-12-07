@@ -371,7 +371,8 @@ requests ──► plan ──► upload step record ──► window ──► 
    second by default): while prompts wait, every generating sequence keeps
    that rate and the prompts get the rest of the time (a prompt of a worse
    priority than a generating sequence gets a third of it at most, measured
-   in "Priorities of requests" of `experiments/server.md`). The share measures what
+   in "A prompt of a worse priority beside generation of a better one" of
+   `experiments/server.md`). The share measures what
    rounds give a generating sequence (`r` tokens per millisecond of rounds, the
    mean over the sequences, each round weighing 0.95 of the one after it), and
    a step of prompt that takes `t` ms leaves `(f t - riding) / (r - f)` ms of

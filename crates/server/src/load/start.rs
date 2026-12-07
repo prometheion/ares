@@ -64,7 +64,6 @@ where
         cells_per_page: CELLS_PER_PAGE,
         max_slots: engine.parallel,
         queue: options.queue,
-        priority_gap: options.priority_gap.unwrap_or(RuntimeConfig::default().priority_gap),
         window_rows: engine.window,
         cache_ram: budget.cache_ram(),
         ssd: budget.ssd.clone(),
