@@ -120,7 +120,8 @@ pub struct MtpReport {
     pub pools: u64,
     /// Bytes of its scratch, carries, tables and step records.
     pub buffers: u64,
-    /// The most rows of a launch that only writes keys ([`keys_rows`]).
+    /// The most rows of a launch that only writes keys: an eighth of the parts' own step
+    /// rows, and at least a link's.
     pub key_rows: u32,
     /// Rows of the embedding table kept in page-locked RAM for the tokens a
     /// link can pick (the head view's), and their bytes.
