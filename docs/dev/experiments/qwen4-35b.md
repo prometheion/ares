@@ -866,6 +866,18 @@ no error (branch 18.0 / 31.7, main 15.5 / 33.5 tokens/s), and the tool on both c
 tokens of context read in steps of 512 rows decoded sane text (17.8 ms a step). So: one error in
 five deep runs of the branch on two cards, none in five of main. It is owed (testing-owed.md).
 
+**Flash-Next** (IQ2_XS, its mixers BF16; `qwen4exp_run --ram-gib 8 --cells 8192 --decode-at 1000
+--decode-steps 48 --breakdown`, `quiet.sh exclusive`, A B A B): on the RTX 4070 alone (20:42, loads
+1.4 to 8.9) Mixers 4.26 and 4.26 ms a step on main, 3.94 and 3.94 on the branch, the median step
+34.96 / 33.76 against 34.17 / 33.10 ms (the drive bounds it at 8 GiB); on both cards (20:17, loads
+1.5 to 7.9) the median step 18.69 / 17.88 against 16.91 / 17.78 ms (the mixer's phase there
+includes the wait for the worker, 7.8 to 9.6 ms on both builds). Not slower. The 27B runs no
+mixer; the branch changes no kernel of it (a launch's arguments are up to 24 slots instead of 16).
+
+On the RTX 5060 Ti of the test machine (sm_120, 36 multiprocessors) the read of the 35B's shape
+takes 19.5 us for Q8_0 (27.1 + 16.4 us before, measured by the tm35 work) and BF16 of Flash-Next's
+38.8; `tests/q4.rs` and `qwen4exp_device` pass there.
+
 **The dense part** (main's trace, 30 decode steps): the products of 4.5 to 17.8 MB run at 422 to
 424 GB/s (89 % of the 4070's 479) and the head (417 MB of Q6_K) at 473; what is slow are the
 launches of 1.1 MB and less, bound by their latency: the shared expert's gate and up (512 rows,
