@@ -121,6 +121,7 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_DRAFT_MODEL` | that IQ2_XXS file with its MTP block (`...-with-draft-block.gguf`) |
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
+| `ARES_TEST_DFLASH_SGLANG` | the directory `tools/dflash-sglang-ref.py` wrote from that drafter's safetensors (SGLang's computation, for the BF16 file) |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
 | `ARES_TEST_QWEN4_35B` | Qwen4-35B-A3B, the first part of its split file (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; for the tokenizer's tests any file with its vocabulary) |
@@ -169,6 +170,10 @@ need model files and a llama.cpp tree, a fresh clone built on the CPU (the
 commands are in `crates/model/tools/capture/README.md`), which the scripts take
 as an argument or as `LLAMA_CPP_DIR`, with no default; they are not part of the
 cargo build.
+
+`tools/dflash-gguf.py` makes a DFlash2 drafter published for SGLang into a `dflash` file, and
+`tools/dflash-sglang-ref.py` writes SGLang's computation of it out in numpy for
+`crates/model/tests/dflash.rs` to compare Ares's reference with.
 
 `crates/tokenizer/examples/draft_vocab.rs` makes and checks the draft
 vocabularies of `--draft-vocab` from a corpus, with the model's own tokenizer,

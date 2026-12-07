@@ -479,10 +479,13 @@ made into the `dflash` file by `tools/dflash-gguf.py`. Its target layers are wri
 than the config names them: SGLang names the layer whose output is read (it captures before layer
 `i + 1`), Ares the layer whose input is. The rest is a renaming: SGLang's convolution keeps its
 fixed weights as `[side, tap, channel]` and reshapes the projection to `(side, tap, group)`, which
-is the order the reference and the kernel index. On made-up weights, Ares's reference on the
-converted file gives SGLang's computation written out in numpy (from `models/dflash.py` and the
-worker's context keys and values) to 1e-6 of the hidden states, the same candidates and the same
-drafts (2026-12-06, the scratch check of the branch's notes).
+is the order the reference and the kernel index. SGLang's computation is written out in numpy
+by `tools/dflash-sglang-ref.py` (from `models/dflash.py` and the worker's context keys and
+values), from the safetensors alone; `the_reference_computes_what_sglang_computes` in
+`crates/model/tests/dflash.rs` runs Ares's reference on the converted file on the same inputs and
+compares. On RadixArk's drafter of Qwen4-35B-A3B: the hidden states 6.7e-6 apart, the same
+candidates in the same order, the same drafts (the numbers are in
+`docs/dev/experiments/qwen4-35b.md`, "RadixArk's DFlash2 drafter").
 
 **What is shared and what is the model's.** The loader reads the shape from
 the file (block size, taps, selector, convolution, rotary base and sections,

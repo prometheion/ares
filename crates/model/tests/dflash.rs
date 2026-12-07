@@ -146,6 +146,53 @@ fn a_causal_drafter_attends_only_the_rows_of_the_block_up_to_its_own() {
     }
 }
 
+/// Ares's reference on a drafter converted by `tools/dflash-gguf.py` computes what SGLang
+/// computes on the safetensors it was made from: `ARES_TEST_DFLASH_QWEN4_35B` (the file, BF16)
+/// and `ARES_TEST_DFLASH_SGLANG` (the directory `tools/dflash-sglang-ref.py` wrote from the same
+/// drafter: the inputs and SGLang's results). The same candidates in the same order and the
+/// same walk; the hidden states and the selector's scores to the order of sums.
+#[test]
+fn the_reference_computes_what_sglang_computes() {
+    let (Some(path), Some(work)) =
+        (file("ARES_TEST_DFLASH_QWEN4_35B"), file("ARES_TEST_DFLASH_SGLANG"))
+    else {
+        return;
+    };
+    let read = |name: &str| std::fs::read(work.join(name)).unwrap();
+    let words = |name: &str| -> Vec<u32> {
+        read(name).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    };
+    let floats = |name: &str| common::helpers::floats(&read(name));
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let reference = Reference::new(c.clone(), Weights::load(&gguf, &c).unwrap());
+    let d = c.n_embd;
+    let [context, newest] = words("shape.u32")[..] else { panic!("shape.u32 is two values") };
+    let head = floats("head.f32");
+    let mut cells = Cells::default();
+    reference.inject(&mut cells, &floats("taps.f32"), &(0..context).collect::<Vec<_>>());
+    let head_of = |h: &[f32]| -> Vec<f32> {
+        h.chunks_exact(d)
+            .flat_map(|row| {
+                head.chunks_exact(d).map(move |w| w.iter().zip(row).map(|(a, b)| a * b).sum())
+            })
+            .collect()
+    };
+    let (anchor, mask) = (floats("anchor.f32"), floats("mask.f32"));
+    let lattice = reference.pass(&cells, 0, context, newest, (&anchor, &mask), &head_of, None);
+    let tokens: Vec<u32> = lattice.tokens.concat();
+    assert_eq!(tokens, words("tokens.u32"), "the candidates");
+    let chain: Vec<u32> = lattice.chain().iter().map(|(t, _)| *t).collect();
+    assert_eq!(chain, words("chain.u32"), "the walk");
+    let scores: Vec<f32> = lattice.scores.concat().concat();
+    let (hidden_off, scores_off) = (
+        common::helpers::rel_l2(&lattice.hidden, &floats("hidden.f32")),
+        common::helpers::rel_l2(&scores, &floats("scores.f32")),
+    );
+    println!("off SGLang: hidden states {hidden_off:.1e}, scores {scores_off:.1e}");
+    assert!(hidden_off < 1e-4 && scores_off < 1e-4, "{hidden_off:e} {scores_off:e}");
+}
+
 /// The share of `a`'s values that `b` has, over each position's candidates.
 fn overlap(a: &[u32], b: &[u32]) -> usize {
     a.iter().filter(|t| b.contains(t)).count()
