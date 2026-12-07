@@ -62,7 +62,6 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
   - #29 a stop that does not wait for the drive;
   - #30 one cache size across models;
   - #43 reuse K and V after an edit.
-- **Draft vocabularies:** #58.
 
 ## 4. SSD streaming
 
@@ -70,7 +69,6 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 
 **The target:** Qwen4-35B-A3B at Q8 (UD-Q8_K_XL, about 40 GB of experts) on a machine with 32 GB of RAM and 12 GB of VRAM, streamed from the SSD, with a solid context window.
 - #248 and #194 each expert read once per prompt, and a RAM tier that holds every expert the RAM allows.
-- #212 experts sharded over several SSDs by each drive's measured speed (a RAID0 works until then).
 - #211 one placement by marginal value: how much of VRAM, RAM and the SSD each layer gives the expert cache and K and V, measured at load and while running (takes in the near pages, the prompt cache's rank, and #210's tiers).
 - #210 K and V streamed from the SSD beyond RAM (the indexer's picks measured for locality first), and the drive's writes cut to the least: one store shared with the prompt cache, written late and once.
 - #208 the misses computed on an integrated GPU beside the CPU, by a measurement at load (after #207 and the Vulkan expert shaders).
@@ -99,12 +97,11 @@ Other open issues:
 
 ## 7. Server and features
 
-- **Models and loading:** #120 two large models at once, #35 a load's plan without loading.
+- **Models and loading:** #120 two large models at once.
 - **Tools and grammars:** #33, #142, #141.
-- **APIs and input:** #34 Responses (stored, WebSocket), #38 keys and roles.
 - **Logs:** #86 progress in the log.
-- **Decision mode:** #82, #83, #84.
-- **Setup and self-check:** #53 preset templates, #111.
+- **Decision mode:** #82, #83.
+- **Setup:** #53 preset templates.
 
 ## Tests
 
