@@ -59,6 +59,7 @@ pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
 };
 pub(crate) use drafters::chosen_since as drafters_chosen;
+pub(crate) use drafters::downloading as drafters_downloading;
 pub(crate) use fetch::get as fetch_files;
 #[cfg(test)]
 pub(crate) use fetch::hub_server;

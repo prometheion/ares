@@ -121,6 +121,27 @@ pub struct Vulkan {
     pub devices: Vec<VulkanDevice>,
 }
 
+impl Vulkan {
+    /// The devices a check with `--devices` `devices` looks at: that option names CUDA ordinals,
+    /// and a Vulkan device that is one of them (by UUID) follows it; a device that is none is taken.
+    pub fn listed(&self, devices: Option<&[u32]>) -> Vec<&VulkanDevice> {
+        let wanted = |ordinal: u32| devices.is_none_or(|list| list.contains(&ordinal));
+        self.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect()
+    }
+}
+
+/// Why the server does not serve on `device` among `listed`: an integrated GPU beside a discrete
+/// one, which a load without `--devices` passes over (`load::devices::preferred`: it shares the
+/// system's memory and is slower). The self-check's `--devices` names CUDA ordinals, so it never
+/// names an integrated GPU: the rule holds here whether `--devices` was given or not.
+pub fn passed_over(device: &VulkanDevice, listed: &[&VulkanDevice]) -> Option<&'static str> {
+    let beside = listed.iter().any(|other| other.kind == "discrete");
+    (beside && device.kind != "discrete").then_some(BESIDE_DISCRETE)
+}
+
+/// What the check says of a device that [`passed_over`] names.
+pub const BESIDE_DISCRETE: &str = "the server passes it over for the discrete GPU beside it";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VulkanDevice {
     pub ordinal: u32,
