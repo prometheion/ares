@@ -229,6 +229,12 @@ impl Steps for DeviceSteps {
         }
         let ended = fetching.join().map_err(|_| "the download failed: see the log".to_owned())?;
         self.busy.store(false, Ordering::Release);
+        // A drafter that was fetched and written between two lines still gets its word.
+        if ended.is_ok() {
+            for drafter in drafters.iter().flatten().filter(|drafter| !drafter.done) {
+                say(&format!("  {}\n", drafter.finished()));
+            }
+        }
         ended.map_err(|failure| match failure {
             LoadFailure::NoRoom(why) | LoadFailure::Failed(why) => why,
         })
@@ -417,6 +423,11 @@ impl DrafterDownload {
         let label = format!("the drafter {}", self.name());
         let fetched = have - self.first.min(have);
         rate_line(&label, have, self.file.bytes, fetched, self.begun.elapsed())
+    }
+
+    /// What is said when the download ended and its file was not seen whole.
+    fn finished(&self) -> String {
+        format!("the drafter {}: fetched and written in four and two bits", self.name())
     }
 
     /// What is said when its file is whole.

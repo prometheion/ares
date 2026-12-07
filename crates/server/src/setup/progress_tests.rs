@@ -149,8 +149,10 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
 
     assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
     assert!(said.contains(" % "), "{said:?}");
+    // Whether a line saw its file whole or the download ended in between, it says it is written.
     assert!(
-        said.contains("\n  the drafter mtp.gguf: fetched, now written in four and two bits\n"),
+        said.contains("the drafter mtp.gguf: fetched, now written in four and two bits\n")
+            || said.contains("the drafter mtp.gguf: fetched and written in four and two bits\n"),
         "{said:?}"
     );
     // No line is of the model, whose files were there.
