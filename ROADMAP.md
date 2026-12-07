@@ -37,7 +37,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 - **Correctness first:** #237 the far pages of a history need room at the prompt cache's floor.
 - **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #251 the delta rule in prompts in chunks on tensor cores, #196 two cards slower than one on long prompts.
-- **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208) and a small draft model (#23), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
+- **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
 - **Choice and prompts:**
   - #28 expert pruning's table of similar experts;
   - #172 several prompts in one pass;
@@ -112,7 +112,6 @@ When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qw
 
 ## Later
 
-- #23 a draft model as a drafter.
 - #45 LoRA and adapters per task.
 - #46 audio, video and Gemma 4.
 - #85 batch-invariant answers.
