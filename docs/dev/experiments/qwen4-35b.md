@@ -783,7 +783,7 @@ kernel issued `prefetch.global.L2` for the down matrix of an expert it read in R
 misses all came from RAM took 13.84 ms read in place with it, as without (13.34 ms with uploads and
 the CPU; tool, 13:06, load 1.4).
 
-## The stream mixers near the bandwidth (2026-12-07, branch `cuda/mixer-bandwidth`, #193)
+## The stream mixers' read, two to four times faster (2026-12-07, branch `cuda/mixer-bandwidth`, #193)
 
 The two launches of a mixer read (`ares_q4_read_down`, `ares_q4_read_up`) took 4.0 ms of a
 13.7 ms decode step of the 35B on the RTX 4070 (`qwen4exp_run --breakdown`): 83 reads a step,
@@ -827,9 +827,20 @@ shared lock):
 | | 4 | 92.4 | 60.7 | 220.5 | 101.8 |
 | Flash-Next, F32 | 1 | 76.6 | 62.5 | 111.9 | 93.1 |
 
-A Q8_0 read of the 35B is now 223 GB/s of the 4070's 479 (a launch of 2.2 MB has a fixed cost of
-about 4 us: the launch, the norm's reads before the weights, the tail); BF16 and F32 reach 358
-and 419.
+A Q8_0 read of the 35B is now 223 GB/s of the 4070's 479 (47 %) and 143 of the 3060's 360 (40 %);
+Q4_K alone 139 and 68. A launch of 2.2 MB has a fixed cost of about 4 us (the launch, the norm's
+reads before the weights, the tail), so the two launches of a read spend about 8 of their 20 us
+outside the weights' traffic. BF16 and F32 reach 358 and 419 (75 and 87 %).
+
+**What is left of #193.** The issue's goal, a read that costs near what its bytes cost (0.6 ms a
+token on the RTX 5060 Ti, A B A B with UD-IQ2_XXS and UD-Q4_K_XL), is not reached for Q8_0: on
+the 5060 Ti the 35B's read takes 19.5 us, 80 reads a token are 1.56 ms. The rest is the fixed
+cost of two launches, the second of only `n / 32` = 64 blocks. Its levers, neither built here:
+one launch per read (`up` needs every block's sums of `down`, so a wait over the whole grid), or
+`read_up` as a programmatic dependent launch that stages its weights while `read_down` ends
+(9.0 and later only; on the RTX 4070 and 3060 the wait compiles to nothing; Basalt's
+`pdl.hpp`, `dev/studies/basalt.md` item 4). UD-IQ2_XXS was not run (the file is not on this
+machine; its `up` is the Q4_K row of the table above).
 
 **In a decode step** (`qwen4exp_run --devices 0 --ram-gib 15 --cells 8192 --decode-at 1000
 --decode-steps 64 --breakdown`, the 35B UD-Q4_K_XL on the RTX 4070, `quiet.sh exclusive`, A B A
@@ -871,7 +882,10 @@ five deep runs of the branch on two cards, none in five of main. It is owed (tes
 1.4 to 8.9) Mixers 4.26 and 4.26 ms a step on main, 3.94 and 3.94 on the branch, the median step
 34.96 / 33.76 against 34.17 / 33.10 ms (the drive bounds it at 8 GiB); on both cards (20:17, loads
 1.5 to 7.9) the median step 18.69 / 17.88 against 16.91 / 17.78 ms (the mixer's phase there
-includes the wait for the worker, 7.8 to 9.6 ms on both builds). Not slower. The 27B runs no
+includes the wait for the worker, 7.8 to 9.6 ms on both builds). The loads at those starts were
+above the gate of 1.5, and the steps differ by less than their noise there, so these runs show
+the tool's device time no slower, not the server's speed; the server A B A B follows below when
+run. The 27B runs no
 mixer; the branch changes no kernel of it (a launch's arguments are up to 24 slots instead of 16).
 
 On the RTX 5060 Ti of the test machine (sm_120, 36 multiprocessors) the read of the 35B's shape

@@ -1039,9 +1039,13 @@ Every tensor of both models takes every weight type the shape allows (`moe/q4-lo
       32768, nothing below. The new prompt kernel is bound by its instructions, not by K/V traffic
       (about 50 GB/s of the RTX 3060's 360 at 98k), so the order of reads is not its lever; wide
       windows (drafts) still run on the decode shapes.
-- [ ] The fused read of a mixer (#193): sixteen rare types read through the decoder chosen at
-      run time, a call per four values; a Q8_0 read of the 35B's shape has a fixed cost of about
-      4 us of its 20 (`dev/experiments/qwen4-35b.md`, "The stream mixers near the bandwidth").
+- [ ] The fused read of a mixer (#193): a Q8_0 read of the 35B's shape is 47 % of the RTX
+      4070's bandwidth and 40 % of the 3060's; its two launches spend about 8 of their 20 us
+      outside the weights' traffic (one launch, or the second as a programmatic dependent launch
+      on 9.0+, would take it). #193's target, 0.6 ms a token on the RTX 5060 Ti (1.56 now), and
+      its A B A B with UD-IQ2_XXS are open. Sixteen rare types read through the decoder chosen
+      at run time, a call per four values (`dev/experiments/qwen4-35b.md`, "The stream mixers'
+      read, two to four times faster").
 - [ ] The F32 tile kernel: 1.4 times BF16 at 4096 rows and 2.1 times at 16 rows (its large shape
       uses all 128 registers; `dev/architecture/kernels.md`).
 - [ ] NVFP4 many-row gate and up 1.4 times its neighbours on the RTX 4070; IQ2_XXS many-row
