@@ -992,6 +992,26 @@ fn experts_read_where_they_lie_in_ram_change_nothing() {
     assert_eq!(worst, 0.0);
 }
 
+/// The same with a RAM tier of four slots a layer (review of #219): steps of eight rows pick
+/// more experts of the file than the reserve leaves room for, so records of what a layer did
+/// not pick give way in the step and what its slots cannot hold as records is uploaded. The
+/// steps end, and the logits are still those of a run with every expert in a slot, to the bit.
+#[test]
+fn experts_read_in_ram_with_a_small_tier_change_nothing() {
+    let Some(devices) = devices() else { return };
+    let (worst, stats) = run_with_misses_tuned(&devices, Serve::Stream, "-in-small-ram", |c, o| {
+        let per_layer = if tensor().is_some() { devices.len() } else { 1 };
+        o.ram_tier = Some((4 * c.n_layer * per_layer) as u64 * (64 << 10));
+        o.model.in_ram = InRam::Always;
+    });
+    eprintln!(
+        "  read where they lie: {}, records published: {}, withdrawn in a step: {}, uploads: {}",
+        stats.far_reads, stats.far_published, stats.far_withdrawn_in_step, stats.uploads
+    );
+    assert!(stats.far_reads > 0, "{stats:?}");
+    assert_eq!(worst, 0.0);
+}
+
 /// What a run of a text computes does not depend on what ran before it in the session (#73): on
 /// a session where half of every layer's experts have a slot, with every miss uploaded, a text
 /// read in steps of eight rows and then a token a step gives the same logits, bit for bit,
