@@ -874,7 +874,8 @@ mod tests {
         let merges = common::merge_texts();
         bytes.extend((merges.len() as u64).to_le_bytes());
         merges.iter().for_each(|m| string(&mut bytes, m.as_bytes()));
-        let expected: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let expected: String =
+            sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(fingerprint(&gguf), expected);
 
         // Another merge order is another tokenizer.

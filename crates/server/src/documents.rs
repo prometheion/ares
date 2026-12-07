@@ -310,13 +310,12 @@ mod tests {
                     }
                     operations.push(Operation::new("ET", vec![]));
                 }
-                None => operations.push(Operation::new(
-                    "re",
-                    vec![10.into(), 10.into(), 200.into(), 200.into()],
-                )),
+                None => operations
+                    .push(Operation::new("re", vec![10.into(), 10.into(), 200.into(), 200.into()])),
             }
             let content = Content { operations };
-            let content = document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let content =
+                document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
             kids.push(
                 document
                     .add_object(dictionary! {
@@ -333,8 +332,7 @@ mod tests {
                 "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
             }),
         );
-        let catalog =
-            document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
         document.trailer.set("Root", catalog);
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).unwrap();
@@ -350,10 +348,8 @@ mod tests {
         assert_eq!(document.name.as_deref(), Some("paper.pdf"));
         assert!(document.text.contains("First page"), "{:?}", document.text);
         assert!(document.text.contains("second line"), "{:?}", document.text);
-        let (first, third) = (
-            document.text.find("First page").unwrap(),
-            document.text.find("Third page").unwrap(),
-        );
+        let (first, third) =
+            (document.text.find("First page").unwrap(), document.text.find("Third page").unwrap());
         assert!(first < third && document.text[first..third].contains("\n\n"), "{document:?}");
         assert_eq!(document.text.matches("\n\n").count(), 1, "{:?}", document.text);
 
