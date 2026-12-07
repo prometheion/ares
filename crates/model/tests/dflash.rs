@@ -2,7 +2,8 @@
 //! against the CPU reference.
 //!
 //! The files: `ARES_TEST_DFLASH_27B` (Qwen3.8-27B-DFlash2), `ARES_TEST_DFLASH_FLASHNEXT`
-//! (Qwen3.8-Flash-Next-DFlash2) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
+//! (Qwen3.8-Flash-Next-DFlash2), `ARES_TEST_DFLASH_QWEN4_35B` (RadixArk's Qwen4-35B-A3B-Dflash2,
+//! converted by `tools/dflash-gguf.py`) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
 //! drafter, which the DFlash kind refuses). A test skips the files that are not
 //! named. The device test needs `ARES_TEST_CUDA=1` (`ARES_TEST_DEVICE` names the
 //! device, default 0); its taps, embedding rows and head are random, so it
@@ -65,7 +66,7 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
         );
         assert_eq!(c.target_layers, [6, 20, 34, 48, 62]);
         assert_eq!((c.window, c.mask_token, c.n_vocab), (2048, 248070, 248320));
-        assert_eq!(c.rope_base, 1e7);
+        assert_eq!((c.rope_base, c.causal), (1e7, false));
         let w = Weights::load(&gguf, &c).unwrap();
         println!("27B drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
         c.fits(5120, 64, 248320).unwrap();
@@ -76,10 +77,29 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
         let c = Config::from_gguf(&gguf).unwrap();
         assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv), (5, 2560, 7680, 32, 8));
         assert_eq!(c.target_layers, [6, 16, 26, 36, 46]);
-        assert_eq!((c.block, c.mask_token, c.rope_base), (8, 248077, 1e4));
+        assert_eq!((c.block, c.mask_token, c.rope_base, c.causal), (8, 248077, 1e4, false));
         let w = Weights::load(&gguf, &c).unwrap();
         println!("Flash-Next drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
         c.fits(2560, 48, 248320).unwrap();
+    }
+    if let Some(path) = file("ARES_TEST_DFLASH_QWEN4_35B") {
+        let gguf = Gguf::open(&path).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(
+            (c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim),
+            (5, 2048, 6144, 16, 2, 128)
+        );
+        assert_eq!(
+            (c.block, c.top_k, c.selector_rank, c.conv_kernel, c.conv_group),
+            (8, 16, 256, 2, 16)
+        );
+        // RadixArk's layers 19 to 35 are the outputs of those layers: the inputs of the next.
+        assert_eq!(c.target_layers, [20, 24, 28, 32, 36]);
+        assert_eq!((c.window, c.mask_token, c.n_vocab), (2048, 248077, 248320));
+        assert_eq!((c.rope_base, c.causal), (1e7, true));
+        let w = Weights::load(&gguf, &c).unwrap();
+        println!("Qwen4-35B drafter: {:.0} MiB of weights", w.bytes() as f64 / (1 << 20) as f64);
+        c.fits(2048, 40, 248320).unwrap();
     }
     if let Some(path) = file("ARES_TEST_DSPARK_27B") {
         let gguf = Gguf::open(&path).unwrap();
@@ -93,6 +113,86 @@ fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
     }
 }
 
+/// A drafter whose file says `attention.causal` is read so, and in its pass a row of the block
+/// attends only the rows up to its own: the first row's hidden state is the same whatever the
+/// mask token's row is. A drafter that is not causal lets every row see every row of the block.
+#[test]
+fn a_causal_drafter_attends_only_the_rows_of_the_block_up_to_its_own() {
+    let dir = common::TempDir::new("dflash-causal");
+    for causal in [false, true] {
+        let bytes = common::dflash::small(causal).build();
+        let gguf = Gguf::open(dir.file(&format!("causal-{causal}.gguf"), &bytes)).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        assert_eq!(c.causal, causal);
+        let reference = Reference::new(c.clone(), Weights::load(&gguf, &c).unwrap());
+        let d = c.n_embd;
+        let mut rng = Normal(0x00ca_05a1);
+        const CONTEXT: u32 = 10;
+        let mut cells = Cells::default();
+        let taps = rng.vec(CONTEXT as usize * c.tap_values(), 1.0);
+        reference.inject(&mut cells, &taps, &(0..CONTEXT).collect::<Vec<_>>());
+        let anchor = rng.vec(d, 0.5);
+        let masks = [rng.vec(d, 0.5), rng.vec(d, 0.5)];
+        // A head of as many columns as the vocabulary: the first values of each row.
+        let vocab = common::dflash::VOCAB as usize;
+        let head = |h: &[f32]| -> Vec<f32> {
+            h.chunks_exact(d).flat_map(|row| row[..vocab].to_vec()).collect()
+        };
+        let [a, b] = masks.map(|mask| {
+            reference.pass(&cells, 0, CONTEXT, 5, (&anchor, &mask), &head, None).hidden
+        });
+        assert_eq!(a[..d] == b[..d], causal, "the first row with causal = {causal}");
+        assert_ne!(a[d..], b[d..], "the mask rows see the mask token's row");
+    }
+}
+
+/// Ares's reference on a drafter converted by `tools/dflash-gguf.py` computes what SGLang
+/// computes on the safetensors it was made from: `ARES_TEST_DFLASH_QWEN4_35B` (the file, BF16)
+/// and `ARES_TEST_DFLASH_SGLANG` (the directory `tools/dflash-sglang-ref.py` wrote from the same
+/// drafter: the inputs and SGLang's results). The same candidates in the same order and the
+/// same walk; the hidden states and the selector's scores to the order of sums.
+#[test]
+fn the_reference_computes_what_sglang_computes() {
+    let (Some(path), Some(work)) =
+        (file("ARES_TEST_DFLASH_QWEN4_35B"), file("ARES_TEST_DFLASH_SGLANG"))
+    else {
+        return;
+    };
+    let read = |name: &str| std::fs::read(work.join(name)).unwrap();
+    let words = |name: &str| -> Vec<u32> {
+        read(name).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    };
+    let floats = |name: &str| common::helpers::floats(&read(name));
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let reference = Reference::new(c.clone(), Weights::load(&gguf, &c).unwrap());
+    let d = c.n_embd;
+    let [context, newest] = words("shape.u32")[..] else { panic!("shape.u32 is two values") };
+    let head = floats("head.f32");
+    let mut cells = Cells::default();
+    reference.inject(&mut cells, &floats("taps.f32"), &(0..context).collect::<Vec<_>>());
+    let head_of = |h: &[f32]| -> Vec<f32> {
+        h.chunks_exact(d)
+            .flat_map(|row| {
+                head.chunks_exact(d).map(move |w| w.iter().zip(row).map(|(a, b)| a * b).sum())
+            })
+            .collect()
+    };
+    let (anchor, mask) = (floats("anchor.f32"), floats("mask.f32"));
+    let lattice = reference.pass(&cells, 0, context, newest, (&anchor, &mask), &head_of, None);
+    let tokens: Vec<u32> = lattice.tokens.concat();
+    assert_eq!(tokens, words("tokens.u32"), "the candidates");
+    let chain: Vec<u32> = lattice.chain().iter().map(|(t, _)| *t).collect();
+    assert_eq!(chain, words("chain.u32"), "the walk");
+    let scores: Vec<f32> = lattice.scores.concat().concat();
+    let (hidden_off, scores_off) = (
+        common::helpers::rel_l2(&lattice.hidden, &floats("hidden.f32")),
+        common::helpers::rel_l2(&scores, &floats("scores.f32")),
+    );
+    println!("off SGLang: hidden states {hidden_off:.1e}, scores {scores_off:.1e}");
+    assert!(hidden_off < 1e-4 && scores_off < 1e-4, "{hidden_off:e} {scores_off:e}");
+}
+
 /// The share of `a`'s values that `b` has, over each position's candidates.
 fn overlap(a: &[u32], b: &[u32]) -> usize {
     a.iter().filter(|t| b.contains(t)).count()
@@ -102,6 +202,13 @@ fn read_f32(buf: &DeviceBuffer, at: u64, n: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; n * 4];
     buf.read(at, &mut bytes).unwrap();
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+/// The reference with its activations rounded where the device's weight kernels round them: for
+/// quantized matrices, which multiply 8-bit activations; float matrices (BF16) take them as they
+/// are.
+fn like_the_device(reference: Reference<'_>) -> Reference<'_> {
+    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding() } else { reference }
 }
 
 /// One drafter on the device against the reference: a prompt of 50 rows, a
@@ -136,7 +243,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // The reference: the kept rows only, its activations rounded as the
     // device's weight kernels round them (the exact one differs from both by
     // that rounding, which grows over the five layers).
-    let reference = Reference::new(c.clone(), w.clone()).rounding();
+    let reference = like_the_device(Reference::new(c.clone(), w.clone()));
     let mut cells = Cells::default();
     let kept: Vec<f32> = tap_rows[..PROMPT + KEPT].concat();
     let positions: Vec<u32> = (0..(PROMPT + KEPT) as u32).collect();
@@ -202,7 +309,7 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     // The pass after its first layer and after two: the conv, attention and
     // feed-forward parts on their own, before rounding differences grow.
     for layers in [1, 2] {
-        let mut part = Reference::new(c.clone(), w.clone()).rounding();
+        let mut part = like_the_device(Reference::new(c.clone(), w.clone()));
         part.layers = layers;
         let want = part.pass(&cells, 0, position, newest, (&anchor, &mask), &head_of, None);
         drafter.run_layers(layers);
@@ -251,7 +358,11 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
     drafts.read(0, &mut drafted).unwrap();
     let drafted: Vec<u32> =
         drafted.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-    let mut same = 0;
+    // The drafts are the reference's up to the first that is not; that one must be a near tie of
+    // the reference's walk (at least half the share of the reference's pick in the softmax of its
+    // row), and after it the walks follow other predecessors.
+    let mut parted = None;
+    let mut before = 0;
     for j in 0..c.drafts() {
         let tokens: Vec<u32> = got[j * stride..j * stride + k].iter().map(|t| *t as u32).collect();
         let shared = overlap(&tokens, &lattice.tokens[j]);
@@ -264,9 +375,24 @@ fn device_against_reference(path: &PathBuf, device: &Device) {
             chain[j].1
         );
         assert!(shared + 3 >= k, "position {}: {tokens:?} against {:?}", j + 1, lattice.tokens[j]);
-        same += usize::from(drafted[j] == chain[j].0);
+        if parted.is_some() {
+            continue;
+        }
+        let row = &lattice.scores[j][before];
+        let index = |t: u32| lattice.tokens[j].iter().position(|c| *c == t);
+        if drafted[j] != chain[j].0 {
+            let at = index(drafted[j]).expect("the device's draft is a candidate of the reference");
+            let best = index(chain[j].0).unwrap();
+            let share = (row[at] - row[best]).exp();
+            println!(
+                "  parted at position {}: the device's draft has {share:.3} of its pick",
+                j + 1
+            );
+            assert!(share >= 0.5, "position {}: not a near tie ({share})", j + 1);
+            parted = Some(j);
+        }
+        before = index(chain[j].0).unwrap();
     }
-    assert!(same + 1 >= c.drafts(), "{same} of {} drafts are the reference's", c.drafts());
 }
 
 #[test]
@@ -276,7 +402,8 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
     }
     let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let device = Device::open(ordinal, Wait::Block).unwrap();
-    for name in ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B"] {
+    for name in ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B", "ARES_TEST_DFLASH_QWEN4_35B"]
+    {
         if let Some(path) = file(name) {
             device_against_reference(&path, &device);
         }
@@ -297,7 +424,10 @@ fn layer_zero(
     use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_activations};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
-    let mul = |m, x: &[f32]| product(m, &round_activations(x));
+    let rounds = w.layers[0].q.ty().is_quantized();
+    let mul = |m, x: &[f32]| {
+        if rounds { product(m, &round_activations(x)) } else { product(m, x) }
+    };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
         x.extend_from_slice(rows.1);
@@ -348,7 +478,7 @@ fn layer_zero(
                     keys.push((&kc[kh * hd..(kh + 1) * hd], &vc[kh * hd..(kh + 1) * hd]));
                 }
             }
-            for j in 0..b {
+            for j in 0..c.block_rows_seen(r) {
                 let at = j * kv + kh * hd;
                 keys.push((&k[at..at + hd], &v[at..at + hd]));
             }

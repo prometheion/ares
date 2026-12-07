@@ -285,6 +285,8 @@ impl DflashKernels {
     /// `heads * 128`), the block's keys and values `k`, `v` (rows of
     /// `kv_heads * 128`), the ring's cells of the last `window` positions, into
     /// `out` (rows of `heads * 128`). `seqs` holds a [`DflashSeq`] per block.
+    /// A row attends every row of its block, or with `causal` the rows up to
+    /// its own.
     ///
     /// # Safety
     ///
@@ -302,6 +304,7 @@ impl DflashKernels {
         layer: u32,
         window: u32,
         block: u32,
+        causal: bool,
         heads: u32,
         kv_heads: u32,
         sequences: u32,
@@ -330,6 +333,7 @@ impl DflashKernels {
             .u32(block)
             .u32(heads)
             .u32(kv_heads)
+            .u32(causal.into())
             .f32(scale);
         // SAFETY: as documented.
         unsafe { self.attend.launch(stream, [sequences, heads, 1], [block * 32, 1, 1], 0, args) }

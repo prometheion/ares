@@ -155,6 +155,23 @@ DFlash 1 drafters (without the selector), Spark drafters (gated attention), and
 drafters with an embedding table, an output head or a vocabulary of their own.
 A request can turn drafting off for itself with `"draft": false`.
 
+**A DFlash2 drafter made for SGLang** (a directory with `config.json`, architecture
+`DFlash2DraftModel`, and `model.safetensors`), such as RadixArk's `Qwen4-35B-A3B-Dflash2`, is
+made into a file of architecture `dflash` by `tools/dflash-gguf.py`. It needs Python 3 with
+numpy and gguf-py (installed, or a llama.cpp checkout's `gguf-py` named by `--gguf-py`), and the
+model's own GGUF, whose tokens the drafter takes; it reads no network:
+
+```sh
+python3 -I tools/dflash-gguf.py Qwen4-35B-A3B-Dflash2/ \
+    Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf out/ --gguf-py llama.cpp/gguf-py
+```
+
+It writes `Qwen4-35B-A3B-DFlash2-BF16.gguf` and `-Q8_0.gguf` (with `--types bf16,q8_0,q4_k_m
+--llama-quantize <llama.cpp's llama-quantize>` also `-Q4_K_M.gguf`), and refuses by name a variant
+Ares does not run. Name one with `--drafters`; at its first load Ares writes it in 4 and 2 bits
+itself, as above. RadixArk states no licence for its drafter, so `--drafters dflash` does not
+fetch one for Qwen4 35B-A3B; a file you name is used.
+
 ## Images
 
 `--mmproj <FILE>` names the model's projector, the `mmproj` GGUF (architecture
