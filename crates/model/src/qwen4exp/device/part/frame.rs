@@ -8,7 +8,7 @@ use std::ops::Range;
 use ares_core::GgmlType;
 use ares_cuda::{
     CacheFormat, CacheGeometry, DevicePtr, IndexerShape, Kernels, KeyFormat, ListHandOver,
-    MAX_BATCH, NgramShape, PlanConfig, Q4Kernels, RecurrentShape,
+    MAX_BATCH, NgramShape, PlanConfig, Q4Kernels, RecurrentShape, SELECT_MAX_BLOCKS,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -560,6 +560,13 @@ impl Frame {
         let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
         let geo = geometry(c, opts.kv);
         let ix = indexer_shape(c);
+        if opts.cells.div_ceil(ix.block) > SELECT_MAX_BLOCKS {
+            return Err(invalid(format!(
+                "sequences of {} cells: the indexer's selection takes at most {} cells",
+                opts.cells,
+                u64::from(SELECT_MAX_BLOCKS) * u64::from(ix.block)
+            )));
+        }
         let ng = ngram_shape(c);
         let plan_config = plan_config(multiprocessors);
         let (pages, near) = (u64::from(opts.pages()), u64::from(opts.near_pages()));

@@ -25,8 +25,16 @@
 // passes over the scores, which keeps several loads in flight; the same passes with the block
 // size read at run time took twice as long.
 #define Q4_SEL_THREADS 256u
-// Blocks of a row at most: 2^16 (262 144 cells of 4), one bit each, and the bit of the tail.
-#define Q4_SEL_MAX_WORDS 2049u
+#define Q4_SEL_WARPS (Q4_SEL_THREADS / 32u)
+// The words of 32 blocks a thread owns in a window of the pass that writes the picks.
+#define Q4_SEL_WORDS_PER_THREAD 4u
+#define Q4_SEL_WINDOW (Q4_SEL_WORDS_PER_THREAD * Q4_SEL_THREADS)
+// The picks of a row are a list of block numbers in dynamic shared memory, of top_k / B + 2
+// words (the budget's blocks, the block that gives only part of its cells and the tail; at most
+// 4096 + 2, IndexerShape::check), as SGLang's top-k keeps its indices (sgl-kernel's
+// legacy_radix_topk.cuh): nothing in shared memory grows with the length of the sequence. Until
+// 2026-12-07 the picks were a bitmap of every block of the row, 2^16 blocks at most, and a row past
+// 262 144 cells wrote past it (#236).
 #define Q4_SEL_NONE 0xffffffffu
 #define Q4_MAX_PIECES 64u
 
@@ -66,6 +74,11 @@ static __device__ __forceinline__ uint32_t q4_score_key(float score) {
     return (bits >> 31) != 0 ? 0u : bits;
 }
 
+// The lowest `want` set bits of `x` (want <= popc(x)).
+static __device__ __forceinline__ uint32_t q4_lowest_bits(uint32_t x, uint32_t want) {
+    return want >= static_cast<uint32_t>(__popc(x)) ? x : x & ((1u << __fns(x, 0, static_cast<int>(want) + 1)) - 1u);
+}
+
 // Selection for the rows row0 .. row0 + grid.x - 1 of the step, one thread
 // block of 256 threads per row. Every pass over the scores waits for memory:
 // a row is bound by how many loads its block keeps in flight.
@@ -82,62 +95,60 @@ static __device__ __forceinline__ uint32_t q4_score_key(float score) {
 //
 // The K-th largest score is found by a radix select over the bits of the
 // scores (eight rounds of 4 bits; the threads count digits in registers, so
-// no round waits on shared counters whatever the scores are); blocks
-// above it are taken, and of the blocks equal to it the lowest indices, by a
-// prefix count over the words of a mask of the equal ones. The chosen blocks
-// are a bitmap in shared memory, from which every thread writes the ranges of
-// its words at offsets given by prefix sums. Every pass over the scores reads
-// 32 consecutive ones per warp.
-// B is 1, 2 or 4, so that an entry of 128 cells is whole words of the bitmap.
+// no round waits on shared counters whatever the scores are); blocks above it
+// are taken, and of the blocks equal to it the lowest indices. One more pass
+// writes the numbers of the picked blocks in ascending order into a list in
+// shared memory, in windows of 1024 words of 32 blocks: a prefix count over
+// the words of a window gives the rank of a word's first tie and where its
+// picks go. Every pass over the scores reads 32 consecutive ones per warp. Every
+// thread then writes the ranges of its run of picks at offsets given by
+// prefix sums.
+// B is 1, 2 or 4, so that an entry of 128 cells is whole words of 32 blocks.
 ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, const uint32_t* tables,
                            uint32_t* lists, uint32_t* counts, uint64_t cfg, uint32_t row0, uint32_t score_stride,
                            uint32_t top_k, uint32_t rule, uint32_t cap) {
-    __shared__ uint32_t bitmap[Q4_SEL_MAX_WORDS + 1];
-    __shared__ uint32_t ties[Q4_SEL_MAX_WORDS + 1];
+    extern __shared__ uint32_t picks[];  // top_k / B + 2 words
     __shared__ uint32_t hist[16];
-    __shared__ uint32_t warp_totals[Q4_SEL_THREADS / 32];
+    __shared__ uint32_t over_words[Q4_SEL_WINDOW];
+    __shared__ uint32_t tie_words[Q4_SEL_WINDOW];
+    __shared__ uint32_t warp_totals[Q4_SEL_WARPS];
     __shared__ uint32_t shared[4];
 
     const Q4Geo g = q4_geo(cfg);
     const uint32_t tid = threadIdx.x, threads = Q4_SEL_THREADS;
+    const uint32_t lane = tid & 31, warp = tid >> 5;
     const Q4AttnRow r = attn_rows[row0 + blockIdx.x];
     const uint32_t n = r.pos + 1;
     const uint32_t B = g.block;
     const uint32_t nb = n / B, tail = n % B;
-    const uint32_t words = nb / 32 + 1;
     const float* s = scores + static_cast<size_t>(blockIdx.x) * score_stride;
-    // Each thread owns a run of consecutive blocks that is whole words.
-    const uint32_t per = max(((nb + threads - 1) / threads + 31) & ~31u, 32u);
-    const uint32_t j_lo = min(tid * per, nb), j_hi = min(j_lo + per, nb);
     const uint32_t dense_limit = top_k + B - 1;
     const bool dense = n <= dense_limit;
+    const uint32_t max_picks = top_k / B + 2;
 
-    for (uint32_t w = tid; w < words; w += threads) {
-        bitmap[w] = 0;
-    }
     if (tid == 0) {
         shared[2] = Q4_SEL_NONE;
     }
     uint32_t rem = 0;
+    uint32_t taken = 0;  // the blocks picked, the tail not counted
     if (dense) {
-        __syncthreads();
-        for (uint32_t j = j_lo; j < j_hi; j += 32) {
-            bitmap[j >> 5] = j_hi - j >= 32 ? 0xffffffffu : (1u << (j_hi - j)) - 1;
+        for (uint32_t j = tid; j < nb; j += threads) {
+            picks[j] = j;
         }
+        taken = nb;
     } else {
         const uint32_t budget = rule == 0 ? dense_limit - tail : top_k;
         rem = budget % B;
         // The row sees more blocks than it takes (n > top_k + B - 1), so the K-th exists.
         uint32_t k_rem = budget / B + (rem != 0 ? 1 : 0);
         uint32_t prefix = 0, mask = 0;
-        const uint32_t lane = tid & 31, warp = tid >> 5, warps = threads / 32;
         for (int shift = 28; shift >= 0; shift -= 4) {
             if (tid < 16) {
                 hist[tid] = 0;
             }
             __syncthreads();
             // A thread counts the 16 digits of its scores (every 256th, so a warp reads 32
-            // consecutive ones) in registers, 16 bits per digit: at most 256 scores each.
+            // consecutive ones) in registers, 16 bits per digit: at most 65 535 scores each.
             uint64_t count[4] = {0, 0, 0, 0};
             for (uint32_t j = tid; j < nb; j += threads) {
                 const uint32_t key = q4_score_key(s[j]);
@@ -150,20 +161,33 @@ ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, cons
                     }
                 }
             }
-            // The sums of a warp still fit 16 bits (at most 8192); its first lane adds them
-            // to the histogram of the block.
+            // The sums of four lanes still fit 16 bits (SELECT_MAX_BLOCKS); the rest of the warp
+            // is added in 32 bits per digit, the even digits of a word apart from the odd ones.
 #pragma unroll
             for (uint32_t word = 0; word < 4; word++) {
 #pragma unroll
-                for (int offset = 16; offset > 0; offset >>= 1) {
+                for (int offset = 1; offset < 4; offset <<= 1) {
                     count[word] += __shfl_xor_sync(0xffffffffu, count[word], offset);
+                }
+            }
+            uint64_t sums[8];
+#pragma unroll
+            for (uint32_t word = 0; word < 4; word++) {
+                sums[2 * word] = count[word] & 0x0000ffff0000ffffull;
+                sums[2 * word + 1] = (count[word] >> 16) & 0x0000ffff0000ffffull;
+#pragma unroll
+                for (int offset = 4; offset < 32; offset <<= 1) {
+                    sums[2 * word] += __shfl_xor_sync(0xffffffffu, sums[2 * word], offset);
+                    sums[2 * word + 1] += __shfl_xor_sync(0xffffffffu, sums[2 * word + 1], offset);
                 }
             }
             if (lane == 0) {
 #pragma unroll
                 for (uint32_t digit = 0; digit < 16; digit++) {
-                    atomicAdd(&hist[digit],
-                              static_cast<uint32_t>((count[digit >> 2] >> ((digit & 3u) * 16)) & 0xffffull));
+                    // Digit d: field d % 4 of word d / 4; fields 0 and 2 are in the even sum, 1
+                    // and 3 in the odd one, the higher of each pair in the upper 32 bits.
+                    const uint64_t v = sums[2 * (digit >> 2) + (digit & 1u)];
+                    atomicAdd(&hist[digit], static_cast<uint32_t>(v >> (32 * ((digit >> 1) & 1u))));
                 }
             }
             __syncthreads();
@@ -184,134 +208,124 @@ ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, cons
             k_rem = shared[1];
             mask |= 15u << shift;
         }
-        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it.
-        // One pass writes, per word of 32 blocks, which are above and which are equal.
-        for (uint32_t w = warp; w * 32 < nb; w += warps) {
-            const uint32_t j = w * 32 + lane;
-            const uint32_t key = j < nb ? q4_score_key(s[j]) : 0u;
-            const uint32_t above = __ballot_sync(0xffffffffu, j < nb && key > prefix);
-            const uint32_t equal = __ballot_sync(0xffffffffu, j < nb && key == prefix);
-            if (lane == 0) {
-                bitmap[w] = above;
-                ties[w] = equal;
-            }
-        }
-        __syncthreads();
-        // The rank of a tie is the number of ties before it: a prefix sum over the words,
-        // which a thread owns in runs.
-        const uint32_t tie_words = (nb + 31) / 32;
-        const uint32_t run = (tie_words + threads - 1) / threads;
-        const uint32_t t_lo = min(tid * run, tie_words), t_hi = min(t_lo + run, tie_words);
-        uint32_t mine = 0;
-        for (uint32_t w = t_lo; w < t_hi; w++) {
-            mine += __popc(ties[w]);
-        }
-        uint32_t all_ties;
-        uint32_t rank = q4_block_scan(mine, warp_totals, &all_ties);
-        for (uint32_t w = t_lo; w < t_hi; w++) {
-            uint32_t left = ties[w];
-            const uint32_t count = __popc(left);
-            if (rank < k_rem && count != 0) {
-                const uint32_t want = min(k_rem - rank, count);
-                uint32_t take = 0, last = 0;
-                for (uint32_t i = 0; i < want; i++) {
-                    last = left & (0u - left);
-                    take |= last;
-                    left ^= last;
-                }
-                bitmap[w] |= take;
-                if (rem != 0 && rank + want == k_rem) {
-                    shared[2] = 32 * w + (__ffs(last) - 1);  // the last block in rank order gives `rem` cells
+        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it, in
+        // windows of 1024 words of 32 blocks: per window one pass writes, per word, which blocks
+        // are above and which are equal; a thread owns four consecutive words, and one prefix
+        // sum over the threads says the rank of its first tie and where its picks go.
+        const uint32_t words = (nb + 31) / 32;
+        uint32_t ties_seen = 0;  // ties in the windows before
+        for (uint32_t w0 = 0; w0 < words; w0 += Q4_SEL_WINDOW) {
+            const uint32_t in_window = min(Q4_SEL_WINDOW, words - w0);
+            for (uint32_t i = warp; i < in_window; i += Q4_SEL_WARPS) {
+                const uint32_t j = 32 * (w0 + i) + lane;
+                const uint32_t key = j < nb ? q4_score_key(s[j]) : 0u;
+                const uint32_t above = __ballot_sync(0xffffffffu, j < nb && key > prefix);
+                const uint32_t equal = __ballot_sync(0xffffffffu, j < nb && key == prefix);
+                if (lane == 0) {
+                    over_words[i] = above;
+                    tie_words[i] = equal;
                 }
             }
-            rank += count;
+            __syncthreads();
+            const uint32_t i_lo = min(tid * Q4_SEL_WORDS_PER_THREAD, in_window);
+            const uint32_t i_hi = min(i_lo + Q4_SEL_WORDS_PER_THREAD, in_window);
+            uint32_t mine = 0;
+            for (uint32_t i = i_lo; i < i_hi; i++) {
+                mine += static_cast<uint32_t>(__popc(over_words[i])) | static_cast<uint32_t>(__popc(tie_words[i])) << 16;
+            }
+            // Both counts of the words before in one sum, 16 bits each (at most 32 768).
+            uint32_t total;
+            const uint32_t before = q4_block_scan(mine, warp_totals, &total);
+            const uint32_t left = k_rem > ties_seen ? k_rem - ties_seen : 0u;  // ties still to take
+            uint32_t rank = ties_seen + (before >> 16);
+            uint32_t at = taken + (before & 0xffffu) + min(before >> 16, left);
+            for (uint32_t i = i_lo; i < i_hi; i++) {
+                const uint32_t ties = tie_words[i];
+                uint32_t take = 0;
+                if (rank < k_rem && ties != 0) {
+                    const uint32_t want = min(k_rem - rank, static_cast<uint32_t>(__popc(ties)));
+                    take = q4_lowest_bits(ties, want);
+                    if (rem != 0 && rank + want == k_rem) {
+                        shared[2] = 32 * (w0 + i) + (31 - __clz(take));  // the last block in rank order gives `rem` cells
+                    }
+                }
+                rank += __popc(ties);
+                for (uint32_t chosen = over_words[i] | take; chosen != 0; chosen &= chosen - 1) {
+                    if (at < max_picks) {
+                        picks[at] = 32 * (w0 + i) + (__ffs(chosen) - 1);
+                    }
+                    at++;
+                }
+            }
+            taken += (total & 0xffffu) + min(total >> 16, left);
+            ties_seen += total >> 16;
+            __syncthreads();  // the words are read before the next window writes them
         }
     }
-    __syncthreads();
+    const uint32_t m = min(taken + (tail != 0 ? 1u : 0u), max_picks);
     if (tid == 0 && tail != 0) {
-        bitmap[nb >> 5] |= 1u << (nb & 31);  // the tail, as one more block of `tail` cells
+        picks[m - 1] = nb;  // the tail, as one more block of `tail` cells
     }
     __syncthreads();
     const uint32_t part = shared[2];  // the block that gives only `rem` cells, if any
 
-    // Ranges. A thread owns consecutive words; list 0 is converted, list 1 exact.
-    const uint32_t wpe = g.bpe / 32;  // words per entry
-    const uint32_t wper = (words + threads - 1) / threads;
-    const uint32_t w_lo = min(tid * wper, words), w_hi = min(w_lo + wper, words);
-    auto kind_of = [&](uint32_t w) -> uint32_t {
-        return (tables == nullptr || (tables[r.table + w / wpe] >> 31) != 0) ? 0u : 1u;
+    // Ranges. A thread owns a run of consecutive picks; list 0 is converted, list 1 exact. A
+    // range starts at a pick whose block does not follow the pick before (or follows the block
+    // that gives only part of its cells, or lies in an entry of the other kind), and ends where
+    // the next one does not go on from it.
+    auto kind_of = [&](uint32_t j) -> uint32_t {
+        return (tables == nullptr || (tables[r.table + j / g.bpe] >> 31) != 0) ? 0u : 1u;
     };
-    // The start and end bits of the ranges in word w and the cells its blocks give.
-    auto scan_word = [&](uint32_t w, uint32_t& starts, uint32_t& ends, uint32_t& cells) -> uint32_t {
-        const uint32_t S = bitmap[w];
-        const uint32_t kind = kind_of(w);
-        uint32_t prev = 0, next = 0;
-        if (w > 0 && part != 32 * w - 1 && kind_of(w - 1) == kind) {
-            prev = bitmap[w - 1] >> 31;
+    auto cells_of = [&](uint32_t j) -> uint32_t { return j == part ? rem : (j == nb ? tail : B); };
+    auto starts_at = [&](uint32_t i, uint32_t j, uint32_t kind) -> bool {
+        if (i == 0) {
+            return true;
         }
-        if (w + 1 < words && kind_of(w + 1) == kind) {
-            next = bitmap[w + 1] & 1u;
-        }
-        starts = S & ~((S << 1) | prev);
-        ends = S & ~((S >> 1) | (next << 31));
-        cells = B * __popc(S);
-        if (part != Q4_SEL_NONE && (part >> 5) == w) {
-            const uint32_t b = part & 31;
-            ends |= 1u << b;
-            if (b < 31) {
-                starts |= S & (1u << (b + 1));
-            }
-            cells -= B - rem;
-        }
-        if (tail != 0 && (nb >> 5) == w) {
-            cells -= B - tail;
-        }
-        return kind;
+        const uint32_t before = picks[i - 1];
+        return before + 1 != j || before == part || kind_of(before) != kind;
     };
+    auto ends_at = [&](uint32_t i, uint32_t j, uint32_t kind) -> bool {
+        if (i + 1 == m) {
+            return true;
+        }
+        const uint32_t after = picks[i + 1];
+        return j + 1 != after || j == part || kind_of(after) != kind;
+    };
+    const uint32_t per = (m + threads - 1) / threads;
+    const uint32_t i_lo = min(tid * per, m), i_hi = min(i_lo + per, m);
     // Counts per thread, the two lists packed as 16 bits each (a list has at most 65535
     // ranges and cells: top_k is far below that).
-    uint32_t n_starts = 0, n_ends = 0, n_cells = 0;
-    for (uint32_t w = w_lo; w < w_hi; w++) {
-        uint32_t starts, ends, cells;
-        const uint32_t shift = 16 * scan_word(w, starts, ends, cells);
-        n_starts += static_cast<uint32_t>(__popc(starts)) << shift;
-        n_ends += static_cast<uint32_t>(__popc(ends)) << shift;
-        n_cells += cells << shift;
+    uint32_t n_starts = 0, n_cells = 0;
+    for (uint32_t i = i_lo; i < i_hi; i++) {
+        const uint32_t j = picks[i];
+        const uint32_t kind = kind_of(j);
+        const uint32_t shift = 16 * kind;
+        n_starts += (starts_at(i, j, kind) ? 1u : 0u) << shift;
+        n_cells += cells_of(j) << shift;
     }
-    uint32_t all_starts, all_ends, all_cells;
+    uint32_t all_starts, all_cells;
     const uint32_t start_base = q4_block_scan(n_starts, warp_totals, &all_starts);
-    const uint32_t end_base = q4_block_scan(n_ends, warp_totals, &all_ends);
     const uint32_t cell_base = q4_block_scan(n_cells, warp_totals, &all_cells);
     const uint32_t n_conv = all_starts & 0xffffu;
+    // The ranges begun so far, as indices of the triples, and the cells before, per list.
     uint32_t si[2] = {start_base & 0xffffu, n_conv + (start_base >> 16)};
-    uint32_t ei[2] = {end_base & 0xffffu, n_conv + (end_base >> 16)};
     uint32_t cb[2] = {cell_base & 0xffffu, cell_base >> 16};
     uint32_t* list = lists + static_cast<size_t>(blockIdx.x) * cap * 3;
-    for (uint32_t w = w_lo; w < w_hi; w++) {
-        uint32_t starts, ends, cells;
-        const uint32_t kind = scan_word(w, starts, ends, cells);
-        const uint32_t S = bitmap[w];
-        while (starts != 0) {
-            const uint32_t b = __ffs(starts) - 1;
-            starts &= starts - 1;
-            uint32_t before = cb[kind] + B * __popc(S & ((1u << b) - 1));
-            if (part != Q4_SEL_NONE && (part >> 5) == w && (part & 31) < b) {
-                before -= B - rem;
-            }
+    for (uint32_t i = i_lo; i < i_hi; i++) {
+        const uint32_t j = picks[i];
+        const uint32_t kind = kind_of(j);
+        const uint32_t cells = cells_of(j);
+        if (starts_at(i, j, kind)) {
             const uint32_t at = si[kind]++;
             if (at < cap) {
-                list[3 * at] = B * (32 * w + b);
-                list[3 * at + 2] = before;
+                list[3 * at] = B * j;
+                list[3 * at + 2] = cb[kind];
             }
         }
-        while (ends != 0) {
-            const uint32_t b = __ffs(ends) - 1;
-            ends &= ends - 1;
-            const uint32_t j = 32 * w + b;
-            const uint32_t len = j == part ? rem : (j == nb ? tail : B);
-            const uint32_t at = ei[kind]++;
+        if (ends_at(i, j, kind)) {
+            const uint32_t at = si[kind] - 1;  // the range this pick is in
             if (at < cap) {
-                list[3 * at + 1] = B * j + len;
+                list[3 * at + 1] = B * j + cells;
             }
         }
         cb[kind] += cells;

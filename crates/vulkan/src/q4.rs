@@ -41,14 +41,19 @@ static NGRAM_CONV: &[u8] = spv!("q4_ngram_conv");
 static INDEXER: &[u8] = spv!("q4_indexer");
 static SELECT: &[u8] = spv!("q4_select");
 
-/// The most blocks of a sequence the selection handles: 262 144 cells of 4.
-pub const SELECT_MAX_BLOCKS: u32 = 65_536;
+/// The most blocks of a sequence the selection handles (8 388 608 cells of 4), `ares-cuda`'s:
+/// nothing of the selection grows with the length. Until 2026-12-07 it was 65 536 blocks (262 144
+/// cells), the size of a bitmap of the blocks in shared memory (#236).
+pub const SELECT_MAX_BLOCKS: u32 = 1 << 21;
+/// The most blocks a row takes ([`IndexerShape::top_k`] / [`IndexerShape::block`]): the picks of a
+/// row are a list in the selection's shared memory.
+pub const SELECT_MAX_PICKS: u32 = 4096;
 /// The most pieces a list is cut into by [`Q4Kernels::hand_over`].
 pub const HAND_OVER_MAX_PIECES: u32 = 64;
 
-/// The shared memory of the selection: two bitmaps of 2050 words, the prefix sums of 256
+/// The shared memory of the selection: the list of a row's picks, the prefix sums of 256
 /// invocations and a few words (`shaders/q4_select.comp`).
-const SELECT_SHARED_BYTES: u32 = 4 * (2 * 2050 + 256 + 16 + 4 + 2 * 65);
+const SELECT_SHARED_BYTES: u32 = 4 * (SELECT_MAX_PICKS + 2 + 256 + 16 + 4 + 2 * 65);
 
 // The kernels read these two types of the attention module by offset.
 const _: () = {
@@ -201,8 +206,14 @@ impl IndexerShape {
         if !matches!(self.block, 1 | 2 | 4) {
             return bad(format!("blocks of {} cells (1, 2 or 4)", self.block));
         }
-        if self.top_k == 0 || !self.top_k.is_multiple_of(self.block) || self.top_k > 32_768 {
-            return bad(format!("a budget of {} cells", self.top_k));
+        if self.top_k == 0
+            || !self.top_k.is_multiple_of(self.block)
+            || self.top_k / self.block > SELECT_MAX_PICKS
+        {
+            return bad(format!(
+                "a budget of {} cells in blocks of {} (at most {SELECT_MAX_PICKS} blocks)",
+                self.top_k, self.block
+            ));
         }
         if !self.rope_dim.is_multiple_of(2) || self.rope_dim > self.key_dim {
             return bad(format!("{} rotated values of {}", self.rope_dim, self.key_dim));

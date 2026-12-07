@@ -21,6 +21,7 @@ fn the_indexer_shapes_of_both_backends_agree() {
         }
     }
     assert_eq!(ares_cuda::SELECT_MAX_BLOCKS, ares_vulkan::SELECT_MAX_BLOCKS);
+    assert_eq!(ares_cuda::SELECT_MAX_PICKS, ares_vulkan::SELECT_MAX_PICKS);
     assert_eq!(ares_cuda::HAND_OVER_MAX_PIECES, ares_vulkan::HAND_OVER_MAX_PIECES);
     let hand = |r: u32| (r, 2 * r, 3, 4 * r, 5, 6);
     let c: Vec<ares_cuda::ListHandOver> = (0..3)

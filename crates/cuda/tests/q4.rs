@@ -842,8 +842,10 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
             (2048, 9000, KeyFormat::F32),
             (2048, 9000, KeyFormat::F16),
             (2048, 40_000, KeyFormat::F32),
-            // The most blocks the selection takes: 65 536.
             (2048, 262_144, KeyFormat::F16),
+            // Past 2048 and 4096 pages of 128 cells: until 2026-12-07 the selection took 65 536
+            // blocks at most, and a row past them wrote outside its shared memory (#236).
+            (2048, 600_000, KeyFormat::F16),
         ] {
             let shape = indexer_shape(top_k);
             let (id, ih, block) =
@@ -882,6 +884,10 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                 vec![0, limit - 1, limit, limit + 1, limit + 2, limit + 3];
             positions.extend([cells - 4, cells - 3, cells - 2, cells - 1]);
             positions.extend((0..6).map(|_| limit + rng.below((cells - limit) as u64) as usize));
+            for page in [2048usize, 4096] {
+                let cell = page * 128;
+                positions.extend([cell - 1, cell, cell + 3].into_iter().filter(|&p| p < cells));
+            }
             let attn_rows: Vec<AttnRow> = positions
                 .iter()
                 .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
@@ -983,6 +989,89 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                 );
             }
         }
+    }
+}
+
+/// Rows past 2048 and 4096 pages of 128 cells and at the 35B's own context of 1 048 576 cells,
+/// on scores with ties and on tables of both kinds: the selection is the reference's. Until
+/// 2026-12-07 the selection kept a bitmap of 65 536 blocks (262 144 cells), and the rows past it
+/// wrote outside the kernel's shared memory: `CUDA_ERROR_ILLEGAL_ADDRESS` on the 35B (#236).
+#[test]
+fn the_selection_reaches_past_2048_and_4096_pages() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x2621_4400_0000_0236);
+        let shape = indexer_shape(2048);
+        let block = shape.block as usize;
+        let cells = 1 << 20;
+        let n_blocks = cells / block;
+        let entries = cells / 128;
+        // Exact entries at the start, around page 2048 and at the end; the rest converted.
+        let kinds: Vec<bool> =
+            (0..entries).map(|e| !(e == 0 || e == 2048 || e + 2 >= entries)).collect();
+        let table: Vec<u32> = kinds
+            .iter()
+            .enumerate()
+            .map(|(e, &c)| e as u32 | if c { 1 << 31 } else { 0 })
+            .collect();
+        let table_b = gpu.words(&table);
+        let mut positions = Vec::new();
+        for page in [2048usize, 4096, 8192] {
+            let cell = page * 128;
+            positions.extend([cell - 5, cell - 1, cell, cell + 1, cell + 2, cell + 3, cell + 130]);
+        }
+        positions.retain(|&p| p < cells);
+        positions.push(cells - 1);
+        let attn_rows: Vec<AttnRow> = positions
+            .iter()
+            .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
+            .collect();
+        let n = attn_rows.len();
+        // Spread scores in most rows, a few levels with many ties in the others, so that the
+        // lowest blocks of a tie and the block that gives part of its cells lie anywhere.
+        let mut scores = vec![0.0f32; n * n_blocks];
+        for (row, chunk) in scores.chunks_exact_mut(n_blocks).enumerate() {
+            let levels = [0u64, 3, 1000][row % 3];
+            for s in chunk.iter_mut() {
+                *s = if levels == 0 { rng.unit().abs() } else { rng.below(levels) as f32 * 0.5 };
+            }
+        }
+        let scores_b = gpu.floats(&scores);
+        let cap = shape.max_ranges(0);
+        for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+            for tables in [None, Some(&table_b)] {
+                let selected = run_select(
+                    &gpu,
+                    shape,
+                    rule,
+                    &attn_rows,
+                    &scores_b,
+                    n_blocks as u32,
+                    tables,
+                    cap,
+                );
+                for (row, &p) in positions.iter().enumerate() {
+                    let want = select_cells(
+                        rule,
+                        &shape,
+                        p + 1,
+                        &scores[row * n_blocks..][..(p + 1) / block],
+                    );
+                    let [conv, exact] = &selected.cells[row];
+                    let mut all: Vec<u32> = conv.iter().chain(exact).copied().collect();
+                    all.sort_unstable();
+                    assert_eq!(all, want, "row at cell {p}, {rule:?}, tables {}", tables.is_some());
+                    if tables.is_some() {
+                        assert!(conv.iter().all(|&c| kinds[c as usize / 128]));
+                        assert!(exact.iter().all(|&c| !kinds[c as usize / 128]));
+                    } else {
+                        assert!(exact.is_empty());
+                    }
+                }
+            }
+        }
+        eprintln!("  {}: {} rows up to {cells} cells hold", gpu.name(), positions.len());
     }
 }
 
