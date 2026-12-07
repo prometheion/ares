@@ -671,13 +671,15 @@ fn relative_error(have: &[f32], exact: &[f64], size: &[f64]) -> (f64, f64) {
 /// The f16 prefill kernels on the file's layout, for every type that has one: the error
 /// against the exact f32 product must be the rounding of weights and activations to f16
 /// (and of partial sums, with f16 accumulation) and nothing more, for shapes with partial
-/// tiles on both sides.
+/// tiles on both sides. On cooperative matrices, or on tiles in shared memory where the device
+/// has none (`ARES_TEST_VULKAN_PLAIN=1` hides them, so the tiles run on any card).
 #[test]
 fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(0x51de_cafe_f00d_0002);
     let mut failures = Vec::new();
     for Gpu { device, kernels } in gpus {
+        eprintln!("f16 prefill kernels on {}: {:?}", device.info().name, kernels.prefill_family());
         let stream = Stream::new(device).unwrap();
         for ty in TYPES {
             if !kernels.has_matmul(ty, PrefillPath::F16) {
@@ -696,6 +698,9 @@ fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
                 let dx = DeviceBuffer::new(device, x.len() as u64 * 4).unwrap();
                 dx.write(0, &f32_bytes(&x)).unwrap();
                 for path in [PrefillPath::F16, PrefillPath::F16Flush] {
+                    if !kernels.has_matmul(ty, path) {
+                        continue;
+                    }
                     let act = DeviceBuffer::new(
                         device,
                         Kernels::prefill_activation_bytes(path, n_in as u32, n_rows as u32),
@@ -737,7 +742,16 @@ fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
                         scaled * 100.0,
                         rel * 100.0
                     );
-                    if scaled.is_nan() || scaled >= 1.5e-3 {
+                    // The tile kernels sum f16 products in f16 a pair at a time, rounding after
+                    // each product, where the matrix units round a wider sum of 16: their
+                    // flushed sums are about 1.6 times as far from the exact product (0.09 %
+                    // against 0.055 % of a sum's size on 129 x 2560 by 130 rows), still far
+                    // below the decode kernels' 1 %, and one output alone varies more.
+                    let tiles = kernels
+                        .prefill_family()
+                        .is_some_and(|f| f.kernels == ares_vulkan::PrefillKernels::Tiles);
+                    let bound = if tiles && path == PrefillPath::F16Flush { 3e-3 } else { 1.5e-3 };
+                    if scaled.is_nan() || scaled >= bound {
                         failures.push(format!("{ty} {path:?} {n_out}x{n_in} x{n_rows}: {scaled}"));
                     }
                 }
@@ -747,8 +761,8 @@ fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// What a device without cooperative matrices runs for a prompt: the decode kernels in
-/// batches of 8 rows. Any number of rows gives what the decode kernel gives for each.
+/// The decode kernels in batches of 8 rows, the reference of the tile paths: any number of
+/// rows gives what the decode kernel gives for each.
 #[test]
 fn matmul_decode_runs_any_number_of_rows_through_the_decode_kernels() {
     let Some(gpus) = gpus() else { return };

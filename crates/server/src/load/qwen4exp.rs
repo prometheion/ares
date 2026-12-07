@@ -1360,7 +1360,7 @@ fn log_taken(
         tracing::info!(
             "device {}: {}",
             h.device.ordinal(),
-            products_line(report.full_rate, true, &report.paths, &[])
+            products_line(report.full_rate, true, None, &report.paths, &[])
         );
         if let Some(line) = experts_line(&report.experts) {
             tracing::info!("device {}: {line}", h.device.ordinal());

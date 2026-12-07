@@ -12,12 +12,13 @@
 //!   ([`Kernels::product`]) for a matrix in either [`Layout`]. In the file's layout:
 //!   the decode kernels for every type a GGUF file can carry (integer dot products
 //!   on the quantized data, one pipeline per number of activation rows) and the
-//!   tile kernels on the tensor cores (`VK_KHR_cooperative_matrix`). In the device
+//!   tile kernels on the tensor cores (`VK_KHR_cooperative_matrix`), or on tiles in shared
+//!   memory where the device has none or they measured faster. In the device
 //!   layout (twelve types, the bytes `ares_quant::layout` specifies and CUDA makes
 //!   too): one family on the tensor cores for every number of rows, from one copy
 //!   of the matrix, where the device's cooperative matrices allow it
 //!   ([`Kernels::layout_for`]). A device without cooperative matrices keeps the
-//!   file's layout and runs [`Kernels::matmul_decode`] for many rows.
+//!   file's layout.
 //! - [`LayerKernels`] holds what a model computes between its products (embedding
 //!   gather, norms, convolution window, the gated delta rule, the fused norm and
 //!   SwiGLU, the rotary table), driven by the same step record as CUDA's.
@@ -57,9 +58,11 @@
 //!   part of the shader).
 //! - `PciAddress` has a `function`; `DeviceInfo` has the vendor, the device
 //!   type, the Vulkan version, the driver version and the subgroup width.
-//! - One launch of a decode kernel takes at most [`MAX_BATCH`] rows, so on a device without
-//!   cooperative matrices [`Kernels::product`] refuses more rows for a matrix in the
-//!   file's layout and [`Kernels::matmul_decode`] runs them in batches.
+//! - One launch of a decode kernel takes at most [`MAX_BATCH`] rows; [`Kernels::product`] takes
+//!   more rows for a matrix in the file's layout on the prefill kernels (on cooperative matrices
+//!   or on tiles in shared memory), and refuses them only on a device that has neither (no
+//!   `shaderFloat16`, or too little shared memory), where [`Kernels::matmul_decode`] runs them
+//!   in batches.
 //! - Pipelines of the weight and layer kernels are made on first use;
 //!   [`Kernels::prepare`] and [`LayerKernels::prepare`] make them ahead of a step.
 //! - [`SamplerKernels`] is the sampler of `ares-cuda`'s `SamplerKernels` with the same steps,
@@ -147,7 +150,9 @@ pub use placement::{
     HeapUse, KernelMemory, LARGE_ALLOCATION, LargeAllocation, MemoryLayout, MemoryTypeInfo, Region,
     on_large_allocation,
 };
-pub use prefill::{Precision, PrefillPath};
+pub use prefill::{
+    PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily, PrefillKernels, PrefillPath,
+};
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, Q4Kernels,

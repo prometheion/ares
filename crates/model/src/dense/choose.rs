@@ -260,6 +260,10 @@ pub struct LayoutReport {
     /// into f16 (`Kernels::tensor_cores_full_rate`, measured when the kernels
     /// were loaded): GeForce cards halve the first unless the cap is lifted.
     pub full_rate: bool,
+    /// Which kernels serve the f16 tile path and the probe that chose them, on a
+    /// backend with two families (`Kernels::prefill_family`: Vulkan's cooperative
+    /// matrices and tiles in shared memory).
+    pub prefill_family: Option<ares_gpu::PrefillFamily>,
     /// The path of the tile kernels each type takes in the file's layout
     /// (`Kernels::measure_prefill_path`).
     pub paths: Vec<PrefillChoice>,
@@ -516,6 +520,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             preps: HashMap::new(),
             report: LayoutReport {
                 full_rate: kernels.tensor_cores_full_rate(),
+                prefill_family: kernels.prefill_family(),
                 ..LayoutReport::default()
             },
         }

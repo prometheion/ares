@@ -16,13 +16,26 @@ use crate::instance::PUSH_CONSTANT_BYTES;
 use crate::memory::DevicePtr;
 use crate::stream::Stream;
 
+/// The subgroup width a module's pipelines require.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lanes {
+    /// The width of the device's kernels (`Physical::required_subgroup`), where one is required.
+    Device,
+    /// Exactly 32 (the tile kernels of cooperative matrices, [`Module::load_32`]).
+    Exactly32,
+    /// None: the compiler picks, for kernels that use no subgroup operation and whose speed
+    /// depends on the registers a lane has (Intel's compiler gives a lane of 8 four times the
+    /// registers of a lane of 32), [`Lazy::new_any`].
+    Any,
+}
+
 struct ModuleInner {
     device: Device,
     raw: vk::ShaderModule,
     /// The entry points the SPIR-V declares.
     entries: Vec<String>,
     /// Whether its kernels are written for subgroups of exactly 32 ([`Module::load_32`]).
-    exactly_32: bool,
+    lanes: Lanes,
     /// The invocations of its workgroup along x, as the SPIR-V declares them.
     workgroup: Workgroup,
     /// The shader's name, for a profile: the crate's name of the image, else `shader`.
@@ -210,17 +223,17 @@ impl Module {
     /// `shaders/common.glsl`: no descriptor sets, at most 128 bytes of push
     /// constants.
     pub fn load(device: &Device, spirv: &[u8]) -> Result<Self> {
-        Self::load_with(device, spirv, false)
+        Self::load_with(device, spirv, Lanes::Device)
     }
 
     /// Like [`Module::load`], for kernels written for subgroups of exactly 32 invocations
     /// (the tile kernels of cooperative matrices): their pipelines require 32 where the
     /// device's kernels run at another width, and are refused by name where it cannot run 32.
     pub(crate) fn load_32(device: &Device, spirv: &[u8]) -> Result<Self> {
-        Self::load_with(device, spirv, true)
+        Self::load_with(device, spirv, Lanes::Exactly32)
     }
 
-    fn load_with(device: &Device, spirv: &[u8], exactly_32: bool) -> Result<Self> {
+    fn load_with(device: &Device, spirv: &[u8], lanes: Lanes) -> Result<Self> {
         let words = spirv_words(spirv)?;
         let entries = entry_points(&words)?;
         let workgroup = workgroup(&words);
@@ -234,7 +247,7 @@ impl Module {
             device: device.clone(),
             raw,
             entries,
-            exactly_32,
+            lanes,
             workgroup,
             name: Arc::from(name),
         })))
@@ -279,7 +292,9 @@ impl Module {
         // kernel's is a multiple of 32, `tests::every_kernel_has_a_workgroup_of_whole_warps`):
         // a device that picks widths would otherwise be free to leave lanes of a subgroup out.
         let physical = device.physical();
-        let required = if self.0.exactly_32 && physical.tiles_require_32() {
+        let required = if self.0.lanes == Lanes::Any {
+            None
+        } else if self.0.lanes == Lanes::Exactly32 && physical.tiles_require_32() {
             if !physical.runs_32 {
                 return Err(Error::Unsupported {
                     device: physical.info.name.clone(),
@@ -513,7 +528,7 @@ impl Function {
 pub(crate) struct Lazy {
     device: Device,
     image: &'static [u8],
-    exactly_32: bool,
+    lanes: Lanes,
     cell: std::sync::OnceLock<Function>,
 }
 
@@ -525,19 +540,25 @@ impl std::fmt::Debug for Lazy {
 
 impl Lazy {
     pub(crate) fn new(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, image, false)
+        Self::with(device, image, Lanes::Device)
     }
 
     /// A kernel written for subgroups of exactly 32 ([`Module::load_32`]).
     pub(crate) fn new_32(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, image, true)
+        Self::with(device, image, Lanes::Exactly32)
     }
 
-    fn with(device: &Device, image: &'static [u8], exactly_32: bool) -> std::sync::Arc<Self> {
+    /// A kernel that uses no subgroup operation: its pipeline requires no width, so that the
+    /// compiler picks the one that suits its registers ([`Lanes::Any`]).
+    pub(crate) fn new_any(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::with(device, image, Lanes::Any)
+    }
+
+    fn with(device: &Device, image: &'static [u8], lanes: Lanes) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             device: device.clone(),
             image,
-            exactly_32,
+            lanes,
             cell: std::sync::OnceLock::new(),
         })
     }
@@ -548,8 +569,7 @@ impl Lazy {
         if let Some(function) = self.cell.get() {
             return Ok(function);
         }
-        let made =
-            Module::load_with(&self.device, self.image, self.exactly_32)?.function("main")?;
+        let made = Module::load_with(&self.device, self.image, self.lanes)?.function("main")?;
         Ok(self.cell.get_or_init(|| made))
     }
 }

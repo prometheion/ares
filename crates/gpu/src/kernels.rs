@@ -4,7 +4,9 @@
 use ares_core::GgmlType;
 
 use crate::WeightLayout;
-use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillFamily, PrefillPath, Result,
+};
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
 /// methods are `ares_cuda::Kernels`'s, with its documentation; where a backend has no
@@ -92,6 +94,14 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
 
     /// Whether the tensor cores run f16 products with f32 accumulation at full rate.
     fn tensor_cores_full_rate(&self) -> bool;
+
+    /// Which kernels serve the f16 tile path of this device and the probe that chose them, for
+    /// the load log: on Vulkan, cooperative matrices or tiles in shared memory
+    /// (`ares_vulkan::Kernels::prefill_family`); `None` where the backend has one family
+    /// (CUDA's tensor cores).
+    fn prefill_family(&self) -> Option<PrefillFamily> {
+        None
+    }
 
     /// Up to how many rows the decode kernel of `ty` is the kernel of a step (None: the type
     /// has none).

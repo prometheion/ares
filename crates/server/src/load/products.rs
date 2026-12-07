@@ -7,21 +7,40 @@
 //! another (issue #54).
 
 use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
-use ares_gpu::LayoutSummary;
+use ares_gpu::{LayoutSummary, PrefillFamily, PrefillKernels};
 
 use super::join;
 
 /// The log's line of one device, without its number. `nvidia` says whether the device is an
 /// NVIDIA GPU (every CUDA device, and a Vulkan device of that vendor): only there the line names
 /// the tensor cores and the cap of GeForce cards; other vendors' matrix units are named as such.
+/// `family` is which kernels serve a Vulkan device's f16 tile path (`None` on CUDA): a device
+/// without matrix units runs them on shared memory, and one with both took the faster by a
+/// probe at load.
 pub(crate) fn products_line(
     full_rate: bool,
     nvidia: bool,
+    family: Option<PrefillFamily>,
     paths: &[PrefillChoice],
     tables: &[LayoutSummary],
 ) -> String {
     let units = if nvidia { "the tensor cores" } else { "the matrix units" };
-    let rate = if full_rate {
+    let rate = if let Some(tiles @ PrefillFamily { kernels: PrefillKernels::Tiles, .. }) = family {
+        let units = if tiles.matrix_units { "" } else { "no matrix units: " };
+        match tiles.accumulation_ms {
+            Some([f32_sums, f16_sums]) if full_rate => format!(
+                "{units}the tile kernels in shared memory sum f16 products in f32, about as fast \
+                 as in f16 (a probe product: {f32_sums:.3} ms with f32 sums, {f16_sums:.3} ms \
+                 with f16)"
+            ),
+            Some([f32_sums, f16_sums]) => format!(
+                "{units}the tile kernels in shared memory sum f16 products in f16 (flushed to f32 \
+                 every 64 values), faster than in f32 (a probe product: {f32_sums:.3} ms with f32 \
+                 sums, {f16_sums:.3} ms with f16)"
+            ),
+            None => format!("{units}the tile kernels in shared memory sum f16 products in f32"),
+        }
+    } else if full_rate {
         format!("{units} add f16 products into f32 at full rate")
     } else if nvidia {
         format!(
@@ -32,6 +51,35 @@ pub(crate) fn products_line(
         format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
     let mut parts = vec![rate];
+    // Where the tiles serve the file's layout, the device layout still runs on the matrix units,
+    // at their own rate.
+    if let Some(PrefillFamily {
+        kernels: PrefillKernels::Tiles,
+        matrix_full_rate: Some(matrix_full_rate),
+        ..
+    }) = family
+    {
+        let rate = match matrix_full_rate {
+            true => "at full rate",
+            false => "at half the rate of f16 sums",
+        };
+        parts.push(format!(
+            "{units} (the kernels of the device layout) add f16 products into f32 {rate}"
+        ));
+    }
+    if let Some(PrefillFamily { kernels, probe_ms: Some([matrices, shared]), .. }) = family {
+        let chosen = match kernels {
+            PrefillKernels::Cooperative => units,
+            PrefillKernels::Tiles => "shared memory",
+        };
+        parts.push(format!(
+            "f16 tile kernels on {chosen} (a probe product of {} x {} by {} rows: {matrices:.3} \
+             ms on {units}, {shared:.3} ms in shared memory)",
+            ares_vulkan::PROBE_OUT,
+            ares_vulkan::PROBE_IN,
+            ares_vulkan::PROBE_ROWS
+        ));
+    }
     if !paths.is_empty() {
         parts.push(format!(
             "tile kernels of the file's layout per weight type (a probe product in ms: int8 / \
@@ -165,7 +213,7 @@ mod tests {
             path: PrefillPath::Int8,
             probe_ms: [0.0; 3],
         };
-        let line = products_line(false, true, &[measured, floats, kept], &[]);
+        let line = products_line(false, true, None, &[measured, floats, kept], &[]);
         assert_eq!(
             line,
             "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
@@ -175,17 +223,72 @@ mod tests {
              measured: the kept rule)"
         );
         assert_eq!(
-            products_line(true, true, &[], &[]),
+            products_line(true, true, None, &[], &[]),
             "the tensor cores add f16 products into f32 at full rate"
         );
         // Another vendor's device (on Vulkan) is not told of GeForce cards or gpu-unlock.
         assert_eq!(
-            products_line(false, false, &[], &[]),
+            products_line(false, false, None, &[], &[]),
             "the matrix units add f16 products into f32 at half the rate of f16 sums"
         );
         assert_eq!(
-            products_line(true, false, &[], &[]),
+            products_line(true, false, None, &[], &[]),
             "the matrix units add f16 products into f32 at full rate"
+        );
+        // A Vulkan device without matrix units, and one with both families that measured them.
+        let tiles = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            probe_ms: None,
+            accumulation_ms: Some([2.5, 1.25]),
+            matrix_units: false,
+            matrix_full_rate: None,
+        };
+        assert_eq!(
+            products_line(false, false, Some(tiles), &[], &[]),
+            "no matrix units: the tile kernels in shared memory sum f16 products in f16 (flushed \
+             to f32 every 64 values), faster than in f32 (a probe product: 2.500 ms with f32 \
+             sums, 1.250 ms with f16)"
+        );
+        let unmeasured = PrefillFamily { accumulation_ms: None, ..tiles };
+        assert_eq!(
+            products_line(true, false, Some(unmeasured), &[], &[]),
+            "no matrix units: the tile kernels in shared memory sum f16 products in f32"
+        );
+        let both = PrefillFamily {
+            kernels: PrefillKernels::Cooperative,
+            probe_ms: Some([0.25, 1.5]),
+            accumulation_ms: None,
+            matrix_units: true,
+            matrix_full_rate: Some(true),
+        };
+        assert_eq!(
+            products_line(true, true, Some(both), &[], &[]),
+            "the tensor cores add f16 products into f32 at full rate; f16 tile kernels on the \
+             tensor cores (a probe product of 1024 x 4096 by 256 rows: 0.250 ms on the tensor \
+             cores, 1.500 ms in shared memory)"
+        );
+        // One with both whose tiles measured faster: the rate of the tiles' sums serves the
+        // file's layout, the matrix units' own the device layout.
+        let tiles_won = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            probe_ms: Some([1.5, 0.25]),
+            accumulation_ms: Some([0.25, 0.24]),
+            matrix_units: true,
+            matrix_full_rate: Some(false),
+        };
+        assert_eq!(
+            products_line(true, false, Some(tiles_won), &[], &[]),
+            "the tile kernels in shared memory sum f16 products in f32, about as fast as in f16 \
+             (a probe product: 0.250 ms with f32 sums, 0.240 ms with f16); the matrix units (the \
+             kernels of the device layout) add f16 products into f32 at half the rate of f16 \
+             sums; f16 tile kernels on shared memory (a probe product of 1024 x 4096 by 256 \
+             rows: 1.500 ms on the matrix units, 0.250 ms in shared memory)"
+        );
+        // One whose matrix units multiply int8 only: it has them, though the tiles take f16.
+        let int8_only = PrefillFamily { matrix_units: true, accumulation_ms: None, ..tiles };
+        assert_eq!(
+            products_line(true, false, Some(int8_only), &[], &[]),
+            "the tile kernels in shared memory sum f16 products in f32"
         );
     }
 

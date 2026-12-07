@@ -185,15 +185,16 @@ pub struct MemInfo {
     pub total: u64,
 }
 
-/// Locks a mutex whose holder panicked. Everything behind the mutexes of this
-/// crate is left consistent at every point a panic could occur.
-/// Whether a device is opened with f16 arithmetic in shaders (`shaderFloat16`): where it has
-/// cooperative matrices, whose operands are f16 (every such device has the feature; a device
-/// without them, or one whose matrices a test hides, runs no kernel that needs it).
+/// Whether a device is opened with f16 arithmetic in shaders (`shaderFloat16`): wherever it
+/// has the feature. The f16 prefill kernels need it, on cooperative matrices (whose operands are
+/// f16: every such device has it) and without them (they decode the weights to f16), and so do
+/// the layer kernels that write f16 activations.
 fn float16_enabled(physical: &Physical) -> bool {
-    !physical.info.cooperative_matrix.is_empty()
+    physical.shader_float16
 }
 
+/// Locks a mutex whose holder panicked. Everything behind the mutexes of this
+/// crate is left consistent at every point a panic could occur.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

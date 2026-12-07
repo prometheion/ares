@@ -925,6 +925,7 @@ fn log_taken(
             products_line(
                 layouts.full_rate,
                 h.device.nvidia(),
+                layouts.prefill_family,
                 &layouts.paths,
                 &layouts.layout_tables
             )
