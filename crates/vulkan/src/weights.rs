@@ -32,6 +32,15 @@ pub(crate) fn image(name: &str) -> Result<&'static [u8]> {
         .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
 }
 
+/// Every variant of the shader `name`, in the order build.rs made them.
+pub(crate) fn variants(name: &str) -> Result<&'static [&'static [u8]]> {
+    IMAGES
+        .iter()
+        .find(|i| i.name == name)
+        .map(|i| i.variants)
+        .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
+}
+
 /// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
 /// it has several that differ), for a profile; `None` for a binary of no shader of this crate.
 pub(crate) fn image_name(spirv: &[u8]) -> Option<String> {
@@ -106,6 +115,20 @@ const FAST_TYPES: [(GgmlType, &str, u64, Acts); 28] = [
     (GgmlType::BF16, "mmvf_bf16", 16, Acts::Float),
 ];
 
+/// Whether `matvec_exact` decodes `ty` value by value (`shaders/mmvx.glsl`): every quantized
+/// weight type, as on CUDA; the floats take their kernels of `matvec`.
+fn has_exact_kernel(ty: GgmlType) -> bool {
+    ty.is_weight() && !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+}
+
+/// The codebooks of the i-quants (`IQ_TABLES`) in device memory, for kernels that decode such
+/// weights (the weight kernels, the embedding gather, the n-gram rows).
+pub(crate) fn upload_tables(device: &Device) -> Result<Arc<DeviceBuffer>> {
+    let tables = DeviceBuffer::new(device, IQ_TABLES.len() as u64)?;
+    tables.write(0, IQ_TABLES)?;
+    Ok(Arc::new(tables))
+}
+
 /// The kernel of one weight type on one device.
 #[derive(Debug, Clone)]
 struct Weight {
@@ -124,6 +147,9 @@ struct Weight {
 pub(crate) struct Quantized {
     quantize_act: Function,
     types: Vec<Weight>,
+    /// The exact kernels of the quantized types, one pipeline for each number of activation
+    /// rows.
+    exact: Vec<(GgmlType, Vec<Arc<Lazy>>)>,
     /// The codebooks (`IQ_TABLES`) in device memory.
     tables: Arc<DeviceBuffer>,
 }
@@ -177,15 +203,23 @@ impl Quantized {
                 }
             })
             .collect();
-        let tables = DeviceBuffer::new(device, IQ_TABLES.len() as u64)?;
-        tables.write(0, IQ_TABLES)?;
-        Ok(Self { quantize_act: main(QUANTIZE_ACT)?, types, tables: Arc::new(tables) })
+        let exact = ares_core::ggml_type::ALL_TYPES
+            .into_iter()
+            .filter(|ty| has_exact_kernel(*ty))
+            .map(|ty| {
+                let variants = variants(&format!("mmvx_{}", ty.name()))?;
+                Ok((ty, variants.iter().map(|v| Lazy::new(device, v)).collect()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tables = upload_tables(device)?;
+        Ok(Self { quantize_act: main(QUANTIZE_ACT)?, types, exact, tables })
     }
 
     /// Makes the decode kernels of `types` now, on all cores, so that no step pays for it.
     pub(crate) fn prepare(&self, types: &[GgmlType]) -> Result<()> {
         let wanted: Vec<&Weight> = self.types.iter().filter(|w| types.contains(&w.ty)).collect();
-        let all: Vec<&Arc<Lazy>> = wanted.iter().flat_map(|w| w.functions.iter()).collect();
+        let mut all: Vec<&Arc<Lazy>> = wanted.iter().flat_map(|w| w.functions.iter()).collect();
+        all.extend(self.exact.iter().filter(|(ty, _)| types.contains(ty)).flat_map(|(_, f)| f));
         crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
     }
 
@@ -306,6 +340,63 @@ impl Quantized {
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
     }
+
+    /// # Safety
+    ///
+    /// As `Kernels::matvec_exact`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn matvec_exact(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+        grid_limit: u32,
+    ) -> Result<()> {
+        if matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            // SAFETY: the float kernels read the f32 section only.
+            return unsafe { self.matvec(stream, ty, w, q, y, n_in, n_out, n_batch, grid_limit) };
+        }
+        let Some((_, functions)) = self.exact.iter().find(|(t, _)| *t == ty) else {
+            return Err(Error::invalid(
+                "exact weight kernel type",
+                format!("{ty} holds no weights"),
+            ));
+        };
+        if n_in == 0 || !n_in.is_multiple_of(ty.block_values()) {
+            return Err(Error::invalid(
+                "weight matrix",
+                format!("{n_in} columns are not a whole number of {ty} blocks"),
+            ));
+        }
+        check_batch(n_batch)?;
+        let function = functions[n_batch as usize - 1].get()?;
+        if n_out == 0 {
+            return Ok(());
+        }
+        check_alignment("activations", q, 16)?;
+        // The decoder reads the f16 scales as 16-bit words (weight_value.glsl).
+        check_alignment("weights", w, 2)?;
+        let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
+        let args = Args::new()
+            .ptr(w)
+            .ptr(q.offset(values.values_at))
+            .ptr(y)
+            .u32(n_in)
+            .u32(n_out)
+            .u32(n_batch)
+            .ptr(self.tables.ptr());
+        let rows_per_group = MMVQ_WARPS
+            * IMAGES.iter().find(|i| i.name == format!("mmvx_{}", ty.name())).map_or(4, |i| i.rows);
+        let groups = n_out.div_ceil(rows_per_group);
+        // SAFETY: the argument list matches mmvx.glsl (mmvf.glsl's with `tables`); the ranges are the
+        // caller's guarantee.
+        unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
+    }
 }
 
 #[cfg(test)]
@@ -407,5 +498,21 @@ mod tests {
         for ty in ares_core::ggml_type::ALL_TYPES {
             assert_eq!(has_fast_matvec(ty), ty.is_weight(), "{ty}");
         }
+    }
+
+    /// `matvec_exact` has a kernel for every quantized weight type (built by build.rs), one for
+    /// each number of activation rows, as CUDA's: the floats take `matvec`'s.
+    #[test]
+    fn every_quantized_type_has_an_exact_kernel() {
+        let mut quantized = 0;
+        for ty in ares_core::ggml_type::ALL_TYPES {
+            let image = variants(&format!("mmvx_{}", ty.name()));
+            assert_eq!(image.is_ok(), has_exact_kernel(ty), "{ty}");
+            if let Ok(variants) = image {
+                assert_eq!(variants.len(), MAX_BATCH as usize, "{ty}");
+                quantized += 1;
+            }
+        }
+        assert_eq!(quantized, 25);
     }
 }
