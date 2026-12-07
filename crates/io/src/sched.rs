@@ -226,6 +226,13 @@ pub(crate) struct Picked {
     pub load: u32,
     pub offset: u64,
     pub ptr: *mut u8,
+    /// Bytes of the chunk that earlier submissions of it brought: a read that
+    /// came back short is read on from here (the I/O thread's business).
+    pub done: usize,
+    /// The size of the file, where a short read is the end of the file, and
+    /// the granule its reads start on.
+    pub file_end: u64,
+    pub block: usize,
 }
 
 /// How a chunk ended.
@@ -540,6 +547,7 @@ impl Sched {
         req.in_flight += 1;
         let finished_queueing = req.next == req.total;
         let key = req.key;
+        let file = usize::from(req.file);
         let chunk_index = rel / req.chunk;
         let offset = req.start + rel as u64;
         let buffer = req.buffer.as_mut().expect("a queued request holds its buffer");
@@ -555,6 +563,7 @@ impl Sched {
         if let Some(trace) = &mut self.trace {
             trace.push((key, chunk_index));
         }
+        let file = &self.files[file];
         Some(Picked {
             req: idx,
             rel,
@@ -567,6 +576,9 @@ impl Sched {
             load,
             offset,
             ptr,
+            done: 0,
+            file_end: file.size,
+            block: file.block as usize,
         })
     }
 
@@ -599,7 +611,9 @@ impl Sched {
             ChunkResult::Bytes(n) => {
                 req.device_bytes += n as u64;
                 if n < chunk.len {
-                    // The file ends here; chunks after this one read nothing.
+                    // The file ends here (the I/O thread reads a chunk that came back short
+                    // on to the end, or gives up on one that brings nothing): chunks after
+                    // this one read nothing, and the read is short if its wanted bytes are.
                     req.eof_at = req.eof_at.min(chunk.rel + n);
                     true
                 } else {

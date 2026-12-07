@@ -22,9 +22,23 @@ use crate::sched::{ChunkResult, Picked};
 const WAKE: u64 = u64::MAX;
 /// `user_data` of the cancel of the eventfd read at shutdown.
 const CANCEL: u64 = u64::MAX - 1;
-/// How often a chunk is resubmitted after `EINTR` or `EAGAIN` before the
-/// error is reported.
+/// How often a chunk is resubmitted after `EINTR` or `EAGAIN`, or after a
+/// short read that brought nothing new, before it ends as it is.
 const MAX_RETRIES: u8 = 16;
+
+/// Faults the I/O thread makes up, for the tests of what it does with them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Faults {
+    /// The most bytes a completion reports: the kernel's count is cut to it,
+    /// as if the read had come back short.
+    pub most: usize,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self { most: usize::MAX }
+    }
+}
 
 struct Worker {
     shared: Arc<Shared>,
@@ -41,6 +55,7 @@ struct Worker {
     wake_buf: *mut u64,
     wake_armed: bool,
     regions: Vec<FixedRegion>,
+    faults: Faults,
 }
 
 /// Marks the reader failed if the thread dies by panic, so that nobody waits
@@ -59,10 +74,11 @@ pub(crate) fn run(
     shared: Arc<Shared>,
     depth: usize,
     regions: Vec<FixedRegion>,
+    faults: Faults,
     ready: Sender<Result<(), Error>>,
 ) {
     let _guard = PanicGuard(Arc::clone(&shared));
-    let mut worker = match Worker::new(shared, depth, regions) {
+    let mut worker = match Worker::new(shared, depth, regions, faults) {
         Ok(worker) => {
             let _ = ready.send(Ok(()));
             worker
@@ -76,7 +92,12 @@ pub(crate) fn run(
 }
 
 impl Worker {
-    fn new(shared: Arc<Shared>, depth: usize, regions: Vec<FixedRegion>) -> Result<Self, Error> {
+    fn new(
+        shared: Arc<Shared>,
+        depth: usize,
+        regions: Vec<FixedRegion>,
+        faults: Faults,
+    ) -> Result<Self, Error> {
         // Room for every chunk, the eventfd read and its cancel.
         let entries = (depth + 2).next_power_of_two() as u32;
         // One thread submits and reaps (SINGLE_ISSUER), and completions are
@@ -113,6 +134,7 @@ impl Worker {
             wake_buf: Box::into_raw(Box::new(0u64)),
             wake_armed: false,
             regions,
+            faults,
         })
     }
 
@@ -208,12 +230,24 @@ impl Worker {
                 WAKE => self.wake_armed = false,
                 CANCEL => {}
                 slot => {
-                    let chunk = self.chunks[slot as usize].expect("a completion of a live chunk");
-                    if res < 0 && self.should_retry(-res, slot) {
-                        self.retries[slot as usize] += 1;
+                    let mut chunk =
+                        self.chunks[slot as usize].expect("a completion of a live chunk");
+                    let res = match usize::try_from(res) {
+                        Ok(n) if n > self.faults.most => self.faults.most as i32,
+                        _ => res,
+                    };
+                    let again = if res < 0 {
+                        let again = self.should_retry(-res, slot);
+                        self.retries[slot as usize] += u8::from(again);
+                        again
+                    } else {
+                        self.read_on(&mut chunk, res as usize, slot)
+                    };
+                    if again {
+                        self.chunks[slot as usize] = Some(chunk);
                         let mut sq = self.ring.submission();
                         // SAFETY: as in `start_chunks`: the same chunk, still
-                        // held by the scheduler.
+                        // held by the scheduler, with what is left of it.
                         if unsafe { sq.push(&read_entry(&self.regions, &chunk, slot as u32)) }
                             .is_err()
                         {
@@ -227,7 +261,7 @@ impl Worker {
                     let result = if res < 0 {
                         ChunkResult::Errno(-res)
                     } else {
-                        ChunkResult::Bytes(res as usize)
+                        ChunkResult::Bytes(chunk.done + res as usize)
                     };
                     finished.push((chunk, result));
                 }
@@ -245,6 +279,31 @@ impl Worker {
 
     fn should_retry(&self, errno: i32, slot: u64) -> bool {
         matches!(errno, libc::EINTR | libc::EAGAIN) && self.retries[slot as usize] < MAX_RETRIES
+    }
+
+    /// A submission of `chunk` brought `n` bytes. Whether the rest of it is to
+    /// be read: a read may come back short before the end of the file (nothing
+    /// promises a whole one), and then what is missing is read again, from the
+    /// last whole block that came (a direct read starts on one). Only the end
+    /// of the file ends a chunk short, or `MAX_RETRIES` tries of it that
+    /// brought nothing new, which the scheduler then reports as the short read
+    /// it is.
+    fn read_on(&mut self, chunk: &mut Picked, n: usize, slot: u64) -> bool {
+        let got = chunk.done + n;
+        if got >= chunk.len || chunk.offset + got as u64 >= chunk.file_end {
+            return false;
+        }
+        let restart = got / chunk.block * chunk.block;
+        if restart > chunk.done {
+            chunk.done = restart;
+            return true;
+        }
+        let retries = &mut self.retries[slot as usize];
+        if *retries < MAX_RETRIES {
+            *retries += 1;
+            return true;
+        }
+        false
     }
 
     /// At shutdown: cancels the eventfd read and waits for it to end, so that
@@ -288,17 +347,20 @@ impl Drop for Worker {
     }
 }
 
+/// The read of what is left of `chunk`: from `done` bytes into it to its end.
 fn read_entry(regions: &[FixedRegion], chunk: &Picked, slot: u32) -> io_uring::squeue::Entry {
     let file = types::Fixed(u32::from(chunk.fd));
-    let addr = chunk.ptr as usize;
-    let fixed = regions
-        .iter()
-        .position(|r| addr >= r.ptr as usize && addr + chunk.len <= r.ptr as usize + r.len);
+    // SAFETY: `done < len`, so the pointer stays inside the chunk.
+    let ptr = unsafe { chunk.ptr.add(chunk.done) };
+    let (len, offset) = (chunk.len - chunk.done, chunk.offset + chunk.done as u64);
+    let addr = ptr as usize;
+    let fixed =
+        regions.iter().position(|r| addr >= r.ptr as usize && addr + len <= r.ptr as usize + r.len);
     let entry = match fixed {
-        Some(index) => opcode::ReadFixed::new(file, chunk.ptr, chunk.len as u32, index as u16)
-            .offset(chunk.offset)
-            .build(),
-        None => opcode::Read::new(file, chunk.ptr, chunk.len as u32).offset(chunk.offset).build(),
+        Some(index) => {
+            opcode::ReadFixed::new(file, ptr, len as u32, index as u16).offset(offset).build()
+        }
+        None => opcode::Read::new(file, ptr, len as u32).offset(offset).build(),
     };
     entry.user_data(u64::from(slot))
 }

@@ -55,6 +55,9 @@ pub struct Config {
     /// memory (`ulimit -l`; 8 MiB by default), so this suits a few staging
     /// buffers, not a large pool, unless the limit is raised.
     pub fixed_regions: Vec<FixedRegion>,
+    /// Faults the I/O thread makes up: for the tests of this crate.
+    #[cfg(test)]
+    pub(crate) faults: worker::Faults,
 }
 
 /// A range of memory to register with the ring, see [`Config::fixed_regions`].
@@ -90,6 +93,8 @@ impl Default for Config {
             direct: true,
             record_starts: false,
             fixed_regions: Vec::new(),
+            #[cfg(test)]
+            faults: worker::Faults::default(),
         }
     }
 }
@@ -344,9 +349,13 @@ impl Reader {
         let (ready_tx, ready_rx) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         let regions = config.fixed_regions.clone();
+        #[cfg(test)]
+        let faults = config.faults;
+        #[cfg(not(test))]
+        let faults = worker::Faults::default();
         let thread = std::thread::Builder::new()
             .name("ares-io".into())
-            .spawn(move || worker::run(worker_shared, depth, regions, ready_tx))
+            .spawn(move || worker::run(worker_shared, depth, regions, faults, ready_tx))
             .map_err(Error::Thread)?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -690,6 +699,86 @@ mod tests {
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].data(), &[7u8; 100][..]);
+    }
+
+    /// Bytes that differ at every offset of a block.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 4093) as u8).collect()
+    }
+
+    fn read_of(reader: &Reader, key: u64, offset: u64, len: usize, class: Class) -> Read {
+        let span = reader.span(FileId(0), offset, len).unwrap();
+        let buffer = Buffer::aligned(span.len, reader.buffer_alignment());
+        Read { key, file: FileId(0), offset, len, class, buffer }
+    }
+
+    /// A read may come back short before the end of the file: nothing promises a whole one.
+    /// What is missing is read on, from the last whole block that came, until the chunk is
+    /// whole; only the end of the file ends one short.
+    #[test]
+    fn a_chunk_that_comes_back_short_before_the_end_of_the_file_is_read_on() {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("ares-io-short-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("data.bin");
+        // The last block of the file is partial.
+        let data = pattern((3 << 20) + 1234);
+        std::fs::write(&path, &data).unwrap();
+        let block = Reader::open(&[&path], Config::default()).unwrap().files()[0].block as usize;
+        // Completions of a block and a few bytes more, and of less than a block, where the
+        // file is read in blocks: then the same block is read again and again.
+        for most in [block + 1000, 3 * block + 17, 1000] {
+            let mut config = Config { prefetch_chunk: 64 << 10, ..Config::default() };
+            config.faults.most = most;
+            let reader = Reader::open(&[&path], config).unwrap();
+            let ranges = [(0u64, 100_000usize), (5000, 1 << 20), (2 << 20, 700_000), (12_345, 1)];
+            for (key, (offset, len)) in ranges.iter().enumerate() {
+                let class = if key % 2 == 0 { Class::Demand } else { Class::Prefetch };
+                reader.submit(read_of(&reader, key as u64, *offset, *len, class)).unwrap();
+            }
+            // The last range runs to the end of the file, which ends the last chunk short.
+            let tail = (data.len() - 5000) as u64;
+            reader.submit(read_of(&reader, 9, tail, 5000, Class::Demand)).unwrap();
+            for (key, (offset, len)) in ranges.iter().chain(&[(tail, 5000)]).enumerate() {
+                let key = if key == ranges.len() { 9 } else { key as u64 };
+                let done = reader.wait(key, Duration::from_secs(30)).unwrap().expect("in time");
+                let at = *offset as usize;
+                match (&done.result, block > 1 && most < block) {
+                    (Ok(()), _) => assert!(
+                        done.data() == &data[at..at + len],
+                        "completions of {most} bytes: read {key} has other bytes"
+                    ),
+                    // Direct reads start on a block: where less comes, a read gets no further
+                    // than its first completion, and fails unless that held its bytes.
+                    (Err(Error::ShortRead { .. }), true) => {}
+                    (result, _) => panic!("completions of {most} bytes: read {key}: {result:?}"),
+                }
+            }
+        }
+    }
+
+    /// A chunk whose reads bring nothing before the end of the file ends the read with an
+    /// error, after a few tries, and the reader goes on.
+    #[test]
+    fn a_read_that_brings_nothing_before_the_end_of_the_file_fails() {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("ares-io-stall-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("data.bin");
+        std::fs::write(&path, pattern(1 << 20)).unwrap();
+        let mut config = Config::default();
+        config.faults.most = 0;
+        let reader = Reader::open(&[&path], config).unwrap();
+        for key in 0..3 {
+            reader.submit(read_of(&reader, key, key * 4096 + 10, 50_000, Class::Demand)).unwrap();
+        }
+        for key in 0..3 {
+            let done = reader.wait(key, Duration::from_secs(30)).unwrap().expect("in time");
+            match done.result {
+                Err(Error::ShortRead { got: 0, size, .. }) => assert_eq!(size, 1 << 20),
+                other => panic!("read {key}: {other:?}"),
+            }
+        }
     }
 
     #[test]
