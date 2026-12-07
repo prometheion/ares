@@ -34,6 +34,8 @@ What a tensor is and how SGLang computes with it: SGLang's `python/sglang/srt/mo
 architecture `dflash` (`conversion/qwen.py`, `DFlashModel`); like it, the target layers are
 written one higher than the config names them, since the config names the layer whose output is
 read and Ares names the layer whose input it is.
+Inside the block the attention is causal when the config's `is_causal` says so or, as SGLang
+reads a drafter whose layers all use the sliding window, when the config does not say.
 """
 
 import argparse
@@ -161,7 +163,9 @@ def drafter_shape(config):
         "eps": float(config.get("rms_norm_eps", 1e-6)),
         "rope_base": float(rope.get("rope_theta", config.get("rope_theta", 10000.0))),
         "context": int(config.get("max_position_embeddings", 32768)),
-        "causal": bool(config.get("is_causal", dflash.get("causal", False))),
+        # SGLang (`_get_dflash_attention_type`): `is_causal` when the config says it, else a
+        # sliding layer is a decoder layer, causal. Every layer here is a sliding one.
+        "causal": True if config.get("is_causal") is None else bool(config["is_causal"]),
         "window": int(config["sliding_window"]),
         "block": block,
         "conv_kernel": int(dflash["conv_kernel_size"]),
