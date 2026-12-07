@@ -511,8 +511,8 @@ impl KvHead {
             let (halves, _) = bytes.as_chunks::<2>();
             out.extend(halves.iter().map(|h| f16_to_f32(u16::from_le_bytes(*h))));
         };
-        for cell in at..at + cells {
-            let exact = self.cells[cell].as_ref().expect("a cell to convert is exact");
+        for cell in &self.cells[at..at + cells] {
+            let exact = cell.as_ref().expect("a cell to convert is exact");
             widen(&exact.k, &mut k);
             widen(&exact.v, &mut v);
         }

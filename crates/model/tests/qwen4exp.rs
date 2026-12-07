@@ -347,9 +347,9 @@ fn an_expert_or_a_table_row_nobody_asked_for_is_never_read() {
         }
     };
     let mut poisoned_experts = 0;
-    for layer in 0..config.n_layer {
+    for (layer, routing) in clean.routing.iter().enumerate().take(config.n_layer) {
         let picked: std::collections::BTreeSet<u32> =
-            clean.routing[layer].ids.iter().copied().chain([0]).collect();
+            routing.ids.iter().copied().chain([0]).collect();
         assert!(picked.len() <= toks.len() * k + 1);
         for what in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
             let (ptr, len) = offset_of(&format!("blk.{layer}.{what}.weight"));
@@ -554,10 +554,10 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
             input.extend_from_slice(row);
         }
     }
-    for layer in 0..config.n_layer {
+    for (layer, residual) in window.residual.iter().enumerate().take(config.n_layer) {
         let mut taps = Recorder::default();
         let out = reference.block_observed(layer, &state, rows, &input, &mut taps);
-        assert_eq!(bits(&out), bits(&window.residual[layer]), "layer {layer}");
+        assert_eq!(bits(&out), bits(residual), "layer {layer}");
         // The hook of a single layer sees what the hook of the window saw.
         assert_eq!(
             taps.tensor_of(Some(layer), "ffn_out").map(bits),

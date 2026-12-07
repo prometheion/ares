@@ -366,8 +366,8 @@ impl Flow {
     /// ([`Flow::finish`]) and the conductor takes before the next one
     /// ([`Flow::before_step`]).
     fn follow_vram(&self, feed: &mut Feed) {
-        for d in 0..self.vram_allowed.len() {
-            feed.store.set_vram_target(d, self.vram_allowed[d].load(Ordering::Acquire));
+        for (d, allowed) in self.vram_allowed.iter().enumerate() {
+            feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
         }
         if feed.store.in_step() || feed.store.waiting() > 0 {
             return;
@@ -431,8 +431,8 @@ impl Flow {
         if !record.drafts_only() {
             feed.store.grow_ram(1).map_err(|e| invalid(e.to_string()))?;
             // A piece of VRAM more when the watch allows it, for each device.
-            for d in 0..self.vram_allowed.len() {
-                feed.store.set_vram_target(d, self.vram_allowed[d].load(Ordering::Acquire));
+            for (d, allowed) in self.vram_allowed.iter().enumerate() {
+                feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 feed.store.grow_vram(d, 1).map_err(|e| invalid(e.to_string()))?;
             }
         }
@@ -914,8 +914,8 @@ impl Flow {
             if store {
                 // What the watch over the devices' memory allows now: the end
                 // of the step gives what is above it.
-                for d in 0..self.vram_allowed.len() {
-                    feed.store.set_vram_target(d, self.vram_allowed[d].load(Ordering::Acquire));
+                for (d, allowed) in self.vram_allowed.iter().enumerate() {
+                    feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
                 // What the tier gave up at the end of this step is unlocked

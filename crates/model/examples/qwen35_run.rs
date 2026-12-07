@@ -628,8 +628,8 @@ fn balance(profile: &Profile, placement: &Placement, config: &Config, out: Optio
     let (mut sum0, mut sum1, mut slower) = (0.0, 0.0, 0.0);
     let mut text =
         String::from("# block, share of device 0 in the mixer, in the feed-forward part\n");
-    for layer in 0..config.n_layer {
-        let slice = placement.devices[0].blocks[layer].as_ref().expect("a slice of every block");
+    for (layer, slice) in placement.devices[0].blocks.iter().enumerate().take(config.n_layer) {
+        let slice = slice.as_ref().expect("a slice of every block");
         let heads = if config.is_attention(layer) {
             config.attention.n_head_kv
         } else {
