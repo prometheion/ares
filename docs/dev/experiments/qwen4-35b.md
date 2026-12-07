@@ -792,3 +792,54 @@ more than launches of eight rows. Only the last window of a long prompt (with th
 attention bounded to the cells it wrote) would save the other 1.6 %, and it would need a lower
 bound of a sequence's cells in the attention and indexer kernels and pages whose block cells the
 prompt cache cannot trust; it was not built.
+
+**The block against none, A B A B** (the branch at 1a8833d5, `measure.sh`: the prompt of 9 637
+tokens, stories of 256 tokens in English and German, three short answers; `--drafters none` A,
+`--drafters mtp` B, each run in its own exclusive hold, loads 1.39 to 1.47 at the starts, 16:11 to
+16:45):
+
+| Setup | Run | Prompt tok/s | Decode EN / DE | Short answers (ms) |
+| --- | --- | --- | --- | --- |
+| RTX 4070, `--ram 15G` | A1 none | 2110 | 54.8 / 59.1 | 182, 370, 731 |
+| | B1 mtp | 2076 | 64.2 / 64.7 | 272, 414, 846 |
+| | A2 none | 2142 | 66.1 / 69.1 | 197, 399, 707 |
+| | B2 mtp | 2061 | 73.1 / 69.9 | 285, 508, 897 |
+| both cards, `--ram 8G` | A1 none | 1579 | 78.4 / 77.6 | 125, 279, 505 |
+| | B1 mtp | 1554 | 91.9 / 85.1 | 126, 224, 409 |
+| | A2 none | 1580 | 78.6 / 78.2 | 124, 272, 504 |
+| | B2 mtp | 1489 | 88.6 / 85.1 | 126, 232, 438 |
+| both cards, `--ram 16G` | A1 none | 1561 | 76.9 / 77.4 | 125, 285, 516 |
+| | B1 mtp | 1534 | 87.1 / 84.8 | 129, 230, 417 |
+| | A2 none | 1563 | 77.6 / 77.2 | 125, 292, 525 |
+| | B2 mtp | 1539 | 86.0 / 83.1 | 133, 252, 453 |
+
+With the block, prompts are 1.5 to 2 % slower on both cards (5.8 % once, a run that read more from
+the drive) and 1.6 to 3.8 % on one card, where before they were 8 to 17 % slower. What is left is the
+following itself: a pass's block loop took 82 ms of the 9.6k prompt (11 ms of it waiting for the
+device between micro-batches), the launches of 64 rows that only write keys. Stories decode 6 to
+17 % faster with the block everywhere. Short answers are as fast or faster on both cards and 15 to
+45 % slower on one card, where the block's RAM (its embedding rows of the draft head, 272.8 MiB
+page-locked, and its experts' share of the RAM tier) leaves the model's experts less: its prompt
+read 594 to 647 MiB from the drive against 437 to 451. So the block is slower in every setup in
+some way, and `Named::mtp_by_default` stays false for the 35B.
+
+**A long prompt on one card** (`--devices 0 --ram 15G --context 140000 --parallel 1`, a request of
+121 324 tokens): without the block 2 194 tok/s (55 s, 4.3 GiB from the drive). With it, main and the
+branch alike end the request with 507 once the prompt grows into the pages whose K and V lie in RAM:
+the tier of experts does not give way (it held 14.04 to 14.15 GiB of an allowance of 13.99), a
+fault of its own (issue text in the hand-back of #192).
+
+**Unsloth's Q8_0 block against the carried one** (both cards, `--ram 8G`, `--drafters mtp` A against
+`--drafters MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` B, 16:50 to 16:58, loads 1.42 to 1.48): prompts 1548
+and 1563 against 1562 and 1564 tok/s; stories 77.2 / 78.8 and 77.7 / 81.4 against 76.6 / 78.2 and
+90.5 / 84.6; short answers 127, 231, 428 and 128, 219, 416 ms against 128, 230, 461 and 128, 222,
+405. The two blocks are alike. A story decodes either at the speed without a block (76 to 81) or 10
+to 17 % above it (85 to 92), in no order of block or run: in this hour the carried block's four
+stories all came out at the first, in the pairs before (16:23 to 16:45) all four at the second.
+
+**Flash-Next with its block, main against the branch** (Swift IQ2_XS, both cards, `--ram 8G
+--context 16384 --parallel 1 --drafters mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, A B A B after one
+load of each, 17:03 to 17:30, loads below 1.5 at the starts; every run reads 8 to 9 GiB from the
+drive, 18 to 26 MiB a token): prompts 594 and 611 tok/s on main against 654 and 666 on the branch
+(+9 to +10 %); stories 33.0 / 32.3 and 32.1 / 36.2 against 30.9 / 34.2 and 30.4 / 32.5, within what
+the drive gives from run to run.

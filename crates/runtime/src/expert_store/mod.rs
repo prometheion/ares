@@ -157,9 +157,10 @@ pub struct LayerSpec {
     /// the host neither waits for nor reads before the step ends. So a link leaves out a pick
     /// that has no slot in VRAM instead of waiting for it (`kernels/expert_drafter.cuh`), and
     /// the store hears of its picks as counts after the step ([`ExpertStore::record_counts`]),
-    /// never as a route record: the layer never misses, takes no transit, reads nothing ahead
-    /// and lends no VRAM, and while a step that only drafts runs nothing of it is evicted
-    /// ([`ExpertStore::drafting`]).
+    /// never as a route record: the layer never misses, takes no transit and reads nothing
+    /// ahead, and while a step that only drafts runs nothing of it is evicted
+    /// ([`ExpertStore::drafting`]). A loan of VRAM takes its slots first, where the CPU half's
+    /// promotions bring them back ([`ExpertStore::drafter_on_loan`]).
     pub drafter: bool,
 }
 
