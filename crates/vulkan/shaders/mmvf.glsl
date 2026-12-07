@@ -6,6 +6,11 @@
 // computes 2 rows, a workgroup 8; the lanes of a warp take 8 consecutive values each,
 // 256 per step; the batch is unrolled to 8 and cut by a uniform branch).
 //
+// A file that decodes a quantized type value by value (mmvx.glsl) defines MMVF_ROW_BYTES(n_in),
+// the bytes of a row, and MMVF_LOAD8(row, c, v), the 8 values of chunk c of the row at `row`,
+// instead; the order of the sums is then this kernel's, and the arguments end with `tables`,
+// the codebooks its decoder reads.
+//
 // The type file defines `load8(uint64_t address, out float v[8])`, which reads 8 values
 // of its type from a 16-byte aligned address, and BYTES_PER_VALUE.
 //
@@ -22,6 +27,9 @@ layout(push_constant, std430) uniform Push {
     uint n_in;
     uint n_out;
     uint n_batch;
+#ifdef MMVF_ROW_BYTES
+    uint64_t tables;
+#endif
 } pc;
 
 // The number of activation rows when the kernel is built for one (ARES_NB, 1 to 8), else
@@ -41,7 +49,11 @@ void main() {
     const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
     const uint row0 = uint(group) * (WARPS * ROWS) + warp * ROWS;
     const uint chunks = pc.n_in >> 3;
+#ifdef MMVF_ROW_BYTES
+    const uint64_t row_bytes = MMVF_ROW_BYTES(pc.n_in);
+#else
     const uint64_t row_bytes = uint64_t(pc.n_in) * BYTES_PER_VALUE;
+#endif
 
     uint64_t wrow[ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; r++) {
@@ -58,7 +70,11 @@ void main() {
         float wv[ROWS][8];
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
             float v[8];
+#ifdef MMVF_LOAD8
+            MMVF_LOAD8(wrow[r], c, v);
+#else
             load8(wrow[r] + uint64_t(c) * (8 * BYTES_PER_VALUE), v);
+#endif
             [[unroll]] for (uint k = 0; k < 8; k++) {
                 wv[r][k] = v[k];
             }

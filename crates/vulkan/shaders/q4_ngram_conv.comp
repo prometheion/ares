@@ -1,0 +1,118 @@
+#version 450
+// The dilated convolution of the n-gram block and its history, CUDA's `ares_q4_ngram_window` and
+// `ares_q4_ngram_commit` (kernels/q4_ngram.cuh). The history of a sequence slot is [back][d] f32,
+// oldest first, back = (kernel - 1) * dilation: the nrm vectors of its newest cells.
+//
+//   mode 0, window: over the rows of every segment, from the history (never written here)
+//     conv[t][ch] = sum_k taps[ch][k] * in(t - (kernel - 1 - k) * dilation)[ch]
+//     r[t][ch]   += gated[t][ch] + silu(conv[t][ch])
+//   where in(q) is the nrm of row q of the segment, and for q < 0 the history. `taps` is
+//   ple_conv1d as the file stores it, [d][kernel] in f16 (taps_f16 != 0) or f32. Grid:
+//   (channels / 256, chunks of `chunk_rows` rows, segments).
+//   mode 1, commit: after the first m rows of a segment the history is the last `back` of (the
+//   old history, then the nrm of those rows); `which` as in layer_conv_commit.comp. Grid:
+//   (channels / 256, segments).
+#include "layer_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t step;
+    uint64_t r;
+    uint64_t gated;
+    uint64_t nrm;
+    uint64_t taps;
+    uint64_t history;
+    uint64_t slot_stride;
+    uint mode;
+    uint taps_f16;
+    uint d;
+    uint kernel;
+    uint dilation;
+    uint chunk_rows;
+    uint back;
+    uint which;
+} pc;
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Half { uint16_t v[]; };
+
+const uint MAX_TAPS = 8;
+const uint MAX_BACK = 32;
+
+void window() {
+    const Seg seg = step_seg(pc.step, gl_WorkGroupID.z);
+    const uint t0 = gl_WorkGroupID.y * pc.chunk_rows;
+    const uint ch = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    if (t0 >= seg.n_rows || ch >= pc.d) {
+        return;
+    }
+    const uint t1 = min(t0 + pc.chunk_rows, seg.n_rows);
+    const uint back = (pc.kernel - 1) * pc.dilation;
+    const uint64_t hist = pc.history + 4 * uint64_t(seg.slot) * pc.slot_stride;
+    float w[MAX_TAPS];
+    [[unroll]] for (uint k = 0; k < MAX_TAPS; k++) {
+        w[k] = 0.0;
+        if (k < pc.kernel) {
+            const uint64_t at = uint64_t(ch) * pc.kernel + k;
+            w[k] = pc.taps_f16 != 0 ? unpackHalf2x16(uint(Half(pc.taps + 2 * at).v[0])).x
+                                    : ldf(pc.taps + 4 * at);
+        }
+    }
+    for (uint t = t0; t < t1; t++) {
+        precise float acc = 0.0;
+        [[unroll]] for (uint k = 0; k < MAX_TAPS; k++) {
+            if (k < pc.kernel) {
+                // The index of the input in "history, then the rows of the segment".
+                const uint in_at = t + back - (pc.kernel - 1 - k) * pc.dilation;
+                const float x = in_at < back
+                    ? ldf(hist + 4 * (uint64_t(in_at) * pc.d + ch))
+                    : ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + (in_at - back)) * pc.d + ch));
+                acc += w[k] * x;
+            }
+        }
+        const uint64_t at = 4 * ((uint64_t(seg.row0) + t) * pc.d + ch);
+        precise float sum = FloatRef(pc.r + at).v[0] + ldf(pc.gated + at) + l_silu(acc);
+        FloatRef(pc.r + at).v[0] = sum;
+    }
+}
+
+void commit() {
+    const Seg seg = step_seg(pc.step, gl_WorkGroupID.y);
+    const bool direct = (seg.flags & SEG_DIRECT) != 0u;
+    if ((pc.which == 0u && direct) || (pc.which == 1u && !direct)) {
+        return;
+    }
+    const uint m = direct ? seg.n_rows : min(seg.accepted, seg.n_rows);
+    const uint ch = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    if (m == 0u || ch >= pc.d) {
+        return;
+    }
+    const uint64_t hist = pc.history + 4 * uint64_t(seg.slot) * pc.slot_stride;
+    float old[MAX_BACK];
+    [[unroll]] for (uint i = 0; i < MAX_BACK; i++) {
+        old[i] = i < pc.back ? ldf(hist + 4 * (uint64_t(i) * pc.d + ch)) : 0.0;
+    }
+    for (uint i = 0; i < pc.back; i++) {
+        const uint in_at = m + i;
+        float kept = 0.0;
+        [[unroll]] for (uint j = 0; j < MAX_BACK; j++) {
+            if (j == in_at) {
+                kept = old[j];
+            }
+        }
+        FloatRef(hist + 4 * (uint64_t(i) * pc.d + ch)).v[0] = in_at < pc.back
+            ? kept
+            : ldf(pc.nrm + 4 * ((uint64_t(seg.row0) + (in_at - pc.back)) * pc.d + ch));
+    }
+}
+
+void main() {
+    if (pc.mode == 0) {
+        window();
+    } else {
+        commit();
+    }
+}
