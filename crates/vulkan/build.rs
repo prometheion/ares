@@ -17,8 +17,9 @@
 //! (`-DLT_TYPE`) and, for the products, per shape (`LAYOUT_SHAPES`), into
 //! `mml_<shape>_<type>.spv`.
 //!
-//! The f16 prefill kernels without cooperative matrices (`mm_t_<type>`) are generated per weight
-//! type from `mm_tile_head.glsl`, the type's decoder and `mm_tile_core.glsl`.
+//! The f16 prefill kernels without cooperative matrices (`mm_tf_<type>` and `mm_th_<type>`, f32
+//! and f16 accumulation) are generated per weight type from `mm_tile_head.glsl`, the type's
+//! decoder and `mm_tile_core.glsl`.
 //!
 //! Environment:
 //! - `GLSLC`: path of the compiler (default: `glslc` on `PATH`, then
@@ -107,7 +108,7 @@ const LAYOUT_SHAPES: [(&str, &str, &[&str]); 7] = [
     ("r64h", "mml_wide.glsl", &["-DARES_NBT=4", "-DARES_ACC32=0"]),
 ];
 
-/// The weight types of the f16 prefill kernels without cooperative matrices (`mm_t_<type>`,
+/// The weight types of the f16 prefill kernels without cooperative matrices (`mm_t{f,h}_<type>`,
 /// generated from `shaders/mm_tile_head.glsl`): every type with a decoder `shaders/mmd_<type>.glsl`,
 /// the types of the kernels on cooperative matrices (`GENERIC` in `src/prefill.rs`).
 const TILE_TYPES: [&str; 28] = [
@@ -372,8 +373,7 @@ fn main() {
     // The f16 prefill kernels without cooperative matrices: a source of four includes per type
     // (`shaders/mm_tile_head.glsl`), the same decoders as the kernels on cooperative matrices.
     for ty in TILE_TYPES {
-        let name = format!("mm_t_{ty}");
-        let source = generated.join(format!("{name}.comp"));
+        let source = generated.join(format!("mm_t_{ty}.comp"));
         fs::write(
             &source,
             format!(
@@ -382,15 +382,19 @@ fn main() {
             ),
         )
         .expect("write a generated shader");
-        jobs.push(Job {
-            source,
-            target: out.join(format!("{name}.spv")),
-            rows: 0,
-            batch: 0,
-            unroll: 0,
-            defines: Vec::new(),
-        });
-        listing.push((name.clone(), 0, vec![name]));
+        // f32 accumulation, and f16 accumulation flushed to f32 every 64 values of K.
+        for (accumulation, acc32) in [("f", 1), ("h", 0)] {
+            let name = format!("mm_t{accumulation}_{ty}");
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{name}.spv")),
+                rows: 0,
+                batch: 0,
+                unroll: 0,
+                defines: vec![format!("-DARES_ACC32={acc32}")],
+            });
+            listing.push((name.clone(), 0, vec![name]));
+        }
     }
     // The exact weight kernels: a source per type, compiled for each number of rows as the
     // float kernels are.

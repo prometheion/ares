@@ -742,7 +742,16 @@ fn f16_prefill_on_the_file_layout_is_close_to_the_exact_product() {
                         scaled * 100.0,
                         rel * 100.0
                     );
-                    if scaled.is_nan() || scaled >= 1.5e-3 {
+                    // The tile kernels sum f16 products in f16 a pair at a time, rounding after
+                    // each product, where the matrix units round a wider sum of 16: their
+                    // flushed sums are about 1.6 times as far from the exact product (0.09 %
+                    // against 0.055 % of a sum's size on 129 x 2560 by 130 rows), still far
+                    // below the decode kernels' 1 %, and one output alone varies more.
+                    let tiles = kernels
+                        .prefill_family()
+                        .is_some_and(|f| f.kernels == ares_vulkan::PrefillKernels::Tiles);
+                    let bound = if tiles && path == PrefillPath::F16Flush { 3e-3 } else { 1.5e-3 };
+                    if scaled.is_nan() || scaled >= bound {
                         failures.push(format!("{ty} {path:?} {n_out}x{n_in} x{n_rows}: {scaled}"));
                     }
                 }

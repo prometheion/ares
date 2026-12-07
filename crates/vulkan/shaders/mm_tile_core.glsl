@@ -14,6 +14,15 @@
 // activation rows (WNITER = 2, TN = 2): 8 x 4 sums in f32. The tiles hold f16 pairs along K,
 // as llama.cpp's `buf_a` and `buf_b` of FLOAT_TYPEV2, and each pair is one `dot_product` of
 // two fused multiply-adds.
+//
+//   ARES_ACC32 = 1   f32 accumulation (PrefillPath::F16): each pair is unpacked to f32
+//   ARES_ACC32 = 0   f16 accumulation in pairs (one f16vec2 fused multiply-add per pair, the
+//                    even and the odd values of K in its two halves), added to the f32 sums
+//                    after every step of 64 values of K (PrefillPath::F16Flush; the activations
+//                    are divided per row by a power of two so that the largest is below 1, so
+//                    no partial sum of 32 products can overflow). Where the device runs f16 at
+//                    twice the rate of f32, as Intel's and AMD's GPUs do, this is up to twice as
+//                    fast, and the host measures which at load.
 
 const uint WM = 32;
 const uint WN = 32;
@@ -56,6 +65,12 @@ void main() {
     [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN; i++) {
         sums[i] = 0.0;
     }
+#if !ARES_ACC32
+    f16vec2 part[WMITER * TM * WNITER * TN];
+    [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN; i++) {
+        part[i] = f16vec2(0.0hf);
+    }
+#endif
 
     weights_setup();
     barrier();
@@ -97,24 +112,47 @@ void main() {
         }
         // --- the products of step ks: 32 pairs of K --------------------------------------
         for (uint i = 0; i < 32; i++) {
+#if ARES_ACC32
             vec2 cache_a[WMITER * TM];
+#else
+            f16vec2 cache_a[WMITER * TM];
+#endif
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint j = 0; j < TM; j++) {
-                    cache_a[wsir * TM + j] = unpackHalf2x16(
-                        sa[cur][(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * ROW + i]);
+                    const uint word = sa[cur][(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * ROW + i];
+#if ARES_ACC32
+                    cache_a[wsir * TM + j] = unpackHalf2x16(word);
+#else
+                    cache_a[wsir * TM + j] = unpackFloat2x16(word);
+#endif
                 }
             }
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    const vec2 cache_b = unpackHalf2x16(
-                        sb[cur][(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * ROW + i]);
+                    const uint word = sb[cur][(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * ROW + i];
+#if ARES_ACC32
+                    const vec2 cache_b = unpackHalf2x16(word);
                     [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
                         const uint at = (wsic * TN + cc) * WMITER * TM + m;
                         sums[at] = fma(cache_a[m].x, cache_b.x, fma(cache_a[m].y, cache_b.y, sums[at]));
                     }
+#else
+                    const f16vec2 cache_b = unpackFloat2x16(word);
+                    [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
+                        const uint at = (wsic * TN + cc) * WMITER * TM + m;
+                        part[at] = fma(cache_a[m], cache_b, part[at]);
+                    }
+#endif
                 }
             }
         }
+#if !ARES_ACC32
+        // The partial sums of 64 products go to f32.
+        [[unroll]] for (uint at = 0; at < WMITER * TM * WNITER * TN; at++) {
+            sums[at] += float(part[at].x) + float(part[at].y);
+            part[at] = f16vec2(0.0hf);
+        }
+#endif
         if (more) {
             weights_store(ks + 1, nxt);
             STORE_ACT(nxt)

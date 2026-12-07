@@ -369,9 +369,10 @@ impl Kernels {
     /// as fast as with f16 accumulation ([`Kernels::tensor_cores_full_rate`]: measured at
     /// load), else [`PrefillPath::F16Flush`], which is as fast as int8 on the cards measured
     /// and 20 times more exact; [`PrefillPath::Int8`] on a device that has only int8
-    /// cooperative matrices. A device whose f16 path runs on tiles in shared memory
+    /// cooperative matrices. On a device whose f16 paths run on tiles in shared memory
     /// ([`Kernels::prefill_family`]: one without cooperative matrices, or where the tiles
-    /// measured faster) has [`PrefillPath::F16`] for both.
+    /// measured faster) the rates compared are those of the tile kernels with f32 and with f16
+    /// accumulation, measured at load on a probe product.
     pub fn prefill_path(&self, precision: Precision) -> Result<PrefillPath> {
         let prefill = self.prefill()?;
         let f16 = prefill.has_path(PrefillPath::F16);
@@ -381,18 +382,19 @@ impl Kernels {
                 reason: "no cooperative matrix shape the prefill kernels use".into(),
             });
         }
-        let flush = prefill.has_path(PrefillPath::F16Flush);
         Ok(match precision {
             Precision::Exact | Precision::Fast if !f16 => PrefillPath::Int8,
             Precision::Exact => PrefillPath::F16,
-            Precision::Fast if prefill.full_rate() || !flush => PrefillPath::F16,
+            Precision::Fast if prefill.full_rate() => PrefillPath::F16,
             Precision::Fast => PrefillPath::F16Flush,
         })
     }
 
     /// Whether the tensor cores of this device run f16 products with f32 accumulation as
     /// fast as with f16 accumulation (measured when the kernels were loaded). GeForce cards
-    /// run the second at twice the rate of the first.
+    /// run the second at twice the rate of the first. Where the f16 paths run on tiles in
+    /// shared memory ([`Kernels::prefill_family`]), whether the tile kernel with f32
+    /// accumulation is within a third of the speed of the one with f16 accumulation.
     pub fn tensor_cores_full_rate(&self) -> bool {
         self.0.prefill.as_ref().is_some_and(Prefill::full_rate)
     }

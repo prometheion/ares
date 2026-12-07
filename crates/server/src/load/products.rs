@@ -25,10 +25,25 @@ pub(crate) fn products_line(
     tables: &[LayoutSummary],
 ) -> String {
     let units = if nvidia { "the tensor cores" } else { "the matrix units" };
-    let rate = if family.is_some_and(|f| f.kernels == PrefillKernels::Tiles && f.probe_ms.is_none())
-    {
-        "no matrix units the tile kernels can use: they multiply in shared memory with f32 sums"
-            .to_owned()
+    let rate = if let Some(tiles @ PrefillFamily { kernels: PrefillKernels::Tiles, .. }) = family {
+        let units = if tiles.probe_ms.is_none() { "no matrix units: " } else { "" };
+        let probe = match tiles.accumulation_ms {
+            Some([f32_sums, f16_sums]) => format!(
+                " (a probe product: {f32_sums:.3} ms with f32 sums, {f16_sums:.3} ms with f16)"
+            ),
+            None => String::new(),
+        };
+        if full_rate {
+            format!(
+                "{units}the tile kernels in shared memory sum f16 products in f32 about as fast \
+                 as in f16{probe}"
+            )
+        } else {
+            format!(
+                "{units}the tile kernels in shared memory sum f16 products faster in f16 (flushed \
+                 to f32 every 64 values) than in f32{probe}"
+            )
+        }
     } else if full_rate {
         format!("{units} add f16 products into f32 at full rate")
     } else if nvidia {
@@ -40,7 +55,7 @@ pub(crate) fn products_line(
         format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
     let mut parts = vec![rate];
-    if let Some(PrefillFamily { kernels, probe_ms: Some([matrices, shared]) }) = family {
+    if let Some(PrefillFamily { kernels, probe_ms: Some([matrices, shared]), .. }) = family {
         let chosen = match kernels {
             PrefillKernels::Cooperative => units,
             PrefillKernels::Tiles => "shared memory",
@@ -209,13 +224,28 @@ mod tests {
             "the matrix units add f16 products into f32 at full rate"
         );
         // A Vulkan device without matrix units, and one with both families that measured them.
-        let tiles = PrefillFamily { kernels: PrefillKernels::Tiles, probe_ms: None };
+        let tiles = PrefillFamily {
+            kernels: PrefillKernels::Tiles,
+            probe_ms: None,
+            accumulation_ms: Some([2.5, 1.25]),
+        };
         assert_eq!(
             products_line(false, false, Some(tiles), &[], &[]),
-            "no matrix units the tile kernels can use: they multiply in shared memory with f32 sums"
+            "no matrix units: the tile kernels in shared memory sum f16 products faster in f16 \
+             (flushed to f32 every 64 values) than in f32 (a probe product: 2.500 ms with f32 \
+             sums, 1.250 ms with f16)"
         );
-        let both =
-            PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: Some([0.25, 1.5]) };
+        let unmeasured = PrefillFamily { accumulation_ms: None, ..tiles };
+        assert_eq!(
+            products_line(true, false, Some(unmeasured), &[], &[]),
+            "no matrix units: the tile kernels in shared memory sum f16 products in f32 about as \
+             fast as in f16"
+        );
+        let both = PrefillFamily {
+            kernels: PrefillKernels::Cooperative,
+            probe_ms: Some([0.25, 1.5]),
+            accumulation_ms: None,
+        };
         assert_eq!(
             products_line(true, true, Some(both), &[], &[]),
             "the tensor cores add f16 products into f32 at full rate; f16 tile kernels on the \

@@ -15,11 +15,10 @@
 //! type (`mmd_<type>.glsl`) the f16 ones.
 //!
 //! A device without cooperative matrices (Intel's integrated GPUs, AMD before RDNA3, older
-//! NVIDIA cards) runs the f16 path on tiles in shared memory instead (`mm_t_<type>`,
-//! `shaders/mm_tile_core.glsl`, the products of llama.cpp's `mul_mm.comp` without cooperative
-//! matrices, with the same decoders and the same activations): f32 accumulation only, so
-//! [`PrefillPath::F16`] alone. A device with both takes the faster family for the f16 path, by
-//! a measurement when the kernels are loaded ([`PrefillFamily`]).
+//! NVIDIA cards) runs the f16 paths on tiles in shared memory instead (`mm_tf_<type>` and
+//! `mm_th_<type>`, `shaders/mm_tile_core.glsl`, the products of llama.cpp's `mul_mm.comp` without
+//! cooperative matrices, with the same decoders and the same activations). A device with both
+//! takes the faster family, by a measurement when the kernels are loaded ([`PrefillFamily`]).
 
 use ares_core::GgmlType;
 
@@ -90,8 +89,9 @@ pub enum PrefillKernels {
     /// On cooperative matrices (`mm_{f,h}_<type>.comp`): [`PrefillPath::F16`] and
     /// [`PrefillPath::F16Flush`].
     Cooperative,
-    /// On tiles in shared memory, which every invocation multiplies with fused multiply-adds
-    /// in f32 (`mm_t_<type>`, `shaders/mm_tile_core.glsl`): [`PrefillPath::F16`] only.
+    /// On tiles in shared memory, which every invocation multiplies with fused multiply-adds,
+    /// in f32 or in pairs of f16 (`mm_tf_<type>` and `mm_th_<type>`,
+    /// `shaders/mm_tile_core.glsl`): [`PrefillPath::F16`] and [`PrefillPath::F16Flush`].
     Tiles,
 }
 
@@ -99,11 +99,16 @@ pub enum PrefillKernels {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrefillFamily {
     pub kernels: PrefillKernels,
-    /// On a device that has both families: the probe product of each (a Q4_K matrix of
-    /// [`PROBE_OUT`] x [`PROBE_IN`] times [`PROBE_ROWS`] rows, the best of three runs) in ms,
-    /// on cooperative matrices and on tiles. `None` where the device has one family (or the
+    /// On a device that has both families: the probe product of each with f32 accumulation (a
+    /// Q4_K matrix of [`PROBE_OUT`] x [`PROBE_IN`] times [`PROBE_ROWS`] rows, the best of three
+    /// runs) in ms, on cooperative matrices and on tiles. `None` where the device has one family (or the
     /// probe failed, and the cooperative matrices were kept).
     pub probe_ms: Option<[f32; 2]>,
+    /// On tiles: the probe product with f32 and with f16 accumulation in ms, which decided
+    /// whether `Precision::Fast` takes [`PrefillPath::F16`] (the first within a third of the
+    /// second) or [`PrefillPath::F16Flush`]. `None` on cooperative matrices (their rates are
+    /// measured apart) or where the probe failed (f32 accumulation then serves).
+    pub accumulation_ms: Option<[f32; 2]>,
 }
 
 /// The shape of the probe that chooses between the two families: about the matrices of a small
@@ -248,60 +253,84 @@ impl Prefill {
             (false, true) => Some(Module::load(device, CONVERT_F16)?.function("main")?),
             (false, false) => None,
         };
-        let matrices = |name: &str| Ok::<_, Error>(Lazy::new_32(device, image(name)?));
-        let tile = |name: &str| Ok::<_, Error>(Lazy::new(device, image(name)?));
-        // Where the device has both families, the probe's kernels (Q4_K, f32 accumulation)
-        // are made first; the winner's is kept for the model.
-        let (family, probed) = match (f16_product, tiles) {
+        // The kernels of the probes are made first, and kept for the model: a pipeline is made
+        // once, when it first runs.
+        let mut made: Vec<(String, Arc<Lazy>)> = Vec::new();
+        let mut lazy = |name: String| -> Result<Arc<Lazy>> {
+            if let Some((_, kept)) = made.iter().find(|(n, _)| *n == name) {
+                return Ok(kept.clone());
+            }
+            let image = image(&name)?;
+            let made_now = if name.starts_with("mm_t") {
+                Lazy::new(device, image)
+            } else {
+                Lazy::new_32(device, image)
+            };
+            made.push((name, made_now.clone()));
+            Ok(made_now)
+        };
+        // Where the device has both families, the faster at f32 accumulation serves.
+        let mut family = match (f16_product, tiles) {
             (true, true) => {
-                let probe = [matrices("mm_f_q4_K")?, tile("mm_t_q4_K")?];
-                let family = match measure_families(device, &probe, tables) {
+                let probe = [lazy("mm_f_q4_K".into())?, lazy("mm_tf_q4_K".into())?];
+                match measure_probe(device, &probe, tables) {
                     Ok(ms) => PrefillFamily {
                         kernels: if ms[1] < ms[0] {
                             PrefillKernels::Tiles
                         } else {
                             PrefillKernels::Cooperative
                         },
-                        probe_ms: Some(ms),
+                        probe_ms: Some([ms[0], ms[1]]),
+                        accumulation_ms: None,
                     },
-                    Err(_) => {
-                        PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: None }
-                    }
-                };
-                let [on_matrices, on_tiles] = probe;
-                let kept = match family.kernels {
-                    PrefillKernels::Cooperative => on_matrices,
-                    PrefillKernels::Tiles => on_tiles,
-                };
-                (family, Some(kept))
+                    Err(_) => PrefillFamily {
+                        kernels: PrefillKernels::Cooperative,
+                        probe_ms: None,
+                        accumulation_ms: None,
+                    },
+                }
             }
-            (true, false) => {
-                (PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: None }, None)
+            (true, false) => PrefillFamily {
+                kernels: PrefillKernels::Cooperative,
+                probe_ms: None,
+                accumulation_ms: None,
+            },
+            _ => PrefillFamily {
+                kernels: PrefillKernels::Tiles,
+                probe_ms: None,
+                accumulation_ms: None,
+            },
+        };
+        // Whether f32 accumulation is about as fast as f16 accumulation: on cooperative
+        // matrices by their rates (`coop_rate_*.comp`), on tiles by the probe product with each.
+        let full_rate = match family.kernels {
+            _ if !f16_product && !tiles => false,
+            PrefillKernels::Cooperative => measure_full_rate(device).unwrap_or(false),
+            PrefillKernels::Tiles => {
+                let probe = [lazy("mm_tf_q4_K".into())?, lazy("mm_th_q4_K".into())?];
+                family.accumulation_ms = measure_probe(device, &probe, tables).ok();
+                family.accumulation_ms.is_none_or(|ms| ms[0] < ms[1] * 1.3)
             }
-            _ => (PrefillFamily { kernels: PrefillKernels::Tiles, probe_ms: None }, None),
         };
         let generic = if f16_product || tiles {
+            let (exact, flush) = match family.kernels {
+                PrefillKernels::Cooperative => ("mm_f", "mm_h"),
+                PrefillKernels::Tiles => ("mm_tf", "mm_th"),
+            };
             GENERIC
                 .iter()
                 .map(|(ty, name, align)| {
-                    let (exact, flush) = match family.kernels {
-                        PrefillKernels::Cooperative => (
-                            matrices(&format!("mm_f_{name}"))?,
-                            Some(matrices(&format!("mm_h_{name}"))?),
-                        ),
-                        PrefillKernels::Tiles => (tile(&format!("mm_t_{name}"))?, None),
-                    };
-                    let exact = match &probed {
-                        Some(kept) if *ty == GgmlType::Q4_K => kept.clone(),
-                        _ => exact,
-                    };
-                    Ok((*ty, *align, exact, flush))
+                    Ok((
+                        *ty,
+                        *align,
+                        lazy(format!("{exact}_{name}"))?,
+                        Some(lazy(format!("{flush}_{name}"))?),
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
-        let full_rate = f16_product && measure_full_rate(device).unwrap_or(false);
         let register_operand = f16_product && check_register_operand(device).unwrap_or(false);
         Ok(Self { int8, convert_f16, generic, family, tables, full_rate, register_operand })
     }
@@ -610,15 +639,14 @@ fn measure_full_rate(device: &Device) -> Result<bool> {
 }
 
 /// Times the probe product (a Q4_K matrix of [`PROBE_OUT`] x [`PROBE_IN`] times [`PROBE_ROWS`]
-/// rows of f16 activations, all zero) on cooperative matrices and on tiles, `kernels` in that
-/// order, and returns the best of three runs of each in ms. A first run of each makes its
-/// pipeline and lets the clocks of an idle card rise; then the two alternate. A few ms at load,
-/// on a device that has both families.
-fn measure_families(
+/// rows of f16 activations, all zero) with each of `kernels` (f16 prefill kernels of Q4_K) and
+/// returns the best of three runs of each in ms, in their order. A first run of each makes its
+/// pipeline and lets the clocks of an idle card rise; then they alternate. A few ms at load.
+fn measure_probe<const N: usize>(
     device: &Device,
-    kernels: &[Arc<Lazy>; 2],
+    kernels: &[Arc<Lazy>; N],
     tables: DevicePtr,
-) -> Result<[f32; 2]> {
+) -> Result<[f32; N]> {
     let stream = Stream::new(device)?;
     let ty = GgmlType::Q4_K;
     let weight_bytes = u64::from(PROBE_OUT)
@@ -656,7 +684,7 @@ fn measure_families(
     for lazy in kernels {
         run(lazy)?;
     }
-    let mut best = [f32::MAX; 2];
+    let mut best = [f32::MAX; N];
     for _ in 0..3 {
         for (lazy, best) in kernels.iter().zip(&mut best) {
             *best = best.min(run(lazy)?);
@@ -684,7 +712,7 @@ mod tests {
     #[test]
     fn every_f16_type_has_a_kernel_on_matrices_and_on_tiles() {
         for (ty, name, _) in GENERIC {
-            for kernel in [format!("mm_f_{name}"), format!("mm_h_{name}"), format!("mm_t_{name}")] {
+            for kernel in ["mm_f", "mm_h", "mm_tf", "mm_th"].map(|k| format!("{k}_{name}")) {
                 assert!(image(&kernel).is_ok(), "{ty}: no {kernel}");
             }
         }
