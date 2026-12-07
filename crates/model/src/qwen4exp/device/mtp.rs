@@ -13,7 +13,12 @@
 //!
 //! - **Rows that only write.** A cell the model has passed gets its keys and
 //!   values and the indexer's key, and reads nothing
-//!   ([`Part::enqueue_keys`]), in steps of up to [`MAX_BATCH`] rows.
+//!   ([`Part::enqueue_keys`]), in steps of up to [`keys_rows`] rows: an eighth
+//!   of the parts' own steps, on the many-row kernels, so that a prompt costs
+//!   the block a few launches a piece and not one for every eight rows. Their
+//!   scratch holds only what writing keys needs ([`Options::whole_rows`]).
+//!   (Until 2026-12-07 it took launches of eight rows: 1 580 for a prompt of
+//!   9 637 tokens, 0.5 s.)
 //! - **Links.** The whole layer, the final mixer and the draft head: the first
 //!   rows of the model's output head as the head view orders them. The
 //!   block's experts are layer 0 of the expert store, a drafter's layer in the
@@ -69,6 +74,41 @@ use crate::qwen4exp::device::load::Mat;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::MtpWeights;
 
+/// The launches in which the block follows a step of the parts' own rows (a piece of a
+/// prompt): the rows of a launch that only writes keys are an eighth of those
+/// ([`keys_rows`]). A launch costs about 0.4 ms whatever its rows up to 32 and 3 us more a
+/// row (the RTX 4070, Qwen4-35B-A3B), so in launches of eight rows the block followed a
+/// prompt of 9 637 tokens in 509 ms, in launches of 64 in 82 ms and of 512 in 36 ms; the
+/// scratch of those rows grows by 325 KiB a row (18 MiB for 64 rows, 164 MiB for 512).
+const KEY_LAUNCHES: u32 = 8;
+
+/// The most rows of a launch of the block that only writes keys and values, for a
+/// model whose parts' own steps have `own_rows` rows: [`KEY_LAUNCHES`] of them follow
+/// such a step, and never fewer rows than a link has.
+pub(super) fn keys_rows(own_rows: u32) -> u32 {
+    (own_rows / KEY_LAUNCHES).max(MAX_BATCH)
+}
+
+/// The options of the block's part beside a head's part opened with `part`: links of up
+/// to the decode kernels' rows, steps that only write keys of up to [`keys_rows`], in the
+/// block's cache format ([`MTP_KV`](super::part::MTP_KV)), with the model's sequences and
+/// pages.
+pub(super) fn block_options(part: &Options) -> Options {
+    Options {
+        kv: super::part::MTP_KV,
+        max_rows: keys_rows(part.own_rows()),
+        own_rows: 0,
+        whole_rows: MAX_BATCH,
+        logit_rows: MAX_BATCH,
+        window_rows: 0,
+        host_logits: false,
+        profile: None,
+        cpu_rows: 0,
+        pass_rows: 0,
+        ..part.clone()
+    }
+}
+
 /// What the block took, for reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MtpReport {
@@ -80,6 +120,8 @@ pub struct MtpReport {
     pub pools: u64,
     /// Bytes of its scratch, carries, tables and step records.
     pub buffers: u64,
+    /// The most rows of a launch that only writes keys ([`keys_rows`]).
+    pub key_rows: u32,
     /// Rows of the embedding table kept in page-locked RAM for the tokens a
     /// link can pick (the head view's), and their bytes.
     pub kept_rows: u32,
@@ -200,7 +242,7 @@ impl MtpLayer for BlockLayer<'_> {
         // SAFETY: the driver's rows hold `n` hidden states and embeddings.
         let input = unsafe { self.part.mtp_input(rows.stream, rows.h, rows.e, n)? };
         let env = self.env(rows, input);
-        self.part.begin(&env)?;
+        self.part.begin_keys(&env)?;
         self.part.enqueue_keys(&env, 0)?;
         self.part.end_keys(&env)
     }
@@ -271,16 +313,11 @@ impl MtpBlock {
     ) -> Result<Self, ModelError> {
         let block = mtp_config(c);
         // The model's steps, which the block follows, have up to this many
-        // rows; its own have up to `MAX_BATCH`.
+        // rows; its links have up to `MAX_BATCH`, its steps that only write
+        // keys up to `keys_rows`.
         let model_rows = opts.max_rows;
-        let opts = Options {
-            max_rows: MAX_BATCH,
-            logit_rows: MAX_BATCH,
-            window_rows: 0,
-            host_logits: false,
-            profile: None,
-            ..opts.clone()
-        };
+        let opts = block_options(opts);
+        let keys_rows = opts.max_rows;
         let before = ledger.reserved();
         // The draft head is the first rows of the head in the view's order.
         let (mat, at) = output;
@@ -333,7 +370,7 @@ impl MtpBlock {
                 kept: kept_rows,
                 host: Some(table),
             },
-            MAX_BATCH,
+            keys_rows,
             false,
             |_, _| 0,
         )?;
@@ -342,6 +379,7 @@ impl MtpBlock {
             weights,
             pools: pool_bytes,
             buffers: ledger.reserved() - before - weights - pool_bytes,
+            key_rows: keys_rows,
             kept_rows: view.rows,
             kept_bytes,
         };

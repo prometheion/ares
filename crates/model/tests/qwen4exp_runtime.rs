@@ -2915,7 +2915,7 @@ fn the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step() {
 }
 
 /// The MTP block follows a prompt read in wide steps whose slices start at
-/// cells where its launches of eight rows do not (in the engine a hit in the
+/// cells where its launches do not (in the engine a hit in the
 /// prompt cache leaves such a cell: the first tokens of a chat). Each launch
 /// decides which of its rows write once the launches before it have given
 /// the tiles they write exact slots: every cell of the prompt gets the
@@ -2944,11 +2944,17 @@ fn the_mtp_block_follows_wide_steps_that_start_at_any_cell() {
             chains_against_the_reference(1, &chains, &prompt, &answer);
         eprintln!(
             "RES {placement:?}: {} chains; against the reference per link {agreed:?} of \
-             {compared:?}, {tied:?} near ties and {far:?} farther; {} rows only wrote keys",
+             {compared:?}, {tied:?} near ties and {far:?} farther; {} rows only wrote keys, \
+             following took {} launches",
             chains.len(),
-            times.key_rows
+            times.key_rows,
+            times.follow_launches
         );
         assert!(times.key_rows as usize >= prompt.len() - 1, "{placement:?}: {times:?}");
+        // Launches of an eighth of the steps' rows (24 here), not of eight rows: the
+        // slices of the prompt take about twenty, a generated step's rows one, and all of
+        // them fewer than launches of eight rows took for the prompt alone.
+        assert!(times.follow_launches < prompt.len() as u64 / 8, "{placement:?}: {times:?}");
         assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
         assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
     }

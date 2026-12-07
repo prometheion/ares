@@ -151,7 +151,7 @@ fn dense_types(w: &DeviceWeights) -> Vec<GgmlType> {
     types
 }
 
-fn is_float(ty: GgmlType) -> bool {
+pub(super) fn is_float(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
 }
 

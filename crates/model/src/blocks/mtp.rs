@@ -126,6 +126,10 @@ pub struct MtpTimes {
     /// Rows that only wrote keys and values (following the model and the
     /// newest cells of sequences that did not draft).
     pub key_rows: u64,
+    /// Milliseconds on the device of following the model (the rows that only
+    /// wrote keys behind the first of a step's), and the launches it took.
+    pub follow_ms: f64,
+    pub follow_launches: u64,
     /// Per link of a chain: how often its draft was verified (every draft
     /// before it had been accepted) and how often it was accepted then.
     pub offered: [u64; MAX_BATCH as usize],
@@ -311,7 +315,16 @@ struct Clock<B: Gpu> {
     pending: bool,
     links: u64,
     last_chain_ms: f64,
+    /// The events around the following of the model, a pair for each of the
+    /// newest followings whose time is not counted yet (oldest first in
+    /// `follows`, by their index in `follow`).
+    follow: Vec<[B::Event; 2]>,
+    follows: std::collections::VecDeque<usize>,
 }
+
+/// Followings of the model whose device time may be pending at once: a pass
+/// follows its micro-batches one after the other, a step after the step before.
+const FOLLOW_CLOCKS: usize = 4;
 
 /// Offsets of the driver's scratch.
 #[derive(Clone, Copy, Debug, Default)]
@@ -492,6 +505,10 @@ impl<B: Gpu> Driver<B> {
                 pending: false,
                 links: 0,
                 last_chain_ms: 0.0,
+                follow: (0..FOLLOW_CLOCKS)
+                    .map(|_| Ok([B::Event::timed(device)?, B::Event::timed(device)?]))
+                    .collect::<Result<_, ModelError>>()?,
+                follows: std::collections::VecDeque::new(),
             },
             times: MtpTimes::default(),
             setup,
@@ -528,7 +545,8 @@ impl<B: Gpu> Driver<B> {
     }
 
     /// The device time of the block so far; the last step's chains count
-    /// once the next step was enqueued or [`Driver::chain_ms`] was asked.
+    /// once the next step was enqueued or [`Driver::chain_ms`] was asked, a
+    /// following once a step is enqueued after it has run.
     pub fn times(&self) -> MtpTimes {
         self.times
     }
@@ -594,6 +612,25 @@ impl<B: Gpu> Driver<B> {
             self.times.links += std::mem::take(&mut clock.links);
         }
         Ok(())
+    }
+
+    /// Adds the device time of the followings that have run to the times;
+    /// with `room`, waits for the oldest until a pair of events is free.
+    /// Returns the free pair.
+    fn flush_follows(&mut self, room: bool) -> Result<Option<usize>, ModelError> {
+        let clock = &mut self.clock;
+        while let Some(&k) = clock.follows.front() {
+            let [start, end] = &clock.follow[k];
+            if !end.is_done()? {
+                if !room || clock.follows.len() < FOLLOW_CLOCKS {
+                    break;
+                }
+                end.synchronize()?;
+            }
+            self.times.follow_ms += f64::from(end.elapsed_ms_since(start)?);
+            clock.follows.pop_front();
+        }
+        Ok((0..FOLLOW_CLOCKS).find(|k| !clock.follows.contains(k)))
     }
 
     /// Device milliseconds of the chains of the step that ran last (0 when it
@@ -749,7 +786,7 @@ impl<B: Gpu> Driver<B> {
     /// other: each is decided ([`Driver::key_launch`]), laid out in the upload
     /// from `end` on (up to `limit`), sent and enqueued before the next is
     /// decided. Their hidden states are rows of `hidden`. Returns where the
-    /// upload's bytes end.
+    /// upload's bytes end and the launches.
     #[allow(clippy::too_many_arguments)]
     fn write_keys(
         &mut self,
@@ -762,8 +799,8 @@ impl<B: Gpu> Driver<B> {
         pages: DevicePtr,
         mut end: u64,
         limit: u64,
-    ) -> Result<u64, ModelError> {
-        let mut at = 0;
+    ) -> Result<(u64, u64), ModelError> {
+        let (mut at, mut launches) = (0, 0);
         while at < rows.len() {
             let replay = self.key_launch(layer, &rows[at..]);
             let n = replay.len();
@@ -782,8 +819,9 @@ impl<B: Gpu> Driver<B> {
             self.enqueue_keys(layer, layers, stream, &launch, hidden, tables, pages)?;
             at += n;
             end = after;
+            launches += 1;
         }
-        Ok(end)
+        Ok((end, launches))
     }
 
     /// Enqueues a launch that only writes keys, laid out by
@@ -899,10 +937,20 @@ impl<B: Gpu> Driver<B> {
         }
         self.times.key_rows += rows.len() as u64;
         if !rows.is_empty() {
+            let clock = self.flush_follows(true)?;
+            if let Some(k) = clock {
+                self.clock.follow[k][0].record(stream)?;
+            }
             // The first half of the pinned buffer is not written again before
             // the next step, which is enqueued after this one has run.
             let half = self.half;
-            self.write_keys(layer, layers, stream, &rows, tap, tables, pages, 0, half)?;
+            let launches =
+                self.write_keys(layer, layers, stream, &rows, tap, tables, pages, 0, half)?.1;
+            self.times.follow_launches += launches;
+            if let Some(k) = clock {
+                self.clock.follow[k][1].record(stream)?;
+                self.clock.follows.push_back(k);
+            }
         }
         // Behind those rows the carries move on.
         for (slot, row) in carries {
@@ -954,6 +1002,7 @@ impl<B: Gpu> Driver<B> {
         only: bool,
     ) -> Result<(), ModelError> {
         self.flush_clock()?;
+        self.flush_follows(false)?;
         self.clock.last_chain_ms = 0.0;
         let step = self.pending.take().unwrap_or(MtpStep {
             tokens: DevicePtr::NULL,
@@ -991,7 +1040,7 @@ impl<B: Gpu> Driver<B> {
         if !quiet.is_empty() {
             let carry = self.carry.ptr();
             end =
-                self.write_keys(layer, layers, stream, &quiet, carry, tables, pages, end, limit)?;
+                self.write_keys(layer, layers, stream, &quiet, carry, tables, pages, end, limit)?.0;
         }
         let chains_at = end;
         let links = self.lay_out_chains(layer, segments, &step, &mut end, limit)?;

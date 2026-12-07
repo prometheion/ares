@@ -759,3 +759,36 @@ a verdict; `Named::mtp_by_default` stays false for the 35B.
 kernel issued `prefetch.global.L2` for the down matrix of an expert it read in RAM. Steps whose
 misses all came from RAM took 13.84 ms read in place with it, as without (13.34 ms with uploads and
 the CPU; tool, 13:06, load 1.4).
+
+## The MTP block's fixed costs (2026-12-07, branch `model/mtp-fixed-costs`)
+
+#192: a loaded MTP block is to cost nothing where it does not draft. UD-Q4_K_XL, the block of the
+model file as it is (the drafter choice of the overhead branch), `quiet.sh exclusive`, the
+9 642-token prompt of `measure.sh` read twice (the first read warms the page cache; the second is
+the one compared), both cards, `--ram 8G --drafters mtp` unless said, the block's following timed
+on the device (`MtpTimes::follow_ms`, which the draft watch now logs).
+
+**Following a prompt in wider launches.** Two prompts, 20 269 rows that only wrote keys (15:08 to
+15:23, loads 1.0 to 5.0 at the starts):
+
+| Rows a launch | Launches | Following, ms | ms a launch | The block's buffers | Second prompt |
+| --- | --- | --- | --- | --- | --- |
+| 8 (main) | 2 538 | 1 042 | 0.41 | 41.4 MiB | 6 007 ms |
+| 16 | 1 271 | 514 | 0.40 | 59.4 MiB | 5 742 ms |
+| 32 | 639 | 250 | 0.39 | 75.2 MiB | 5 593 ms |
+| 64 | 323 | 172 | 0.53 | 106.8 MiB | 5 561 ms |
+| 128 | 165 | 172 | 1.04 | 170.0 MiB | 5 565 ms |
+| 256 | 89 | 102 | 1.14 | 296.4 MiB | 5 512 ms |
+| no block (`--drafters none`) | | | | | 5 448 ms |
+
+A launch costs about 0.4 ms whatever its rows up to 32, and 3 us a row more above that: in
+launches of eight rows the block took 0.5 s of every 9.6k prompt (9 % of it), in launches of 64
+86 ms (1.6 %). The scratch of a step of the block's part grew by about 1 MiB a row: buffers of the
+queries, the attention's partial states and the experts, which rows that only write keys never
+touch. Sized for a link's eight rows (`Options::whole_rows`), the buffers took 59.7 MiB in launches
+of 64 rows (the following 164 ms for both prompts) and 205.1 MiB in launches of 512 (72 ms), so the
+block now takes launches of an eighth of the parts' own step rows: 64 beside steps of 512, 18 MiB
+more than launches of eight rows. Only the last window of a long prompt (with the block's
+attention bounded to the cells it wrote) would save the other 1.6 %, and it would need a lower
+bound of a sequence's cells in the attention and indexer kernels and pages whose block cells the
+prompt cache cannot trust; it was not built.

@@ -336,6 +336,7 @@ impl Inbox {
     ) -> Self {
         let (att, gram) = (u64::from(any_attention), u64::from(any_ngram));
         let rows = u64::from(opts.max_rows);
+        let whole = u64::from(opts.whole_rows());
         let mut inbox = Inbox::default();
         let mut len = 0u64;
         let mut take = |bytes: u64| {
@@ -350,13 +351,14 @@ impl Inbox {
         // A plan: the planner's dense plans are a few dozen bytes per row and
         // item; a plan of device-made lists has `MAX_PIECES` items per row
         // and KV head and three words per range.
-        let listed = rows
+        // A step that only writes keys sends the rows of its plan alone.
+        let listed = whole
             * (u64::from(MAX_PIECES) * u64::from(geo.kv_heads) * 48
                 + u64::from(ix.max_ranges(0)) * 12
                 + 32);
         inbox.plan_cap = att * (listed.max(64 << 10) + 96 * rows + 256).next_multiple_of(64);
         inbox.plan = take(inbox.plan_cap);
-        inbox.hands = take(att * rows * ListHandOver::BYTES as u64);
+        inbox.hands = take(att * whole * ListHandOver::BYTES as u64);
         inbox.ngram = take(gram * rows * ng.map_or(0, NgramShape::fetched_row_bytes));
         inbox.commit = take(inbox.record_cap);
         // The staged rows of a table of any type, at most four bytes a value,
@@ -552,10 +554,16 @@ impl Frame {
                 "a part needs a logit row (at most the rows of a step) and a slot",
             ));
         }
-        if opts.window_rows > opts.max_rows {
-            return Err(invalid("a draft window has at most the rows of a step"));
+        if opts.window_rows > opts.whole_rows() || opts.logit_rows > opts.whole_rows() {
+            return Err(invalid(
+                "a draft window and the logits have at most the rows of a step of whole layers",
+            ));
         }
         let rows = u64::from(opts.max_rows);
+        // The rows of a step that runs whole layers: a wider one only writes keys and
+        // values (`Options::whole_rows`), and the buffers of what it skips are not sized
+        // for it.
+        let whole = u64::from(opts.whole_rows());
         let (n, hc) = (c.n_embd as u64, c.n_stream as u64);
         let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
         let geo = geometry(c, opts.kv);
@@ -605,19 +613,19 @@ impl Frame {
         s.r = take!(rows * wide * 4);
         s.r2 = take!(u64::from(streams) * rows * wide * 4);
         s.partials = take!(
-            Q4Kernels::read_partials(opts.max_rows, c.n_stream as u32, c.mixer_rank as u32) * 4,
+            Q4Kernels::read_partials(whole as u32, c.n_stream as u32, c.mixer_rank as u32) * 4,
         );
         s.zeros = take!(rows * hc * 4);
         s.zeros_len = rows * hc * 4;
         s.inj_a = take!(rows * hc * 4);
-        s.inj_f = take!(rows * hc * 4);
+        s.inj_f = take!(whole * hc * 4);
         s.m = take!(act_bytes(n, rows));
-        s.p = take!(rows * n * 4);
-        s.out = take!(rows * n * 4);
+        s.p = take!(whole * n * 4);
+        s.out = take!(whole * n * 4);
         let (rec, att) = (u64::from(any_recurrent), u64::from(any_attention));
         s.rope = take!(rows * att * (c.attention.rope.dim as u64 / 2) * 8);
         let shared_ff = c.experts.shared_ff as u64;
-        s.act = take!(act_bytes((rec * vd).max(att * hq).max(shared_ff), rows));
+        s.act = take!(act_bytes((rec * vd).max(att * hq).max(shared_ff), whole));
         // Three groups of buffers that a layer uses one after the other: the read of a
         // stream mixer's, the recurrent or attention half's, and the n-gram block's (which
         // runs before the read of its layer). On lent VRAM (`overlay`) they lie in
@@ -633,24 +641,26 @@ impl Frame {
             shared_end = shared_end.max(carve.len);
             carve.len = shared_at;
         }
-        s.w1 = take!(rows * (rec * cd).max(att * 2 * hq) * 4);
+        // The keys and values a row writes are sized for all rows; the queries, the
+        // attention's output and the recurrent half for the rows of whole layers.
+        s.w1 = take!(whole * (rec * cd).max(att * 2 * hq) * 4);
         s.w2 = take!(rows * (rec * vd).max(att * hkv) * 4);
-        s.alpha = take!(rows * rec * nv * 4);
-        s.beta = take!(rows * rec * nv * 4);
-        s.q = take!(rows * (rec * kd).max(att * hq) * 4);
-        s.kv = take!(rows * rec * (kd + vd) * 4);
-        s.o = take!(rows * (rec * vd).max(att * hq) * 4);
+        s.alpha = take!(whole * rec * nv * 4);
+        s.beta = take!(whole * rec * nv * 4);
+        s.q = take!(whole * (rec * kd).max(att * hq) * 4);
+        s.kv = take!(whole * rec * (kd + vd) * 4);
+        s.o = take!(whole * (rec * vd).max(att * hq) * 4);
         s.k = take!(rows * att * hkv * 4);
         s.v = take!(rows * att * hkv * 4);
-        s.agate = take!(rows * att * hq * 4);
+        s.agate = take!(whole * att * hq * 4);
         s.iq = take!(rows * att * iq * 4);
         s.raw = take!(rows * att * id * 4);
         // A row's block scores take 4 bytes per block of the longest sequence
         // (256 KiB a row at 262 144 cells): a step scores and selects its rows
         // `SCORE_ROWS` at a time, so the scratch does not grow with the rows.
         let max_blocks = u64::from(opts.cells.div_ceil(ix.block)).max(1);
-        s.scores = take!(rows.min(u64::from(SCORE_ROWS)) * att * max_blocks * 4);
-        s.counts = take!(rows * 16);
+        s.scores = take!(whole.min(u64::from(SCORE_ROWS)) * att * max_blocks * 4);
+        s.counts = take!(whole * 16);
         // The most partial states a plan makes: the planner's bound for dense
         // rows (`PlanConfig::state_slots_bound`, as the 27B: a row that reads its
         // prefix with another sequence, or past its first tiles with a tile
@@ -660,9 +670,16 @@ impl Frame {
         let alone = opts.window_rows.max(opts.max_slots);
         let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
         let dense = plan_config
-            .state_slots_bound(geo.kv_heads, geo.q_per_kv, rows as u32, alone, opts.max_slots, mean)
-            .min((rows + u64::from(alone)) * PlanConfig::row_slots_bound(opts.cells));
-        let state_slots = dense.max(list_state_slots(plan_config, geo.kv_heads, rows, alone));
+            .state_slots_bound(
+                geo.kv_heads,
+                geo.q_per_kv,
+                whole as u32,
+                alone,
+                opts.max_slots,
+                mean,
+            )
+            .min((whole + u64::from(alone)) * PlanConfig::row_slots_bound(opts.cells));
+        let state_slots = dense.max(list_state_slots(plan_config, geo.kv_heads, whole, alone));
         // A state is, per query head, the weighted V and the log of the sum.
         let state = c.attention.n_head as u64 * (u64::from(geo.head_dim) + 1) * 4;
         let attn_state_bytes = att * state_slots * state;
@@ -692,7 +709,7 @@ impl Frame {
         let decode_rows = opts.max_rows.min(MAX_BATCH);
         let record_bytes = expert_shape
             .record_bytes(decode_rows)
-            .max(wide::record_bytes(&expert_shape, opts.max_rows));
+            .max(wide::record_bytes(&expert_shape, whole as u32));
         s.rec_full = take!(record_bytes);
         let ahead_layers = if shape.role == Role::Worker {
             0
@@ -701,12 +718,12 @@ impl Frame {
         };
         // Wide steps predict the next layer's picks as well.
         let wide_ahead = u64::from(ahead_layers > 0 && opts.max_rows > MAX_BATCH);
-        s.logits = take!(expert_shape.logits_bytes(opts.max_rows));
+        s.logits = take!(expert_shape.logits_bytes(whole as u32));
         s.hidden = take!(expert_shape.hidden_bytes(decode_rows));
-        s.sg = take!(rows * shared_ff * 4);
-        s.su = take!(rows * shared_ff * 4);
-        s.ysh = take!(rows * n * 4);
-        s.s = take!(rows * 4);
+        s.sg = take!(whole * shared_ff * 4);
+        s.su = take!(whole * shared_ff * 4);
+        s.ysh = take!(whole * n * 4);
+        s.s = take!(whole * 4);
         let logit_rows = u64::from(opts.logit_rows);
         let heads = u64::from(head);
         s.picked = take!(heads * logit_rows * n * 4);
@@ -722,12 +739,20 @@ impl Frame {
             };
             s.mixed_f16 = take!(f16(n));
             s.m_raw = take!(rows * n * 4);
-            s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
             s.float_f16 = take!(wide::float_f16_bytes(streams, wide, n, opts.max_rows));
+        }
+        // What only a wide step of whole layers uses: the attention's output in f16 and the
+        // experts of many rows.
+        if whole > u64::from(MAX_BATCH) {
+            let whole = whole as u32;
+            let f16 = |width: u64| {
+                Kernels::prefill_activation_bytes(ares_cuda::PrefillPath::F16, width as u32, whole)
+            };
+            s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
             s.addresses = take!(wide::ROUNDS * 8 * c.experts.count as u64);
-            s.plan_rows = take!(wide::plan_bytes(&expert_shape, opts.max_rows));
-            s.hidden_rows = take!(expert_shape.rows_hidden_bytes(opts.max_rows));
-            s.experts_f16 = take!(expert_shape.rows_activation_bytes(opts.max_rows));
+            s.plan_rows = take!(wide::plan_bytes(&expert_shape, whole));
+            s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
+            s.experts_f16 = take!(expert_shape.rows_activation_bytes(whole));
             s.cpu_sums = take!(u64::from(opts.wide_cpu_rows()) * n * 4);
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its
@@ -949,6 +974,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The MTP block beside parts whose own steps have 512 rows follows the model in
+    /// launches of 64 rows that only write keys, and runs links of up to eight: the
+    /// buffers of what writing keys skips (the queries, the attention's output, the
+    /// experts) hold eight rows, those of the keys and values 64. Until 2026-12-07 the
+    /// block's steps had eight rows at most; a scratch of 64 whole rows took 57 MiB more
+    /// on the 35B where the lean one takes 11.
+    #[test]
+    fn the_mtp_blocks_steps_that_only_write_keys_keep_buffers_for_keys_alone() {
+        use crate::qwen4exp::device::mtp::block_options;
+        let path = std::env::temp_dir().join(format!("frame-mtp-{}.gguf", std::process::id()));
+        std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
+        let config = Config::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let block = crate::qwen4exp::reference::mtp_config(&config);
+        let part = Options { max_rows: 512, max_slots: 2, cells: 4096, ..Options::default() };
+        let opts = block_options(&part);
+        assert_eq!((opts.max_rows, opts.whole_rows(), opts.logit_rows), (64, 8, 8));
+        let shape = PartShape::whole(&block, 0..1, true);
+        let lean = Frame::new(&block, &opts, &shape, 28).unwrap();
+        let whole = Frame::new(&block, &Options { whole_rows: 0, ..opts.clone() }, &shape, 28);
+        let eight = Frame::new(&block, &Options { max_rows: 8, ..opts.clone() }, &shape, 28);
+        let (whole, eight) = (whole.unwrap(), eight.unwrap());
+        assert!(eight.s.len < lean.s.len && lean.s.len < whole.s.len);
+        let (hq, hkv) = block.attention_dims();
+        let (hq, hkv) = (hq as u64, hkv as u64);
+        let (s, w) = (lean.s, whole.s);
+        // Keys and values: 64 rows; the attention's output and its gates: eight.
+        assert!(s.v - s.k >= 64 * hkv * 4 && s.agate - s.v >= 64 * hkv * 4);
+        assert!(s.k - s.o >= 8 * hq * 4 && s.k - s.o < 64 * hq * 4);
+        assert!(w.k - w.o >= 64 * hq * 4);
+        // The attention's partial states: those of eight rows.
+        assert_eq!(lean.attn_state_bytes, eight.attn_state_bytes);
+        // A plan of 64 rows that only write keys fits the step's inputs.
+        assert!(lean.inbox.plan_cap >= 96 * 64 && lean.inbox.plan_cap < whole.inbox.plan_cap);
     }
 
     #[test]

@@ -270,6 +270,13 @@ layer). Everything else is the driver's:
   step that count (all rows of a prompt slice or a single row, the accepted rows
   of a window, which the record tells) give the block their pairs behind the
   first: rows that only write keys and values, in launches of the layer's size.
+  A mixture's block takes launches of an eighth of the parts' own step rows (64
+  beside steps of 512), on the many-row kernels, with a scratch that holds only
+  what writing keys needs (`Options::whole_rows`: the queries, the attention's
+  output and the experts are sized for a link's eight rows). Until 2026-12-07
+  it took launches of eight rows: 1 580 for a prompt of 9 637 tokens, 509 ms on
+  the RTX 4070, against 82 ms in launches of 64 for 11 MiB more of scratch
+  (`docs/dev/experiments/qwen4-35b.md`, "The MTP block's fixed costs").
   The hidden state of the last row that counts becomes the carry; a replay's
   cells are cached, so it moves only the carry. Rows that were rejected are
   never followed, so nothing the block writes is undone and a layer with state
