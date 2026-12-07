@@ -1,0 +1,371 @@
+#version 450
+// The selection of the cells a row of qwen4exp attends to and its hand-over to the attention
+// kernels as lists of cell ranges, CUDA's `ares_q4_select` and `ares_q4_hand_over`
+// (kernels/q4_select.cuh, which states the rules) with the same arguments and results.
+//
+//   mode 0, select: a workgroup of 256 invocations per row. The K-th largest score is found by
+//     a radix select over the bits of the scores (eight rounds of 4 bits); blocks above it are
+//     taken, and of the blocks equal to it the lowest indices. The chosen blocks (and the tail
+//     as one more block) are a bitmap in shared memory, from which every invocation writes the
+//     ranges of its words at offsets given by prefix sums.
+//   mode 1, hand-over: a workgroup per row; each list is cut into its reserved pieces of about
+//     equal numbers of cells at range boundaries, and the items of a piece get their
+//     `ranges_off`, `n_ranges` and `total`.
+//
+// What differs from CUDA, none of it in the results: the histogram of a round is counted with
+// atomics in shared memory, a word of the masks of the blocks above and equal to the K-th is
+// built by one invocation from its 32 scores, and the prefix sums are trees in shared memory,
+// so nothing depends on the subgroup width.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t attn_rows;  // hand-over: the records of the rows (`ListHandOver`)
+    uint64_t scores;     // hand-over: the counts
+    uint64_t tables;     // hand-over: the plan's ranges
+    uint64_t lists;      // hand-over: the plan's items
+    uint64_t counts;
+    uint64_t cfg;
+    uint mode;
+    uint row0;
+    uint score_stride;
+    uint top_k;
+    uint rule;
+    uint cap;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint v[]; };
+
+const uint THREADS = 256;
+const uint MAX_WORDS = 2049;  // 2^16 blocks of a row, one bit each, and the bit of the tail
+const uint NONE = 0xffffffffu;
+const uint MAX_PIECES = 64;
+const uint ITEM_WORDS = 12;
+const uint ITEM_RANGES_OFF = 4;
+const uint ITEM_N_RANGES = 5;
+const uint ITEM_TOTAL = 6;
+
+shared uint bitmap[MAX_WORDS + 1];
+shared uint ties[MAX_WORDS + 1];
+shared uint hist[16];
+shared uint scan_buf[THREADS];
+shared uint shared_words[4];
+shared uint first_of[MAX_PIECES + 1];
+shared uint base_of[MAX_PIECES + 1];
+
+uint ld(uint64_t a) { return Words(a).v[0]; }
+
+// The exclusive prefix sum of `v` over the invocations in their order; `total` gets the sum.
+uint block_scan(uint v, out uint total) {
+    const uint t = gl_LocalInvocationID.x;
+    barrier();  // the previous use of scan_buf is over
+    scan_buf[t] = v;
+    barrier();
+    for (uint offset = 1; offset < THREADS; offset <<= 1) {
+        const uint below = t >= offset ? scan_buf[t - offset] : 0u;
+        barrier();
+        scan_buf[t] += below;
+        barrier();
+    }
+    total = scan_buf[THREADS - 1];
+    return scan_buf[t] - v;
+}
+
+// The order of scores as unsigned integers; anything with the sign bit ranks lowest.
+uint score_key(float score) {
+    const uint bits = floatBitsToUint(score);
+    return (bits >> 31) != 0u ? 0u : bits;
+}
+
+uint g_block, g_bpe;
+uint row_table;
+uint words_of_row;
+uint part;
+uint rem_cells;
+uint tail_cells;
+uint nb_row;
+
+// The kind of the entry word w of the bitmap lies in: 0 converted, 1 exact.
+uint kind_of(uint w) {
+    const uint wpe = g_bpe / 32;
+    return (pc.tables == 0 || (ld(pc.tables + 4 * uint64_t(row_table + w / wpe)) >> 31) != 0u) ? 0u
+                                                                                               : 1u;
+}
+
+// The start and end bits of the ranges in word w and the cells its blocks give; returns its
+// kind.
+uint scan_word(uint w, out uint starts, out uint ends, out uint cells) {
+    const uint S = bitmap[w];
+    const uint kind = kind_of(w);
+    uint prev = 0, next = 0;
+    if (w > 0 && part != 32 * w - 1 && kind_of(w - 1) == kind) {
+        prev = bitmap[w - 1] >> 31;
+    }
+    if (w + 1 < words_of_row && kind_of(w + 1) == kind) {
+        next = bitmap[w + 1] & 1u;
+    }
+    starts = S & ~((S << 1) | prev);
+    ends = S & ~((S >> 1) | (next << 31));
+    cells = g_block * bitCount(S);
+    if (part != NONE && (part >> 5) == w) {
+        const uint b = part & 31u;
+        ends |= 1u << b;
+        if (b < 31) {
+            starts |= S & (1u << (b + 1));
+        }
+        cells -= g_block - rem_cells;
+    }
+    if (tail_cells != 0 && (nb_row >> 5) == w) {
+        cells -= g_block - tail_cells;
+    }
+    return kind;
+}
+
+void select_row() {
+    const uint tid = gl_LocalInvocationID.x;
+    g_block = uint((pc.cfg >> 24) & 0xffu);
+    g_bpe = 128 / g_block;
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    row_table = ld(pc.attn_rows + 16 * uint64_t(row));
+    const uint n = ld(pc.attn_rows + 16 * uint64_t(row) + 4) + 1;
+    const uint B = g_block;
+    nb_row = n / B;
+    const uint nb = nb_row;
+    tail_cells = n % B;
+    words_of_row = nb / 32 + 1;
+    const uint64_t s = pc.scores + 4 * uint64_t(gl_WorkGroupID.x) * pc.score_stride;
+    const uint per = max(((nb + THREADS - 1) / THREADS + 31) & ~31u, 32u);
+    const uint j_lo = min(tid * per, nb), j_hi = min(j_lo + per, nb);
+    const uint dense_limit = pc.top_k + B - 1;
+    const bool dense = n <= dense_limit;
+
+    for (uint w = tid; w < words_of_row; w += THREADS) {
+        bitmap[w] = 0;
+    }
+    if (tid == 0) {
+        shared_words[2] = NONE;
+    }
+    rem_cells = 0;
+    barrier();
+    if (dense) {
+        for (uint j = j_lo; j < j_hi; j += 32) {
+            bitmap[j >> 5] = j_hi - j >= 32 ? 0xffffffffu : (1u << (j_hi - j)) - 1u;
+        }
+    } else {
+        const uint budget = pc.rule == 0 ? dense_limit - tail_cells : pc.top_k;
+        rem_cells = budget % B;
+        uint k_rem = budget / B + (rem_cells != 0 ? 1 : 0);
+        uint prefix = 0, mask = 0;
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (tid < 16) {
+                hist[tid] = 0;
+            }
+            barrier();
+            for (uint j = tid; j < nb; j += THREADS) {
+                const uint key = score_key(FloatRef(s + 4 * j).v[0]);
+                if ((key & mask) == prefix) {
+                    atomicAdd(hist[(key >> shift) & 15u], 1u);
+                }
+            }
+            barrier();
+            if (tid == 0) {
+                uint above = 0;
+                int bin = 15;
+                for (; bin > 0; bin--) {
+                    if (above + hist[bin] >= k_rem) {
+                        break;
+                    }
+                    above += hist[bin];
+                }
+                shared_words[0] = prefix | (uint(bin) << shift);
+                shared_words[1] = k_rem - above;
+            }
+            barrier();
+            prefix = shared_words[0];
+            k_rem = shared_words[1];
+            mask |= 15u << shift;
+            barrier();
+        }
+        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it.
+        const uint tie_words = (nb + 31) / 32;
+        for (uint w = tid; w < tie_words; w += THREADS) {
+            uint above = 0, equal = 0;
+            for (uint b = 0; b < 32; b++) {
+                const uint j = 32 * w + b;
+                if (j < nb) {
+                    const uint key = score_key(FloatRef(s + 4 * j).v[0]);
+                    above |= key > prefix ? 1u << b : 0u;
+                    equal |= key == prefix ? 1u << b : 0u;
+                }
+            }
+            bitmap[w] = above;
+            ties[w] = equal;
+        }
+        barrier();
+        // The rank of a tie is the number of ties before it: a prefix sum over the words,
+        // which an invocation owns in runs.
+        const uint run = (tie_words + THREADS - 1) / THREADS;
+        const uint t_lo = min(tid * run, tie_words), t_hi = min(t_lo + run, tie_words);
+        uint mine = 0;
+        for (uint w = t_lo; w < t_hi; w++) {
+            mine += bitCount(ties[w]);
+        }
+        uint all_ties;
+        uint rank = block_scan(mine, all_ties);
+        for (uint w = t_lo; w < t_hi; w++) {
+            uint left = ties[w];
+            const uint count = bitCount(left);
+            if (rank < k_rem && count != 0) {
+                const uint want = min(k_rem - rank, count);
+                uint take = 0, last = 0;
+                for (uint i = 0; i < want; i++) {
+                    last = left & (0u - left);
+                    take |= last;
+                    left ^= last;
+                }
+                bitmap[w] |= take;
+                if (rem_cells != 0 && rank + want == k_rem) {
+                    // The last block in rank order gives `rem` cells.
+                    shared_words[2] = 32 * w + uint(findLSB(last));
+                }
+            }
+            rank += count;
+        }
+    }
+    barrier();
+    if (tid == 0 && tail_cells != 0) {
+        bitmap[nb >> 5] |= 1u << (nb & 31u);  // the tail, as one more block of `tail` cells
+    }
+    barrier();
+    part = shared_words[2];
+
+    // Ranges. An invocation owns consecutive words; list 0 is converted, list 1 exact.
+    const uint wper = (words_of_row + THREADS - 1) / THREADS;
+    const uint w_lo = min(tid * wper, words_of_row), w_hi = min(w_lo + wper, words_of_row);
+    // Counts per invocation, the two lists packed as 16 bits each.
+    uint n_starts = 0, n_ends = 0, n_cells = 0;
+    for (uint w = w_lo; w < w_hi; w++) {
+        uint starts, ends, cells;
+        const uint shift = 16 * scan_word(w, starts, ends, cells);
+        n_starts += uint(bitCount(starts)) << shift;
+        n_ends += uint(bitCount(ends)) << shift;
+        n_cells += cells << shift;
+    }
+    uint all_starts, all_ends, all_cells;
+    const uint start_base = block_scan(n_starts, all_starts);
+    const uint end_base = block_scan(n_ends, all_ends);
+    const uint cell_base = block_scan(n_cells, all_cells);
+    const uint n_conv = all_starts & 0xffffu;
+    uint si[2] = uint[2](start_base & 0xffffu, n_conv + (start_base >> 16));
+    uint ei[2] = uint[2](end_base & 0xffffu, n_conv + (end_base >> 16));
+    uint cb[2] = uint[2](cell_base & 0xffffu, cell_base >> 16);
+    const uint64_t list = pc.lists + 12 * uint64_t(gl_WorkGroupID.x) * pc.cap;
+    for (uint w = w_lo; w < w_hi; w++) {
+        uint starts, ends, cells;
+        const uint kind = scan_word(w, starts, ends, cells);
+        const uint S = bitmap[w];
+        while (starts != 0u) {
+            const uint b = uint(findLSB(starts));
+            starts &= starts - 1u;
+            uint before = cb[kind] + B * bitCount(S & ((1u << b) - 1u));
+            if (part != NONE && (part >> 5) == w && (part & 31u) < b) {
+                before -= B - rem_cells;
+            }
+            const uint at = si[kind]++;
+            if (at < pc.cap) {
+                Words(list + 12 * uint64_t(at)).v[0] = B * (32 * w + b);
+                Words(list + 12 * uint64_t(at) + 8).v[0] = before;
+            }
+        }
+        while (ends != 0u) {
+            const uint b = uint(findLSB(ends));
+            ends &= ends - 1u;
+            const uint j = 32 * w + b;
+            const uint len = j == part ? rem_cells : (j == nb ? tail_cells : B);
+            const uint at = ei[kind]++;
+            if (at < pc.cap) {
+                Words(list + 12 * uint64_t(at) + 4).v[0] = B * j + len;
+            }
+        }
+        cb[kind] += cells;
+    }
+    if (tid == 0) {
+        const uint64_t count = pc.counts + 16 * uint64_t(gl_WorkGroupID.x);
+        Words(count).v[0] = n_conv;
+        Words(count + 4).v[0] = all_cells & 0xffffu;
+        Words(count + 8).v[0] = all_starts >> 16;
+        Words(count + 12).v[0] = all_cells >> 16;
+    }
+}
+
+// The piece of a range: where its first cell falls among the cells of the list.
+uint piece_of(uint before, uint pieces, uint cells) {
+    return uint(uint64_t(before) * pieces / max(cells, 1u));
+}
+
+void hand_over() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint64_t hand = pc.attn_rows + 32 * uint64_t(gl_WorkGroupID.x);
+    const uint ranges_off = ld(hand);
+    const uint kv_heads = ld(hand + 20);
+    const uint64_t count = pc.scores + 16 * uint64_t(gl_WorkGroupID.x);
+    uint list_at = 0;  // triples of the row's lists before this one
+    for (uint kind = 0; kind < 2; kind++) {
+        const uint n = ld(count + 8 * kind), cells = ld(count + 8 * kind + 4);
+        const uint pieces = min(ld(hand + (kind == 0 ? 8 : 16)), MAX_PIECES);
+        const uint item0 = ld(hand + (kind == 0 ? 4 : 12));
+        const uint64_t list = pc.tables + 4 * (uint64_t(ranges_off) + 3 * uint64_t(list_at));
+        list_at += n;
+        if (pieces == 0) {
+            continue;
+        }
+        for (uint i = tid; i <= pieces; i += THREADS) {
+            first_of[i] = NONE;
+            base_of[i] = 0;
+        }
+        barrier();
+        for (uint i = tid; i < n; i += THREADS) {
+            const uint before = ld(list + 12 * uint64_t(i) + 8);
+            const uint piece = piece_of(before, pieces, cells);
+            if (i == 0 || piece_of(ld(list + 12 * uint64_t(i - 1) + 8), pieces, cells) != piece) {
+                first_of[piece] = i;
+                base_of[piece] = before;
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            first_of[pieces] = n;
+            base_of[pieces] = cells;
+            for (uint i = pieces; i-- > 0;) {
+                if (first_of[i] == NONE) {
+                    first_of[i] = first_of[i + 1];
+                    base_of[i] = base_of[i + 1];
+                }
+            }
+        }
+        barrier();
+        for (uint i = tid; i < n; i += THREADS) {
+            const uint64_t at = list + 12 * uint64_t(i) + 8;
+            const uint before = ld(at);
+            Words(at).v[0] = before - base_of[piece_of(before, pieces, cells)];
+        }
+        const uint list_off = ranges_off + 3 * (list_at - n);
+        for (uint i = tid; i < pieces * kv_heads; i += THREADS) {
+            const uint piece = i / kv_heads;
+            const uint64_t item = pc.lists + 4 * uint64_t(item0 + i) * ITEM_WORDS;
+            Words(item + 4 * ITEM_RANGES_OFF).v[0] = list_off + 3 * first_of[piece];
+            Words(item + 4 * ITEM_N_RANGES).v[0] = first_of[piece + 1] - first_of[piece];
+            Words(item + 4 * ITEM_TOTAL).v[0] = base_of[piece + 1] - base_of[piece];
+        }
+        barrier();
+    }
+}
+
+void main() {
+    if (pc.mode == 0) {
+        select_row();
+    } else {
+        hand_over();
+    }
+}
