@@ -94,6 +94,7 @@ Parity comes through the two pipelines. Once both work only through the GPU inte
 Other open issues:
 - **Wiring the mixture kernels in:** #214 how a step hands missing experts to the decode kernels.
 - **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
+- **Integrated GPUs and drivers:** #255 a step that outlasts the driver's timeout, #256 Intel's subgroup width, #257 buffers above maxBufferSize.
 - **Speed and smaller items:** #42 (with AMD, NVIDIA-through-Vulkan and quantizer speed folded in), #143, #155.
 
 ## 7. Server and features
