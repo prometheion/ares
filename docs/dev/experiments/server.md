@@ -59,6 +59,10 @@ about two thirds of its pace (0.63). Beyond 2 A's pace gains about 0.07 for half
 that prompt is read in nearly twice the time it needs at the floor. The number is a fraction of time, not a
 property of the machine; the pace A keeps is that fraction of what its rounds give.
 
+The committed code (a release build of the merged branch, constant 2, no environment variable; RTX 4070 alone, the
+same 27B, exclusive lock, load 8.8 at the start), two runs each: A at priority -1 and B at 0 kept 0.634 and 0.622 of
+A's pace, B's 8.8k tokens took 22.0 and 22.1 s; both at 0 kept 0.395 and 0.389, B 12.05 and 12.06 s.
+
 Decided against (the owner, 2026-12-06, #31): a floor that rises for a request near its end, whose tokens wanted
 are known. Two agents' turns with a 5.8k tool result sent at once (main acb2587, two rounds, cold and warm) had the
 second agent's first token 17.0 / 17.4 / 17.0 / 19.2 s before the share and 16.6 / 14.7 / 18.5 / 14.9 s with it,
