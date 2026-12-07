@@ -322,7 +322,7 @@ impl Asked {
                      kind takes part",
                 ));
             }
-            Some(path) => Some(read_vocabulary(path)?),
+            Some(path) => Some(read_vocabulary(path, gguf)?),
             None => None,
         };
         if options.context == Some(0) {

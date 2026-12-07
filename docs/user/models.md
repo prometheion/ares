@@ -94,8 +94,12 @@ says which way a prompt is read and why.
 
 A drafter proposes the next tokens; the model verifies them in one step. How
 many drafts a step verifies is chosen for every step from the measured price of
-a step and the acceptance. On the 27B the text with drafts is token for token
-the text without.
+a step and the acceptance. A draft is kept only where it is the token the model
+itself picks in that step, so drafts change the text only at a near tie: the
+sums of a row depend on the shape of its step, a step with drafts has another
+shape than one without, and where the model has two nearly equal choices the
+text with drafts and the text without may part. (Two runs of the same request
+without any draft may part there too.)
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |

@@ -8,7 +8,7 @@
 //! experts; [`fingerprint`]: the drafters written for the model). Each model
 //! keeps its own list of keys and tensors and its own checks of how the values
 //! fit together. Besides the GGUF files, a draft vocabulary
-//! ([`read_draft_vocabulary`]).
+//! ([`read_draft_vocabulary_for`]).
 
 mod error;
 mod keys;
@@ -23,19 +23,60 @@ pub(crate) use table::{Table, vocabulary};
 
 /// The token ids of a draft vocabulary file: one per line, blank lines and
 /// lines that start with `#` left out. Why not, with the line, when a line is
-/// no token id.
+/// no token id. The header's `tokenizer:` line is not looked at: the server
+/// reads a list with [`read_draft_vocabulary_for`], which compares it.
 pub fn read_draft_vocabulary(path: &Path) -> Result<Vec<u32>, String> {
+    read_list(path).map(|(tokens, _)| tokens)
+}
+
+/// The token ids of a draft vocabulary file for the model `model`. A list
+/// whose header names a tokenizer (`# tokenizer: <kind>, <n> tokens,
+/// sha256:<hex>`, a fingerprint of the GGUF's tokenizer values, see
+/// [`ares_tokenizer::fingerprint`]) that is not the model's is refused: its
+/// ids are tokens of another vocabulary, and a drafter would propose the wrong
+/// ones without a word. A list without that line is read as it stands, as the
+/// older lists have none.
+pub fn read_draft_vocabulary_for(path: &Path, model: &ares_gguf::Gguf) -> Result<Vec<u32>, String> {
+    let (tokens, named) = read_list(path)?;
+    if let Some(named) = named {
+        let wanted = ares_tokenizer::fingerprint(model);
+        match named.rsplit_once("sha256:").map(|(_, hex)| hex.trim()) {
+            Some(hex) if hex == wanted => {}
+            Some(hex) => {
+                return Err(format!(
+                    "the list was made for another tokenizer (its header names sha256:{hex}, \
+                     this model's is sha256:{wanted}); make it again for this model \
+                     (the draft_vocab example, `make`)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the header line '# tokenizer: {named}' has no 'sha256:' fingerprint, so it \
+                     cannot be checked against the model's (sha256:{wanted})"
+                ));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+/// The ids of a list and the text of its `# tokenizer:` line, if it has one.
+fn read_list(path: &Path) -> Result<(Vec<u32>, Option<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read it: {e}"))?;
     let mut tokens = Vec::new();
+    let mut tokenizer = None;
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
+        if let Some(named) = line.strip_prefix("# tokenizer:") {
+            tokenizer = Some(named.trim().to_owned());
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let token = line.parse::<u32>();
         tokens.push(token.map_err(|_| format!("line {}: '{line}' is not a token id", number + 1))?);
     }
-    Ok(tokens)
+    Ok((tokens, tokenizer))
 }
 
 /// The name of a model file, all parts of it, by what it is: 16 hexadecimal digits that are the same
@@ -63,5 +104,98 @@ pub(crate) fn identity(path: &Path, out: &mut Vec<u8>) {
         let at = len / (SAMPLES + 1) * i;
         let got = file.read_at(&mut buf[..SAMPLE], at).unwrap_or(0);
         out.extend_from_slice(&buf[..got]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ares_gguf::GgufBuilder;
+
+    /// A model file with a tokenizer of `tokens` and nothing else.
+    fn model(tag: &str, tokens: &[&str]) -> (std::path::PathBuf, ares_gguf::Gguf) {
+        let dir = std::env::temp_dir().join(format!("ares-files-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        GgufBuilder::new()
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen35")
+            .str_array("tokenizer.ggml.tokens", tokens)
+            .i32_array("tokenizer.ggml.token_type", &vec![1; tokens.len()])
+            .write(&path)
+            .unwrap();
+        let gguf = ares_gguf::Gguf::open(&path).unwrap();
+        (dir, gguf)
+    }
+
+    fn list(dir: &Path, name: &str, header: Option<&str>) -> std::path::PathBuf {
+        let mut text = String::from("# Ares draft vocabulary\n");
+        if let Some(header) = header {
+            text.push_str(&format!("# tokenizer: {header}\n"));
+        }
+        text.push_str("\n0\n2\n");
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_list_made_for_another_tokenizer_is_refused() {
+        let (dir, mine) = model("vocabulary", &["a", "b", "c"]);
+        let (other_dir, other) = model("vocabulary-other", &["a", "b", "d"]);
+        let mine_print = ares_tokenizer::fingerprint(&mine);
+        assert_ne!(mine_print, ares_tokenizer::fingerprint(&other));
+        let header = |print: &str| format!("gpt2/qwen35, 3 tokens, sha256:{print}");
+
+        // The model's own fingerprint reads; so does a list with no such line.
+        let made = list(&dir, "made.txt", Some(&header(&mine_print)));
+        assert_eq!(read_draft_vocabulary_for(&made, &mine).unwrap(), vec![0, 2]);
+        let plain = list(&dir, "plain.txt", None);
+        assert_eq!(read_draft_vocabulary_for(&plain, &mine).unwrap(), vec![0, 2]);
+
+        // Another model's is refused, with both fingerprints in the message.
+        let error = read_draft_vocabulary_for(&made, &other).unwrap_err();
+        assert!(error.contains("another tokenizer"), "{error}");
+        assert!(error.contains(&mine_print), "{error}");
+        assert!(error.contains(&ares_tokenizer::fingerprint(&other)), "{error}");
+        assert!(!error.contains("  "), "{error}");
+
+        // A line that cannot be checked is refused, not trusted.
+        let vague = list(&dir, "vague.txt", Some("gpt2/qwen35, 3 tokens"));
+        let error = read_draft_vocabulary_for(&vague, &mine).unwrap_err();
+        assert!(error.contains("no 'sha256:' fingerprint"), "{error}");
+        assert!(!error.contains("  "), "{error}");
+
+        // The reader that does not look at the header still reads all of them.
+        assert_eq!(read_draft_vocabulary(&made).unwrap(), vec![0, 2]);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other_dir);
+    }
+
+    /// The ready lists of `docs/user/draft-vocab/` name the tokenizer of the
+    /// Qwen3.5 file (the 0.8B shares it with the 27B and Flash-Next): they
+    /// read for it.
+    #[test]
+    fn the_ready_lists_read_for_the_tokenizer_they_were_made_for() {
+        let Some(path) = std::env::var_os("ARES_TEST_QWEN35_0_8B") else {
+            eprintln!("skipped: set ARES_TEST_QWEN35_0_8B");
+            return;
+        };
+        let model = ares_gguf::Gguf::open(&path).unwrap();
+        let lists = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/user/draft-vocab");
+        for name in ["qwen35-general.txt", "qwen35-en.txt", "qwen35-code.txt"] {
+            let tokens = read_draft_vocabulary_for(&lists.join(name), &model)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(tokens.len() > 1000, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_token_id_is_named() {
+        let (dir, _) = model("vocabulary-line", &["a"]);
+        let path = dir.join("bad.txt");
+        std::fs::write(&path, "0\n\nx1\n").unwrap();
+        assert_eq!(read_draft_vocabulary(&path).unwrap_err(), "line 3: 'x1' is not a token id");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

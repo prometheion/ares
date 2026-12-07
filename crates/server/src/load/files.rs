@@ -94,10 +94,11 @@ pub(crate) fn drafter_files(
     Ok(files)
 }
 
-/// The token ids of the draft vocabulary file `--draft-vocab` names
-/// ([`ares_model::files::read_draft_vocabulary`]); an empty list is refused.
-pub(crate) fn read_vocabulary(path: &Path) -> Result<Arc<[u32]>, LoadError> {
-    let tokens = ares_model::files::read_draft_vocabulary(path)
+/// The token ids of the draft vocabulary file `--draft-vocab` names for the
+/// model `model` ([`ares_model::files::read_draft_vocabulary_for`]: a list made
+/// for another tokenizer is refused); an empty list is refused.
+pub(crate) fn read_vocabulary(path: &Path, model: &Gguf) -> Result<Arc<[u32]>, LoadError> {
+    let tokens = ares_model::files::read_draft_vocabulary_for(path, model)
         .map_err(|e| refuse(format!("--draft-vocab {}: {e}", path.display())))?;
     if tokens.is_empty() {
         return Err(refuse(format!("--draft-vocab {}: the list is empty", path.display())));

@@ -531,9 +531,12 @@ writes it, and the Messages `document` block and the Responses `input_file` part
 over into it, as images are into `image_url`. The chat reader (`openai::request::content`)
 puts the file's text at its place in the message with a header of the file's name and a line
 that ends it, and a blank line between it and the text around it. A PDF (by its media
-type or its first bytes, never by the file's name), a document at a URL and one by a file id are
-refused. The PDF is the next piece of #40: the owner decided on a crate (`lopdf`, MIT, or another
-MIT/Apache-2.0 one) and no hand-written extractor, scanned PDFs without a text layer stay out.
+type or its first bytes, never by the file's name) is read by `lopdf` (MIT, the owner's choice
+of 2026-11-29 over a hand-written extractor): the text of each page as the file's text operators
+give it, pages apart by a blank line, in the request's thread as an image is decoded. A PDF
+with a password, one that does not parse, and one without a text layer (a scan: no character
+recognition) are refused, each by its name. A parser panic is caught and refused as an
+unreadable PDF. A document at a URL and one by a file id are refused.
 
 **Several models (router mode).** `ares --models-preset <file.ini>` serves the
 models of a preset file. A model is loaded when a request names it, stays
