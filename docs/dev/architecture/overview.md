@@ -369,7 +369,9 @@ requests ──► plan ──► upload step record ──► window ──► 
    a step with draft rows. The one setting is the *floor* of generation
    (`--generation-floor`, `RuntimeConfig::generation_floor`, 20 tokens per
    second by default): while prompts wait, every generating sequence keeps
-   that rate and the prompts get the rest of the time. The share measures what
+   that rate and the prompts get the rest of the time (a prompt of a worse
+   priority than a generating sequence gets a third of it at most, measured
+   in "Priorities of requests" of `experiments/server.md`). The share measures what
    rounds give a generating sequence (`r` tokens per millisecond of rounds, the
    mean over the sequences, each round weighing 0.95 of the one after it), and
    a step of prompt that takes `t` ms leaves `(f t - riding) / (r - f)` ms of

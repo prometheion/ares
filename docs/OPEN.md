@@ -711,10 +711,6 @@ Pieces of real work, days each, in the order of work where the owner placed them
       is built, opt-in (`--reasoning-loop-passages`), and `reasoning_control` is built (PR #62).
       Open: the real-model check of the opt-in look on a model that loops, and whether a share
       that suits models in agent work is worth naming a default for.
-- [ ] Left of priorities (S06, done 2026-11-22): a prompt of a worse priority still takes its
-      share of the time next to generation of a better one (the floor of generation, not the
-      priority, bounds it); a threshold of the gap before a running request gives way (SGLang's,
-      10 by default) is not there (any gap is enough).
 - [ ] Two prompts at once are read one after the other (shortest first, the order that gives the
       lower mean wait); the second then takes turns with the first's generation, at the floor.
       The agents' turn with a 5.8k tool result sent at once (main acb2587, two rounds, cold and
