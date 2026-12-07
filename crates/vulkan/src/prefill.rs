@@ -91,7 +91,8 @@ pub enum PrefillKernels {
     Cooperative,
     /// On tiles in shared memory, which every invocation multiplies with fused multiply-adds,
     /// in f32 or in pairs of f16 (`mm_tf_<type>` and `mm_th_<type>`,
-    /// `shaders/mm_tile_core.glsl`): [`PrefillPath::F16`] and [`PrefillPath::F16Flush`].
+    /// `shaders/mm_tile_core.glsl`): [`PrefillPath::F16`], and [`PrefillPath::F16Flush`] where
+    /// the device keeps f16 values below the normal range (`shaderDenormPreserveFloat16`).
     Tiles,
 }
 
@@ -107,7 +108,8 @@ pub struct PrefillFamily {
     /// On tiles: the probe product with f32 and with f16 accumulation in ms, which decided
     /// whether `Precision::Fast` takes [`PrefillPath::F16`] (the first within a third of the
     /// second) or [`PrefillPath::F16Flush`]. `None` on cooperative matrices (their rates are
-    /// measured apart) or where the probe failed (f32 accumulation then serves).
+    /// measured apart), where the tiles cannot sum in f16 (the device flushes small f16 values
+    /// to zero) or where the probe failed: f32 accumulation then serves.
     pub accumulation_ms: Option<[f32; 2]>,
 }
 
@@ -261,8 +263,13 @@ impl Prefill {
                 return Ok(kept.clone());
             }
             let image = image(&name)?;
+            // The tile kernels use no subgroup operation; their speed is in the registers a
+            // lane has (8 x 4 sums), which a compiler that picks a width per pipeline (Intel's)
+            // gives a narrower subgroup more of: on an Arrow Lake iGPU (Mesa's ANV) the probe
+            // took 210 ms at the engine's required 32 and 19 ms at the 8 its compiler picks,
+            // with no register spilled.
             let made_now = if name.starts_with("mm_t") {
-                Lazy::new(device, image)
+                Lazy::new_any(device, image)
             } else {
                 Lazy::new_32(device, image)
             };
@@ -301,11 +308,14 @@ impl Prefill {
                 accumulation_ms: None,
             },
         };
+        // The tiles sum in f16 only where small products are kept (`mm_tile_head.glsl`).
+        let tiles_in_f16 = device.physical().denorm_preserve_f16;
         // Whether f32 accumulation is about as fast as f16 accumulation: on cooperative
         // matrices by their rates (`coop_rate_*.comp`), on tiles by the probe product with each.
         let full_rate = match family.kernels {
             _ if !f16_product && !tiles => false,
             PrefillKernels::Cooperative => measure_full_rate(device).unwrap_or(false),
+            PrefillKernels::Tiles if !tiles_in_f16 => true,
             PrefillKernels::Tiles => {
                 let probe = [lazy("mm_tf_q4_K".into())?, lazy("mm_th_q4_K".into())?];
                 family.accumulation_ms = measure_probe(device, &probe, tables).ok();
@@ -317,15 +327,15 @@ impl Prefill {
                 PrefillKernels::Cooperative => ("mm_f", "mm_h"),
                 PrefillKernels::Tiles => ("mm_tf", "mm_th"),
             };
+            let with_flush = family.kernels == PrefillKernels::Cooperative || tiles_in_f16;
             GENERIC
                 .iter()
                 .map(|(ty, name, align)| {
-                    Ok((
-                        *ty,
-                        *align,
-                        lazy(format!("{exact}_{name}"))?,
-                        Some(lazy(format!("{flush}_{name}"))?),
-                    ))
+                    let flush = match with_flush {
+                        true => Some(lazy(format!("{flush}_{name}"))?),
+                        false => None,
+                    };
+                    Ok((*ty, *align, lazy(format!("{exact}_{name}"))?, flush))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {

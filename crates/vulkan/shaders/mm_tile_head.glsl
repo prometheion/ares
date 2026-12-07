@@ -23,6 +23,16 @@
 
 layout(local_size_x = 128) in;
 
+#if !ARES_ACC32
+// The products and sums in f16 keep values below f16's normal range (6.1e-5): the activations
+// are scaled below 1, so many products of a small weight are that small, and a driver that
+// flushes them to zero (Intel's does, by default) drops them, up to 5 % of a sum for the
+// ternary types. The host uses this kernel only where the device can keep them
+// (`shaderDenormPreserveFloat16`).
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+#endif
+
 layout(push_constant, std430) uniform Push {
     uint64_t w;
     uint64_t act;

@@ -216,7 +216,17 @@ GPU that CUDA 13 does not run on.
   of f16 sums serve, as `Kernels::tensor_cores_full_rate` decides it on
   cooperative matrices. They need f16 arithmetic (`shaderFloat16`, now
   switched on wherever a device has it) and 38912 bytes of shared memory,
-  and no subgroup operation, so they run at any width. A device with both
+  and no subgroup operation, so their pipelines require no width
+  (`Lanes::Any` in `src/module.rs`): the compiler picks the one that suits
+  their registers. On the Arrow Lake iGPU of the test machine (Mesa's ANV)
+  the probe took 210 ms at the engine's required 32, where the compiler
+  spilled the 8 x 4 sums, and 19 ms at the 8 it picks, with none spilled.
+  `mm_th` keeps f16 values below the normal range (the `DenormPreserve 16`
+  execution mode): the activations are scaled below 1, so many products of
+  a small weight are that small, and ANV flushes them to zero by default,
+  which put the ternary types' sums 1 to 5 % off. It is used only where the
+  device can keep them (`shaderDenormPreserveFloat16`); elsewhere the tiles
+  sum in f32 only. A device with both
   families takes the faster for the f16 paths by the same probe with f32
   sums, named with the other probes in the load log's line of products
   (`Kernels::prefill_family`); the int8 kernel and the device layouts stay

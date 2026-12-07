@@ -27,22 +27,18 @@ pub(crate) fn products_line(
     let units = if nvidia { "the tensor cores" } else { "the matrix units" };
     let rate = if let Some(tiles @ PrefillFamily { kernels: PrefillKernels::Tiles, .. }) = family {
         let units = if tiles.probe_ms.is_none() { "no matrix units: " } else { "" };
-        let probe = match tiles.accumulation_ms {
-            Some([f32_sums, f16_sums]) => format!(
-                " (a probe product: {f32_sums:.3} ms with f32 sums, {f16_sums:.3} ms with f16)"
+        match tiles.accumulation_ms {
+            Some([f32_sums, f16_sums]) if full_rate => format!(
+                "{units}the tile kernels in shared memory sum f16 products in f32, about as fast \
+                 as in f16 (a probe product: {f32_sums:.3} ms with f32 sums, {f16_sums:.3} ms \
+                 with f16)"
             ),
-            None => String::new(),
-        };
-        if full_rate {
-            format!(
-                "{units}the tile kernels in shared memory sum f16 products in f32 about as fast \
-                 as in f16{probe}"
-            )
-        } else {
-            format!(
-                "{units}the tile kernels in shared memory sum f16 products faster in f16 (flushed \
-                 to f32 every 64 values) than in f32{probe}"
-            )
+            Some([f32_sums, f16_sums]) => format!(
+                "{units}the tile kernels in shared memory sum f16 products in f16 (flushed to f32 \
+                 every 64 values), faster than in f32 (a probe product: {f32_sums:.3} ms with f32 \
+                 sums, {f16_sums:.3} ms with f16)"
+            ),
+            None => format!("{units}the tile kernels in shared memory sum f16 products in f32"),
         }
     } else if full_rate {
         format!("{units} add f16 products into f32 at full rate")
@@ -231,15 +227,14 @@ mod tests {
         };
         assert_eq!(
             products_line(false, false, Some(tiles), &[], &[]),
-            "no matrix units: the tile kernels in shared memory sum f16 products faster in f16 \
-             (flushed to f32 every 64 values) than in f32 (a probe product: 2.500 ms with f32 \
+            "no matrix units: the tile kernels in shared memory sum f16 products in f16 (flushed \
+             to f32 every 64 values), faster than in f32 (a probe product: 2.500 ms with f32 \
              sums, 1.250 ms with f16)"
         );
         let unmeasured = PrefillFamily { accumulation_ms: None, ..tiles };
         assert_eq!(
             products_line(true, false, Some(unmeasured), &[], &[]),
-            "no matrix units: the tile kernels in shared memory sum f16 products in f32 about as \
-             fast as in f16"
+            "no matrix units: the tile kernels in shared memory sum f16 products in f32"
         );
         let both = PrefillFamily {
             kernels: PrefillKernels::Cooperative,

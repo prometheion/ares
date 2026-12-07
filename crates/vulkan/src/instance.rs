@@ -35,8 +35,8 @@ pub(crate) const LARGEST_WORKGROUP: u32 = 256;
 static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A switch for tests: the devices this process describes report no cooperative matrices, so
-/// that the kernels take the paths of a device without them (the decode kernels in batches for
-/// many rows, the file's layout for every matrix) on a device that has them. It must be called
+/// that the kernels take the paths of a device without them (the prompt kernels on tiles in
+/// shared memory, the file's layout for every matrix) on a device that has them. It must be called
 /// before the first device is described or opened, and is refused after.
 pub fn without_cooperative_matrices() -> Result<()> {
     if INSTANCE.get().is_some() {
@@ -277,6 +277,11 @@ pub(crate) struct Physical {
     /// when the device is opened. The f16 prefill kernels and the layer kernels that write f16
     /// activations need it.
     pub(crate) shader_float16: bool,
+    /// Whether a shader can keep f16 values below the normal range (`shaderDenormPreserveFloat16`,
+    /// asked for by the `DenormPreserve` execution mode): the tile kernels that sum f16 products
+    /// in f16 need it, whose small products a driver that flushes them to zero (Intel's, by
+    /// default) would drop.
+    pub(crate) denorm_preserve_f16: bool,
     /// Bytes of shared memory a workgroup may use (`maxComputeSharedMemorySize`).
     pub(crate) max_shared_memory: u32,
     /// Invocations in the largest workgroup of one dimension the device runs
@@ -455,9 +460,13 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let mut dot = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
     let has_host_memory = has_extension(ash::ext::external_memory_host::NAME);
     let mut host_properties = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut v12_properties = vk::PhysicalDeviceVulkan12Properties::default();
     {
         let mut props2 =
             vk::PhysicalDeviceProperties2::default().push_next(&mut id).push_next(&mut subgroup);
+        if props.api_version >= REQUIRED_API {
+            props2 = props2.push_next(&mut v12_properties);
+        }
         if has_host_memory {
             props2 = props2.push_next(&mut host_properties);
         }
@@ -742,6 +751,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         sampler_unsupported,
         shader_float64,
         shader_float16,
+        denorm_preserve_f16: v12_properties.shader_denorm_preserve_float16 == vk::TRUE,
         max_shared_memory: props.limits.max_compute_shared_memory_size,
         max_workgroup_size,
         quantized_unsupported,
