@@ -623,6 +623,14 @@ impl PinnedRam {
             .map_err(RuntimeError::Pinned)
     }
 
+    /// Books `bytes` of page-locked memory that a measurement at load holds for a moment
+    /// (the probe of experts read in RAM, #219), or says why the limit has no room for them.
+    /// The bytes go back when the booking is dropped, after the memory is free.
+    pub fn book_for_a_moment(&self, bytes: u64, what: &str) -> Result<MomentBooking, String> {
+        self.book(User::Required, bytes, what)?;
+        Ok(MomentBooking(Booking { ram: self.clone(), user: Booked::Required, bytes }))
+    }
+
     /// Books `bytes` for the prompt cache, or says why the limit has no
     /// room for them.
     fn book_cache(&self, bytes: u64, what: &str) -> Result<(), String> {
@@ -1102,6 +1110,7 @@ impl Drop for Discard {
 /// Who a [`Booking`] is for.
 #[derive(Clone, Copy, Debug)]
 enum Booked {
+    Required,
     Context,
     Experts,
     Checkpoints,
@@ -1119,11 +1128,21 @@ struct Booking {
 impl Drop for Booking {
     fn drop(&mut self) {
         match self.user {
+            Booked::Required => self.ram.books().shrink(User::Required, self.bytes),
             Booked::Context => self.ram.release_context(self.bytes),
             Booked::Experts => self.ram.release_experts(self.bytes),
             Booked::Checkpoints => self.ram.release_checkpoints(self.bytes),
             Booked::Pages => self.ram.release_cache_pages(self.bytes),
         }
+    }
+}
+
+/// Bytes [`PinnedRam::book_for_a_moment`] booked; they go back when this is dropped.
+pub struct MomentBooking(Booking);
+
+impl std::fmt::Debug for MomentBooking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MomentBooking({} bytes)", self.0.bytes)
     }
 }
 
@@ -1138,8 +1157,16 @@ impl Locker for ExpertPieces {
         self.ram.book_experts(len as u64).map_err(StoreError::NoRoom)?;
         // Given back as it is dropped when the registration fails.
         let booking = Booking { ram: self.ram.clone(), user: Booked::Experts, bytes: len as u64 };
+        // Mapped for the devices: those that read the misses where they lie in RAM read
+        // the tier at its host addresses (`expert_store/far.rs`, #219).
         // SAFETY: the caller's contract is that of the registration.
-        let registration = unsafe { HostRegistration::new(&self.device, ptr, len, false)? };
+        let (registration, at) = unsafe { HostRegistration::mapped(&self.device, ptr, len)? };
+        if at.as_raw() != ptr as u64 {
+            return Err(StoreError::Plan(format!(
+                "the device maps the tier of experts at {:#x}, not at its host address {ptr:p}",
+                at.as_raw()
+            )));
+        }
         Ok(Box::new(ExpertPiece(Some((registration, booking)))))
     }
 }
@@ -1468,6 +1495,19 @@ mod tests {
         ram.release_checkpoints(40 * MIB);
         ram.book_experts(90 * MIB).unwrap();
         assert!(ram.book_checkpoints(20 * MIB).is_err());
+    }
+
+    #[test]
+    fn a_measurement_books_its_memory_for_a_moment_under_the_limit() {
+        let ram = PinnedRam::new(100 * MIB);
+        ram.require(10 * MIB).unwrap();
+        let moment = ram.book_for_a_moment(64 * MIB, "the probe").unwrap();
+        assert_eq!(ram.used(), 74 * MIB);
+        // The limit holds for it as for everything page-locked (review of #219).
+        let refused = ram.book_for_a_moment(64 * MIB, "the probe").unwrap_err();
+        assert!(refused.contains("the probe"), "{refused}");
+        drop(moment);
+        assert_eq!(ram.used(), 10 * MIB);
     }
 
     #[test]

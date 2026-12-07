@@ -96,7 +96,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
             out.push((format!("router and top-10 of 512, {rows} rows"), time(&stream, route)?));
             route()?;
             let compute = || {
-                experts.experts(&stream, &shape, pool.ptr(), table.ptr(), record.ptr(), act.ptr(), hidden.ptr(), y.ptr(), None, rows, None)
+                experts.experts(&stream, &shape, pool.ptr(), table.ptr(), None, record.ptr(), act.ptr(), hidden.ptr(), y.ptr(), None, rows, None)
             };
             out.push((format!("experts IQ2_XXS / Q2_0 2560 x 640, {rows} rows"), time(&stream, compute)?));
         }

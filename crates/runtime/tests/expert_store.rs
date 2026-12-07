@@ -69,7 +69,7 @@ fn the_vram_tier_gives_no_piece_while_a_step_only_drafts() {
 #[test]
 fn a_missing_pick_comes_from_the_file_into_a_slot() {
     let mut rig = rig(4, 4, |_| {});
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     assert_eq!(rig.store.routed(0, &[3, 5]).unwrap(), 2);
     assert_eq!(rig.store.waiting(), 2);
     assert!(!rig.store.in_vram(0, 3));
@@ -89,7 +89,7 @@ fn a_missing_pick_comes_from_the_file_into_a_slot() {
     assert_eq!(stats.wait_last_ms[2], stats.wait_ms);
 
     // The next step finds them.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     assert_eq!(rig.store.routed(0, &[5, 3]).unwrap(), 0);
     rig.store.end_step().unwrap();
     let stats = rig.store.take_stats();
@@ -170,7 +170,7 @@ fn a_drafters_layer_is_in_the_tiers_and_reads_what_its_links_pick_and_keeps_its_
 #[test]
 fn an_entry_appears_only_after_the_bytes() {
     let mut rig = rig(4, 4, |_| {});
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.routed(1, &[9, 2]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while rig.store.waiting() > 0 {
@@ -288,7 +288,7 @@ impl Rig {
         picked: usize,
     ) {
         for _ in 0..steps {
-            self.store.begin_step();
+            self.store.begin_step().unwrap();
             for before in 0..layer {
                 self.store.routed(before, &[1]).unwrap();
             }
@@ -327,7 +327,7 @@ fn reads_ahead_start_where_predictions_have_been_picked_more_often_than_not() {
     assert_eq!(stats.ahead_read_bytes, stats.guess_read_bytes);
 
     // A read ahead goes into RAM and its record finds it there.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.routed(0, &[1]).unwrap();
     let named = cold(&rig, 1, 1);
     // What a tier holds is named and not read; a layer whose record has arrived is not
@@ -411,7 +411,7 @@ fn a_read_ahead_that_its_record_does_not_need_is_dropped() {
     let mut rig = rig(4, 8, recent_first);
     rig.predict_steps(2, 17, 1, 1);
     rig.store.take_stats();
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.routed(0, &[1]).unwrap();
     rig.settle();
     let named = cold(&rig, 1, 1);
@@ -444,7 +444,7 @@ fn a_fill_gets_the_expert_whose_read_ahead_was_cancelled_on_its_way() {
         let reader = Config { prefetch_depth: 1, prefetch_chunk: 64, ..Config::default() };
         let mut rig = rig_reading(4, 8, None, reader, recent_first);
         rig.predict_steps(2, 17, 1, 1);
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         rig.store.routed(0, &[1]).unwrap();
         rig.settle();
         let named = cold(&rig, 1, 2);
@@ -475,7 +475,7 @@ fn reads_ahead_keep_to_what_the_drive_takes_of_prefetches() {
     let mut rig = rig_reading(4, 8, None, reader, recent_first);
     rig.predict_steps(2, 17, 3, 3);
     rig.store.take_stats();
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.routed(0, &[1]).unwrap();
     rig.settle();
     let named = cold(&rig, 1, 3);
@@ -766,7 +766,7 @@ mod hybrid {
         let act = rig.act.clone();
         // Steps that use twelve experts of every layer, two at a time: the tiers learn them.
         for step in 0..30u32 {
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             for layer in 0..LAYERS {
                 let a = (step * 2) % 12;
                 let groups = [group(a, 0.5), group(a + 1, 0.5)];
@@ -805,7 +805,7 @@ mod hybrid {
             // Steps that use eight experts of every layer, two at a time: they are the
             // members.
             for step in 0..8u32 {
-                rig.store.begin_step();
+                rig.store.begin_step().unwrap();
                 for layer in 0..LAYERS {
                     let a = (step * 2) % 8;
                     let groups = [group(a, 0.5), group(a + 1, 0.5)];
@@ -831,7 +831,7 @@ mod hybrid {
                 (0..4 * 256).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
             let act4 = quantize_activations(&x, 256);
             let token = 100;
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             for layer in 0..LAYERS {
                 let mut experts: Vec<u32> =
                     (0..EXPERTS).filter(|e| rig.store.in_vram(layer, *e)).collect();
@@ -883,7 +883,7 @@ mod hybrid {
         fast_link(&mut rig);
         let act = rig.act.clone();
         let groups = [group(3, 0.25), group(5, 0.75)];
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         // Both experts are only in the file: claimed at once, computed
         // when their bytes are in RAM.
         assert_eq!(rig.store.routed_rows(0, 7, 1, &groups, &act).unwrap(), 2);
@@ -912,7 +912,7 @@ mod hybrid {
             assert_eq!(slot[..64], matrix(0, 0, expert)[..64]);
         }
         // The next step finds them in their slots.
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 8, 1, &groups, &act).unwrap(), 0);
         rig.store.end_step().unwrap();
     }
@@ -922,14 +922,14 @@ mod hybrid {
         let mut rig = rig(4, 4, Serve::Cpu);
         let act = rig.act.clone();
         let groups = [group(9, 1.0)];
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         rig.store.routed_rows(1, 1, 1, &groups, &act).unwrap();
         let first = rig.delivered(1, 1);
         // The step ends and the promotion starts, but the device has not
         // run the copy when the next step is already at the layer.
         rig.store.end_step().unwrap();
         assert_eq!(rig.store.stats().promotions, 1);
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(
             rig.store.routed_rows(1, 2, 1, &groups, &act).unwrap(),
             1,
@@ -955,7 +955,7 @@ mod hybrid {
     /// then enqueued on the device, which has not run it.
     fn step_that_promotes(rig: &mut Rig, layer: usize, token: u32, expert: u32) {
         let act = rig.act.clone();
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(layer, token, 1, &[group(expert, 1.0)], &act).unwrap(), 1);
         rig.delivered(layer, token);
         let before = rig.store.stats().promotions;
@@ -1002,7 +1002,7 @@ mod hybrid {
             rig.store.drafting(true);
             rig.store.drafting(false);
             rig.store.drafter_picked(0, &counts);
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             rig.store.end_step().unwrap();
             rig.until("the uploads", |store| store.device(0).waiting() == 0 && store.is_settled());
         }
@@ -1022,7 +1022,7 @@ mod hybrid {
         let mut rig = rig(4, 4, Serve::Cpu);
         let act = rig.act.clone();
         step_that_promotes(&mut rig, 1, 1, 9);
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         rig.until("the entry", |store| store.device(0).entry(1, 9) >= 0);
         let hits = rig.store.stats().hits;
         assert_eq!(rig.store.routed_rows(1, 2, 1, &[group(9, 1.0)], &act).unwrap(), 0);
@@ -1043,7 +1043,7 @@ mod hybrid {
         let mut rig = rig(4, 4, Serve::Cpu);
         let act = rig.act.clone();
         step_that_promotes(&mut rig, 0, 1, 9);
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 2, 1, &[group(9, 1.0)], &act).unwrap(), 1);
         rig.delivered(0, 2);
         rig.until("idle device", |store| store.device(0).waiting() == 0);
@@ -1066,7 +1066,7 @@ mod hybrid {
         rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
         assert!(rig.store.device(0).entry(0, 3) >= 0);
         let groups = [group(3, 0.25), group(5, 0.75)];
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 2, 1, &groups, &act).unwrap(), 1);
         let sums = rig.delivered(0, 2);
         assert_eq!(rig.store.device(0).share(0).claimed, Some((2, vec![1])));
@@ -1097,7 +1097,7 @@ mod hybrid {
             RouteGroup { expert, slot: None, rows, weight }
         };
         let groups = [pick(3, 0b01), pick(5, 0b10), pick(7, 0b11)];
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 1, 2, &groups, &act).unwrap(), 3);
         let sums = rig.delivered(0, 1);
         assert_eq!(rig.store.device(0).share(0).claimed, Some((1, vec![0, 1])));
@@ -1119,7 +1119,7 @@ mod hybrid {
         let mut rig = rig(2, 8, Serve::Measured);
         let act = rig.act.clone();
         // A first step puts expert 3 into a slot.
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 1, 1, &[group(3, 1.0)], &act).unwrap(), 1);
         rig.until("the upload", |store| store.device(0).entry(0, 3) >= 0);
         rig.store.end_step().unwrap();
@@ -1134,7 +1134,7 @@ mod hybrid {
         // rig's polls) gave all three to the CPU (1 run of 15 host checks, 2026-12-06).
         fast_link(&mut rig);
         let cpu_before = rig.store.stats().cpu_experts;
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 2, 1, &groups, &act).unwrap(), 3);
         let sums = rig.delivered(0, 2);
         let (_, claimed) = rig.store.device(0).share(0).claimed.clone().expect("a claim");
@@ -1229,7 +1229,7 @@ mod hybrid {
         // to let the device and the reads run empty afterwards.
         let step = |rig: &mut Rig, token: u32, experts: [u32; 2]| {
             let groups = [group(experts[0], 0.5), group(experts[1], 0.5)];
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             rig.store.routed_rows(0, token, 1, &groups, &act).unwrap();
             rig.delivered(0, token);
             rig.store.end_step().unwrap();
@@ -1256,7 +1256,7 @@ mod hybrid {
         // The other is still served: read again and computed on the CPU.
         let left = if promoted[0] == 5 { 6 } else { 5 };
         let groups = [group(left, 1.0)];
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         assert_eq!(rig.store.routed_rows(0, 6, 1, &groups, &act).unwrap(), 1);
         assert_close(&rig.delivered(0, 6), &reference(0, &act, &groups));
         rig.store.end_step().unwrap();
@@ -1281,7 +1281,7 @@ mod hybrid {
         }
         let step = |rig: &mut Rig, token: u32, experts: &[u32]| {
             let groups: Vec<RouteGroup> = experts.iter().map(|e| group(*e, 0.5)).collect();
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             rig.store.routed_rows(0, token, 1, &groups, &act).unwrap();
             rig.until("served", |store| {
                 let device = store.device(0);
@@ -1328,7 +1328,7 @@ mod hybrid {
         for (step, expert) in [2u32, 6, 11, 2, 13].into_iter().enumerate() {
             let token = 10 + step as u32;
             let groups = [group(expert, 1.0)];
-            rig.store.begin_step();
+            rig.store.begin_step().unwrap();
             let missing = rig.store.routed_rows(0, token, 1, &groups, &act).unwrap();
             // The layer goes on when the expert has a slot or the sums came.
             rig.until("served", |store| {
@@ -1624,7 +1624,7 @@ mod device {
             let token = step as u32 + 1;
             let n_record = SHAPE.record_bytes(rows) as usize;
             let n_act = act_bytes(N, rows as usize);
-            store.begin_step();
+            store.begin_step().unwrap();
             store.device_mut(0).fence(&stream).unwrap();
             for layer in 0..LAYERS {
                 let slots = store.device(0);
@@ -1678,6 +1678,7 @@ mod device {
                             &SHAPE,
                             pool,
                             slots.table(layer),
+                            slots.far(layer),
                             record[layer].ptr(),
                             act[layer].ptr(),
                             hidden.ptr(),
@@ -1747,6 +1748,7 @@ mod device {
                             &SHAPE,
                             all_pool.ptr(),
                             all_table.ptr().offset(4 * layer as u64 * u64::from(EXPERTS)),
+                            None,
                             record[layer].ptr(),
                             act[layer].ptr(),
                             hidden.ptr(),
@@ -1901,7 +1903,7 @@ fn a_wanted_expert_passes_through_transit_and_the_tiers_stay() {
     rig.step(&[&[1, 2]]);
     rig.store.take_stats();
 
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     // Three experts for two transit slots: the third waits for a slot.
     rig.store.transit_want(0, &[7, 9, 11]).unwrap();
     assert_eq!(rig.store.transit_pending(0), 3);
@@ -1941,7 +1943,7 @@ fn an_expert_in_ram_goes_into_transit_from_its_ram_slot_and_stays_there() {
     let mut counts = [0u32; EXPERTS as usize];
     counts[7] = 5;
     for from_ram in [false, true] {
-        rig.store.begin_step();
+        rig.store.begin_step().unwrap();
         rig.store.transit_want(0, &[7]).unwrap();
         rig.settle();
         assert_eq!(rig.take_transit(0), [7]);
@@ -1962,7 +1964,7 @@ fn an_expert_in_ram_goes_into_transit_from_its_ram_slot_and_stays_there() {
 #[test]
 fn a_guess_is_read_ahead_and_the_want_that_names_it_takes_it() {
     let mut rig = transit_rig(2, 4);
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     // Guesses take at most half of staging: two of the three are read.
     rig.store.transit_guess(1, &[3, 4, 5], None).unwrap();
     rig.settle();
@@ -1988,7 +1990,7 @@ fn a_guess_is_read_ahead_and_the_want_that_names_it_takes_it() {
     }
 
     // Everything is free again: a full round of wants goes through.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(2, &[1, 2]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(2), [1, 2]);
@@ -2023,7 +2025,7 @@ fn a_guess_the_ram_tier_holds_goes_up_into_a_free_transit_slot_before_its_record
     let mut rig = full_rig(100);
     let mut counts = [0u32; EXPERTS as usize];
     counts[7] = 5;
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7]);
@@ -2036,7 +2038,7 @@ fn a_guess_the_ram_tier_holds_goes_up_into_a_free_transit_slot_before_its_record
 
     // Guessed for the layer, it goes up into a transit slot while nothing named waits for
     // one, and nothing hands it over before a record names it; then it is there at once.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_guess(0, &[7], None).unwrap();
     rig.settle();
     assert_eq!(rig.store.stats().transit_guess_uploads, 1);
@@ -2052,7 +2054,7 @@ fn a_guess_the_ram_tier_holds_goes_up_into_a_free_transit_slot_before_its_record
     assert!(rig.store.in_ram(0, 7), "the RAM copy stays");
 
     // A guess no record names gives its slot back when its layer is done with.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_guess(0, &[7], None).unwrap();
     rig.settle();
     rig.store.transit_forget(0).unwrap();
@@ -2071,7 +2073,7 @@ fn a_guess_the_ram_tier_holds_goes_up_into_a_free_transit_slot_before_its_record
 fn an_expert_the_heat_ranks_high_stays_in_ram_after_its_transit() {
     // Every member of the VRAM tier is far hotter than what comes through.
     let mut rig = full_rig(100);
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7, 9]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7, 9]);
@@ -2088,7 +2090,7 @@ fn an_expert_the_heat_ranks_high_stays_in_ram_after_its_transit() {
     assert_eq!((stats.transit_admitted, stats.transit_adopted, stats.evictions), (1, 0, 0));
 
     // From RAM it goes up without a read, and it is the file's bytes.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7]);
@@ -2168,7 +2170,7 @@ fn transit_is_sized_by_the_layers_that_can_miss() {
     let (_, stride, slots) = rig.store.transit_pool(1).unwrap();
     assert_eq!((stride, slots), (SLOT_BYTES, 2));
     rig.fill(0, &(0..EXPERTS).collect::<Vec<_>>());
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(1, &[7, 9]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(1), [7, 9]);
@@ -2177,11 +2179,11 @@ fn transit_is_sized_by_the_layers_that_can_miss() {
 #[test]
 fn an_expert_let_go_on_its_way_is_brought_when_it_is_named_again() {
     let mut rig = transit_rig(2, 2);
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7]).unwrap();
     // The step ends early (it failed) while the read is on its way, and the
     // next step names the expert again.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     assert_eq!(rig.store.transit_pending(0), 1, "let go, and still there until its read is back");
     rig.store.transit_want(0, &[7]).unwrap();
     rig.settle();
@@ -2191,7 +2193,7 @@ fn an_expert_let_go_on_its_way_is_brought_when_it_is_named_again() {
     rig.settle();
 
     // Nothing was lost on the way: both slots of each kind are free.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(1, &[3, 4]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(1), [3, 4]);
@@ -2202,7 +2204,7 @@ fn an_expert_let_go_on_its_way_is_brought_when_it_is_named_again() {
 #[test]
 fn what_waits_for_a_slot_is_not_on_its_way() {
     let mut rig = transit_rig(2, 2);
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7, 9, 11]).unwrap();
     // Two reads are on their way; the third has no staging slot to be read to.
     assert_eq!((rig.store.transit_pending(0), rig.store.transit_moving(0)), (3, 2));
@@ -2223,7 +2225,7 @@ fn what_waits_for_a_slot_is_not_on_its_way() {
 fn an_expert_hotter_than_the_coldest_member_takes_its_slot_from_transit() {
     // Expert 4 holds a slot with the heat of two rows (and one pick).
     let mut rig = full_rig(2);
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7, 9]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7, 9]);
@@ -2256,7 +2258,7 @@ fn an_expert_hotter_than_the_coldest_member_takes_its_slot_from_transit() {
     assert_eq!((stats.transit_uploads, stats.transit_reads), (2, 2));
 
     // The next step finds it in its slot, and transit is free again.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     assert_eq!(rig.store.routed(0, &[7]).unwrap(), 0);
     rig.store.transit_want(1, &[5, 6]).unwrap();
     rig.settle();
@@ -2271,7 +2273,7 @@ fn an_expert_with_heat_takes_a_free_slot_from_transit() {
     let mut rig = transit_rig(2, 2);
     rig.step(&[&[1, 2]]);
     rig.store.take_stats();
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7, 9]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7, 9]);
@@ -2297,7 +2299,7 @@ fn a_swap_that_copies_nothing_down_needs_no_margin() {
     // bytes: to let it go costs nothing.
     let mut rig = full_rig(0);
     assert!(rig.store.in_ram(0, 4));
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.transit_want(0, &[7, 9]).unwrap();
     rig.settle();
     assert_eq!(rig.take_transit(0), [7, 9]);
@@ -2423,7 +2425,7 @@ fn nothing_is_given_up_while_a_step_runs_and_the_end_of_the_step_gives_it() {
         rig.step(&[&pair[..], &pair[..], &pair[..]]);
     }
     let whole = rig.store.ram_bytes().0;
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.routed(0, &[4, 5]).unwrap();
     rig.settle();
     rig.store.set_ram_target(whole / 2);
@@ -2587,7 +2589,7 @@ fn mixed_step(store: &mut ExpertStore<HostSlots>, picks: &[u32]) -> Result<(), S
             std::thread::sleep(Duration::from_micros(200));
         }
     };
-    store.begin_step();
+    store.begin_step().unwrap();
     for layer in 0..5 {
         store.routed(layer, picks).unwrap();
         settle(store);

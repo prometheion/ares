@@ -280,6 +280,7 @@ impl ExpertKernels {
                             shape,
                             pool.ptr(),
                             table_buffer.ptr(),
+                            None,
                             record,
                             act.ptr(),
                             hidden.ptr(),
@@ -329,6 +330,252 @@ impl ExpertKernels {
         }
         Ok((gate_up_us, down_us))
     }
+}
+
+/// What an expert costs a decode step on a device when the kernels read it where it lies in
+/// page-locked RAM, against an upload of it into a slot ([`ExpertKernels::price_in_ram`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InRamPrice {
+    /// Seconds a layer's experts of one row take more with one of them read in RAM than with
+    /// all of them in slots.
+    pub in_place: f64,
+    /// Seconds one expert takes to upload from page-locked RAM into a slot.
+    pub upload: f64,
+    /// Seconds a layer's experts of one row take more with one of them uploaded once the host
+    /// has seen its router's point of the step (an event it polls), as the store serves a miss
+    /// over the link: the upload and the host's reaction to the step.
+    pub served: f64,
+    /// The bytes of an expert.
+    pub expert_bytes: u64,
+}
+
+/// The experts [`ExpertKernels::price_in_ram`] reads in RAM: enough of them that no launch
+/// finds the one before in the L2 cache.
+fn in_ram_experts(shape: &ExpertShape, stride: u64) -> u32 {
+    let in_ram = ((64u64 << 20) / stride.max(1)).clamp(8, 64) as u32;
+    in_ram.min(shape.n_experts.saturating_sub(shape.top_k)).max(1)
+}
+
+impl ExpertKernels {
+    /// The page-locked bytes [`ExpertKernels::price_in_ram`] takes for a moment for experts of
+    /// `shape`, up to 64 MiB: for the caller to book under its limit of page-locked memory.
+    pub fn price_in_ram_bytes(shape: &ExpertShape) -> u64 {
+        shape.slot_bytes().map_or(0, |stride| u64::from(in_ram_experts(shape, stride)) * stride)
+    }
+
+    /// Measures [`InRamPrice`] on this device for experts of `shape` (#219): the layer's
+    /// experts of one row, all in slots and with one of them read where it lies in page-locked
+    /// RAM mapped for the device, a different one each launch (from 32 to 64 MiB of them, beyond
+    /// the L2 cache), in turn; and uploads of the same experts. The fastest of three rounds
+    /// counts: other work on the machine makes a round slower, never faster. And the layer with
+    /// that expert served as the store serves a miss over the link: the kernels wait for its
+    /// slot, and the host, which polls an event the step records in front of them, uploads it
+    /// and writes its entry. What it takes, for a moment: `top_k + 1` slots and a few KiB of
+    /// VRAM, [`ExpertKernels::price_in_ram_bytes`] of page-locked RAM. Nothing stays.
+    pub fn price_in_ram(&self, shape: &ExpertShape) -> Result<InRamPrice> {
+        const ROUNDS: usize = 3;
+        const BURST: u32 = 16;
+        shape.check()?;
+        let device = &self.device;
+        let k = shape.top_k;
+        let stride =
+            shape.slot_bytes().ok_or_else(|| invalid("expert shape", "sizes overflow".into()))?;
+        if shape.n_experts < k + 1 {
+            return Err(invalid("expert shape", "too few experts to price one in RAM".into()));
+        }
+        let in_ram = in_ram_experts(shape, stride);
+        let stream = Stream::new(device, 0)?;
+        // Slot k takes the expert uploaded for the step.
+        let pool = DeviceBuffer::new(device, u64::from(k + 1) * stride)?;
+        let (mut host, at) =
+            crate::memory::PinnedBuffer::mapped(device, (u64::from(in_ram) * stride) as usize)?;
+        // Weights that decode to ordinary values in every type: the same byte everywhere.
+        // SAFETY: the whole of each buffer.
+        unsafe {
+            std::ptr::write_bytes(host.as_mut_ptr(), 0x11, (u64::from(in_ram) * stride) as usize);
+            stream.fill(pool.ptr(), 0x11, (u64::from(k) * stride) as usize)?;
+        }
+        let n_experts = shape.n_experts;
+        let table: Vec<u8> =
+            (0..n_experts).flat_map(|e| if e < k { e as i32 } else { -1 }.to_le_bytes()).collect();
+        let slot_table = DeviceBuffer::new(device, table.len() as u64)?;
+        slot_table.write(0, &table)?;
+        let mut far = vec![0u8; (u64::from(n_experts) * super::FarExpert::BYTES) as usize];
+        let (up, down) = (shape.up_offset().unwrap_or(0), shape.down_offset().unwrap_or(0));
+        for i in 0..in_ram {
+            let base = at.offset(u64::from(i) * stride).0;
+            let record = super::FarExpert { gate: base, up: base + up, down: base + down };
+            let e = (k + i) as usize;
+            far[e * 32..e * 32 + 32].copy_from_slice(&record.to_bytes());
+        }
+        let far_table = DeviceBuffer::new(device, far.len() as u64)?;
+        far_table.write(0, &far)?;
+        // Record 0: the row's experts all in slots; record 1 + i: the last of them is expert
+        // k + i, in RAM.
+        let record_bytes = shape.record_bytes(1);
+        let records = DeviceBuffer::new(device, record_bytes * u64::from(1 + in_ram))?;
+        for r in 0..=in_ram {
+            let mut experts: Vec<u32> = (0..k).collect();
+            if r > 0 {
+                experts[k as usize - 1] = k + r - 1;
+            }
+            let mut record = one_row_record(&experts);
+            record.resize(record_bytes as usize, 0);
+            records.write(u64::from(r) * record_bytes, &record)?;
+        }
+        let act =
+            DeviceBuffer::new(device, crate::Kernels::quantized_activation_bytes(shape.n_embd, 1))?;
+        let hidden = DeviceBuffer::new(device, shape.hidden_bytes(1))?;
+        let out = DeviceBuffer::new(device, u64::from(shape.n_embd) * 4)?;
+        // SAFETY: the whole of each buffer.
+        unsafe {
+            stream.fill(act.ptr(), 0, act.len() as usize)?;
+            stream.fill(out.ptr(), 0, out.len() as usize)?;
+        }
+        let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+        let mut next = 0u32;
+        let mut time = |in_ram_launch: bool| -> Result<f64> {
+            start.record(&stream)?;
+            for _ in 0..BURST {
+                let r = if in_ram_launch {
+                    next = next % in_ram + 1;
+                    next
+                } else {
+                    0
+                };
+                // SAFETY: the buffers are sized for this shape and one row; every expert a
+                // record names is in its slot or published in RAM.
+                unsafe {
+                    self.experts(
+                        &stream,
+                        shape,
+                        pool.ptr(),
+                        slot_table.ptr(),
+                        Some(far_table.ptr()),
+                        records.ptr().offset(u64::from(r) * record_bytes),
+                        act.ptr(),
+                        hidden.ptr(),
+                        out.ptr(),
+                        None,
+                        1,
+                        Some(k),
+                    )?
+                };
+            }
+            end.record(&stream)?;
+            end.synchronize()?;
+            Ok(f64::from(end.elapsed_ms_since(&start)?) / 1e3 / f64::from(BURST))
+        };
+        let (mut slots, mut read) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..ROUNDS {
+            slots = slots.min(time(false)?);
+            read = read.min(time(true)?);
+        }
+        let mut upload = f64::INFINITY;
+        for _ in 0..ROUNDS {
+            start.record(&stream)?;
+            for i in 0..BURST {
+                let from = (u64::from(i % in_ram) * stride) as usize;
+                // SAFETY: inside both buffers; the copies have run when `end` has.
+                unsafe {
+                    stream.copy_from_host(pool.ptr(), host.as_ptr().add(from), stride as usize)?
+                };
+            }
+            end.record(&stream)?;
+            end.synchronize()?;
+            upload = upload.min(f64::from(end.elapsed_ms_since(&start)?) / 1e3 / f64::from(BURST));
+        }
+        // Served over the link: record 1 names expert k without a record in RAM and without an
+        // entry; the host uploads it into slot k once it sees the step's event, as the store
+        // does once a route record arrives.
+        far_table.write(u64::from(k) * super::FarExpert::BYTES, &[0u8; 32])?;
+        let side = Stream::new(device, 0)?;
+        let routed = Event::new(device)?;
+        let mut entry = crate::memory::PinnedBuffer::new(device, 8)?;
+        // SAFETY: the pinned word is written before any copy reads it, and lives until the
+        // copies have run.
+        unsafe {
+            std::ptr::copy_nonoverlapping((k as i32).to_le_bytes().as_ptr(), entry.as_mut_ptr(), 4)
+        };
+        let mut served = f64::INFINITY;
+        for _ in 0..ROUNDS {
+            let mut total = 0.0;
+            for i in 0..BURST {
+                slot_table.write(4 * u64::from(k), &(-1i32).to_le_bytes())?;
+                start.record(&stream)?;
+                routed.record(&stream)?;
+                // SAFETY: as for the launches above; the expert gets its slot below.
+                unsafe {
+                    self.experts(
+                        &stream,
+                        shape,
+                        pool.ptr(),
+                        slot_table.ptr(),
+                        Some(far_table.ptr()),
+                        records.ptr().offset(record_bytes),
+                        act.ptr(),
+                        hidden.ptr(),
+                        out.ptr(),
+                        None,
+                        1,
+                        Some(k),
+                    )?
+                };
+                end.record(&stream)?;
+                while !routed.is_done()? {
+                    std::hint::spin_loop();
+                }
+                let from = (u64::from(i % in_ram) * stride) as usize;
+                // SAFETY: inside the pool's spare slot and the pinned buffers, which outlive
+                // the copies (`end` and `side` are waited for below).
+                unsafe {
+                    side.copy_from_host(
+                        pool.ptr().offset(u64::from(k) * stride),
+                        host.as_ptr().add(from),
+                        stride as usize,
+                    )?;
+                    side.copy_from_host(
+                        slot_table.ptr().offset(4 * u64::from(k)),
+                        entry.as_ptr(),
+                        4,
+                    )?;
+                }
+                end.synchronize()?;
+                side.synchronize()?;
+                total += f64::from(end.elapsed_ms_since(&start)?) / 1e3;
+            }
+            served = served.min(total / f64::from(BURST));
+        }
+        Ok(InRamPrice {
+            in_place: (read - slots).max(0.0),
+            upload,
+            served: (served - slots).max(0.0),
+            expert_bytes: stride,
+        })
+    }
+}
+
+/// A route record of one row that picks `experts`, each with weight 0.1, in the order the
+/// router writes groups (ascending).
+fn one_row_record(experts: &[u32]) -> Vec<u8> {
+    let mut sorted = experts.to_vec();
+    sorted.sort_unstable();
+    let k = sorted.len();
+    let mut record = vec![0u8; HEADER_BYTES + k * 8];
+    for (at, word) in [1u32, k as u32, 0, k as u32].iter().enumerate() {
+        record[4 * at..4 * at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (first_pair, expert) in sorted.iter().enumerate() {
+        record.extend_from_slice(&expert.to_le_bytes());
+        record.extend_from_slice(&(-1i32).to_le_bytes());
+        record.extend_from_slice(&1u32.to_le_bytes());
+        record.extend_from_slice(&(first_pair as u32).to_le_bytes());
+        for b in 0..crate::kernels::MAX_BATCH {
+            let weight = if b == 0 { 0.1f32 } else { 0.0 };
+            record.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+    record
 }
 
 /// The experts of the slots each row of a probe step picks after the first: a row shares a

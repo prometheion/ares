@@ -301,6 +301,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
             std::thread::yield_now();
         }
+        // The experts that stay are moved out of the pieces that go: no record may name them
+        // where they lie now (`far.rs`).
+        self.far_withdraw_all()?;
         let mut given = 0;
         let mut kept = HashSet::new();
         let before = self.region.locked_bytes() as u64;

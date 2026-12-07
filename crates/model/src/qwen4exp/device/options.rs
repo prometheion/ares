@@ -48,6 +48,18 @@ pub enum WorkerLag {
     Stuck(usize),
 }
 
+/// Whether a device's decode kernels read the experts of the RAM tier where they lie, over the
+/// link (#219, `expert_store/far.rs` of `ares-runtime`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InRam {
+    /// Where the device reads an expert in place no slower than an upload or the CPU's job
+    /// would serve it, by a measurement at load: what the engine runs.
+    Measured,
+    /// Always, or never: for the tests and measurements of either way.
+    Always,
+    Never,
+}
+
 /// The choices of a model on its devices.
 #[derive(Clone, Debug)]
 pub struct ModelOptions {
@@ -70,6 +82,9 @@ pub struct ModelOptions {
     /// How an expert that is in no slot is served: the engine lets the
     /// store's measured costs decide between an upload and the CPU.
     pub serve: Serve,
+    /// Whether the decode kernels read the misses that the RAM tier holds where they lie,
+    /// instead of [`ModelOptions::serve`]'s way, per device.
+    pub in_ram: InRam,
     /// Workers that compute experts on the CPU; `None` takes the cores the
     /// system reports, less one for each thread that drives the step.
     pub cpu_workers: Option<usize>,
@@ -118,6 +133,7 @@ impl Default for ModelOptions {
             reserve: None,
             slot_bytes: None,
             serve: Serve::Measured,
+            in_ram: InRam::Measured,
             cpu_workers: None,
             row_cache: 16 << 20,
             stall: Duration::from_secs(30),

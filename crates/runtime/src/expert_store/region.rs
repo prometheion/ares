@@ -58,8 +58,16 @@ struct DeviceLock(ares_cuda::Device);
 
 impl Locker for DeviceLock {
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
+        // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`).
         // SAFETY: the caller's contract is that of the registration.
-        Ok(Box::new(unsafe { ares_cuda::HostRegistration::new(&self.0, ptr, len, false)? }))
+        let (registration, at) = unsafe { ares_cuda::HostRegistration::mapped(&self.0, ptr, len)? };
+        if at.as_raw() != ptr as u64 {
+            return Err(StoreError::Plan(format!(
+                "the device maps the RAM tier at {:#x}, not at its host address {ptr:p}",
+                at.as_raw()
+            )));
+        }
+        Ok(Box::new(registration))
     }
 }
 

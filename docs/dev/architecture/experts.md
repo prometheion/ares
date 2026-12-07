@@ -86,6 +86,46 @@ model, as Strata's `expert_profile_save` and Run My AI's table of usage do
 steps run, what VRAM holds changes slowly and by heat, and the link still serves misses
 beside the CPU where that is sooner:
 
+- *A miss read where it lies in RAM* (#219, `expert_store/far.rs`, since 2026-12-07). The RAM
+  tier's memory is page-locked and mapped for the devices at its host addresses, and each layer
+  has a table of experts in RAM beside its slot table (`ares_cuda::FarExpert`: the addresses of
+  an expert's three matrices, 32 bytes an expert, 0.31 MiB of VRAM for the 35B's 40 layers and
+  0.75 MiB for Flash-Next's 48, the same in page-locked RAM). The decode kernels read an expert
+  from its VRAM slot, else where its record is published, else wait on the device for either
+  (`kernels/expert_layout.cuh`); the two hold the same bytes, so the logits are those of a run
+  with every expert in a slot, bit for bit (`qwen4exp_device`,
+  `experts_read_where_they_lie_in_ram_change_nothing`). On a device that reads so, such a miss
+  needs no upload and no CPU job, and where its record was published before the step the
+  kernels wait for nothing the host does. The host is still in the step: every layer's route
+  record goes to it as before, and the flow's lead over the records (`LEAD_LAYERS`) still
+  bounds the host, so this alone does not make the step one a graph can hold. Between steps
+  the store publishes what the RAM tier holds and VRAM does not, holds it in its RAM slot
+  (`SlotSet::hold`) and withdraws what VRAM took; a layer keeps `top_k` RAM slots (at most a
+  quarter of them) free of records for the reads a step waits for, the coldest records giving
+  way. In a step a pick in RAM without a record is published at once by the host, and a pick
+  from the file when its read lands; the kernels wait on the device for those records. A step
+  whose reads need more room than the reserve (several rows, or few RAM slots) has the records
+  of experts its layer did not pick withdrawn at the layer's route record, which no kernel of
+  the step reads; where the picks need more records than the layer has RAM slots, it holds
+  records in all but one, and the rest is uploaded into VRAM through that one
+  (`expert_far.rs`, `a_step_of_two_rows_that_misses_more_than_the_reserve_ends`). Other
+  withdrawals wait for the step's end, behind the fence of the next step; before the tier
+  gives pieces back every record is withdrawn. Only a device that reads so gets the tables in
+  its kernels: elsewhere their waits read nothing more than before. The tier's memory is
+  registered with `DEVICEMAP`, which on the driver here (615.78, unified addressing) maps nothing that a
+  registration without it does not: the same device address and the same 8 MiB of VRAM for 4
+  GiB registered either way (2026-12-07). The load's probe takes up to 64 MiB of page-locked
+  memory for a moment, booked under `--ram` before the tier is. Wide steps keep their way
+  (transit and the CPU); a drafter's layer leaves out what VRAM does not hold. *Whether a
+  device reads so* is measured at load (`decide_in_ram`, `ExpertKernels::price_in_ram`): what
+  one expert read in place adds to a layer of one row, against the same expert served over the
+  link (the kernels wait for its slot, and the host uploads it once it sees an event the step
+  records in front of them, as the store serves a miss when its route record arrives) and
+  against the CPU's job of it (the cost model's calibration) after the same reaction of the
+  host. The load logs the numbers (`experts in RAM on CUDA0: ...`). On the RTX 4070 (35B,
+  load 16): 108 us in place against an upload of 81 us alone; the waits the tool measures for a
+  layer served so were 134 to 196 us (2026-12-06). Strata's engine serves its
+  misses the same way (q4_lite: a pointer per expert into VRAM or page-locked host memory).
 - *A miss* is served by the CPU or over the link, per layer and step by the measured costs
   (`CostModel`: a CPU job by the types of the layer's experts and its pairs, timed at load and
   by every job; an upload by device, timed by every upload), so that the later of the two ends

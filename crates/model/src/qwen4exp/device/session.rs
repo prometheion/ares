@@ -41,7 +41,9 @@ use ares_runtime::expert_store::{
 };
 
 use super::Error;
-use super::feed::{Feed, Fill, Layout, build_store, cpu_pool, device_slots, places};
+use super::feed::{
+    Feed, Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places, price_in_ram,
+};
 use super::flow::{Flow, Routing, Turn, wide_layer};
 use super::misses::WideStats;
 use super::ngram::NgramFeed;
@@ -278,6 +280,8 @@ pub struct Session<'g> {
     last: StepTime,
     /// The parts' beginnings of the running step on the host's clock.
     begin_time: Duration,
+    /// What each device measured and decided about reading the misses in RAM.
+    in_ram: Vec<String>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -405,12 +409,16 @@ impl<'g> Session<'g> {
                 model.part.max_rows.min(MAX_BATCH),
             )?);
         }
+        // The tools' sessions keep no limit of page-locked memory beyond their ledger's
+        // headroom, which holds the probe.
+        let prices = price_in_ram(&devices, &layout, model.in_ram, model.serve, None)?;
         let region = HostRegion::pinned(&devices[0], &mut pinned, plan.ram_bytes())?;
         // One core stays with the thread that drives the step.
         let cpu = (model.serve != ares_runtime::expert_store::Serve::Stream)
             .then(|| cpu_pool(model.cpu_workers, 1).map(|pool| (pool, model.serve)))
             .transpose()?;
-        let store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
+        let mut store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
+        let in_ram = decide_in_ram(&mut store, &devices, &layout, model.in_ram, &prices)?;
         for (index, part) in parts.iter_mut().enumerate() {
             let layers = part.layer_range();
             part.set_experts(places(&store, layers, &layout, index))?;
@@ -470,7 +478,14 @@ impl<'g> Session<'g> {
             n_out: 0,
             last: StepTime::default(),
             begin_time: Duration::ZERO,
+            in_ram,
         })
+    }
+
+    /// What each device measured at load and decided about reading the misses where they lie
+    /// in RAM (#219), a line per device that measured.
+    pub fn in_ram(&self) -> &[String] {
+        &self.in_ram
     }
 
     /// The placement of the model.
