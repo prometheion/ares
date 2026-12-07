@@ -35,9 +35,9 @@ fn model() -> Arc<SyntheticModel> {
     Arc::new(SyntheticModel::new(config).unwrap())
 }
 
-/// The checkpoints' part of the floor: one place as the books lock it, the
-/// chunk of four places that the host executor locks together (#78).
-const PLACE_FLOOR: u64 = 4 * CHECKPOINT;
+/// The checkpoints' part of the floor: two places as the books lock them (#198), place 0
+/// alone and the chunk of four places that the host executor locks together (#78).
+const PLACE_FLOOR: u64 = 5 * CHECKPOINT;
 
 /// Checkpoints at every second page boundary of a prompt and while
 /// generating, a budget of nine of them in RAM (place 0 and two chunks of
@@ -141,7 +141,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     let b = e.ask(&first, 20);
     assert_eq!(b.run.text, a.run.text);
     assert_eq!(b.run.text, fresh(&first, 20));
-    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: one place and pages");
+    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: two places and pages");
     let s = e.written();
     // The checkpoints that were in RAM went, the coldest first, and their
     // places with them; each went to the drive as it left, before its place

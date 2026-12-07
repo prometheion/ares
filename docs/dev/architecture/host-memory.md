@@ -13,11 +13,11 @@ without a limit that was named.
 
 | User | Kind | When memory is short |
 | --- | --- | --- |
-| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the floor of the prompt cache for a model with recurrent state (one checkpoint place, and with `--cache` 16 pages); with `--cache` the buffers that checkpoints pass through on their way to the drive and back (ordinary memory) | Required | Never gives way. A limit below it is refused at load |
-| K and V of running sequences beyond VRAM (a mixture of experts: every page but page 0, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but one checkpoint place, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
+| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the floor of the prompt cache for a model with recurrent state (two checkpoint places, the newest and the one its request resumed from, and with `--cache` 16 pages); with `--cache` the buffers that checkpoints pass through on their way to the drive and back (ordinary memory) | Required | Never gives way. A limit below it is refused at load |
+| K and V of running sequences beyond VRAM (a mixture of experts: every page but page 0, `blocks/far.rs`) | Required, as it is used | Never gives way. It grows in pieces (about 64 MiB over all attention layers) as the sequences reach far pages and shrinks when no page in use lies in a piece; before a step that needs a piece the tier of experts gives what its allowance no longer holds, then the prompt cache all it holds but its two checkpoint places, and when that is not enough one request ends with an error (507) and the model serves on (see "K and V beyond VRAM") |
 | RAM tier of MoE experts | Elastic, the highest | Gets all that is not required, as far as it can use it, and is the last to shrink: it gives pieces back only when the prompt cache has nothing left in RAM |
 | Staging of the experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up |
-| Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its one checkpoint place. The floor keeps no far pages (#200, 2026-12-06): a conversation whose far pages went reads its history again, or from the drive with `--cache` |
+| Prompt cache in RAM (checkpoints of recurrent state, the pages that left the devices, and the K and V beyond VRAM of pages that only the prompt cache holds on the devices) | Elastic, the lowest | Goes first: the far pages only it holds leave the devices first (into RAM when its allowance has room, otherwise nowhere: they never wait for the drive); what the devices or the drive also hold goes at once; what only RAM holds is written to the drive first with `--cache` and goes when it is written, down to the floor above; without `--cache` it goes at once, down to its two checkpoint places. The floor keeps no far pages (#200, 2026-12-06): a conversation whose far pages went reads its history again, or from the drive with `--cache` |
 
 Nothing is reserved for the K and V beyond VRAM: they take their memory when
 a sequence reaches them, from the elastic users, as the rank of required
@@ -285,7 +285,7 @@ look by look. The users:
 
 Both elastic users meet in the books of a Flash-Next engine: the tier of
 experts, and the prompt cache of its recurrent state (`Model::prefix_cache`,
-and with `--cache` its level on SSD), whose floor of one checkpoint place the
+and with `--cache` its level on SSD), whose floor of two checkpoint places the
 server books before the tier (`load/ram.rs`, `Budget`); the ranks above decide between
 them. A dense model has no tier. A prompt's working memory, staging and
 checkpoints do not borrow from each other at run time (staging is a fixed

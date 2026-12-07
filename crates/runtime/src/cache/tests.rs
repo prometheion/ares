@@ -481,46 +481,51 @@ fn the_cache_keeps_its_floor_when_the_machine_has_no_room() {
     let f = Following::new("floor");
     assert_eq!(f.ram.cache_allowance(), 4 * STATE + RESERVE * PAGE, "all of the budget");
     f.machine.has(0);
-    assert_eq!(f.ram.cache_allowance(), STATE + RESERVE * PAGE, "a place and the pages");
+    assert_eq!(f.ram.cache_allowance(), 2 * STATE + RESERVE * PAGE, "two places and the pages");
     let mut f = f;
-    // A checkpoint is still taken, in the one place, and the next one
-    // takes the place over.
+    // Checkpoints are still taken, in the two places (#198), and the third
+    // takes the place of the first.
     assert!(f.cache.save(0, f.hashes[0], Owner(1), false).taken);
     let second = f.cache.save(1, f.hashes[1], Owner(1), false);
-    assert_eq!((second.taken, second.dropped), (true, 1));
+    assert_eq!((second.taken, second.dropped), (true, 0));
+    let third = f.cache.save(2, f.hashes[2], Owner(1), false);
+    assert_eq!((third.taken, third.dropped), (true, 1));
     assert_eq!(f.cache.index.checkpoint(f.hashes[0]), None);
     assert!(f.cache.index.checkpoint(f.hashes[1]).is_some());
+    assert!(f.cache.index.checkpoint(f.hashes[2]).is_some());
     // The first never ran its save: it had nothing to write.
     assert_eq!(f.cache.ssd_counters().states_skipped, 1);
 
-    // Without a level on SSD the floor is the one place, without pages:
-    // the same books still let a checkpoint be taken, and the next one
-    // takes the place over.
+    // Without a level on SSD the floor is the two places, without pages:
+    // the same books still let checkpoints be taken, and the third takes
+    // the place of one.
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 400, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
     let mut plain = Cache::new("m", &spec, None, &config).with_ram(Some(f.ram.clone()));
-    assert_eq!(f.ram.cache_allowance(), 100, "one place");
+    assert_eq!(f.ram.cache_allowance(), 200, "two places");
     let hashes = three_pages(&mut plain, &mut f.pool);
     assert!(plain.save(0, hashes[0], Owner(1), false).taken);
-    let second = plain.save(1, hashes[1], Owner(1), false);
-    assert_eq!((second.taken, second.dropped), (true, 1));
+    assert!(plain.save(1, hashes[1], Owner(1), false).taken);
+    let third = plain.save(2, hashes[2], Owner(1), false);
+    assert_eq!((third.taken, third.dropped), (true, 1));
 }
 
 #[test]
 fn a_checkpoint_goes_to_the_drive_when_it_leaves_ram_and_not_while_ram_holds_it() {
     let mut f = Following::new("leave");
     let mut devices = Devices::default();
-    // One request's checkpoints: neither is left behind by the other.
-    assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
-    assert!(f.cache.save(1, f.hashes[2], Owner(1), false).taken);
-    assert_eq!(written(&mut f.cache).0.len(), 2);
+    // One request's checkpoints: none is left behind by another.
+    assert!(f.cache.save(0, f.hashes[0], Owner(1), false).taken);
+    assert!(f.cache.save(1, f.hashes[1], Owner(1), false).taken);
+    assert!(f.cache.save(2, f.hashes[2], Owner(1), false).taken);
+    assert_eq!(written(&mut f.cache).0.len(), 3);
     // RAM holds both: nothing goes to the drive.
     let asked = f.pumped(&mut devices);
     assert!(of(&asked, TransferKind::StateOut).is_empty(), "{asked:?}");
     assert_eq!(f.written().states_written, 0);
 
-    // The machine runs short: the floor is one place. One checkpoint goes,
+    // The machine runs short: the floor is two places. One checkpoint goes,
     // and leaves its place for the drive before the place is called unused.
     f.machine.has(0);
     assert_eq!(f.trimmed(&mut devices), 1);
@@ -528,13 +533,14 @@ fn a_checkpoint_goes_to_the_drive_when_it_leaves_ram_and_not_while_ram_holds_it(
     assert_eq!(out.len(), 1, "{:?}", devices.asked);
     assert_eq!(f.written().states_written, 1);
     assert!(!f.ram.place_is_live(out[0]), "unused once it has left");
-    let kept = 1 - out[0];
-    assert!(f.ram.place_is_live(kept));
+    assert!((0..3).filter(|place| *place != out[0]).all(|place| f.ram.place_is_live(place)));
 
     // A checkpoint that a later request has left behind is written when it
     // goes too: a client that asks the earlier turn again resumes there (#90).
     let mut f = Following::new("behind");
     let mut devices = Devices::default();
+    // A root, which goes last, takes the second place of the floor.
+    assert!(f.cache.save(2, f.hashes[0], Owner(3), true).taken);
     assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
     assert!(f.cache.save(1, f.hashes[2], Owner(2), false).taken);
     written(&mut f.cache);
@@ -748,20 +754,22 @@ fn a_checkpoint_comes_back_from_the_buffer_it_was_written_from() {
 fn a_checkpoint_given_up_before_its_save_ran_is_neither_saved_nor_written() {
     let mut f = Following::new("unsaved");
     let mut devices = Devices::default();
-    // A sequence reaches two page boundaries in the same step: two saves
+    // A sequence reaches three page boundaries in the same step: three saves
     // wait for the next record.
-    assert!(f.cache.save(0, f.hashes[1], Owner(1), false).taken);
-    assert!(f.cache.save(1, f.hashes[2], Owner(1), false).taken);
+    assert!(f.cache.save(0, f.hashes[0], Owner(1), false).taken);
+    assert!(f.cache.save(1, f.hashes[1], Owner(1), false).taken);
+    assert!(f.cache.save(2, f.hashes[2], Owner(1), false).taken);
     // The machine runs short before that record is written: the cache
-    // keeps the one place of its floor and gives the other checkpoint up.
+    // keeps the two places of its floor and gives the other checkpoint up.
     f.machine.has(0);
     assert_eq!(f.trimmed(&mut devices), 1);
     assert!(of(&devices.asked, TransferKind::StateOut).is_empty(), "nothing to read");
     assert_eq!(f.cache.ssd_counters().states_skipped, 1);
     let (copies, _) = written(&mut f.cache);
-    assert_eq!(copies.len(), 1, "the record carries the one save that is left");
-    let gone = 1 - copies[0].place;
-    assert!(!f.ram.place_is_live(gone) && f.ram.place_is_live(copies[0].place));
+    assert_eq!(copies.len(), 2, "the record carries the two saves that are left");
+    let saved: Vec<u32> = copies.iter().map(|copy| copy.place).collect();
+    let gone = (0..3).find(|place| !saved.contains(place)).unwrap();
+    assert!(!f.ram.place_is_live(gone) && saved.iter().all(|p| f.ram.place_is_live(*p)));
 }
 
 #[test]
@@ -856,13 +864,13 @@ fn what_leaves_ram_goes_to_the_drive_and_without_one_it_is_dropped() {
         assert_eq!(f.written().pages_written, 0, "nothing while RAM holds them");
         // The machine has no room: RAM keeps its floor of pages with a
         // level on SSD, and what goes is written before its memory goes;
-        // without one it is dropped at once, down to what the one
-        // checkpoint place holds while no checkpoint uses it.
+        // without one it is dropped at once, down to what the two
+        // checkpoint places hold while no checkpoint uses them.
         f.machine.has(0);
         f.trimmed(&mut devices);
         match ssd {
             true => {
-                let floor = STATE + RESERVE * PAGE;
+                let floor = 2 * STATE + RESERVE * PAGE;
                 let written = f.written();
                 assert!(written.pages_written >= 33 - floor / PAGE, "{written:?}");
                 assert!(written.bytes_written >= written.pages_written * PAGE);
@@ -872,7 +880,7 @@ fn what_leaves_ram_goes_to_the_drive_and_without_one_it_is_dropped() {
                 assert_eq!(f.cache.ram_counters().pages_dropped, 0);
             }
             false => {
-                assert!(f.ram.cache_pages() <= STATE, "{}", f.ram.cache_pages());
+                assert!(f.ram.cache_pages() <= 2 * STATE, "{}", f.ram.cache_pages());
                 assert_eq!(f.cache.ram_counters().pages, f.ram.cache_pages() / PAGE);
             }
         }
@@ -913,7 +921,7 @@ fn far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive(
 fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
     // The owner's order (#200): the prompt cache gives way first, its far K and V too. A
     // tier of experts that wants all the limit leaves (the 35B at `--ram 8G`) leaves the
-    // cache its floor of one place and no far page: they leave the devices at the next trim.
+    // cache its floor of two places and no far page: they leave the devices at the next trim.
     // From 2026-11-25 the floor kept the far pages of one request from the tier, with every
     // page but page 0 in RAM a whole conversation's.
     let mut f = Following::with("keep", true, STATE + RESERVE * PAGE + 64 * PAGE);
@@ -927,9 +935,9 @@ fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
     // The tier wants all the room there is.
     f.ram.want_experts(f.ram.limit(), 0);
     f.trimmed(&mut devices);
-    // The floor's place, which no checkpoint uses here, keeps a few.
+    // The floor's places, which no checkpoint uses here, keep a few.
     let kept = f.ram.context_cached();
-    assert!(kept <= STATE, "the tier takes their room: {kept}");
+    assert!(kept <= 2 * STATE, "the tier takes their room: {kept}");
     assert!(f.cache.held() <= f.cache.allowance());
 }
 
@@ -987,28 +995,29 @@ fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowa
     assert_eq!(held, 3 * STATE);
     assert!(held <= f.ram.cache_allowance(), "the cache is within its allowance");
     let (dropped, gone) = f.cache.give_way(&mut f.pool, &mut devices);
-    assert!(gone && dropped == 2, "{dropped}");
-    assert_eq!(f.cache.index.checkpoints(), 1, "the floor keeps the newest");
-    assert_eq!(f.ram.prompt_cache(), STATE, "the chunks of the places that went are unlocked");
+    assert!(gone && dropped == 1, "{dropped}");
+    assert_eq!(f.cache.index.checkpoints(), 2, "the floor keeps the newest and one more");
+    assert_eq!(f.ram.prompt_cache(), 2 * STATE, "the chunk of the place that went is unlocked");
 }
 
 #[test]
 fn far_pages_leave_the_floor_its_place() {
-    // The floor keeps one place. Far pages that only the index holds, which the floor does
-    // not keep (#200), were counted against that place (#98, 2026-11-28): while the cache
-    // held less than its allowance nothing made them go, the budget held no checkpoint at
-    // all, and a run that came back from the drive for a request that waited found no place
-    // for its checkpoint, again and again.
+    // The floor keeps two places (#198; one until 2026-12-06). Far pages that only the index
+    // holds, which the floor does not keep (#200), were counted against its place (#98,
+    // 2026-11-28): while the cache held less than its allowance nothing made them go, the
+    // budget held no checkpoint at all, and a run that came back from the drive for a request
+    // that waited found no place for its checkpoint, again and again.
     let mut f = Following::with("beyond", true, STATE + RESERVE * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     f.machine.has(0);
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[1], Owner(1), false).taken, "the floor's first place");
     const { assert!(3 * PAGE < STATE) };
     f.cache.far_held = 3 * PAGE;
     f.ram.set_context_cached(3 * PAGE);
     assert!(f.cache.held() + STATE > f.cache.allowance(), "the place needs the far page's room");
     assert!(f.cache.held() < f.cache.allowance(), "so the cache's trim does not make it go");
-    let hashes = f.hashes.clone();
-    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken, "the floor's place is there");
+    assert!(f.cache.save(1, hashes[2], Owner(1), false).taken, "the floor's second place");
 }
 
 #[test]
@@ -1042,7 +1051,8 @@ fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier(
     let tier = f.ram.limit() - room;
     f.ram.want_experts(tier, 0);
     f.ram.book_experts(tier).unwrap();
-    let floor = STATE;
+    // The prompt cache's floor: two places (#198).
+    let floor = 2 * STATE;
     let mut booked = 0;
     let mut tier_gave_at = None;
     for long in 0..=30u64 {
@@ -1081,7 +1091,7 @@ fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier(
         assert!(short_pages.iter().all(|hash| f.cache.index.page(*hash).is_some()));
     }
     // Until the long request reached the room, nothing gave way for it.
-    assert_eq!(tier_gave_at, Some(19), "the tier gave only once the cache was at its floor");
+    assert_eq!(tier_gave_at, Some(15), "the tier gave only once the cache was at its floor");
     assert!(history.iter().all(|hash| f.cache.index.page(*hash).is_none()));
     short.release(&mut f.pool);
 }
@@ -1310,16 +1320,17 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
 #[test]
 fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
-    // one checkpoint place as the devices lock it. Where places share a chunk, that is the
-    // chunk (#78 review: the plan named one place of the 0.8B split over two cards, about
-    // 19 MiB, while the cache kept a chunk of three places on each card).
+    // two checkpoint places as the devices lock them (#198). Where places share a chunk, that
+    // is place 0, which lies alone, and the chunk of place 1 (#78 review: the plan named one
+    // place of the 0.8B split over two cards, about 19 MiB, while the cache kept a chunk of
+    // three places on each card).
     const MIB: u64 = 1 << 20;
     let spec = PrefixCache {
         checkpoint_bytes: vec![10 * MIB, 9 * MIB],
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
     };
-    assert_eq!(spec.floor_bytes(), 3 * 10 * MIB + 3 * 9 * MIB);
+    assert_eq!(spec.floor_bytes(), 4 * 10 * MIB + 4 * 9 * MIB);
     let ram = PinnedRam::new(1 << 30);
     let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
         .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
@@ -1334,9 +1345,9 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // A place of more than half a chunk is locked alone, and so is every place without
     // chunks.
     let alone = PrefixCache { checkpoint_bytes: vec![17 * MIB, 0], ..spec.clone() };
-    assert_eq!(alone.floor_bytes(), 17 * MIB);
+    assert_eq!(alone.floor_bytes(), 2 * 17 * MIB);
     let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
-    assert_eq!(unchunked.floor_bytes(), 19 * MIB);
+    assert_eq!(unchunked.floor_bytes(), 2 * 19 * MIB);
 }
 
 #[test]

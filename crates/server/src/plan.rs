@@ -406,7 +406,7 @@ pub fn key_pages(room: &[u64], floor: &[u64], parts: &[(u64, u64)], share: u64) 
 /// all of the free RAM: the prompt cache has what the sequences do not use.
 pub const KV_RAM_SHARE: u64 = 2;
 
-/// What the engine needs of its RAM to run beside one checkpoint of recurrent state, as the
+/// What the engine needs of its RAM to run beside the prompt cache's floor of checkpoints, as the
 /// context is planned (before the model is built): the step record, the read-back buffers and the
 /// parts' page-locked buffers. The loads measured took 1.6 to 85 MiB (2026-12-06, every model);
 /// the budget that follows counts them exactly and says so ([`too_little_ram`]).
@@ -434,18 +434,19 @@ pub struct KvRam {
 impl KvRam {
     /// The RAM for K and V of a model whose K and V lie in RAM, for every pipeline: `ram` is what
     /// the engine may lock and whether `--ram` named it (else what the machine has available,
-    /// less its headroom), less what the engine needs to run ([`RUN_RAM`] and one `checkpoint`
-    /// of recurrent state, the prompt cache's floor); `tier` and `tier_floor` what the tier of
-    /// experts wants and keeps (0 for a dense model); `per_page` what a page's K and V take in
-    /// RAM over all devices.
+    /// less its headroom), less what the engine needs to run ([`RUN_RAM`] and the prompt cache's
+    /// floor of `checkpoints`, [`ares_runtime::FLOOR_PLACES`] checkpoints of recurrent state);
+    /// `tier` and `tier_floor` what the tier of experts wants and keeps (0 for a dense model);
+    /// `per_page` what a page's K and V take in RAM over all devices. Page 0 alone is near
+    /// ([`KvRam::with_near`]).
     pub fn new(
         (ram, named): (u64, bool),
-        checkpoint: u64,
+        checkpoints: u64,
         (tier, tier_floor): (u64, u64),
         per_page: u64,
     ) -> Self {
         Self {
-            free: ram.saturating_sub(RUN_RAM + checkpoint),
+            free: ram.saturating_sub(RUN_RAM + checkpoints),
             named,
             tier,
             tier_floor: tier_floor.min(tier),

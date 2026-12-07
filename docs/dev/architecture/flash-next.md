@@ -318,7 +318,7 @@ cells, `<architecture>.attention.indexer.top_k`, makes it indexed), and not of
 the pipeline: a dense model with indexed attention (Qwen4-27B) takes the same
 plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
-available less its headroom, less `plan::RUN_RAM` and one checkpoint; `plan::KvRam::new`)
+available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor of two checkpoints; `plan::KvRam::new`)
 than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
 the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
 the devices' room holds), and at least half of
@@ -600,13 +600,15 @@ RAM and on SSD; what differs is what a checkpoint and a page hold:
   are the prompt cache's, the lowest user of the engine's page-locked RAM:
   the tier of experts has the allowance first, and the cache in RAM holds what
   the tier leaves. With a full tier the cache has nothing beyond its floor:
-  one checkpoint place, booked before the tier (the server's plan counts it
-  among what the engine needs, and refuses a limit too small for it), which
-  holds the last checkpoint of a conversation, so the next turn resumes from it
-  and replays only the rows after it; with `--cache` also 16 pages that state
-  passes through on its way to the drive and back. (Before the owner's
-  decision of 2026-11-16 the floor was there only with `--cache`, and without
-  it a hit replayed every cached row.)
+  two checkpoint places, booked before the tier (the server's plan counts them
+  among what the engine needs, and refuses a limit too small for them), which
+  hold the last checkpoint of a conversation and the one its request resumed
+  from, so the next turn resumes from the first and another turn of the same
+  history from the second, each replaying only the rows after it; with
+  `--cache` also 16 pages that state passes through on its way to the drive and
+  back. (Before the owner's decision of 2026-11-16 the floor was there only
+  with `--cache`, and without it a hit replayed every cached row; until
+  2026-12-06 it was one place, #198.)
 - **Measured** 2026-11-16 with the server (`real_cache.rs`): Swift IQ2_XS on the
   RTX 4070 and the RTX 3060, both on every layer, `--ram 8G --context 20480
   --parallel 2 --cache <dir>`, a conversation of 660 facts and two questions

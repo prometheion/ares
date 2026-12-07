@@ -52,9 +52,11 @@
 //!   and the level on SSD counts it when it was due there
 //!   ([`SsdCounters::states_skipped`]): nothing is read from a place that was
 //!   never written.
-//! - **A floor.** The cache keeps one place (for a model with recurrent
-//!   state) whatever the allowance says, so that a conversation resumes from
-//!   its last checkpoint at least, and with the level on SSD in use
+//! - **A floor.** The cache keeps two places (for a model with recurrent
+//!   state, [`FLOOR_PLACES`]) whatever the allowance says: the newest
+//!   checkpoint and the one its request resumed from, so that a conversation
+//!   that goes on and one that forks from the same history both resume near
+//!   its end, and with the level on SSD in use
 //!   [`RESERVE`] pages as well: state passes through them on the way to the
 //!   drive and back, so a prompt resumes from SSD while the machine has no
 //!   room for the cache. That is its floor in the books.
@@ -73,6 +75,14 @@ use crate::exec::{Executor, Transfer, TransferKind};
 use crate::model::{Durable, FarPages, PrefixCache};
 use crate::ram::{ChunkUse, PinnedRam};
 use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind};
+
+/// The checkpoint places the prompt cache keeps whatever the machine and the tier of experts
+/// leave it, for a model with recurrent state: the newest checkpoint, and the one the request
+/// that took it resumed from (the owner, 2026-12-06, #198, a small exception to "the prompt cache
+/// gives way first"). With one place the first follow-up of a history took it with its own
+/// checkpoints, and every other follow-up of the same history, each with a message of its own,
+/// replayed all of it (71 to 85 s after a prompt of 121 316 tokens on the 35B).
+pub const FLOOR_PLACES: u32 = 2;
 
 mod moves;
 mod places;
@@ -347,9 +357,12 @@ pub(crate) struct Cache {
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
-    /// The checkpoints' part of the floor: one place as the books lock it
+    /// The checkpoints' part of the floor: [`FLOOR_PLACES`] places as the books lock them
     /// ([`Cache::with_ram`]).
     place_floor: u64,
+    /// The checkpoint the newest request resumed from ([`Cache::restore`]): the floor keeps it
+    /// beside the newest.
+    resumed: Option<ChainHash>,
     /// The pool pages the model keeps in host memory ([`Model::far_pages`]),
     /// and the bytes of host memory that those only the index holds take:
     /// they rank as prompt cache (the owner's rule of 2026-11-22).
@@ -439,6 +452,7 @@ impl Cache {
             draining: false,
             page_floor: 0,
             place_floor: 0,
+            resumed: None,
             capacity,
             policy,
             next_place: 0,
@@ -494,24 +508,26 @@ impl Cache {
     /// The places and the pages in RAM lie in the page-locked memory of
     /// `books`: the cache keeps to its allowance and tells them which places
     /// are in use. Without books of the executor's, pages in RAM are booked
-    /// in books of their own, as large as the budget. One place, for a model
-    /// with recurrent state, is what the cache keeps whatever the machine and
-    /// the tier of experts leave it: without a checkpoint every hit replays
-    /// all the rows it found, so a conversation resumes from its last
-    /// checkpoint at least. With the level on SSD in use, [`RESERVE`] pages
-    /// are kept as well: state passes through them to the drive and back.
+    /// in books of their own, as large as the budget. [`FLOOR_PLACES`] places,
+    /// for a model with recurrent state, are what the cache keeps whatever the
+    /// machine and the tier of experts leave it: without a checkpoint every hit
+    /// replays all the rows it found, so a conversation resumes from its last
+    /// checkpoint at least, and one that forks from the same history from the
+    /// checkpoint it resumed from (#198). With the level on SSD in use,
+    /// [`RESERVE`] pages are kept as well: state passes through them to the
+    /// drive and back.
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
-        // One place as the books lock it: where places share a chunk of locked
-        // memory, the chunk, so that the one checkpoint the floor keeps may lie
-        // in any place (#78: it lay in a chunk of four, which the books held
-        // beyond the allowance of one place).
+        // The places of the floor as the books lock them: place 0 alone and, where places share
+        // a chunk of locked memory, the chunk of place 1, so that the second checkpoint the floor
+        // keeps may lie in any place of it (#78: the one place of the floor lay in a chunk of
+        // four, which the books held beyond the allowance of one place).
+        let places: Vec<u32> = (0..self.capacity.min(FLOOR_PLACES)).collect();
+        let bare = self.bytes * places.len() as u64;
         let place = match (self.recurrent && self.capacity > 0, &books) {
             (false, _) => 0,
-            (true, Some(books)) => (0..self.capacity.min(2))
-                .filter_map(|place| books.places_held(&[place]))
-                .fold(self.bytes, u64::max),
-            (true, None) => self.bytes,
+            (true, Some(books)) => books.places_held(&places).map_or(bare, |held| held.max(bare)),
+            (true, None) => bare,
         };
         self.place_floor = place;
         let pages = match (through, &self.durable) {
@@ -745,6 +761,12 @@ impl Cache {
                         }
                         fit += 1;
                     }
+                }
+                // At the floor the cache keeps its places and no more, though the chunk the
+                // second lies in has room for others: the floor is the two checkpoints, and the
+                // rest of it is for the pages that leave the devices.
+                if allowed <= self.place_floor {
+                    fit = fit.min(FLOOR_PLACES);
                 }
                 u64::from(fit) * self.bytes
             }
