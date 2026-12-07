@@ -10,6 +10,8 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 
 ## 1. Qwen4 through the mixture pipeline
 
+**Next:** the mixture side of step 2 comes first, with the Vulkan wiring, so that every speed fix below lands in the final structure and serves every mixture. Beside it run the fixes that do not touch the code it moves: #251, #246, #247, #230, #231. The rest of this step follows it.
+
 Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one code path. They are meant for ordinary machines: one card first, then two, and a machine with 16 GB of RAM and about 4 GB of VRAM.
 
 - **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step, so K and V live in RAM and the VRAM goes to the expert tier.
