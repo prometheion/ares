@@ -122,7 +122,19 @@ the activations the same way brought layers 0 and 1 back to 1e-7 .. 3e-6 (later
 layers still drift, at 1e-4, which was not chased). The patch is not kept: the
 reference does not imitate another implementation's rounding.
 
-## 6. What this does not check
+## 6. The dense Qwen4 (2026-12-07)
+
+The dense Qwen4 (Qwen4-27B, `docs/dev/studies/qwen4-dense.md`) is the same GGUF architecture
+with `feed_forward_length` and `blk.N.ffn_{gate,up,down}` in place of the experts. llama.cpp
+reads it since #33626 (upstream, merged 2026-12-03); build `q4capture` against such a build as
+in section 2 and name it in `ARES_TEST_Q4CAPTURE`: `tests/qwen4_dense.rs` then writes the made-up
+dense model (`Shape::small_dense`, with and without its n-gram layer, with its MTP block after
+the layers as the converter lays it out), runs `q4capture` on it as in section 3 and compares
+every row's logits with the reference. `q4synth OUT dense-f32` writes the same file for a run
+by hand. The numbers of that test's fixed rows were taken with upstream llama.cpp at the merge
+of #33626 (`/var/tmp/ares-survey/src/llama.cpp-qwen4`, CPU build).
+
+## 7. What this does not check
 
 - Strata's selection rule (the cell budget), which the fork does not have, and the
   order of equal scores, which the fork leaves open: both are pinned by the unit

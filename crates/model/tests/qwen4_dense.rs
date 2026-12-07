@@ -10,9 +10,12 @@ use std::path::{Path, PathBuf};
 
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
-use ares_model::files::FileError;
 use ares_model::qwen4exp::synthetic::{Layout, Shape, Synthetic, Types};
-use ares_model::qwen4exp::{Config, Error};
+use ares_model::qwen4exp::weights::FeedForwardWeights;
+use ares_model::qwen4exp::{
+    Config, Error, FeedForward, LogitRows, MtpState, MtpWeights, Reference, SelectionRule,
+    SequenceState, Weights,
+};
 
 /// Writes `bytes` as a model file of its own and opens it.
 fn open(name: &str, bytes: &[u8]) -> Gguf {
@@ -95,18 +98,6 @@ fn a_dense_file_carries_the_dense_keys_and_tensors_and_nothing_of_experts() {
     let per_layer = open("per-layer", &model.bytes_with_widths_per_layer());
     let widths = per_layer.get("qwen4exp.feed_forward_length").expect("the key");
     assert_eq!(widths.as_u64(), None, "an array, not one value");
-}
-
-/// Before the configuration knows a dense feed-forward part, a dense file is refused by the
-/// key it does not know.
-#[test]
-fn todays_configuration_refuses_a_dense_file_by_the_key_it_does_not_know() {
-    let gguf = open("refused", &dense(1, true).bytes());
-    let err = Config::from_gguf(&gguf).unwrap_err();
-    assert!(
-        matches!(err, Error::File(FileError::UnknownKey { ref key, .. }) if key == "qwen4exp.feed_forward_length"),
-        "{err}"
-    );
 }
 
 /// A file written a piece at a time is the file built in memory, byte for byte, in every
@@ -220,3 +211,156 @@ fn llama_cpp_loads_the_dense_files_and_gives_finite_logits() {
         assert!(spread > 0.1, "{name}: logits of at most {spread}");
     }
 }
+
+/// A dense file loads: a dense feed-forward part of the file's width in every layer and in the
+/// MTP block (after the layers, alone under the fork's names, and as Strata packs one), the
+/// widths given once or per block; the mixture pipeline refuses the configuration by name.
+#[test]
+fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_block() {
+    let model = dense(2, true);
+    let ff = model.shape.dense_ff.unwrap();
+    // Widths per block in a file without the block's say nothing of the block: its tensors
+    // give its width then.
+    let dense_of = |config: &Config, block: Option<FeedForward>| {
+        assert!(config.is_dense() && config.mixture.is_none());
+        assert_eq!(config.feed_forward, vec![FeedForward::Dense { ff }; config.n_layer]);
+        assert_eq!(config.block_feed_forward, block);
+    };
+    let check_ffn = |ffn: &FeedForwardWeights<'_>, what: &str| match ffn {
+        FeedForwardWeights::Dense(d) => {
+            assert_eq!((d.gate.rows(), d.gate.cols()), (ff, model.shape.n_embd), "{what}");
+            assert_eq!((d.up.rows(), d.up.cols()), (ff, model.shape.n_embd), "{what}");
+            assert_eq!((d.down.rows(), d.down.cols()), (model.shape.n_embd, ff), "{what}");
+        }
+        FeedForwardWeights::Experts(_) => panic!("{what}: experts in a dense model"),
+    };
+    for (name, bytes) in [
+        ("loads", model.bytes()),
+        ("loads-per-layer", model.bytes_with_widths_per_layer()),
+        ("loads-block", model.bytes_merged(None, true)),
+    ] {
+        let gguf = open(name, &bytes);
+        let config = Config::from_gguf(&gguf).expect("config");
+        let block = (name != "loads-per-layer").then_some(FeedForward::Dense { ff });
+        dense_of(&config, block);
+        let weights = Weights::load(&gguf, &config).expect("weights");
+        for (layer, w) in weights.layers.iter().enumerate() {
+            check_ffn(&w.ffn, &format!("{name}, layer {layer}"));
+        }
+        let err = config.clone().mixture_only().unwrap_err();
+        assert!(matches!(err, Error::Dense), "{err}");
+        assert!(err.to_string().contains("dense"), "{err}");
+        if name == "loads-block" {
+            let head = MtpWeights::load(&gguf, &config).expect("the block after the layers");
+            check_ffn(&head.layer.ffn, "the block after the layers");
+            assert!(head.expert_places(&gguf).is_none());
+            for (form, file) in [
+                ("named", open("loads-named", &model.draft_bytes_named(None, false))),
+                ("packed", open("loads-packed", &model.draft_bytes(None))),
+            ] {
+                let head = MtpWeights::load(&file, &config).expect(form);
+                check_ffn(&head.layer.ffn, form);
+            }
+        }
+    }
+}
+
+/// A dense layer routes nothing and its rows have the same bits alone, in a window and after
+/// a commit, as a mixture's do; the MTP block drafts.
+#[test]
+fn the_reference_runs_a_dense_model_and_its_block() {
+    let model = dense(4, true).types(Types::Shipped);
+    let gguf = open("reference", &model.bytes_merged(None, true));
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let head = MtpWeights::load(&gguf, &config).expect("the block");
+    let reference = Reference::new(&config, &weights).keep_residual(true);
+    let toks = model.shape.tokens(23, 3);
+    let state = SequenceState::new(&config);
+    let window = reference.window(&state, &toks, LogitRows::All).expect("window");
+    assert!(window.logits.iter().all(|v| v.is_finite()));
+    assert!(window.routing.iter().all(|r| r.ids.is_empty()), "a dense layer routes nothing");
+    let mut committed = SequenceState::new(&config);
+    for (t, &token) in toks.iter().enumerate() {
+        let row = reference.window(&committed, &[token], LogitRows::All).expect("a row");
+        assert_eq!(bits(row.logits_of(0).unwrap()), bits(window.logits_of(t).unwrap()), "{t}");
+        reference.commit(&mut committed, &row, 1).expect("commit");
+    }
+    let rt = &window.trunk_out;
+    let drafts = reference
+        .draft_window(
+            &head,
+            &MtpState::new(),
+            &rt[..22 * config.wide()],
+            &toks[1..],
+            LogitRows::All,
+        )
+        .expect("the block's window");
+    assert_eq!(drafts.rows(), 22);
+    assert!(drafts.logits.iter().all(|v| v.is_finite()));
+}
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// The reference against llama.cpp's build of #33626 on the dense model (`f32`, seed 1, 48
+/// tokens, the n-gram layer, CPU, `f32` caches): the logits of the rows llama.cpp computed,
+/// within the tolerance of the mixture's cross-check (`tests/qwen4exp.rs`, 2e-4); and, with
+/// `ARES_TEST_Q4CAPTURE`, every row of the dense models with and without the n-gram layer and
+/// the MTP block after the layers, run anew.
+#[test]
+fn the_dense_reference_gives_what_llama_cpp_computed() {
+    let model = dense(1, true);
+    let gguf = open("llama", &model.bytes_merged(None, true));
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let reference = Reference::new(&config, &weights).selection_rule(RULE);
+    let toks = model.shape.tokens(48, 1);
+    let window = reference.window(&SequenceState::new(&config), &toks, LogitRows::All).unwrap();
+    let close = |got: &[f32], want: &[f32], what: &str| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 2e-4, "{what}: {g} against llama.cpp's {w}");
+        }
+    };
+    for (row, want) in CAPTURED {
+        close(&window.logits_of(row).unwrap()[..6], &want, &format!("row {row}"));
+    }
+
+    for (ngram, block) in [(true, true), (false, false)] {
+        let model = dense(1, ngram);
+        let name = format!("live-{ngram}-{block}");
+        let path = dir().join(format!("q4d-{name}.gguf"));
+        let bytes = model.bytes_merged(None, block);
+        std::fs::write(&path, &bytes).expect("written");
+        let gguf = Gguf::open(&path).expect("a valid file");
+        let config = Config::from_gguf(&gguf).expect("config");
+        let weights = Weights::load(&gguf, &config).expect("weights");
+        let reference = Reference::new(&config, &weights).selection_rule(RULE);
+        let window = reference.window(&SequenceState::new(&config), &toks, LogitRows::All).unwrap();
+        let Some(logits) = llama_logits(&path, &toks, &name) else { return };
+        let v = config.n_vocab;
+        let mut worst = 0f64;
+        for row in 0..toks.len() {
+            let (got, want) = (window.logits_of(row).unwrap(), &logits[row * v..(row + 1) * v]);
+            let diff: f64 = got.iter().zip(want).map(|(g, w)| f64::from(g - w).powi(2)).sum();
+            let norm: f64 = want.iter().map(|w| f64::from(*w).powi(2)).sum();
+            worst = worst.max((diff / norm).sqrt());
+            close(got, want, &format!("{name}, row {row}"));
+        }
+        eprintln!("{name}: the worst row's logits are {worst:.1e} of their RMS from llama.cpp's");
+    }
+}
+
+/// The selection rule of llama.cpp's build of #33626: the best `top_k / block` whole blocks and
+/// the tail (with Strata's cell budget the rows that select differ by up to 1.6 in a logit).
+const RULE: SelectionRule = SelectionRule::WholeBlocks;
+
+/// The first six logits llama.cpp's build of #33626 computed (CPU, `f32` caches, one decode
+/// call of the 48 tokens) for rows 0, 20 and 47 of the dense model with its n-gram layer and
+/// its MTP block after the layers, seed 1 (2026-12-07).
+const CAPTURED: [(usize, [f32; 6]); 3] = [
+    (0, [3.81263, 0.206335, 0.701576, -0.888979, 2.037, 0.166168]),
+    (20, [1.69999, -2.00909, 1.76153, -0.0255823, 1.07543, -0.923373]),
+    (47, [-0.836691, 1.51336, -1.98177, 0.666673, -0.217316, -0.613887]),
+];

@@ -87,6 +87,18 @@ const TRIAL_CONTEXT: u32 = 8192;
 /// 0.2 s on a slow one.
 const NEAR_DRIVE_READ: u64 = 32 << 20;
 
+/// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
+/// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is refused by
+/// name until the dense pipeline runs it (`docs/dev/architecture/pipelines.md`, "Qwen4 dense").
+fn mixture_config(gguf: &Gguf) -> Result<Config, LoadError> {
+    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    if config.is_dense() {
+        let why = "a dense qwen4exp model; the dense pipeline does not run it yet";
+        return Err(LoadError::Model(why.into()));
+    }
+    Ok(config)
+}
+
 /// Loads the model of `options`, whose file `gguf` is open, at `site`, and
 /// starts the runtime over it; `begun` is when the load began. Once `stop` is
 /// set (the server stops) the tiers of experts are filled no further.
@@ -97,15 +109,15 @@ pub(super) fn load(
     stop: &Arc<AtomicBool>,
     begun: Instant,
 ) -> Result<Loaded, LoadError> {
-    let config = Config::from_gguf(&gguf).map_err(model_error)?;
+    let config = mixture_config(&gguf)?;
     tracing::info!(
         "model: {} layers of width {} in {} streams, {} experts per layer of which {} are used, \
          {} tokens, trained for a context of {}",
         config.n_layer,
         config.n_embd,
         config.n_stream,
-        config.experts.count,
-        config.experts.used,
+        config.experts().count,
+        config.experts().used,
         config.n_vocab,
         config.n_ctx,
     );
@@ -811,7 +823,7 @@ impl Planning<'_> {
         held: f64,
     ) -> plan::NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
-        let expert = experts / (config.n_layer * config.experts.count).max(1) as u64;
+        let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
@@ -898,7 +910,7 @@ impl Planning<'_> {
                 }
             }
         }
-        let pick_share = config.experts.used as f64 / config.experts.count.max(1) as f64;
+        let pick_share = config.experts().used as f64 / config.experts().count.max(1) as f64;
         let read = config.indexer.dense_limit() as u32;
         let near = plan::near_pages(&prices, read, pick_share, most);
         let free = match near.free {
@@ -1106,7 +1118,7 @@ pub(super) fn outlook(
         true => LoadError::NoRoom(e.to_string()),
         false => LoadError::Model(e.to_string()),
     };
-    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    let config = mixture_config(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
     let model_context = config.n_ctx as u32;
     let memory: Vec<DeviceMemory> = devices
@@ -1189,15 +1201,15 @@ pub(super) fn outlook(
     };
     let placement = place(&opts)?;
     let experts: u64 = placement.devices.iter().map(|device| device.experts).sum();
-    let expert = experts / (config.n_layer * config.experts.count).max(1) as u64;
+    let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
     // What a step uploads its misses through is taken out of the slots, as the store plans it
     // (`plan_transit` in `ares-model`): half of the experts of a layer that have no slot, at least
     // two rows' picks, at most an eighth of the slots.
     let slots = || placement.devices.iter().map(|device| device.slots);
     let outside = 1.0 - (slots().sum::<u64>() as f64 / experts.max(1) as f64).min(1.0);
     let sharing = if placement.tensor.is_some() { 2.0 } else { 1.0 };
-    let batch = (config.experts.count as f64 / sharing * outside / 2.0).ceil() as u64;
-    let transit = batch.max(2 * config.experts.used as u64) * expert;
+    let batch = (config.experts().count as f64 / sharing * outside / 2.0).ceil() as u64;
+    let transit = batch.max(2 * config.experts().used as u64) * expert;
     Ok(Outlook {
         slots: slots().map(|bytes| bytes - transit.min(bytes / 8)).collect(),
         experts,
@@ -1218,7 +1230,7 @@ pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
 /// touched and before the file is there; with a drafter that is not there either when one is
 /// `promised`.
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
-    let config = Config::from_gguf(gguf).map_err(model_error)?;
+    let config = mixture_config(gguf)?;
     // A table of the experts is kept for a model file by its own data, which is not there yet.
     let prune = options.expert_prune.filter(|prune| prune.rule != ares_cuda::PruneRule::Similar);
     let options = LoadOptions { expert_prune: prune, ..options.clone() };
@@ -1377,7 +1389,7 @@ fn log_taken(
         );
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
-        let all = config.n_layer * config.experts.count;
+        let all = config.n_layer * config.experts().count;
         tracing::info!(
             "experts: {all} in the file; {vram} slots in VRAM ({:.1} %), {ram_slots} in the RAM \
              tier of {} now ({:.1} %); the slots fill from what the routers pick",
@@ -1398,7 +1410,7 @@ fn log_taken(
             Bytes(report.weights),
             Bytes(report.pools),
             Bytes(report.buffers),
-            config.experts.count,
+            config.experts().count,
         );
     }
     Ok(())
@@ -1444,10 +1456,11 @@ fn expert_prune(
     config: &Config,
 ) -> Result<Option<PruneSetup>, LoadError> {
     let Some(asked) = options.expert_prune else { return Ok(None) };
-    if asked.from_rank > config.experts.used as u32 {
+    if asked.from_rank > config.experts().used as u32 {
         return Err(refuse(format!(
             "--expert-prune: rank {} of the {} picks of a row",
-            asked.from_rank, config.experts.used
+            asked.from_rank,
+            config.experts().used
         )));
     }
     let prune = ares_cuda::Prune::new(asked.rule, asked.from_rank - 1);

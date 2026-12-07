@@ -425,7 +425,7 @@ impl<'g> Session<'g> {
         }
         if model.part.prune.is_some() {
             pinned
-                .reserve("qwen4exp pruning mask", PruneMask::bytes(c.n_layer, c.experts.count))?;
+                .reserve("qwen4exp pruning mask", PruneMask::bytes(c.n_layer, c.experts().count))?;
         }
         let boards = parts.iter().map(Part::board).collect();
         let (feed, mask) =
@@ -437,7 +437,7 @@ impl<'g> Session<'g> {
         }
         let io_cpus = feed.store.io_cpus().to_vec();
         let ngram = NgramFeed::open(gguf, c, model.row_cache, model.part.max_slots, &io_cpus)?;
-        let used = c.experts.used as u32;
+        let used = c.experts().used as u32;
         let own = model.part.own_rows();
         let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);
 
@@ -583,7 +583,7 @@ impl<'g> Session<'g> {
         let placement = &self.placement;
         self.flow.lock_feed().fill(
             self.c.n_layer,
-            self.c.experts.count,
+            self.c.experts().count,
             &|layer, expert| placement.owner(layer, expert),
             experts_of,
         )
@@ -831,7 +831,7 @@ impl<'g> Session<'g> {
                         residual: &part.read_residual(rows)?,
                         core: &part.read_core_out(rows)?,
                         ffn: &part.read_ffn_out(rows)?,
-                        picks: picks_of(part.route_record(i), self.c.experts.used, dims.n_rows)?,
+                        picks: picks_of(part.route_record(i), self.c.experts().used, dims.n_rows)?,
                     };
                     probe.after(first_layer + i, out);
                 }
@@ -959,7 +959,7 @@ impl<'g> Session<'g> {
                     residual: &m.read_residual(rows)?,
                     core: &core,
                     ffn: &ffn,
-                    picks: picks_of(m.route_record(i), self.c.experts.used, dims.n_rows)?,
+                    picks: picks_of(m.route_record(i), self.c.experts().used, dims.n_rows)?,
                 };
                 probe.after(i, out);
             }

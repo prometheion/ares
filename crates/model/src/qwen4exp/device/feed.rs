@@ -67,7 +67,7 @@ pub(super) fn expert_map(
             stride: p.stride,
             len: p.len,
         });
-        map.insert_first(c.experts.count, &spans);
+        map.insert_first(c.experts().count, &spans);
     }
     Ok(map)
 }
@@ -137,9 +137,9 @@ impl Layout {
         let mut expert_bytes = 0u64;
         let shape_of = |moe: &Moe<'_>| ExpertShape {
             n_embd: c.n_embd as u32,
-            n_ff: c.experts.ff as u32,
-            n_experts: c.experts.count as u32,
-            top_k: c.experts.used as u32,
+            n_ff: c.experts().ff as u32,
+            n_experts: c.experts().count as u32,
+            top_k: c.experts().used as u32,
             gate_ty: moe.gate.ty(),
             down_ty: moe.down.ty(),
         };
@@ -161,15 +161,15 @@ impl Layout {
             // The MTP block's experts are a layer of the tiers like the model's, by their
             // heat; a link leaves out what VRAM does not hold (a link that waited for an
             // expert would cost what a token costs).
-            let shape = shape_of(&mtp.weights.layer.moe);
+            let shape = shape_of(mtp.weights.layer.moe());
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
-            mtp_bytes = Some((mtp.device, spec.slot_bytes * c.experts.count as u64));
+            mtp_bytes = Some((mtp.device, spec.slot_bytes * c.experts().count as u64));
             specs.push(spec);
             shapes.push(shape);
         }
         for at in 0..store_layers {
             let layer = at / per_layer;
-            let shape = shape_of(&w.layers[layer].moe);
+            let shape = shape_of(w.layers[layer].moe());
             let device = if per_layer > 1 {
                 at % per_layer
             } else {
@@ -178,7 +178,7 @@ impl Layout {
                     .ok_or_else(|| Error::invalid(format!("layer {layer} is on no device")))?
             };
             let spec = spec_of(&shape, device, &format!("layer {layer}"), false)?;
-            expert_bytes += spec.slot_bytes * c.experts.count as u64 / per_layer as u64;
+            expert_bytes += spec.slot_bytes * c.experts().count as u64 / per_layer as u64;
             specs.push(spec);
             shapes.push(shape);
         }

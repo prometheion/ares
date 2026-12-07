@@ -179,7 +179,7 @@ fn a_mixtures_block_is_written_with_its_experts_alone_smaller() {
             let written = write(&source, level, &path);
             assert!(qwen4exp::MtpWeights::is_block_file(&written), "{name}");
             let head = qwen4exp::MtpWeights::load(&written, &config).unwrap();
-            let moe = &head.layer.moe;
+            let moe = head.layer.moe();
             assert_eq!((moe.gate.ty(), moe.up.ty(), moe.down.ty()), (gate, gate, down), "{name}");
             for tensor in written.tensors() {
                 let before = source.tensor(&tensor.name).unwrap();

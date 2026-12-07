@@ -131,7 +131,7 @@ impl Part {
         let act = 3 * rows * row;
         let len = act + Kernels::quantized_activation_bytes(c.n_embd as u32, MAX_BATCH);
         let saved = part.f.slot_bytes * u64::from(opts.max_slots);
-        let count_bytes = c.experts.count as u64 * 4;
+        let count_bytes = c.experts().count as u64 * 4;
         ledger.reserve("qwen4exp MTP block input", len + saved + count_bytes)?;
         let counts = DeviceBuffer::new(device, count_bytes)?;
         counts.write(0, &vec![0u8; count_bytes as usize])?;
@@ -145,9 +145,9 @@ impl Part {
             counts,
             counts_host: PinnedBuffer::new(device, count_bytes as usize)?,
         });
-        part.prune = Some(PartPrune::drafter(device, ledger, c.experts.count)?);
+        part.prune = Some(PartPrune::drafter(device, ledger, c.experts().count)?);
         part.set_inbox_ring(device, INBOX_RING)?;
-        part.measure_experts(&[&w.layer.moe]);
+        part.measure_experts(&[w.layer.moe()]);
         Ok(part)
     }
 

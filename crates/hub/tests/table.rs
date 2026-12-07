@@ -114,7 +114,7 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                 "qwen3.8-flash-next" => {
                     let config = ares_model::qwen4exp::Config::from_gguf(&gguf).expect(&at);
                     ares_model::qwen4exp::Weights::load(&gguf, &config).expect(&at);
-                    assert_eq!((config.n_layer, config.experts.count), (48, 512), "{at}");
+                    assert_eq!((config.n_layer, config.experts().count), (48, 512), "{at}");
                     assert_eq!(gguf.tensors().len(), 1224, "{at}");
                 }
                 _ => {
@@ -123,7 +123,7 @@ fn the_header_of_every_quant_is_a_model_of_the_size_of_its_files() {
                     let config = ares_model::qwen4exp::Config::from_gguf(&gguf).expect(&at);
                     ares_model::qwen4exp::Weights::load(&gguf, &config).expect(&at);
                     ares_model::qwen4exp::MtpWeights::load(&gguf, &config).expect(&at);
-                    let shape = (config.n_layer, config.n_nextn, config.experts.count);
+                    let shape = (config.n_layer, config.n_nextn, config.experts().count);
                     assert_eq!(shape, (40, 1, 256), "{at}");
                     assert_eq!((config.n_embd, config.n_ctx), (2048, 1 << 20), "{at}");
                     assert_eq!(gguf.tensors().len(), 912, "{at}");

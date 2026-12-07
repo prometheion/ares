@@ -463,18 +463,18 @@ fn submit_sampled(
 /// test compares with the session's answer, whose experts all have slots, is
 /// therefore an answer from a store that was filled.
 fn warm(model: &Qwen4Exp) {
-    let n_experts = model.config().experts.count as u32;
+    let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     assert!(
-        vram_slots >= model.config().n_layer * model.config().experts.count,
+        vram_slots >= model.config().n_layer * model.config().experts().count,
         "every expert has a slot"
     );
     if let Some((vram_slots, _)) = model.mtp_slots() {
-        assert!(vram_slots >= model.config().experts.count, "every expert of the MTP block");
+        assert!(vram_slots >= model.config().experts().count, "every expert of the MTP block");
     }
     model.take_store_stats();
 }
@@ -561,7 +561,7 @@ fn session_answer_near(
     model.part.near_pages = near;
     let opts = SessionOptions { model, ram_tier: Some(64 << 20), ..SessionOptions::default() };
     let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the session opens");
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     let chunks = prompt.chunks(MAX_ROWS as usize).count();
     let mut pick = 0;
@@ -951,14 +951,14 @@ fn k_and_v_beyond_vram_change_no_token() {
 
 /// Fills the tiers as [`warm`] does; whether every expert has a slot in VRAM.
 fn fill_every_slot(model: &Qwen4Exp) -> bool {
-    let n_experts = model.config().experts.count as u32;
+    let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     model.take_store_stats();
-    vram_slots >= model.config().n_layer * model.config().experts.count
+    vram_slots >= model.config().n_layer * model.config().experts().count
 }
 
 /// A prompt read in slices of up to 64 rows, on the many-row kernels, with every expert

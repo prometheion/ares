@@ -588,7 +588,7 @@ fn calibrate(args: &Args) -> Result<(), AnyError> {
     let out = args.out.clone().ok_or("--out FILE is needed")?;
     let mut session = open(args, &gguf, &c, &w, None, Some(8))?;
     let mut writer = near::CalibrationWriter::create(&out, &c)?;
-    let k = c.experts.used;
+    let k = c.experts().used;
     for tokens in &texts {
         session.restart(0)?;
         let take = tokens.len().min(args.tokens);

@@ -156,7 +156,7 @@ fn session<'g>(
 ) -> Session<'g> {
     let opts = options(devices.len(), c.n_layer, kv);
     let mut session = Session::open(gguf, c, w, devices, opts).expect("the model opens");
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     let fill = session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     // Whether the room or the fill was short.
     let slots: usize = {
@@ -165,7 +165,7 @@ fn session<'g>(
     };
     assert_eq!(
         fill.uploads as usize,
-        c.n_layer * c.experts.count,
+        c.n_layer * c.experts().count,
         "every expert has a slot: {slots} slots in VRAM, {fill:?}"
     );
     session
@@ -447,7 +447,7 @@ fn every_layer_of_wide_steps_matches_the_reference() {
         opts.model.part.max_rows = 256;
         let mut session =
             Session::open(&gguf, &c, &w, devices.clone(), opts).expect("the model opens");
-        let present = c.experts.count as u32 / 2;
+        let present = c.experts().count as u32 / 2;
         session.fill(&mut |_| (0..present).collect()).expect("the tiers fill");
         let steps = [9usize, 64, 5, 256, 1, 17];
         let all = synthetic.shape.tokens(steps.iter().sum(), 3);
@@ -611,7 +611,7 @@ fn the_second_devices_role_is_timed_at_load() {
     assert_eq!(trial.kept, fastest.choice);
     assert_eq!(tensor.choice, trial.kept);
     // The model as placed: a prompt in slices of the decode kernels and a wide step.
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     let mut state = SequenceState::new(&c);
     let prompt = synthetic.shape.tokens(8 + 40, 9);
@@ -722,9 +722,9 @@ fn wide_steps(devices: &[Device], precision: Precision, slots: Slots) {
         // The least the store gives a layer: the experts of a step of eight rows.
         let shape = ExpertShape {
             n_embd: c.n_embd as u32,
-            n_ff: c.experts.ff as u32,
-            n_experts: c.experts.count as u32,
-            top_k: c.experts.used as u32,
+            n_ff: c.experts().ff as u32,
+            n_experts: c.experts().count as u32,
+            top_k: c.experts().used as u32,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
         };
@@ -737,7 +737,7 @@ fn wide_steps(devices: &[Device], precision: Precision, slots: Slots) {
     opts.model.part.cells = 512;
     let mut session =
         Session::open(&gguf, &c, &w, devices.to_vec(), opts).expect("the model opens");
-    let present = if few_slots { 6 } else { c.experts.count as u32 / 2 };
+    let present = if few_slots { 6 } else { c.experts().count as u32 / 2 };
     session.fill(&mut |_| (0..present).collect()).expect("the tiers fill");
     let mut state = SequenceState::new(&c);
     let prompt = synthetic.shape.tokens(9 + 64 + 256 + 3, 9);
@@ -916,12 +916,12 @@ fn run_with_misses_tuned(
     };
     let want = run(&mut session(&gguf, &c, &w, devices.to_vec(), CacheFormat::Q8));
 
-    let slots = c.experts.used * 8;
+    let slots = c.experts().used * 8;
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
     };
@@ -931,7 +931,7 @@ fn run_with_misses_tuned(
     opts.model.serve = serve;
     tune(&c, &mut opts);
     let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     session.take_store_stats();
     let got = run(&mut session);
@@ -1027,18 +1027,18 @@ fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
     let w = Weights::load(&gguf, &c).unwrap();
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
     };
-    let slots = c.experts.used * 8 * layers_per_device(c.n_layer, devices.len());
+    let slots = c.experts().used * 8 * layers_per_device(c.n_layer, devices.len());
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
     opts.model.serve = Serve::Stream;
     let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     let texts = [synthetic.shape.tokens(56, 29), synthetic.shape.tokens(56, 30)];
     let mut run = |text: &[u32]| -> Vec<Vec<f32>> {
@@ -1198,12 +1198,12 @@ fn layers_with_misses_of(
     let text = synthetic.shape.tokens(56, 29);
     let mut whole = session(&gguf, &c, &w, devices.to_vec(), CacheFormat::Q8);
 
-    let slots = c.experts.used * 8;
+    let slots = c.experts().used * 8;
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty,
         down_ty,
     };
@@ -1220,7 +1220,7 @@ fn layers_with_misses_of(
     let ram = (store_layers * slots) as u64 * shape.slot_bytes().unwrap();
     opts.ram_tier = opts.ram_tier.map(|tier| tier.max(ram));
     let mut missing = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     missing.fill(&mut |_| (0..n_expert).collect()).unwrap();
     missing.take_store_stats();
 
@@ -1319,16 +1319,16 @@ fn experts_a_wide_step_misses_computed_on_the_cpu_differ_by_their_rounding() {
         opts.model.part.max_rows = 64;
         opts
     };
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty,
         down_ty,
     };
-    let slots = c.experts.used * 8;
+    let slots = c.experts().used * 8;
     let layers_per_device = layers_per_device(c.n_layer, devices.len());
     for serve in [Serve::Cpu, Serve::Measured] {
         // A run with every expert in its slot, in wide steps too, from the start of the text.
@@ -1497,9 +1497,9 @@ fn check_expert_types(
     if let Some(choice) = choice {
         let shape = ExpertShape {
             n_embd: c.n_embd as u32,
-            n_ff: c.experts.ff as u32,
-            n_experts: c.experts.count as u32,
-            top_k: c.experts.used as u32,
+            n_ff: c.experts().ff as u32,
+            n_experts: c.experts().count as u32,
+            top_k: c.experts().used as u32,
             gate_ty,
             down_ty,
         };
@@ -1525,7 +1525,7 @@ fn check_expert_types(
                 );
             }
         }
-        let n_expert = c.experts.count as u32;
+        let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
         session
     };
@@ -1623,8 +1623,8 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
         let c = Config::from_gguf(&gguf).unwrap();
         let info = gguf.tensor("blk.0.ffn_down_exps.weight").expect("layer 0 has experts");
         assert_eq!(info.ty, GgmlType::BF16);
-        let per_expert = (info.size as usize) / c.experts.count;
-        for expert in 0..c.experts.count {
+        let per_expert = (info.size as usize) / c.experts().count;
+        for expert in 0..c.experts().count {
             let at = info.offset as usize + expert * per_expert;
             bytes[at..at + 2].copy_from_slice(&0x4789u16.to_le_bytes());
         }
@@ -1633,7 +1633,7 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.part.max_rows = 64;
     let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
@@ -1646,7 +1646,7 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
             .collect();
         // Layer 0's experts, on the devices that own them.
         assert!(!found.is_empty(), "the store found no expert beyond f16");
-        assert!(found.len() <= c.experts.count, "{} experts found", found.len());
+        assert!(found.len() <= c.experts().count, "{} experts found", found.len());
         assert!(found.iter().all(|largest| *largest == 70144.0), "{found:?}");
     }
     let prompt = synthetic.shape.tokens(40, 3);
@@ -1729,7 +1729,7 @@ fn float_path_types_match_the_reference(part: usize) {
         opts.model.part.max_rows = 64;
         let mut session =
             Session::open(&gguf, &c, &w, devices.clone(), opts).expect("the model opens");
-        let n_expert = c.experts.count as u32;
+        let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
         let steps = [8usize, 5, 1, 17, 3];
         let all = synthetic.shape.tokens(steps.iter().sum(), 3);
@@ -1886,16 +1886,16 @@ fn the_profile_times_steps_by_kind() {
     // while the host records timed events.
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
     };
-    let slots = (c.experts.used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
+    let slots = (c.experts().used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
     opts.model.slot_bytes = Some(slots * shape.slot_bytes().unwrap());
     let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
-    let n_expert = c.experts.count as u32;
+    let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     let text = synthetic.shape.tokens(32, 2);
     let rows = |tokens| Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last };
@@ -1935,13 +1935,13 @@ fn a_long_step_that_misses_experts_ends() {
     let w = Weights::load(&gguf, &c).unwrap();
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
     };
-    let slots = (c.experts.used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
+    let slots = (c.experts().used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
     let text = synthetic.shape.tokens(96, 3);
     for serve in [Serve::Stream, Serve::Measured] {
         let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
@@ -1949,7 +1949,7 @@ fn a_long_step_that_misses_experts_ends() {
         opts.model.serve = serve;
         opts.model.stall = std::time::Duration::from_secs(20);
         let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
-        let n_expert = c.experts.count as u32;
+        let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).unwrap();
         session.take_store_stats();
         for tokens in text.chunks(8) {
@@ -1995,7 +1995,7 @@ fn pruning_touches_only_what_the_file_alone_holds() {
         }
         logits
     };
-    let n_expert = c.experts.count;
+    let n_expert = c.experts().count;
     // Each expert's most similar ones: its next numbers, nearer first.
     let key = ProfileKey::new(b"made-up model", c.n_layer as u32, n_expert as u32);
     let mut near = ExpertNeighbours::new(key, 4);
@@ -2032,13 +2032,13 @@ fn pruning_touches_only_what_the_file_alone_holds() {
     // are only in the file.
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
+        n_ff: c.experts().ff as u32,
         n_experts: n_expert as u32,
-        top_k: c.experts.used as u32,
+        top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
     };
-    let per_layer = c.experts.used * 8;
+    let per_layer = c.experts().used * 8;
     let slots = (per_layer * layers_per_device(c.n_layer, devices.len())) as u64;
     for (rule, weights) in [
         (PruneRule::Skip, PruneWeights::Keep),

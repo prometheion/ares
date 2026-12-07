@@ -640,7 +640,7 @@ fn run() -> Result<(), AnyError> {
     }
     // The recorded routing: the tiers are filled from it, and two devices
     // that share the layers divide the experts by it.
-    let mut counts = vec![vec![0u32; c.experts.count]; c.n_layer];
+    let mut counts = vec![vec![0u32; c.experts().count]; c.n_layer];
     for path in &args.profile {
         routing(path, &mut counts)?;
     }
@@ -864,13 +864,13 @@ fn run() -> Result<(), AnyError> {
     }
 
     if !args.profile.is_empty() {
-        let mut counts = vec![vec![0u32; c.experts.count]; c.n_layer];
+        let mut counts = vec![vec![0u32; c.experts().count]; c.n_layer];
         for path in &args.profile {
             routing(path, &mut counts)?;
         }
         let fill = session.fill(&mut |layer| {
             let mut order: Vec<u32> =
-                (0..c.experts.count as u32).filter(|e| counts[layer][*e as usize] > 0).collect();
+                (0..c.experts().count as u32).filter(|e| counts[layer][*e as usize] > 0).collect();
             order.sort_by_key(|e| std::cmp::Reverse(counts[layer][*e as usize]));
             order
         })?;
@@ -889,7 +889,7 @@ fn run() -> Result<(), AnyError> {
 
     for name in &args.check {
         let tokens = tokens_of(&format!("{name}.tokens.txt"))?;
-        let mut counts = vec![vec![0u32; c.experts.count]; c.n_layer];
+        let mut counts = vec![vec![0u32; c.experts().count]; c.n_layer];
         let given = routing(&format!("{name}.q4route"), &mut counts)?;
         let want: Vec<f32> = std::fs::read(format!("{name}.prompt-logits.f32"))?
             .as_chunks::<4>()

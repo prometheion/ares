@@ -155,8 +155,8 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
         n_layer: c.n_layer,
         wide: c.wide(),
         n_embd: c.n_embd,
-        used: c.experts.used,
-        n_experts: c.experts.count,
+        used: c.experts().used,
+        n_experts: c.experts().count,
     };
     let texts = args.get("--text-file").ok_or("--text-file A.txt,B.txt is needed")?;
     for path in texts.split(',') {
@@ -462,7 +462,12 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let w = Weights::load(&gguf, &c)?;
     println!(
         "{} layers, {} experts of which {} are picked, mixer rank {}, {} streams of {}",
-        c.n_layer, c.experts.count, c.experts.used, c.mixer_rank, c.n_stream, c.n_embd
+        c.n_layer,
+        c.experts().count,
+        c.experts().used,
+        c.mixer_rank,
+        c.n_stream,
+        c.n_embd
     );
     for path in inputs.split(',') {
         let (dims, rows) = load(path, limit)?;

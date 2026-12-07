@@ -171,7 +171,7 @@ fn whole_layers(c: &Config, w: &Weights<'_>) -> Result<Vec<u64>, ModelError> {
 
 /// Bytes of one routed expert of `layer` in the file.
 fn expert_bytes(w: &Weights<'_>, layer: usize) -> u64 {
-    let moe = &w.layers[layer].moe;
+    let moe = w.layers[layer].moe();
     (moe.gate.expert_bytes() + moe.up.expert_bytes() + moe.down.expert_bytes()) as u64
 }
 
@@ -331,7 +331,7 @@ impl Placement {
         }
         let head = head_bytes(w);
         let all_experts: u64 =
-            (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts.count as u64).sum();
+            (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
         let mut plans = Vec::with_capacity(2);
         for (device, memory) in devices.iter().enumerate() {
             let role = if device == choice.mixer { Role::Mixer } else { Role::Worker };
@@ -417,7 +417,7 @@ impl Placement {
         let step = frame.step_bytes(opts);
         let fixed = dense + drafters + inbox + state + frame.pool_bytes() + step + MARGIN;
         let experts: u64 =
-            layers.clone().map(|l| expert_bytes(w, l) * c.experts.count as u64).sum();
+            layers.clone().map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
         // The fewest slots a step can need of every layer must fit as well;
         // the store checks that when it is planned.
         Ok(memory.budget.checked_sub(fixed).map(|left| DevicePlan {
@@ -547,7 +547,7 @@ impl Placement {
     pub fn owners(&self, c: &Config) -> Vec<u8> {
         (0..c.n_layer)
             .flat_map(|layer| {
-                (0..c.experts.count as u32).map(move |expert| self.owner(layer, expert) as u8)
+                (0..c.experts().count as u32).map(move |expert| self.owner(layer, expert) as u8)
             })
             .collect()
     }

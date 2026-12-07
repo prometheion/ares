@@ -57,7 +57,7 @@ fn the_made_up_model_loads_as_described() {
     let weights = Weights::load(&gguf, &config).expect("weights");
     assert_eq!(weights.layers.len(), s.n_layer);
     assert!(weights.layers[1].ngram.is_some() && weights.layers[0].ngram.is_none());
-    let moe = &weights.layers[0].moe;
+    let moe = weights.layers[0].moe();
     assert_eq!(moe.gate.n_expert(), s.n_expert);
     assert_eq!(moe.down.expert(3).rows(), s.n_embd);
     assert_eq!(moe.down.expert(3).cols(), s.expert_ff);
@@ -91,7 +91,7 @@ fn a_file_that_does_not_describe_the_architecture_is_refused() {
     let model = Synthetic::small(1);
     let gguf = open("shape", &model.bytes());
     let mut config = Config::from_gguf(&gguf).expect("config");
-    config.experts.ff += 1;
+    config.mixture.as_mut().expect("experts").ff += 1;
     let err = Weights::load(&gguf, &config).unwrap_err();
     assert!(
         matches!(err, Error::File(FileError::TensorShape { ref name, .. }) if name.contains("ffn_gate_exps"))
@@ -296,7 +296,7 @@ fn the_router_picks_distinct_experts_in_rank_order() {
     let window = reference
         .window_observed(&SequenceState::new(&config), &toks, LogitRows::None, &mut recorder)
         .expect("window");
-    let k = config.experts.used;
+    let k = config.experts().used;
     let mut seen = std::collections::BTreeSet::new();
     for (layer, routing) in window.routing.iter().enumerate() {
         for row in 0..toks.len() {
@@ -311,7 +311,7 @@ fn the_router_picks_distinct_experts_in_rank_order() {
         }
     }
     // The made-up router spreads its picks: most experts of most layers are used.
-    assert!(seen.len() > config.n_layer * config.experts.count * 3 / 4, "{}", seen.len());
+    assert!(seen.len() > config.n_layer * config.experts().count * 3 / 4, "{}", seen.len());
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn an_expert_or_a_table_row_nobody_asked_for_is_never_read() {
     for (i, &token) in toks.iter().enumerate() {
         used_rows.extend(pieces::ngram_rows(ngram, token, &toks[..i]));
     }
-    let k = config.experts.used;
+    let k = config.experts().used;
     let mut poisoned = bytes.clone();
     // The file offset and the size of a tensor's data.
     let offset_of = |name: &str| {
@@ -353,8 +353,8 @@ fn an_expert_or_a_table_row_nobody_asked_for_is_never_read() {
         assert!(picked.len() <= toks.len() * k + 1);
         for what in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
             let (ptr, len) = offset_of(&format!("blk.{layer}.{what}.weight"));
-            let per = len / config.experts.count;
-            for e in (0..config.experts.count as u32).filter(|e| !picked.contains(e)) {
+            let per = len / config.experts().count;
+            for e in (0..config.experts().count as u32).filter(|e| !picked.contains(e)) {
                 poison(ptr + e as usize * per, per);
                 poisoned_experts += 1;
             }
@@ -390,7 +390,7 @@ fn quantized_experts_and_table_rows_are_decoded_where_they_lie() {
     let gguf = open("quantized", &model.bytes());
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
-    assert_eq!(weights.layers[0].moe.down.ty(), GgmlType::Q8_0);
+    assert_eq!(weights.layers[0].moe().down.ty(), GgmlType::Q8_0);
     assert_eq!(weights.ngram_table.as_ref().expect("table").ty(), GgmlType::Q8_0);
     assert_eq!(weights.layers[0].attn_mixer.down.ty(), GgmlType::BF16);
     let reference = Reference::new(&config, &weights);
@@ -403,7 +403,7 @@ fn quantized_experts_and_table_rows_are_decoded_where_they_lie() {
 
     // The output of the mixture of layer 0 for row 0, recomputed here from
     // the stacked tensors decoded as a whole.
-    let (n, ff, k) = (config.n_embd, config.experts.ff, config.experts.used);
+    let (n, ff, k) = (config.n_embd, config.experts().ff, config.experts().used);
     let m = &recorder.tensor_of(Some(0), "ffn_in").expect("tap")[..n];
     let out = &recorder.tensor_of(Some(0), "ffn_out").expect("tap")[..n];
     let decode = |name: &str| {
@@ -444,7 +444,7 @@ fn quantized_experts_and_table_rows_are_decoded_where_they_lie() {
         shared("ffn_down_shexp"),
         shared("ffn_gate_inp_shexp"),
     );
-    let sff = config.experts.shared_ff;
+    let sff = config.experts().shared_ff;
     let dotm =
         |w: &[f32]| -> f64 { w.iter().zip(m).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum() };
     let act: Vec<f64> = (0..sff)
@@ -505,7 +505,7 @@ fn the_made_up_model_gives_what_llama_cpp_computed_for_it() {
     );
 
     // The routed experts (llama.cpp gives them in no particular order).
-    let k = config.experts.used;
+    let k = config.experts().used;
     let routed = |layer: usize, row: usize| {
         let mut ids = window.routing[layer].ids[row * k..(row + 1) * k].to_vec();
         ids.sort_unstable();

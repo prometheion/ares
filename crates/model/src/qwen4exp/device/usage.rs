@@ -370,7 +370,7 @@ pub fn profile_key(gguf: &Gguf, c: &Config) -> ProfileKey {
     for part in 0..gguf.n_parts() {
         crate::files::identity(gguf.path(part as u16), &mut identity);
     }
-    ProfileKey::new(&identity, c.n_layer as u32, c.experts.count as u32)
+    ProfileKey::new(&identity, c.n_layer as u32, c.experts().count as u32)
 }
 
 /// Seeds the heat of `store` with `profile` and fills the tiers from it in one

@@ -239,7 +239,7 @@ impl Reference<'_, '_> {
 
         let (m, inj) = self.read(&head.layer.ffn_mixer, &r, n);
         observer.tensor(Some(layer), "ffn_in", n, &m);
-        let (out, routing) = self.moe(&head.layer.moe, &m, n, layer, observer);
+        let (out, routing) = self.feed_forward(&head.layer.ffn, &m, n, layer, observer);
         observer.tensor(Some(layer), "ffn_out", n, &out);
         self.write(&mut r, &out, &inj, n);
         observer.tensor(Some(layer), "layer_out", n, &r);
@@ -321,9 +321,11 @@ impl Reference<'_, '_> {
 }
 
 /// The configuration of the MTP block of a model as a model of one layer:
-/// what a device part that runs the block alone is built from.
+/// what a device part that runs the block alone is built from (the mixture's,
+/// whose block has experts).
 pub(crate) fn mtp_config(c: &Config) -> Config {
-    Config { n_layer: 1, attention_layers: vec![true], ngram: None, ..c.clone() }
+    let feed_forward = vec![c.block_feed_forward.unwrap_or(crate::qwen4exp::FeedForward::Experts)];
+    Config { n_layer: 1, attention_layers: vec![true], ngram: None, feed_forward, ..c.clone() }
 }
 
 /// One of the block's input projections times `n` rows.

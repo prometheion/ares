@@ -59,7 +59,7 @@ pub(super) fn open_part(
 /// at most `opts.slot_bytes`.
 pub(super) fn slot_room(free: u64, layout: &Layout, c: &Config, opts: &ModelOptions) -> u64 {
     let layers = layout.specs.len() as u64;
-    let tables = 4 * layers * c.experts.count as u64;
+    let tables = 4 * layers * c.experts().count as u64;
     let shares = match opts.serve {
         Serve::Stream => 0,
         _ => {
@@ -85,7 +85,7 @@ pub(super) fn store_config(
     room: &[u64],
 ) -> StoreConfig {
     let rows = opts.part.max_rows.min(MAX_BATCH);
-    let mut config = StoreConfig::new(rows, c.experts.used as u32, vram, ram);
+    let mut config = StoreConfig::new(rows, c.experts().used as u32, vram, ram);
     if let Some(reserve) = opts.reserve {
         config.vram_reserve = reserve;
     }
@@ -114,12 +114,12 @@ pub(super) fn open_feed(
     device: &Device,
 ) -> Result<(Feed, Option<Arc<PruneMask>>), ModelError> {
     let firsts = (0..placement.n_devices()).map(|d| placement.part(c, d).first).collect();
-    let mut feed = Feed::new(store, boards, firsts, layout.clone(), c.experts.used as u32);
+    let mut feed = Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32);
     feed.set_read_ahead(opts.read_ahead);
     let mask = match opts.part.prune {
         Some(_) => {
-            let mask = Arc::new(PruneMask::new(device, c.n_layer, c.experts.count)?);
-            feed.set_prune(mask.clone(), prune::owners(placement, c), c.experts.count);
+            let mask = Arc::new(PruneMask::new(device, c.n_layer, c.experts().count)?);
+            feed.set_prune(mask.clone(), prune::owners(placement, c), c.experts().count);
             Some(mask)
         }
         None => None,

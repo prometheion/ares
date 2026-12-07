@@ -99,7 +99,7 @@ fn main() -> Result<(), AnyError> {
         "{rows} rows, rule {rule:?}; columns: max |diff|, worst row rel rms, median row rel rms"
     );
 
-    let (k, ix) = (config.experts.used, &config.indexer);
+    let (k, ix) = (config.experts().used, &config.indexer);
     let mut worst_layer_out = 0.0f64;
     for layer in 0..config.n_layer {
         let attention = config.is_attention(layer);

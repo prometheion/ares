@@ -99,8 +99,8 @@ fn the_file_has_the_sizes_of_the_model_card() {
     let config = Config::from_gguf(&gguf).expect("config");
     Weights::load(&gguf, &config).expect("weights");
     assert_eq!((config.n_layer, config.n_nextn, config.n_embd, config.n_stream), (40, 1, 2048, 4));
-    assert_eq!((config.experts.count, config.experts.used), (256, 8));
-    assert_eq!((config.experts.ff, config.experts.shared_ff), (512, 512));
+    assert_eq!((config.experts().count, config.experts().used), (256, 8));
+    assert_eq!((config.experts().ff, config.experts().shared_ff), (512, 512));
     assert_eq!(config.mixer_rank, 256);
     assert_eq!(config.n_ctx, 1 << 20);
     assert_eq!(config.n_attention_layers(), 10);
@@ -278,8 +278,8 @@ fn the_mtp_block_guesses_what_the_trunk_writes() {
         eprintln!(
             "RES the block ({which}, experts {} / {}): one link right {right} of {asked}; chains \
              of three links accepted {accepted:?} of {offered:?} ({:.0} s)",
-            head.layer.moe.gate.ty(),
-            head.layer.moe.down.ty(),
+            head.layer.moe().gate.ty(),
+            head.layer.moe().down.ty(),
             started.elapsed().as_secs_f64()
         );
         // A block that is wired wrongly guesses next to nothing.

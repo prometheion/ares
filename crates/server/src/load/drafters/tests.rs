@@ -135,7 +135,7 @@ fn a_drafter_by_kind_is_fetched_written_in_both_levels_and_not_fetched_again() {
     for (level, ty) in [(Level::Q4, GgmlType::Q4_0), (Level::Q2, GgmlType::Q2_0)] {
         let file = Gguf::open(files.level(level)).unwrap();
         let block = ares_model::qwen4exp::MtpWeights::load(&file, &config).unwrap();
-        assert_eq!((block.layer.moe.gate.ty(), block.layer.moe.down.ty()), (ty, ty));
+        assert_eq!((block.layer.moe().gate.ty(), block.layer.moe().down.ty()), (ty, ty));
     }
 
     // While nothing is chosen, a loader that chooses nothing takes the one Q2 is held against.

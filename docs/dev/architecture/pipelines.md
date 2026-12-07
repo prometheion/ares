@@ -362,10 +362,12 @@ parentheses where an agent runs now):
   follow (a wide residual's scratch, the indexer's key pages, carries in the slot). `qwen35`
   fills one stream and no indexer. Test: `qwen35`'s estimates, pages and checkpoints byte for
   byte as before; the 27B decode A B A B.
-- **Q5** (`qwen4exp`, after `memplan` and `mtpmix`): the configuration with a feed-forward kind
+- **Q5** (`qwen4exp`, done): the configuration with a feed-forward kind
   per layer (`feed_forward_length`), the tensors and the MTP block with either, the reference's
   dense feed-forward. The mixture refuses a dense file by name, the server too until Q8. Test:
   the reference against llama.cpp's on Q3's files; every mixture test unchanged.
+  (`Config::feed_forward`, `FeedForward`, `Config::experts()` where only a mixture can be,
+  `Config::mixture_only`; `weights::FeedForwardWeights`, `Layer::moe()`.)
 - **Q6** (`blocks/indexer.rs`, `blocks/mixer.rs`, beside step 9): the indexer and the stream
   mixer out of `qwen4exp/device` into blocks over Q2's traits; the mixture calls them. Test: the
   `qwen4exp` GPU suites give the same bits; the 35B decode A B A B.

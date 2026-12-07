@@ -630,7 +630,7 @@ impl Frame {
         s.out = take!(rows * n * 4);
         let (rec, att) = (u64::from(any_recurrent), u64::from(any_attention));
         s.rope = take!(rows * att * (c.attention.rope.dim as u64 / 2) * 8);
-        let shared_ff = c.experts.shared_ff as u64;
+        let shared_ff = c.experts().shared_ff as u64;
         s.act = take!(act_bytes((rec * vd).max(att * hq).max(shared_ff), rows));
         // Three groups of buffers that a layer uses one after the other: the read of a
         // stream mixer's, the recurrent or attention half's, and the n-gram block's (which
@@ -695,9 +695,9 @@ impl Frame {
         s.status = take!(16);
         let expert_shape = ares_cuda::ExpertShape {
             n_embd: n as u32,
-            n_ff: c.experts.ff as u32,
-            n_experts: c.experts.count as u32,
-            top_k: c.experts.used as u32,
+            n_ff: c.experts().ff as u32,
+            n_experts: c.experts().count as u32,
+            top_k: c.experts().used as u32,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
         };
@@ -738,7 +738,7 @@ impl Frame {
             s.m_raw = take!(rows * n * 4);
             s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
             s.float_f16 = take!(wide::float_f16_bytes(streams, wide, n, opts.max_rows));
-            s.addresses = take!(wide::ROUNDS * 8 * c.experts.count as u64);
+            s.addresses = take!(wide::ROUNDS * 8 * c.experts().count as u64);
             s.plan_rows = take!(wide::plan_bytes(&expert_shape, opts.max_rows));
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(opts.max_rows));
             s.experts_f16 = take!(expert_shape.rows_activation_bytes(opts.max_rows));
@@ -797,12 +797,12 @@ impl Frame {
                 (u64::from(x_flags) * 4).next_multiple_of(64) + rows * n * 4
             },
             owner_bytes: if shape.role == Role::Mixer {
-                (shape.shares.len() as u64 * c.experts.count as u64).next_multiple_of(64)
+                (shape.shares.len() as u64 * c.experts().count as u64).next_multiple_of(64)
             } else {
                 0
             },
             addr_stage: if opts.max_rows > MAX_BATCH {
-                wide::ROUNDS * 8 * c.experts.count as u64
+                wide::ROUNDS * 8 * c.experts().count as u64
             } else {
                 0
             },

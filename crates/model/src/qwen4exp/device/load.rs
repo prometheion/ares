@@ -381,7 +381,7 @@ impl<'g> Layout<'g> {
                 indexer_k_norm: self.floats(&a.indexer_k_norm),
             }),
         };
-        let moe = &w.moe;
+        let moe = w.moe();
         if moe.gate.ty() != moe.up.ty() {
             return Err(invalid(format!(
                 "{}: gate is {} and up is {}; the expert kernels take one type for both",
@@ -392,9 +392,9 @@ impl<'g> Layout<'g> {
         }
         let shape = ExpertShape {
             n_embd: c.n_embd as u32,
-            n_ff: c.experts.ff as u32,
-            n_experts: c.experts.count as u32,
-            top_k: c.experts.used as u32,
+            n_ff: c.experts().ff as u32,
+            n_experts: c.experts().count as u32,
+            top_k: c.experts().used as u32,
             gate_ty: moe.gate.ty(),
             down_ty: moe.down.ty(),
         };
