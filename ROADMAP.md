@@ -22,7 +22,8 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
   - #192 the MTP block's experts in the tiers;
-  - #199 a drafts test that tells a fault from noise.
+  - #199 a drafts test that tells a fault from noise;
+  - #247 a drafter that costs more than it gains is not used.
 - **The miss path and correctness:**
   - #13 the miss path, including AVX-512 CPU experts;
   - #183 the 35B's drift from the reference;
@@ -33,7 +34,10 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 - **Memory and the prompt cache with K and V in RAM:**
   - #195 short turns after a long history;
   - #198 a second turn that replays the history;
-  - #194 prompts on a card that cannot lend VRAM.
+  - #194 prompts on a card that cannot lend VRAM;
+  - #245 the near pages of K and V for the running request, not idle conversations;
+  - #246 a long conversation's next turn that loses its tail, and says nothing;
+  - #248 a RAM tier that holds every expert the RAM allows, so prompts stop reading the drive.
 - **Correctness first:** #220 the CPU's expert sums under heavy I/O load; #221 the MTP drafts test under load.
 - **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #196 two cards slower than one on long prompts.
@@ -87,7 +91,7 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 - **The 27B's gaps and prompt attention:** #18, #15. (Few-row steps, #14, moved to step 3.)
 - **Measured choices:** #150, #57.
 - **Experts with gate and up in two types:** #27.
-- **GPU classes:** #25 (Blackwell beyond one card, FP4/FP8), #26 (Turing, help wanted).
+- **GPU classes:** #25 (Blackwell beyond one card, FP4/FP8; #249 the per-matrix scale of NVFP4 files), #26 (Turing, help wanted).
 
 ## 6. Vulkan to parity
 
