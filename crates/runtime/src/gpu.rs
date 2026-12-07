@@ -44,7 +44,7 @@ use crate::model::{
     Backend, DeviceContext, DeviceModel, DeviceTransfer, Model, ModelError, Split, StepContext,
     TowerJob, TransferContext,
 };
-use crate::profile::{ProfileLog, StepProfile};
+use crate::profile::{ProfileLog, StepProfile, StepTimes};
 use crate::ram::{Machine, PinnedRam};
 use crate::record::{self, RecordView};
 use crate::sync::{Bell, WakeCounts, Woke};
@@ -1369,14 +1369,16 @@ impl<B: Backend> Worker<B> {
 
         if let Some(profile) = &mut self.profile {
             let work = stream.take_profile()?;
-            profile.add(
-                begun,
-                meta.after_idle,
-                view.rows(),
-                times.enqueue_ns + times.upload_ns,
-                times.readback_ns,
-                work,
-            );
+            let step = StepTimes {
+                start: begun,
+                after_idle: meta.after_idle,
+                rows: view.rows(),
+                upload_ns: times.upload_ns,
+                enqueue_ns: times.enqueue_ns,
+                wait_ns: times.readback_ns,
+                conductor_ns: meta.conductor_ns,
+            };
+            profile.add(&step, work);
         }
         times.device_ns = (f64::from(end.elapsed_ms_since(&self.start)?) * 1e6) as u64;
         if self.have_previous && !meta.after_idle {
