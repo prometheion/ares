@@ -168,7 +168,8 @@ GPU that CUDA 13 does not run on.
   cache's pages to and from the drive through a transit buffer of 1 MiB per
   thread, still with direct I/O, and not through the page cache
   (`direct_io_on_memory_pinned_for_the_device_works_or_fails_with_efault` in
-  `tests/gpu.rs`). A mapping without write access (CUDA's `read_only`, a model file
+  `tests/gpu.rs`; NVIDIA's driver on the RTX 4070 and 3060 takes direct I/O
+  on its mapping as it is). A mapping without write access (CUDA's `read_only`, a model file
   mapped read-only) is refused by name where the driver does not import it,
   as NVIDIA's does not (it pins the pages for writing); nothing registers
   such memory today.
