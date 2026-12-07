@@ -155,7 +155,11 @@ impl Kernels {
             _ => None,
         };
         let layouts = match &prefill {
-            Some(p) if p.register_operand() => Some(layout::Layouts::load(device, p.full_rate())?),
+            // They run on the cooperative matrices of f16 whichever family serves the file's layout,
+            // and take their shapes by those matrices' rate.
+            Some(p) if p.register_operand() => {
+                Some(layout::Layouts::load(device, p.matrix_full_rate())?)
+            }
             _ => None,
         };
         Ok(Self(Arc::new(Set {
@@ -310,7 +314,9 @@ impl Kernels {
     /// `VK_KHR_cooperative_matrix` with int8 products of 16 x 32 by 32 x 16 into int32
     /// ([`PrefillPath::Int8`]) or f16 products of 16 x 16 by 16 x 16 into f16 and f32
     /// ([`PrefillPath::F16`], [`PrefillPath::F16Flush`]); without them, f16 arithmetic and
-    /// shared memory for the tile kernels ([`PrefillPath::F16`] only).
+    /// shared memory for the tile kernels ([`PrefillPath::F16`], and [`PrefillPath::F16Flush`]
+    /// where the device keeps f16 values below the normal range,
+    /// `shaderDenormPreserveFloat16`).
     pub fn has_prefill_path(&self, path: PrefillPath) -> bool {
         self.0.prefill.as_ref().is_some_and(|p| p.has_path(path))
     }
@@ -372,21 +378,12 @@ impl Kernels {
     /// cooperative matrices. On a device whose f16 paths run on tiles in shared memory
     /// ([`Kernels::prefill_family`]: one without cooperative matrices, or where the tiles
     /// measured faster) the rates compared are those of the tile kernels with f32 and with f16
-    /// accumulation, measured at load on a probe product.
+    /// accumulation, measured at load on a probe product; a device whose cooperative matrices
+    /// multiply int8 but not f16 takes [`PrefillPath::Int8`] for [`Precision::Fast`] there.
     pub fn prefill_path(&self, precision: Precision) -> Result<PrefillPath> {
-        let prefill = self.prefill()?;
-        let f16 = prefill.has_path(PrefillPath::F16);
-        if !f16 && !prefill.has_path(PrefillPath::Int8) {
-            return Err(Error::Unsupported {
-                device: self.0.device.info().name.clone(),
-                reason: "no cooperative matrix shape the prefill kernels use".into(),
-            });
-        }
-        Ok(match precision {
-            Precision::Exact | Precision::Fast if !f16 => PrefillPath::Int8,
-            Precision::Exact => PrefillPath::F16,
-            Precision::Fast if prefill.full_rate() => PrefillPath::F16,
-            Precision::Fast => PrefillPath::F16Flush,
+        self.prefill()?.path(precision).ok_or_else(|| Error::Unsupported {
+            device: self.0.device.info().name.clone(),
+            reason: "no cooperative matrix shape the prefill kernels use".into(),
         })
     }
 

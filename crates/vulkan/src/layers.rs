@@ -507,10 +507,7 @@ fn needs_float16(stream: &Stream, what: &str) -> Result<()> {
     }
     Err(Error::Unsupported {
         device: device.info().name.clone(),
-        reason: format!(
-            "{what} computes in f16 (shaderFloat16), which a device is opened with only where \
-             it has cooperative matrices"
-        ),
+        reason: format!("{what} computes in f16 (shaderFloat16), which this device does not have"),
     })
 }
 
@@ -1282,7 +1279,7 @@ impl LayerKernels {
     /// bytes its conversion of the values [`LayerKernels::gated_norm_quant`] keeps would give.
     /// `width` is 64, 128 or 256. (CUDA's keeps a row in registers and takes at most 64 heads;
     /// this one computes a row twice and takes any number.) A device without f16 arithmetic in
-    /// shaders (one without cooperative matrices) is refused by name.
+    /// shaders (`shaderFloat16`) is refused by name.
     ///
     /// # Safety
     ///

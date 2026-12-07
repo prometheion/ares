@@ -35,6 +35,11 @@ skipped and logged as a CUDA device of another class is. Prompts run on the devi
 cooperative matrices where it has them (`VK_KHR_cooperative_matrix`), and on tiles in shared
 memory where it has none (Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards),
 which needs f16 arithmetic (`shaderFloat16`); the load log's line of products says which.
+On an integrated GPU a step of many rows of a large model can take longer than the driver
+lets one piece of work run (Intel's i915: 20 s), and the driver then ends it and its results
+are lost: the replies come out garbled. The load measures the price of a step and warns
+when one takes 5 s or more; name a smaller `--ubatch-size` there (with the 27B on an Arrow
+Lake iGPU, 64 rows took 18.8 s a step and 8 rows 3 s; the default is 512).
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
 for one RTX 40 card. The default is the tested classes, `86,89,120`. A class that is

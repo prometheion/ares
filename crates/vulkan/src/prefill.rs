@@ -111,6 +111,13 @@ pub struct PrefillFamily {
     /// measured apart), where the tiles cannot sum in f16 (the device flushes small f16 values
     /// to zero) or where the probe failed: f32 accumulation then serves.
     pub accumulation_ms: Option<[f32; 2]>,
+    /// Whether the device has cooperative matrices the prefill kernels use (of f16, or of
+    /// int8 only), whichever family serves the f16 paths.
+    pub matrix_units: bool,
+    /// On a device with cooperative matrices of f16: whether they add f16 products into f32 as
+    /// fast as into f16 (`coop_rate_*.comp`, measured at load whichever family serves the f16
+    /// paths). The kernels over the device layouts run on them and take their shapes by it.
+    pub matrix_full_rate: Option<bool>,
 }
 
 /// The shape of the probe that chooses between the two families: about the matrices of a small
@@ -134,6 +141,32 @@ pub(crate) fn tiles_unsupported(physical: &Physical) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The path of `precision` on a device whose prefill kernels have the f16 paths (`f16`, on
+/// either family) and the int8 path on cooperative matrices (`int8`); `f16_matrices` says
+/// whether the device has cooperative matrices of f16, and `full_rate` whether f32 accumulation
+/// is about as fast as f16 accumulation in the family that serves the f16 paths. `None` without
+/// either path.
+///
+/// A device whose cooperative matrices multiply int8 but not f16 keeps the int8 path for
+/// [`Precision::Fast`], as it had before the tiles: the matrix units against the tiles' fused
+/// multiply-adds, not measured against each other (no such device has run).
+pub(crate) fn path_for(
+    precision: Precision,
+    f16: bool,
+    int8: bool,
+    f16_matrices: bool,
+    full_rate: bool,
+) -> Option<PrefillPath> {
+    Some(match precision {
+        _ if !f16 && !int8 => return None,
+        _ if !f16 => PrefillPath::Int8,
+        Precision::Exact => PrefillPath::F16,
+        Precision::Fast if int8 && !f16_matrices => PrefillPath::Int8,
+        Precision::Fast if full_rate => PrefillPath::F16,
+        Precision::Fast => PrefillPath::F16Flush,
+    })
 }
 
 /// Whether the device has cooperative matrices the prefill kernels can use: some shape, and
@@ -187,9 +220,10 @@ pub(crate) struct Prefill {
     family: PrefillFamily,
     /// The codebooks of the i-quants (`weights::Quantized::tables`).
     tables: DevicePtr,
-    /// Whether the tensor cores run f16 products with f32 accumulation as fast as with f16
-    /// accumulation (measured when the kernels are loaded; GeForce cards halve the rate of
-    /// f32 accumulation).
+    /// Whether the family that serves the f16 paths runs f16 products with f32 accumulation
+    /// about as fast as with f16 accumulation (measured when the kernels are loaded: GeForce
+    /// cards halve the rate of f32 accumulation on the tensor cores; on tiles the probe product
+    /// with each). The rate of the cooperative matrices alone is `family.matrix_full_rate`.
     full_rate: bool,
     /// Whether the elements of a cooperative matrix of use A are held in the order of an
     /// `mma` fragment (checked when the kernels are loaded), so that a kernel can build the
@@ -289,11 +323,15 @@ impl Prefill {
                         },
                         probe_ms: Some([ms[0], ms[1]]),
                         accumulation_ms: None,
+                        matrix_units: true,
+                        matrix_full_rate: None,
                     },
                     Err(_) => PrefillFamily {
                         kernels: PrefillKernels::Cooperative,
                         probe_ms: None,
                         accumulation_ms: None,
+                        matrix_units: true,
+                        matrix_full_rate: None,
                     },
                 }
             }
@@ -301,20 +339,27 @@ impl Prefill {
                 kernels: PrefillKernels::Cooperative,
                 probe_ms: None,
                 accumulation_ms: None,
+                matrix_units: true,
+                matrix_full_rate: None,
             },
             _ => PrefillFamily {
                 kernels: PrefillKernels::Tiles,
                 probe_ms: None,
                 accumulation_ms: None,
+                matrix_units: int8_product,
+                matrix_full_rate: None,
             },
         };
         // The tiles sum in f16 only where small products are kept (`mm_tile_head.glsl`).
         let tiles_in_f16 = device.physical().denorm_preserve_f16;
         // Whether f32 accumulation is about as fast as f16 accumulation: on cooperative
-        // matrices by their rates (`coop_rate_*.comp`), on tiles by the probe product with each.
+        // matrices by their rates (`coop_rate_*.comp`), measured wherever the device has them
+        // (the kernels over the device layouts run on them even where the tiles serve the file's
+        // layout), on tiles by the probe product with each.
+        family.matrix_full_rate = f16_product.then(|| measure_full_rate(device).unwrap_or(false));
         let full_rate = match family.kernels {
             _ if !f16_product && !tiles => false,
-            PrefillKernels::Cooperative => measure_full_rate(device).unwrap_or(false),
+            PrefillKernels::Cooperative => family.matrix_full_rate.unwrap_or(false),
             PrefillKernels::Tiles if !tiles_in_f16 => true,
             PrefillKernels::Tiles => {
                 let probe = [lazy("mm_tf_q4_K".into())?, lazy("mm_th_q4_K".into())?];
@@ -364,6 +409,24 @@ impl Prefill {
     /// Whether f16 products run as fast with f32 accumulation as with f16 accumulation.
     pub(crate) fn full_rate(&self) -> bool {
         self.full_rate
+    }
+
+    /// Whether the cooperative matrices of f16 run f16 products with f32 accumulation as fast
+    /// as with f16 accumulation (`PrefillFamily::matrix_full_rate`; false without them): the
+    /// rate the kernels over the device layouts take their shapes by.
+    pub(crate) fn matrix_full_rate(&self) -> bool {
+        self.family.matrix_full_rate.unwrap_or(false)
+    }
+
+    /// The path of `precision` on this device (see [`path_for`]).
+    pub(crate) fn path(&self, precision: Precision) -> Option<PrefillPath> {
+        path_for(
+            precision,
+            self.has_path(PrefillPath::F16),
+            self.has_path(PrefillPath::Int8),
+            self.family.matrix_full_rate.is_some(),
+            self.full_rate,
+        )
     }
 
     /// Whether the matrix operand can be built from registers (see `register_operand`).
@@ -492,8 +555,8 @@ impl Prefill {
             (_, None) => {
                 return Err(Error::invalid(
                     "prefill path",
-                    "f16 accumulation needs cooperative matrices, which this device's f16 \
-                     prefill kernels do not use",
+                    "f16 accumulation on tiles needs f16 values below the normal range kept \
+                     (shaderDenormPreserveFloat16), which this device does not do",
                 ));
             }
         };
@@ -725,6 +788,43 @@ mod tests {
             for kernel in ["mm_f", "mm_h", "mm_tf", "mm_th"].map(|k| format!("{k}_{name}")) {
                 assert!(image(&kernel).is_ok(), "{ty}: no {kernel}");
             }
+        }
+    }
+
+    /// The path of each precision by what a device has: a device whose cooperative matrices
+    /// multiply int8 but not f16 keeps the int8 path for `Fast` beside the f16 tiles, and the
+    /// others take the f16 paths by their rate.
+    #[test]
+    fn each_precision_takes_the_path_the_device_has() {
+        use Precision::{Exact, Fast};
+        use PrefillPath::{F16, F16Flush, Int8};
+        // (precision, f16, int8, f16 on cooperative matrices, full rate) -> path
+        let cases = [
+            ((Exact, false, false, false, false), None),
+            ((Fast, false, false, false, true), None),
+            // int8 cooperative matrices alone (no f16 arithmetic for the tiles)
+            ((Exact, false, true, false, false), Some(Int8)),
+            ((Fast, false, true, false, false), Some(Int8)),
+            // int8 cooperative matrices and the f16 tiles
+            ((Exact, true, true, false, true), Some(F16)),
+            ((Fast, true, true, false, true), Some(Int8)),
+            ((Fast, true, true, false, false), Some(Int8)),
+            // both kinds of cooperative matrices (whichever family serves the f16 paths)
+            ((Exact, true, true, true, false), Some(F16)),
+            ((Fast, true, true, true, false), Some(F16Flush)),
+            ((Fast, true, true, true, true), Some(F16)),
+            // the tiles alone
+            ((Exact, true, false, false, false), Some(F16)),
+            ((Fast, true, false, false, false), Some(F16Flush)),
+            ((Fast, true, false, false, true), Some(F16)),
+        ];
+        for ((precision, f16, int8, matrices, full_rate), want) in cases {
+            assert_eq!(
+                path_for(precision, f16, int8, matrices, full_rate),
+                want,
+                "{precision:?}, f16 {f16}, int8 {int8}, f16 matrices {matrices}, full rate \
+                 {full_rate}"
+            );
         }
     }
 

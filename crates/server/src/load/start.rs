@@ -181,6 +181,9 @@ pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) 
             table(&calibration.held)
         ),
     };
+    if let Some(warning) = long_step_warning(&calibration.step_ms) {
+        tracing::warn!("{warning}");
+    }
     tracing::info!(
         "the price of a step was measured in {:.1} s ({} steps), in ms by rows: {}{held}{}",
         calibration.seconds,
@@ -197,4 +200,58 @@ pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) 
             ))
             .collect::<String>()
     );
+}
+
+/// The price of a step from which the load warns ([`long_step_warning`]): a quarter of the 20 s
+/// after which Linux's i915 driver ends a submission, and a step that holds every other request
+/// for seconds besides.
+const LONG_STEP_MS: f64 = 5_000.0;
+
+/// A warning when the measured price of a step (`(rows, ms)`) reaches [`LONG_STEP_MS`] at some
+/// number of rows, naming the first such and the slowest. A driver that ends work running past
+/// its limit (i915 after 20 s) loses the step's results without an error, and the replies come
+/// out garbled: on an integrated GPU a step of a few hundred rows of a large model gets there
+/// (#216).
+fn long_step_warning(step_ms: &[(u32, f64)]) -> Option<String> {
+    let (rows, ms) = *step_ms.iter().find(|(_, ms)| *ms >= LONG_STEP_MS)?;
+    let (most_rows, most_ms) =
+        *step_ms.iter().max_by(|a, b| a.1.total_cmp(&b.1)).expect("one step was found");
+    let slowest = match most_rows == rows {
+        true => String::new(),
+        false => format!(", one of {most_rows} rows {:.1} s", most_ms / 1000.0),
+    };
+    Some(format!(
+        "a step of {rows} rows took {:.1} s{slowest}. A driver may end work that runs that long \
+         (i915 after 20 s) and lose the step's results without an error, and replies then come \
+         out garbled: name a --ubatch-size whose step stays well below that (the prices by rows \
+         follow)",
+        ms / 1000.0
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_of_seconds_is_warned_of_with_the_first_and_the_slowest() {
+        assert_eq!(long_step_warning(&[]), None);
+        assert_eq!(long_step_warning(&[(1, 69.5), (64, 649.0), (512, 4917.0)]), None);
+        // The 27B on an Arrow Lake iGPU, whose steps of 16 rows and more i915 ended at 20 s.
+        let igpu = [(1, 863.4), (16, 20005.0), (32, 20005.0), (64, 20015.5), (512, 20015.5)];
+        assert_eq!(
+            long_step_warning(&igpu).unwrap(),
+            "a step of 16 rows took 20.0 s, one of 512 rows 20.0 s. A driver may end work that \
+             runs that long (i915 after 20 s) and lose the step's results without an error, and \
+             replies then come out garbled: name a --ubatch-size whose step stays well below \
+             that (the prices by rows follow)"
+        );
+        assert_eq!(
+            long_step_warning(&[(1, 100.0), (512, 6000.0)]).unwrap(),
+            "a step of 512 rows took 6.0 s. A driver may end work that runs that long (i915 \
+             after 20 s) and lose the step's results without an error, and replies then come out \
+             garbled: name a --ubatch-size whose step stays well below that (the prices by rows \
+             follow)"
+        );
+    }
 }

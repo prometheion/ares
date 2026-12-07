@@ -230,7 +230,12 @@ GPU that CUDA 13 does not run on.
   families takes the faster for the f16 paths by the same probe with f32
   sums, named with the other probes in the load log's line of products
   (`Kernels::prefill_family`); the int8 kernel and the device layouts stay
-  on cooperative matrices. On the RTX 4070 / 3060 the probe took 0.068 /
+  on cooperative matrices, and the device layouts take their shapes by the
+  matrices' own rate (`coop_rate_*.comp`, measured wherever the device has
+  f16 cooperative matrices, whichever family won). A device whose
+  cooperative matrices multiply int8 but not f16 keeps the int8 kernel for
+  `Precision::Fast` (Q4_K; its other types take the f16 tiles), not measured
+  against the tiles. On the RTX 4070 / 3060 the probe took 0.068 /
   0.19 ms on the tensor cores and 0.33 / 0.72 ms on the port's tiles (6.6 /
   3.0 TFLOPS), so the tensor cores serve there; with
   `ARES_TEST_VULKAN_PLAIN=1` (the test binaries and the server take it) the
@@ -245,7 +250,15 @@ GPU that CUDA 13 does not run on.
   serve; the order of the loads alone was 11.9 against 10.7 ms on the iGPU
   and 0.268 against 0.270 on the RTX.
   There is no int8 kernel without cooperative matrices yet (integer dot
-  products on tiles, llama.cpp's `mul_mmq.comp`).
+  products on tiles, llama.cpp's `mul_mmq.comp`), and no f32 decoders for a
+  device without `shaderFloat16`, which is refused by name.
+  On the iGPU the 27B UD-IQ2_XXS's steps of 16 rows and more outlast i915's
+  20 s for one submission (a 64-row step takes 18.8 s), the driver ends
+  them and their results are lost without an error: garbled replies. The
+  rows of a step are not bounded by its price yet; the load warns when a
+  measured step takes 5 s or more (`long_step_warning` in
+  `crates/server/src/load/start.rs`), and `--ubatch-size 64` or `8` avoids
+  it there.
 - The layer kernels exist with CUDA's semantics and are held to the same
   references. Since 2026-11-29 they have every one the 27B's step on one
   device calls on CUDA (the tensor split's merge through push slots and its
