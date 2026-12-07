@@ -509,3 +509,49 @@ and leaves the block out only where both pairs say so, and its verdict is kept p
 way of measuring. Its time per weigh was, with two measured loads: 159 to 194 s on one card, 60 s on
 two cards and 883 s on the small machine; the third measured load adds one load and one
 measurement.
+
+## RadixArk's DFlash2 drafter (2026-12-07, branch `model/dflash2-qwen4`)
+
+RadixArk/Qwen4-35B-A3B-Dflash2 (BF16 safetensors for SGLang, no licence stated; sha256 of
+`model.safetensors` 50dd263e...3dc9d) converted by `tools/dflash-gguf.py`: BF16 764 MiB, Q8_0 411
+MiB, Q4_K_M 229 MiB on disk (754, 401 and 219 MiB of weights), 30 s for the first two. It is the
+DFlash2 of Inco AI's drafters but for one thing: its attention inside the block is causal.
+
+**Against SGLang's computation.** SGLang's `models/dflash.py` and the worker's context keys and
+values written out in numpy, on the safetensors, against Ares's CPU reference on the converted
+BF16 file (40 rows of context, random taps and a random head of 4096 rows): the block's hidden
+states 6.7e-6 apart, the 16 candidates of each of the 7 positions the same in the same order, the
+selector's scores 2.8e-6 apart, the same drafts.
+
+**On the device against the reference** (`tests/dflash.rs`, the RTX 4070): BF16 0.13 % after five
+layers and every draft the same; Q8_0 1.6 %, every draft the same; Q4_K_M 1.7 %, the walks parted
+at position 4 at a near tie (the device's pick had 0.848 of the share of the reference's).
+
+**Drafts right at the first load** (the server's eight questions, one card, `--ram 8G`): 0.93 of
+three as it is (± 0.07, 678 chains), 0.96 in Q4, 0.81 in Q2; the drafter as it is was kept. On the
+same build the MTP block measured 0.90 (± 0.05); with the build of "The MTP block" above, 1.25.
+RadixArk measured an AL of 4.35 in SGLang (T=1, NVFP4 target): whether the mean of the four
+streams is what the drafter was trained on is not known (its capture is in a branch of SGLang
+this survey does not have), and these numbers do not decide it.
+
+**Drafts change no token** (`real_qwen4`, `qwen4_35b_drafts_with_radixarks_dflash_drafter`): one
+card, 118 drafts verified and 45 accepted, the replies parted at token 3 (" is" / " uses", 0.408
+nats behind without drafts, two replies without drafts differing by up to 2.166 before); two
+cards, 31 and 14, parted at token 3 (0.269 behind, noise 1.855). As with the MTP block, a near tie.
+
+**Speed on one card** (`measure.sh`: the prompt of 9 637 tokens, then 256 tokens of an English
+story, a German story and a Python function, greedy, thinking off; the RTX 4070, `--ram 8G`; the
+drafter as it is, BF16; A B A B with every run in its own exclusive hold; loads 1.8 to 9.0, other
+agents' builds between the runs):
+
+| Drafters | Prompt tok/s | Decode tok/s, EN / DE / code (drafts accepted of verified) |
+| --- | --- | --- |
+| none | 1255, 1366 | 39.2, 38.1 / 49.8, 44.4 / 32.5, 27.2 |
+| MTP | 435, 1208 | 18.0 (32/252), 29.5 (1/13) / 25.0 (21/152), 45.7 (63/142) / 13.2 (50/362), 24.3 (83/340) |
+| DFlash | 400, 685 | 24.5 (6/29), 29.9 (18/28) / 35.3 (1/13), 39.3 (1/17) / 19.8 (64/249), 20.8 (87/198) |
+| MTP and DFlash | 497, 509 | 26.7 (37/127), 24.3 (61/196) / 31.4 (55/343), 37.3 (53/205) / 18.2 (85/235), 18.7 (87/226) |
+
+The drafter costs the card 754 MiB of weights, 658 MiB of scratch and 40 MiB of ring (3 040 slots
+for experts against 3 920 without a drafter, 3 760 with the MTP block, 2 920 with both), and a prompt is no longer read layer by layer (the drafter
+reads every step's residual): the prompt at half the rate. Its drafts do not pay that back on one
+card: every decode with it was slower than without.
