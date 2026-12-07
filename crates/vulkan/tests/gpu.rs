@@ -435,6 +435,58 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
     }
 }
 
+/// The prompt cache writes its pages to the drive with direct I/O straight from memory pinned
+/// for the device. Where the kernel cannot pin that mapping for I/O (amdgpu maps it with
+/// `VM_IO | VM_PFNMAP`), direct I/O must fail with `EFAULT`, the error on which `ares-store`
+/// carries the bytes through its transit buffer; any other error would send them through the
+/// page cache. Where it works, the bytes must come back.
+#[test]
+fn direct_io_on_memory_pinned_for_the_device_works_or_fails_with_efault() {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let Some(gpus) = gpus() else { return };
+    const LEN: usize = 1 << 20;
+    let dir = std::env::temp_dir().join(format!("ares-vulkan-direct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pages");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&path);
+    let Ok(file) = file else {
+        eprintln!("skipped: the temp dir's filesystem has no direct I/O");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    for Gpu { device, .. } in gpus {
+        let name = &device.info().name;
+        let mut source = PinnedBuffer::for_device(device, LEN).unwrap();
+        for (i, byte) in source.iter_mut().enumerate() {
+            *byte = (i * 31 + i / 4096) as u8;
+        }
+        let written = file.write_all_at(&source, 0);
+        if written.is_err() {
+            // The bytes on the drive for the read, through the page cache.
+            std::fs::write(&path, &source[..]).unwrap();
+        }
+        let mut back = PinnedBuffer::for_device(device, LEN).unwrap();
+        let read = file.read_exact_at(&mut back, 0);
+        eprintln!(
+            "{name}: direct I/O from memory pinned for the device: {written:?}, into it: {read:?}"
+        );
+        for error in [written.as_ref().err(), read.as_ref().err()].into_iter().flatten() {
+            assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{name}: {error}");
+        }
+        if read.is_ok() {
+            assert!(back[..] == source[..], "{name}: the bytes came back changed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Page-locked memory is portable, as CUDA's: one buffer made with the first device is copied
 /// from and to on the stream of every device (the runtime keeps one for all its cards).
 #[test]

@@ -275,7 +275,9 @@ look by look. The users:
   back (`--cache`): ordinary memory, aligned for direct I/O, allocated when
   first used and kept. They are not in the books; the server takes their
   most (`SsdConfig::transit_ram`) off the limit before it hands the rest to
-  the books.
+  the books. Neither is the store's own transit buffer, 1 MiB for each thread
+  that writes or reads memory the kernel cannot pin for direct I/O (Vulkan's
+  page-locked memory on amdgpu, `prompt-cache.md`).
 
 Both elastic users meet in the books of a Flash-Next engine: the tier of
 experts, and the prompt cache of its recurrent state (`Model::prefix_cache`,

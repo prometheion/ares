@@ -162,7 +162,13 @@ GPU that CUDA 13 does not run on.
   `HostRegistration` of the caller's memory, and a pinned buffer for several
   devices, stay imports: on RADV their bytes still cost every submission
   (`a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device`
-  in `tests/gpu.rs` measures both). A mapping without write access (CUDA's `read_only`, a model file
+  in `tests/gpu.rs` measures both). The kernel cannot pin the driver's
+  mapping for I/O on amdgpu (TTM maps it with `VM_IO | VM_PFNMAP`), so
+  direct I/O on it fails with `EFAULT`; `ares-store` then carries the prompt
+  cache's pages to and from the drive through a transit buffer of 1 MiB per
+  thread, still with direct I/O, and not through the page cache
+  (`direct_io_on_memory_pinned_for_the_device_works_or_fails_with_efault` in
+  `tests/gpu.rs`). A mapping without write access (CUDA's `read_only`, a model file
   mapped read-only) is refused by name where the driver does not import it,
   as NVIDIA's does not (it pins the pages for writing); nothing registers
   such memory today.
