@@ -380,9 +380,14 @@ fn an_outage_too_long_ends_it_and_says_what_is_kept() {
     let begun = Instant::now();
     let (error, said) = kept(&server, &dir, &files, pace());
     assert!(matches!(error, FetchError::NoNetwork { .. }), "{error}");
+    // It waited for its patience at least; how many tries that made depends on the machine, and
+    // only more than the tries of a download that never began say that it was patient.
     let took = begun.elapsed();
-    assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(10), "{took:?}");
-    assert!(server.requests().len() > 8, "far more than a download that never began");
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(
+        server.requests().len() > pace().tries as usize,
+        "no more than a download that never began"
+    );
     assert_eq!(said, Some((900 + 1300, 900 + 2500, dir.part(&SOURCE, &two))));
     // A part of an earlier start is waited for as well.
     let begun = Instant::now();
@@ -460,7 +465,9 @@ fn a_stop_ends_a_wait_and_a_request_that_hangs_at_once() {
                 _ => {}
             });
         assert!(matches!(ended, Err(FetchError::Stopped)), "{ended:?}");
-        assert!(came.unwrap().elapsed() < Duration::from_secs(5), "{:?}", came.unwrap().elapsed());
+        // A stop that did not end the wait would be waited out: a minute. The half of it is no
+        // matter of the machine's load.
+        assert!(came.unwrap().elapsed() < long / 2, "{:?}", came.unwrap().elapsed());
         assert_eq!(stopped, Some(if hangs { 600 } else { 300 }), "what came is kept, and said");
     }
 }
@@ -548,14 +555,15 @@ fn a_status_ends_it_or_is_waited_out() {
         assert!(error.to_string().contains("model.gguf"), "{error}");
         assert_eq!(server.requests().len(), 1, "{status} is not tried again");
     }
-    // The server names the wait; a wait longer than the longest is cut.
+    // The server names the wait; a wait longer than the longest is cut. A wait that was not would take
+    // two minutes, far more than the half of them that the test is given on any machine.
     let after = |s: &str| vec![header("retry-after", s)];
-    server.then([Act::Status(429, after("3600")), Act::Status(503, after("0"))]);
+    server.then([Act::Status(429, after("120")), Act::Status(503, after("0"))]);
     server.then([Act::Status(500, vec![]), Act::Serve]);
     let begun = Instant::now();
     let said = get(&server, &dir, &[copy(&file)]).unwrap();
     assert_eq!(said, ["begins at 0", "waits", "waits", "waits", "done with 100"]);
-    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
 }
 
 #[test]
@@ -599,11 +607,13 @@ fn five_failures_without_a_byte_end_it_and_a_byte_sets_the_count_back() {
     let error = get(&server, &dir, &[copy(&file)]).unwrap_err();
     assert!(matches!(error, FetchError::NoNetwork { .. }), "{error}");
     assert_eq!(server.requests().len(), 5);
-    // Four without a byte, one with, four without: it goes on.
+    // Four without a byte, one with, three without: it goes on. (From a byte on a download is given
+    // up on after its patience, a time; the patience here is no limit.)
     server.then(vec![Act::Cut(0); 4]);
     server.then([Act::Cut(10)]);
     server.then(vec![Act::Cut(0); 3]);
-    get(&server, &dir, &[copy(&file)]).unwrap();
+    let patient = Pace { patience: Duration::from_secs(60), ..pace() };
+    get_with(&server, &dir, &[copy(&file)], patient).unwrap();
     assert_eq!(server.requests().len(), 9);
 }
 
