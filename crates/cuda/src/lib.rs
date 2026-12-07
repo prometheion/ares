@@ -61,13 +61,14 @@ pub use dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,
     DflashSelect, DflashSeq, Ring, Selector,
 };
-pub use driver::{LIBRARY_ENV, driver_version};
+pub use driver::{LIBRARY_ENV, devices_lost, driver_version};
 pub use error::{Error, Result};
 pub use escape::Escape;
 pub use experts::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,
-    ExpertShape, HostShare, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
-    ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
+    ExpertShape, FarExpert, HostShare, InRamPrice, NearEntry, PredictedList, Prune, PruneLayer,
+    PruneRule, PruneWeights, ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan,
+    RowsPlanLayout, hidden_position,
 };
 pub use graph::{Graph, GraphExec};
 pub use kernels::{
@@ -85,7 +86,7 @@ pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, nvml_available};
 pub use q4::{
     Arrival, Departure, HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix,
-    NgramShape, Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SelectionRule,
+    NgramShape, Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
 pub use sampler::{

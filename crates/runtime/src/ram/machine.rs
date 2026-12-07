@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use ares_core::units::{GIB, MIB};
 
 use super::Shared;
+use super::cgroup::Cgroup;
 
 /// What the machine has available for programs to take without swapping.
 pub trait MemorySource: Send + Sync {
@@ -44,7 +45,9 @@ impl<F: Fn() -> Option<u64> + Send + Sync> MemorySource for F {
     }
 }
 
-/// `MemAvailable` of `/proc/meminfo`.
+/// `MemAvailable` of `/proc/meminfo`, held to the limit of the control group the process runs
+/// in (`cgroup.rs`: a container, a systemd scope with `MemoryMax`), which the kernel enforces
+/// on page-locked memory too.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Meminfo;
 
@@ -56,15 +59,33 @@ impl Meminfo {
         kib.checked_mul(1024)
     }
 
-    /// All the RAM the machine has (`MemTotal`).
+    /// All the RAM the process may use: what the machine has (`MemTotal`), or the limit of its
+    /// control group where that is lower.
     pub fn total() -> Option<u64> {
-        Self::field("MemTotal:")
+        lower(Self::field("MemTotal:"), Self::group_limit())
+    }
+
+    /// The memory limit of the control group the process runs in (the lowest of its group and
+    /// the groups above it: `memory.max` or `memory.high` of cgroup v2, `memory.limit_in_bytes`
+    /// of v1), when one has a limit.
+    pub fn group_limit() -> Option<u64> {
+        Cgroup::of_this_process().and_then(Cgroup::limit)
+    }
+}
+
+/// The lower of two numbers where both are known, else the one that is.
+fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
 impl MemorySource for Meminfo {
+    /// What the machine has available, or what the process's control group still allows where
+    /// that is less.
     fn available(&self) -> Option<u64> {
-        Self::field("MemAvailable:")
+        lower(Self::field("MemAvailable:"), Cgroup::of_this_process().and_then(Cgroup::available))
     }
 
     /// The resident memory of this process (`/proc/self/statm`).

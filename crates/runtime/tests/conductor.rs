@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ares_api::{Engine, EngineError, Event, EventSink, FinishReason, RequestId};
+use ares_api::{Engine, EngineError, Event, EventSink, FinishReason, GenerateRequest, RequestId};
 use ares_runtime::testing::{Gate, HostExecutor};
 use ares_runtime::{
     DrafterKind, Model, Runtime, RuntimeConfig, Split, SyntheticConfig, SyntheticModel,
@@ -732,6 +732,11 @@ fn watch(steps: &Steps) -> impl FnMut(&ares_runtime::RecordView<'_>) + Send + 's
 /// it generates for as long as a test goes on, and [`end`] checks that it did.
 /// Prompts leave it `floor` tokens a second.
 fn generating(steps: &Steps, floor: f64) -> (Runtime, Handle) {
+    generating_at(steps, floor, 0)
+}
+
+/// The same, the sequence of priority `priority`.
+fn generating_at(steps: &Steps, floor: f64, priority: i32) -> (Runtime, Handle) {
     let model = model(|c| {
         repeating(c);
         roomy(c);
@@ -743,7 +748,8 @@ fn generating(steps: &Steps, floor: f64) -> (Runtime, Handle) {
         e.with_row_cost(Duration::from_micros(3000), Duration::from_micros(30))
             .with_observer(observer)
     });
-    let generating = start(&rt, request("a sequence that goes on", None)).unwrap();
+    let sequence = GenerateRequest { priority, ..request("a sequence that goes on", None) };
+    let generating = start(&rt, sequence).unwrap();
     generating.wait_for_text(60);
     (rt, generating)
 }
@@ -807,6 +813,39 @@ fn a_long_prompt_leaves_generation_its_floor_and_at_most_half_of_the_time() {
     // riding along (a round or two at the start and the end).
     let none = owed(0.0);
     assert!(none < 0.1, "the sequence had {none:.2} of the prompt's time");
+}
+
+#[test]
+fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
+    let ms = |s: &Seen| 3.0 + 0.03 * f64::from(s.rows);
+    // The time of the rounds against the prompt's, at the default floor, for a
+    // sequence of priority `generation` and a prompt of priority `prompt`.
+    let owed = |generation: i32, prompt: i32| {
+        let steps: Steps = Arc::default();
+        let (rt, generating) = generating_at(&steps, 20.0, generation);
+        let before = steps.lock().unwrap().len();
+        let long = GenerateRequest { priority: prompt, ..request(&Rng(6).prompt(2400), Some(1)) };
+        start(&rt, long).unwrap().finish();
+        let after = steps.lock().unwrap().len();
+        let ours: Vec<Seen> = steps.lock().unwrap()[before..after].to_vec();
+        let prompt: f64 = ours.iter().filter(|s| s.prompt_rows > 0).map(ms).sum();
+        let rounds: f64 = ours.iter().filter(|s| s.prompt_rows == 0).map(ms).sum();
+        end(rt, generating);
+        rounds / prompt
+    };
+    // Of the same priority the floor of 20 tokens a second is kept by the
+    // token that rides along in each piece: the pieces come one after the
+    // other. A prompt that outranks the sequence is read the same way. The
+    // floor is a rate of wall time, so on a loaded machine a round or two come
+    // in (0.15 was seen at a load of 40): the bound is far from the 1.6 that a
+    // worse prompt owes, which is what the test is about.
+    let level = owed(0, 0);
+    assert!(level < 0.5, "the sequence had {level:.2} of the prompt's time");
+    let ahead = owed(1, 0);
+    assert!(ahead < 0.5, "the sequence had {ahead:.2} of the prompt's time");
+    // A prompt of a worse priority owes the sequence twice the time it takes.
+    let behind = owed(-1, 0);
+    assert!((1.6..2.5).contains(&behind), "the sequence had {behind:.2} of the prompt's time");
 }
 
 #[test]

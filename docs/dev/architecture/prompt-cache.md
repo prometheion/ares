@@ -77,7 +77,7 @@ pump's rounds.
 - **Room for what comes.** When RAM is full, the coldest of what only it
   holds is written ahead, so that there is room for 16 pages and a
   checkpoint without waiting for the drive (`Cache::clean_ahead`). With a level on SSD the cache keeps
-  one checkpoint place and 16 pages whatever the machine has, its floor in
+  two checkpoint places and 16 pages whatever the machine has, its floor in
   the books: state passes through them to the drive and back, so a prompt
   resumes from SSD while the machine has no room for the cache, and a page
   that leaves the devices reaches the drive through them. Such a page waits
@@ -320,20 +320,31 @@ and after a restart of the server. Nothing is written as it is computed.
   damaged or missing file costs the runs that needed it.
 - **RAM.** The level on SSD lies below the one in RAM, which follows what the
   machine has ("Host memory"), and this is how the two meet:
-  - *A floor is kept whatever the machine has*: one checkpoint place and 16
-    pages (`PinnedRam::want_cache`), as the staging of the experts is the
+  - *A floor is kept whatever the machine has*: two checkpoint places
+    (`FLOOR_PLACES`) and 16 pages (`PinnedRam::want_cache`), as the staging of the experts is the
     floor of their tier: the machine is not given it, and a tier of experts
     could not take it. On a machine with no room for the prompt cache a
     prompt still resumes from SSD (its checkpoint lands in that place and is
     restored from it, its pages pass through the floor), and what leaves the
     devices still reaches the drive, through the floor and at the drive's
-    pace. Without `--cache` the floor is the one checkpoint place (for a model
-    with recurrent state; the owner's decision of 2026-11-16): the same machine
-    leaves the cache that place in RAM and no page, so a conversation still
-    resumes from its last checkpoint instead of replaying every row it found.
-    The place is counted as the devices lock it: where places share a chunk
-    of 32 MiB (a place of 16 MiB or less on a device part, the 0.8B split
-    over two cards), the chunk. The cache's floor (`Cache::with_ram`) and the
+    pace. Without `--cache` the floor is the two checkpoint places (for a model
+    with recurrent state; one place by the owner's decision of 2026-11-16, two
+    since 2026-12-06, #198): the same machine leaves the cache those places in
+    RAM and no page. They hold the newest checkpoint and the one its request
+    resumed from (`Cache::restore` notes it with its request, which a checkpoint
+    of another request ends, and the trim and the room for a save
+    give both up last, `Cache::give_up_ranked`; a budget of one place keeps the
+    newest; at the floor the cache takes no more places than these two, though
+    the chunk of the second has room for more, `Cache::policy_now`), so a conversation still resumes
+    from its last checkpoint instead of replaying every row it found, and a
+    second follow-up of the same history, with a message of its own, resumes
+    from where the first one began. With one place the first follow-up's own
+    checkpoints took it from the history's end, and every later follow-up
+    replayed all of the history (71 to 85 s after 121 316 tokens on the 35B; host
+    test `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
+    The places are counted as the devices lock them: place 0 lies alone, and
+    where places share a chunk of 32 MiB (a place of 16 MiB or less on a device
+    part, the 0.8B split over two cards), the chunk of place 1. The cache's floor (`Cache::with_ram`) and the
     server's plan and refusal of a limit (`PrefixCache::floor_bytes`) count
     the same (#78).
   - *A checkpoint leaves its place before the place is called unused*: the

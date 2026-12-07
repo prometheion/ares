@@ -168,7 +168,7 @@ the prompt cache:
 | `cache_control` | accepted on the body, blocks and tools, without effect: every prefix is cached anyway |
 | `metadata`, `service_tier` | accepted, without effect |
 
-Refused: `document` blocks that are a PDF, at a URL or with citations (a text document is read, see
+Refused: `document` blocks at a URL or with citations (a text document and a PDF are read, see
 [Documents](#documents)), citations, tools that Anthropic's service runs
 (`web_search_...`, `bash_...`) and their blocks, `mcp_servers`, `container`,
 `defer_loading: true`, images from a URL, and other edits of `context_management`.
@@ -203,7 +203,7 @@ and `total_tokens`; the response carries `timings` as on the chat route.
 
 Refused: `previous_response_id`, `conversation`, `item_reference`, `prompt`
 templates, `top_logprobs`, `max_tool_calls`, tools that are not functions,
-`input_audio`, files and images by `file_id`, files by `file_url`, a PDF, `text.verbosity`,
+`input_audio`, files and images by `file_id`, files by `file_url`, `text.verbosity`,
 `reasoning.summary` `concise` and `detailed`, and the chat route's own fields
 (`messages`, `max_tokens`, `response_format`, `reasoning_effort`, `top_k`, ...).
 
@@ -218,9 +218,22 @@ that generates (for clients that cannot add a field, such as Claude Code with
 | Place | What a better priority gets |
 | --- | --- |
 | the line | it is taken first |
-| a full device | running requests of a worse priority give way; their state goes to the prompt cache and they resume later |
-| a step | its rows go first; a prompt that outranks every generating request is read at once |
+| a full device | running requests whose priority is worse by more than 10 give way (see below); their state goes to the prompt cache and they resume later |
+| a step | its rows go first; a prompt that outranks every generating request is read at once; a prompt of a worse priority than a generating one takes a third of the time at most, so that the better request keeps about two thirds of its pace (of the same priority, `--generation-floor` is the rate it keeps) |
 | a full `--queue` | it takes the place of the worst waiting request of a worse priority (which gets 503), else it is refused itself |
+
+A running request gives way only to a request whose priority is better by more
+than 10 (a difference of 11 or more; a request 10 better waits), as in SGLang,
+whose `priority_scheduling_preemption_threshold` is 10 and strictly exceeded
+too. SGLang takes a higher number as better unless it is started with
+`--schedule-low-priority-values-first`; Ares always takes the lower, which is
+that setting. The threshold is no server option. The price is that a request
+that is better by 1 to 10 does not take a running request's place: it waits for
+a free place, which was 7 to 13 seconds in the measurement (a request 5 better
+than one that was generating 300 to 600 tokens; one that gave way lost only
+about 0.3 s, and no work). So use differences of more than 10 where a request
+must go before one that already runs; smaller ones still order the line, the
+rows of a step and the prompts. See `docs/dev/experiments/server.md`.
 
 ## Thinking
 
@@ -338,8 +351,8 @@ a body. Remote URLs are not fetched. One image becomes at most
 
 ## Documents
 
-A text document goes into the prompt where the part that carries it stands, as a block with the file's
-name before it and a line that ends it:
+A text document, or the text of a PDF, goes into the prompt where the part that carries it stands, as a block
+with the file's name before it and a line that ends it:
 
 ```
 --- File: notes.txt ---
@@ -353,16 +366,37 @@ A blank line stands between the block and the text before and after it. It works
 | Route | Form |
 | --- | --- |
 | chat | a part `{"type": "file", "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,..."}}` (OpenAI's part; the data may also be base64 alone) |
-| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
+| Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` (also `application/pdf`) or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
 | Responses | a part `{"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64,..."}` in a message of the user |
 
-What is read is text: a media type of `text/...`, or of a format that is text (JSON, XML, YAML, TOML,
-JavaScript, SQL and their `+json`, `+xml` and `+yaml` forms), or `application/octet-stream` or none when
-the bytes are UTF-8 without a zero byte. A byte order mark is dropped. Refused with a 400 that names the
-part: a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the
-text of the document; text that carries a `.pdf` name is read as text), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
-document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id (`file_id`),
-and a data URL that is not base64. The size is the body's (64 MiB) and the context's.
+What is read:
+
+- **Text.** A media type of `text/...`, or of one of these formats that are text: `application/` with
+  `json`, `xml`, `yaml`, `x-yaml`, `toml`, `javascript`, `x-javascript`, `typescript`, `x-typescript`,
+  `x-sh`, `x-shellscript`, `sql`, `x-ndjson`, `ndjson`, `csv`, `x-csv`, `x-latex`, `x-tex`, or a subtype
+  that ends in `+json`, `+xml` or `+yaml` (`application/ld+json`, `application/atom+xml`). Also
+  `application/octet-stream`, or no media type at all, when the bytes are UTF-8 without a zero byte. A
+  byte order mark is dropped.
+- **A PDF.** The text of its pages, in the order of the pages with a blank line between pages, as the
+  file's text operators place it: lines and words are as the file has them, and tables and columns are
+  not laid out again. A PDF is known by its media type (`application/pdf`) or its first bytes
+  (`%PDF-`), never by its name (text that carries a `.pdf` name is read as text). Pictures in a PDF are
+  not read.
+
+Refused with a 400 that names the part:
+
+- a PDF **without a text layer** (a scan, or pages that are pictures): its characters are not
+  recognized, so send the text of the document;
+- a PDF **with a password**, and one that does not parse;
+- a document of another type: `image/svg+xml` is refused too (an image type is not `application/`, even
+  though SVG is XML text; send it as `text/plain` or `application/xml` to have the markup read), and so
+  are `application/zip` and the like;
+- bytes that are not UTF-8 or have a zero byte, in a part whose type says text or says nothing;
+- a character set other than UTF-8;
+- a document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id
+  (`file_id`), and a data URL that is not base64.
+
+The size is the body's (64 MiB) and the context's.
 
 ## Decisions
 
@@ -501,6 +535,13 @@ page calls, and what Ares answers, is in
   `cors_proxy_enabled` is false: the browser reaches MCP servers itself.
 - **`typ_p`** is read as `typical_p`. llama.cpp's server reads only `typical_p`, so the page's setting
   never did anything there; here it works, and `1` (the page's default, when it sends it) is off.
+- **The fill after a turn without thinking.** The page's prompt-only request (`n_predict: 0`, above) carries
+  no `chat_template_kwargs`, also when the turn before it was sent with thinking off. The template then
+  writes its system text with its defaults, and the prompt is not the one of the turn: on Flash-Next the
+  fill found 0 of 1548 tokens in the prompt cache and spent 5 s. The next turn is not harmed, since its
+  own request matches what the turn left in the cache. This is the page's request, so Ares does not guess
+  the setting it left out; there is nothing to set on the server, and a client that wants the fill to
+  hit sends the same `chat_template_kwargs` in it as in the turn.
 - **Not served, and the page does not offer them:** downloads of models from Hugging Face (`POST` and
   `DELETE /models` answer 501), tools the server runs itself (`/tools` is empty), the proxy for MCP
   servers (`/cors-proxy`), and audio input (the microphone).

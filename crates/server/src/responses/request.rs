@@ -615,8 +615,8 @@ fn image_part(at: &str, part: &Json) -> Result<Json, ApiError> {
 
 /// An `input_file` part as the part of a chat message the chat route reads
 /// (`file`): a document given by its data, a data URL or base64, with its
-/// `filename`. One given by `file_id` or at a URL is not read, and a PDF is not
-/// read yet ([`crate::documents`]).
+/// `filename`. One given by `file_id` or at a URL is not read
+/// ([`crate::documents`]).
 fn file_part(at: &str, part: &Json) -> Result<Json, ApiError> {
     let fields =
         known(at, part, &["type", "file_data", "file_id", "file_url", "filename", "detail"])?;

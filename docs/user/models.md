@@ -30,15 +30,19 @@ would come to on the devices (their free VRAM less what other programs keep, or 
 options given (`--devices`, `--split`, `--context`, `--parallel`, `--kv`, `--ram`):
 
 - **27B:** the largest quant at the first of these that any quant meets: at least 4 bits a weight and
-  room for 131072 tokens of context (half of the model's own), at least 4 bits and 65536, any bits and
-  65536, then 32768, then 8192. With `--context` it has to hold that context, at 4 bits if any does. Nothing above `UD-Q6_K`:
-  more bits cost speed in proportion and gain little.
+  room for 131072 tokens of context (half of the model's own), at least 4 bits and 65536, then any
+  bits and 65536. A quant that holds less context than that is not named: it would run with a context
+  on paper only. With `--context` it has to hold that context, at 4 bits if any does.
 - **Flash-Next and Qwen4 35B-A3B:** the largest quant of whose experts VRAM and RAM hold at least
-  90 %, since the hot experts are there and the rest is seldom picked; all of them on a drive that
-  turns. RAM counts with three quarters of the machine's, or `--ram` if that is less. If none is held,
-  the smallest, and it says how much stays on the drive. There is no cap on the bits a weight of a
-  mixture yet: VRAM and RAM of two 12 GiB cards and 31 GiB hold even `UD-Q8_K_XL` of the 35B,
-  which is what is recommended there, though its decoding slows with the bytes.
+  90 % beside the K and V of the context the load would plan (the context follows the RAM, and the
+  tier of experts keeps its floor), since the hot experts are there and the rest is seldom picked; all
+  of them on a drive that turns. RAM counts with three quarters of the machine's (or of its control
+  group's limit), or `--ram` if that is less. A quant whose planned context is too short or whose K
+  and V the RAM cannot hold is not named. If none is held, the smallest, and it says how much stays on
+  the drive.
+- **Every model:** up to the 8-bit quants, `UD-Q8_K_XL` included, and none above them (`BF16`,
+  `F16`); no cap by bits below 8 (the owner's decision on #187, 2026-12-06). Decoding slows with the
+  bytes a token reads, so a larger quant that VRAM and RAM hold is slower and better.
 
 `UD-IQ1_S` of Flash-Next is not one Ares loads (the gates and ups of its experts are of two types); it is
 refused by name before anything is fetched.
@@ -94,8 +98,12 @@ says which way a prompt is read and why.
 
 A drafter proposes the next tokens; the model verifies them in one step. How
 many drafts a step verifies is chosen for every step from the measured price of
-a step and the acceptance. On the 27B the text with drafts is token for token
-the text without.
+a step and the acceptance. A draft is kept only where it is the token the model
+itself picks in that step, so drafts change the text only at a near tie: the
+sums of a row depend on the shape of its step, a step with drafts has another
+shape than one without, and where the model has two nearly equal choices the
+text with drafts and the text without may part. (Two runs of the same request
+without any draft may part there too.)
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
@@ -146,6 +154,23 @@ Refused drafter files, by what they are: DSpark drafters (all their variants),
 DFlash 1 drafters (without the selector), Spark drafters (gated attention), and
 drafters with an embedding table, an output head or a vocabulary of their own.
 A request can turn drafting off for itself with `"draft": false`.
+
+**A DFlash2 drafter made for SGLang** (a directory with `config.json`, architecture
+`DFlash2DraftModel`, and `model.safetensors`), such as RadixArk's `Qwen4-35B-A3B-Dflash2`, is
+made into a file of architecture `dflash` by `tools/dflash-gguf.py`. It needs Python 3 with
+numpy and gguf-py (installed, or a llama.cpp checkout's `gguf-py` named by `--gguf-py`), and the
+model's own GGUF, whose tokens the drafter takes; it reads no network:
+
+```sh
+python3 -I tools/dflash-gguf.py Qwen4-35B-A3B-Dflash2/ \
+    Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf out/ --gguf-py llama.cpp/gguf-py
+```
+
+It writes `Qwen4-35B-A3B-DFlash2-BF16.gguf` and `-Q8_0.gguf` (with `--types bf16,q8_0,q4_k_m
+--llama-quantize <llama.cpp's llama-quantize>` also `-Q4_K_M.gguf`), and refuses by name a variant
+Ares does not run. Name one with `--drafters`; at its first load Ares writes it in 4 and 2 bits
+itself, as above. RadixArk states no licence for its drafter, so `--drafters dflash` does not
+fetch one for Qwen4 35B-A3B; a file you name is used.
 
 ## Images
 

@@ -1332,7 +1332,7 @@ fn main() -> Result<(), AnyError> {
             }
             let step_started = Instant::now();
             step_number += 1;
-            store.begin_step();
+            store.begin_step().unwrap();
 
             // Enqueue the whole step on every device.
             for (index, lane) in lanes.iter_mut().enumerate() {
@@ -1689,6 +1689,7 @@ fn enqueue_layer(
             shape,
             slots.pool(pool).0,
             slots.table(layer),
+            slots.far(layer),
             record,
             lane.act.ptr(),
             lane.hidden.ptr(),

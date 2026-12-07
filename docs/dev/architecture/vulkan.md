@@ -538,9 +538,11 @@ exactly.
 both rules, the two lists of ranges by kind of entry, and the cut of each list into the pieces
 the attention plan reserved. The histogram of a round is counted with atomics in shared memory,
 a word of the masks of the blocks above and equal to the K-th is built by one invocation, and the
-prefix sums are trees in shared memory: no subgroup operation. It needs about 18 KiB of shared
-memory, more than Vulkan's minimum of 16, and is refused by name on a device with less. Tested
-on both cards (`tests/q4.rs`): rows from within the dense limit to 20 001 cells, scores that tie
+prefix sums are trees in shared memory: no subgroup operation. The picks are a list of block
+numbers in shared memory, as on CUDA, so nothing there grows with the row. It needs about 18 KiB
+of shared memory, more than Vulkan's minimum of 16, and is refused by name on a device with less.
+Tested on both cards (`tests/q4.rs`): rows from within the dense limit to 1 048 576 cells (past
+2048 and 4096 pages, #236), scores that tie
 in runs, both rules, tables of one kind and of mixed kinds, the cells equal to the CUDA tests'
 reference selection and every list of its own kind of entry; the hand-over's pieces count their
 cells from their start and add up to the lists. The plain data of `Q4Kernels` (the indexer's and

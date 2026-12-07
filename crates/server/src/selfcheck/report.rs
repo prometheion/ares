@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 use super::bench::Measure;
+use super::machine::passed_over;
 use super::{Report, Scenario};
 
 fn gib(bytes: u64) -> String {
@@ -43,7 +44,9 @@ pub(super) fn summary(report: &Report) -> String {
              found until then.\n"
         );
     } else if report.result == "incomplete" {
-        let kernels = report.kernels.iter().filter(|k| k.status == "passed").count();
+        let kernels = (report.kernels.iter())
+            .filter(|k| k.status == "passed" && k.not_used.is_none())
+            .count();
         let _ = writeln!(
             s,
             "**Incomplete:** no model ran against the CPU reference (see the correctness \
@@ -56,6 +59,13 @@ pub(super) fn summary(report: &Report) -> String {
     }
     if !report.problems.is_empty() {
         s.push('\n');
+    }
+
+    // Where the models were looked for.
+    let mut places = report.settings.places.clone();
+    places.extend(report.settings.models_dir.clone());
+    if !places.is_empty() {
+        let _ = writeln!(s, "Models were looked for in {} and below.\n", places.join(", "));
     }
 
     // The machine.
@@ -160,6 +170,7 @@ pub(super) fn summary(report: &Report) -> String {
                 if d.runs { "yes" } else { "refused" }
             );
         }
+        let listed = m.vulkan.listed(report.settings.devices.as_deref());
         for d in &m.vulkan.devices {
             let _ = writeln!(
                 s,
@@ -182,7 +193,11 @@ pub(super) fn summary(report: &Report) -> String {
                     } else {
                         "yes"
                     };
-                    d.cuda_ordinal.map_or(runs.to_owned(), |o| format!("{runs}; is CUDA {o}"))
+                    let runs = match passed_over(d, &listed) {
+                        Some(_) => format!("{runs}; not used: a discrete GPU is beside it"),
+                        None => runs.to_owned(),
+                    };
+                    d.cuda_ordinal.map_or(runs.clone(), |o| format!("{runs}; is CUDA {o}"))
                 },
             );
         }
@@ -198,40 +213,10 @@ pub(super) fn summary(report: &Report) -> String {
         s.push('\n');
     }
 
-    // The kernel check.
-    if !report.kernels.is_empty() {
-        let _ = writeln!(s, "| Kernels (decode, against the CPU) | Result | Types |");
-        let _ = writeln!(s, "| --- | --- | --- |");
-        for k in &report.kernels {
-            let passed = k.types.iter().filter(|t| t.passed).count();
-            let types = if k.types.is_empty() {
-                String::new()
-            } else {
-                let non_finite: usize = k.types.iter().map(|t| t.non_finite).sum();
-                format!(
-                    "{passed}/{} passed, worst {:.1e} of the emulation{}",
-                    k.types.len(),
-                    k.types.iter().map(|t| t.tight).fold(0.0, super::kernels::worse),
-                    if non_finite > 0 {
-                        format!(", {non_finite} outputs not a number")
-                    } else {
-                        String::new()
-                    }
-                )
-            };
-            let _ = writeln!(
-                s,
-                "| {} {}: {} | {}{} | {} |",
-                k.backend,
-                k.device,
-                k.name,
-                k.status,
-                k.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default(),
-                types
-            );
-        }
-        s.push('\n');
-    }
+    // The kernel check: the devices the server serves on count, the others are kept apart.
+    let (used, apart): (Vec<_>, Vec<_>) = report.kernels.iter().partition(|k| k.not_used.is_none());
+    kernel_table(&mut s, "Kernels (decode, against the CPU)", &used);
+    kernel_table(&mut s, "Not used by the server (kept apart: no part of the result)", &apart);
 
     // The correctness run.
     let _ = writeln!(s, "| Correctness (0.8B against the CPU reference) | Result | Tokens |");
@@ -248,9 +233,10 @@ pub(super) fn summary(report: &Report) -> String {
         });
         let _ = writeln!(
             s,
-            "| {} {:?} {} | {}{} | {} |",
+            "| {} {:?}{} {} | {}{} | {} |",
             c.backend,
             c.devices,
+            if c.names.is_empty() { String::new() } else { format!(" ({})", c.names.join(", ")) },
             c.placement,
             c.status,
             c.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default(),
@@ -264,10 +250,15 @@ pub(super) fn summary(report: &Report) -> String {
         let Some(file) = &run.file else {
             let _ = writeln!(
                 s,
-                "**{}**: {}\n",
+                "**{}**: {}",
                 run.name,
                 run.skipped.as_deref().unwrap_or("did not run")
             );
+            // Why each file did not load.
+            for attempt in &run.attempts {
+                let _ = writeln!(s, "- {attempt}");
+            }
+            s.push('\n');
             continue;
         };
         let name = std::path::Path::new(file)
@@ -304,6 +295,45 @@ pub(super) fn summary(report: &Report) -> String {
         "The JSON file has every number; the scenarios are in `docs/user/self-check.md`."
     );
     s
+}
+
+/// The kernel results of `checks` as a table under `title`; nothing where there are none. A device
+/// that is not used says why in its row.
+fn kernel_table(s: &mut String, title: &str, checks: &[&super::kernels::KernelCheck]) {
+    if checks.is_empty() {
+        return;
+    }
+    let _ = writeln!(s, "| {title} | Result | Types |");
+    let _ = writeln!(s, "| --- | --- | --- |");
+    for k in checks {
+        let passed = k.types.iter().filter(|t| t.passed).count();
+        let types = if k.types.is_empty() {
+            String::new()
+        } else {
+            let non_finite: usize = k.types.iter().map(|t| t.non_finite).sum();
+            format!(
+                "{passed}/{} passed, worst {:.1e} of the emulation{}",
+                k.types.len(),
+                k.types.iter().map(|t| t.tight).fold(0.0, super::kernels::worse),
+                if non_finite > 0 {
+                    format!(", {non_finite} outputs not a number")
+                } else {
+                    String::new()
+                }
+            )
+        };
+        let _ = writeln!(
+            s,
+            "| {} {}: {} | {}{} | {} |",
+            k.backend,
+            k.device,
+            k.name,
+            k.status,
+            k.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default(),
+            types
+        );
+    }
+    s.push('\n');
 }
 
 fn label(scenario: &Scenario) -> String {

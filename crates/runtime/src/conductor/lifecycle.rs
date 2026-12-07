@@ -268,7 +268,7 @@ impl Conductor {
             a.replay_left = (replay.end - replay.start) as u32;
             a.checkpoint_at = 0;
             if let Some(id) = restore {
-                cache.restore(slot, id);
+                cache.restore(slot, id, a.owner);
                 a.checkpoint_at = replay.start;
                 counters.checkpoints_restored += 1;
             }

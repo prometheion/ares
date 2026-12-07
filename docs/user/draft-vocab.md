@@ -39,6 +39,10 @@ speed.
 
 A list is read at load. Every id must be a token of the model, listed once, and
 the list may not be longer than the rows of the head on the drafters' device.
+A list whose header has a `# tokenizer:` line (the lists `make` writes do) is
+refused when that line names another tokenizer than the model's: its ids would
+be tokens of a different vocabulary, and the drafters would propose the wrong
+ones. A list without the line is read as it stands.
 The 27B under a layer split takes no list.
 
 ## The ready lists

@@ -19,6 +19,8 @@ use ares_hub::{Dir, FetchError, Hub, Single};
 use ares_model::qwen4exp::MtpWeights;
 use serde::Serialize;
 
+use crate::recommend::Recommendation;
+
 /// How far below a directory that is named the search looks: as deep as the models directory keeps
 /// the parts of a split model (`unsloth/<repository>/<quant>/`), and one more.
 const DEPTH: usize = 4;
@@ -76,6 +78,12 @@ impl Role {
                 "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
             ],
         }
+    }
+
+    /// The model by name that the role is, in the source table (what `--model` takes); the small
+    /// model and the MTP block are none.
+    pub fn by_name(self) -> Option<&'static ares_hub::table::Named> {
+        ares_hub::table::models().iter().find(|named| named.title == self.name())
     }
 
     /// Where to get it.
@@ -155,6 +163,37 @@ fn later_part(name: &str) -> bool {
             .next()
             .and_then(|part| part.parse::<u32>().ok())
             .is_some_and(|part| part > 1)
+}
+
+/// The first file of `role` to download: of a model by name that of the quant recommended for the
+/// machine (`recommendations`), none where no quant is; else the file the documentation names.
+pub fn download(role: Role, recommendations: &[Recommendation]) -> Option<&'static str> {
+    let Some(named) = role.by_name() else { return Some(role.known()[0]) };
+    let quant = recommendations.iter().find(|found| found.model == named.name)?.quant?;
+    named.quant(quant).map(|quant| quant.files[0].path)
+}
+
+/// What to do about a model that is missing, in a clause: the quant recommended for this machine and
+/// the ways to get it by name (`ares setup`, `--model` with `--quant`), not a fixed file.
+pub fn how_to_get(role: Role, recommendations: &[Recommendation]) -> String {
+    let Some(named) = role.by_name() else {
+        return format!("download {} from {}", role.known()[0], role.source());
+    };
+    match recommendations.iter().find(|found| found.model == named.name) {
+        Some(Recommendation { quant: Some(quant), .. }) => format!(
+            "run `ares setup`, or serve it with `--model {} --quant {quant}`, the quant recommended here; the files come from {}",
+            named.name,
+            role.source()
+        ),
+        Some(Recommendation { why, .. }) => {
+            format!("no quant of {} is recommended here: {why}", named.name)
+        }
+        None => format!(
+            "run `ares setup`, or serve it with `--model {}`; the files are at {}",
+            named.name,
+            role.source()
+        ),
+    }
 }
 
 /// Looks at every `.gguf` in `places`: files, and directories with what is

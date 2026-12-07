@@ -79,6 +79,7 @@ repository and are not needed to build, run or test Ares.
 | [`serving-engines-code-survey.md`](studies/serving-engines-code-survey.md) | 2026-11-10 | How vLLM, SGLang, FlashInfer and others build their fast parts, read in their code |
 | [`moe-offload-survey.md`](studies/moe-offload-survey.md) | 2026-11-10 | How the engines Run My AI credits offload mixtures of experts |
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: Strata-HotRod, TokenWing and Strata in their code, a design under the drive's budget, predictors measured offline, stand-ins as a cost-aware pruning rule, a ranked plan |
+| [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels: each kernel family against Ares's, the tensor cores' rates on our cards, what GGUF can carry, ranked levers |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
 | [`kvarn-notes.md`](studies/kvarn-notes.md) | 2026-11-09 | Notes on KVarN (beellama.cpp) and TurboQuant K/V formats |
@@ -121,6 +122,8 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_QWEN38_27B_IQ2` | Qwen3.8-27B in IQ2_XXS (`Qwen3.8-27B-UD-IQ2_XXS.gguf`), on one card |
 | `ARES_TEST_DRAFT_MODEL` | that IQ2_XXS file with its MTP block (`...-with-draft-block.gguf`) |
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
+| `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
+| `ARES_TEST_DFLASH_SGLANG` | the directory `tools/dflash-sglang-ref.py` wrote from that drafter's safetensors (SGLang's computation, for the BF16 file) |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
 | `ARES_TEST_QWEN4_35B` | Qwen4-35B-A3B, the first part of its split file (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; for the tokenizer's tests any file with its vocabulary) |
@@ -169,6 +172,10 @@ need model files and a llama.cpp tree, a fresh clone built on the CPU (the
 commands are in `crates/model/tools/capture/README.md`), which the scripts take
 as an argument or as `LLAMA_CPP_DIR`, with no default; they are not part of the
 cargo build.
+
+`tools/dflash-gguf.py` makes a DFlash2 drafter published for SGLang into a `dflash` file, and
+`tools/dflash-sglang-ref.py` writes SGLang's computation of it out in numpy for
+`crates/model/tests/dflash.rs` to compare Ares's reference with.
 
 `crates/tokenizer/examples/draft_vocab.rs` makes and checks the draft
 vocabularies of `--draft-vocab` from a corpus, with the model's own tokenizer,

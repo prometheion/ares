@@ -32,6 +32,13 @@ pub enum Error {
     /// call ([`crate::device_use`]).
     #[error("NVML: {0}")]
     Nvml(String),
+    /// A kernel left an error in its context for good earlier in this process, and the driver
+    /// refuses every device to the process since ([`crate::devices_lost`]).
+    #[error(
+        "the CUDA driver refuses every device to this process since a kernel failed ({0}); only \
+         a new process can use them"
+    )]
+    DevicesLost(String),
 }
 
 impl Error {

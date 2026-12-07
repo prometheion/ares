@@ -160,7 +160,7 @@ fn a_step_stops_the_idle_fill_at_once() {
     assert_eq!(fill.todo()[0], (0, 2, FillTier::Vram));
 
     // A request comes: its step begins and the fill does nothing more.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     for _ in 0..5 {
         rig.store.advance_fill(&mut fill, FillPace::IDLE).unwrap();
         rig.store.device_mut(0).run(usize::MAX);
@@ -218,7 +218,7 @@ fn a_fill_makes_vram_the_hottest_and_evicts_nothing_worth_something_from_ram() {
     rig.fill(&mut fill, FillPace::IDLE);
     // The first took the slot kept free; the end of the next step frees one
     // again, the coldest.
-    rig.store.begin_step();
+    rig.store.begin_step().unwrap();
     rig.store.end_step().unwrap();
     rig.quiet();
     let (vram, ram) = rig.held(0);

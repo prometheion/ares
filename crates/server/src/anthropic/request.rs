@@ -239,8 +239,8 @@ fn image_part(at: &str, value: &Json) -> Result<Json, ApiError> {
 
 /// A `document` block as the part of a chat message the chat route reads
 /// (`file`): the text of a source of the type `text`, `base64` (with a media
-/// type of text) or `content` (text blocks). A document at a URL is not
-/// fetched, a PDF is not read yet, and citations are not served. The `title`
+/// type of text, or a PDF) or `content` (text blocks). A document at a URL is
+/// not fetched, and citations are not served. The `title`
 /// is the file's name, and the `context` stands before the text.
 fn document_part(at: &str, value: &Json) -> Result<Json, ApiError> {
     let known = ["type", "source", "title", "context", "citations", "cache_control"];

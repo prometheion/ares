@@ -31,10 +31,10 @@
 //! the most the model allows, as on the chat route (the `defaults` module).
 //!
 //! Blocks of a user turn: `text`, `image` (a `base64` source, which becomes an
-//! `image_url` part of the chat body), `document` (a text document: a source of
-//! the type `text`, `base64` with a media type of text, or `content` with text
-//! blocks, which becomes a `file` part, see [`crate::documents`]; a PDF is not
-//! read yet), and `tool_result` (with a string, or
+//! `image_url` part of the chat body), `document` (a text document or a PDF: a source
+//! of the type `text`, `base64` with a media type of text or of a PDF, or
+//! `content` with text blocks, which becomes a `file` part, see
+//! [`crate::documents`]), and `tool_result` (with a string, or
 //! text and image blocks), which becomes a message of the role `tool` where it
 //! stands. Blocks
 //! of an assistant turn: `text`, `thinking`, `redacted_thinking` and
@@ -46,7 +46,7 @@
 //! first question that way, and the tokens it has left as the last turn).
 //!
 //! Anything else is refused with a 400 that names it: a document at a URL or
-//! with citations, a PDF, a document elsewhere than in a turn of the user, an
+//! with citations, a document elsewhere than in a turn of the user, an
 //! image elsewhere or at a URL (images are not fetched), tools of a `type` that
 //! Anthropic's service defines or runs (`web_search_...`, `bash_...` and the
 //! like) and the blocks they leave in a history, `defer_loading`,

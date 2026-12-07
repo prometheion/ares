@@ -105,6 +105,14 @@ pages) and comes with the runtime.
   steps of eight rows of `qwen4exp` read ahead of the router what the routers
   of the next layers, applied on the device, predict (see "Reading experts
   ahead of their router" under "Qwen3.8-Flash-Next through the runtime").
+  Before the reader reads a file directly it writes the file's pages that
+  are still only in the page cache back and waits for them (`fdatasync`):
+  btrfs with compression read ranges of a file written moments before as
+  zeros, with success, while their writeback ran (#220), and the CPU then
+  computed experts of zeros. A read that comes back short before the end of
+  the file is read on from its last whole block until its chunk is whole;
+  one that brings nothing sixteen times in a row ends as a short read, an
+  error.
 - **Several SSDs.** A model can have copies on more than one drive (a mirror
   directory per extra drive), and the parts of a split model can be on
   different drives. Every drive has its own queue depth, and each chunk of a

@@ -71,6 +71,11 @@ pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub(crate) const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
 pub(crate) const CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE: CUresult = 708;
+/// The errors a kernel leaves in its context for good (`cuda.h`: the process "must be terminated
+/// and relaunched"): an illegal address, a launch that timed out, a hardware stack error, an
+/// illegal instruction, a misaligned address, an invalid address space, an invalid program counter
+/// and a launch that failed.
+pub(crate) const CONTEXT_FATAL_ERRORS: [CUresult; 8] = [700, 702, 714, 715, 716, 717, 718, 719];
 pub(crate) const CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE: CUresult = 910;
 
 pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;

@@ -41,7 +41,7 @@ use self::correct::Judged;
 use self::drive::Drive;
 use self::found::{Candidate, Found, Role};
 use self::kernels::KernelCheck;
-use self::machine::{Machine, VulkanDevice};
+use self::machine::{Machine, VulkanDevice, passed_over};
 use crate::options::ModelOptions;
 use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 use crate::recommend::{DriveFacts, Machine as Surveyed, Recommendation, recommend};
@@ -169,9 +169,10 @@ pub struct ModelFound {
     pub name: &'static str,
     /// The files found, in the order they are tried.
     pub files: Vec<Candidate>,
-    /// Where to download it, and the file to take.
+    /// Where to download it, and the file to take: of a model by name the first file of the quant
+    /// recommended for the machine, `null` where none is.
     pub source: &'static str,
-    pub download: &'static str,
+    pub download: Option<&'static str>,
 }
 
 /// One placement of the correctness run.
@@ -180,6 +181,8 @@ pub struct Check {
     /// `cuda` or `vulkan`.
     pub backend: &'static str,
     pub devices: Vec<u32>,
+    /// The devices by name, in the same order: what the row of the summary says it runs on.
+    pub names: Vec<String>,
     /// `single`, `tensor` or `layer`.
     pub placement: &'static str,
     /// `passed`, `failed` (a wrong answer), `error` (it did not run to an
@@ -328,17 +331,20 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
     let mut found = tokio::task::spawn_blocking(move || found::search(&places))
         .await
         .map_err(|e| format!("the search for models failed: {e}"))?;
-    progress.report.models = models_found(&found);
+    progress.report.models = models_found(&found, &[]);
     progress.report.passed_over = found.passed_over.clone();
+
+    progress.report.drive = drive_test(options, &found, &mut progress).await;
+    progress.report.recommendations = recommendations(options, &mut progress).await;
+
+    // After the recommendations: a model that is missing is pointed to the quant recommended here.
+    progress.report.models = models_found(&found, &progress.report.recommendations);
     // The 0.8B is fetched below where a device would run it and there is where to keep it.
     let fetches =
         hub.is_some() && models_dir.is_some() && runs_somewhere(options, &progress.report.machine);
     for model in &progress.report.models {
-        say(&found_line(model, fetches));
+        say(&found_line(model, fetches, &progress.report.recommendations));
     }
-
-    progress.report.drive = drive_test(options, &found, &mut progress).await;
-    progress.report.recommendations = recommendations(options, &mut progress).await;
 
     kernel_checks(options, &mut progress).await;
 
@@ -361,8 +367,9 @@ pub async fn run(options: &Options, hub: Option<ares_hub::Hub>) -> Result<Report
 }
 
 /// What the terminal says of a model after the search: its first file, or that it is missing.
-/// `fetches`: a missing 0.8B is fetched before the correctness run.
-fn found_line(model: &ModelFound, fetches: bool) -> String {
+/// `fetches`: a missing 0.8B is fetched before the correctness run; `recommendations` say which quant
+/// of a model by name is the one to get.
+fn found_line(model: &ModelFound, fetches: bool, recommendations: &[Recommendation]) -> String {
     match model.files.first() {
         Some(file) => format!("{}: {}", model.name, file.path.display()),
         None if model.role == Role::Small && fetches => format!(
@@ -370,8 +377,9 @@ fn found_line(model: &ModelFound, fetches: bool) -> String {
             model.name
         ),
         None => format!(
-            "{}: not found; it is skipped (download {} from {})",
-            model.name, model.download, model.source
+            "{}: not found; it is skipped ({})",
+            model.name,
+            found::how_to_get(model.role, recommendations)
         ),
     }
 }
@@ -400,7 +408,7 @@ async fn small_step(
         Ok(path) => {
             say(&format!("Qwen3.5 0.8B: fetched to {}", path.display()));
             found.candidates.extend(found::search(&[path]).candidates);
-            progress.report.models = models_found(found);
+            progress.report.models = models_found(found, &progress.report.recommendations);
             None
         }
         Err(why) => {
@@ -410,8 +418,9 @@ async fn small_step(
     }
 }
 
-/// What was found of each model, with where to get it.
-fn models_found(found: &Found) -> Vec<ModelFound> {
+/// What was found of each model, with where to get it: for a model by name the first file of the
+/// quant that `recommendations` give for the machine.
+fn models_found(found: &Found, recommendations: &[Recommendation]) -> Vec<ModelFound> {
     Role::ALL
         .iter()
         .map(|&role| ModelFound {
@@ -419,7 +428,7 @@ fn models_found(found: &Found) -> Vec<ModelFound> {
             name: role.name(),
             files: found.of(role).into_iter().cloned().collect(),
             source: role.source(),
-            download: role.known()[0],
+            download: found::download(role, recommendations),
         })
         .collect()
 }
@@ -463,7 +472,8 @@ fn commit_of(info: &str) -> Option<String> {
 /// The result and the problems of a report.
 fn verdict(report: &Report) -> (&'static str, Vec<String>) {
     let mut problems = Vec::new();
-    for check in &report.kernels {
+    // A device the server would not serve on is no part of the verdict.
+    for check in report.kernels.iter().filter(|check| check.not_used.is_none()) {
         if matches!(check.status, "failed" | "error") {
             problems.push(format!(
                 "kernels on {} device {} ({}): {}: {}",
@@ -565,33 +575,39 @@ fn drive_place(place: &Path, candidates: &[Candidate]) -> (PathBuf, Option<PathB
     (std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()), file)
 }
 
+/// A device of the kernel check: its backend, ordinal and name, why it is skipped, and why the server
+/// would not use it.
+type Probe = (&'static str, u32, String, Option<String>, Option<String>);
+
 /// The kernel check on every CUDA device this build runs and every Vulkan device, of
 /// those `--devices` leaves (it names CUDA devices; a Vulkan device that is one of them by
 /// UUID follows it), one device at a time, each named as the step before it runs.
 async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
     let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
     let machine = &progress.report.machine;
-    let mut devices: Vec<(&'static str, u32, String, Option<String>)> = machine
+    let mut devices: Vec<Probe> = machine
         .cuda
         .devices
         .iter()
         .filter(|d| wanted(d.ordinal))
-        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone()))
+        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone(), None))
         .collect();
-    devices.extend(
-        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).map(|d| {
-            let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
-            let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
-            ("vulkan", d.ordinal, d.name.clone(), why)
-        }),
-    );
-    for (backend, ordinal, name, skipped) in devices {
+    // A device the server would not serve on is still checked, and its result kept apart.
+    let listed = machine.vulkan.listed(options.devices.as_deref());
+    devices.extend(listed.iter().map(|d| {
+        let why = d.unusable.clone().or_else(|| d.quantized_unsupported.clone());
+        let why = why.map(|why| format!("the engine's kernels do not run here: {why}"));
+        let not_used = passed_over(d, &listed).map(str::to_owned);
+        ("vulkan", d.ordinal, d.name.clone(), why, not_used)
+    }));
+    for (backend, ordinal, name, skipped, not_used) in devices {
         let mut check = KernelCheck {
             backend,
             device: ordinal,
             name: name.clone(),
             status: "skipped",
             reason: skipped,
+            not_used: not_used.clone(),
             activations_exact: None,
             types: Vec::new(),
         };
@@ -609,6 +625,7 @@ async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
                     name,
                     status: "error",
                     reason: Some(format!("the check stopped: {error}")),
+                    not_used,
                     activations_exact: None,
                     types: Vec::new(),
                 },
@@ -681,11 +698,8 @@ fn on_backend(model: &mut ModelOptions, backend: &str) {
 /// The Vulkan devices of the correctness run, of `devices` (those `--devices` leaves), each with
 /// why it is skipped where it is: a device the engine cannot open or whose weight kernels,
 /// attention or sampler cannot run there (every load builds the sampler), with that reason, and
-/// an integrated GPU beside a discrete one, which the server passes over unless devices are
-/// named (`load::devices::preferred`). The self-check's `--devices` names CUDA ordinals, so it
-/// never names an integrated GPU: that rule holds here whether `--devices` was given or not.
+/// an integrated GPU beside a discrete one, which the server passes over ([`passed_over`]).
 fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
-    let discrete = devices.iter().any(|d| d.kind == "discrete");
     devices
         .iter()
         .map(|d| {
@@ -703,14 +717,19 @@ fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
                         .as_ref()
                         .map(|why| format!("the engine's sampler does not run here: {why}"))
                 })
-                .or_else(|| {
-                    (discrete && d.kind != "discrete").then(|| {
-                        "the server passes it over for the discrete GPU beside it".to_owned()
-                    })
-                });
+                .or_else(|| passed_over(d, devices).map(str::to_owned));
             (d.ordinal, why)
         })
         .collect()
+}
+
+/// The names of the devices `ordinals` of `backend`, for the rows of the correctness run.
+fn device_names(machine: &Machine, backend: &str, ordinals: &[u32]) -> Vec<String> {
+    let name = |ordinal: u32| match backend {
+        "cuda" => machine.cuda.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
+        _ => machine.vulkan.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
+    };
+    ordinals.iter().filter_map(|&ordinal| name(ordinal).cloned()).collect()
 }
 
 fn split_name(split: SplitKind) -> &'static str {
@@ -731,7 +750,8 @@ async fn correctness(
 ) {
     let machine = &progress.report.machine;
     let mut checks = Vec::new();
-    let skipped = |backend, devices, reason: String| Check {
+    let skipped = |backend, devices: Vec<u32>, reason: String| Check {
+        names: device_names(machine, backend, &devices),
         backend,
         devices,
         placement: "single",
@@ -748,8 +768,7 @@ async fn correctness(
             None => runnable.push(device.ordinal),
         }
     }
-    let listed: Vec<&VulkanDevice> =
-        machine.vulkan.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect();
+    let listed = machine.vulkan.listed(options.devices.as_deref());
     let mut vulkan = Vec::new();
     for (ordinal, why) in vulkan_placements(&listed) {
         match why {
@@ -786,6 +805,7 @@ async fn correctness(
         model.load.drafters = Some(Vec::new());
         let mut check = Check {
             backend,
+            names: device_names(&progress.report.machine, backend, &devices),
             devices: devices.clone(),
             placement: split_name(split),
             status: "error",
@@ -880,8 +900,8 @@ async fn benchmark(
     };
     let candidates = found.of(role);
     if candidates.is_empty() {
-        run.skipped =
-            Some(format!("not found: download {} from {}", role.known()[0], role.source()));
+        let how = found::how_to_get(role, &progress.report.recommendations);
+        run.skipped = Some(format!("not found: {how}"));
         return run;
     }
     let drafter = match role {
@@ -1065,6 +1085,133 @@ mod tests {
         assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
     }
 
+    fn recommended(model: &'static str, quant: Option<&'static str>) -> Recommendation {
+        let why = "it fits the cards".to_owned();
+        Recommendation { model, title: "A model", quant, why, quants: Vec::new() }
+    }
+
+    /// #160: a model that is missing is pointed to the quant recommended for this machine, by name,
+    /// and not to a fixed file.
+    #[test]
+    fn a_missing_model_is_pointed_to_the_quant_recommended_here() {
+        let recommendations =
+            [recommended("qwen3.8-27b", Some("UD-IQ3_XXS")), recommended("qwen4-35b-a3b", None)];
+        let how = found::how_to_get(Role::Dense, &recommendations);
+        assert!(how.contains("`ares setup`"), "{how}");
+        assert!(
+            how.contains(
+                "--model qwen3.8-27b --quant UD-IQ3_XXS`, the quant recommended here; the files"
+            ),
+            "{how}"
+        );
+        assert!(how.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"), "{how}");
+        assert!(!how.contains("Q4_K_S"), "{how}");
+        // No quant runs here: it says so, with the reason.
+        let none = found::how_to_get(Role::Qwen4, &recommendations);
+        assert!(none.contains("no quant of qwen4-35b-a3b is recommended here: it fits"), "{none}");
+        // Not asked (the recommendations are not there yet): still by name.
+        let asked = found::how_to_get(Role::FlashNext, &recommendations);
+        assert!(asked.contains("--model qwen3.8-flash-next"), "{asked}");
+        // The 0.8B and the MTP block are no models by name: their files, as before.
+        let small = found::how_to_get(Role::Small, &recommendations);
+        assert!(small.starts_with("download Qwen3.5-0.8B-Q4_K_M.gguf from "), "{small}");
+
+        // The report's file to take is the recommended quant's first file.
+        let file = found::download(Role::Dense, &recommendations).unwrap();
+        let named = ares_hub::table::named("qwen3.8-27b").unwrap();
+        assert_eq!(file, named.quant("UD-IQ3_XXS").unwrap().files[0].path);
+        assert_eq!(found::download(Role::Qwen4, &recommendations), None);
+        assert_eq!(found::download(Role::Small, &[]), Some("Qwen3.5-0.8B-Q4_K_M.gguf"));
+
+        // The line of the terminal and the reason of the benchmark say it.
+        let models = models_found(&Found::default(), &recommendations);
+        let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
+        assert!(found_line(dense, false, &recommendations).contains("--quant UD-IQ3_XXS"));
+        assert_eq!(dense.download, Some(file));
+    }
+
+    /// #129: a device the server would not serve on (an integrated GPU beside a discrete one) is
+    /// checked, and its result is kept apart and out of the verdict.
+    #[tokio::test]
+    async fn a_device_the_server_passes_over_is_kept_apart_and_out_of_the_verdict() {
+        let dir = crate::load::hub_server::scratch("kernels-apart");
+        let out = dir.join("report.json");
+        let options = Options {
+            mode: Mode::Quick,
+            places: Vec::new(),
+            models_dir: None,
+            out: out.clone(),
+            ram: None,
+            vram: None,
+            devices: None,
+        };
+        let mut report = blank_report();
+        // The engine cannot open either device: nothing is asked of a driver.
+        let mut discrete = vulkan_device(0, "discrete");
+        discrete.unusable = Some("it implements Vulkan 1.1".into());
+        let mut integrated = vulkan_device(1, "integrated");
+        integrated.unusable = Some("it implements Vulkan 1.1".into());
+        report.machine.vulkan.devices = vec![discrete, integrated];
+        let mut progress = Progress { out: &out, begun: Instant::now(), report };
+        kernel_checks(&options, &mut progress).await;
+        let [first, second] = progress.report.kernels.as_slice() else { panic!("two devices") };
+        assert_eq!(first.not_used, None);
+        assert_eq!(second.not_used.as_deref(), Some(machine::BESIDE_DISCRETE));
+
+        // The integrated GPU's failure is no problem of the machine; the discrete one's is.
+        let mut report = progress.report;
+        report.kernels[0].status = "passed";
+        report.kernels[1].status = "failed";
+        report.correctness.push(placement("passed"));
+        assert_eq!(verdict(&report), ("passed", Vec::new()));
+        report.kernels[0].status = "failed";
+        let (result, problems) = verdict(&report);
+        assert_eq!((result, problems.len()), ("failed", 1));
+        assert!(problems[0].contains("device 0"), "{problems:?}");
+
+        // The summary keeps it in a table of its own, and says in the GPU table that it is not used.
+        report.kernels[0].status = "passed";
+        let summary = report::summary(&report);
+        let (used, apart) = summary.split_once("| Not used by the server").unwrap();
+        assert!(used.contains("| vulkan 0: GPU 0 | passed"), "{summary}");
+        assert!(apart.contains("| vulkan 1: GPU 1 | failed"), "{summary}");
+        assert!(summary.contains("not used: a discrete GPU is beside it"), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #129: the summary says where the models were looked for, and why a model's files did not load.
+    #[test]
+    fn the_summary_names_the_places_and_the_reason_a_load_failed() {
+        let mut report = blank_report();
+        report.settings.places = vec!["/home/me/models".into()];
+        report.settings.models_dir = Some("/home/me/.local/share/ares".into());
+        report.benchmarks.push(ModelRun {
+            role: Role::Dense,
+            name: "Qwen3.8 27B",
+            file: None,
+            drafter_file: None,
+            attempts: vec!["/home/me/models/a.gguf: a plan may take 9.89 GiB of a device".into()],
+            skipped: Some("no file of the model loaded".into()),
+            load_seconds: None,
+            unload_seconds: None,
+            vram: Vec::new(),
+            scenarios: Vec::new(),
+            drafts_exact: Vec::new(),
+        });
+        let summary = report::summary(&report);
+        assert!(
+            summary.contains(
+                "Models were looked for in /home/me/models, /home/me/.local/share/ares and below."
+            ),
+            "{summary}"
+        );
+        assert!(summary.contains("**Qwen3.8 27B**: no file of the model loaded\n"), "{summary}");
+        assert!(
+            summary.contains("- /home/me/models/a.gguf: a plan may take 9.89 GiB of a device"),
+            "{summary}"
+        );
+    }
+
     fn blank_report() -> Report {
         Report {
             schema: SCHEMA,
@@ -1108,6 +1255,7 @@ mod tests {
             name: "a card".into(),
             status,
             reason: None,
+            not_used: None,
             activations_exact: Some(true),
             types: Vec::new(),
         }
@@ -1117,6 +1265,7 @@ mod tests {
         Check {
             backend: "cuda",
             devices: vec![0],
+            names: Vec::new(),
             placement: "single",
             status,
             reason: None,
@@ -1256,7 +1405,7 @@ mod tests {
         fn report(cards: u32) -> Report {
             let mut report = blank_report();
             report.machine.cuda.devices = (0..cards).map(card).collect();
-            report.models = models_found(&Found::default());
+            report.models = models_found(&Found::default(), &[]);
             report
         }
 
@@ -1322,6 +1471,9 @@ mod tests {
                 panic!("{:?}", progress.report.correctness)
             };
             assert_eq!((check.backend, check.devices.as_slice()), ("vulkan", &[0][..]));
+            assert_eq!(check.names, ["GPU 0"]);
+            let summary = report::summary(&progress.report);
+            assert!(summary.contains("| vulkan [0] (GPU 0) single | skipped: "), "{summary}");
             assert_eq!((check.status, check.reason.as_deref()), ("skipped", Some(why.as_str())));
             let _ = std::fs::remove_dir_all(&world.here);
         }
@@ -1367,16 +1519,20 @@ mod tests {
 
         #[test]
         fn a_0_8b_that_is_fetched_is_not_said_to_be_skipped() {
-            let models = models_found(&Found::default());
+            let models = models_found(&Found::default(), &[]);
             let small = models.iter().find(|m| m.role == Role::Small).unwrap();
             let dense = models.iter().find(|m| m.role == Role::Dense).unwrap();
             assert_eq!(
-                found_line(small, true),
+                found_line(small, true, &[]),
                 "Qwen3.5 0.8B: not found; it is fetched into the models directory before the \
                  correctness run"
             );
-            assert!(found_line(small, false).starts_with("Qwen3.5 0.8B: not found; it is skipped"));
-            assert!(found_line(dense, true).starts_with("Qwen3.8 27B: not found; it is skipped"));
+            assert!(
+                found_line(small, false, &[]).starts_with("Qwen3.5 0.8B: not found; it is skipped")
+            );
+            assert!(
+                found_line(dense, true, &[]).starts_with("Qwen3.8 27B: not found; it is skipped")
+            );
         }
     }
 }

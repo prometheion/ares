@@ -3159,7 +3159,8 @@ fn drafts_change_no_token_in_any_placement() {
 
 /// [`start_drafting`] (with the MTP block when `draft`, else [`start`]) with page 0 alone in
 /// VRAM: the K and V of every other page, the model's and the block's, lie in page-locked
-/// host memory, as a mixture is served (`plan::NEAR_PAGES` in `ares-server`).
+/// host memory, as a mixture is served where no page pays to stay in VRAM (`plan::near_pages`
+/// in `ares-server`).
 fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(seed)).unwrap();

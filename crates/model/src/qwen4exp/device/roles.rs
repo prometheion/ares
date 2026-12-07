@@ -426,6 +426,7 @@ fn time_choice(
                 .map(|layer| ExpertAt {
                     table: table.ptr().offset(layer as u64 * row),
                     pool: pool.ptr(),
+                    far: None,
                     host: None,
                 })
                 .collect(),

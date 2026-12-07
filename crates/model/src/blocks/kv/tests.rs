@@ -505,13 +505,12 @@ impl<'a> Rig<'a> {
         let got: Vec<f32> =
             download(&out).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let mut worst = 0.0f64;
-        for h in 0..geo.kv_heads as usize {
+        for (h, head) in seq.heads.iter().enumerate().take(geo.kv_heads as usize) {
             for gi in 0..g {
                 let hg = h * g + gi;
                 let cells: Vec<std::ops::Range<usize>> =
                     ranges.iter().map(|r| r.start as usize..r.end as usize).collect();
-                let want =
-                    seq.heads[h].attend(&q[hg * d..(hg + 1) * d], scale, &cells).unwrap().output;
+                let want = head.attend(&q[hg * d..(hg + 1) * d], scale, &cells).unwrap().output;
                 let big = want.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-30) as f64;
                 for (w, k) in want.iter().zip(&got[hg * d..(hg + 1) * d]) {
                     worst = worst.max((f64::from(*w) - f64::from(*k)).abs() / big);

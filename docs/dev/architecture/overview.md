@@ -239,7 +239,13 @@ The blocks so far:
   cells in exact entries, read on the tensor cores, each with its pieces. A
   generated row has the pieces it has as the only row of a step, the rows of
   a prompt share the step's. The selection is Flash-Next's; the group owns
-  which entries the lists name. Measured 2026-11-16 (IQ2_XS on both cards):
+  which entries the lists name. The kernel keeps a row's picks as a list of
+  block numbers (`top_k / block + 2` words of shared memory), as SGLang's
+  top-k keeps its indices, so a row of any length up to `SELECT_MAX_BLOCKS`
+  (8 388 608 cells) selects; until 2026-12-07 it kept a bitmap of 65 536
+  blocks, and a row past 262 144 cells wrote past it: the 35B failed with
+  `CUDA_ERROR_ILLEGAL_ADDRESS` there (#236). A part refuses at load a context
+  per sequence beyond the limit. Measured 2026-11-16 (IQ2_XS on both cards):
   K, V and the indexer's keys take 13.92 MiB per 1000 cells with `q8`, 8.24
   with `q4`; at 131 072 cells placed by layers that is 912, 636 and 540 MiB
   per card with `q8`, `q5` and `q4`, and the expert slots grow by 538 and
@@ -369,7 +375,10 @@ requests ──► plan ──► upload step record ──► window ──► 
    a step with draft rows. The one setting is the *floor* of generation
    (`--generation-floor`, `RuntimeConfig::generation_floor`, 20 tokens per
    second by default): while prompts wait, every generating sequence keeps
-   that rate and the prompts get the rest of the time. The share measures what
+   that rate and the prompts get the rest of the time (a prompt of a worse
+   priority than a generating sequence gets a third of it at most, measured
+   in "A prompt of a worse priority beside generation of a better one" of
+   `experiments/server.md`). The share measures what
    rounds give a generating sequence (`r` tokens per millisecond of rounds, the
    mean over the sequences, each round weighing 0.95 of the one after it), and
    a step of prompt that takes `t` ms leaves `(f t - riding) / (r - f)` ms of

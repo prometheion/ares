@@ -1,0 +1,182 @@
+//! What the K and V of a page in page-locked RAM cost a decode step on a device, and what an
+//! expert's upload costs there, measured when a model is loaded: the inputs of the rule that
+//! decides how many pages of K and V stay in VRAM (`plan::near_pages` in `ares-server`, #195).
+//!
+//! The attention of an indexed layer reads, per decode row, the cells its indexer picks: up to
+//! `top_k` cells in blocks and the tail. Where those cells lie in page-locked RAM the kernels read
+//! them over the link (`ares_model::blocks::far`); the measurement runs the decode attention of
+//! the model's geometry over the same cells once in VRAM and once in RAM, and divides the
+//! difference by the cells read: what a cell of one layer costs a decode row from RAM. A page
+//! kept in VRAM saves that for every cell of it a row reads, and takes VRAM the expert slots
+//! would have: a miss they would have spared costs an expert's upload over the same link, which
+//! is timed too, where the tier of experts in RAM holds the expert, and a read from the drive
+//! before it where no tier does; the server prices that part (`plan::miss_price`), from what
+//! the RAM holds of the tier's want and the drive's rate.
+//!
+//! What the measurement takes: a few MiB of VRAM and of page-locked RAM for a moment, the
+//! attention module once more, and some milliseconds per device.
+//! `crates/cuda/examples/far_attention_bench.rs` is the same measurement as a bench, over
+//! contexts and shapes.
+
+use std::time::{Duration, Instant};
+
+use ares_cuda::{
+    AttendBuffers, AttentionKernels, CacheFormat, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS,
+    Event, PinnedBuffer, PlanConfig, Planner, Stream,
+};
+
+use super::super::part::geometry;
+use super::OpenError;
+use crate::blocks::far::converted_entry;
+use crate::qwen4exp::Config;
+
+/// What a device was measured to pay for K and V in RAM and for an expert's upload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearPrice {
+    /// Seconds a decode row's attention takes more for one cell of one layer that it reads from
+    /// page-locked RAM instead of VRAM.
+    pub far_cell: f64,
+    /// Seconds one expert of `expert_bytes` takes to upload from page-locked RAM.
+    pub upload: f64,
+    /// The cells of a layer the measured row read.
+    pub cells: u32,
+    /// The bytes of a page's K and V of one attention layer (a converted entry).
+    pub layer_bytes: u64,
+    /// How long the measurement took.
+    pub took: Duration,
+}
+
+/// The launches timed per side and round, and the rounds, of which the fastest counts: other
+/// work on the machine (a copy on the link, the CPU's) makes a round slower, never faster.
+const LAUNCHES: u32 = 16;
+const ROUNDS: u32 = 3;
+
+/// Measures [`NearPrice`] on `device` for the attention layers of `config` with K and V in `kv`
+/// and experts of `expert_bytes` bytes. Nothing stays on the device.
+pub fn near_price(
+    device: &Device,
+    config: &Config,
+    kv: (CacheFormat, CacheFormat),
+    expert_bytes: u64,
+) -> Result<NearPrice, OpenError> {
+    let started = Instant::now();
+    let cuda = |e: ares_cuda::Error| OpenError::Device(e.into());
+    let geo = geometry(config, kv);
+    let ix = &config.indexer;
+    // A context four times what a row reads, so that the picks are spread over it as in a
+    // long one, in whole pages.
+    let read = ix.dense_limit() as u32;
+    let len = (4 * read).next_multiple_of(ENTRY_CELLS);
+    let pages = len / ENTRY_CELLS;
+    let kernels = AttentionKernels::load(device).map_err(cuda)?;
+    let stream = Stream::new(device, 0).map_err(cuda)?;
+    let entry = geo.converted_entry_bytes();
+    let bytes = u64::from(pages) * entry;
+    let pool = DeviceBuffer::new(device, bytes).map_err(cuda)?;
+    // SAFETY: the pool holds `bytes`; zeros are valid entries (scales of 0).
+    unsafe { stream.fill(pool.ptr(), 0, bytes as usize) }.map_err(cuda)?;
+    let mut host = PinnedBuffer::new(device, bytes as usize).map_err(cuda)?;
+    // SAFETY: both hold `bytes`, and the copy has run when `synchronize` returns.
+    unsafe { stream.copy_to_host(host.as_mut_ptr(), pool.ptr(), bytes as usize) }.map_err(cuda)?;
+    stream.synchronize().map_err(cuda)?;
+    let table = |far: bool| -> Vec<u32> {
+        (0..pages).map(|page| converted_entry(far.then_some(0), page)).collect()
+    };
+    let upload = |entries: &[u32]| -> Result<DeviceBuffer, OpenError> {
+        let raw: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+        let buffer = DeviceBuffer::new(device, raw.len() as u64).map_err(cuda)?;
+        buffer.write(0, &raw).map_err(cuda)?;
+        Ok(buffer)
+    };
+    let (near_table, far_table) = (table(false), table(true));
+    let (near_dev, far_dev) = (upload(&near_table)?, upload(&far_table)?);
+    // The picks of a row at the context's last cell: whole blocks spread evenly over it (the
+    // indexer's are where the scores are; how they spread does not change what a cell costs
+    // from RAM), and the tail.
+    let block = ix.block.max(1) as u32;
+    let blocks = len / block;
+    let picked = (ix.top_k as u32 / block).min(blocks).max(1);
+    let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+    for i in 0..picked {
+        let start = (u64::from(i) * u64::from(blocks) / u64::from(picked)) as u32 * block;
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end += block,
+            _ => ranges.push(start..start + block),
+        }
+    }
+    let tail_start = ranges.last().map_or(0, |r| r.end).max(blocks * block);
+    if tail_start < len {
+        ranges.push(tail_start..len);
+    }
+    let cells: u32 = ranges.iter().map(|r| r.end - r.start).sum();
+    let mut planner =
+        Planner::new(geo, PlanConfig::for_multiprocessors(device.info().multiprocessors), 1);
+    planner.sparse(0, &near_table, 0, len - 1, &ranges);
+    let plan = planner.finish();
+    let buffers = plan.upload(device).map_err(cuda)?;
+    let q_bytes = u64::from(geo.kv_heads * geo.q_per_kv * geo.head_dim) * 4;
+    let q = DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
+    // SAFETY: `q` holds `q_bytes`.
+    unsafe { stream.fill(q.ptr(), 0, q_bytes as usize) }.map_err(cuda)?;
+    let out = DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
+    let scratch = DeviceBuffer::new(device, plan.state_bytes(&geo).max(16)).map_err(cuda)?;
+    let scale = 1.0 / (geo.head_dim as f32).sqrt();
+    let time = |far: bool| -> Result<f64, OpenError> {
+        let args = AttendBuffers {
+            tables: if far { far_dev.ptr() } else { near_dev.ptr() },
+            exact_pool: DevicePtr::NULL,
+            converted_pool: pool.ptr(),
+            far_pool: DevicePtr::NULL.offset(host.as_ptr() as u64),
+            q: q.ptr(),
+            gate: None,
+            out: out.ptr(),
+            scratch: scratch.ptr(),
+        };
+        // SAFETY: the plan names the cells of the pages both tables name, which the pool and
+        // the host copy hold; the buffers live until the stream is synchronized.
+        let launch = || unsafe { kernels.attend(&stream, &geo, &buffers, &args, scale) };
+        for _ in 0..3 {
+            launch().map_err(cuda)?;
+        }
+        let (start, stop) =
+            (Event::timed(device).map_err(cuda)?, Event::timed(device).map_err(cuda)?);
+        start.record(&stream).map_err(cuda)?;
+        for _ in 0..LAUNCHES {
+            launch().map_err(cuda)?;
+        }
+        stop.record(&stream).map_err(cuda)?;
+        stop.synchronize().map_err(cuda)?;
+        Ok(f64::from(stop.elapsed_ms_since(&start).map_err(cuda)?) / 1e3 / f64::from(LAUNCHES))
+    };
+    let (mut near, mut far) = (f64::MAX, f64::MAX);
+    for _ in 0..ROUNDS {
+        near = near.min(time(false)?);
+        far = far.min(time(true)?);
+    }
+    let far_cell = (far - near).max(0.0) / f64::from(cells);
+    let upload = upload_time(device, &stream, expert_bytes).map_err(cuda)?;
+    stream.synchronize().map_err(cuda)?;
+    Ok(NearPrice { far_cell, upload, cells, layer_bytes: entry, took: started.elapsed() })
+}
+
+/// Seconds an upload of `bytes` from page-locked RAM to `device` takes on `stream`: the fastest
+/// of [`ROUNDS`] rounds of four.
+fn upload_time(device: &Device, stream: &Stream, bytes: u64) -> Result<f64, ares_cuda::Error> {
+    let len = bytes.max(4096) as usize;
+    let host = PinnedBuffer::new(device, len)?;
+    let target = DeviceBuffer::new(device, len as u64)?;
+    let mut best = f64::MAX;
+    for _ in 0..ROUNDS {
+        let (start, stop) = (Event::timed(device)?, Event::timed(device)?);
+        start.record(stream)?;
+        for _ in 0..4 {
+            // SAFETY: both buffers hold `len` bytes and outlive the copies, which have run when
+            // `stop` is waited for.
+            unsafe { stream.copy_from_host(target.ptr(), host.as_ptr(), len)? };
+        }
+        stop.record(stream)?;
+        stop.synchronize()?;
+        best = best.min(f64::from(stop.elapsed_ms_since(&start)?) / 1e3 / 4.0);
+    }
+    Ok(best)
+}

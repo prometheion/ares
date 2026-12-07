@@ -592,6 +592,18 @@ pub(super) fn missing(options: &LoadOptions) -> Option<String> {
     Some(format!("the drafter {} ({})", wanted.title(), Bytes(single.file.bytes)))
 }
 
+/// The downloads of the drafters of `options` that are still to be fetched, each with the directory
+/// its file goes to while it is fetched: what `ares setup` watches to show their progress. Empty
+/// where nothing is to be fetched, and where the model's own file is not there to say it.
+pub(crate) fn downloading(options: &LoadOptions) -> Vec<(&'static Single, Dir)> {
+    let Ok(options) = names::resolve(options) else { return Vec::new() };
+    let (Ok(gguf), Ok(dir)) = (Gguf::open(&options.model), names::dir(&options)) else {
+        return Vec::new();
+    };
+    let missing = to_fetch(&dir, &options, &gguf).unwrap_or_default();
+    missing.into_iter().map(|(_, single, _)| (single, dir.below(DOWNLOADS))).collect()
+}
+
 /// Fetches the drafters of `options` (a model whose files are there) that are not there, writes them
 /// in four and in two bits and removes what was fetched. One that cannot be had is no failure, and
 /// the log says why; only one that the drive has no room for is.

@@ -9,6 +9,8 @@
 mod dialogue;
 mod preset;
 #[cfg(test)]
+mod progress_tests;
+#[cfg(test)]
 mod tests;
 
 use std::io::{BufRead, Write};
@@ -122,12 +124,21 @@ pub struct DeviceSteps {
     loader: Arc<DeviceLoader>,
     runtime: tokio::runtime::Handle,
     busy: Arc<AtomicBool>,
+    /// How often the line of a download is written again.
+    every: Duration,
 }
 
 impl DeviceSteps {
     /// Steps that fetch and load with `loader`, whose async parts run on `runtime`.
     pub fn new(loader: Arc<DeviceLoader>, runtime: tokio::runtime::Handle) -> Self {
-        Self { loader, runtime, busy: Arc::default() }
+        Self { loader, runtime, busy: Arc::default(), every: EVERY }
+    }
+
+    /// The line of a download written again this often, for a test that cannot wait a second.
+    #[cfg(test)]
+    fn every(mut self, every: Duration) -> Self {
+        self.every = every;
+        self
     }
 
     /// Set while a download or the load runs: a signal then stops it ([`Loader::stop`]), and at
@@ -178,22 +189,37 @@ impl Steps for DeviceSteps {
         let begun = Instant::now();
         let first = watched.as_ref().map_or(0, |(dir, named, quant)| there(dir, named, quant));
         let (mut said, mut last) = (false, begun);
+        // The drafters that follow the model: looked for once its files are there.
+        let mut drafters: Option<Vec<DrafterDownload>> = None;
         while !fetching.is_finished() {
             std::thread::sleep(Duration::from_millis(100));
-            if last.elapsed() < EVERY {
+            if last.elapsed() < self.every {
                 continue;
             }
             last = Instant::now();
-            if let Some((dir, named, quant)) = &watched {
-                let have = there(dir, named, quant);
-                if have < quant.bytes() {
-                    let line = progress(quant, have, have - first.min(have), begun.elapsed());
+            let Some((dir, named, quant)) = &watched else { continue };
+            let have = there(dir, named, quant);
+            if have < quant.bytes() {
+                let line = progress(dir, named, quant, have - first.min(have), begun.elapsed());
+                say(&format!("\r  {line:<72}"));
+                said = true;
+                continue;
+            }
+            // The model is whole: what is fetched now is its drafter, a file of its own.
+            let drafters = drafters.get_or_insert_with(|| {
+                crate::load::drafters_downloading(&model.load)
+                    .into_iter()
+                    .map(|(single, downloads)| DrafterDownload::new(single, downloads))
+                    .collect()
+            });
+            if let Some(drafter) = drafters.iter_mut().find(|drafter| !drafter.done) {
+                let line = drafter.line();
+                if !line.is_empty() {
                     say(&format!("\r  {line:<72}"));
                     said = true;
-                } else if said {
-                    say(
-                        "\n  the drafter: fetched where it is not there, and written in four and two bits\n",
-                    );
+                }
+                if drafter.done {
+                    say(&format!("\n  {}\n", drafter.written()));
                     said = false;
                 }
             }
@@ -203,8 +229,20 @@ impl Steps for DeviceSteps {
         }
         let ended = fetching.join().map_err(|_| "the download failed: see the log".to_owned())?;
         self.busy.store(false, Ordering::Release);
+        // Each drafter gets its word once the fetch is over, from what is there: a drafter that could
+        // not be had is no failure of the fetch, and the model loads without it.
+        if ended.is_ok() && drafters.as_ref().is_some_and(|drafters| !drafters.is_empty()) {
+            let still = crate::load::drafters_downloading(&model.load);
+            for drafter in drafters.iter().flatten() {
+                if let Some(word) = drafter.ended(&still) {
+                    say(&format!("  {word}\n"));
+                }
+            }
+        }
         ended.map_err(|failure| match failure {
-            LoadFailure::NoRoom(why) | LoadFailure::Failed(why) => why,
+            LoadFailure::NoRoom(why) | LoadFailure::Failed(why) | LoadFailure::DevicesLost(why) => {
+                why
+            }
         })
     }
 
@@ -300,32 +338,117 @@ fn watched(options: &LoadOptions) -> Option<(Dir, &'static Named, &'static Quant
     Some((dir, named, quant))
 }
 
-/// The bytes of `quant` there now, the part of a download as far as it is written.
-fn there(dir: &Dir, named: &Named, quant: &Quant) -> u64 {
-    let of = |file: &ares_hub::File| match std::fs::metadata(dir.path(&named.source, file)) {
+/// The bytes of `file` there now: all of it, or the part of it as far as it is written.
+fn file_there(dir: &Dir, named: &Named, file: &ares_hub::File) -> u64 {
+    match std::fs::metadata(dir.path(&named.source, file)) {
         Ok(found) if found.len() == file.bytes => file.bytes,
         _ => std::fs::metadata(dir.part(&named.source, file)).map_or(0, |part| part.len()),
-    };
-    quant.files.iter().map(of).sum::<u64>().min(quant.bytes())
+    }
 }
 
-/// `Qwen3.8-27B-UD-Q4_K_XL.gguf   42 %   6.90 of 16.45 GiB   88.1 MiB/s   1 min 52 s left`.
-fn progress(quant: &Quant, have: u64, fetched: u64, time: Duration) -> String {
+/// The bytes of `quant` there now, the part of a download as far as it is written.
+fn there(dir: &Dir, named: &Named, quant: &Quant) -> u64 {
+    quant.files.iter().map(|file| file_there(dir, named, file)).sum::<u64>().min(quant.bytes())
+}
+
+/// The line of the model's download: `Qwen3.8 27B UD-Q4_K_XL, 1 file   42 %   6.90 GiB of
+/// 16.45 GiB   88.1 MiB/s   1 min 52 s left`, and of a quant in parts `Qwen3.8 Flash-Next
+/// UD-IQ3_XXS, file 3 of 4   ...`, the part that is being fetched now. `fetched` is what came since
+/// the line began, in `time`.
+fn progress(dir: &Dir, named: &Named, quant: &Quant, fetched: u64, time: Duration) -> String {
+    let have = there(dir, named, quant);
+    let whole = quant.files.iter().take_while(|f| file_there(dir, named, f) == f.bytes).count();
+    let label = quant_label(named, quant, whole + 1);
+    rate_line(&label, have, quant.bytes(), fetched, time)
+}
+
+/// `Qwen3.8 Flash-Next UD-IQ3_XXS, file 3 of 4`: the quant and the part being fetched, counted
+/// from 1; `Qwen3.8 27B UD-Q4_K_XL, 1 file` where it is one file.
+fn quant_label(named: &Named, quant: &Quant, part: usize) -> String {
+    let count = quant.files.len();
+    match count {
+        1 => format!("{} {}, 1 file", named.title, quant.name),
+        _ => format!("{} {}, file {} of {count}", named.title, quant.name, part.min(count)),
+    }
+}
+
+/// `label   42 %   6.90 GiB of 16.45 GiB   88.1 MiB/s   1 min 52 s left`.
+fn rate_line(label: &str, have: u64, bytes: u64, fetched: u64, time: Duration) -> String {
     let rate = fetched as f64 / time.as_secs_f64().max(1e-3);
-    let name = quant.files[0].path.rsplit('/').next().unwrap_or(quant.files[0].path);
     let left = match rate {
         rate if rate >= 1.0 => {
-            format!("{} left", minutes(((quant.bytes() - have) as f64 / rate) as u64))
+            format!("{} left", minutes((bytes.saturating_sub(have) as f64 / rate) as u64))
         }
         _ => "waiting".to_owned(),
     };
     format!(
-        "{name}   {:.0} %   {} of {}   {}/s   {left}",
-        100.0 * have as f64 / quant.bytes().max(1) as f64,
+        "{label}   {:.0} %   {} of {}   {}/s   {left}",
+        100.0 * have as f64 / bytes.max(1) as f64,
         Bytes(have),
-        Bytes(quant.bytes()),
+        Bytes(bytes),
         Bytes(rate as u64),
     )
+}
+
+/// The download of a drafter's file, which comes after the model's files and has a line of its own.
+struct DrafterDownload {
+    file: &'static ares_hub::File,
+    source: &'static ares_hub::Source,
+    downloads: Dir,
+    begun: Instant,
+    /// The bytes there when the line began.
+    first: u64,
+    /// Whether its file is whole, and the line says that it is written next.
+    done: bool,
+}
+
+impl DrafterDownload {
+    fn new(single: &'static ares_hub::Single, downloads: Dir) -> Self {
+        let first = downloads.there(&single.source, &single.file);
+        Self {
+            file: &single.file,
+            source: &single.source,
+            downloads,
+            begun: Instant::now(),
+            first,
+            done: false,
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.file.path.rsplit('/').next().unwrap_or(self.file.path)
+    }
+
+    /// The line of its download now; it is done when its file is whole.
+    fn line(&mut self) -> String {
+        let have = self.downloads.there(self.source, self.file);
+        if have >= self.file.bytes {
+            self.done = true;
+            return String::new();
+        }
+        let label = format!("the drafter {}", self.name());
+        let fetched = have - self.first.min(have);
+        rate_line(&label, have, self.file.bytes, fetched, self.begun.elapsed())
+    }
+
+    /// What is said when the fetch is over, with `still` the drafters that are not there (written):
+    /// that this one is not, or that it was fetched and written between two lines; nothing where its
+    /// line already said it was downloaded and it is written.
+    fn ended(&self, still: &[(&'static ares_hub::Single, Dir)]) -> Option<String> {
+        let name = self.name();
+        if still.iter().any(|(single, _)| single.file.path == self.file.path) {
+            return Some(format!(
+                "the drafter {name}: not fetched, see the log; the model loads without it"
+            ));
+        }
+        (!self.done)
+            .then(|| format!("the drafter {name}: fetched and written in four and two bits"))
+    }
+
+    /// What is said when its file is whole.
+    fn written(&self) -> String {
+        format!("the drafter {}: downloaded, now written in four and two bits", self.name())
+    }
 }
 
 /// `95` as `1 min 35 s`.

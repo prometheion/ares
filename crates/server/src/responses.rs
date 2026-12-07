@@ -44,9 +44,9 @@
 //!
 //! A message of the user may have `input_image` parts, an image given by a
 //! data URL in `image_url` (`detail` is accepted), which become `image_url`
-//! parts of the chat body, and `input_file` parts, a text document given by
+//! parts of the chat body, and `input_file` parts, a text document or a PDF given by
 //! `file_data` (a data URL or base64) with its `filename`, which become
-//! `file` parts ([`crate::documents`]; a PDF is not read yet).
+//! `file` parts ([`crate::documents`]).
 //!
 //! Anything else is refused with a 400 that names it: `input_audio` parts
 //! (input other than text, images and text files is not built), an

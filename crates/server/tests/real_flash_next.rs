@@ -85,7 +85,7 @@ fn tiers_of(log: &str) -> Option<(u64, u64)> {
 }
 
 /// What the process held in RAM after an unload and before it, in GiB, from its line: "...,
-/// 181.8 MiB of the process in RAM (8.15 GiB before)".
+/// 181.8 MiB of the process in RAM (8.15 GiB before; the allocator gave back ...)".
 fn resident_in(line: &str) -> Option<(f64, f64)> {
     let gib = |text: &str| {
         let mut words = text.split_whitespace();
@@ -101,7 +101,7 @@ fn resident_in(line: &str) -> Option<(f64, f64)> {
     };
     let (head, tail) = line.split_once(" of the process in RAM (")?;
     let after = gib(head.rsplit(", ").next()?)?;
-    let before = gib(tail.split(" before)").next()?)?;
+    let before = gib(tail.split(" before").next()?)?;
     Some((after, before))
 }
 

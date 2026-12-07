@@ -162,6 +162,8 @@ struct Book {
     failure: Option<String>,
     /// The failure is a step that never came back.
     stuck: bool,
+    /// The failure took the devices from the process.
+    devices_lost: bool,
     /// Whether `mock` reads images.
     images: bool,
 }
@@ -341,6 +343,12 @@ impl MockEngine {
         let mut book = self.shared.book.lock().unwrap();
         (book.failure, book.stuck) = (Some(why.to_owned()), true);
     }
+
+    /// Breaks the engine with a failure that took the devices from the process.
+    pub fn set_devices_lost(&self, why: &str) {
+        let mut book = self.shared.book.lock().unwrap();
+        (book.failure, book.devices_lost) = (Some(why.to_owned()), true);
+    }
 }
 
 impl Engine for MockEngine {
@@ -415,6 +423,10 @@ impl Engine for MockEngine {
 
     fn stuck(&self) -> bool {
         self.shared.book.lock().unwrap().stuck
+    }
+
+    fn devices_lost(&self) -> bool {
+        self.shared.book.lock().unwrap().devices_lost
     }
 }
 

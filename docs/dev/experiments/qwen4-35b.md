@@ -509,3 +509,276 @@ and leaves the block out only where both pairs say so, and its verdict is kept p
 way of measuring. Its time per weigh was, with two measured loads: 159 to 194 s on one card, 60 s on
 two cards and 883 s on the small machine; the third measured load adds one load and one
 measurement.
+
+## RadixArk's DFlash2 drafter (2026-12-07, branch `model/dflash2-qwen4`)
+
+RadixArk/Qwen4-35B-A3B-Dflash2 (BF16 safetensors for SGLang, no licence stated; sha256 of
+`model.safetensors` 50dd263e...3dc9d) converted by `tools/dflash-gguf.py`: BF16 764 MiB, Q8_0 411
+MiB, Q4_K_M 229 MiB on disk (754, 401 and 219 MiB of weights), 30 s for the first two. It is the
+DFlash2 of Inco AI's drafters but for one thing: its attention inside the block is causal.
+
+**Against SGLang's computation.** SGLang's `models/dflash.py` and the worker's context keys and
+values written out in numpy, on the safetensors (`tools/dflash-sglang-ref.py`), against Ares's CPU
+reference on the converted BF16 file (`the_reference_computes_what_sglang_computes` in
+`crates/model/tests/dflash.rs`; 40 rows of context, random taps and a random head of 4096 rows): the block's hidden
+states 6.7e-6 apart, the 16 candidates of each of the 7 positions the same in the same order, the
+selector's scores 2.8e-6 apart, the same drafts.
+
+**On the device against the reference** (`tests/dflash.rs`, the RTX 4070): BF16 0.13 % after five
+layers and every draft the same; Q8_0 1.6 %, every draft the same; Q4_K_M 1.7 %, the walks parted
+at position 4 at a near tie (the device's pick had 0.848 of the share of the reference's).
+
+**Drafts right at the first load** (the server's eight questions, one card, `--ram 8G`): 0.93 of
+three as it is (± 0.07, 678 chains), 0.96 in Q4, 0.81 in Q2; the drafter as it is was kept. On the
+same build the MTP block measured 0.90 (± 0.05) as it is, 0.88 in Q2 and 1.16 (± 0.09) in Q4, which
+was kept: the kept MTP block drafts about a quarter more right than the kept DFlash drafter (1.16
+against 0.93). With the build of "The MTP block" above, the block measured 1.25.
+RadixArk measured an AL of 4.35 in SGLang (T=1, NVFP4 target): whether the mean of the four
+streams is what the drafter was trained on is not known (its capture is in a branch of SGLang
+this survey does not have), and these numbers do not decide it.
+
+**The drafter on the card** (the ledger at the load, one card; the scratch and the ring are the
+same for every type): weights 753.9 MiB as it is (BF16), 212.3 MiB in Ares's Q4 and 124.0 MiB in
+its Q2, beside 658.2 MiB of scratch, 40.2 MiB of keys and values of the last window and 0.3 MiB of
+step records; in all 1452.6, 911.0 and 822.7 MiB. Q4_K_M (219 MiB of weights as the loader counts
+them) was checked on the device but not loaded by the server: about 918 MiB with the same scratch.
+Q3: Ares writes none of a drafter (only Q4 and Q2), and the converter makes none.
+
+**Drafts change no token** (`real_qwen4`, `qwen4_35b_drafts_with_radixarks_dflash_drafter`): one
+card, 118 drafts verified and 45 accepted, the replies parted at token 3 (" is" / " uses", 0.408
+nats behind without drafts, two replies without drafts differing by up to 2.166 before); two
+cards, 31 and 14, parted at token 3 (0.269 behind, noise 1.855). As with the MTP block, a near tie.
+
+**Speed on one card, under load: not A/B-grade** (`measure.sh`: the prompt of 9 637 tokens, then 256
+tokens of an English story, a German story and a Python function, greedy, thinking off; the RTX
+4070, `--ram 8G`; the drafter as it is, BF16; A B A B with every run in its own exclusive hold). The
+machine was never quiet: the loads at the start of the runs were 1.8 to 9.0 (the rule is below 1.5),
+the 15-minute averages up to 92, with other agents' builds between the runs. The spread inside a
+cell is as large as some differences between cells (MTP's English 18.0 and 29.5, DFlash's prompt 400
+and 685). The first MTP run (its values marked *) was the first load of the MTP block: it wrote Q4
+and Q2 and measured four loads before it was ready (427 s), so its prompt rate (435 against 1208) is
+that state and not MTP's. The table says what ran; it does not say what pays. A rerun at a load
+below 1.5 with the drafters' first loads done beforehand is owed.
+
+| Drafters | Prompt tok/s | Decode tok/s, EN / DE / code (drafts accepted of verified) |
+| --- | --- | --- |
+| none | 1255, 1366 | 39.2, 38.1 / 49.8, 44.4 / 32.5, 27.2 |
+| MTP | 435*, 1208 | 18.0* (32/252), 29.5 (1/13) / 25.0* (21/152), 45.7 (63/142) / 13.2* (50/362), 24.3 (83/340) |
+| DFlash | 400, 685 | 24.5 (6/29), 29.9 (18/28) / 35.3 (1/13), 39.3 (1/17) / 19.8 (64/249), 20.8 (87/198) |
+| MTP and DFlash | 497, 509 | 26.7 (37/127), 24.3 (61/196) / 31.4 (55/343), 37.3 (53/205) / 18.2 (85/235), 18.7 (87/226) |
+
+The drafter costs the card 754 MiB of weights, 658 MiB of scratch and 40 MiB of ring (3 040 slots
+for experts against 3 920 without a drafter, 3 760 with the MTP block, 2 920 with both), and a
+prompt is no longer read layer by layer (the drafter reads every step's residual), which would cost
+the prompt, as the table hints. Whether its drafts pay that back on one card these runs do not
+decide: every decode with it was slower than without, but under the load above; with acceptance as
+low as at the first load, it is not likely.
+
+## The rest of the memory plan (2026-12-07, branch `model/memory-plan-rest`)
+
+The 35B `UD-Q4_K_XL` on the RTX 4070 alone (`--devices 0 --ram 14G --parallel 1`), the server,
+prompts of 30 453 and 121 332 tokens (`/var/tmp/ares-memrest/unload.sh`); other agents' builds
+loaded the machine (loads 4 to 120 at the starts).
+
+**Near pages measured at load** (#195 option (b)). What the load measured and decided, one line
+per load (`plan: near pages of K and V`):
+
+| Load | A cell from RAM, per layer | An expert's upload (2.0 MiB) | A page in RAM, a row | Its VRAM as slots, a row | Pays up to | Near pages |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (two rounds) | 77.0 ns | 104 us | 98.5 us | 2.2 us | 93 042 tokens | 726 |
+| 2 (two rounds) | 144.7 ns | 149 us | 185.2 us | 3.1 us | 122 294 tokens | 955 |
+| 3 (two rounds) | 87.8 ns | 104 us | 112.4 us | 2.2 us | 106 535 tokens | 832 |
+| 4 (two rounds, 1M context) | 82.6 ns | 103 us | 105.8 us | 2.1 us | 101 298 tokens | 791 |
+| 5 (two rounds, 1M context) | 60.5 ns | 86 us | 77.4 us | 1.8 us | 88 979 tokens | 695 |
+| 6 (two rounds, 1M context) | 68.1 ns | 91 us | 87.1 us | 1.9 us | 94 635 tokens | 739 |
+| 7 (three rounds) | 64.8 ns | 85 us | 83.0 us | 1.8 us | 96 032 tokens | 750 |
+| 8 (three rounds) | 71.2 ns | 84 us | 91.2 us | 1.8 us | 106 383 tokens | 831 |
+
+Other agents' builds ran beside every load (the machine's load 4 to 120): where the link and the
+host's memory were busy both prices rose (load 2), the cell's more than the upload's.
+
+The 77 ns a cell and layer agree with the attention measured in the tool on 2026-12-06 (1.2 ms
+more a decode step past 32k tokens: 2 048 cells x 10 layers x 59 ns). A page read whole costs a
+decode row 43 to 60 times what its VRAM spares as expert slots (0.8 slots, each picked 8 times in
+256), so a page in VRAM pays up to 89k to 122k tokens of a sequence, and some 700 to 950 of the
+first pages stay near: 0.9 to 1.2 GiB of the 8.6 GiB for slots on this card. The count varies by
+about a third between loads on a busy machine; the measurement takes 21 to 576 ms. Whether the
+count is faster than page 0 alone in decode and in a short turn after a history is owed an A B A B
+(`/var/tmp/ares-memrest/testing-owed.md`).
+
+**What an unload leaves in RAM** (the 2.25 GiB on the RTX 4080 tester). Three loads and unloads of
+one server, `--context 262144`, then two at `--context 1048576`, then one with
+`MALLOC_ARENA_MAX=2`:
+
+| Run | After each unload (14.0 to 14.3 GiB loaded) | Where |
+| --- | --- | --- |
+| 262 144, three cycles | 614, 665, 617 MiB | anonymous mappings of 61 to 128 MiB, each 20 to 60 MiB resident: glibc's per-thread arenas |
+| 1 048 576, two cycles | 569, 589 MiB | the same |
+| 1 048 576, two arenas | 591 MiB | 496 MiB in `[heap]`: the same memory, in the main arena |
+| 262 144, `malloc_trim(0)` after the unload (the fix), two cycles | 71, 58 MiB | |
+
+It is memory the engine's threads freed and the allocator kept (a heap of 64 MiB per thread that
+allocated, of which only the free top is given back), reused by the next load. It does not follow
+the size of the pool (`--context`), but it does follow the longest prompt (review 1 of the branch,
+06:46, `--ram 16G --context 1048576 --parallel 1`, the build with the trim, whose unload line now
+says what the trim gave back): after one prompt of 220 940 tokens the trim gave back 2.41 GiB and
+2.62 GiB in two loads of one server, 79.7 and 69.0 MiB stayed (17.67 and 19.02 GiB before the
+unload). That is the size of the 2.25 GiB the RTX 4080 machine kept after two prompts of 256k at
+`--ram 36G` (attributed, not measured there: `testing-owed.md`); it is no leak, as the next load
+reuses it and the trim gives it back. A prompt of about 279k tokens at the same settings ended in
+`CUDA_ERROR_ILLEGAL_ADDRESS` between 255k and 279k tokens in both builds tried (744 and 46 near
+pages), after which the process could not open the device again; not looked into on this branch
+(testing-owed: a bisect against main). The unload now gives it back
+(`malloc_trim(0)`, `Loaded::unload`). The engine stopped in 1.1 to 5.2 s in the runs before the fix
+and in 4.5 and 5.1 s with it (the stop joins the threads of a model that has just answered; the
+trim is not seen in it); the loads took 6.2 to 18.4 s.
+
+**Near pages with a miss priced where it is served from** (review 1 of the branch, 06:33, RTX 4070
+alone, load 4 to 6; one load each, `--parallel 1 --drafters none`). The rule now prices a miss of
+the slots as an upload plus, for the share of the tier's want the RAM does not hold beside the
+K and V of the context, a read from the drive (measured on the model's file, 32 MiB at random
+places), and leaves the keys of the context wanted their room at the share they are fitted with:
+
+| `--ram`, context | Tier holds | Drive (measured) | A miss | Its VRAM as slots, a row | Pays up to | Near pages |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8G, 262 144 | 40 % | 995 MiB/s, 32 ms | 1296 us | 27.0 us | 6 153 tokens | 48 |
+| 15G, 262 144 | 94 % | 1.12 GiB/s, 28 ms | 191 us | 4.0 us | 41 361 tokens | 323 |
+| 15G, its own (735k) | 53 % | 1.01 GiB/s, 31 ms | 983 us | 20.5 us | 8 156 tokens | 63 |
+| 16G, 1 048 576 | 37 % | 1.02 GiB/s, 31 ms | 1281 us | 26.7 us | 5 906 tokens | 46 |
+
+A cell from RAM cost 62.8 to 63.6 ns a layer and an upload 86 us, as before; the count now follows
+the RAM: at `--ram 8G`, with 2 268 experts (4.56 GiB) on the drive, 48 pages instead of about 740.
+The tier's share is taken with the K and V of the whole pool in use (the worst case for the tier),
+so at 262 144 and `--ram 15G` 6 % of the want counts as on the drive although a short context
+leaves the tier all of it. Each load answered a short question (51 tokens/s at `--ram 15G`, 15.7
+at `--ram 8G`).
+
+**The floor of two places and the near pages together** (the final build of the branch, RTX 4070
+alone, `followup.sh`, `--ram 15G --context 262144 --parallel 1 --drafters none`, 05:10 at load 35
+with the branch's host checks building beside it, so the times are not a comparison): after the
+30 453-token history three follow-ups of 320 to 410 new tokens each found 30 484 tokens in the
+cache and replayed nothing, in 1.27, 2.51 and 1.56 s; decode 29.7 to 30.9 tokens/s. 747 of the
+first pages were near (65.8 ns a cell, 87 us an upload).
+
+**A control group's limit** (`systemd-run --user --scope -p MemoryMax=14G`, no `--ram`,
+`--context 65536`): the RAM line says "at most 14.00 GiB for the engine (the memory limit of the
+control group the server runs in ...)", with 13.81 GiB available in the group; a request answered,
+and the stop left 79.0 MiB of the process in RAM (13.14 GiB before).
+
+## The indexer's selection as a list (2026-12-07, branch `model/past-262k`, #236)
+
+`ares_q4_select` keeps a row's picks as a list of `top_k / block + 2` block numbers instead of a
+bitmap of every block (the bitmap ended at 262 144 cells and caused #236). A first comparison of
+the kernel alone, under the shared GPU lock at a load of 8 to 20, **not** a timing run by the
+rules (`quiet.sh exclusive`, load below 1.5): the scratch test
+`/var/tmp/ares-ctx262/work/timing_test.rs` (256 rows of one launch, RTX 4070, A B A B, main's
+kernel at c2b5447b against the branch's):
+
+| Cells of a row | Main | Branch |
+| --- | --- | --- |
+| 8192 | 0.037 to 0.042 ms | 0.040 to 0.043 ms |
+| 65 536 | 0.136 to 0.15 ms | 0.133 ms |
+| 262 140 | 1.21 ms | 1.30 ms |
+
+Main's kernel cannot run a row past 262 144 cells at all. At 262 140 cells the branch was 8 %
+slower; the kernel uses 40 registers and 2 KiB of shared memory, so 6 blocks fit on an SM
+instead of main's 5, and the scores of more rows compete for the 36 MB of L2. With the shared
+memory padded to 20 000 bytes (about 4 blocks per SM) the same launch took 0.586 ms. The select
+is about 5 % of a prompt row at 262k. Whether the slowdown at 8192 and at 262 140 cells is real
+is open until the exclusive A/B on both cards (`testing-owed.md` of the branch); the bound of
+the rows in flight by the L2 is a follow-up issue.
+
+## Misses read where they lie in RAM, and where a decode step's time goes (2026-12-07, branch `model/mixture-decode-overhead`)
+
+The 35B `UD-Q4_K_XL` on the RTX 4070 alone (PCIe 4.0 x16), `--ram 15G` (`--ram-gib 15` in the
+tool): VRAM holds 4 120 to 4 520 of the 10 240 experts and the RAM tier nearly all the rest, so few
+misses come from the drive. Builds: `base` is main at c2b5447b, `far` the branch (#219, the misses
+read in place).
+
+**What the load measured** (`experts in RAM on CUDA0: ...`, the probe of `price_in_ram`): one
+expert of 1.81 MiB read where it lies costs a layer of one row 96 to 108 us; served over the link,
+the kernels waiting while the host uploads it once it sees the step there, 78 to 79 us (its upload
+alone 79 to 81 us); the CPU's job of it 94 to 174 us (110 at load 1.5). The kernels read host memory
+at about 19 GB/s where the copy engine does 23 to 24 GB/s, so the load keeps uploads and the CPU on
+this card. Under the load of other agents' builds (16 to 29) the numbers rose to 182 to 186 us in
+place, 126 to 132 us over the link and 2 101 to 3 159 us on the CPU: the CPU's share of the misses
+is what suffers most from a busy machine.
+
+**The tool, A B A B of the same build** (`qwen4exp_run --in-ram off|on`, decode at 1 000 tokens, 64
+steps, 11:52-11:54, loads 1.4 to 6.8): 15.14 and 14.04 ms a step with uploads and the CPU, 14.39 and
+14.44 read in place. Read in place the waits for misses from RAM are gone (3.84 / 2.19 ms a step
+summed over layers, of which 0.18 / 0.17 the CPU's and 0.83 / 0.77 the uploads', against 1.01 /
+0.97 ms, all of it the drive's), but steps whose misses all came from RAM took 13.84 to 13.91 ms
+against 13.44: the 10 to 11 misses of a step cost the device more in place than the host's uploads
+and the CPU cost the step. In the tool the host is ahead of the device: of 11.3 to 12.8 ms "enqueue"
+a step, the launches are 1.1 to 1.5 ms, "held back by the lead" (waiting for the device) 3.7 to
+4.8 ms, and the store's work served inside those waits the rest.
+
+**The server, A B A B** (`--devices 0 --ram 15G --context 140000 --parallel 1 --drafters none`,
+a warm-up, then for each of a 1k, 32k and 128k prompt the prompt alone and the same prompt with a
+story of 256 tokens; 12:17-12:29, loads 1.4 to 3.5 at the starts; tok/s):
+
+| Build | Decode at 1k | 32k | 128k |
+| --- | --- | --- | --- |
+| base (pair 1) | | | 51.40 |
+| far (pair 1) | 63.55 | 58.66 | 52.43 |
+| far (pair 2) | 64.05 | 59.78 | 52.02 |
+| base (pair 2) | 63.52 | 60.01 | 52.58 |
+
+The base of pair 1 lost its 1k and 32k lines (the script kept the last 40 lines of its output only),
+so at those depths this table is B A only; the runs after the review's fixes below are A B A B.
+The two builds decode alike: the branch reads nothing in place on this card. The step profile says a
+step of one row took 15.1 to 16.8 ms at 1k, 16.5 to 18.0 at 32k and 18.8 to 19.7 at 128k, of which
+the device thread spent 12.1 to 15.8 ms "recording" and 3.0 to 4.0 "waiting". The "recording" is the
+enqueue call, which includes the wait for the lead and the store served inside it, as in the tool:
+it is no measure of the host's own work, and the issue's reading of the RTX 4080 tester's profile
+(12 to 13 ms of host recording in a step of 15 to 16 ms, "the host is busy the whole step") does
+not hold here: the device is busy. The decode beats 40 tokens/s at every depth on this card with the
+RAM tier holding the experts; the tester's 47 to 59 tok/s had 6.8 ms of waits for misses a step,
+which the reads in place are for (testing owed there).
+
+**Again after the review's fixes, against main at 3f7d051d** (`far2` the branch at d3afa542,
+`main` origin/main, the same flags and requests; 14:01-14:12, loads 1.38 to 1.49 at the starts of
+the holds; tok/s):
+
+| Build | Decode at 1k | 32k | 128k |
+| --- | --- | --- | --- |
+| main (pair 1) | 71.72 | 59.39 | 51.04 |
+| far2 (pair 1) | 63.54 | 59.05 | 52.52 |
+| far2 (pair 2) | 64.07 | 58.69 | 52.08 |
+| main (pair 2) | 64.11 | 58.91 | 52.08 |
+| main, far2, far2, main (1k only) | 64.13, 68.75, 71.76, 75.01 | | |
+
+At 1k both builds come out at 64 or at 69 to 75 tok/s, in no order of build: the spread of a 1k
+decode of 256 tokens on this card, which a single pair cannot attribute. At 32k and 128k they are
+within 0.7 tok/s of each other. The load chose uploads and the CPU in every run of the branch (98 /
+97 us in place, 78 to 79 us over the link). So the branch is no slower than main on the 35B here,
+and no faster: nothing of it is on this card's path.
+
+**Flash-Next, A B A B against main** (IQ2_XS on both cards, `--ram 8G --context 16384 --parallel 1
+--drafters none`, decode of 128 tokens at 1k; 14:13-14:21, loads 1.44 to 1.47 at the starts of the
+holds): main 29.33 (the first run, its file not yet in the page cache: 3 293 MiB from the drive),
+54.45 and 52.33 tok/s; the branch 47.74, 52.53 and 58.37. Each run's speed follows what it read from
+the drive (182 to 551 MiB), not the build. The load chose uploads and the CPU on both cards: 59 us
+in place against 53 over the link on the RTX 4070, 542 against 429 on the RTX 3060 (1.44 MiB an
+expert). Since the review the kernels of a device that does not read in place get no table of
+experts in RAM, so their waits are main's.
+
+**With the MTP block** (the branch, the same requests, 12:40-12:49, loads 1.2 to 2.0 at the starts;
+the first load chose the drafter as it is, 1.11 drafts of three right, in 149 s):
+
+| Drafter | Decode at 1k | 32k | 128k | The 128k prompt |
+| --- | --- | --- | --- | --- |
+| none (pairs 1 and 2) | 63.5 to 64.1 | 58.7 to 60.0 | 52.0 to 52.6 | 1 218 to 1 220 tok/s (10 111 tokens), 1.4 GiB from the drive |
+| the block of the model file (`mtp`) | 79.06 (93 of 169 drafts) | 64.24 (83 of 174) | 57.90 (87 of 138) | 178.7 tok/s, 8.3 GiB from the drive |
+| unsloth's `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 73.07 (80 of 173) | 68.28 (83 of 174) | refused: 507, `--ram 15G` had no room for the request's K and V | |
+
+So the block decodes 7 to 24 % faster at every depth, and a long prompt beside it is read 6.8 times
+slower, the drive reading the tier's experts again (#192: the block follows every prompt row eight
+to a launch, and its slots are taken from the tier). One pair each, not A B A B: an indication, not
+a verdict; `Named::mtp_by_default` stays false for the 35B.
+
+**The down matrix into the L2 cache ahead of the down kernel** (tried and left out): the gate and up
+kernel issued `prefetch.global.L2` for the down matrix of an expert it read in RAM. Steps whose
+misses all came from RAM took 13.84 ms read in place with it, as without (13.34 ms with uploads and
+the CPU; tool, 13:06, load 1.4).

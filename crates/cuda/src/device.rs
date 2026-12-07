@@ -298,6 +298,9 @@ impl Device {
         if code != CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE {
             driver.check("cuDevicePrimaryCtxSetFlags", code)?;
         }
+        if let Some(why) = crate::driver::devices_lost() {
+            return Err(Error::DevicesLost(why));
+        }
         let mut context: CUcontext = std::ptr::null_mut();
         // SAFETY: the pointer is valid for the write of one handle.
         driver.check("cuDevicePrimaryCtxRetain", unsafe {

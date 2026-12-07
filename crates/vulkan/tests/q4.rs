@@ -883,24 +883,28 @@ fn read_words(buffer: &DeviceBuffer, n: usize) -> Vec<u32> {
 }
 
 /// The selection of both rules on rows of many lengths (within the dense limit, a tail, the
-/// budget ending inside a block), with scores that tie in runs, with every entry of one kind and
-/// with tables of mixed kinds; then the hand-over of the lists to the items of a plan.
+/// budget ending inside a block, past 2048 and 4096 pages of 128 cells and at 1 048 576 cells),
+/// with scores that tie in runs, with every entry of one kind and with tables of mixed kinds; then
+/// the hand-over of the lists to the items of a plan. Until 2026-12-07 the selection kept a bitmap
+/// of 65 536 blocks (262 144 cells) in shared memory, and longer rows wrote past it (#236).
 #[test]
 fn the_selection_follows_the_rule_and_hands_its_lists_over() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(17);
     let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 64, rope_dim: 64 };
     // Rows of one sequence whose table starts at entry 0 (entries of 128 cells).
-    let lengths = [10u32, 67, 68, 70, 300, 515, 1027, 4099, 20001];
+    let lengths =
+        [10u32, 67, 68, 70, 300, 515, 1027, 4099, 20001, 262_143, 262_150, 524_289, 1 << 20];
+    let longest = 1u32 << 20;
     let rows: Vec<AttnRow> = lengths
         .iter()
         .map(|n| AttnRow { table: 0, pos: n - 1, slot_base: 0, n_slots: 0 })
         .collect();
-    let stride = 20001u32.div_ceil(4) + 8;
+    let stride = longest.div_ceil(4) + 8;
     // Scores in runs of equal values, so that ties decide.
     let scores: Vec<f32> =
         (0..rows.len() * stride as usize).map(|_| (rng.next() % 40) as f32 * 0.25).collect();
-    let entries = 20001usize.div_ceil(128);
+    let entries = longest.div_ceil(128) as usize;
     let mixed: Vec<u32> =
         (0..entries).map(|e| if e % 3 == 1 { e as u32 } else { (1 << 31) | e as u32 }).collect();
     let cap = shape.max_ranges(entries as u32) + 8;

@@ -59,7 +59,7 @@ pub use load::{LayerShare, Role};
 pub use misses::WideStats;
 pub use mtp::{MtpDrafted, MtpReport, MtpTimes};
 pub use open::PartReport;
-pub use options::{ModelOptions, Spread, WorkerLag};
+pub use options::{InRam, ModelOptions, Spread, WorkerLag};
 pub use part::{
     ExpertAt, Options, PAGE_ENTRY, PHASES, Part, PartSetup, Phase, Ports, Profile, StepEnv,
 };
@@ -70,8 +70,8 @@ pub use placement::{
 pub use prune::{PruneMask, PruneSetup, PruneStats};
 pub use roles::{RoleMemory, RoleTime, RoleTrial};
 pub use runtime::{
-    ExpertCosts, OpenError, Qwen4Exp, TierWant, batch_rows, drafter_bytes, memory_of,
-    mtp_page_bytes, page_parts, page_parts_for, place, place_for, reads_layer_by_layer,
+    ExpertCosts, NearPrice, OpenError, Qwen4Exp, TierWant, batch_rows, drafter_bytes, memory_of,
+    mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, reads_layer_by_layer,
     slot_floors, step_rows, step_rows_for, tier_want,
 };
 pub use session::{LayerOut, Probe, Rows, Session, SessionOptions, StepTime, StoreRef, Wanted};
