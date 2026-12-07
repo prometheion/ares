@@ -3,9 +3,11 @@
 //! model of one layer whose residual comes from elsewhere and whose output
 //! head is the model's.
 //!
-//! Such a part runs steps of its own, of up to [`MAX_BATCH`] rows, next to the
-//! steps of the part that holds the model's head, on the same device and
-//! stream. Besides what every part does it has:
+//! Such a part runs steps of its own next to the steps of the part that holds
+//! the model's head, on the same device and stream: links of up to
+//! [`MAX_BATCH`] rows on the decode kernels, and rows that only write keys in
+//! steps as wide as the part was opened for, on the many-row kernels where they
+//! are wider. Besides what every part does it has:
 //!
 //! - **The input.** A row starts from a residual (the trunk's after its last
 //!   layer, or the block's own of the link before) and the embedding of the
@@ -44,7 +46,10 @@ use ares_core::Ledger;
 use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, PinnedBuffer, Stream};
 use ares_runtime::ModelError;
 
-use super::{Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, invalid};
+use super::{
+    ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
+    wide,
+};
 use crate::qwen4exp::Config;
 use crate::qwen4exp::device::load::{CoreW, DeviceWeights, Mat};
 use crate::qwen4exp::device::prune::PartPrune;
@@ -54,17 +59,20 @@ use crate::qwen4exp::weights::MtpWeights;
 /// the plans of its steps from.
 const INBOX_RING: usize = 8;
 
-/// The buffers of an MTP block's input, for [`MAX_BATCH`] rows.
+/// The buffers of an MTP block's input, for the most rows of a step of the part.
 pub(super) struct State {
     scratch: DeviceBuffer,
     /// Offsets in the scratch: the normed values (`rows * D` f32), the
     /// projected embeddings (`rows * N`), the input of the block
-    /// (`rows * D`), and quantized activations of [`MAX_BATCH`] rows of `N`
-    /// values.
+    /// (`rows * D`), and the activations of up to `rows` rows of `N` values
+    /// prepared for a product: quantized (`act`) and, for a wide step whose
+    /// products read f16, in f16 (`act_f16`).
     normed: u64,
     e: u64,
     input: u64,
     act: u64,
+    act_f16: u64,
+    rows: u32,
     /// The state of every sequence slot as it was saved.
     saved: DeviceBuffer,
     /// The picks of the block's router per expert since they were last read (u32 each), on
@@ -85,8 +93,9 @@ impl Part {
     /// layer (`reference::mtp_config`), `w` its weights, and `output` the
     /// model's output head on `device` with its description
     /// ([`Part::output`] of the part that holds it, which must outlive this
-    /// one). `opts.max_rows` must be at most [`MAX_BATCH`]: the block runs the
-    /// decode kernels.
+    /// one). `opts.max_rows` is the most rows of a step that only writes keys;
+    /// a link has at most `opts.logit_rows`, which must be at most
+    /// [`MAX_BATCH`]: links run the decode kernels.
     pub(crate) fn open_mtp(
         c: &Config,
         w: &MtpWeights<'_>,
@@ -99,10 +108,11 @@ impl Part {
         if c.n_layer != 1 || !c.is_attention(0) || c.ngram.is_some() {
             return Err(invalid("an MTP block is one attention layer without the n-gram block"));
         }
-        if opts.max_rows > MAX_BATCH {
+        if opts.logit_rows > MAX_BATCH || opts.max_rows < opts.logit_rows {
             return Err(invalid(format!(
-                "an MTP block runs steps of up to {MAX_BATCH} rows, not {}",
-                opts.max_rows
+                "an MTP block runs links of up to {MAX_BATCH} rows, not {}, in steps of at \
+                 least as many rows, not {}",
+                opts.logit_rows, opts.max_rows
             )));
         }
         // The block's K and V are in 4 bits, whatever the model's, and lie where
@@ -125,11 +135,22 @@ impl Part {
             false,
             "qwen4exp MTP block",
         )?;
-        let rows = u64::from(MAX_BATCH);
-        let row = c.wide() as u64 * 4;
-        let (normed, e, input) = (0, rows * row, 2 * rows * row);
-        let act = 3 * rows * row;
-        let len = act + Kernels::quantized_activation_bytes(c.n_embd as u32, MAX_BATCH);
+        let rows = u64::from(opts.max_rows);
+        let (row, n) = (c.wide() as u64 * 4, c.n_embd as u32);
+        let (normed, e) = (0, rows * row);
+        let input = e + rows * u64::from(n) * 4;
+        let act = (input + rows * row).next_multiple_of(Kernels::ACTIVATION_LINE);
+        // The projections of a wide step take up to `rows` rows of `N` values at a time,
+        // a link's eight at a time.
+        let act_rows = opts.max_rows.max(MAX_BATCH);
+        let act_f16 = (act + Kernels::quantized_activation_bytes(n, act_rows))
+            .next_multiple_of(Kernels::ACTIVATION_LINE);
+        let f16_bytes = if opts.max_rows > MAX_BATCH {
+            Kernels::prefill_activation_bytes(ares_cuda::PrefillPath::F16, n, opts.max_rows)
+        } else {
+            0
+        };
+        let len = act_f16 + f16_bytes;
         let saved = part.f.slot_bytes * u64::from(opts.max_slots);
         let count_bytes = c.experts.count as u64 * 4;
         ledger.reserve("qwen4exp MTP block input", len + saved + count_bytes)?;
@@ -141,6 +162,8 @@ impl Part {
             e,
             input,
             act,
+            act_f16,
+            rows: opts.max_rows,
             saved: DeviceBuffer::new(device, saved)?,
             counts,
             counts_host: PinnedBuffer::new(device, count_bytes as usize)?,
@@ -178,45 +201,29 @@ impl Part {
         let (n, hc, eps) = (self.n, self.hc, self.eps);
         let input = self.w.mtp_in.ok_or_else(|| invalid("the part is no MTP block"))?;
         let zeros = self.at(self.f.s.zeros);
-        let block = self.mtp.as_mut().ok_or_else(|| invalid("the part is no MTP block"))?;
-        if rows == 0 || rows > MAX_BATCH {
-            return Err(invalid(format!("the input of an MTP block for {rows} rows")));
+        let block = self.mtp.as_ref().ok_or_else(|| invalid("the part is no MTP block"))?;
+        if rows == 0 || rows > block.rows {
+            return Err(invalid(format!(
+                "the input of an MTP block for {rows} rows, of at most {}",
+                block.rows
+            )));
         }
         let at = |offset: u64| block.scratch.ptr().offset(offset);
-        // SAFETY: every section of the scratch holds `MAX_BATCH` rows of `D`
-        // values; the rest is the caller's guarantee.
+        let (normed, e, out) = (at(block.normed), at(block.e), at(block.input));
+        // SAFETY: the scratch holds `block.rows` rows of `D` values in each of `normed`
+        // and `input`, of `N` values in `e`; the rest is the caller's guarantee.
         unsafe {
-            let project = |m: &Mat, from: u64, to: u64, count: u32| -> Result<(), ModelError> {
-                let mut done = 0;
-                while done < count {
-                    let batch = (count - done).min(MAX_BATCH);
-                    let x = at(from + u64::from(done * n) * 4);
-                    self.kernels.quantize_activations(stream, x, at(block.act), n, batch)?;
-                    self.kernels.matvec(
-                        stream,
-                        m.ty,
-                        self.w.mat(m),
-                        at(block.act),
-                        at(to + u64::from(done * n) * 4),
-                        m.n_in,
-                        m.n_out,
-                        batch,
-                    )?;
-                    done += batch;
-                }
-                Ok(())
-            };
             // e, once per row.
             self.kernels.rms_norm_f32(
                 stream,
                 embeddings,
                 self.w.at(input.norm_embedding),
-                at(block.normed),
+                normed,
                 n,
                 rows,
                 eps,
             )?;
-            project(&input.fc_embedding, block.normed, block.e, rows)?;
+            self.mtp_project(stream, &input.fc_embedding, normed, e, rows, Self::is_wide(rows))?;
             // The residual, every stream normed by itself, then each stream
             // through its projection, and `e` added to every stream (the
             // write adds `e * 2 sigmoid(0)`, which is `e`).
@@ -224,16 +231,99 @@ impl Part {
                 stream,
                 residual,
                 self.w.at(input.norm_hidden),
-                at(block.normed),
+                normed,
                 rows,
                 hc,
                 n,
                 eps,
             )?;
-            project(&input.fc_hidden, block.normed, block.input, rows * hc)?;
-            self.q4.stream_write(stream, at(block.input), at(block.e), zeros, rows, hc, n)?;
+            self.mtp_project(
+                stream,
+                &input.fc_hidden,
+                normed,
+                out,
+                rows * hc,
+                Self::is_wide(rows),
+            )?;
+            self.q4.stream_write(stream, out, e, zeros, rows, hc, n)?;
         }
-        Ok(at(block.input))
+        Ok(out)
+    }
+
+    /// `y = m x` for `count` rows of f32 values at `x` (`N` a row) into `y`, through the
+    /// block's buffers of prepared activations: eight rows at a time on the decode kernels,
+    /// or (`wide`) as many rows at a time as the block's steps have, on the kernels a wide
+    /// step of the model takes (a float matrix on [`Part::wide_float`]).
+    ///
+    /// # Safety
+    ///
+    /// `x` and `y` must address `count` rows of `N` f32 values on this part's device that
+    /// nothing else writes until the launches have run.
+    unsafe fn mtp_project(
+        &self,
+        stream: &Stream,
+        m: &Mat,
+        x: DevicePtr,
+        y: DevicePtr,
+        count: u32,
+        wide: bool,
+    ) -> Result<(), ModelError> {
+        let block = self.mtp.as_ref().ok_or_else(|| invalid("the part is no MTP block"))?;
+        let (act, act_f16) =
+            (block.scratch.ptr().offset(block.act), block.scratch.ptr().offset(block.act_f16));
+        let n = self.n;
+        let chunk = if wide { block.rows } else { MAX_BATCH };
+        let mut done = 0;
+        while done < count {
+            let rows = (count - done).min(chunk);
+            let (x, y) =
+                (x.offset(u64::from(done * n) * 4), y.offset(u64::from(done * m.n_out) * 4));
+            // SAFETY: the buffers hold `chunk` rows; the rest is the caller's guarantee.
+            unsafe {
+                if !Self::is_wide(rows) {
+                    self.kernels.quantize_activations(stream, x, act, n, rows)?;
+                    self.kernels.matvec(
+                        stream,
+                        m.ty,
+                        self.w.mat(m),
+                        act,
+                        y,
+                        m.n_in,
+                        m.n_out,
+                        rows,
+                    )?;
+                } else if wide::is_float(m.ty) {
+                    self.kernels.prepare_activations(
+                        stream,
+                        ActivationForm::Int8,
+                        x,
+                        act,
+                        n,
+                        rows,
+                    )?;
+                    self.wide_float(stream, m, act, y, rows)?;
+                } else {
+                    let (layout, precision) = (WeightLayout::File, self.opts.precision);
+                    let form = self.kernels.activation_form(m.ty, layout, precision, rows)?;
+                    let input = if form == ActivationForm::F16 { act_f16 } else { act };
+                    self.kernels.prepare_activations(stream, form, x, input, n, rows)?;
+                    self.kernels.product(
+                        stream,
+                        m.ty,
+                        layout,
+                        precision,
+                        self.w.mat(m),
+                        input,
+                        y,
+                        m.n_in,
+                        m.n_out,
+                        rows,
+                    )?;
+                }
+            }
+            done += rows;
+        }
+        Ok(())
     }
 
     /// Enqueues the first half of attention layer `i` for the rows of the

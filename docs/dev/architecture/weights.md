@@ -44,8 +44,10 @@ pages) and comes with the runtime.
   device alone, a chain of links that the host neither waits for nor reads
   before the step ends. A link leaves out a pick that has no slot in VRAM (the
   router's pruning, rule skip, from the layer's slot table), so the layer
-  never misses: it takes no transit, reads nothing ahead, lends no VRAM and
-  keeps no free slot. The store learns its picks as counts after a step that
+  never misses: it takes no transit, reads nothing ahead and keeps no free
+  slot. A loan of VRAM for a prompt read alone takes its slots before the
+  model's, where promotions bring its experts back afterwards, and the model's
+  drafts pause meanwhile (since 2026-12-07, `flash-next-prompts.md`). The store learns its picks as counts after a step that
   only drafted (`ExpertStore::drafter_picked`): heat, by which promotions
   bring its experts into VRAM, and reads into RAM of what no tier holds; and
   while such a step runs nothing of the layer is evicted

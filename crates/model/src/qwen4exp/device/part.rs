@@ -128,6 +128,11 @@ pub struct Options {
     /// lend for it ([`Part::set_lent`], `expert_store/scratch.rs`); everything
     /// else a step needs is sized for `max_rows`.
     pub own_rows: u32,
+    /// The most rows of a step that runs whole layers (attention that reads, the experts,
+    /// the head); 0 for `max_rows`. A wider step only writes keys and values
+    /// ([`Part::begin_keys`]: an MTP block following the model's rows), and the buffers
+    /// of what it does not run are sized for these rows.
+    pub whole_rows: u32,
     /// The most rows of a step whose logits are wanted.
     pub logit_rows: u32,
     /// The most rows of a step that verifies drafts (a window whose rows may
@@ -194,6 +199,7 @@ impl Default for Options {
             rule: SelectionRule::CellBudget,
             max_rows: MAX_BATCH,
             own_rows: 0,
+            whole_rows: 0,
             logit_rows: 1,
             window_rows: 0,
             max_slots: 1,
@@ -227,6 +233,11 @@ impl Options {
     /// The most rows of a step on the part's own scratch.
     pub fn own_rows(&self) -> u32 {
         if self.own_rows == 0 { self.max_rows } else { self.own_rows.min(self.max_rows) }
+    }
+
+    /// The most rows of a step that runs whole layers ([`Options::whole_rows`]).
+    pub fn whole_rows(&self) -> u32 {
+        if self.whole_rows == 0 { self.max_rows } else { self.whole_rows.min(self.max_rows) }
     }
 
     /// Table entries per sequence.
@@ -561,6 +572,8 @@ pub struct Part {
     /// The output of the last half block, not yet written to the residual
     /// (or, on a worker, not yet sent).
     pending: Option<Pending>,
+    /// The step being enqueued only writes keys ([`Part::begin_keys`]).
+    keys_step: bool,
     /// The flags and the partial output a peer writes here.
     exchange: Option<DeviceBuffer>,
     /// Per layer and expert, whether the peer owns the expert (a mixer's).
@@ -941,6 +954,7 @@ impl Part {
             expert_at: Vec::new(),
             plan: None,
             pending: None,
+            keys_step: false,
             exchange,
             owner,
             peer: None,
@@ -1527,10 +1541,12 @@ impl Part {
 
     fn check(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
         let dims = env.record.dims();
-        if dims.n_rows == 0 || dims.n_rows > self.opts.max_rows {
+        let most = if self.keys_step { self.opts.max_rows } else { self.opts.whole_rows() };
+        if dims.n_rows == 0 || dims.n_rows > most {
             return Err(invalid(format!(
-                "a step of {} rows; the part takes 1 to {}",
-                dims.n_rows, self.opts.max_rows
+                "a step of {} rows; the part takes 1 to {most}{}",
+                dims.n_rows,
+                if self.keys_step { " that only write keys" } else { "" }
             )));
         }
         if dims.n_out > self.opts.logit_rows {
@@ -1653,6 +1669,27 @@ impl Part {
         Ok(StepPlan { plan, hands: Some(hands), max_blocks })
     }
 
+    /// The attention plan of a step whose rows only write keys and values: the
+    /// rows (the cell each writes and its sequence's table), which the append and
+    /// the indexer's keys read, and nothing to read.
+    fn keys_plan(&self, env: &StepEnv<'_>) -> StepPlan {
+        let n_rows = env.record.dims().n_rows;
+        let stride = self.opts.table_stride();
+        let mut plan = Plan { rows: vec![AttnRow::default(); n_rows as usize], ..Plan::default() };
+        plan.row_ids = (0..n_rows).collect();
+        for s in env.segments {
+            for t in 0..s.n_rows {
+                plan.rows[(s.row0 + t) as usize] = AttnRow {
+                    table: s.slot * stride,
+                    pos: s.pos0 as u32 + t,
+                    slot_base: 0,
+                    n_slots: 0,
+                };
+            }
+        }
+        StepPlan { plan, hands: None, max_blocks: 1 }
+    }
+
     /// The far slots that the sequences of the step reach: one more than the
     /// highest far slot of a page their tables name up to their last row, 0
     /// when none is far.
@@ -1711,6 +1748,19 @@ impl Part {
     /// from what the previous device handed over) and builds the rotary
     /// table.
     pub fn begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+        self.keys_step = false;
+        self.begin_step(env)
+    }
+
+    /// [`Part::begin`] for a step whose rows only write keys and values
+    /// ([`Part::enqueue_keys`], an MTP block's): it may have up to `max_rows` rows,
+    /// past [`Options::whole_rows`], and its attention plan holds the rows alone.
+    pub fn begin_keys(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+        self.keys_step = true;
+        self.begin_step(env)
+    }
+
+    fn begin_step(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
         self.check(env)?;
         let stream = env.stream;
         let dims = env.record.dims();
@@ -1763,7 +1813,11 @@ impl Part {
             let kernels = self.attention.as_ref();
             kv.prepare(kernels, stream, &reaches, &self.entries, tables, pools, status, true)?;
         }
-        let plan = has_attention.then(|| self.build_plan(env)).transpose()?;
+        let plan = match (has_attention, self.keys_step) {
+            (false, _) => None,
+            (true, false) => Some(self.build_plan(env)?),
+            (true, true) => Some(self.keys_plan(env)),
+        };
         let ib = self.f.inbox;
         // The record and the plan go from the inbox, or from the next buffer
         // of the ring once the device has read what it held.
@@ -2516,11 +2570,17 @@ impl Part {
             self.product(stream, &a.v, m, v, rows)?;
             self.product(stream, &a.indexer_k, m, raw, rows)?;
             self.mark(stream, Phase::Dense)?;
+            // Rows that only write keys prepare the keys alone: their buffers of queries
+            // may hold fewer rows (`Options::whole_rows`).
+            let shape = match keys_only {
+                true => AttentionShape { n_head: 0, ..self.attn_shape },
+                false => self.attn_shape,
+            };
             self.layers.attn_prep(
                 stream,
                 step,
                 dims,
-                self.attn_shape,
+                shape,
                 self.rope.dim,
                 self.eps,
                 qg,

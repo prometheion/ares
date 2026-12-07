@@ -387,7 +387,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             return Ok(false);
         }
         let floor: Vec<usize> = members.iter().map(|l| self.vram.floor[*l]).collect();
-        if !dying.is_empty() && !self.vacate_on_device(device, &members, &dying, &floor)? {
+        if !dying.is_empty() && !self.vacate_on_device(device, &members, &dying, &floor, &[])? {
             return Ok(false);
         }
         self.vram_pieces.pools[pool].mapped[k] = false;

@@ -441,7 +441,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.refresh_worth(*layer);
         }
         let vacated =
-            self.ram.vacate(&members, &dying, &floor, self.step, |l| self.ram_worth.layer(l));
+            self.ram.vacate(&members, &dying, &floor, &[], self.step, |l| self.ram_worth.layer(l));
         self.stats.piece_evictions += vacated.evicted.len() as u64;
         let Some(moves) = vacated.moves else {
             for layer in members {

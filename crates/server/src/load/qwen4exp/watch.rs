@@ -14,19 +14,20 @@ use crate::load::join;
 const DRAFT_WATCH: Duration = Duration::from_secs(20);
 
 /// Logs what the model's MTP block did since the engine started, whenever
-/// that has changed: the links it made and what one cost, and how the drafts
-/// of each link fared with the rows that verified them. Ends with the model.
+/// that has changed: the links it made and what one cost, how the drafts of
+/// each link fared with the rows that verified them, and what following the
+/// model's rows took. Ends with the model.
 pub(super) fn watch_drafts(model: Weak<Qwen4Exp>) {
     let watch = move || {
-        let mut links = 0;
+        let (mut links, mut key_rows) = (0, 0);
         loop {
             std::thread::sleep(DRAFT_WATCH);
             let Some(model) = model.upgrade() else { return };
             let times = model.mtp_times();
-            if times.links == links {
+            if (times.links, times.key_rows) == (links, key_rows) {
                 continue;
             }
-            links = times.links;
+            (links, key_rows) = (times.links, times.key_rows);
             let longest = times.offered.iter().rposition(|n| *n > 0).map_or(0, |i| i + 1);
             let rates = join(
                 times.offered[..longest]
@@ -38,12 +39,14 @@ pub(super) fn watch_drafts(model: Weak<Qwen4Exp>) {
             tracing::info!(
                 "MTP block: {} links in {} steps, {:.2} ms a link ({:.2} ms a step that \
                  drafts); accepted per link, of the drafts that were verified: {rates}; {} rows \
-                 only wrote keys",
+                 only wrote keys, following the model took {:.1} ms in {} launches",
                 times.links,
                 times.steps,
                 times.chain_ms / times.links.max(1) as f64,
                 times.chain_ms / times.steps.max(1) as f64,
                 times.key_rows,
+                times.follow_ms,
+                times.follow_launches,
             );
         }
     };

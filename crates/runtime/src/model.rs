@@ -803,6 +803,14 @@ pub trait Model: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Whether the model's own drafters ([`Model::drafters`]) cannot draft now: what
+    /// they read is lent for a while (an MTP block's experts, to a prompt read alone).
+    /// The conductor asks them for no drafts meanwhile. Asked on the conductor's thread
+    /// before it chooses a round's windows; false by default.
+    fn drafters_paused(&self) -> bool {
+        false
+    }
+
     /// `Some` when the model's device side carries out the state copies, the
     /// page copies and the replay segments of the step record and keeps the
     /// places for checkpoints, which makes the runtime cache the pages and
