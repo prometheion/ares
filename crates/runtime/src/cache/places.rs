@@ -291,17 +291,21 @@ impl Cache {
     /// Gives up the checkpoint of the index that its ranking drops first, or,
     /// with `left_behind`, only one that later requests have left behind. It
     /// goes to the drive when it is due there ([`Cache::index_state_out`]).
-    /// `false` when there is none.
+    /// The checkpoint the newest request resumed from goes last: it is one of
+    /// the two the floor keeps ([`super::FLOOR_PLACES`]), and the save that asks
+    /// for room becomes the newest. `false` when there is none.
     pub(super) fn give_up_index_checkpoint(&mut self, left_behind: bool) -> bool {
         self.give_up_ranked(left_behind, false)
     }
 
     /// [`Cache::give_up_index_checkpoint`] when the memory goes down to the floor
     /// ([`Cache::trim`], [`Cache::give_way`]): the checkpoint used last (the deepest
-    /// of those) goes last, whatever the ranking says. The floor of one place is
-    /// there so that a conversation goes on from its last checkpoint, and the
-    /// ranking, which keeps roots longest, would keep a long prompt's root and give
-    /// up its anchor: the same prompt sent again then replayed all the cache held.
+    /// of those) and the one the newest request resumed from go last, whatever the
+    /// ranking says. The floor's places are there so that a conversation goes on
+    /// from its last checkpoint and another turn of the same history from where
+    /// that one began (#198), and the ranking, which keeps roots longest, would
+    /// keep a long prompt's root and give up its anchor: the same prompt sent again
+    /// then replayed all the cache held.
     pub(super) fn give_up_toward_floor(&mut self) -> bool {
         self.give_up_ranked(false, true)
     }
@@ -314,7 +318,11 @@ impl Cache {
         let newest = (ranks.iter().max_by_key(|rank| (rank.last_used, rank.position)))
             .filter(|_| keep_newest)
             .map(|rank| rank.hash);
-        let Some(first) = ranks.iter().find(|rank| Some(rank.hash) != newest).or(ranks.first())
+        let resumed = self.floor_resumed();
+        let kept = |rank: &&CheckpointRank| Some(rank.hash) == newest || Some(rank.hash) == resumed;
+        let Some(first) = (ranks.iter().find(|rank| !kept(rank)))
+            .or_else(|| ranks.iter().find(|rank| Some(rank.hash) != newest))
+            .or(ranks.first())
         else {
             return false;
         };
@@ -559,6 +567,7 @@ impl Cache {
         owner: Owner,
         root: bool,
     ) -> Saved {
+        self.newest_by(owner);
         self.reserved.retain(|p| *p != place);
         if self.index.checkpoint(hash).is_some() {
             if root {
@@ -589,6 +598,7 @@ impl Cache {
     /// there already. With `root`, it is at the end of a system prompt or a
     /// tool list, and kept longest. The copy runs with the next record.
     pub(crate) fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
+        self.newest_by(owner);
         if !self.recurrent || self.capacity == 0 {
             return Saved::default();
         }
@@ -657,15 +667,20 @@ impl Cache {
 
     /// The one checkpoint of the conversations when the budget holds one
     /// besides the roots and nothing is in RAM: the anchor that
-    /// [`Cache::save_end`] keeps.
+    /// [`Cache::save_end`] keeps. The checkpoint the newest request resumed
+    /// from counts as a root here: it keeps its place ([`super::FLOOR_PLACES`]),
+    /// and an end state that took the anchor's would leave the same prompt
+    /// asked again to replay from it.
     pub(super) fn anchor(&self) -> Option<CheckpointRank> {
         let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
         if in_ram > 0 || self.index.checkpoints() == 0 {
             return None;
         }
         let ranks = self.index.checkpoint_ranks(&self.policy);
-        let roots = ranks.iter().filter(|rank| rank.root).count();
-        let mut others = ranks.iter().filter(|rank| !rank.root);
+        let resumed = self.floor_resumed();
+        let kept = |rank: &&CheckpointRank| rank.root || Some(rank.hash) == resumed;
+        let roots = ranks.iter().filter(kept).count();
+        let mut others = ranks.iter().filter(|rank| !kept(rank));
         let one = self.policy_now().capacity() <= roots + 1;
         match (one, others.next(), others.next()) {
             (true, Some(only), None) => Some(*only),
@@ -699,9 +714,31 @@ impl Cache {
         self.states_out.push(out);
     }
 
-    /// Queues the restore of `id` into `slot` for the next record.
-    pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId) {
-        self.restores.push(StateCopy { kind: StateCopyKind::Restore, slot, place: id.0 as u32 });
+    /// The newest checkpoint is `owner`'s: the one another request resumed from is no longer the
+    /// floor's.
+    fn newest_by(&mut self, owner: Owner) {
+        if self.resumed.is_some_and(|(by, _)| by != owner) {
+            self.resumed = None;
+        }
+    }
+
+    /// The checkpoint the newest request resumed from, which the cache keeps beside the newest
+    /// where its budget holds the places of the floor ([`super::FLOOR_PLACES`]); `None` where it
+    /// holds fewer (a budget of one place), which the newest checkpoint takes.
+    fn floor_resumed(&self) -> Option<ChainHash> {
+        let places = self.policy_now().capacity();
+        self.resumed.filter(|_| places >= super::FLOOR_PLACES as usize).map(|(_, hash)| hash)
+    }
+
+    /// Queues the restore of `id` into `slot` for the next record. The checkpoint is the one the
+    /// newest request resumed from, which the floor keeps beside the newest
+    /// ([`super::FLOOR_PLACES`]).
+    pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId, owner: Owner) {
+        let place = id.0 as u32;
+        if let Some(hash) = self.placed.get(&place) {
+            self.resumed = Some((owner, *hash));
+        }
+        self.restores.push(StateCopy { kind: StateCopyKind::Restore, slot, place });
     }
 
     /// Drops the restore queued for `slot`: the sequence it was for left the

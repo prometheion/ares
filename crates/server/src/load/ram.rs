@@ -5,7 +5,7 @@
 //! What the engine needs to run at all is taken from the limit first: its
 //! step buffers and what a model or the prompt cache cannot do without (the
 //! image tower's weights in RAM, a token embedding table in page-locked
-//! memory, one checkpoint place, the pages and checkpoints on their way to
+//! memory, two checkpoint places, the pages and checkpoints on their way to
 //! the prompt cache on SSD). A limit below their sum is refused, and the
 //! refusal names every share. The rest goes to the tier of experts first,
 //! where the model has one, and to the prompt cache in RAM.
@@ -179,18 +179,21 @@ impl Budget {
         match (self.floor, self.durable, self.rest) {
             (0, _, _) => {}
             (_, true, _) => needs.push((
-                "one checkpoint of recurrent state and the pages on their way to the prompt cache \
-                 on SSD or back (page-locked)",
+                "two checkpoints of recurrent state (the newest and the one its request resumed \
+                 from) and the pages on their way to the prompt cache on SSD or back \
+                 (page-locked)",
                 self.floor,
             )),
             (_, false, Rest::Cache) => needs.push((
-                "one checkpoint of recurrent state, which the prompt cache in RAM keeps whatever \
-                 the machine has (page-locked)",
+                "two checkpoints of recurrent state (the newest and the one its request resumed \
+                 from), which the prompt cache in RAM keeps whatever the machine has \
+                 (page-locked)",
                 self.floor,
             )),
             (_, false, Rest::Experts) => needs.push((
-                "one checkpoint of recurrent state, which the prompt cache in RAM keeps whatever \
-                 the tier of experts holds (page-locked)",
+                "two checkpoints of recurrent state (the newest and the one its request resumed \
+                 from), which the prompt cache in RAM keeps whatever the tier of experts holds \
+                 (page-locked)",
                 self.floor,
             )),
         }
@@ -249,15 +252,16 @@ impl Budget {
                     (0, _) => String::new(),
                     (_, true) => format!(
                         ", down to {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, a checkpoint place as the devices lock it and \
-                         pages, which are kept whatever the machine has; only what leaves RAM is written there, and \
-                         what is worth keeping when the model is unloaded",
+                         store on SSD and back, two checkpoint places as the devices lock them \
+                         and pages, which are kept whatever the machine has; only what leaves \
+                         RAM is written there, and what is worth keeping when the model is \
+                         unloaded",
                         Bytes(self.floor)
                     ),
                     (_, false) => format!(
-                        ", down to {}, one checkpoint place as the devices lock it (the chunk \
-                         of places it shares where places are small), which is kept whatever \
-                         the machine has",
+                        ", down to {}, two checkpoint places as the devices lock them (the \
+                         newest and the one its request resumed from; a chunk of places where \
+                         places are small), which are kept whatever the machine has",
                         Bytes(self.floor)
                     ),
                 }
@@ -278,14 +282,14 @@ impl Budget {
                     (0, _) => String::new(),
                     (bytes, true) => format!(
                         ", and {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, a checkpoint place as the devices lock it and \
-                         pages, which the cache keeps whatever the tier holds",
+                         store on SSD and back, two checkpoint places as the devices lock them \
+                         and pages, which the cache keeps whatever the tier holds",
                         Bytes(bytes)
                     ),
                     (bytes, false) => format!(
-                        ", and {} for one checkpoint place as the devices lock it (the chunk \
-                         of places it shares where places are small), which the cache keeps \
-                         whatever the tier holds",
+                        ", and {} for two checkpoint places as the devices lock them (the \
+                         newest and the one its request resumed from; a chunk of places where \
+                         places are small), which the cache keeps whatever the tier holds",
                         Bytes(bytes)
                     ),
                 },
@@ -295,7 +299,8 @@ impl Budget {
 }
 
 /// The most host RAM the engine may use: what the operator named, or all the
-/// machine has. Below that limit the engine follows the machine
+/// machine has (the limit of the process's control group where that is lower:
+/// [`Meminfo::total`]). Below that limit the engine follows the machine
 /// ([`Machine`]): its elastic memory is what is available less a headroom.
 /// `needs` is what the engine must page-lock to run at all (its step buffers,
 /// and what else a model or the prompt cache cannot do without), by what it
@@ -330,7 +335,15 @@ fn ram_limit_of(
         None => match Meminfo::total() {
             Some(total) => (
                 total.max(required),
-                format!("all the machine has; {follows}; --ram sets a lower limit"),
+                match Meminfo::group_limit() {
+                    Some(limit) if limit <= total => format!(
+                        "the memory limit of the control group the server runs in ({} of \
+                         memory.max or memory.high, below what the machine has); {follows}; \
+                         --ram sets a lower limit",
+                        Bytes(limit)
+                    ),
+                    _ => format!("all the machine has; {follows}; --ram sets a lower limit"),
+                },
             ),
             None => (
                 required,

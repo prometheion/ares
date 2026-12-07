@@ -79,7 +79,7 @@ pub mod vram;
 mod watch;
 
 pub use ares_state::Boundary;
-pub use cache::{RamCounters, SsdConfig, SsdCounters, TransferCounters};
+pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, TransferCounters};
 pub use conductor::{HOLD_STEPS_WHILE, SequenceInfo, token_hash};
 pub use config::RuntimeConfig;
 pub use engine::Runtime;

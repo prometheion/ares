@@ -361,14 +361,16 @@ pub const OPTIONS: &[Opt] = &[
         "The most RAM the whole engine may use, such as 16G or 512M, for all loaded models \
          together; ram in a model's section of a preset file is that model's part of it, \
          and a model without one takes what is left. What the engine needs to run is taken \
-         from it first (with --cache that includes one checkpoint and the pages and \
-         checkpoints state passes through on its way to the drive and back); the rest is \
+         from it first (two checkpoints of recurrent state, the newest and the one its \
+         request resumed from, and with --cache the pages and checkpoints state passes \
+         through on its way to the drive and back); the rest is \
          for the experts of a mixture of experts that have no slot in VRAM, and then for \
          the prompt cache in RAM: the K and V that left the devices and the checkpoints of \
          recurrent state that let a conversation continue from what was computed. Below the \
          limit the engine holds what the machine has available less a small headroom, and \
          gives memory back when other programs need it, the prompt cache first [default: \
-         all the machine has]",
+         all the machine has, or the memory limit of the server's control group where that \
+         is lower]",
     )
     .heading("Host memory."),
     Opt::model(

@@ -435,10 +435,10 @@ impl Cache {
     /// the index holds leave the devices for nothing (the cache's floor keeps
     /// them from the tier of experts, not from these), and the pages in RAM and
     /// the checkpoints go at once, without waiting for the drive (one due
-    /// there is written only when a buffer is free), down to the one place of
-    /// the floor and the pages the level on SSD moves state through (a running
-    /// request waits for the memory). Returns the checkpoints that went and
-    /// whether anything went at all. Between steps.
+    /// there is written only when a buffer is free), down to the places of
+    /// the floor ([`super::FLOOR_PLACES`]) and the pages the level on SSD moves
+    /// state through (a running request waits for the memory). Returns the
+    /// checkpoints that went and whether anything went at all. Between steps.
     pub(crate) fn give_way(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) -> (u32, bool) {
         if self.books.is_none() {
             return (0, false);
@@ -475,8 +475,9 @@ impl Cache {
             ram.shed();
             gone = true;
         }
-        // The floor: one place, as the books count it (a place that shares a
-        // chunk holds the chunk, #78).
+        // The floor: its places as the books count them (a place that shares a
+        // chunk holds the chunk, #78), the newest checkpoint and the one its request
+        // resumed from (#198).
         while self.places_held() > self.place_floor && self.give_up_toward_floor() {
             dropped += 1;
             gone = true;

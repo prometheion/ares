@@ -35,9 +35,9 @@ fn model() -> Arc<SyntheticModel> {
     Arc::new(SyntheticModel::new(config).unwrap())
 }
 
-/// The checkpoints' part of the floor: one place as the books lock it, the
-/// chunk of four places that the host executor locks together (#78).
-const PLACE_FLOOR: u64 = 4 * CHECKPOINT;
+/// The checkpoints' part of the floor: two places as the books lock them (#198), place 0
+/// alone and the chunk of four places that the host executor locks together (#78).
+const PLACE_FLOOR: u64 = 5 * CHECKPOINT;
 
 /// Checkpoints at every second page boundary of a prompt and while
 /// generating, a budget of nine of them in RAM (place 0 and two chunks of
@@ -141,7 +141,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     let b = e.ask(&first, 20);
     assert_eq!(b.run.text, a.run.text);
     assert_eq!(b.run.text, fresh(&first, 20));
-    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: one place and pages");
+    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: two places and pages");
     let s = e.written();
     // The checkpoints that were in RAM went, the coldest first, and their
     // places with them; each went to the drive as it left, before its place
@@ -195,9 +195,10 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     assert_eq!(read, s.counters.ssd.pages_read, "{s}");
     // The checkpoints of the rest of the text went through places too, one
     // at a time: a place whose restore is under way and the place of the
-    // next save, never more.
+    // next save, never more than the floor's two places as the books lock
+    // them (place 0 and the chunk of place 1).
     assert!(s.counters.checkpoints_saved > 0, "{s}");
-    assert!(e.peak.load(Ordering::SeqCst) <= 2 * CHECKPOINT, "{}", e.peak.load(Ordering::SeqCst));
+    assert!(e.peak.load(Ordering::SeqCst) <= PLACE_FLOOR, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
     // And they reach the drive when they leave the place, or when the engine
     // ends (280 cells are 17 full pages, 13 of which the store had, the

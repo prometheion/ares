@@ -300,8 +300,9 @@ on the second; what the cards have left is slots for experts. The context
 costs slots; without `--context` it is the model's own (the owner's rule of
 2026-11-22, for both models; 262 144 cells for Flash-Next) as far as its keys
 fit, see below. Its K and V lie
-in page-locked RAM as sequences grow into them, all but those of page 0 (see
-"K and V beyond VRAM" below, `plan::NEAR_PAGES`), and the indexer's keys of
+in page-locked RAM as sequences grow into them, all but those of the first pages that pay to
+stay in VRAM by a measurement at load (see "K and V beyond VRAM" below, `plan::near_pages`), and
+the indexer's keys of
 every page in VRAM. A context named with `--context` (for all sequences
 together, so it may be larger than the model's own: four sequences of 131 072
 cells are `--context 524288`; a request still holds at most the model's own)
@@ -318,7 +319,7 @@ cells, `<architecture>.attention.indexer.top_k`, makes it indexed), and not of
 the pipeline: a dense model with indexed attention (Qwen4-27B) takes the same
 plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
-available less its headroom, less `plan::RUN_RAM` and one checkpoint; `plan::KvRam::new`)
+available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor of two checkpoints; `plan::KvRam::new`)
 than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
 the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
 the devices' room holds), and at least half of
@@ -359,11 +360,46 @@ slots, and decode was 11 to 22 % slower for it ("What the second card is
 for"). One mechanism serves both the context beyond VRAM and the VRAM it gave
 the tier. Until 2026-12-06 the K and V of the first pages stayed in VRAM, up to
 a thirty-second of the room for slots; since then (the owner's design: the
-VRAM is the experts') only page 0's do, which the page tables name before a
+VRAM is the experts') only page 0's did, which the page tables name before a
 driver writes them (`Options::near_pages` is at least 1), and the K and V of
-every other page lie in RAM whatever the context. What that costs a step and
+every other page lay in RAM whatever the context; a short turn after a history
+of 30k tokens was 32 % slower for it (#195). What that costs a step and
 gives the tier is measured in
 [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md).
+
+**Near pages by a measurement at load** (the owner, 2026-12-06; #195 option (b), the first
+input of #211). The load measures on every device with attention layers what a cell of K and
+V costs a decode row's attention from page-locked RAM against VRAM (`near_price` in
+`runtime/near.rs`: the decode attention of the model's geometry over a context four times
+what a row reads, once with the table naming the pool and once the same bytes in host memory,
+as `crates/cuda/examples/far_attention_bench.rs` does), and what an expert's upload takes
+there. `plan::near_pages` weighs them: a page in RAM costs a decode row
+`128 x far_cell x layers` where the row reads all of it (a context within the indexer's dense
+limit, 2051 cells), and `dense_limit / n` of that at a context of `n`; its VRAM as expert
+slots spares a row `page bytes / expert bytes x used / count` misses (a layer's average pick
+rate, more than the coldest slot's), each at the price of a miss where it is served from
+(`plan::miss_price`, review 1): an upload where the tier of experts in RAM holds all it wants,
+and for the share of its want the RAM does not hold (`KvRam::tier_held`, beside the K and V of
+the context) a read of the expert from the drive besides, at the rate the load measures on the
+model's file where the tier is short (32 MiB at random places from four threads, as the
+self-check reads; a read of 2 MiB at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a
+machine short of RAM, #194, a slot spares several times more and fewer pages stay near). The
+heat of the experts counts as even, so the drive's share of the misses is not understated, nor
+the gain. Where a device's slots beside page 0 and the keys hold every expert of its layers,
+the VRAM of its first pages spares no miss (`NearPrice::free_pages`), and those stay near. A
+page in VRAM pays at contexts up to `dense_limit x cost / gain` tokens, and that many of the
+first pages stay near, at least page 0 and at most half of what is left above the slots' floors
+once page 0 and the indexer's keys of the context wanted have their room, the keys counted at
+the share they are fitted with (`plan::near_room`, `plan::NEAR_SHARE`): so the near pages never
+shorten the context the outlook names (review 1: counted at a share of 1 while the keys were
+fitted at `KEYS_SHARE`, they cut the 35B's own 1M context to 807k to 1006k tokens on a card
+with 2.6 to 3.4 GiB above the floor). The costs and gains of all devices count, and the pool
+takes one number: the runtime books far pages by page (`FarPages::first`). Zero pages beyond
+page 0 is a result the log says as such. A model without experts gains nothing from the VRAM
+and keeps as many as it has room for (the dense pipeline takes the same call once it has far
+pools). The load says what it measured and decided (`plan: near pages of K and V: ...`, with
+what the tier holds and the drive's rate); the outlook (`ares setup`, the self-check) measures
+nothing and counts page 0 alone.
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the
@@ -385,10 +421,10 @@ gives the tier is measured in
   RTX 4070, 128 MiB since.
 - *Which pages are far.* The pool hands out its lowest free page first
   (`PagePool`), so a sequence's cells lie in VRAM up to the `near`-th page of
-  the pool and in RAM from there on. With `plan::NEAR_PAGES` 1 (a mixture
-  since 2026-12-06) only page 0 is near, and every sequence's K and V lie in
-  RAM. Its newest cells are then written over the link
-  (12 x 1088 bytes a decode row: nothing).
+  the pool and in RAM from there on: the first sequence of a fresh pool has its
+  first `near` pages in VRAM (`plan::near_pages`). Where only page 0 is near,
+  every sequence's K and V lie in RAM, and its newest cells are written over
+  the link (12 x 1088 bytes a decode row: nothing).
 - *Memory.* The far pool is address space (`MAP_NORESERVE`), of which pieces
   of about 64 MiB over all layers are locked and mapped for the device
   (`cuMemHostRegister` with the device map; a device must read registered
@@ -600,13 +636,15 @@ RAM and on SSD; what differs is what a checkpoint and a page hold:
   are the prompt cache's, the lowest user of the engine's page-locked RAM:
   the tier of experts has the allowance first, and the cache in RAM holds what
   the tier leaves. With a full tier the cache has nothing beyond its floor:
-  one checkpoint place, booked before the tier (the server's plan counts it
-  among what the engine needs, and refuses a limit too small for it), which
-  holds the last checkpoint of a conversation, so the next turn resumes from it
-  and replays only the rows after it; with `--cache` also 16 pages that state
-  passes through on its way to the drive and back. (Before the owner's
-  decision of 2026-11-16 the floor was there only with `--cache`, and without
-  it a hit replayed every cached row.)
+  two checkpoint places, booked before the tier (the server's plan counts them
+  among what the engine needs, and refuses a limit too small for them), which
+  hold the last checkpoint of a conversation and the one its request resumed
+  from, so the next turn resumes from the first and another turn of the same
+  history from the second, each replaying only the rows after it; with
+  `--cache` also 16 pages that state passes through on its way to the drive and
+  back. (Before the owner's decision of 2026-11-16 the floor was there only
+  with `--cache`, and without it a hit replayed every cached row; until
+  2026-12-06 it was one place, #198.)
 - **Measured** 2026-11-16 with the server (`real_cache.rs`): Swift IQ2_XS on the
   RTX 4070 and the RTX 3060, both on every layer, `--ram 8G --context 20480
   --parallel 2 --cache <dir>`, a conversation of 660 facts and two questions

@@ -204,14 +204,31 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
     }
     let sequential = rate(read, SEQUENTIAL_BLOCK, 1, begun.elapsed().as_secs_f64());
 
-    // At random places, from several threads.
+    let random = random_reads(&opened, usable, amount.random)?;
+    Ok((direct, sequential, random))
+}
+
+/// The rate at which `file` reads `bytes` at random places spread over it, from several threads
+/// (as the self-check's test at random places), and whether the reads went past the page cache:
+/// what a load takes as the price of an expert read from the drive (`plan::miss_price`).
+pub(crate) fn random_rate(file: &Path, bytes: u64) -> std::io::Result<(bool, Rate)> {
+    let (direct, opened) = open(file)?;
+    let usable = opened.metadata()?.len() / ALIGN as u64 * ALIGN as u64;
+    if usable < RANDOM_BLOCK as u64 {
+        return Err(std::io::Error::other("the file is smaller than one read"));
+    }
+    Ok((direct, random_reads(&opened, usable, bytes)?))
+}
+
+/// Reads `amount` bytes of the first `usable` of `opened` at random places, from
+/// [`RANDOM_THREADS`] threads at once.
+fn random_reads(opened: &File, usable: u64, amount: u64) -> std::io::Result<Rate> {
     let blocks = usable / RANDOM_BLOCK as u64;
-    let per_thread = amount.random.div_ceil(u64::from(RANDOM_THREADS) * RANDOM_BLOCK as u64);
+    let per_thread = amount.div_ceil(u64::from(RANDOM_THREADS) * RANDOM_BLOCK as u64);
     let begun = Instant::now();
     let read: u64 = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..RANDOM_THREADS)
             .map(|thread| {
-                let opened = &opened;
                 scope.spawn(move || -> std::io::Result<u64> {
                     let mut buffer = Aligned::new(RANDOM_BLOCK);
                     let mut draw = 0x2545_f491_4f6c_dd1d_u64 ^ (u64::from(thread) << 32) | 1;
@@ -229,8 +246,7 @@ fn read_test(file: &Path, amount: Amount) -> std::io::Result<(bool, Rate, Rate)>
             .collect();
         threads.into_iter().map(|t| t.join().expect("a read thread")).sum::<std::io::Result<u64>>()
     })?;
-    let random = rate(read, RANDOM_BLOCK, RANDOM_THREADS, begun.elapsed().as_secs_f64());
-    Ok((direct, sequential, random))
+    Ok(rate(read, RANDOM_BLOCK, RANDOM_THREADS, begun.elapsed().as_secs_f64()))
 }
 
 fn rate(bytes: u64, block: usize, threads: u32, seconds: f64) -> Rate {
