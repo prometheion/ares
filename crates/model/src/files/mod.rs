@@ -44,12 +44,15 @@ pub fn read_draft_vocabulary_for(path: &Path, model: &ares_gguf::Gguf) -> Result
             Some(hex) if hex == wanted => {}
             Some(hex) => {
                 return Err(format!(
-                    "the list was made for another tokenizer (its header names sha256:{hex},                      this model's is sha256:{wanted}); make it again for this model                      (the draft_vocab example, `make`)"
+                    "the list was made for another tokenizer (its header names sha256:{hex}, \
+                     this model's is sha256:{wanted}); make it again for this model \
+                     (the draft_vocab example, `make`)"
                 ));
             }
             None => {
                 return Err(format!(
-                    "the header line '# tokenizer: {named}' has no 'sha256:' fingerprint, so it                      cannot be checked against the model's (sha256:{wanted})"
+                    "the header line '# tokenizer: {named}' has no 'sha256:' fingerprint, so it \
+                     cannot be checked against the model's (sha256:{wanted})"
                 ));
             }
         }
@@ -155,11 +158,13 @@ mod tests {
         assert!(error.contains("another tokenizer"), "{error}");
         assert!(error.contains(&mine_print), "{error}");
         assert!(error.contains(&ares_tokenizer::fingerprint(&other)), "{error}");
+        assert!(!error.contains("  "), "{error}");
 
         // A line that cannot be checked is refused, not trusted.
         let vague = list(&dir, "vague.txt", Some("gpt2/qwen35, 3 tokens"));
         let error = read_draft_vocabulary_for(&vague, &mine).unwrap_err();
         assert!(error.contains("no 'sha256:' fingerprint"), "{error}");
+        assert!(!error.contains("  "), "{error}");
 
         // The reader that does not look at the header still reads all of them.
         assert_eq!(read_draft_vocabulary(&made).unwrap(), vec![0, 2]);
