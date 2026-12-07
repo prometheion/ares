@@ -150,6 +150,9 @@ pub struct SyntheticConfig {
     /// that is right and for one that is wrong. `None`: it reports none, and
     /// makes every link it is asked for.
     pub mtp_probability: Option<(f32, f32)>,
+    /// While set, the model's drafters cannot draft ([`Model::drafters_paused`]), as a
+    /// real model's MTP block whose experts are lent to a prompt.
+    pub mtp_paused: Arc<std::sync::atomic::AtomicBool>,
     pub seed: u64,
 }
 
@@ -187,6 +190,7 @@ impl SyntheticConfig {
             mtp_links: 0,
             mtp_accuracy: Vec::new(),
             mtp_probability: None,
+            mtp_paused: Arc::default(),
             seed: 0x5eed,
         }
     }
@@ -694,6 +698,10 @@ impl Model for SyntheticModel {
             0 => Vec::new(),
             drafts => vec![crate::Drafter { kind: DrafterKind::Mtp, drafts }],
         }
+    }
+
+    fn drafters_paused(&self) -> bool {
+        self.config.mtp_paused.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {

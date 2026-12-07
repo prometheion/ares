@@ -228,6 +228,25 @@ fn a_drafter_that_is_measured_makes_so_many_drafts_for_every_window_and_nothing_
     assert_eq!(alone(&rt, "a text", Some(200)), expected);
 }
 
+/// While the model says its drafters cannot draft (an MTP block whose experts are lent to a
+/// prompt read alone), the conductor asks them for nothing, even a drafter that is measured,
+/// and asks again once they are back.
+#[test]
+fn a_model_whose_drafters_are_paused_is_asked_for_no_drafts_of_them() {
+    let model = model(|c| drafter(c, &[0.9]));
+    let rt = runtime_with(&model, config(true, 4096), |e| e.with_delay(Duration::from_micros(100)));
+    let mtp_windows = || snapshot(&rt).counters.draft_lengths[1].iter().sum::<u64>();
+    rt.measure_drafts(Some((DrafterKind::Mtp, 3)));
+    let paused = &model.config().mtp_paused;
+    paused.store(true, std::sync::atomic::Ordering::Release);
+    let before = mtp_windows();
+    let expected = alone(&rt, "a text", Some(100));
+    assert_eq!(mtp_windows(), before, "no window drafted with the paused drafter");
+    paused.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(alone(&rt, "a text", Some(100)), expected);
+    assert!(mtp_windows() > before + 20, "the drafter drafts again");
+}
+
 #[test]
 fn text_that_does_not_repeat_gets_few_drafts_accepted() {
     let model = model(never_repeating);

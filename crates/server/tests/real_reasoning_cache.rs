@@ -228,6 +228,9 @@ impl Model for Templated {
     fn drafters(&self) -> Vec<ares_runtime::Drafter> {
         self.inner.drafters()
     }
+    fn drafters_paused(&self) -> bool {
+        self.inner.drafters_paused()
+    }
     fn prefix_cache(&self) -> Option<PrefixCache> {
         self.inner.prefix_cache()
     }

@@ -82,7 +82,14 @@ impl<D: SlotDevice> ExpertStore<D> {
     ///
     /// Where every miss is uploaded ([`Serve::Stream`]) nothing could take the misses a layer
     /// has no slot for: it keeps the picks of a step of the most rows.
+    ///
+    /// A drafter's layer keeps none: its slots are the first a loan takes. Its links leave
+    /// out every pick VRAM does not hold, so while a loan holds its slots the model's drafts
+    /// pause ([`ExpertStore::drafter_on_loan`]).
     pub fn scratch_floor(&self, layer: usize) -> usize {
+        if self.layers[layer].drafter && self.lends_layer(layer) {
+            return 0;
+        }
         let keeps = match self.serve() {
             Serve::Stream => self.config.max_rows * self.config.top_k,
             Serve::Cpu | Serve::Measured => self.config.top_k,
@@ -92,22 +99,48 @@ impl<D: SlotDevice> ExpertStore<D> {
 
     /// The pools of the tier a loan of `device` takes its slots from, with the
     /// layers each serves: those of the device whose layers can give slots,
-    /// the one with the most bytes first.
+    /// the pools of a drafter's layer first (its slots are worth the least
+    /// while a prompt is read alone, when no sequence drafts; [`ExpertStore::lends_layer`]),
+    /// then the one with the most bytes first.
     pub(super) fn scratch_pools(&self, device: usize) -> Vec<(usize, Vec<usize>)> {
         let pools = &self.vram.pools;
         let mut found: Vec<(usize, Vec<usize>)> = (0..pools.len())
             .filter(|p| pools[*p].place == device)
             .map(|p| {
                 let members: Vec<usize> = (0..self.layers.len())
-                    .filter(|l| self.vram.pool_of[*l] == p && !self.layers[*l].drafter)
+                    .filter(|l| self.vram.pool_of[*l] == p && self.lends_layer(*l))
                     .collect();
                 (p, members)
             })
             .filter(|(_, members)| !members.is_empty())
             .collect();
+        found.sort_by_key(|(p, members)| {
+            let drafter = members.iter().any(|l| self.layers[*l].drafter && self.lends_layer(*l));
+            (!drafter, std::cmp::Reverse(pools[*p].stride * u64::from(pools[*p].slots)))
+        });
         found
-            .sort_by_key(|(p, _)| std::cmp::Reverse(pools[*p].stride * u64::from(pools[*p].slots)));
-        found
+    }
+
+    /// Whether a loan may take slots of `layer`: any of the model's, and a drafter's where
+    /// the promotions of hot experts fill its slots again when the loan is back
+    /// ([`ExpertStore::return_scratch`]: a store with the CPU half). Without them its links
+    /// would find none of its experts until the next fill.
+    fn lends_layer(&self, layer: usize) -> bool {
+        !self.layers[layer].drafter || self.hybrid.is_some()
+    }
+
+    /// Whether a loan of VRAM holds slots of a drafter's layer: the model's drafts pause
+    /// while it does, since its links would find none of the layer's experts. Every slot of
+    /// such a layer comes back, empty, when the loan goes back
+    /// ([`ExpertStore::return_scratch`]).
+    pub fn drafter_on_loan(&self) -> bool {
+        self.scratch.iter().flatten().any(|lent| {
+            lent.loans.iter().any(|(_, pool)| {
+                (0..self.layers.len()).any(|l| {
+                    self.layers[l].drafter && self.lends_layer(l) && self.vram.pool_of[l] == *pool
+                })
+            })
+        })
     }
 
     /// The most bytes each pool of `device` can lend, in the order of the
@@ -281,7 +314,16 @@ impl<D: SlotDevice> ExpertStore<D> {
         let pool = self.vram.pools[tier_pool];
         let lent: Vec<u32> = (first..pool.slots).collect();
         let floor: Vec<usize> = members.iter().map(|l| self.scratch_floor(*l)).collect();
-        self.vacate_on_device(device, members, &lent, &floor)
+        // A drafter's layer gives all its slots before the model's layers give any.
+        let first: Vec<bool> =
+            members.iter().map(|l| self.layers[*l].drafter && self.lends_layer(*l)).collect();
+        let before: usize =
+            members.iter().zip(&first).filter(|(_, f)| **f).map(|(l, _)| self.vram.slots(*l)).sum();
+        let lent = self.vacate_on_device(device, members, &lent, &floor, &first)?;
+        let after: usize =
+            members.iter().zip(&first).filter(|(_, f)| **f).map(|(l, _)| self.vram.slots(*l)).sum();
+        self.stats.drafter_slots_lent += before.saturating_sub(after) as u64;
+        Ok(lent)
     }
 
     /// Takes `slots` of the pool whose layers are `members` on `device` out of
@@ -291,17 +333,19 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// and stays moves on the device into the slots given, and the numbers
     /// behind `slots` stay set aside until [`Tier::reopen`](super::tier::Tier::reopen)
     /// brings them back: for a loan of VRAM, and for memory that goes back to
-    /// the device (`vram.rs`). `false` when a slot was busy after all;
-    /// nothing is taken then.
+    /// the device (`vram.rs`). The members `first` flags give theirs first. `false`
+    /// when a slot was busy after all; nothing is taken then.
     pub(super) fn vacate_on_device(
         &mut self,
         device: usize,
         members: &[usize],
         slots: &[u32],
         floor: &[usize],
+        first: &[bool],
     ) -> Result<bool, StoreError> {
         let lent = slots;
-        let vacated = self.vram.vacate(members, lent, floor, self.step, |l| self.heat.layer(l));
+        let heat = &self.heat;
+        let vacated = self.vram.vacate(members, lent, floor, first, self.step, |l| heat.layer(l));
         // What the slots given held leaves as any evicted expert does.
         for (layer, expert, slot) in vacated.evicted {
             self.evict_vram(layer, expert, slot)?;

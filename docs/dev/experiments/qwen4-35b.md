@@ -924,3 +924,162 @@ launches of 1.1 MB and less, bound by their latency: the shared expert's gate an
 (3.5 us); the shared expert's scalar gate (one F32 row, 4.74 us, 41 a step). Together about 0.9
 ms a step for some 140 MB. A fusion of the shared expert's launches (its gate, up and scalar
 gate in one) is the next lever there; not built here.
+
+## The MTP block's fixed costs (2026-12-07, branch `model/mtp-fixed-costs`)
+
+#192: a loaded MTP block is to cost nothing where it does not draft. UD-Q4_K_XL, the block of the
+model file as it is (the drafter choice of the overhead branch), `quiet.sh exclusive`, the
+9 642-token prompt of `measure.sh` read twice (the first read warms the page cache; the second is
+the one compared), both cards, `--ram 8G --drafters mtp` unless said, the block's following timed
+on the device (`MtpTimes::follow_ms`, which the draft watch now logs).
+
+**Following a prompt in wider launches.** Two prompts, 20 269 rows that only wrote keys (15:08 to
+15:23, loads 1.0 to 5.0 at the starts):
+
+| Rows a launch | Launches | Following, ms | ms a launch | The block's buffers | Second prompt |
+| --- | --- | --- | --- | --- | --- |
+| 8 (main) | 2 538 | 1 042 | 0.41 | 41.4 MiB | 6 007 ms |
+| 16 | 1 271 | 514 | 0.40 | 59.4 MiB | 5 742 ms |
+| 32 | 639 | 250 | 0.39 | 75.2 MiB | 5 593 ms |
+| 64 | 323 | 172 | 0.53 | 106.8 MiB | 5 561 ms |
+| 128 | 165 | 172 | 1.04 | 170.0 MiB | 5 565 ms |
+| 256 | 89 | 102 | 1.14 | 296.4 MiB | 5 512 ms |
+| no block (`--drafters none`) | | | | | 5 448 ms |
+
+A launch costs about 0.4 ms whatever its rows up to 32, and 3 us a row more above that: in
+launches of eight rows the block took 0.5 s of every 9.6k prompt (9 % of it), in launches of 64
+86 ms (1.6 %). The scratch of a step of the block's part grew by about 1 MiB a row: buffers of the
+queries, the attention's partial states and the experts, which rows that only write keys never
+touch. Sized for a link's eight rows (`Options::whole_rows`), the buffers took 59.7 MiB in launches
+of 64 rows (the following 164 ms for both prompts) and 205.1 MiB in launches of 512 (72 ms), so the
+block now takes launches of an eighth of the parts' own step rows: 64 beside steps of 512, 18 MiB
+more than launches of eight rows. Only the last window of a long prompt (with the block's
+attention bounded to the cells it wrote) would save the other 1.6 %, and it would need a lower
+bound of a sequence's cells in the attention and indexer kernels and pages whose block cells the
+prompt cache cannot trust; it was not built.
+
+**The block against none, A B A B** (the branch at 1a8833d5, `measure.sh`: the prompt of 9 637
+tokens, stories of 256 tokens in English and German, three short answers; `--drafters none` A,
+`--drafters mtp` B, each run in its own exclusive hold, loads 1.39 to 1.47 at the starts, 16:11 to
+16:45):
+
+| Setup | Run | Prompt tok/s | Decode EN / DE | Short answers (ms) |
+| --- | --- | --- | --- | --- |
+| RTX 4070, `--ram 15G` | A1 none | 2110 | 54.8 / 59.1 | 182, 370, 731 |
+| | B1 mtp | 2076 | 64.2 / 64.7 | 272, 414, 846 |
+| | A2 none | 2142 | 66.1 / 69.1 | 197, 399, 707 |
+| | B2 mtp | 2061 | 73.1 / 69.9 | 285, 508, 897 |
+| both cards, `--ram 8G` | A1 none | 1579 | 78.4 / 77.6 | 125, 279, 505 |
+| | B1 mtp | 1554 | 91.9 / 85.1 | 126, 224, 409 |
+| | A2 none | 1580 | 78.6 / 78.2 | 124, 272, 504 |
+| | B2 mtp | 1489 | 88.6 / 85.1 | 126, 232, 438 |
+| both cards, `--ram 16G` | A1 none | 1561 | 76.9 / 77.4 | 125, 285, 516 |
+| | B1 mtp | 1534 | 87.1 / 84.8 | 129, 230, 417 |
+| | A2 none | 1563 | 77.6 / 77.2 | 125, 292, 525 |
+| | B2 mtp | 1539 | 86.0 / 83.1 | 133, 252, 453 |
+
+With the block, prompts are 1.5 to 2 % slower on both cards (5.8 % once, a run that read more from
+the drive) and 1.6 to 3.8 % on one card, where before they were 8 to 17 % slower. What is left is the
+following itself: a pass's block loop took 82 ms of the 9.6k prompt (11 ms of it waiting for the
+device between micro-batches), the launches of 64 rows that only write keys. Stories decode 6 to
+17 % faster with the block everywhere. Short answers are as fast or faster on both cards and 15 to
+45 % slower on one card, where its prompt read 594 to 647 MiB from the drive against 437 to 451
+(what of the block's share costs that: "Where the short answers lose on one card" below). So the
+block is slower in every setup in some way, and `Named::mtp_by_default` stays false for the 35B.
+
+**What the block holds outside a loan.** Only a loan (a prompt wider than the own rows) takes the
+block's expert slots; the rest of the time it holds, on the device with the output head, its dense
+weights (38.4 MiB), its K, V and indexer keys (90 to 179 MiB, with the context), its buffers (60 to
+65 MiB) and its expert slots, which the model's layers do not get (the load lines of the runs above;
+the model's slots count its 40 layers only):
+
+| Setup | The block's slots, VRAM / RAM | The model's slots in VRAM, none / block | The model's RAM tier, none / block |
+| --- | --- | --- | --- |
+| RTX 4070, `--ram 15G` | 86 / 181 | 3 640 / 3 440 (-5.5 %) | 7 080 / 7 228 slots |
+| both cards, `--ram 8G` | 160 / 48 | 9 120 / 8 880 (-2.6 %) | 1 600 / 1 920 |
+| both cards, `--ram 16G` | 136 / 60 | 8 720 / 8 400 (-3.7 %) | 2 000 / 2 400 |
+
+So with the block the model has fewer of its experts in VRAM and more in RAM (the RAM tier is
+larger with it, 14.56 against 13.90 GiB on one card). Short answers take no loan, so they could
+pay for the VRAM share as well as for the RAM share; the VRAM share alone does not slow them (below).
+
+**A long prompt on one card** (`--devices 0 --ram 15G --context 140000 --parallel 1`, a request of
+121 324 tokens): without the block 2 194 tok/s (55 s, 4.3 GiB from the drive). With it, main and the
+branch alike end the request with 507 once the prompt grows into the pages whose K and V lie in RAM:
+the tier of experts does not give way (it held 14.04 to 14.15 GiB of an allowance of 13.99), a
+fault of its own (issue text in the hand-back of #192).
+
+**Unsloth's Q8_0 block against the carried one** (both cards, `--ram 8G`, `--drafters mtp` A against
+`--drafters MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` B, 16:50 to 16:58, loads 1.42 to 1.48): prompts 1548
+and 1563 against 1562 and 1564 tok/s; stories 77.2 / 78.8 and 77.7 / 81.4 against 76.6 / 78.2 and
+90.5 / 84.6; short answers 127, 231, 428 and 128, 219, 416 ms against 128, 230, 461 and 128, 222,
+405. The two blocks are alike. A story decodes either at the speed without a block (76 to 81) or 10
+to 17 % above it (85 to 92), in no order of block or run: in this hour the carried block's four
+stories all came out at the first, in the pairs before (16:23 to 16:45) all four at the second.
+
+**Flash-Next with its block, main against the branch** (Swift IQ2_XS, both cards, `--ram 8G
+--context 16384 --parallel 1 --drafters mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, A B A B after one
+load of each, 17:03 to 17:30, loads below 1.5 at the starts; every run reads 8 to 9 GiB from the
+drive, 18 to 26 MiB a token): prompts 594 and 611 tok/s on main against 654 and 666 on the branch
+(+9 to +10 %); stories 33.0 / 32.3 and 32.1 / 36.2 against 30.9 / 34.2 and 30.4 / 32.5, within what
+the drive gives from run to run.
+
+**Where the short answers lose on one card** (`measure2.sh`, the same flags, one pair at 17:50 and
+17:53, loads 1.44 and 1.42): the prompts of the short answers (12 to 19 new tokens) took 163 to 180
+ms without the block and 211 to 265 ms with it; their decodes took the same (17 against 20 ms, 219
+against 245, 526 against 480). The prompts read more from the drive with the block (the 9.6k prompt
+964 against 842 MiB). Not the VRAM the block takes from the model: without the block, a cap of
+`--vram 11.0G` that leaves the model 3 280 slots in VRAM instead of 3 640 (360 fewer, where the
+block takes 200) left the short prompts at 185, 191 and 171 ms and 173, 184 and 161 ms, against 194,
+235 and 180 and 180, 189 and 173 without the cap (`ab-vram.sh`, A B A B, 20:57 to 21:30, loads 1.38
+to 1.49 at the starts). So the RAM side is what is left to look at: the block's embedding rows
+(272.8 MiB page-locked, which the page cache loses), its 181 RAM slots and what its heat moves in
+the RAM tier. A draft vocabulary would cut the rows; the share of the tier follows the block's heat.
+
+**Drafting pauses beside a pass, main against the branch** (review of #192; `conc.sh`, both cards,
+`--ram 8G --drafters mtp`, main at 1eeb6b76 A against the branch at 1a8833d5 B, each run in its own
+exclusive hold, loads 1.43 to 1.46 at the starts, 18:10 to 18:27). Each run reads the 9.6k prompt
+alone, then a story of 256 tokens right after it; then one request streams a story of 1 500 tokens
+(`ignore_eos`) and, 2 s into it, a second request's 9.6k prompt is read beside it as a pass, whose
+loan on the branch holds the block's slots, so that the story drafts nothing until the pass is done.
+
+| Run | Load, unload | Prompt alone | Story after it (drive) | The pass beside the story | The story before / during / after the pass | Its drafts |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 main | 4.3 s, 755 ms | 1 456 tok/s | 87.9 tok/s (264 MiB) | 7 549 ms | 87.2 / 17.1 / 90.9 tok/s | 976, 540 accepted |
+| B1 branch | 4.2 s, 754 ms | 1 527 | 85.4 (311 MiB) | 7 140 ms | 87.8 / 17.5 / 92.4 | 887, 516 |
+| A2 main | 4.2 s, 770 ms | 1 454 | 87.6 (307 MiB) | 7 365 ms | 83.8 / 18.0 / 93.0 | 929, 558 |
+| B2 branch | 4.2 s, 766 ms | 1 560 | 87.9 (326 MiB) | 7 215 ms | 84.1 / 18.1 / 90.0 | 906, 488 |
+
+Beside a pass the story decodes at 17 to 18 tokens a second on main and on the branch alike: the
+pass's pieces take most of the time (the story writes 125 to 133 tokens in its 7 s), and whether the
+story's steps between them draft makes no difference measured. The pass itself is 2 to 5 % faster on
+the branch, the prompt read alone 5 to 7 % (the block's slots are lent before the model's). The
+story right after a long prompt, when the block's slots come back empty and fill from what RAM holds
+of it, decodes as fast as on main (85.4 and 87.9 against 87.9 and 87.6 tok/s) and reads 47 and 19
+MiB more from the drive than the run of main before it. Load and unload take the same time. So the
+drafting pause costs nothing measurable here, and the loan keeps taking the block's slots while
+sequences generate.
+
+The same on the RTX 4070 alone (`--devices 0 --ram 15G --drafters mtp`, 20:06 to 20:57, loads 1.43
+to 1.49 at the starts, other work's builds running beside some of them; a run at 18:42 at load 7.4
+is not counted):
+
+| Run | Load, unload | Prompt alone | Story after it (its drafts) | The pass beside the story | The story before / during / after the pass | Its drafts |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 main | 5.8 s, 806 ms | 1 888 tok/s | 66.9 tok/s (12) | 5 738 ms | 72.9 / 17.8 / 84.9 tok/s | 926, 522 accepted |
+| B1 branch | 5.7 s, 798 ms | 1 807 | 72.8 (171) | 5 618 ms | 70.7 / 18.7 / 81.8 | 933, 471 |
+| A2 main | 5.6 s, 785 ms | 1 910 | 75.3 (170) | 5 715 ms | 71.0 / 18.7 / 83.9 | 956, 525 |
+| B2 branch | 6.0 s, 804 ms | 2 066 | 66.9 (13) | 5 590 ms | 69.2 / 19.1 / 81.5 | 857, 436 |
+
+Beside the pass the story is as fast on the branch (17.8 and 18.7 against 18.7 and 19.1 tok/s) and
+the pass 2 % faster. The story right after the first prompt drafted in one run of each and hardly at
+all in the other (the per-step choice; 66.9 tok/s without drafts, 72.8 to 75.3 with them), so it
+says nothing of the branch. Outside the pass, though, the long story decoded 2 to 4 % slower on the
+branch in both pairs (70.7 and 69.2 against 72.9 and 71.0 before it, 81.8 and 81.5 against 84.9 and
+83.9 after it), and fewer of its drafts were accepted (50 and 51 % against 56 and 55 %): on one card
+the block's slots come back from each loan empty and fill again from the 181 slots RAM holds of it
+and from the drive, and until they do its links leave out the experts they miss. On both cards, with
+160 slots in VRAM and 48 in RAM, no such difference showed (55 and 60 % accepted on main, 58 and 54
+% on the branch). That cost follows every loan, not the pause, so lending the block's slots only
+while no sequence generates would not remove it; filling the block's slots first when a loan comes
+back might (issue text in the hand-back of #192).
