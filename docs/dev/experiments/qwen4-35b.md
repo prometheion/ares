@@ -664,3 +664,26 @@ first pages were near (65.8 ns a cell, 87 us an upload).
 `--context 65536`): the RAM line says "at most 14.00 GiB for the engine (the memory limit of the
 control group the server runs in ...)", with 13.81 GiB available in the group; a request answered,
 and the stop left 79.0 MiB of the process in RAM (13.14 GiB before).
+
+## The indexer's selection as a list (2026-12-07, branch `model/past-262k`, #236)
+
+`ares_q4_select` keeps a row's picks as a list of `top_k / block + 2` block numbers instead of a
+bitmap of every block (the bitmap ended at 262 144 cells and caused #236). A first comparison of
+the kernel alone, under the shared GPU lock at a load of 8 to 20, **not** a timing run by the
+rules (`quiet.sh exclusive`, load below 1.5): the scratch test
+`/var/tmp/ares-ctx262/work/timing_test.rs` (256 rows of one launch, RTX 4070, A B A B, main's
+kernel at c2b5447b against the branch's):
+
+| Cells of a row | Main | Branch |
+| --- | --- | --- |
+| 8192 | 0.037 to 0.042 ms | 0.040 to 0.043 ms |
+| 65 536 | 0.136 to 0.15 ms | 0.133 ms |
+| 262 140 | 1.21 ms | 1.30 ms |
+
+Main's kernel cannot run a row past 262 144 cells at all. At 262 140 cells the branch was 8 %
+slower; the kernel uses 40 registers and 2 KiB of shared memory, so 6 blocks fit on an SM
+instead of main's 5, and the scores of more rows compete for the 36 MB of L2. With the shared
+memory padded to 20 000 bytes (about 4 blocks per SM) the same launch took 0.586 ms. The select
+is about 5 % of a prompt row at 262k. Whether the slowdown at 8192 and at 262 140 cells is real
+is open until the exclusive A/B on both cards (`testing-owed.md` of the branch); the bound of
+the rows in flight by the L2 is a follow-up issue.
