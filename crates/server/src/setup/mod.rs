@@ -240,7 +240,9 @@ impl Steps for DeviceSteps {
             }
         }
         ended.map_err(|failure| match failure {
-            LoadFailure::NoRoom(why) | LoadFailure::Failed(why) | LoadFailure::DevicesLost(why) => why,
+            LoadFailure::NoRoom(why) | LoadFailure::Failed(why) | LoadFailure::DevicesLost(why) => {
+                why
+            }
         })
     }
 

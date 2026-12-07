@@ -478,6 +478,19 @@ pub(super) fn indexer_shape(c: &Config) -> IndexerShape {
     }
 }
 
+/// Refuses sequences of `cells` cells in blocks of `block` that the indexer's selection cannot
+/// take: past [`SELECT_MAX_BLOCKS`] blocks its kernels' digit counts and lists would overflow
+/// (#236 was the same kind of bound, met at 262 144 cells and checked nowhere).
+fn selection_takes(cells: u32, block: u32) -> Result<(), ModelError> {
+    if cells.div_ceil(block) > SELECT_MAX_BLOCKS {
+        return Err(invalid(format!(
+            "sequences of {cells} cells: the indexer's selection takes at most {} cells",
+            u64::from(SELECT_MAX_BLOCKS) * u64::from(block)
+        )));
+    }
+    Ok(())
+}
+
 pub(in super::super) fn ngram_shape(c: &Config) -> Option<NgramShape> {
     c.ngram.as_ref().map(|g| NgramShape {
         n_stream: c.n_stream as u32,
@@ -560,13 +573,7 @@ impl Frame {
         let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
         let geo = geometry(c, opts.kv);
         let ix = indexer_shape(c);
-        if opts.cells.div_ceil(ix.block) > SELECT_MAX_BLOCKS {
-            return Err(invalid(format!(
-                "sequences of {} cells: the indexer's selection takes at most {} cells",
-                opts.cells,
-                u64::from(SELECT_MAX_BLOCKS) * u64::from(ix.block)
-            )));
-        }
+        selection_takes(opts.cells, ix.block)?;
         let ng = ngram_shape(c);
         let plan_config = plan_config(multiprocessors);
         let (pages, near) = (u64::from(opts.pages()), u64::from(opts.near_pages()));
@@ -931,6 +938,21 @@ fn list_state_slots(config: PlanConfig, kv_heads: u32, rows: u64, alone: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The load refuses a context per sequence past the selection's [`SELECT_MAX_BLOCKS`]
+    /// blocks, and takes one up to it: the 35B's own 1 048 576 cells in blocks of 4 fit.
+    #[test]
+    fn a_sequence_past_the_selections_blocks_is_refused() {
+        for block in [1, 2, 4] {
+            let most = SELECT_MAX_BLOCKS * block;
+            assert!(selection_takes(most, block).is_ok(), "{block}");
+            assert!(selection_takes(most - 1, block).is_ok(), "{block}");
+            let error = selection_takes(most + 1, block).unwrap_err().to_string();
+            assert!(error.contains("the indexer's selection takes at most"), "{error}");
+        }
+        assert!(selection_takes(1 << 20, 4).is_ok());
+        assert!(selection_takes(u32::MAX, 4).is_err());
+    }
 
     /// Every step of device-made lists stays in [`list_state_slots`]: `prompt` rows of
     /// prompts with the step's pieces and `alone` rows with their own, each with a piece
