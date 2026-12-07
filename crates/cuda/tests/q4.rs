@@ -506,16 +506,20 @@ fn half_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// A sequence as the test's oracle keeps it: the raw key of every cell.
+/// A sequence as the test's oracle keeps it: the raw key of every cell from `start` on.
 struct HostSeq {
     slot: u32,
     table: u32,
+    /// The position of the first cell of `raw`, a multiple of the block: the cells before it
+    /// are in the pool already and not looked at.
+    start: usize,
     raw: Vec<Vec<f32>>,
 }
 
-/// Runs steps of several sequences through the window and the commit and compares the pooled
-/// keys in the pool and the carried state with the oracle after every step.
-fn indexer_protocol(gpu: &Gpu, format: KeyFormat) -> (f64, f64, f64) {
+/// Runs steps of three sequences, which begin at the positions `starts`, through the window
+/// and the commit and compares the pooled keys in the pool and the carried state with the
+/// oracle after every step.
+fn indexer_protocol(gpu: &Gpu, format: KeyFormat, starts: [usize; 3]) -> (f64, f64, f64) {
     let shape = indexer_shape(2048);
     let (id, ih, block) = (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
     let half = ROPE.dim as usize / 2;
@@ -524,22 +528,34 @@ fn indexer_protocol(gpu: &Gpu, format: KeyFormat) -> (f64, f64, f64) {
     let k_norm = rng.floats(id, 1.5);
     let (q_norm_b, k_norm_b) = (gpu.floats(&q_norm), gpu.floats(&k_norm));
 
-    // Three sequences with tables of 8 entries each; the key slots are scattered in the pool.
-    let entries = 8u32;
+    // Three sequences with tables of the same length, which reach 8 entries past the furthest
+    // start; the key slots of the entries from a sequence's start on are scattered in the
+    // pool, and the entries before it all name slot 0, which nothing may write.
+    let entries = (starts.iter().max().unwrap() / 128) as u32 + 8;
     let n_seq = 3usize;
-    let mut slots: Vec<u32> = (0..entries * n_seq as u32).collect();
-    for i in (1..slots.len()).rev() {
-        slots.swap(i, rng.below(i as u64 + 1) as usize);
+    let mut real: Vec<u32> =
+        (1..=starts.iter().map(|&s| entries - (s / 128) as u32).sum()).collect();
+    for i in (1..real.len()).rev() {
+        real.swap(i, rng.below(i as u64 + 1) as usize);
     }
+    let mut real = real.into_iter();
+    let slots: Vec<u32> = (0..entries * n_seq as u32)
+        .map(|at| {
+            let (seq, entry) = ((at / entries) as usize, at % entries);
+            if entry < (starts[seq] / 128) as u32 { 0 } else { real.next().unwrap() }
+        })
+        .collect();
     let key_table = gpu.words(&slots);
     let slot_bytes = shape.key_slot_bytes(format);
-    let pool = gpu.empty(slot_bytes * u64::from(entries) * n_seq as u64);
+    let n_slots = 1 + slots.iter().filter(|&&slot| slot != 0).count() as u64;
+    let pool = gpu.empty(slot_bytes * n_slots);
     let carry_stride = shape.carry_len() + 6; // some slack between the slots
     let carry = gpu.empty(carry_stride * 4 * n_seq as u64);
     let mut seqs: Vec<HostSeq> = (0..n_seq)
         .map(|i| HostSeq {
             slot: (n_seq - 1 - i) as u32,
             table: i as u32 * entries,
+            start: starts[i],
             raw: Vec::new(),
         })
         .collect();
@@ -564,7 +580,7 @@ fn indexer_protocol(gpu: &Gpu, format: KeyFormat) -> (f64, f64, f64) {
             if rows == 0 {
                 continue;
             }
-            let c0 = seq.raw.len();
+            let c0 = seq.start + seq.raw.len();
             segments.push(Segment {
                 row0: attn_rows.len() as u32,
                 n_rows: rows as u32,
@@ -679,9 +695,10 @@ fn indexer_protocol(gpu: &Gpu, format: KeyFormat) -> (f64, f64, f64) {
             for j in 0..cells / block {
                 let members: Vec<&[f32]> =
                     (0..block).map(|m| seq.raw[j * block + m].as_slice()).collect();
-                let want = pool_key(&members, &k_norm, j * block);
-                let slot = slots[seq.table as usize + j / 32] as usize;
-                let at = slot * slot_bytes as usize + (j % 32) * id * format.bytes() as usize;
+                let want = pool_key(&members, &k_norm, seq.start + j * block);
+                let jj = seq.start / block + j;
+                let slot = slots[seq.table as usize + jj / 32] as usize;
+                let at = slot * slot_bytes as usize + (jj % 32) * id * format.bytes() as usize;
                 let got = match format {
                     KeyFormat::F32 => pool_bytes[at..at + id * 4]
                         .as_chunks::<4>()
@@ -700,12 +717,16 @@ fn indexer_protocol(gpu: &Gpu, format: KeyFormat) -> (f64, f64, f64) {
                 assert_eq!(got, seq.raw[cell].as_slice(), "carried raw key of cell {cell}");
             }
             if cells > first {
-                let pairs: Vec<f64> = rope_pairs(first).iter().flat_map(|&(c, s)| [c, s]).collect();
+                let pairs: Vec<f64> =
+                    rope_pairs(seq.start + first).iter().flat_map(|&(c, s)| [c, s]).collect();
                 let got = &carried[base + (block - 1) * id..][..2 * half];
                 worst_carry = worst_carry.max(rel_max(got, &pairs));
             }
         }
     }
+    // The entries before the starts were not written.
+    let trap = gpu.read_bytes(&pool, 0, slot_bytes as usize);
+    assert!(trap.iter().all(|&b| b == 0xFF), "a key went to an entry before a sequence's start");
     (worst_u, worst_pool, worst_carry)
 }
 
@@ -715,8 +736,13 @@ fn the_indexer_window_and_commit_follow_the_sequences() {
     for device in gpus {
         let gpu = Gpu::new(device);
         eprintln!("  {}", gpu.name());
-        for format in [KeyFormat::F32, KeyFormat::F16] {
-            let (u, pool, carry) = indexer_protocol(&gpu, format);
+        // From the start, and from just before pages 8192, 2048 and 4096 of 128 cells (the
+        // window and the commit at positions past 2^20 and table entries past 8192, #236).
+        let far = [8192 * 128 - 4, 2048 * 128 - 8, 4096 * 128 - 64];
+        let runs = [KeyFormat::F32, KeyFormat::F16].map(|f| [(f, [0; 3]), (f, far)]);
+        for (format, starts) in runs.into_iter().flatten() {
+            let (u, pool, carry) = indexer_protocol(&gpu, format, starts);
+            eprintln!("  starts {starts:?}");
             report(&format!("indexer queries rel_max ({format:?} pool)"), u);
             report(&format!("pooled keys rel_max ({format:?} pool)"), pool);
             report("carried rotation rel_max", carry);
@@ -842,8 +868,10 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
             (2048, 9000, KeyFormat::F32),
             (2048, 9000, KeyFormat::F16),
             (2048, 40_000, KeyFormat::F32),
-            // The most blocks the selection takes: 65 536.
             (2048, 262_144, KeyFormat::F16),
+            // Past 2048 and 4096 pages of 128 cells: until 2026-12-07 the selection took 65 536
+            // blocks at most, and a row past them wrote outside its shared memory (#236).
+            (2048, 600_000, KeyFormat::F16),
         ] {
             let shape = indexer_shape(top_k);
             let (id, ih, block) =
@@ -882,6 +910,10 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                 vec![0, limit - 1, limit, limit + 1, limit + 2, limit + 3];
             positions.extend([cells - 4, cells - 3, cells - 2, cells - 1]);
             positions.extend((0..6).map(|_| limit + rng.below((cells - limit) as u64) as usize));
+            for page in [2048usize, 4096] {
+                let cell = page * 128;
+                positions.extend([cell - 1, cell, cell + 3].into_iter().filter(|&p| p < cells));
+            }
             let attn_rows: Vec<AttnRow> = positions
                 .iter()
                 .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
@@ -983,6 +1015,89 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                 );
             }
         }
+    }
+}
+
+/// Rows past 2048 and 4096 pages of 128 cells and at the 35B's own context of 1 048 576 cells,
+/// on scores with ties and on tables of both kinds: the selection is the reference's. Until
+/// 2026-12-07 the selection kept a bitmap of 65 536 blocks (262 144 cells), and the rows past it
+/// wrote outside the kernel's shared memory: `CUDA_ERROR_ILLEGAL_ADDRESS` on the 35B (#236).
+#[test]
+fn the_selection_reaches_past_2048_and_4096_pages() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x2621_4400_0000_0236);
+        let shape = indexer_shape(2048);
+        let block = shape.block as usize;
+        let cells = 1 << 20;
+        let n_blocks = cells / block;
+        let entries = cells / 128;
+        // Exact entries at the start, around page 2048 and at the end; the rest converted.
+        let kinds: Vec<bool> =
+            (0..entries).map(|e| !(e == 0 || e == 2048 || e + 2 >= entries)).collect();
+        let table: Vec<u32> = kinds
+            .iter()
+            .enumerate()
+            .map(|(e, &c)| e as u32 | if c { 1 << 31 } else { 0 })
+            .collect();
+        let table_b = gpu.words(&table);
+        let mut positions = Vec::new();
+        for page in [2048usize, 4096, 8192] {
+            let cell = page * 128;
+            positions.extend([cell - 5, cell - 1, cell, cell + 1, cell + 2, cell + 3, cell + 130]);
+        }
+        positions.retain(|&p| p < cells);
+        positions.push(cells - 1);
+        let attn_rows: Vec<AttnRow> = positions
+            .iter()
+            .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
+            .collect();
+        let n = attn_rows.len();
+        // Spread scores in most rows, a few levels with many ties in the others, so that the
+        // lowest blocks of a tie and the block that gives part of its cells lie anywhere.
+        let mut scores = vec![0.0f32; n * n_blocks];
+        for (row, chunk) in scores.chunks_exact_mut(n_blocks).enumerate() {
+            let levels = [0u64, 3, 1000][row % 3];
+            for s in chunk.iter_mut() {
+                *s = if levels == 0 { rng.unit().abs() } else { rng.below(levels) as f32 * 0.5 };
+            }
+        }
+        let scores_b = gpu.floats(&scores);
+        let cap = shape.max_ranges(0);
+        for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+            for tables in [None, Some(&table_b)] {
+                let selected = run_select(
+                    &gpu,
+                    shape,
+                    rule,
+                    &attn_rows,
+                    &scores_b,
+                    n_blocks as u32,
+                    tables,
+                    cap,
+                );
+                for (row, &p) in positions.iter().enumerate() {
+                    let want = select_cells(
+                        rule,
+                        &shape,
+                        p + 1,
+                        &scores[row * n_blocks..][..(p + 1) / block],
+                    );
+                    let [conv, exact] = &selected.cells[row];
+                    let mut all: Vec<u32> = conv.iter().chain(exact).copied().collect();
+                    all.sort_unstable();
+                    assert_eq!(all, want, "row at cell {p}, {rule:?}, tables {}", tables.is_some());
+                    if tables.is_some() {
+                        assert!(conv.iter().all(|&c| kinds[c as usize / 128]));
+                        assert!(exact.iter().all(|&c| !kinds[c as usize / 128]));
+                    } else {
+                        assert!(exact.is_empty());
+                    }
+                }
+            }
+        }
+        eprintln!("  {}: {} rows up to {cells} cells hold", gpu.name(), positions.len());
     }
 }
 
@@ -1139,7 +1254,49 @@ fn selected_lists_reach_the_attention_kernels() {
     for device in gpus {
         let gpu = Gpu::new(device);
         let attention = AttentionKernels::load(device).unwrap();
-        let mut rng = Rng(0xa77e_17d0_0000_0b0b);
+        eprintln!("  {}", gpu.name());
+        // A short sequence, every entry its own.
+        let positions = [1499, 1498, 1497, 1496, 700, 68, 40];
+        lists_reach_the_attention(&gpu, &attention, 1500, &positions, &|_| true);
+        // Past 8192 pages of 128 cells (#236): positions past 2^20 and table entries past 2048,
+        // 4096 and 8192. Entries near those pages and at both ends are their own; every other
+        // entry names one shared converted entry with keys too small to be selected, so that
+        // the pools stay small and the budget goes to the entries past the pages.
+        let cells = 8192 * 128 + 300usize;
+        let own = |e: usize| {
+            [0, 2047, 2048, 4095, 4096, 8191, 8192].contains(&e) || e + 2 >= cells.div_ceil(128)
+        };
+        let positions = [
+            cells - 1,
+            cells - 2,
+            8192 * 128 + 7,
+            4096 * 128 + 5,
+            4096 * 128 - 1,
+            2048 * 128 + 3,
+            40,
+        ];
+        let selected = lists_reach_the_attention(&gpu, &attention, cells, &positions, &own);
+        for page in [2048u32, 4096, 8192] {
+            let past = |c: &u32| (page * 128..(page + 1) * 128).contains(c);
+            assert!(selected.iter().flatten().any(past), "nothing selected in page {page}");
+        }
+    }
+}
+
+/// Builds a sequence of `cells` cells, scores and selects the rows at `positions` and hands
+/// their lists to the attention kernels, then compares the plan's pieces with the selection
+/// rule and the output with an f64 attention over the selected cells. The entries for which
+/// `own` is false all name one shared converted entry, which holds the K, V and pooled keys
+/// of entry 1 (scaled down, so that they lose to the others). Returns every row's cells.
+fn lists_reach_the_attention(
+    gpu: &Gpu,
+    attention: &AttentionKernels,
+    cells: usize,
+    positions: &[usize],
+    own: &dyn Fn(usize) -> bool,
+) -> Vec<Vec<u32>> {
+    {
+        let mut rng = Rng(0xa77e_17d0_0000_0b0b ^ cells as u64);
         // A small budget, so that every selected cell weighs enough to be seen in the output.
         let shape = indexer_shape(64);
         let (id, ih, block) = (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
@@ -1153,29 +1310,49 @@ fn selected_lists_reach_the_attention_kernels() {
             first_kv_head: 0,
             q_per_kv: g as u32,
         };
-        let cells = 1500usize;
         let entries = cells.div_ceil(128);
         // The first entry and the two newest are exact, the others converted.
         let kinds: Vec<bool> = (0..entries).map(|e| !(e == 0 || e + 2 >= entries)).collect();
+        // The entry whose K, V and keys a shared entry holds.
+        let shared = (0..entries).find(|&e| !own(e));
+        assert!(shared.is_none_or(|e| (e..entries).all(|e| own(e) || kinds[e])));
         let (mut n_conv, mut n_exact) = (0u32, 0u32);
-        let table: Vec<u32> = kinds
-            .iter()
-            .map(|&converted| {
+        let mut shared_word = None;
+        let table: Vec<u32> = (0..entries)
+            .map(|e| {
+                if !own(e)
+                    && let Some(word) = shared_word
+                {
+                    return word;
+                }
+                let converted = kinds[e];
                 let counter = if converted { &mut n_conv } else { &mut n_exact };
                 *counter += 1;
-                (*counter - 1) | if converted { 1 << 31 } else { 0 }
+                let word = (*counter - 1) | if converted { 1 << 31 } else { 0 };
+                if !own(e) {
+                    shared_word = Some(word);
+                }
+                word
             })
             .collect();
+        // The cell whose K and V cell `c` reads, and the cells appended: those of the own
+        // entries and of the one shared entry.
+        let source = |c: usize| match shared {
+            Some(e) if !own(c / 128) => e * 128 + c % 128,
+            _ => c,
+        };
+        let stored: Vec<u32> =
+            (0..cells as u32).filter(|&c| source(c as usize) == c as usize).collect();
+        let at = |c: usize| stored.binary_search(&(source(c) as u32)).unwrap();
         let table_b = gpu.words(&table);
         let exact_pool = gpu.empty(geo.exact_entry_bytes() * u64::from(n_exact));
         let conv_pool = gpu.empty(geo.converted_entry_bytes() * u64::from(n_conv));
 
         // The sequence's K and V, appended by the attention module's own kernel.
-        let k = rng.floats(cells * kv_heads * hd, 1.0);
-        let v = rng.floats(cells * kv_heads * hd, 1.0);
-        let all_rows: Vec<AttnRow> = (0..cells as u32)
-            .map(|pos| AttnRow { table: 0, pos, slot_base: 0, n_slots: 0 })
-            .collect();
+        let k = rng.floats(stored.len() * kv_heads * hd, 1.0);
+        let v = rng.floats(stored.len() * kv_heads * hd, 1.0);
+        let all_rows: Vec<AttnRow> =
+            stored.iter().map(|&pos| AttnRow { table: 0, pos, slot_base: 0, n_slots: 0 }).collect();
         let (k_b, v_b) = (gpu.floats(&k), gpu.floats(&v));
         let all_rows_b = gpu.bytes(&AttnRow::to_bytes(&all_rows));
         let status = gpu.words(&[0]);
@@ -1185,7 +1362,7 @@ fn selected_lists_reach_the_attention_kernels() {
                     &gpu.stream,
                     &geo,
                     all_rows_b.ptr(),
-                    cells as u32,
+                    stored.len() as u32,
                     k_b.ptr(),
                     v_b.ptr(),
                     table_b.ptr(),
@@ -1201,15 +1378,32 @@ fn selected_lists_reach_the_attention_kernels() {
         let k16 = half_to_f32(&f32_to_half_bytes(&k));
         let v16 = half_to_f32(&f32_to_half_bytes(&v));
 
-        // Pooled keys of every block, in a pool of their own.
+        // Pooled keys of every block, in a pool of their own, in slots of reverse order; a
+        // shared entry's keys are in slot 0.
         let n_blocks = cells / block;
-        let keys = rng.floats(n_blocks * id, 1.0);
-        let key_slots: Vec<u32> = (0..entries as u32).rev().collect();
+        let own_entries = (0..entries).filter(|&e| own(e)).count();
+        let n_key_slots = own_entries + usize::from(shared.is_some());
+        let mut next = n_key_slots;
+        let key_slots: Vec<u32> = (0..entries)
+            .map(|e| {
+                if own(e) {
+                    next -= 1;
+                    next as u32
+                } else {
+                    0
+                }
+            })
+            .collect();
         let slot_bytes = shape.key_slot_bytes(KeyFormat::F32) as usize;
-        let mut pool = vec![0u8; entries * slot_bytes];
-        for (j, key) in keys.chunks_exact(id).enumerate() {
-            let at = key_slots[j / 32] as usize * slot_bytes + (j % 32) * id * 4;
-            for (i, value) in key.iter().enumerate() {
+        let mut pool = vec![0u8; n_key_slots * slot_bytes];
+        for (e, &slot) in key_slots.iter().enumerate() {
+            if !own(e) && Some(e) != shared {
+                continue;
+            }
+            let scale = if own(e) { 1.0 } else { 0.01 };
+            let keys = rng.floats(32 * id, scale);
+            let at = slot as usize * slot_bytes;
+            for (i, value) in keys.iter().enumerate() {
                 pool[at + i * 4..at + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
@@ -1217,7 +1411,6 @@ fn selected_lists_reach_the_attention_kernels() {
 
         // The rows of the step: the newest cells, some in the middle, one within the dense
         // limit (all of its cells are in the first, exact entry).
-        let positions = [cells - 1, cells - 2, cells - 3, cells - 4, 700, 68, 40];
         let n = positions.len();
         let (pc, pe) = (3u32, 2u32);
         let pieces = pc + pe;
@@ -1398,7 +1591,7 @@ fn selected_lists_reach_the_attention_kernels() {
                 let logits: Vec<f64> = cells
                     .iter()
                     .map(|&c| {
-                        let key = &k16[(c as usize * kv_heads + b) * hd..][..hd];
+                        let key = &k16[(at(c as usize) * kv_heads + b) * hd..][..hd];
                         qh.iter().zip(key).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>()
                             / (hd as f64).sqrt()
                     })
@@ -1408,7 +1601,7 @@ fn selected_lists_reach_the_attention_kernels() {
                 let total: f64 = weights.iter().sum();
                 let mut want = vec![0.0f64; hd];
                 for (&c, w) in cells.iter().zip(&weights) {
-                    let value = &v16[(c as usize * kv_heads + b) * hd..][..hd];
+                    let value = &v16[(at(c as usize) * kv_heads + b) * hd..][..hd];
                     for (o, &x) in want.iter_mut().zip(value) {
                         *o += w / total * f64::from(x);
                     }
@@ -1416,13 +1609,16 @@ fn selected_lists_reach_the_attention_kernels() {
                 worst = worst.max(rel_max(&got[(row * kv_heads * g + head) * hd..][..hd], &want));
             }
         }
-        eprintln!("  {}", gpu.name());
         report(
-            &format!("attention over device-made lists rel_max ({empty_pieces} empty pieces)"),
+            &format!(
+                "attention over device-made lists of {cells} cells rel_max ({empty_pieces} \
+                 empty pieces)"
+            ),
             worst,
         );
         assert!(empty_pieces > 0, "the test should cover pieces without cells");
         assert!(worst < 6e-3, "{worst}");
+        selected
     }
 }
 
