@@ -356,13 +356,28 @@ A blank line stands between the block and the text before and after it. It works
 | Messages | a block `{"type": "document", "source": {...}, "title": "notes.txt"}` in a user turn, where `source` is `{"type": "text", "media_type": "text/plain", "data": "the text"}`, `{"type": "base64", "media_type": "text/plain", "data": "..."}` or `{"type": "content", "content": [text blocks]}`; a `context` is put before the text; `citations` may say `{"enabled": false}` |
 | Responses | a part `{"type": "input_file", "filename": "notes.txt", "file_data": "data:text/plain;base64,..."}` in a message of the user |
 
-What is read is text: a media type of `text/...`, or of a format that is text (JSON, XML, YAML, TOML,
-JavaScript, SQL and their `+json`, `+xml` and `+yaml` forms), or `application/octet-stream` or none when
-the bytes are UTF-8 without a zero byte. A byte order mark is dropped. Refused with a 400 that names the
-part: a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the
-text of the document; text that carries a `.pdf` name is read as text), a document of another type, bytes that are not UTF-8, a character set other than UTF-8, a
-document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id (`file_id`),
-and a data URL that is not base64. The size is the body's (64 MiB) and the context's.
+What is read is text:
+
+- **Text.** A media type of `text/...`, or of one of these formats that are text: `application/` with
+  `json`, `xml`, `yaml`, `x-yaml`, `toml`, `javascript`, `x-javascript`, `typescript`, `x-typescript`,
+  `x-sh`, `x-shellscript`, `sql`, `x-ndjson`, `ndjson`, `csv`, `x-csv`, `x-latex`, `x-tex`, or a subtype
+  that ends in `+json`, `+xml` or `+yaml` (`application/ld+json`, `application/atom+xml`). Also
+  `application/octet-stream`, or no media type at all, when the bytes are UTF-8 without a zero byte. A
+  byte order mark is dropped.
+
+Refused with a 400 that names the part:
+
+- a **PDF** (by its media type or its first bytes, not by its name: it is not read yet, so send the text
+  of the document; text that carries a `.pdf` name is read as text);
+- a document of another type: `image/svg+xml` is refused too (an image type is not `application/`, even
+  though SVG is XML text; send it as `text/plain` or `application/xml` to have the markup read), and so
+  are `application/zip` and the like;
+- bytes that are not UTF-8 or have a zero byte, in a part whose type says text or says nothing;
+- a character set other than UTF-8;
+- a document at a URL (`file_url`, a `source` of the type `url`, `http(s)://`), a file kept by id
+  (`file_id`), and a data URL that is not base64.
+
+The size is the body's (64 MiB) and the context's.
 
 ## Decisions
 
@@ -501,6 +516,13 @@ page calls, and what Ares answers, is in
   `cors_proxy_enabled` is false: the browser reaches MCP servers itself.
 - **`typ_p`** is read as `typical_p`. llama.cpp's server reads only `typical_p`, so the page's setting
   never did anything there; here it works, and `1` (the page's default, when it sends it) is off.
+- **The fill after a turn without thinking.** The page's prompt-only request (`n_predict: 0`, above) carries
+  no `chat_template_kwargs`, also when the turn before it was sent with thinking off. The template then
+  writes its system text with its defaults, and the prompt is not the one of the turn: on Flash-Next the
+  fill found 0 of 1548 tokens in the prompt cache and spent 5 s. The next turn is not harmed, since its
+  own request matches what the turn left in the cache. This is the page's request, so Ares does not guess
+  the setting it left out; there is nothing to set on the server, and a client that wants the fill to
+  hit sends the same `chat_template_kwargs` in it as in the turn.
 - **Not served, and the page does not offer them:** downloads of models from Hugging Face (`POST` and
   `DELETE /models` answer 501), tools the server runs itself (`/tools` is empty), the proxy for MCP
   servers (`/cors-proxy`), and audio input (the microphone).
