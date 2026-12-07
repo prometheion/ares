@@ -120,7 +120,7 @@ Other open issues:
 
 ## Tests and measurements
 
-- #191 the next test pass: checks owed on hardware.
+- #191 checks owed on hardware; they run between the steps above, not as a step of their own.
 - #10 Ares against other engines and SSD streaming.
 - #11 Flash-Next measurements.
 - #139 and #153, test bounds.
