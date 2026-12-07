@@ -84,6 +84,11 @@ pub enum LoadFailure {
     NoRoom(String),
     /// Anything that unloading other models does not change.
     Failed(String),
+    /// The load failed, and the failure took the devices from the process
+    /// (`ares_cuda::devices_lost`, #236): no load can succeed in it again,
+    /// so the server restarts in place, as for an engine whose failure did
+    /// ([`Engine::devices_lost`]).
+    DevicesLost(String),
 }
 
 /// Loads models. The server's loader puts them on the devices
@@ -510,22 +515,35 @@ impl Shared {
         } else {
             format!("the engine of the model '{}' is stuck: {why}", entry.preset.id)
         };
+        // Nothing of it is dropped: a drop would ask the driver to free it.
+        if let Some(loaded) = entry.loaded.take() {
+            std::mem::forget(loaded);
+        }
+        self.restart_for(state, index, reason);
+    }
+
+    /// Entry `index` is unloaded with `reason` as its failure, and the server
+    /// restarts in place for it: from now on every request is told so.
+    fn restart_for(&self, mut state: MutexGuard<'_, State>, index: usize, reason: String) {
+        let entry = &mut state.entries[index];
         tracing::error!(
             model = entry.preset.id.as_str(),
             "{reason}; the server restarts in place, and the requests in flight and in line are \
              answered with 503"
         );
-        // Nothing of it is dropped: a drop would ask the driver to free it.
-        if let Some(loaded) = entry.loaded.take() {
-            std::mem::forget(loaded);
-        }
         entry.phase = Phase::Unloaded;
         entry.failure = Some(reason.clone());
         self.say(entry, Some(reason.clone()));
-        state.restarting = Some(reason.clone());
+        state.restarting.get_or_insert_with(|| reason.clone());
         drop(state);
-        // Kept for whoever asks later, too.
-        self.restart.send_replace(Some(reason));
+        // Kept for whoever asks later, too; the first reason stays.
+        self.restart.send_if_modified(|known| {
+            let first = known.is_none();
+            if first {
+                *known = Some(reason);
+            }
+            first
+        });
         self.changed();
     }
 
@@ -628,7 +646,11 @@ impl Shared {
                     entry.fetched = true;
                     entry.failure = None;
                 }
-                Err(LoadFailure::Failed(why) | LoadFailure::NoRoom(why)) => {
+                Err(
+                    LoadFailure::Failed(why)
+                    | LoadFailure::NoRoom(why)
+                    | LoadFailure::DevicesLost(why),
+                ) => {
                     (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
                     entry.failure = Some(why);
                     entry.attempts += 1;
@@ -668,6 +690,19 @@ impl Shared {
             }
         };
         let mut state = self.lock();
+        if let Err(LoadFailure::DevicesLost(why)) = result {
+            // No other model and no next attempt can load in this process.
+            let entry = &mut state.entries[index];
+            (entry.wanted, entry.asked, entry.blocked) = (None, false, None);
+            entry.attempts += 1;
+            let reason = format!(
+                "the load of the model '{}' failed, and the driver refuses every device to the \
+                 process since: {why}",
+                entry.preset.id
+            );
+            self.restart_for(state, index, reason);
+            return;
+        }
         let now = self.clock.now();
         let failed = match result {
             Ok(loaded) => {
@@ -687,7 +722,7 @@ impl Shared {
                 self.say(entry, None);
                 None
             }
-            Err(LoadFailure::Failed(why)) => Some(why),
+            Err(LoadFailure::Failed(why) | LoadFailure::DevicesLost(why)) => Some(why),
             Err(LoadFailure::NoRoom(why)) => {
                 state.entries[index].phase = Phase::Unloaded;
                 let others = |busy: bool| {
@@ -1160,13 +1195,16 @@ impl Models {
     }
 
     /// Why the server restarts in place, once a model's engine was found
-    /// stuck in a step; `None` before.
+    /// stuck in a step, or a failure of an engine or a load took the devices
+    /// from the process; `None` before.
     pub fn restarting(&self) -> Option<String> {
         self.shared.lock().restarting.clone()
     }
 
     /// Completes, with the reason, when the server is to restart in place: a
-    /// model's engine is stuck in a step ([`Engine::stuck`]).
+    /// model's engine is stuck in a step ([`Engine::stuck`]), or a failure of
+    /// an engine ([`Engine::devices_lost`]) or a load
+    /// ([`LoadFailure::DevicesLost`]) took the devices from the process.
     pub async fn restart_asked(&self) -> String {
         let mut asked = self.shared.restart.subscribe();
         let reason = asked.wait_for(Option::is_some).await.ok().and_then(|reason| reason.clone());

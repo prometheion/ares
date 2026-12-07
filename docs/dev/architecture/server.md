@@ -429,7 +429,11 @@ process, also once every handle of the failed one is gone (measured with driver 
 `cuCtxCreate` on the other card all fail with the same error). Until 2026-12-07 the server took
 the model down and stayed up, and every later load failed in `cuDevicePrimaryCtxRetain` until the
 process was restarted by hand; a device open says so now (`Error::DevicesLost`) and the router
-restarts in place. `crates/cuda/tests/fault.rs` causes such an error on purpose.
+restarts in place. A load that fails while `ares_cuda::devices_lost` is set (a kernel of the
+load, the near-page measurement or the experts' upload, ended in such an error) restarts it too:
+the loader says `LoadFailure::DevicesLost`, and the router restarts instead of recording a
+failure that the next request would only meet again. `crates/cuda/tests/fault.rs` causes such an
+error on purpose.
 
 **What the server logs and measures** (`crates/server/src/bridge.rs`,
 `generate.rs`, `routes::tell_refusals`; the owner, 2026-11-26: as informative
