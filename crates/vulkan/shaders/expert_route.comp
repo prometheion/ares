@@ -1,0 +1,391 @@
+#version 450
+// The router of a mixture-of-experts layer after its logits: from the logits of the E experts
+// of each row to the K experts it uses, their weights, and the route record with the distinct
+// experts of the step and the rows that picked each. The counterpart of CUDA's
+// `kernels/expert_router.cuh` and `expert_predict.cuh`, with the same record (`src/experts.rs`)
+// and the same rule:
+//
+//   prob  = softmax(logit)                      over all E
+//   ids   = the K experts with the largest prob; equal values: lower index first
+//   wt[j] = prob[ids[j]] / max(sum_j prob[ids[j]], 2^-14)
+//
+// One workgroup of 1024 invocations, an invocation per expert (ARES_EXPERT_MAX_EXPERTS). The
+// maximum and the sum are trees in shared memory over all 1024 invocations, so they need no
+// subgroup operation and give the same bits at any subgroup width. A picked expert's rank is
+// the count of the experts before it (a larger value, or the same and a lower index), over
+// every expert of the row: the same ranks as CUDA's, which counts only the candidates at or
+// above a bound (a first version; that bound is a speed matter only).
+//
+// `mode` says what a launch does:
+//   0  select   one row: picks, then the groups and the header (ares_expert_select)
+//   1  pick     a workgroup per row: picks into the record from `row0` on, and every expert's
+//               weight for the row (-1 when not picked) in place of its logit (ares_expert_pick)
+//   2  group    the groups and the header from what `pick` left (ares_expert_group)
+//   3  predict  a workgroup per router: the experts some row would pick, by their best rank,
+//               then by number (ares_expert_predict_pick); `record` is the lists,
+//               `record_rows` their stride in words
+// `rule` 0 picks what the router says; 1, 2 and 3 prune (modes 0 and 1), as CUDA's
+// `ares_expert_pick_row_pruned`: skip, the router's stand-in, a similar expert's.
+
+#include "common.glsl"
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#define MAX_EXPERTS 1024
+#define MAX_K 16
+#define NO_EXPERT 0xFFFFFFFFu
+
+layout(local_size_x = MAX_EXPERTS) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t logits;
+    uint64_t slot_of;
+    uint64_t record;
+    uint64_t cached;
+    uint64_t near;
+    uint mode;
+    uint n_experts;
+    uint k;
+    uint n_rows;
+    uint row0;
+    uint record_rows;
+    uint token;
+    uint rule;
+    uint weights;
+    uint from_rank;
+    float below_weight;
+    uint min_closeness;
+    uint near_count;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintRef { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ByteRef { uint8_t v[]; };
+
+shared float red[MAX_EXPERTS];
+shared float value_of[MAX_EXPERTS];
+shared float top[MAX_K];
+// The picked experts of the groups, in any order, and their rows.
+shared uint listed[ARES_MAX_BATCH * MAX_K];
+shared uint listed_rows[ARES_MAX_BATCH * MAX_K];
+shared uint n_listed;
+shared uint n_missing;
+shared uint any_touched;
+// Pruning, per rank of the row's picks.
+shared uint pick_id[MAX_K];
+shared float pick_w[MAX_K];
+shared int touched[MAX_K];
+shared int stand[MAX_K];
+shared float stand_scale[MAX_K];
+shared uint comp_id[MAX_K];
+shared float comp_w[MAX_K];
+
+float block_max(float v) {
+    const uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = MAX_EXPERTS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] = max(red[t], red[t + s]);
+        }
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+
+float block_sum(float v) {
+    const uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = MAX_EXPERTS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            precise float sum = red[t] + red[t + s];
+            red[t] = sum;
+        }
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+
+// The rank of `v` among `value_of[0..n_experts)` for expert `e`: how many are larger, or equal
+// at a lower index. The caller has written `value_of` and passed a barrier.
+uint rank_of(float v, uint e) {
+    uint rank = 0;
+    for (uint o = 0; o < pc.n_experts; o++) {
+        const float other = value_of[o];
+        rank += (other > v || (other == v && o < e)) ? 1u : 0u;
+    }
+    return rank;
+}
+
+uint cached_byte(uint e) {
+    return uint(ByteRef(pc.cached + e).v[0]);
+}
+
+// Picks the experts of one row: writes the row's `k` ids and weights (largest first) at
+// `ids` and `wts` and returns this invocation's expert's weight in what is computed, or -1.
+float pick_row(uint64_t row, uint64_t ids, uint64_t wts) {
+    const uint e = gl_LocalInvocationID.x;
+    const bool live = e < pc.n_experts;
+    const float logit = live ? FloatRef(row).v[e] : -1.0 / 0.0;
+    const float largest = block_max(logit);
+    const float scaled = live ? exp(logit - largest) : 0.0;
+    const float total = block_sum(scaled);
+    const float prob = scaled / total;
+    value_of[e] = live ? prob : -1.0;
+    if (e == 0) {
+        any_touched = 0;
+    }
+    barrier();
+    const uint rank = live ? rank_of(prob, e) : pc.k;
+    const bool picked = live && rank < pc.k;
+    if (picked) {
+        top[rank] = prob;
+    }
+    barrier();
+    float w = -1.0;
+    bool is_touched = false;
+    if (picked) {
+        // Every picked invocation adds the K values in the same order.
+        precise float sum = 0.0;
+        for (uint j = 0; j < pc.k; j++) {
+            sum += top[j];
+        }
+        w = prob / max(sum, 6.103515625e-5);
+        UintRef(ids).v[rank] = e;
+        FloatRef(wts).v[rank] = w;
+        if (pc.rule != 0) {
+            is_touched = cached_byte(e) == 0 && rank >= pc.from_rank && w < pc.below_weight;
+            pick_id[rank] = e;
+            pick_w[rank] = w;
+            touched[rank] = is_touched ? 1 : 0;
+            stand[rank] = -1;
+            stand_scale[rank] = 1.0;
+            if (is_touched) {
+                atomicOr(any_touched, 1u);
+            }
+        }
+    }
+    barrier();
+    if (pc.rule == 0 || any_touched == 0) {
+        return w;
+    }
+
+    if (pc.rule == 2) {
+        // The candidates: in a tier and not picked, ranked among themselves by probability.
+        const bool candidate = live && !picked && cached_byte(e) != 0;
+        barrier();
+        value_of[e] = candidate ? prob : -1.0;
+        barrier();
+        if (candidate) {
+            const uint cand_rank = rank_of(prob, e);
+            // The cand_rank-th touched pick in rank order takes this expert.
+            uint seen = 0;
+            for (uint j = 0; j < pc.k; j++) {
+                if (touched[j] != 0) {
+                    if (seen == cand_rank) {
+                        stand[j] = int(e);
+                    }
+                    seen++;
+                }
+            }
+        }
+        barrier();
+    }
+    if (e == 0) {
+        if (pc.rule == 3) {
+            for (uint j = 0; j < pc.k; j++) {
+                if (touched[j] == 0) {
+                    continue;
+                }
+                const uint64_t list = pc.near + 8 * uint64_t(pick_id[j]) * pc.near_count;
+                int found = -1;
+                for (uint i = 0; i < pc.near_count && found < 0; i++) {
+                    const uint head = UintRef(list + 8 * i).v[0];
+                    const uint y = head & 0xFFFFu;
+                    const uint closeness = head >> 16;
+                    if (closeness < pc.min_closeness) {
+                        break;
+                    }
+                    if (y >= pc.n_experts || cached_byte(y) == 0) {
+                        continue;
+                    }
+                    bool taken = false;
+                    for (uint o = 0; o < pc.k; o++) {
+                        taken = taken || pick_id[o] == y || stand[o] == int(y);
+                    }
+                    if (!taken) {
+                        found = int(y);
+                        stand_scale[j] = uintBitsToFloat(UintRef(list + 8 * i + 4).v[0]);
+                    }
+                }
+                stand[j] = found;
+                // A pick without a stand-in stays as it is.
+                touched[j] = found >= 0 ? 1 : 0;
+            }
+        }
+        // What is computed, in rank order, and its weights.
+        precise float sum = 0.0;
+        for (uint j = 0; j < pc.k; j++) {
+            uint id = pick_id[j];
+            float p = top[j];
+            float kept = pick_w[j];
+            if (touched[j] != 0) {
+                if (stand[j] >= 0) {
+                    id = uint(stand[j]);
+                    // The stand-in's own probability: with the router's rule `value_of`
+                    // holds the candidates' only, which the stand-ins are.
+                    p = value_of[id];
+                    kept = pc.weights == 2 ? kept * stand_scale[j] : kept;
+                } else {
+                    id = NO_EXPERT;
+                }
+            }
+            comp_id[j] = id;
+            comp_w[j] = id == NO_EXPERT ? 0.0 : (pc.weights == 1 ? p : kept);
+            sum += id == NO_EXPERT ? 0.0 : p;
+        }
+        if (pc.weights == 1) {
+            for (uint j = 0; j < pc.k; j++) {
+                comp_w[j] = comp_w[j] / max(sum, 6.103515625e-5);
+            }
+        }
+    }
+    barrier();
+    float mine = -1.0;
+    for (uint j = 0; j < pc.k; j++) {
+        if (comp_id[j] == e) {
+            mine = comp_w[j];
+        }
+    }
+    barrier();
+    return mine;
+}
+
+// Writes the groups and the header of the record: `rows` are the rows that picked this
+// invocation's expert and `weight` their weights.
+void write_groups(uint rows, float weight[ARES_MAX_BATCH], uint cap) {
+    const uint e = gl_LocalInvocationID.x;
+    rows = e < pc.n_experts ? rows : 0u;
+    if (e == 0) {
+        n_listed = 0;
+        n_missing = 0;
+    }
+    barrier();
+    int slot = 0;
+    if (rows != 0) {
+        slot = int(UintRef(pc.slot_of).v[e]);
+        const uint i = atomicAdd(n_listed, 1u);
+        listed[i] = e;
+        listed_rows[i] = rows;
+        if (slot < 0) {
+            atomicAdd(n_missing, 1u);
+        }
+    }
+    barrier();
+    const uint n_groups = n_listed;
+    if (rows != 0) {
+        // The group's place and its first pair: the picked experts below it and their rows.
+        uint place = 0;
+        uint first_pair = 0;
+        for (uint i = 0; i < n_groups; i++) {
+            if (listed[i] < e) {
+                place++;
+                first_pair += bitCount(listed_rows[i]);
+            }
+        }
+        const uint at = (16 + 8 * cap + 48 * place) / 4;
+        UintRef record = UintRef(pc.record);
+        record.v[at] = e;
+        record.v[at + 1] = uint(slot);
+        record.v[at + 2] = rows;
+        record.v[at + 3] = first_pair;
+        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+            record.v[at + 4 + b] = floatBitsToUint(weight[b]);
+        }
+    }
+    if (e == 0) {
+        UintRef record = UintRef(pc.record);
+        record.v[0] = pc.token;
+        record.v[1] = n_groups;
+        record.v[2] = n_missing;
+        record.v[3] = cap;
+    }
+}
+
+void main() {
+    const uint e = gl_LocalInvocationID.x;
+    float weight[ARES_MAX_BATCH];
+    [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+        weight[b] = 0.0;
+    }
+    if (pc.mode == 0) {
+        const float w = pick_row(pc.logits, pc.record + 16, pc.record + 16 + 4 * pc.k);
+        weight[0] = w;
+        write_groups(w >= 0.0 ? 1u : 0u, weight, pc.k);
+    } else if (pc.mode == 1) {
+        const uint b = gl_WorkGroupID.x;
+        const uint64_t cap = uint64_t(pc.record_rows) * pc.k;
+        const uint64_t at = uint64_t(pc.row0 + b) * pc.k;
+        const uint64_t row = pc.logits + 4 * uint64_t(b) * pc.n_experts;
+        const float w = pick_row(row, pc.record + 16 + 4 * at, pc.record + 16 + 4 * cap + 4 * at);
+        if (e < pc.n_experts) {
+            FloatRef(row).v[e] = w;
+        }
+    } else if (pc.mode == 2) {
+        uint rows = 0;
+        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+            if (b < pc.n_rows && e < pc.n_experts) {
+                const float w = FloatRef(pc.logits).v[b * pc.n_experts + e];
+                if (w >= 0.0) {
+                    rows |= 1u << b;
+                    weight[b] = w;
+                }
+            }
+        }
+        write_groups(rows, weight, pc.n_rows * pc.k);
+    } else {
+        // Predict: the best rank of each expert over the rows of this router's logits.
+        const bool live = e < pc.n_experts;
+        const uint64_t mine = pc.logits + 4 * uint64_t(gl_WorkGroupID.x) * pc.n_rows * pc.n_experts;
+        uint best = 0xFFFFFFFFu;
+        for (uint b = 0; b < pc.n_rows; b++) {
+            const float v = live ? FloatRef(mine).v[b * pc.n_experts + e] : -1.0 / 0.0;
+            value_of[e] = v;
+            barrier();
+            if (live) {
+                best = min(best, rank_of(v, e));
+            }
+            barrier();
+        }
+        const bool picked = live && best < pc.k;
+        if (e == 0) {
+            n_listed = 0;
+        }
+        barrier();
+        if (picked) {
+            const uint i = atomicAdd(n_listed, 1u);
+            listed[i] = e;
+            listed_rows[i] = best;
+        }
+        barrier();
+        const uint64_t list = pc.record + 4 * uint64_t(gl_WorkGroupID.x) * pc.record_rows;
+        const uint n = n_listed;
+        if (picked) {
+            uint at = 0;
+            for (uint i = 0; i < n; i++) {
+                const uint other = listed_rows[i];
+                at += (other < best || (other == best && listed[i] < e)) ? 1u : 0u;
+            }
+            UintRef(list).v[2 + at] = e;
+        }
+        if (e == 0) {
+            UintRef(list).v[0] = pc.token;
+            UintRef(list).v[1] = n;
+        }
+    }
+}
