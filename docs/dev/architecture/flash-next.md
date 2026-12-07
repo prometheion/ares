@@ -515,16 +515,27 @@ product with them decodes each weight as ggml does and sums in f32
 (`kernels/weight_value.cuh` has a decoder per type):
 
 - *Steps of up to eight rows.* The fused read of a mixer (`ares_q4_read_down`,
-  `ares_q4_read_up`) decodes in the thread that multiplies: the float types as before, nine
-  quantized types with their decoder inlined (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, Q4_K,
-  Q5_K, Q6_K: `kernels/q4_reads.cu`, which takes nvcc some 100 seconds), every other type
-  through a decoder chosen by the type at run time (inlined for all 25 types the module took
-  five minutes to compile). `inject` has few rows and always decodes by its type. The
-  separate kernels and the n-gram block take `Kernels::matvec_exact`, the float decode
-  kernel with a decoder per weight: its sums run in the order of the float kernel, so a
-  matrix gives the bits its decoded copy in F32 gives, except for the last bit of a weight
-  of a type with an offset (`d * q + m`, which the device may fuse; Q4_1, Q5_1, Q2_K, Q4_K,
-  Q5_K).
+  `ares_q4_read_up`) copies the matrices' bytes into shared memory with 16-byte `cp.async`
+  copies, whatever the type and the alignment of its blocks, and decodes them there: the
+  float types, nine quantized types with a decoder of four values inlined (Q8_0, Q4_0, Q4_1,
+  Q5_0, Q5_1, IQ4_NL, Q4_K, Q5_K, Q6_K: `kernels/q4_reads.cu`, which takes nvcc some 100
+  seconds), and every other type through a decoder chosen by the type at run time (inlined
+  for all 25 types the module took five minutes to compile). `inject` is read with `down`
+  where their types agree (the 35B stores them as one Q8_0 tensor), else by its type. Each
+  block multiplies the weights it copied with every row of the step, so a window of drafts
+  reads them once; the first launch has as many blocks as the device keeps at once (the
+  driver's occupancy), and each copies as many of its rows at once as its share of the shared
+  memory holds. A read of the 35B's shape (four streams of 2048, rank 256, Q8_0) takes about
+  19 us on the RTX 4070 and 31 on the RTX 3060 instead of some 46 and 80
+  (`examples/mixer_read_bench.rs`; `dev/experiments/qwen4-35b.md`, "The stream mixers"). The
+  sums run in an order that does not depend on the type and with the multiplies they fuse
+  named (`fmaf`), so a matrix gives the bits of its decoded copy in F32 (the inlined
+  decoders round `d * q + m` twice, as ggml does on the CPU) and a row read alone the bits it
+  gets beside others. The separate kernels and the n-gram block take `Kernels::matvec_exact`,
+  the float decode kernel with a decoder per weight: its sums run in the order of the float
+  kernel, so a matrix gives the bits its decoded copy in F32 gives, except for the last bit of
+  a weight of a type with an offset (`d * q + m`, which the device may fuse; Q4_1, Q5_1, Q2_K,
+  Q4_K, Q5_K).
 - *Wide steps.* The tile kernel of the matrix's type with the rows converted to f16, as the
   float matrices of a wide step have it (`Part::wide_float`).
 - *Experts in a float type* (F32, BF16): the decode kernels multiply their weights as stored,

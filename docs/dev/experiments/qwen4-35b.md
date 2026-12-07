@@ -664,3 +664,94 @@ first pages were near (65.8 ns a cell, 87 us an upload).
 `--context 65536`): the RAM line says "at most 14.00 GiB for the engine (the memory limit of the
 control group the server runs in ...)", with 13.81 GiB available in the group; a request answered,
 and the stop left 79.0 MiB of the process in RAM (13.14 GiB before).
+
+## The stream mixers near the bandwidth (2026-12-07, branch `cuda/mixer-bandwidth`, #193)
+
+The two launches of a mixer read (`ares_q4_read_down`, `ares_q4_read_up`) took 4.0 ms of a
+13.7 ms decode step of the 35B on the RTX 4070 (`qwen4exp_run --breakdown`): 83 reads a step,
+each of 4.5 MB in Q8_0 (four streams of 2048, rank 256; `down` and `inject` are one tensor of
+260 rows, so `inject` is Q8_0 and the first launch ran the read that decodes by the type at run
+time). Three things held it to a sixth to a third of the bus (Nsight Compute, `nsys`):
+
+- the first launch had 40 blocks of 640 threads, a row of `down` read per thread at 2-byte
+  alignment, a byte at a time;
+- the second launch had a thread per row of `up`: each load instruction touched 32 rows, 32
+  times the L1 traffic of its bytes;
+- every row of a step was a block row of its own (grid y), so a window of drafts read the
+  weights once per row: 8 rows took 4 to 8 times one.
+
+The read now copies its weights into shared memory with 16-byte `cp.async` copies, as many of a
+block's rows at once as its share of the multiprocessor holds, decodes them there (four values
+of a sub-block at a time for the inlined types) and multiplies every row of the step with them;
+the first launch has as many blocks as the device keeps at once (the driver's occupancy). What
+was tried and dropped, by `mixer_read_bench` on the 4070 (35B shape, one row): more tiles than
+fit at once (x2 to x8: 0.5 to 2 us slower), all of a tile's rows in flight (no gain over two
+stages), an L2 prefetch of `up` by the first launch (19.7 against 19.4 us for the pair), 512
+threads in the second launch (worse for one row). Two things cost speed until found: holding
+eight rows in registers (172 registers, which left 256 threads a block and sent the launch to
+the run-time decoder), and a branch for the write alone in the read (80 to 88 registers). A
+kernel for one row and one for several are separate instantiations, and the compiler fused
+their multiplies and adds differently, so a draft window gave other bits than single rows
+(caught by `qwen4exp_runtime`'s draft tests); the dot product names its fused multiply now.
+
+**The read alone** (`examples/mixer_read_bench.rs`, main 3f7d051d against the branch, us for the
+two launches, the bench walking a pool larger than L2 so every launch reads memory; 20:2x,
+shared lock):
+
+| Shape, type | Rows | RTX 4070 main | branch | RTX 3060 main | branch |
+| --- | --- | --- | --- | --- | --- |
+| 35B (4 x 2048, rank 256), Q8_0 | 1 | 51.7 | 20.0 | 89.5 | 31.1 |
+| | 4 | 115.1 | 34.9 | 242.3 | 59.8 |
+| | 8 | 179.1 | 55.8 | 431.4 | 95.4 |
+| 35B, Q4_K (UD-IQ2_XXS's `up`) | 1 | 62.7 | 17.0 | 120.1 | 34.5 |
+| 35B, Q5_K (UD-Q4_K_XL's MTP block) | 1 | 73.4 | 21.1 | 132.7 | 38.3 |
+| Flash-Next (4 x 2560, rank 320), BF16 | 1 | 39.9 | 36.7 | 72.6 | 55.4 |
+| | 4 | 92.4 | 60.7 | 220.5 | 101.8 |
+| Flash-Next, F32 | 1 | 76.6 | 62.5 | 111.9 | 93.1 |
+
+A Q8_0 read of the 35B is now 223 GB/s of the 4070's 479 (a launch of 2.2 MB has a fixed cost of
+about 4 us: the launch, the norm's reads before the weights, the tail); BF16 and F32 reach 358
+and 419.
+
+**In a decode step** (`qwen4exp_run --devices 0 --ram-gib 15 --cells 8192 --decode-at 1000
+--decode-steps 64 --breakdown`, the 35B UD-Q4_K_XL on the RTX 4070, `quiet.sh exclusive`, A B A
+B, loads 2.2 / 5.7 / 6.8 / 7.7 at the starts): Mixers 3.99 and 4.00 ms a step on main, 1.80 and
+1.79 on the branch; the median step 13.72 and 14.02 ms against 11.41 and 11.66 (68.6 / 66.7
+against 82.0 / 79.6 tokens/s at 1 000). Dense, Recurrent and Attention are unchanged (5.68,
+0.50, 0.35 ms).
+
+**The server** (`srv.sh`: a warm-up, then per depth a prompt-only request and the same prompt
+again with 256 tokens to decode; `--ram 15G --context 140000 --parallel 1 --drafters none`,
+`quiet.sh exclusive`, the load below 1.5 at the start of each pair, tokens/s of the decode at
+about 1 000 / 32 000 / 128 000 tokens of context):
+
+| Cards | Pair | main | branch |
+| --- | --- | --- | --- |
+| RTX 4070 | 1 (18:03) | 67.17 / 57.74 / 49.89 | 73.69 / 68.55 / 59.70 |
+| | 2 (18:16) | 63.48 / 59.84 / 51.78 | 72.86 / 67.32 / 59.65 |
+| both, tensor split | 1 (18:26) | 76.29 / 71.20 / 62.78 | 92.41 / 23.90 / 31.52 |
+| | 2 (19:05) | 78.44 / 69.89 / 63.39 | 91.26 / 82.09 / 71.75 |
+| | 3 (19:27, branch first) | 78.36 / 70.65 / 62.12 | 92.45 / 82.67 / error |
+
+One card decodes 10 to 15 % faster at 1 000 tokens (the step is bound by the host's enqueue
+there, 10.8 of 13.5 ms) and 12 to 20 % at depth; two cards 16 to 21 % at 1 000 and 13 to 17 %
+at depth. Prompts and loads are unchanged (128k prompt 1168 to 1224 tokens/s on one card,
+loads 3.0 to 4.9 s). Two runs of the branch on two cards are not understood:
+
+- pair 1 decoded at 32k and 128k at a third of its speed (41.8 ms a token, the host's
+  recording 35 to 40 ms of it);
+- in pair 3 the step after the 121 343-token prompt, with the prompt in the cache, gave a logit
+  that is not finite ("the sampler reported status 0x3") and the engine went down.
+
+Four more runs at 128k on two cards (two of each build, loads 22 to 58 from other agents) gave
+no error (branch 18.0 / 31.7, main 15.5 / 33.5 tokens/s), and the tool on both cards at 120 000
+tokens of context read in steps of 512 rows decoded sane text (17.8 ms a step). So: one error in
+five deep runs of the branch on two cards, none in five of main. It is owed (testing-owed.md).
+
+**The dense part** (main's trace, 30 decode steps): the products of 4.5 to 17.8 MB run at 422 to
+424 GB/s (89 % of the 4070's 479) and the head (417 MB of Q6_K) at 473; what is slow are the
+launches of 1.1 MB and less, bound by their latency: the shared expert's gate and up (512 rows,
+4.25 us each, 262 GB/s) and attention's K and V, 102 a step; 61 products of 64 rows or fewer
+(3.5 us); the shared expert's scalar gate (one F32 row, 4.74 us, 41 a step). Together about 0.9
+ms a step for some 140 MB. A fusion of the shared expert's launches (its gate, up and scalar
+gate in one) is the next lever there; not built here.
