@@ -231,9 +231,19 @@ GPU that CUDA 13 does not run on.
   sums, named with the other probes in the load log's line of products
   (`Kernels::prefill_family`); the int8 kernel and the device layouts stay
   on cooperative matrices. On the RTX 4070 / 3060 the probe took 0.068 /
-  0.19 ms on the tensor cores and 0.33 / 0.72 ms on tiles (6.6 / 3.0
-  TFLOPS), so the tensor cores serve there; with `ARES_TEST_VULKAN_PLAIN=1`
-  the tiles serve and the tests of the prefill and of the model run them.
+  0.19 ms on the tensor cores and 0.33 / 0.72 ms on the port's tiles (6.6 /
+  3.0 TFLOPS), so the tensor cores serve there; with
+  `ARES_TEST_VULKAN_PLAIN=1` (the test binaries and the server take it) the
+  tiles serve and the tests of the prefill and of the model run them. Two
+  changes to the port's loop, each measured on the iGPU and on the test
+  machine's RTX 5060 Ti with its matrices hidden, best of three, alternating
+  (2026-12-07): the words of two pairs of K of a row read together, and the
+  next step's data loaded after the products, not before them (which frees
+  the registers it held during them). The probe with f32 / f16 sums went
+  from 19.3 / 21.3 to 10.7 / 13.6 ms on the iGPU (200 GFLOPS) and from
+  0.258 / 0.274 to 0.270 / 0.197 ms on the RTX 5060 Ti, where f16 sums then
+  serve; the order of the loads alone was 11.9 against 10.7 ms on the iGPU
+  and 0.268 against 0.270 on the RTX.
   There is no int8 kernel without cooperative matrices yet (integer dot
   products on tiles, llama.cpp's `mul_mmq.comp`).
 - The layer kernels exist with CUDA's semantics and are held to the same

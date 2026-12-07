@@ -3,7 +3,12 @@
 //   void weights_setup()              once, after tid, wt and n_steps are known
 //   void weights_load(uint s)         requests the data of step s (into registers)
 //   void weights_store(uint s, uint st)  decodes it and writes the A tile of stage st
-// The steps overlap: while the products of step s run, the data of step s + 1 is loaded.
+// The data of step s + 1 is loaded after the products of step s, into the other stage of the
+// tiles, so that one barrier per step serves; the loads do not overlap the products within a
+// workgroup (other workgroups cover them), which leaves the registers to the sums. Loaded
+// before the products, as the kernels on cooperative matrices do, the probe product (Q4_K,
+// 1024 x 4096 by 256 rows) took 11.9 ms against 10.7 on an Arrow Lake iGPU, where the
+// compiler spilled, and 0.268 against 0.270 ms on an RTX 5060 Ti.
 //
 // The products are the register tiling of the branch without cooperative matrices of
 // llama.cpp's `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` (MIT, commit
@@ -13,7 +18,9 @@
 // each invocation two blocks of 4 weight rows (WMITER = 2, TM = 4) by two blocks of 2
 // activation rows (WNITER = 2, TN = 2): 8 x 4 sums in f32. The tiles hold f16 pairs along K,
 // as llama.cpp's `buf_a` and `buf_b` of FLOAT_TYPEV2, and each pair is one `dot_product` of
-// two fused multiply-adds.
+// two fused multiply-adds. The words of two pairs of a row are read together (PAIRS): one pair
+// at a time, as the port did, the probe took 19.3 ms on the iGPU and 0.258 / 0.274 ms (f32 /
+// f16 sums) on the RTX 5060 Ti, two at a time 10.7 and 0.270 / 0.197.
 //
 //   ARES_ACC32 = 1   f32 accumulation (PrefillPath::F16): each pair is unpacked to f32
 //   ARES_ACC32 = 0   f16 accumulation in pairs (one f16vec2 fused multiply-add per pair, the
@@ -32,6 +39,7 @@ const uint TN = 2;
 const uint WNITER = (WM * WN) / (32 * TM * TN * WMITER);
 const uint WSUBM = WM / WMITER;
 const uint WSUBN = WN / WNITER;
+const uint PAIRS = 2;
 
 void main() {
     const uint n_wt = (pc.n_out + MT - 1) / MT;
@@ -106,43 +114,41 @@ void main() {
         const uint cur = ks & 1u;
         const uint nxt = cur ^ 1u;
         const bool more = ks + 1 < n_steps;
-        if (more) {
-            weights_load(ks + 1);
-            LOAD_ACT(ks + 1)
-        }
         // --- the products of step ks: 32 pairs of K --------------------------------------
-        for (uint i = 0; i < 32; i++) {
-#if ARES_ACC32
-            vec2 cache_a[WMITER * TM];
-#else
-            f16vec2 cache_a[WMITER * TM];
-#endif
+        // PAIRS pairs of K at a time: the words of a row lie side by side.
+        for (uint i = 0; i < 32; i += PAIRS) {
+            uint wa[WMITER * TM][PAIRS];
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint j = 0; j < TM; j++) {
-                    const uint word = sa[cur][(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * ROW + i];
-#if ARES_ACC32
-                    cache_a[wsir * TM + j] = unpackHalf2x16(word);
-#else
-                    cache_a[wsir * TM + j] = unpackFloat2x16(word);
-#endif
+                    const uint at = (warp_r * WM + wsir * WSUBM + tiwr * TM + j) * ROW + i;
+                    [[unroll]] for (uint h = 0; h < PAIRS; h++) {
+                        wa[wsir * TM + j][h] = sa[cur][at + h];
+                    }
                 }
             }
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    const uint word = sb[cur][(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * ROW + i];
+                    const uint at_b = (warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * ROW + i;
+                    uint wb[PAIRS];
+                    [[unroll]] for (uint h = 0; h < PAIRS; h++) {
+                        wb[h] = sb[cur][at_b + h];
+                    }
+                    [[unroll]] for (uint h = 0; h < PAIRS; h++) {
 #if ARES_ACC32
-                    const vec2 cache_b = unpackHalf2x16(word);
-                    [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
-                        const uint at = (wsic * TN + cc) * WMITER * TM + m;
-                        sums[at] = fma(cache_a[m].x, cache_b.x, fma(cache_a[m].y, cache_b.y, sums[at]));
-                    }
+                        const vec2 cache_b = unpackHalf2x16(wb[h]);
+                        [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
+                            const uint at = (wsic * TN + cc) * WMITER * TM + m;
+                            const vec2 cache_a = unpackHalf2x16(wa[m][h]);
+                            sums[at] = fma(cache_a.x, cache_b.x, fma(cache_a.y, cache_b.y, sums[at]));
+                        }
 #else
-                    const f16vec2 cache_b = unpackFloat2x16(word);
-                    [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
-                        const uint at = (wsic * TN + cc) * WMITER * TM + m;
-                        part[at] = fma(cache_a[m], cache_b, part[at]);
-                    }
+                        const f16vec2 cache_b = unpackFloat2x16(wb[h]);
+                        [[unroll]] for (uint m = 0; m < WMITER * TM; m++) {
+                            const uint at = (wsic * TN + cc) * WMITER * TM + m;
+                            part[at] = fma(unpackFloat2x16(wa[m][h]), cache_b, part[at]);
+                        }
 #endif
+                    }
                 }
             }
         }
@@ -154,6 +160,8 @@ void main() {
         }
 #endif
         if (more) {
+            weights_load(ks + 1);
+            LOAD_ACT(ks + 1)
             weights_store(ks + 1, nxt);
             STORE_ACT(nxt)
         }
