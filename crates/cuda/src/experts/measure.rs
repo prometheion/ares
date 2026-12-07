@@ -349,7 +349,20 @@ pub struct InRamPrice {
     pub expert_bytes: u64,
 }
 
+/// The experts [`ExpertKernels::price_in_ram`] reads in RAM: enough of them that no launch
+/// finds the one before in the L2 cache.
+fn in_ram_experts(shape: &ExpertShape, stride: u64) -> u32 {
+    let in_ram = ((64u64 << 20) / stride.max(1)).clamp(8, 64) as u32;
+    in_ram.min(shape.n_experts.saturating_sub(shape.top_k)).max(1)
+}
+
 impl ExpertKernels {
+    /// The page-locked bytes [`ExpertKernels::price_in_ram`] takes for a moment for experts of
+    /// `shape`, up to 64 MiB: for the caller to book under its limit of page-locked memory.
+    pub fn price_in_ram_bytes(shape: &ExpertShape) -> u64 {
+        shape.slot_bytes().map_or(0, |stride| u64::from(in_ram_experts(shape, stride)) * stride)
+    }
+
     /// Measures [`InRamPrice`] on this device for experts of `shape` (#219): the layer's
     /// experts of one row, all in slots and with one of them read where it lies in page-locked
     /// RAM mapped for the device, a different one each launch (from 32 to 64 MiB of them, beyond
@@ -358,7 +371,7 @@ impl ExpertKernels {
     /// that expert served as the store serves a miss over the link: the kernels wait for its
     /// slot, and the host, which polls an event the step records in front of them, uploads it
     /// and writes its entry. What it takes, for a moment: `top_k + 1` slots and a few KiB of
-    /// VRAM, up to 64 MiB of page-locked RAM. Nothing stays.
+    /// VRAM, [`ExpertKernels::price_in_ram_bytes`] of page-locked RAM. Nothing stays.
     pub fn price_in_ram(&self, shape: &ExpertShape) -> Result<InRamPrice> {
         const ROUNDS: usize = 3;
         const BURST: u32 = 16;
@@ -367,13 +380,10 @@ impl ExpertKernels {
         let k = shape.top_k;
         let stride =
             shape.slot_bytes().ok_or_else(|| invalid("expert shape", "sizes overflow".into()))?;
-        // The experts read in RAM: enough of them that no launch finds the one before in the
-        // L2 cache.
-        let in_ram = ((64u64 << 20) / stride).clamp(8, 64) as u32;
-        let in_ram = in_ram.min(shape.n_experts.saturating_sub(k)).max(1);
         if shape.n_experts < k + 1 {
             return Err(invalid("expert shape", "too few experts to price one in RAM".into()));
         }
+        let in_ram = in_ram_experts(shape, stride);
         let stream = Stream::new(device, 0)?;
         // Slot k takes the expert uploaded for the step.
         let pool = DeviceBuffer::new(device, u64::from(k + 1) * stride)?;

@@ -466,6 +466,8 @@ pub struct StoreStats {
     /// them.
     pub far_reads: u64,
     pub far_published: u64,
+    /// Records withdrawn in a step to make room for the step's reads (`far.rs`).
+    pub far_withdrawn_in_step: u64,
     /// Experts copied from a VRAM slot back to RAM when they were evicted.
     pub demotions: u64,
     pub demote_bytes: u64,

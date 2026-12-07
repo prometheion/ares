@@ -19,6 +19,7 @@ use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
 use super::super::board::Board;
 use super::super::feed::{
     MtpExperts, build_store, cpu_pool, decide_in_ram, device_slots, expert_map, places,
+    price_in_ram,
 };
 use super::super::flow::{Flow, Routing};
 use super::super::invalid;
@@ -462,6 +463,9 @@ impl Qwen4Exp {
             build.slot_bytes[d] = plan.vram_bytes(d);
         }
         let reach = plan.ram_bytes() as u64;
+        let devices: Vec<ares_cuda::Device> = build.devices.iter().flatten().cloned().collect();
+        // Before the tier is page-locked: the probe's memory is booked under the same limit.
+        let prices = price_in_ram(&devices, layout, self.opts.in_ram, serve, Some(ram))?;
         let tier =
             HostRegion::elastic(plan.ram_bytes(), ram_start as usize, ram.expert_pieces(device))
                 .map_err(|e| invalid(e.to_string()))?;
@@ -471,8 +475,7 @@ impl Qwen4Exp {
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
-        let devices: Vec<ares_cuda::Device> = build.devices.iter().flatten().cloned().collect();
-        let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram)?;
+        let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
         if let Some(log) = &self.log {
             for line in &lines {
                 log(line);

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
-    Device, ExpertKernels, ExpertShape, MAX_BATCH, PredictedList, RouteGroup, RouteRecord,
-    WeightRange,
+    Device, ExpertKernels, ExpertShape, InRamPrice, MAX_BATCH, PredictedList, RouteGroup,
+    RouteRecord, WeightRange,
 };
 use ares_gguf::Gguf;
 use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
@@ -364,7 +364,9 @@ pub(super) fn places(
             ExpertAt {
                 table: slots.table(at),
                 pool: slots.pool(pool).0,
-                far: slots.far(at),
+                // Only where the device reads its misses in RAM: elsewhere the kernels get no
+                // table, and their waits read nothing more than before (review of #219).
+                far: store.reads_in_ram(device).then(|| slots.far(at)).flatten(),
                 host: slots.host_share(at),
             }
         })
@@ -998,60 +1000,108 @@ pub(super) fn build_store(
     Ok(store)
 }
 
+/// The shape of the first layer of the model (not a drafter's) on device `d`.
+fn first_shape(layout: &Layout, d: usize) -> Option<ExpertShape> {
+    layout
+        .specs
+        .iter()
+        .zip(&layout.shapes)
+        .find(|(spec, _)| spec.device == d && !spec.drafter)
+        .map(|(_, shape)| *shape)
+}
+
+/// What a miss read where it lies in RAM costs on each device (`devices[d]`), measured at load
+/// ([`ExpertKernels::price_in_ram`]) where [`InRam::Measured`] and `serve` ([`Serve::Measured`])
+/// ask for it: before the RAM tier is page-locked, with the probe's page-locked memory booked
+/// in `ram` while it runs ("`--ram` is the one upper limit", review of #219). `None` where
+/// nothing is measured; an error text where the limit had no room for the probe.
+pub(super) fn price_in_ram(
+    devices: &[Device],
+    layout: &Layout,
+    in_ram: InRam,
+    serve: Serve,
+    ram: Option<&ares_runtime::PinnedRam>,
+) -> Result<Vec<Option<Result<InRamPrice, String>>>, Error> {
+    let mut prices = Vec::new();
+    for (d, device) in devices.iter().enumerate() {
+        let shape = first_shape(layout, d);
+        let Some(shape) = shape.filter(|_| in_ram == InRam::Measured && serve == Serve::Measured)
+        else {
+            prices.push(None);
+            continue;
+        };
+        let bytes = ExpertKernels::price_in_ram_bytes(&shape);
+        let booked = match ram {
+            Some(ram) => match ram.book_for_a_moment(bytes, "the probe of experts read in RAM") {
+                Ok(booked) => Some(booked),
+                Err(e) => {
+                    prices.push(Some(Err(e)));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let price = ExpertKernels::load(device)?.price_in_ram(&shape)?;
+        drop(booked);
+        prices.push(Some(Ok(price)));
+    }
+    Ok(prices)
+}
+
 /// Decides for every device of `store` (`devices[d]` its device) whether its decode kernels read
 /// the misses the RAM tier holds where they lie, over the link (#219, `expert_store/far.rs`),
 /// and has the store do so where they do. With [`InRam::Measured`] (the engine's way) a device
 /// reads in place where an expert read so costs a layer of one row no more than serving it over
-/// the link would (its upload once the host has seen the step get there,
-/// [`ExpertKernels::price_in_ram`]), nor the CPU's job of it (the store's cost model) after the
-/// same reaction of the host. Only where
-/// the store serves its misses by the measured costs ([`Serve::Measured`]). Returns a line for
-/// the log per device.
+/// the link would (its upload once the host has seen the step get there, `prices[d]` of
+/// [`price_in_ram`]), nor the CPU's job of it (the store's cost model) after the same reaction
+/// of the host. Only where the store serves its misses by the measured costs
+/// ([`Serve::Measured`]). Returns a line for the log per device that measured.
 pub(super) fn decide_in_ram(
     store: &mut ExpertStore<CudaSlots>,
     devices: &[Device],
     layout: &Layout,
     in_ram: InRam,
+    prices: &[Option<Result<InRamPrice, String>>],
 ) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
     for (d, device) in devices.iter().enumerate() {
-        // The shape of the device's first layer of the model (not a drafter's).
-        let Some(shape) = layout
-            .specs
-            .iter()
-            .zip(&layout.shapes)
-            .find(|(spec, _)| spec.device == d && !spec.drafter)
-            .map(|(_, shape)| *shape)
-        else {
-            continue;
-        };
+        let Some(shape) = first_shape(layout, d) else { continue };
         let on = match in_ram {
             InRam::Always => true,
             InRam::Never => false,
             InRam::Measured if store.serve() != Serve::Measured => false,
-            InRam::Measured => {
-                let price = ExpertKernels::load(device)?.price_in_ram(&shape)?;
-                let cpu = store
-                    .cost_model()
-                    .and_then(|m| m.job_time((shape.gate_ty, shape.down_ty), 1))
-                    .unwrap_or(f64::INFINITY);
-                // The CPU's job comes after the same reaction of the host as an upload.
-                let react = (price.served - price.upload).max(0.0);
-                let on = price.in_place <= price.served.min(react + cpu);
-                lines.push(format!(
-                    "experts in RAM on CUDA{}: one read where it lies costs a layer of one row \
-                     {:.0} us, served over the link {:.0} us (its upload {:.0} us), on the CPU \
-                     {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
-                    device.ordinal(),
-                    price.in_place * 1e6,
-                    price.served * 1e6,
-                    price.upload * 1e6,
-                    cpu * 1e6,
-                    price.expert_bytes as f64 / (1 << 20) as f64,
-                    if on { "read where they lie" } else { "uploaded or computed" }
-                ));
-                on
-            }
+            InRam::Measured => match prices.get(d).cloned().flatten() {
+                None => false,
+                Some(Err(e)) => {
+                    lines.push(format!(
+                        "experts in RAM on CUDA{}: not measured ({e}): uploaded or computed",
+                        device.ordinal()
+                    ));
+                    false
+                }
+                Some(Ok(price)) => {
+                    let cpu = store
+                        .cost_model()
+                        .and_then(|m| m.job_time((shape.gate_ty, shape.down_ty), 1))
+                        .unwrap_or(f64::INFINITY);
+                    // The CPU's job comes after the same reaction of the host as an upload.
+                    let react = (price.served - price.upload).max(0.0);
+                    let on = price.in_place <= price.served.min(react + cpu);
+                    lines.push(format!(
+                        "experts in RAM on CUDA{}: one read where it lies costs a layer of one \
+                         row {:.0} us, served over the link {:.0} us (its upload {:.0} us), on \
+                         the CPU {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
+                        device.ordinal(),
+                        price.in_place * 1e6,
+                        price.served * 1e6,
+                        price.upload * 1e6,
+                        cpu * 1e6,
+                        price.expert_bytes as f64 / (1 << 20) as f64,
+                        if on { "read where they lie" } else { "uploaded or computed" }
+                    ));
+                    on
+                }
+            },
         };
         if on {
             store.read_in_ram(d, true)?;

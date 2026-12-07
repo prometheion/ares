@@ -5,7 +5,7 @@
 
 mod expert_rig;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ares_cuda::{MAX_BATCH, RouteGroup};
 use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram};
@@ -20,6 +20,33 @@ fn groups(experts: &[u32]) -> Vec<RouteGroup> {
             RouteGroup { expert: *e, slot: None, rows: 1, weight }
         })
         .collect()
+}
+
+/// The groups of a decode step of `rows` rows that each pick all of `experts`.
+fn groups_of_rows(experts: &[u32], rows: u32) -> Vec<RouteGroup> {
+    experts
+        .iter()
+        .map(|e| {
+            let mut weight = [0.0; MAX_BATCH as usize];
+            weight[..rows as usize].fill(1.0 / experts.len() as f32);
+            RouteGroup { expert: *e, slot: None, rows: (1 << rows) - 1, weight }
+        })
+        .collect()
+}
+
+/// Lets the store and the device work until nothing is on its way; false when that takes
+/// longer than `limit` (the step would wait for ever).
+fn settles_within(rig: &mut Rig, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        rig.store.poll().unwrap();
+        rig.store.device_mut(0).run(usize::MAX);
+        if rig.store.is_settled() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    false
 }
 
 /// The route record of every layer of a decode step that picks `experts`; returns the picks
@@ -149,4 +176,72 @@ fn the_tier_withdraws_every_record_before_it_gives_memory_back() {
     assert!(published >= LAYERS, "{published}");
     rig.store.end_step().unwrap();
     rig.settle();
+}
+
+/// Steps of one row that fill the RAM tier of every layer with experts `0..n` and publish them.
+fn publish_first(rig: &mut Rig, n: u32) {
+    for (token, first) in (0..n).step_by(2).enumerate() {
+        rig.store.begin_step().unwrap();
+        route(rig, token as u32, &[first, first + 1]);
+        rig.settle();
+        rig.store.end_step().unwrap();
+        rig.settle();
+    }
+}
+
+/// A step of `rows` rows that picks `experts` in every layer ends: each pick is read where it
+/// lies in RAM or has a VRAM slot.
+fn assert_step_ends(rig: &mut Rig, rows: u32, experts: &[u32]) {
+    rig.store.begin_step().unwrap();
+    rig.store.device_mut(0).run(usize::MAX);
+    for layer in 0..LAYERS {
+        rig.store
+            .routed_rows(layer, 9, rows as usize, &groups_of_rows(experts, rows), &[])
+            .unwrap();
+    }
+    assert!(
+        settles_within(rig, Duration::from_secs(3)),
+        "a pick of the step is never served: {:?}",
+        rig.store
+    );
+    for layer in 0..LAYERS {
+        for &expert in experts {
+            let in_ram = rig.store.device(0).far_record(layer, expert).is_some();
+            let in_vram = rig.store.device(0).entry(layer, expert) >= 0;
+            assert!(in_ram || in_vram, "layer {layer} expert {expert}: neither in RAM nor VRAM");
+        }
+    }
+    rig.store.end_step().unwrap();
+    rig.settle();
+}
+
+#[test]
+fn a_step_of_two_rows_that_misses_more_than_the_reserve_ends() {
+    // Eight RAM slots a layer, a top 2: the reserve keeps 2 of them free of records. Two rows
+    // pick three experts only in the file (review of #219: two were read, the third found no
+    // slot that no record held, and the step waited for it until it failed).
+    let mut rig = rig_in_ram(3, 8, None, recent_first);
+    publish_first(&mut rig, 8);
+    assert!((0..8).filter(|e| rig.store.is_published(0, *e)).count() >= 5);
+    assert_step_ends(&mut rig, 2, &[8, 9, 10]);
+    let stats = rig.store.take_stats();
+    assert!(stats.far_withdrawn_in_step >= LAYERS as u64, "{stats:?}");
+    // Each was read where it lies, as the layer had room after the coldest records gave way.
+    for layer in 0..LAYERS {
+        for expert in [8, 9, 10] {
+            assert_read_in_ram(&rig, layer, expert);
+        }
+    }
+}
+
+#[test]
+fn a_layer_of_few_ram_slots_uploads_what_its_records_cannot_hold() {
+    // Four RAM slots a layer, every one of them picked in a step of two rows that also picks
+    // two experts of the file: no record may give way, three slots at most hold records, and
+    // the rest goes into VRAM.
+    let mut rig = rig_in_ram(3, 4, None, recent_first);
+    publish_first(&mut rig, 4);
+    assert_step_ends(&mut rig, 2, &[0, 1, 2, 3, 8, 9]);
+    let stats = rig.store.take_stats();
+    assert!(stats.uploads > 0, "{stats:?}");
 }

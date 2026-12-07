@@ -118,8 +118,8 @@ pub trait SlotDevice {
     }
 
     /// Withdraws the record of `expert` of `layer`: with the next [`SlotDevice::flush_far`],
-    /// which a step's [`CudaSlots::fence`] waits for. Between steps only: no kernel of the
-    /// layer may be reading the expert.
+    /// which a step's [`CudaSlots::fence`] waits for. No kernel may read the record until
+    /// then: between steps, or in a step for an expert the layer's route record did not pick.
     fn withdraw(&mut self, _layer: usize, _expert: u32) -> Result<(), StoreError> {
         Ok(())
     }
