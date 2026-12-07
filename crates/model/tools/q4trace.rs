@@ -348,7 +348,8 @@ fn run(args: &[String]) -> Result<(), AnyError> {
 
     let started = Instant::now();
     let gguf = Gguf::open(model)?;
-    let config = Config::from_gguf(&gguf)?;
+    // A routing trace needs experts; `main` prints the error by its `Debug`, so its message.
+    let config = Config::from_gguf(&gguf)?.mixture_only().map_err(|e| e.to_string())?;
     let weights = Weights::load(&gguf, &config)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     println!(

@@ -131,8 +131,10 @@ in section 2 and name it in `ARES_TEST_Q4CAPTURE`: `tests/qwen4_dense.rs` then w
 dense model (`Shape::small_dense`, with and without its n-gram layer, with its MTP block after
 the layers as the converter lays it out), runs `q4capture` on it as in section 3 and compares
 every row's logits with the reference. `q4synth OUT dense-f32` writes the same file for a run
-by hand. The numbers of that test's fixed rows were taken with upstream llama.cpp at the merge
-of #33626 (`/var/tmp/ares-survey/src/llama.cpp-qwen4`, CPU build).
+by hand as in sections 3 and 4; `q4compare` then compares every layer, the selection and the
+logits, and leaves out the routing, which a dense layer does not have. The numbers of that
+test's fixed rows were taken with upstream llama.cpp at the merge of #33626
+(`/var/tmp/ares-survey/src/llama.cpp-qwen4`, CPU build).
 
 ## 7. What this does not check
 

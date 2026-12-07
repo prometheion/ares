@@ -631,7 +631,7 @@ fn main() {
 fn run() -> Result<(), AnyError> {
     let args = parse()?;
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let profile = args.breakdown.then(|| Arc::new(Profile::new()));
     if let Some(profile) = &profile {

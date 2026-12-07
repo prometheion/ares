@@ -1,5 +1,6 @@
-//! Compares the `qwen4exp` reference with a dump of the llama.cpp fork made by
-//! `tools/q4capture` on the same model file and tokens.
+//! Compares the `qwen4exp` reference with a dump of llama.cpp made by
+//! `tools/q4capture` on the same model file and tokens: the fork's build for the
+//! mixture, upstream's since #33626 for the dense model as well.
 //!
 //! ```sh
 //! cargo run --release -p ares-model --example q4compare -- MODEL.gguf CAPTURE_DIR [budget]
@@ -10,7 +11,8 @@
 //! see what difference 1 does) and prints, per layer, how far each
 //! intermediate result is from the fork's: the largest absolute difference
 //! and the largest relative RMS difference of a row, the rows whose routed
-//! experts differ, and the rows whose selected blocks differ.
+//! experts differ (a mixture's; a dense layer routes nothing), and the rows whose
+//! selected blocks differ.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -96,10 +98,11 @@ fn main() -> Result<(), AnyError> {
         &mut rec,
     )?;
     println!(
-        "{rows} rows, rule {rule:?}; columns: max |diff|, worst row rel rms, median row rel rms"
+        "{rows} rows, rule {rule:?}, {}; columns: max |diff|, worst row rel rms, median row rel rms",
+        if config.is_dense() { "dense feed-forward part" } else { "experts" }
     );
 
-    let (k, ix) = (config.experts().used, &config.indexer);
+    let ix = &config.indexer;
     let mut worst_layer_out = 0.0f64;
     for layer in 0..config.n_layer {
         let attention = config.is_attention(layer);
@@ -125,30 +128,34 @@ fn main() -> Result<(), AnyError> {
         }
         println!("{line}");
 
-        // Routing: the fork's ids are in no particular order.
-        let theirs = i32s(&dir.join(format!("ffn_moe_topk-{layer}.0.i32"))).ok_or("topk")?;
-        let their_weights =
-            f32s(&dir.join(format!("ffn_moe_weights_norm-{layer}.0.f32"))).ok_or("weights")?;
-        let (mut differ, mut weight_diff) = (Vec::new(), 0.0f32);
-        for row in 0..rows {
-            let ours = &window.routing[layer].ids[row * k..(row + 1) * k];
-            let our_weights = &window.routing[layer].weights[row * k..(row + 1) * k];
-            let them = &theirs[row * k..(row + 1) * k];
-            let same = ours.iter().map(|&i| i as i32).collect::<BTreeSet<_>>()
-                == them.iter().copied().collect::<BTreeSet<_>>();
-            if !same {
-                differ.push(row);
-                continue;
+        // Routing, in a mixture: the fork's ids are in no particular order.
+        if let Some(experts) = &config.mixture {
+            let k = experts.used;
+            let theirs = i32s(&dir.join(format!("ffn_moe_topk-{layer}.0.i32"))).ok_or("topk")?;
+            let their_weights =
+                f32s(&dir.join(format!("ffn_moe_weights_norm-{layer}.0.f32"))).ok_or("weights")?;
+            let (mut differ, mut weight_diff) = (Vec::new(), 0.0f32);
+            for row in 0..rows {
+                let ours = &window.routing[layer].ids[row * k..(row + 1) * k];
+                let our_weights = &window.routing[layer].weights[row * k..(row + 1) * k];
+                let them = &theirs[row * k..(row + 1) * k];
+                let same = ours.iter().map(|&i| i as i32).collect::<BTreeSet<_>>()
+                    == them.iter().copied().collect::<BTreeSet<_>>();
+                if !same {
+                    differ.push(row);
+                    continue;
+                }
+                for (j, id) in them.iter().enumerate() {
+                    let at = ours.iter().position(|&o| o as i32 == *id).ok_or("same sets")?;
+                    let theirs = their_weights[row * k + j];
+                    weight_diff = weight_diff.max((our_weights[at] - theirs).abs());
+                }
             }
-            for (j, id) in them.iter().enumerate() {
-                let at = ours.iter().position(|&o| o as i32 == *id).ok_or("same sets")?;
-                weight_diff = weight_diff.max((our_weights[at] - their_weights[row * k + j]).abs());
+            if !differ.is_empty() || weight_diff > 1e-4 {
+                println!(
+                    "         routing: rows with other experts {differ:?}, max weight diff {weight_diff:.1e}"
+                );
             }
-        }
-        if !differ.is_empty() || weight_diff > 1e-4 {
-            println!(
-                "         routing: rows with other experts {differ:?}, max weight diff {weight_diff:.1e}"
-            );
         }
 
         // Selection: scores (the fork scales by 1/sqrt(ID)) and the blocks kept.

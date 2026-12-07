@@ -374,7 +374,7 @@ fn weight_sketch(moe: &Moe<'_>, e: usize, dim: usize) -> Vec<f32> {
 
 pub fn near(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let path = args.calibration.clone().ok_or("--calibration FILE is needed")?;
     let out = args.out.clone().ok_or("--out DIR is needed")?;

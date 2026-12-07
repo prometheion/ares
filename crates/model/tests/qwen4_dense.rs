@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
+use ares_model::qwen4exp::device::{Session, SessionOptions};
 use ares_model::qwen4exp::synthetic::{Layout, Shape, Synthetic, Types};
 use ares_model::qwen4exp::weights::FeedForwardWeights;
 use ares_model::qwen4exp::{
@@ -263,6 +264,17 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
             }
         }
     }
+}
+
+/// The mixture's device session refuses a dense model by name before it looks for a device.
+#[test]
+fn the_mixtures_session_refuses_a_dense_model_by_name() {
+    let gguf = open("session", &dense(6, false).bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let opened = Session::open(&gguf, &config, &weights, Vec::new(), SessionOptions::default());
+    let err = opened.expect_err("a dense model on the mixture's session");
+    assert_eq!(err.to_string(), Error::Dense.to_string());
 }
 
 /// A dense layer routes nothing and its rows have the same bits alone, in a window and after

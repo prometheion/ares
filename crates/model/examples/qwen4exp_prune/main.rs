@@ -434,7 +434,7 @@ struct Totals {
 
 fn measure(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let prune = prune_of(args)?;
@@ -581,7 +581,7 @@ fn line(args: &Args, text: &str, t: &Totals) -> String {
 /// router's picks: `near` computes the table of similar experts from it.
 fn calibrate(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let texts = tokens_of_texts(&tokenizer, &args.texts)?;

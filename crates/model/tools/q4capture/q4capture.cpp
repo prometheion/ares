@@ -18,16 +18,16 @@
 // Every kept node is written as one file "<name>.<k>.<type>": k counts the nodes of that
 // name inside one decode call in graph order (the two reads of a layer are both called
 // "hc_mixed-<layer>": 0 is the read in front of the recurrent or attention part, 1 the one
-// in front of the experts), <type> is f32 or i32. A file holds the node's values of every
-// decode call, one call after the other, each in memory order (first dimension fastest).
+// in front of the feed-forward part), <type> is f32 or i32. A file holds the node's values of
+// every decode call, one call after the other, each in memory order (first dimension fastest).
 // "index.txt" lists for every file and call the four dimensions. The default set:
 //
 //   l_last-<layer>          [N, hc, rows]   the residual after the layer
 //   hc_mixed-<layer>        [N, rows]       the two reads
 //   linear_attn_out-<layer> [N, rows]       output of a recurrent layer
 //   attn_output-<layer>     [N, rows]       output of an attention layer
-//   ffn_out-<layer>         [N, rows]       output of the mixture of experts
-//   ffn_moe_topk-<layer>    [K, rows] i32   routed experts (no particular order)
+//   ffn_out-<layer>         [N, rows]       output of the experts or the dense feed-forward part
+//   ffn_moe_topk-<layer>    [K, rows] i32   routed experts (no particular order; a mixture only)
 //   ffn_moe_weights_norm-<layer>            their weights
 //   indexer_score-<layer>   [blocks, rows]  block scores (times 1/sqrt(ID); -inf = not visible)
 //   indexer_top_k-<layer>   [blocks kept, rows] i32

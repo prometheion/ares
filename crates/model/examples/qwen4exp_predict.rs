@@ -134,7 +134,7 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
         return Err("the recording runs on one device: the store's layers are the model's".into());
     }
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let opts = SessionOptions {
         model: ModelOptions {
@@ -458,7 +458,7 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let limit: usize = args.get("--rows").map_or(Ok(usize::MAX), |v| v.parse())?;
     let only_generated = args.get("--only").is_some_and(|v| v == "generated");
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     println!(
         "{} layers, {} experts of which {} are picked, mixer rank {}, {} streams of {}",

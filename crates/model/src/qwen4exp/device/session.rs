@@ -293,7 +293,8 @@ impl std::fmt::Debug for Session<'_> {
 impl<'g> Session<'g> {
     /// Opens the model of `gguf` on `devices`: places the layers, uploads
     /// the dense weights, and builds the expert store with empty tiers
-    /// ([`Session::fill`] fills them).
+    /// ([`Session::fill`] fills them). A dense model is refused by name
+    /// ([`Config::mixture_only`]).
     pub fn open(
         gguf: &'g Gguf,
         c: &Config,
@@ -301,6 +302,9 @@ impl<'g> Session<'g> {
         devices: Vec<Device>,
         opts: SessionOptions,
     ) -> Result<Self, Error> {
+        if c.is_dense() {
+            return Err(Error::invalid(crate::qwen4exp::Error::Dense.to_string()));
+        }
         if devices.is_empty() {
             return Err(Error::invalid("a session needs a device"));
         }

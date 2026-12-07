@@ -211,8 +211,8 @@ pub trait Observer {
     /// | `ngram_out` | `D` | the residual after the n-gram block |
     /// | `attn_in` | `N` | the read in front of the recurrent or attention part |
     /// | `attn_out` | `N` | the output of the recurrent or attention part |
-    /// | `ffn_in` | `N` | the read in front of the mixture of experts |
-    /// | `ffn_out` | `N` | the output of the mixture of experts |
+    /// | `ffn_in` | `N` | the read in front of the feed-forward part (experts or dense) |
+    /// | `ffn_out` | `N` | the output of the feed-forward part |
     /// | `layer_out` | `D` | the residual after the layer |
     /// | `final_mix` | `N` | the read in front of the output head |
     fn tensor(&mut self, _layer: Option<usize>, _name: &'static str, _rows: usize, _data: &[f32]) {}
@@ -601,7 +601,8 @@ impl<'a, 'g> Reference<'a, 'g> {
     ///
     /// # Panics
     ///
-    /// Panics when `layer` is out of range or `m` is not `n` rows.
+    /// Panics when `layer` is out of range, `m` is not `n` rows, or the model
+    /// is dense ([`Config::is_dense`]): its layers have no router.
     pub fn router_logits(&self, layer: usize, m: &[f32], n: usize) -> Vec<f32> {
         matmul(self.threads, &self.weights.layers[layer].moe().router, m, n)
     }
