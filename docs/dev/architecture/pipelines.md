@@ -350,6 +350,10 @@ parentheses where an agent runs now):
   `stream_norm`, `stream_write_norm`, `squash`, `mix_quant`) and the n-gram block, with
   `ares-cuda`'s names, `Cuda` forwarding; the Vulkan side comes with `vkmix`'s shaders. This
   brings part of step 11 forward. Test: the q4 kernel tests through the traits on CUDA.
+  *The indexer and the n-gram block: done* (`IndexerKernels`, `NgramKernels`; both backends
+  forward, since `ares-vulkan` has the kernels with CUDA's arguments, #215; the model's kernel
+  tests call them through the traits, and `ares-gpu`'s `q4_traits` holds the two backends to
+  each other). The stream mixer's traits wait for the rewrite of its kernels (#193).
 - **Q3** (`qwen4exp/synthetic.rs`, done): a small made-up dense `qwen4exp` model and one of the 35B's
   widths with a dense feed-forward, for every test below; it becomes the small model of the
   tests when `qwen35` retires. Test: the file carries the dense keys and no expert keys.

@@ -5,7 +5,10 @@
 //! generic over `B: Gpu` and calls the methods of the traits here, which have the names and
 //! the arguments of `ares-cuda`'s own (the CUDA side forwards to them, so a generic caller on
 //! CUDA runs exactly what a caller of `ares-cuda` runs). Code that exists for CUDA only (the
-//! expert kernels and Flash-Next's) keeps using `ares-cuda` directly.
+//! expert kernels and the stream mixer of `qwen4exp`) keeps using `ares-cuda` directly; of
+//! `qwen4exp`'s own kernels the indexer ([`IndexerKernels`]) and the n-gram block
+//! ([`NgramKernels`]) are here, for both pipelines (`docs/dev/architecture/pipelines.md`,
+//! "Qwen4 dense", step Q2).
 //!
 //! The plain data of the calls (addresses, shapes, formats, the step record) are
 //! `ares-cuda`'s types; the Vulkan side converts them into its twins, which hold the same
@@ -18,18 +21,22 @@ mod attention;
 mod cuda;
 mod dflash;
 mod host;
+mod indexer;
 mod kernels;
 mod layers;
 mod mesh;
+mod ngram;
 mod sampler;
 mod vulkan;
 
 pub use attention::{AttentionKernels, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use host::{HostDevice, HostLock, HostPinned};
+pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
 pub use layers::LayerKernels;
 pub use mesh::{Lane, Mesh};
+pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
 
 pub use cuda::Cuda;
@@ -44,6 +51,10 @@ pub use ares_cuda::{
 pub use ares_cuda::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     Ring, Selector,
+};
+pub use ares_cuda::{
+    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
+    SELECT_MAX_PICKS, SelectionRule,
 };
 
 /// When page-locked host memory may change: never while a device runs a job. The rule is the
@@ -164,6 +175,8 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     /// A hand-over in flight on a [`Lane`].
     type Parcel: Send + std::fmt::Debug;
     type DflashKernels: DflashKernels<Self>;
+    type IndexerKernels: IndexerKernels<Self>;
+    type NgramKernels: NgramKernels<Self>;
 
     /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs, the image
     /// tower): the CUDA stream a stream of this backend is, or `None` on another backend. The
