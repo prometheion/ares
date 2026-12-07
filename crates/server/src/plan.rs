@@ -338,9 +338,10 @@ pub enum AttentionKind {
     /// An indexer picks the cells a row reads (`<architecture>.attention.indexer.top_k`, the
     /// sparse attention of the qwen4 models, QSA): a step reads the same bytes of K and V
     /// whatever the context, and its indexer scores the keys of every cell. Its K and V lie in
-    /// page-locked RAM as the sequences grow into them, [`NEAR_PAGES`] of them in VRAM, and the
-    /// indexer's keys of every page in VRAM (the owner's design of 2026-12-06): the VRAM they
-    /// would take is the experts' on a mixture, the weights' on a dense model.
+    /// page-locked RAM as the sequences grow into them, as many of the first pages in VRAM as
+    /// pay ([`near_pages`]), and the indexer's keys of every page in VRAM (the owner's design of
+    /// 2026-12-06): the VRAM they would take is the experts' on a mixture, the weights' on a
+    /// dense model.
     Indexed,
 }
 
@@ -354,28 +355,91 @@ impl AttentionKind {
         if indexed { Self::Indexed } else { Self::Full }
     }
 
-    /// Whether K and V lie in page-locked RAM (all pages but [`NEAR_PAGES`]).
+    /// Whether K and V lie in page-locked RAM (all pages but the near ones, [`near_pages`]).
     pub fn kv_in_ram(self) -> bool {
         self == Self::Indexed
     }
 
-    /// The pages of a pool of `pages` whose K and V lie in VRAM when the rest lie in RAM, or
-    /// `None` when all of them lie in VRAM.
-    pub fn near_pages(self, pages: u32) -> Option<u32> {
-        let near = NEAR_PAGES.min(pages);
+    /// The pages of a pool of `pages` whose K and V lie in VRAM when the rest lie in RAM, where
+    /// `near` pay to stay there ([`near_pages`]), or `None` when all of them lie in VRAM.
+    pub fn near_pages(self, near: u32, pages: u32) -> Option<u32> {
+        let near = near.clamp(1, pages.max(1));
         (self.kv_in_ram() && near < pages).then_some(near)
     }
 }
 
-/// The pages of a pool whose K and V lie in VRAM where the attention is indexed
-/// ([`AttentionKind::Indexed`]): page 0 alone, which the devices' page tables name before a
-/// driver writes them (`ares_model::qwen4exp::device::Options::near_pages`). The K and V of every
-/// other page lie in page-locked RAM as the sequences grow into them (`ares_model::blocks::far`):
-/// the attention reads only the cells its indexer picks, the same bytes a step whatever the
-/// context, so K and V in RAM cost a step little, and the VRAM they took is expert slots (the
-/// owner's design of 2026-12-06). The indexer's keys of every page stay in VRAM: the block scores
-/// read all of them.
-pub const NEAR_PAGES: u32 = 1;
+/// What a page of K and V costs and gains on one device that holds attention layers, for
+/// [`near_pages`]: measured at load where it is a price
+/// (`ares_model::qwen4exp::device::near_price`), the rest from the placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearPrice {
+    /// Seconds a decode row's attention takes more for a cell of one layer it reads from
+    /// page-locked RAM than from VRAM (measured).
+    pub far_cell: f64,
+    /// The attention layers of the device, whose K and V of a page it keeps.
+    pub layers: u32,
+    /// The bytes of VRAM a page's K and V take on the device.
+    pub page_bytes: u64,
+    /// The bytes of an expert, and the seconds one takes to upload to the device from
+    /// page-locked RAM (measured): what a miss from RAM costs at most. 0 bytes for a model
+    /// without experts, whose VRAM gains nothing as slots.
+    pub expert_bytes: u64,
+    pub upload: f64,
+}
+
+/// How many pages of K and V stay in VRAM, and why ([`near_pages`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearPlan {
+    /// The pages of the pool from the first whose K and V lie in VRAM; at least page 0, which
+    /// the devices' page tables name before a driver writes them.
+    pub pages: u32,
+    /// What a page of K and V in RAM costs a decode row in attention where the row reads all of
+    /// it (a context within what the indexer reads whole), in seconds, over all devices.
+    pub cost: f64,
+    /// What its VRAM gains a decode row as expert slots, in seconds of misses spared, over all
+    /// devices.
+    pub gain: f64,
+    /// The context in tokens up to which a page in VRAM pays (`None`: at every context).
+    pub pays_to: Option<u64>,
+}
+
+/// The pages of K and V that stay in VRAM where the attention is indexed: as many of the first
+/// pages as pay (the owner, 2026-12-06, #195 option (b); the first input of #211), by what
+/// `prices` measured on the devices. A page in RAM costs a decode row the cells of it the row
+/// reads, each `far_cell` more on each attention layer; a row reads at most `read_cells` cells
+/// of a layer (the indexer's dense limit), so at a context of `n` tokens it reads
+/// `read_cells / n` of a page, and all of it within `read_cells`. The page's VRAM as expert
+/// slots spares each of them `pick_share` misses a row (a layer's picks over its experts: the
+/// slot of an expert picked as often as any, more than the coldest slot the tier gives up is
+/// picked, so the gain is not understated), each an upload at most. So a page in VRAM pays at
+/// contexts up to `read_cells * cost / gain` tokens, and the pages of a sequence that long stay
+/// near; none but page 0 when the cost does not beat the gain even where a row reads all of a
+/// page. `most` caps it: the pool's pages, and what VRAM has room for. A model without experts
+/// gains nothing from the VRAM and keeps `most`.
+pub fn near_pages(prices: &[NearPrice], read_cells: u32, pick_share: f64, most: u32) -> NearPlan {
+    let page = f64::from(CELLS_PER_PAGE);
+    let cost: f64 = prices.iter().map(|p| page * p.far_cell * f64::from(p.layers)).sum();
+    let gain: f64 = prices
+        .iter()
+        .filter(|p| p.expert_bytes > 0)
+        .map(|p| p.page_bytes as f64 / p.expert_bytes as f64 * pick_share * p.upload)
+        .sum();
+    let most = most.max(1);
+    if gain <= 0.0 {
+        return NearPlan { pages: most, cost, gain, pays_to: None };
+    }
+    if cost <= gain {
+        return NearPlan { pages: 1, cost, gain, pays_to: Some(0) };
+    }
+    let pays_to = f64::from(read_cells) * cost / gain;
+    let pages = (pays_to / page).floor().clamp(1.0, f64::from(most)) as u32;
+    NearPlan { pages, cost, gain, pays_to: Some(pays_to as u64) }
+}
+
+/// The share of the room above the slots' floors that the near pages of K and V may take at
+/// most ([`near_pages`]'s `most`): as the indexer's keys of the model's own context
+/// ([`KEYS_SHARE`]), the experts keep at least as much again.
+pub const NEAR_SHARE: u64 = 2;
 
 /// The share of the room above the slots' floors that the indexer's keys of the
 /// model's own context may take on a device when the operator named no context
@@ -429,6 +493,8 @@ pub struct KvRam {
     pub tier_floor: u64,
     /// The K and V of one page in RAM, over all devices.
     pub per_page: u64,
+    /// The first pages of the pool, whose K and V lie in VRAM ([`near_pages`]).
+    pub near: u32,
 }
 
 impl KvRam {
@@ -451,7 +517,13 @@ impl KvRam {
             tier,
             tier_floor: tier_floor.min(tier),
             per_page,
+            near: 1,
         }
+    }
+
+    /// The same with the first `near` pages of the pool in VRAM ([`near_pages`]).
+    pub fn with_near(self, near: u32) -> Self {
+        Self { near: near.max(1), ..self }
     }
 
     /// The RAM the K and V of the context get when the operator names no context: what the tier
@@ -464,7 +536,7 @@ impl KvRam {
 
     /// What the K and V of a pool of `pages` take in RAM at most.
     pub fn bytes(&self, pages: u32) -> u64 {
-        u64::from(pages.saturating_sub(NEAR_PAGES)) * self.per_page
+        u64::from(pages.saturating_sub(self.near)) * self.per_page
     }
 
     /// The most pages whose K and V `bytes` of RAM hold.
@@ -472,7 +544,7 @@ impl KvRam {
         match self.per_page {
             0 => u32::MAX,
             per_page => {
-                u32::try_from(bytes / per_page).unwrap_or(u32::MAX).saturating_add(NEAR_PAGES)
+                u32::try_from(bytes / per_page).unwrap_or(u32::MAX).saturating_add(self.near)
             }
         }
     }
@@ -548,7 +620,7 @@ pub struct ContextPlan {
     pub held: u32,
     /// Whether the operator named the context.
     pub asked: bool,
-    /// Where the K and V lie: in RAM (indexed attention, [`NEAR_PAGES`] near), with the RAM
+    /// Where the K and V lie: in RAM (indexed attention, [`KvRam::near`] pages near), with the RAM
     /// they have, or all of the state in VRAM (`None`).
     pub ram: Option<KvRam>,
     /// What bounds the model's own context where the plan holds less of it.
@@ -1008,7 +1080,8 @@ mod tests {
         // for a context of 262144 tokens (a model whose own is that); its experts without a VRAM
         // slot take 12 GiB.
         let per_page = 1_392_640;
-        let ram = |free, tier| Some(KvRam { free, named: true, tier, tier_floor: 0, per_page });
+        let ram =
+            |free, tier| Some(KvRam { free, named: true, tier, tier_floor: 0, per_page, near: 1 });
         let own = |ram| ContextPlan::new(None, 262_144, u32::MAX, 1, ram);
         // `--ram 8G`: the tier wants more than the 7.8 GiB that are free, so K and V get half,
         // 3.9 GiB, which holds the model's own context.
@@ -1064,13 +1137,64 @@ mod tests {
         assert_eq!(ContextPlan::new(Some(4096), 4096, 100, 1, None).ram_verdict(1), None);
     }
 
+    /// The near pages of K and V follow what the devices measured (#195 option (b)): a page in
+    /// VRAM pays at the contexts where what a decode row saves reading it from VRAM beats the
+    /// misses its VRAM as expert slots would spare; none but page 0 where it never does; all a
+    /// model without experts has room for.
+    #[test]
+    fn the_near_pages_are_as_many_as_pay_by_what_was_measured() {
+        let mib = 1u64 << 20;
+        // The 35B on one card (10 attention layers, 1.33 MiB of K and V a page, experts of
+        // 1.66 MiB, 8 of 256 picked a row): 41 ns a cell and layer from RAM, 75 us an upload.
+        let card = NearPrice {
+            far_cell: 41e-9,
+            layers: 10,
+            page_bytes: 1_392_640,
+            expert_bytes: 1_740_000,
+            upload: 75e-6,
+        };
+        let share = 8.0 / 256.0;
+        let plan = near_pages(&[card], 2051, share, 10_000);
+        let (cost, gain) = (128.0 * 41e-9 * 10.0, 1_392_640.0 / 1_740_000.0 * share * 75e-6);
+        assert!((plan.cost - cost).abs() < 1e-12 && (plan.gain - gain).abs() < 1e-12, "{plan:?}");
+        let pays_to = (2051.0 * cost / gain) as u64;
+        assert_eq!(plan.pays_to, Some(pays_to));
+        assert_eq!(plan.pages, (pays_to / u64::from(CELLS_PER_PAGE)) as u32);
+        assert!((300..600).contains(&plan.pages), "{plan:?}");
+        // Room for fewer: as many as there is room for.
+        assert_eq!(near_pages(&[card], 2051, share, 100).pages, 100);
+        // A link that reads a cell as fast as VRAM and uploads slowly: no page beyond page 0.
+        let fast = NearPrice { far_cell: 0.5e-9, upload: 400e-6, ..card };
+        let none = near_pages(&[fast], 2051, share, 10_000);
+        assert_eq!((none.pages, none.pays_to), (1, Some(0)), "{none:?}");
+        // Two cards that share the layers: the costs and gains of both count.
+        let half = NearPrice { layers: 5, page_bytes: card.page_bytes / 2, ..card };
+        let both = near_pages(&[half, half], 2051, share, 10_000);
+        assert!((both.cost - plan.cost).abs() < 1e-12, "{both:?}");
+        assert!((both.gain - plan.gain).abs() < 1e-12, "{both:?}");
+        // A model without experts gains nothing from the VRAM: every page it has room for.
+        let dense = NearPrice { expert_bytes: 0, ..card };
+        let all = near_pages(&[dense], 2051, 0.0, 777);
+        assert_eq!((all.pages, all.pays_to), (777, None));
+        // No room at all: page 0, which the page tables need.
+        assert_eq!(near_pages(&[card], 2051, share, 0).pages, 1);
+        // The RAM the K and V of a pool take counts the pages that stay near.
+        let ram = KvRam::new((8 << 30, true), 0, (0, 0), card.page_bytes).with_near(plan.pages);
+        assert_eq!(ram.bytes(plan.pages + 10), 10 * card.page_bytes);
+        assert_eq!(ram.pages_in(10 * card.page_bytes), plan.pages + 10);
+        assert!(ram.free > 7 * 1024 * mib);
+    }
+
     #[test]
     fn the_attention_kind_is_read_from_the_metadata() {
         assert!(AttentionKind::Indexed.kv_in_ram());
         assert!(!AttentionKind::Full.kv_in_ram());
-        assert_eq!(AttentionKind::Indexed.near_pages(2049), Some(NEAR_PAGES));
-        assert_eq!(AttentionKind::Indexed.near_pages(1), None);
-        assert_eq!(AttentionKind::Full.near_pages(2049), None);
+        assert_eq!(AttentionKind::Indexed.near_pages(1, 2049), Some(1));
+        assert_eq!(AttentionKind::Indexed.near_pages(0, 2049), Some(1));
+        assert_eq!(AttentionKind::Indexed.near_pages(300, 2049), Some(300));
+        assert_eq!(AttentionKind::Indexed.near_pages(3000, 2049), None);
+        assert_eq!(AttentionKind::Indexed.near_pages(1, 1), None);
+        assert_eq!(AttentionKind::Full.near_pages(1, 2049), None);
     }
 
     #[test]

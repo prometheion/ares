@@ -28,9 +28,9 @@ use ares_gguf::Gguf;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
-    Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, page_parts,
-    page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows,
-    step_rows_for, tier_want,
+    Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, near_price,
+    page_parts, page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors,
+    step_rows, step_rows_for, tier_want,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -247,12 +247,13 @@ pub(super) fn load(
         Some(near) => tracing::info!(
             "context: {} tokens of sequence state; K and V in page-locked RAM as the sequences \
              grow into it (booked in --ram above the tier of experts, which gives the memory up; \
-             in VRAM only page 0, which the page tables name before a sequence writes them), the \
+             in VRAM the first {near} {}, as many as the measurement at load says pay), the \
              indexer's keys all in VRAM; the K and V in RAM that only the prompt cache holds \
              rank below the tier of experts and give it their memory when it wants more ({} for \
              a request of {longest} tokens): a conversation's next turn then reads its history \
              again{}",
             context.tokens,
+            if near == 1 { "page" } else { "pages" },
             Bytes(
                 u64::from(longest.div_ceil(plan::CELLS_PER_PAGE).saturating_sub(near))
                     * context.far_page
@@ -599,10 +600,11 @@ impl Planning<'_> {
     /// devices and the RAM hold it. Where the attention is indexed (the file's
     /// metadata, [`plan::AttentionKind`]) a step reads only the cells the indexer
     /// picks, so the K and V of every page but the first lie in page-locked RAM as
-    /// the sequences grow into them (`ares_model::blocks::far`,
-    /// [`plan::NEAR_PAGES`]) and the VRAM is the experts'; the indexer's keys of
-    /// every page stay in VRAM. A named context whose keys do not fit beside the
-    /// slots' floors is refused, and one whose K and V the RAM cannot hold at all;
+    /// the sequences grow into them (`ares_model::blocks::far`), as many of the
+    /// first in VRAM as pay ([`Planning::near`]), and the VRAM is the experts';
+    /// the indexer's keys of every page stay in VRAM. A named context whose keys
+    /// do not fit beside the slots' floors is refused, and one whose K and V the
+    /// RAM cannot hold at all;
     /// one whose K and V take more than the plan gives them loads with a warning
     /// that says what is left for the tier of experts and the prompt cache. Of
     /// the model's own the devices hold as much as its keys fit in half of the
@@ -645,6 +647,11 @@ impl Planning<'_> {
         };
         let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
         let context = self.options.context.unwrap_or(model_context);
+        let asked = self.options.context;
+        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
+        // the keys of the context wanted leave above the slots' floors.
+        let near = self.near(config, &placement, (&slots, &floors), &parts, wanted);
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram = kv_ram(
             self.options,
@@ -652,14 +659,18 @@ impl Planning<'_> {
             mtp,
             &placement,
             (&slots, &parts),
-            context,
+            (context, near.pages),
             far_page,
             parallel,
         )?;
-        let asked = self.options.context;
         let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
-        let fit = plan::key_pages(&slots, &floors, &parts, share);
-        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        // The near pages' K and V take the room above the floors before the keys.
+        let near_floors: Vec<u64> = floors
+            .iter()
+            .zip(&parts)
+            .map(|(floor, (kv, _))| floor + kv * u64::from(near.pages))
+            .collect();
+        let fit = plan::key_pages(&slots, &near_floors, &parts, share);
         let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
@@ -724,7 +735,7 @@ impl Planning<'_> {
             Some(Ok(verdict)) => tracing::info!("plan: {}", verdict.said),
             None => {}
         }
-        let near_pages = kind.near_pages(all);
+        let near_pages = kind.near_pages(near.pages, all);
         let near = near_pages.unwrap_or(all);
         let far_most = far_page * u64::from(all - near);
         tracing::info!(
@@ -743,7 +754,7 @@ impl Planning<'_> {
                 " and K and V of page 0, which the page tables name before a sequence writes them"
                     .to_owned()
             } else {
-                format!(" and K and V of {near} pages")
+                format!(" and K and V of the first {near} pages")
             },
             join(floors.iter().map(|b| Bytes(*b).to_string()), " and "),
             all - near,
@@ -758,6 +769,101 @@ impl Planning<'_> {
             why: plan.why(),
             spread,
         })
+    }
+
+    /// The first pages of K and V that stay in VRAM ([`plan::near_pages`]): measured on every
+    /// device with attention layers of the trial `placement` (`slots` and `floors` per device,
+    /// `parts` what a page takes there in K and V and in the indexer's keys), within half of the
+    /// room the indexer's keys of `wanted` pages leave above the slots' floors
+    /// ([`plan::NEAR_SHARE`]), and logged. A device whose measurement fails keeps page 0 alone
+    /// near, and the log says why.
+    fn near(
+        &self,
+        config: &Config,
+        placement: &Placement,
+        (slots, floors): (&[u64], &[u64]),
+        parts: &[(u64, u64)],
+        wanted: u32,
+    ) -> plan::NearPlan {
+        let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
+        let expert = experts / (config.n_layer * config.experts.count).max(1) as u64;
+        let room = slots
+            .iter()
+            .zip(floors)
+            .zip(parts)
+            .filter(|(_, (kv, _))| *kv > 0)
+            .map(|((room, floor), (kv, keys))| {
+                let left = room.saturating_sub(floor + keys * u64::from(wanted));
+                u32::try_from(left / plan::NEAR_SHARE / kv).unwrap_or(u32::MAX)
+            })
+            .min()
+            .unwrap_or(0);
+        let most = room.min(wanted);
+        let mut prices = Vec::new();
+        let mut said = Vec::new();
+        for (d, (kv, _)) in parts.iter().enumerate().filter(|(_, (kv, _))| *kv > 0) {
+            let ordinal = self.held[d].device.ordinal();
+            match near_price(&self.devices[d], config, self.asked.kv, expert) {
+                Ok(price) => {
+                    let layers = (*kv / price.layer_bytes.max(1)) as u32;
+                    said.push(format!(
+                        "device {ordinal}: a cell read from RAM costs a decode row {:.1} ns more \
+                         per layer than from VRAM ({layers} attention layers, measured over \
+                         {} cells), an expert's upload ({}) {:.0} us (measured in {} ms)",
+                        price.far_cell * 1e9,
+                        price.cells,
+                        Bytes(expert),
+                        price.upload * 1e6,
+                        price.took.as_millis()
+                    ));
+                    prices.push(plan::NearPrice {
+                        far_cell: price.far_cell,
+                        layers,
+                        page_bytes: *kv,
+                        expert_bytes: expert,
+                        upload: price.upload,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "plan: the price of K and V in RAM could not be measured on device \
+                         {ordinal} ({e}); K and V of page 0 alone stay in VRAM"
+                    );
+                    return plan::NearPlan { pages: 1, cost: 0.0, gain: 0.0, pays_to: Some(0) };
+                }
+            }
+        }
+        let pick_share = config.experts.used as f64 / config.experts.count.max(1) as f64;
+        let read = config.indexer.dense_limit() as u32;
+        let near = plan::near_pages(&prices, read, pick_share, most);
+        let verdict = match near.pays_to {
+            Some(0) => "so no page pays to stay in VRAM: K and V of page 0 alone, which the page \
+                        tables name before a sequence writes them, stay there"
+                .to_owned(),
+            Some(tokens) if near.pages < most => format!(
+                "so a page in VRAM pays up to a context of {tokens} tokens: K and V of the first \
+                 {} pages stay there",
+                near.pages
+            ),
+            Some(tokens) => format!(
+                "so a page in VRAM pays up to a context of {tokens} tokens; K and V of the first \
+                 {} pages stay there, as many as half of the room above the slots' floors \
+                 beside the indexer's keys holds",
+                near.pages
+            ),
+            None => format!("K and V of the first {} pages stay in VRAM", near.pages),
+        };
+        tracing::info!(
+            "plan: near pages of K and V: {}; a page in RAM costs a decode row up to {:.1} us of \
+             attention (where the row reads all of it, within {read} cells), its VRAM as expert \
+             slots spares up to {:.1} us of misses ({:.3} of a layer's experts picked a row), \
+             {verdict}",
+            join(said.iter(), "; "),
+            near.cost * 1e6,
+            near.gain * 1e6,
+            pick_share,
+        );
+        near
     }
 
     /// The rows of the steps for `longest` tokens in `pages` pages: a prompt
@@ -865,12 +971,13 @@ fn kv_ram(
     mtp: Option<&Gguf>,
     placement: &Placement,
     (slots, parts): (&[u64], &[(u64, u64)]),
-    context: u32,
+    (context, near): (u32, u32),
     per_page: u64,
     parallel: u32,
 ) -> Result<plan::KvRam, LoadError> {
     let pages = plan::pool_pages(context, parallel);
-    let near = u64::from(plan::NEAR_PAGES.min(pages));
+    let near_pages = near.clamp(1, pages.max(1));
+    let near = u64::from(near_pages);
     let room: Vec<u64> = slots
         .iter()
         .zip(parts)
@@ -886,7 +993,8 @@ fn kv_ram(
         checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
         (tier.want, tier.floor),
         per_page,
-    ))
+    )
+    .with_near(near_pages))
 }
 
 /// What a load of a model would come to on devices that are not open.
@@ -897,6 +1005,10 @@ pub(crate) struct Outlook {
     pub(crate) experts: u64,
     /// The bytes of one expert.
     pub(crate) expert: u64,
+    /// The context the plan gives, for all sequences together, and what its K and V take of the
+    /// RAM at their most (0 where `--ram` is not named: the outlook knows no RAM then).
+    pub(crate) context: u32,
+    pub(crate) kv_ram: u64,
 }
 
 /// What a load with `options` would do with the model of `gguf` on `devices` (CUDA devices, of
@@ -970,7 +1082,9 @@ pub(super) fn outlook(
         let context = options.context.unwrap_or(model_context);
         // The drafters' files are not open here: the MTP block's experts count in
         // `drafter_bytes` alone.
-        kv_ram(options, gguf, None, &placement, (&slots, &parts), context, per_page, parallel)
+        // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
+        let near = (context, 1);
+        kv_ram(options, gguf, None, &placement, (&slots, &parts), near, per_page, parallel)
     });
     let ram = ram.transpose()?;
     let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
@@ -1008,13 +1122,11 @@ pub(super) fn outlook(
         slots: slots().map(|bytes| bytes - transit.min(bytes / 8)).collect(),
         experts,
         expert,
+        context: context.context(),
+        kv_ram,
     })
 }
 
-    /// The context the plan gives, for all sequences together, and what its K and V take of the
-    /// RAM at their most (0 where `--ram` is not named: the outlook knows no RAM then).
-    pub(crate) context: u32,
-    pub(crate) kv_ram: u64,
 /// What the MTP block keeps on the device with the head besides its dense tensors: its pools
 /// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
 /// page-locked RAM).
@@ -1122,8 +1234,6 @@ fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u3
         tracing::warn!(
             "the expert slots cannot lend for a prompt read layer by layer: a prompt read \
              alone takes steps of {own_rows} rows"
-        context: context.context(),
-        kv_ram,
         );
     } else if model.max_rows() > own_rows {
         tracing::info!(

@@ -300,8 +300,9 @@ on the second; what the cards have left is slots for experts. The context
 costs slots; without `--context` it is the model's own (the owner's rule of
 2026-11-22, for both models; 262 144 cells for Flash-Next) as far as its keys
 fit, see below. Its K and V lie
-in page-locked RAM as sequences grow into them, all but those of page 0 (see
-"K and V beyond VRAM" below, `plan::NEAR_PAGES`), and the indexer's keys of
+in page-locked RAM as sequences grow into them, all but those of the first pages that pay to
+stay in VRAM by a measurement at load (see "K and V beyond VRAM" below, `plan::near_pages`), and
+the indexer's keys of
 every page in VRAM. A context named with `--context` (for all sequences
 together, so it may be larger than the model's own: four sequences of 131 072
 cells are `--context 524288`; a request still holds at most the model's own)
@@ -359,11 +360,33 @@ slots, and decode was 11 to 22 % slower for it ("What the second card is
 for"). One mechanism serves both the context beyond VRAM and the VRAM it gave
 the tier. Until 2026-12-06 the K and V of the first pages stayed in VRAM, up to
 a thirty-second of the room for slots; since then (the owner's design: the
-VRAM is the experts') only page 0's do, which the page tables name before a
+VRAM is the experts') only page 0's did, which the page tables name before a
 driver writes them (`Options::near_pages` is at least 1), and the K and V of
-every other page lie in RAM whatever the context. What that costs a step and
+every other page lay in RAM whatever the context; a short turn after a history
+of 30k tokens was 32 % slower for it (#195). What that costs a step and
 gives the tier is measured in
 [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md).
+
+**Near pages by a measurement at load** (the owner, 2026-12-06; #195 option (b), the first
+input of #211). The load measures on every device with attention layers what a cell of K and
+V costs a decode row's attention from page-locked RAM against VRAM (`near_price` in
+`runtime/near.rs`: the decode attention of the model's geometry over a context four times
+what a row reads, once with the table naming the pool and once the same bytes in host memory,
+as `crates/cuda/examples/far_attention_bench.rs` does), and what an expert's upload takes
+there. `plan::near_pages` weighs them: a page in RAM costs a decode row
+`128 x far_cell x layers` where the row reads all of it (a context within the indexer's dense
+limit, 2051 cells), and `dense_limit / n` of that at a context of `n`; its VRAM as expert
+slots spares a row `page bytes / expert bytes x used / count` misses, each an upload at most
+(the CPU computes a miss when that is cheaper, which is not known before the store ran; a
+layer's average pick rate is more than the coldest slot's). A page in VRAM pays at contexts up
+to `dense_limit x cost / gain` tokens, and that many of the first pages stay near, at least
+page 0 and at most what half of the room above the slots' floors beside the indexer's keys
+holds (`plan::NEAR_SHARE`). The costs and gains of all devices count, and the pool takes one
+number: the runtime books far pages by page (`FarPages::first`). Zero pages beyond page 0 is a
+result the log says as such. A model without experts gains nothing from the VRAM and keeps as
+many as it has room for (the dense pipeline takes the same call once it has far pools). The
+load says what it measured and decided (`plan: near pages of K and V: ...`); the outlook
+(`ares setup`, the self-check) measures nothing and counts page 0 alone.
 
 - *Where a page is.* The K/V group of the attention layers keeps the converted
   entries of pages `0..near` in the pool on the device as before, those of the
@@ -385,10 +408,10 @@ gives the tier is measured in
   RTX 4070, 128 MiB since.
 - *Which pages are far.* The pool hands out its lowest free page first
   (`PagePool`), so a sequence's cells lie in VRAM up to the `near`-th page of
-  the pool and in RAM from there on. With `plan::NEAR_PAGES` 1 (a mixture
-  since 2026-12-06) only page 0 is near, and every sequence's K and V lie in
-  RAM. Its newest cells are then written over the link
-  (12 x 1088 bytes a decode row: nothing).
+  the pool and in RAM from there on: the first sequence of a fresh pool has its
+  first `near` pages in VRAM (`plan::near_pages`). Where only page 0 is near,
+  every sequence's K and V lie in RAM, and its newest cells are written over
+  the link (12 x 1088 bytes a decode row: nothing).
 - *Memory.* The far pool is address space (`MAP_NORESERVE`), of which pieces
   of about 64 MiB over all layers are locked and mapped for the device
   (`cuMemHostRegister` with the device map; a device must read registered

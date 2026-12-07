@@ -509,3 +509,53 @@ and leaves the block out only where both pairs say so, and its verdict is kept p
 way of measuring. Its time per weigh was, with two measured loads: 159 to 194 s on one card, 60 s on
 two cards and 883 s on the small machine; the third measured load adds one load and one
 measurement.
+
+## The rest of the memory plan (2026-12-07, branch `model/memory-plan-rest`)
+
+The 35B `UD-Q4_K_XL` on the RTX 4070 alone (`--devices 0 --ram 14G --parallel 1`), the server,
+prompts of 30 453 and 121 332 tokens (`/var/tmp/ares-memrest/unload.sh`); other agents' builds
+loaded the machine (loads 4 to 120 at the starts).
+
+**Near pages measured at load** (#195 option (b)). What the load measured and decided, one line
+per load (`plan: near pages of K and V`):
+
+| Load | A cell from RAM, per layer | An expert's upload (2.0 MiB) | A page in RAM, a row | Its VRAM as slots, a row | Pays up to | Near pages |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (two rounds) | 77.0 ns | 104 us | 98.5 us | 2.2 us | 93 042 tokens | 726 |
+| 2 (two rounds) | 144.7 ns | 149 us | 185.2 us | 3.1 us | 122 294 tokens | 955 |
+| 3 (two rounds) | 87.8 ns | 104 us | 112.4 us | 2.2 us | 106 535 tokens | 832 |
+| 4 (two rounds, 1M context) | 82.6 ns | 103 us | 105.8 us | 2.1 us | 101 298 tokens | 791 |
+| 5 (two rounds, 1M context) | 60.5 ns | 86 us | 77.4 us | 1.8 us | 88 979 tokens | 695 |
+| 6 (two rounds, 1M context) | 68.1 ns | 91 us | 87.1 us | 1.9 us | 94 635 tokens | 739 |
+| 7 (three rounds) | 64.8 ns | 85 us | 83.0 us | 1.8 us | 96 032 tokens | 750 |
+| 8 (three rounds) | 71.2 ns | 84 us | 91.2 us | 1.8 us | 106 383 tokens | 831 |
+
+Other agents' builds ran beside every load (the machine's load 4 to 120): where the link and the
+host's memory were busy both prices rose (load 2), the cell's more than the upload's.
+
+The 77 ns a cell and layer agree with the attention measured in the tool on 2026-12-06 (1.2 ms
+more a decode step past 32k tokens: 2 048 cells x 10 layers x 59 ns). A page read whole costs a
+decode row 43 to 60 times what its VRAM spares as expert slots (0.8 slots, each picked 8 times in
+256), so a page in VRAM pays up to 89k to 122k tokens of a sequence, and some 700 to 950 of the
+first pages stay near: 0.9 to 1.2 GiB of the 8.6 GiB for slots on this card. The count varies by
+about a third between loads on a busy machine; the measurement takes 21 to 576 ms. Whether the
+count is faster than page 0 alone in decode and in a short turn after a history is owed an A B A B
+(`/var/tmp/ares-memrest/testing-owed.md`).
+
+**What an unload leaves in RAM** (the 2.25 GiB on the RTX 4080 tester). Three loads and unloads of
+one server, `--context 262144`, then two at `--context 1048576`, then one with
+`MALLOC_ARENA_MAX=2`:
+
+| Run | After each unload (14.0 to 14.3 GiB loaded) | Where |
+| --- | --- | --- |
+| 262 144, three cycles | 614, 665, 617 MiB | anonymous mappings of 61 to 128 MiB, each 20 to 60 MiB resident: glibc's per-thread arenas |
+| 1 048 576, two cycles | 569, 589 MiB | the same |
+| 1 048 576, two arenas | 591 MiB | 496 MiB in `[heap]`: the same memory, in the main arena |
+| 262 144, `malloc_trim(0)` after the unload (the fix), two cycles | 71, 58 MiB | |
+
+It does not grow from load to load and does not follow the context: it is memory the engine's
+threads freed and the allocator kept (a heap of 64 MiB per thread that allocated, of which only the
+free top is given back), reused by the next load. The unload now gives it back
+(`malloc_trim(0)`, `Loaded::unload`). The engine stopped in 1.1 to 5.2 s in the runs before the fix
+and in 4.5 and 5.1 s with it (the stop joins the threads of a model that has just answered; the
+trim is not seen in it); the loads took 6.2 to 18.4 s.

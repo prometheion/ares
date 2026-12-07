@@ -51,6 +51,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | One RAM limit | `--ram` covers all page-locked memory; the engine gives memory back when the machine needs it; in a container or a systemd scope it keeps to the group's memory limit (cgroup v2 and v1) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a device that drives a display or that other programs use keeps a reserve for them without asking |
 | Usage profile | Flash-Next fills its expert tiers from a profile of use at the start |
+| K and V in RAM, near pages measured | a mixture's K and V lie in page-locked RAM as sequences grow; the first pages stay in VRAM as far as the load measures that they pay (what a cell read over the link costs a decode step against the misses their VRAM as expert slots would spare), and the log says what it measured |
 
 ## API
 
