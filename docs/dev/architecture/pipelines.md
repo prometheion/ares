@@ -301,9 +301,8 @@ Gated DeltaNet, Qwen Sparse Attention (QSA: attention whose cells an indexer pic
 residual of several streams with a stream mixer in front of each half and of the head (hc),
 an MTP block, and a dense SwiGLU in place of the experts; most likely no n-gram table.
 llama.cpp converts it to the same GGUF architecture, `qwen4exp`, with `feed_forward_length`
-and `blk.N.ffn_{gate,up,down}` in place of the expert tensors. The design, its facts and its
-sums: `/var/tmp/ares-qwen4dense/design.md` (2026-12-06, with its review), whose facts about
-the model belong in a study under `docs/dev/studies/`.
+and `blk.N.ffn_{gate,up,down}` in place of the expert tensors. What is known of the model and
+what is a guess: [studies/qwen4-dense.md](../studies/qwen4-dense.md).
 
 **One architecture, two pipelines, shared blocks.** `qwen4exp` stays one architecture (its
 configuration, tensors, reference and made-up models). A file whose layers have experts runs
@@ -344,7 +343,8 @@ single stream.
 **The steps**, each a pull request with its test (the design's D-items; owners in
 parentheses where an agent runs now):
 
-- **Q1** (docs): this section (done) and the study of the model's facts.
+- **Q1** (docs, done): this section and the study of the model's facts
+  ([studies/qwen4-dense.md](../studies/qwen4-dense.md)).
 - **Q2** (`ares-gpu`, `ares-cuda`): traits for the indexer (`indexer_window`, `indexer_commit`,
   `block_scores`, `select`, `hand_over`), the stream mixer (`read_down`, `read_up`,
   `stream_norm`, `stream_write_norm`, `squash`, `mix_quant`) and the n-gram block, with
