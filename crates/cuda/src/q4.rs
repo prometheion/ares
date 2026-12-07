@@ -379,6 +379,8 @@ pub struct Q4Kernels {
     /// size: (`down` or `up`, the kernel's type and whether it decodes by the type at run
     /// time, threads, blocks wanted).
     rooms: Arc<Mutex<Vec<(RoomKey, Room)>>>,
+    /// The write of a read's first launch alone.
+    read_write: Function,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -413,6 +415,7 @@ impl Q4Kernels {
             reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?, device)?,
             read_any: Read::load(&module, "_any", device)?,
             rooms: Arc::default(),
+            read_write: module.function("ares_q4_read_write")?,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
@@ -1513,49 +1516,47 @@ impl Q4Kernels {
         };
         let (peer_out, peer_flags, token) =
             peer.map_or((null, null, 0), |p| (p.data, p.flags, p.token));
-        let mut function = self.reads_of(GgmlType::F32)?.function(false, rows);
-        let mut plan = DownPlan { tiles: 1, tile_rows: 1, stage_rows: 1, pitch: 16, ring: 1 };
-        let mut shared = 0;
-        let (weights, xn, down, inject, types, codes) = match norm {
-            Some((weights, xn, down, inject)) => {
-                let down_ty = down.code(hc * n)?;
-                let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?;
-                // The read of `down`'s type, which decodes another type of `inject` by its id;
-                // the read that decodes everything by its type where its registers do not
-                // allow blocks this wide.
-                let mut read = self.reads_of(down.ty)?;
-                if threads > read.max_threads {
-                    read = &self.read_any;
-                }
-                function = read.function(false, rows);
-                if rank == 0 || rank > READ_MAX_RANK {
-                    return Err(invalid("read", format!("a mixer of rank {rank}")));
-                }
-                // As many blocks as the device keeps at once, cut into tiles of rows: each
-                // block multiplies its stream's part of its rows, which it reads once for a
-                // group of rows of activations, and the blocks' copies of their rows into
-                // shared memory, all started at once where they fit, fill the bus.
-                let room = self.room(false, rows, read, threads, None)?;
-                let blocks = room.blocks * self.device.info().multiprocessors;
-                plan = DownPlan::new(
-                    blocks,
-                    room.shared,
-                    (hc, n, rank),
-                    down.ty,
-                    inject.map(|m| m.ty),
-                );
-                shared = plan.shared();
-                (
-                    weights,
-                    xn,
-                    down.ptr,
-                    inject.map_or(null, |m| m.ptr),
-                    down_ty | (inject_ty.unwrap_or(0) << 8),
-                    (block_code(down.ty), inject.map_or(0, |m| block_code(m.ty))),
-                )
-            }
-            None => (null, null, null, null, 0, (0, 0)),
+        let Some((weights, xn, down, inject)) = norm else {
+            // The write alone: a block per stream and row.
+            check_all_aligned("read", &[r_src, r_dst, own, peer_out], 16)?;
+            let args = Args::new()
+                .ptr(r_src)
+                .ptr(r_dst)
+                .ptr(own)
+                .ptr(peer_out)
+                .ptr(peer_flags)
+                .u32(token)
+                .ptr(inj)
+                .u32(hc)
+                .u32(n);
+            // SAFETY: the argument list matches ares_q4_read_write; the ranges are the caller's
+            // guarantee.
+            return unsafe {
+                self.read_write.launch(stream, [hc, rows, 1], [threads, 1, 1], 0, args)
+            };
         };
+        let down_ty = down.code(hc * n)?;
+        let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?;
+        // The read of `down`'s type, which decodes another type of `inject` by its id; the read
+        // that decodes everything by its type where its registers do not allow blocks this wide.
+        let mut read = self.reads_of(down.ty)?;
+        if threads > read.max_threads {
+            read = &self.read_any;
+        }
+        let function = read.function(false, rows);
+        if rank == 0 || rank > READ_MAX_RANK {
+            return Err(invalid("read", format!("a mixer of rank {rank}")));
+        }
+        // As many blocks as the device keeps at once, cut into tiles of rows: each block
+        // multiplies its stream's part of its rows, which it reads once for a group of rows of
+        // activations, and the blocks' copies of their rows into shared memory, all started at
+        // once where they fit, fill the bus.
+        let room = self.room(false, rows, read, threads, None)?;
+        let blocks = room.blocks * self.device.info().multiprocessors;
+        let plan = DownPlan::new(blocks, room.shared, (hc, n, rank), down.ty, inject.map(|m| m.ty));
+        let codes = block_code(down.ty) | (inject.map_or(0, |m| block_code(m.ty)) << 16);
+        let (down, inject) = (down.ptr, inject.map_or(null, |m| m.ptr));
+        let types = down_ty | (inject_ty.unwrap_or(0) << 8);
         check_all_aligned("read", &[r_src, r_dst, own, peer_out, weights, xn, down, inject], 16)?;
         let args = Args::new()
             .ptr(r_src)
@@ -1574,15 +1575,14 @@ impl Q4Kernels {
             .u32(n)
             .u32(rank)
             .f32(eps)
-            .u32(if norm.is_some() { rows } else { 1 })
+            .u32(rows)
             .u32(plan.code())
             .u32(plan.pitch)
-            .u32(codes.0 | (codes.1 << 16));
-        let blocks = hc * (plan.tiles + u32::from(inject != DevicePtr::NULL));
-        let grid = if norm.is_some() { [blocks, 1, 1] } else { [blocks, rows, 1] };
+            .u32(codes);
+        let blocks = hc * (plan.tiles + u32::from(inject != null));
         // SAFETY: the argument list matches the ares_q4_read_down kernels (one per type of
         // `down`); the ranges are the caller's guarantee.
-        unsafe { function.launch(stream, grid, [threads, 1, 1], shared, args) }
+        unsafe { function.launch(stream, [blocks, 1, 1], [threads, 1, 1], plan.shared(), args) }
     }
 
     /// The second launch of a fused read: `lo = silu(down / hc)`, `gate = up

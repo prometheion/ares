@@ -304,12 +304,12 @@ struct AresQ4Any {
     }
 };
 
-// The products and sums of the read kernels are rounded as written: the compiler fuses a
-// multiply and an add where it likes, and it likes differently in the launches for one row and
-// for several, whose sums must agree to the bit (drafts must not change a token).
+// The dot product of four values with the multiplies and adds it fuses named, so that no other
+// fusion is left to the compiler: it fused where it liked, and it liked differently in the
+// launches for one row and for several, whose sums must agree to the bit (drafts must not
+// change a token). An add of a dot product to a sum has no multiply to fuse.
 static __device__ __forceinline__ float ares_q4_dot4(float4 a, float4 b) {
-    return __fadd_rn(__fadd_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)),
-                     __fadd_rn(__fmul_rn(a.z, b.z), __fmul_rn(a.w, b.w)));
+    return fmaf(a.y, b.y, a.x * b.x) + fmaf(a.w, b.w, a.z * b.z);
 }
 
 // Starts the copy of the `len` bytes at `src` into shared memory at `dst` by the threads of the
@@ -403,7 +403,7 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
 #pragma unroll
                 for (int t = 0; t < G; t++) {
                     if (G == 1 || static_cast<uint32_t>(t) < rows) {
-                        acc[t] = __fadd_rn(acc[t], ares_q4_dot4(x, v[t][k]));
+                        acc[t] += ares_q4_dot4(x, v[t][k]);
                     }
                 }
             }
@@ -431,6 +431,48 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
     }
 }
 
+// The write of the first launch alone, for any number of rows (a step that reads its mixers
+// with the separate kernels): block (c, row) of grid (hc, rows) writes stream c of row `row`, as
+// ares_q4_read_down_t writes it.
+ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* block_out, const float* peer_out,
+                               const uint32_t* peer_flags, uint32_t token, const float* inj, uint32_t hc,
+                               uint32_t n) {
+    __shared__ uint32_t arrived;
+    const uint32_t c = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t chunks = n >> 2;
+    if (peer_out != nullptr) {
+        if (threadIdx.x == 0) {
+            const bool there = ares_q4_wait(&peer_flags[row], token);
+            __threadfence();
+            arrived = there ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+    const bool ok = peer_out == nullptr || arrived != 0;
+    const float factor = 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc));
+    const size_t at = (static_cast<size_t>(row) * hc + c) * chunks;
+    const float4* src4 = reinterpret_cast<const float4*>(r_src) + at;
+    for (uint32_t i = threadIdx.x; i < chunks; i += blockDim.x) {
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (block_out != nullptr) {
+            o = (reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks)[i];
+        }
+        if (peer_out != nullptr) {
+            const float4 p = (reinterpret_cast<const float4*>(peer_out) + static_cast<size_t>(row) * chunks)[i];
+            o = make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w);
+        }
+        const float4 x = src4[i];
+        float4 y = make_float4(fmaf(o.x, factor, x.x), fmaf(o.y, factor, x.y), fmaf(o.z, factor, x.z),
+                               fmaf(o.w, factor, x.w));
+        if (!ok) {
+            const float nan = __int_as_float(0x7fc00000);
+            y = make_float4(nan, nan, nan, nan);
+        }
+        (reinterpret_cast<float4*>(r_dst) + at)[i] = y;
+    }
+}
+
 // The first launch of a read. Grid (hc * (tiles + 1 when inject is not null)): block
 // c * (that) + tile has stream c of every row, and a tile of the rows of `down` (`tile_rows`
 // each; tile `tiles` is the `hc` rows of `inject`). Each block copies the part of its rows
@@ -438,7 +480,7 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
 // apart, `ring` stages on their way at once, and multiplies the rows of activations with
 // them, `G` at a time (in its registers): the weights are read once for that many.
 // `blockDim.x` is n / 8 rounded up to whole warps, at least 64; n is a multiple of 32; rows at
-// most ARES_MAX_BATCH, or any number for the write alone with grid (hc, rows).
+// most ARES_MAX_BATCH. `norm` is not null: the write alone is ares_q4_read_write.
 //
 //   write (block_out or peer_out not null):
 //     r_dst[row][c] = r_src[row][c] + (block_out[row] + peer_out[row]) * 2 * sigmoid(inj[row][c] / hc)
@@ -468,17 +510,6 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                                                            float eps, uint32_t rows, uint32_t plan, uint32_t pitch,
                                                            uint32_t blocks) {
     const uint32_t hc = (shape >> 16) & 0xffu;
-    if (gridDim.y > 1) {
-        // The write alone (no norm) of any number of rows: block (c, row) writes row `row`.
-        const size_t row = blockIdx.y;
-        r_src += row * hc * n;
-        r_dst += row * hc * n;
-        block_out = block_out != nullptr ? block_out + row * n : nullptr;
-        peer_out = peer_out != nullptr ? peer_out + row * n : nullptr;
-        peer_flags = peer_flags != nullptr ? peer_flags + row : nullptr;
-        inj = inj != nullptr ? inj + row * hc : nullptr;
-        rows = 1;
-    }
     const uint32_t tiles = shape >> 24;
     const uint32_t all_tiles = tiles + (inject != nullptr ? 1u : 0u);
     float* injp = downp + static_cast<size_t>(rows) * hc * rank;
@@ -597,7 +628,7 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                         }
                     }
                     v[t][k] = x;
-                    ssq[t] = __fadd_rn(ssq[t], ares_q4_dot4(x, x));
+                    ssq[t] += ares_q4_dot4(x, x);
                 }
             }
         }
@@ -763,7 +794,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
 #pragma unroll
                 for (int t = 0; t < G; t++) {
                     if (G == 1 || static_cast<uint32_t>(t) < rows) {
-                        acc[t] = __fadd_rn(acc[t], ares_q4_dot4(x, lo4[t * chunks + k]));
+                        acc[t] += ares_q4_dot4(x, lo4[t * chunks + k]);
                     }
                 }
             }
