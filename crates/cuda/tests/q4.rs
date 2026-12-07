@@ -348,6 +348,64 @@ fn read_reference(
     (m, inj)
 }
 
+/// A fused read (`read_down`, then `read_up`, no write in front) of `rows` rows of the residual
+/// `r` normed by `norm`, with the matrices `down`, `inject` and `up` each in its own type: the
+/// mixed input (`rows * n`) and the inject values (`rows * hc`).
+fn fused_read(
+    gpu: &Gpu,
+    (r, norm): (&DeviceBuffer, &DeviceBuffer),
+    [(down_ty, down), (inject_ty, inject), (up_ty, up)]: [(GgmlType, &[u8]); 3],
+    (rows, hc, n, rank): (usize, usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    let d = hc * n;
+    let act_bytes = act::Layout::of((rows * n) as u64).bytes;
+    let (down_b, inject_b, up_b) = (gpu.bytes(down), gpu.bytes(inject), gpu.bytes(up));
+    let xn = gpu.empty((rows * d * 4) as u64);
+    let partials = gpu.empty(Q4Kernels::read_partials(rows as u32, hc as u32, rank as u32) * 4);
+    let act = gpu.empty(act_bytes);
+    let inj = gpu.empty((rows * hc * 4) as u64);
+    let matrix = |b: &DeviceBuffer, ty: GgmlType| MixerMatrix { ptr: b.ptr(), ty };
+    unsafe {
+        gpu.q4
+            .read_down(
+                &gpu.stream,
+                r.ptr(),
+                r.ptr(),
+                None,
+                Some((
+                    norm.ptr(),
+                    xn.ptr(),
+                    matrix(&down_b, down_ty),
+                    Some(matrix(&inject_b, inject_ty)),
+                )),
+                partials.ptr(),
+                rows as u32,
+                hc as u32,
+                n as u32,
+                rank as u32,
+                EPS,
+            )
+            .unwrap();
+        gpu.q4
+            .read_up(
+                &gpu.stream,
+                xn.ptr(),
+                partials.ptr(),
+                matrix(&up_b, up_ty),
+                act.ptr(),
+                Some(inj.ptr()),
+                None,
+                rows as u32,
+                hc as u32,
+                n as u32,
+                rank as u32,
+            )
+            .unwrap();
+    }
+    let m = gpu.read_at(&act, act_bytes - (rows * n * 4) as u64, rows * n);
+    (m, gpu.read(&inj, rows * hc))
+}
+
 /// The fused read of the stream mixer (`read_down`, `read_up`) with its three matrices in
 /// every weight type: the mixed input and the inject values are those of the f64 formulas
 /// over the decoded weights, and a quantized type gives the bits of its decoded copy in F32,
@@ -385,54 +443,12 @@ fn the_fused_read_takes_every_weight_type() {
                 let (r_b, norm_b) = (gpu.floats(&r), gpu.floats(&norm));
                 // A read of the first `rows` rows of `r`.
                 let run = |rows: usize, ty: GgmlType, down: &[u8], inject: &[u8], up: &[u8]| {
-                    let act_bytes = act::Layout::of((rows * n) as u64).bytes;
-                    let (down_b, inject_b, up_b) =
-                        (gpu.bytes(down), gpu.bytes(inject), gpu.bytes(up));
-                    let xn = gpu.empty((rows * d * 4) as u64);
-                    let partials = gpu
-                        .empty(Q4Kernels::read_partials(rows as u32, hc as u32, rank as u32) * 4);
-                    let act = gpu.empty(act_bytes);
-                    let inj = gpu.empty((rows * hc * 4) as u64);
-                    let matrix = |b: &DeviceBuffer| MixerMatrix { ptr: b.ptr(), ty };
-                    unsafe {
-                        gpu.q4
-                            .read_down(
-                                &gpu.stream,
-                                r_b.ptr(),
-                                r_b.ptr(),
-                                None,
-                                Some((
-                                    norm_b.ptr(),
-                                    xn.ptr(),
-                                    matrix(&down_b),
-                                    Some(matrix(&inject_b)),
-                                )),
-                                partials.ptr(),
-                                rows as u32,
-                                hc as u32,
-                                n as u32,
-                                rank as u32,
-                                EPS,
-                            )
-                            .unwrap();
-                        gpu.q4
-                            .read_up(
-                                &gpu.stream,
-                                xn.ptr(),
-                                partials.ptr(),
-                                matrix(&up_b),
-                                act.ptr(),
-                                Some(inj.ptr()),
-                                None,
-                                rows as u32,
-                                hc as u32,
-                                n as u32,
-                                rank as u32,
-                            )
-                            .unwrap();
-                    }
-                    let m = gpu.read_at(&act, act_bytes - (rows * n * 4) as u64, rows * n);
-                    (m, gpu.read(&inj, rows * hc))
+                    fused_read(
+                        &gpu,
+                        (&r_b, &norm_b),
+                        [(ty, down), (ty, inject), (ty, up)],
+                        (rows, hc, n, rank),
+                    )
                 };
                 let (m, inj) = run(rows, ty, &down, &inject, &up);
                 // A row read alone gives the bits it gets beside others: drafts must not change
@@ -472,6 +488,75 @@ fn the_fused_read_takes_every_weight_type() {
                     "{ty}: the read differs from that of the decoded copy in F32"
                 );
             }
+        }
+    }
+}
+
+/// The fused read with `inject` in another type than `down` (a file may store `hc_*_inject`
+/// apart from `hc_*_down`): the inject tile then decodes with the decoder by the type at run
+/// time, its own block size and run of bytes, in a stage pitch made for the wider of the two
+/// types. The results are those of the f64 formulas, the bits of the decoded copy in F32, and a
+/// row read alone gives the bits it gets beside others.
+#[test]
+fn the_fused_read_takes_inject_in_another_type_than_down() {
+    let Some(gpus) = gpus() else { return };
+    let pairs = [
+        (GgmlType::Q8_0, GgmlType::F32),
+        (GgmlType::Q8_0, GgmlType::BF16),
+        (GgmlType::Q4_K, GgmlType::F32),
+        (GgmlType::Q4_K, GgmlType::BF16),
+        (GgmlType::Q5_K, GgmlType::Q8_0),
+        (GgmlType::BF16, GgmlType::Q8_0),
+        (GgmlType::F32, GgmlType::Q4_K),
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x51c7_2e09_d4a3_8b61);
+        eprintln!("  {}", gpu.name());
+        for (down_ty, inject_ty) in pairs {
+            let bv = down_ty.block_values().max(inject_ty.block_values()) as usize;
+            let (hc, n, rank) = if 320 % bv == 0 { (4, 2560, 320) } else { (4, 512, 256) };
+            let d = hc * n;
+            let decode = |ty: GgmlType, bytes: &[u8], values: usize| -> Vec<f32> {
+                let mut out = vec![0f32; values];
+                ares_quant::dequantize(ty, bytes, &mut out).unwrap();
+                out
+            };
+            let f32_bytes =
+                |w: &[f32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let down = random_blocks(&mut rng, down_ty, rank * d / down_ty.block_values() as usize);
+            let inject =
+                random_blocks(&mut rng, inject_ty, hc * d / inject_ty.block_values() as usize);
+            let up = random_blocks(&mut rng, down_ty, d * rank / down_ty.block_values() as usize);
+            let (down_w, inject_w, up_w) = (
+                decode(down_ty, &down, rank * d),
+                decode(inject_ty, &inject, hc * d),
+                decode(down_ty, &up, d * rank),
+            );
+            let rows = 5;
+            let r = rng.floats(rows * d, 3.0);
+            let norm = rng.floats(d, 1.5);
+            let (r_b, norm_b) = (gpu.floats(&r), gpu.floats(&norm));
+            let shape = (rows, hc, n, rank);
+            let mixed = [(down_ty, &down[..]), (inject_ty, &inject[..]), (down_ty, &up[..])];
+            let (m, inj) = fused_read(&gpu, (&r_b, &norm_b), mixed, shape);
+            let (m1, inj1) = fused_read(&gpu, (&r_b, &norm_b), mixed, (1, hc, n, rank));
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let what = format!("down {down_ty}, inject {inject_ty}");
+            assert_eq!(bits(&m1), bits(&m[..n]), "{what}: row 0 alone and among {rows}");
+            assert_eq!(bits(&inj1), bits(&inj[..hc]), "{what}: row 0 alone and among {rows}");
+            let (want_m, want_inj) = read_reference(&r, &norm, &down_w, &inject_w, &up_w, shape);
+            let worst = rel_max(&m, &want_m).max(rel_max(&inj, &want_inj));
+            let copy = [
+                (GgmlType::F32, &f32_bytes(&down_w)[..]),
+                (GgmlType::F32, &f32_bytes(&inject_w)[..]),
+                (GgmlType::F32, &f32_bytes(&up_w)[..]),
+            ];
+            let (cm, cinj) = fused_read(&gpu, (&r_b, &norm_b), copy, shape);
+            report(&format!("fused read, {what}, rel_max"), worst);
+            assert!(worst < 2e-4, "{what}: {worst}");
+            assert_eq!(bits(&m), bits(&cm), "{what}: the mixed input differs from the F32 copy's");
+            assert_eq!(bits(&inj), bits(&cinj), "{what}: inject differs from the F32 copy's");
         }
     }
 }
