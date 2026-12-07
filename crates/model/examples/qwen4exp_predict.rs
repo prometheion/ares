@@ -218,16 +218,16 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
                     out.write_all(&[u8::from(generated)])?;
                     out.write_all(&token.to_le_bytes())?;
                     out.write_all(&tier)?;
-                    for layer in 0..dims.n_layer {
-                        for id in &keep.picks[layer][row] {
+                    for picks in keep.picks.iter().take(dims.n_layer) {
+                        for id in &picks[row] {
                             out.write_all(&id.to_le_bytes())?;
                         }
                     }
-                    for layer in 0..dims.n_layer {
-                        write_f32(&mut out, &keep.residual[layer][row * dims.wide..][..dims.wide])?;
+                    for residual in keep.residual.iter().take(dims.n_layer) {
+                        write_f32(&mut out, &residual[row * dims.wide..][..dims.wide])?;
                     }
-                    for layer in 0..dims.n_layer {
-                        write_f32(&mut out, &keep.core[layer][row * dims.n_embd..][..dims.n_embd])?;
+                    for core in keep.core.iter().take(dims.n_layer) {
+                        write_f32(&mut out, &core[row * dims.n_embd..][..dims.n_embd])?;
                     }
                     rows_written += 1;
                 }
@@ -575,11 +575,11 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
                         hot.truncate(DEPTH);
                         add("the most used so far", &hot);
                         // Together: the early router's ten and the row before.
-                        for d in 1..=2 {
-                            if routed.mid[layer][d].is_empty() {
+                        for (d, mid) in routed.mid[layer].iter().enumerate().take(3).skip(1) {
+                            if mid.is_empty() {
                                 continue;
                             }
-                            let mut both: Vec<u32> = routed.mid[layer][d][..16].to_vec();
+                            let mut both: Vec<u32> = mid[..16].to_vec();
                             for e in &last {
                                 if !both.contains(e) {
                                     both.push(*e);

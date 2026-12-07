@@ -787,11 +787,11 @@ fn attend_many_q(
             (Look::Ranges(r), Some(_)) => r.clone(),
             _ => std::iter::once(0..pos + 1).collect(),
         };
-        for kvh in 0..geo.kv_heads as usize {
+        for (kvh, head) in seqs[i].heads.iter().enumerate().take(geo.kv_heads as usize) {
             for gi in 0..g {
                 let hg = (geo.first_kv_head as usize + kvh) * g + gi;
                 let at = (row * q_total + hg) * d;
-                let reference = seqs[i].heads[kvh].attend(&q[at..at + d], scale, &visible).unwrap();
+                let reference = head.attend(&q[at..at + d], scale, &visible).unwrap();
                 let mut want: Vec<f64> = reference.output.iter().map(|x| f64::from(*x)).collect();
                 if gated {
                     for (w, gt) in want.iter_mut().zip(&gate[at..at + d]) {
@@ -1339,10 +1339,10 @@ fn window_error(
     let mut worst = Error::default();
     for row in (0..rows).filter(|r| r % stride.max(1) == 0 || *r + 1 == rows) {
         let visible: Vec<std::ops::Range<usize>> = std::iter::once(0..pos0 + row + 1).collect();
-        for kvh in 0..geo.kv_heads as usize {
+        for (kvh, head) in seq.heads.iter().enumerate().take(geo.kv_heads as usize) {
             for gi in 0..g {
                 let at = (row * q_total + (geo.first_kv_head as usize + kvh) * g + gi) * d;
-                let reference = seq.heads[kvh].attend(&q[at..at + d], scale, &visible).unwrap();
+                let reference = head.attend(&q[at..at + d], scale, &visible).unwrap();
                 let want: Vec<f64> = reference
                     .output
                     .iter()
