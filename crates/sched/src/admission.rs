@@ -47,9 +47,9 @@
 //!   as many as it needs, or none when all of them would not make it fit
 //!   (SGLang's preemption, which also asks that the victims free enough; it
 //!   has a threshold of the gap between the two priorities, 10 by default,
-//!   where here any gap is enough). They are spilled as for a shortage, so
-//!   that what they computed stays in the prefix cache, and come back when
-//!   there is room for them again.
+//!   which is [`AdmissionConfig::priority_gap`] here). They are spilled as
+//!   for a shortage, so that what they computed stays in the prefix cache, and
+//!   come back when there is room for them again.
 //! - **A sequence in the middle of a paused step gives way to nobody**
 //!   ([`Claims::keep`]): its state is neither before nor after its rows, so
 //!   neither a shortage nor a better priority spills it.
@@ -88,6 +88,10 @@ pub struct AdmissionConfig {
     /// many times. A request that finds none of it free waits like one that
     /// finds no pages, and is not counted as passed over.
     pub max_running: u32,
+    /// How much better than a running request a waiting one's priority must
+    /// be for the running one to give way to it: the difference of the two
+    /// numbers, at least 1 (any gap). SGLang's threshold, 10 there.
+    pub priority_gap: u32,
 }
 
 impl AdmissionConfig {
@@ -108,6 +112,7 @@ impl AdmissionConfig {
             shortage_margin: 20,
             starvation_passes: 32,
             max_running: u32::MAX,
+            priority_gap: 1,
         }
     }
 }
@@ -241,9 +246,10 @@ impl Admission {
     ///
     /// # Panics
     ///
-    /// Panics when `config.cells_per_page` is 0.
+    /// Panics when `config.cells_per_page` or `config.priority_gap` is 0.
     pub fn new(config: AdmissionConfig) -> Self {
         assert!(config.cells_per_page > 0, "a page holds at least one cell");
+        assert!(config.priority_gap > 0, "a gap of priority of at least 1");
         Self {
             config,
             ratio: config.initial_ratio.clamp(config.min_ratio, 1.0),
@@ -556,7 +562,8 @@ impl Admission {
     }
 
     /// Admits the waiting request at index `i`, which does not fit, by
-    /// spilling running requests of a worse priority: the worst first, and
+    /// spilling running requests of a worse priority (by
+    /// [`AdmissionConfig::priority_gap`] or more): the worst first, and
     /// among those of one priority the one a shortage would spill first, as
     /// many as it takes. Spills none and returns false when all of them would
     /// not make it fit.
@@ -569,10 +576,12 @@ impl Admission {
     ) -> bool {
         use std::cmp::Reverse;
         let w = self.waiting[i];
+        let gap = i64::from(self.config.priority_gap);
         let mut victims: Vec<usize> = (0..self.running.len())
             .filter(|&r| {
-                self.running[r].priority > w.arrival.priority
-                    && Some(self.running[r].seq) != tally.kept
+                let running = self.running[r];
+                i64::from(running.priority) - i64::from(w.arrival.priority) >= gap
+                    && Some(running.seq) != tally.kept
             })
             .collect();
         if victims.is_empty() {
@@ -1137,6 +1146,65 @@ mod tests {
             (out.resume.as_slice(), out.admit.as_slice()),
             ([SeqId(2)].as_slice(), [].as_slice())
         );
+    }
+
+    #[test]
+    fn a_running_request_gives_way_only_when_the_gap_of_priority_is_wide_enough() {
+        // One place, taken by a request of priority 5, which has run a while.
+        let gives_way = |gap: u32, waiting: i32, running: i32| {
+            let cfg = AdmissionConfig { max_running: 1, priority_gap: gap, ..config(1000) };
+            let mut a = Admission::new(cfg);
+            a.enqueue(ranked(running, arrival(1, PER_PAGE, 0, 256))).unwrap();
+            assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+            a.generated(SeqId(1), 100);
+            a.enqueue(ranked(waiting, arrival(2, PER_PAGE, 0, 256))).unwrap();
+            let out = pass(&mut a, 1000, 0);
+            if out.spill.is_empty() {
+                assert!(out.admit.is_empty() && out.outranked == 0, "{out:?}");
+                assert!(a.is_running(SeqId(1)) && a.waiting() == 1);
+                false
+            } else {
+                assert_eq!(
+                    (out.spill.as_slice(), out.admit.as_slice()),
+                    ([SeqId(1)].as_slice(), [SeqId(2)].as_slice())
+                );
+                assert_eq!(out.outranked, 1);
+                true
+            }
+        };
+        // A gap of 1 is any gap, and no gap at all gives way to nobody.
+        assert!(gives_way(1, 4, 5));
+        assert!(!gives_way(1, 5, 5));
+        // Of 10, SGLang's: a difference of 9 waits, one of 10 gives way.
+        assert!(!gives_way(10, 0, 5));
+        assert!(!gives_way(10, -4, 5));
+        assert!(gives_way(10, -5, 5));
+        assert!(gives_way(10, -50, 5));
+        // The difference is not the number's own size: -3 against 7 is 10 as well.
+        assert!(gives_way(10, -3, 7));
+        // The numbers may be as far apart as an i32 goes.
+        assert!(gives_way(u32::MAX, i32::MIN, i32::MAX));
+        assert!(!gives_way(u32::MAX, i32::MIN + 1, i32::MAX));
+    }
+
+    #[test]
+    fn a_shortage_spills_whoever_it_must_whatever_the_gap_of_priority() {
+        // The gap says when a better request may take a running one's place; a
+        // pool that is short spills by its own order, close priorities or not.
+        let cfg = AdmissionConfig { priority_gap: 10, ..config(8) };
+        let mut a = Admission::new(cfg);
+        a.enqueue(ranked(0, arrival(1, PER_PAGE, 0, 16))).unwrap();
+        a.enqueue(ranked(1, arrival(2, PER_PAGE, 0, 16))).unwrap();
+        pass(&mut a, 8, 0);
+        let mut claims = a.begin(1);
+        for seq in 1..=2 {
+            claims.claim(SeqId(seq), 1, 0, 0);
+        }
+        let mut view = View::new(0);
+        view.releasable = vec![(1, 2), (2, 2)];
+        let out = claims.settle(&mut view);
+        assert_eq!(out.spill, [SeqId(2)]);
+        assert_eq!(out.outranked, 0);
     }
 
     #[test]

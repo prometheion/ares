@@ -84,6 +84,13 @@ pub struct RuntimeConfig {
     /// token every sequence gets in each step of prompt. A prompt that is read
     /// faster is read at the cost of the sequences that generate.
     pub generation_floor: f64,
+    /// How much better than a running request a waiting one's priority must be
+    /// for the running one to give way to it (the difference of the two
+    /// numbers, at least 1: any gap). A request that gives way loses its place
+    /// and goes on from the state the prompt cache kept for it, or from its last
+    /// checkpoint where the cache gave that up
+    /// ([`ares_sched::AdmissionConfig::priority_gap`]).
+    pub priority_gap: u32,
     /// The longest a step for prompts takes, in milliseconds, while another
     /// request waits (a prompt next to it, a sequence that generates): the
     /// piece of prompt is halved until its measured price fits. A prompt read
@@ -147,6 +154,7 @@ impl Default for RuntimeConfig {
             ngram: NgramConfig::default(),
             draft_prior: 0.6,
             generation_floor: 20.0,
+            priority_gap: 1,
             piece_ms: 500.0,
             starvation_steps: 8,
             conductor_spin: Duration::from_millis(100),

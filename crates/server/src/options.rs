@@ -505,7 +505,9 @@ pub const OPTIONS: &[Opt] = &[
         "<TOKENS/S>",
         "The rate every generating request keeps while a prompt is read beside it; the \
          prompt gets the rest of the devices' time, and at least half. 0 reads prompts at \
-         once (a request that generates then gets a token per step of prompt) [default: 20]",
+         once (a request that generates then gets a token per step of prompt), except \
+         behind a better priority: a prompt of a worse priority than a generating request \
+         gets a third of the time at most, whatever this says [default: 20]",
     ),
     Opt::model(
         "--watchdog",
