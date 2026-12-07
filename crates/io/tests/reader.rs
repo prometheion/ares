@@ -171,6 +171,61 @@ fn resident_pages(path: &std::path::Path) -> usize {
     }
 }
 
+/// The pages of the file in the page cache that are dirty or being written back, from
+/// `cachestat` (Linux 6.5); `None` where the kernel does not have it.
+fn unwritten_pages(path: &std::path::Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Range {
+        off: u64,
+        len: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct CacheStat {
+        cache: u64,
+        dirty: u64,
+        writeback: u64,
+        evicted: u64,
+        recently_evicted: u64,
+    }
+    // The number of `cachestat` in the table every architecture since 5.1 shares.
+    const SYS_CACHESTAT: libc::c_long = 451;
+    let file = std::fs::File::open(path).unwrap();
+    let range = Range { off: 0, len: 0 };
+    let mut stat = CacheStat::default();
+    // SAFETY: `range` and `stat` are valid for the call; a length of 0 means up to the end.
+    let rc = unsafe {
+        libc::syscall(SYS_CACHESTAT, file.as_raw_fd(), &range as *const Range, &mut stat, 0u32)
+    };
+    (rc == 0).then_some(stat.dirty + stat.writeback)
+}
+
+/// A file written through the page cache moments ago is on the drive before the reader reads
+/// it directly: btrfs with compression read such a file's ranges as zeros while its writeback
+/// ran (#220), and the reader writes the file back when it opens it.
+#[test]
+fn a_file_written_through_the_page_cache_is_on_the_drive_before_it_is_read_directly() {
+    for setup in setups("written") {
+        let data = pattern(2 << 20, 23);
+        let path = setup.dir.file("data.bin", &data);
+        let Some(before) = unwritten_pages(&path) else {
+            report("written: the kernel has no cachestat; skipped");
+            return;
+        };
+        let reader = open_reporting(&setup, std::slice::from_ref(&path), setup.config(), "written");
+        let after = unwritten_pages(&path).unwrap();
+        report(&format!(
+            "written: {}: {before} pages dirty or in writeback before the open, {after} after",
+            setup.name()
+        ));
+        if reader.all_direct() {
+            assert_eq!(after, 0, "{}: the file was not written back at open", setup.name());
+        }
+        check_ranges(&reader, &data, [(0, data.len()), (4097, 100_000)].into_iter());
+    }
+}
+
 /// The open flags of the descriptor this process holds on `path`, from
 /// `/proc/self/fdinfo`.
 fn open_flags_of(path: &std::path::Path) -> Option<i32> {
