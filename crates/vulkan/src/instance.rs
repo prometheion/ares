@@ -273,6 +273,10 @@ pub(crate) struct Physical {
     /// Whether the device runs double-precision arithmetic in shaders (`shaderFloat64`); it is
     /// switched on when the device is opened.
     pub(crate) shader_float64: bool,
+    /// Whether the device runs f16 arithmetic in shaders (`shaderFloat16`); it is switched on
+    /// when the device is opened. The f16 prefill kernels and the layer kernels that write f16
+    /// activations need it.
+    pub(crate) shader_float16: bool,
     /// Bytes of shared memory a workgroup may use (`maxComputeSharedMemorySize`).
     pub(crate) max_shared_memory: u32,
     /// Invocations in the largest workgroup of one dimension the device runs
@@ -512,6 +516,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         .max_compute_work_group_invocations
         .min(props.limits.max_compute_work_group_size[0]);
     let mut shader_float64 = false;
+    let mut shader_float16 = false;
     let mut quantized_unsupported = None;
     let mut no_quantized = |reason: String| {
         quantized_unsupported.get_or_insert(reason);
@@ -588,6 +593,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
                 "it lacks shaderIntegerDotProduct (VK_KHR_shader_integer_dot_product)".into(),
             );
         }
+        shader_float16 = v12.shader_float16 == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
             no_quantized("it lacks vulkanMemoryModel".into());
         }
@@ -735,6 +741,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         attention_unsupported,
         sampler_unsupported,
         shader_float64,
+        shader_float16,
         max_shared_memory: props.limits.max_compute_shared_memory_size,
         max_workgroup_size,
         quantized_unsupported,

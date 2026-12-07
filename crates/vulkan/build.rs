@@ -17,6 +17,9 @@
 //! (`-DLT_TYPE`) and, for the products, per shape (`LAYOUT_SHAPES`), into
 //! `mml_<shape>_<type>.spv`.
 //!
+//! The f16 prefill kernels without cooperative matrices (`mm_t_<type>`) are generated per weight
+//! type from `mm_tile_head.glsl`, the type's decoder and `mm_tile_core.glsl`.
+//!
 //! Environment:
 //! - `GLSLC`: path of the compiler (default: `glslc` on `PATH`, then
 //!   `$VULKAN_SDK/bin/glslc`, `/usr/bin/glslc`, `/usr/local/bin/glslc`).
@@ -102,6 +105,15 @@ const LAYOUT_SHAPES: [(&str, &str, &[&str]); 7] = [
     ("r32h", "mml_wide.glsl", &["-DARES_NBT=2", "-DARES_ACC32=0"]),
     ("r64f", "mml_wide.glsl", &["-DARES_NBT=4", "-DARES_ACC32=1"]),
     ("r64h", "mml_wide.glsl", &["-DARES_NBT=4", "-DARES_ACC32=0"]),
+];
+
+/// The weight types of the f16 prefill kernels without cooperative matrices (`mm_t_<type>`,
+/// generated from `shaders/mm_tile_head.glsl`): every type with a decoder `shaders/mmd_<type>.glsl`,
+/// the types of the kernels on cooperative matrices (`GENERIC` in `src/prefill.rs`).
+const TILE_TYPES: [&str; 28] = [
+    "q4_K", "q5_K", "q6_K", "q3_K", "q2_K", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "f32", "f16",
+    "bf16", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4", "q2_0", "q1_0", "tq2_0", "tq1_0", "iq2_xxs",
+    "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
 ];
 
 /// The attention kernel over items (`shaders/attn_item.glsl`): a template compiled per head
@@ -356,6 +368,29 @@ fn main() {
             }
             listing.push((name, rows, variants));
         }
+    }
+    // The f16 prefill kernels without cooperative matrices: a source of four includes per type
+    // (`shaders/mm_tile_head.glsl`), the same decoders as the kernels on cooperative matrices.
+    for ty in TILE_TYPES {
+        let name = format!("mm_t_{ty}");
+        let source = generated.join(format!("{name}.comp"));
+        fs::write(
+            &source,
+            format!(
+                "#version 450\n#include \"mm_tile_head.glsl\"\n#include \"mmd_{ty}.glsl\"\n\
+                 #include \"mmw_unit.glsl\"\n#include \"mm_tile_core.glsl\"\n"
+            ),
+        )
+        .expect("write a generated shader");
+        jobs.push(Job {
+            source,
+            target: out.join(format!("{name}.spv")),
+            rows: 0,
+            batch: 0,
+            unroll: 0,
+            defines: Vec::new(),
+        });
+        listing.push((name.clone(), 0, vec![name]));
     }
     // The exact weight kernels: a source per type, compiled for each number of rows as the
     // float kernels are.

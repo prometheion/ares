@@ -359,6 +359,10 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         ares_vulkan::Kernels::tensor_cores_full_rate(self)
     }
 
+    fn prefill_family(&self) -> Option<crate::PrefillFamily> {
+        ares_vulkan::Kernels::prefill_family(self)
+    }
+
     /// The decode kernels serve every step of up to `MAX_BATCH` rows: the file's layout takes
     /// them there and the tile kernels above (`Kernels::activation_form`).
     fn decode_kernel_rows(ty: GgmlType) -> Option<u32> {

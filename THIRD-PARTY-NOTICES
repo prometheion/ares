@@ -26,6 +26,10 @@ From its server at commit f6d944f6d (the web UI's routes): the stream replay
 `POST /v1/streams/lookup` and `DELETE /v1/stream`; in crates/server/src/replay.rs)
 and the shape of `GET /slots` and `/props` that the web UI reads (server-context.cpp;
 in crates/server/src/webui.rs and crates/server/src/props.rs).
+From its Vulkan backend (ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp at commit
+d92ea9bb126ab957849dd0c0f1f881a64de7dc86): the register tiling of the matrix
+product without cooperative matrices, in the prompt kernels of devices without
+them (crates/vulkan/shaders/mm_tile_core.glsl).
 
 MIT License
 

@@ -1100,8 +1100,9 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
         let gpu = Gpu::new(device);
         if !gpu.kernels.has_prefill_path(PrefillPath::F16) {
             if device.info().cooperative_matrix.is_empty() {
-                // Without cooperative matrices the device has no f16 arithmetic in shaders:
-                // both kernels are refused by name, as the conversion is, before any pipeline.
+                // No f16 path without cooperative matrices means no f16 arithmetic in shaders
+                // (which the tile kernels need): both kernels are refused by name, as the
+                // conversion is, before any pipeline.
                 let x = gpu.floats(&[0.0; 256]);
                 let act = gpu.empty(4096);
                 let refused = [
@@ -1131,10 +1132,7 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                         device.info().name
                     );
                 }
-                eprintln!(
-                    "{}: no cooperative matrices, the f16 kernels refused",
-                    device.info().name
-                );
+                eprintln!("{}: no f16 arithmetic, the f16 kernels refused", device.info().name);
             } else {
                 eprintln!("skipped on {}: no f16 cooperative matrices", device.info().name);
             }

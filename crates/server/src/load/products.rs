@@ -7,21 +7,29 @@
 //! another (issue #54).
 
 use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
-use ares_gpu::LayoutSummary;
+use ares_gpu::{LayoutSummary, PrefillFamily, PrefillKernels};
 
 use super::join;
 
 /// The log's line of one device, without its number. `nvidia` says whether the device is an
 /// NVIDIA GPU (every CUDA device, and a Vulkan device of that vendor): only there the line names
 /// the tensor cores and the cap of GeForce cards; other vendors' matrix units are named as such.
+/// `family` is which kernels serve a Vulkan device's f16 tile path (`None` on CUDA): a device
+/// without matrix units runs them on shared memory, and one with both took the faster by a
+/// probe at load.
 pub(crate) fn products_line(
     full_rate: bool,
     nvidia: bool,
+    family: Option<PrefillFamily>,
     paths: &[PrefillChoice],
     tables: &[LayoutSummary],
 ) -> String {
     let units = if nvidia { "the tensor cores" } else { "the matrix units" };
-    let rate = if full_rate {
+    let rate = if family.is_some_and(|f| f.kernels == PrefillKernels::Tiles && f.probe_ms.is_none())
+    {
+        "no matrix units the tile kernels can use: they multiply in shared memory with f32 sums"
+            .to_owned()
+    } else if full_rate {
         format!("{units} add f16 products into f32 at full rate")
     } else if nvidia {
         format!(
@@ -32,6 +40,19 @@ pub(crate) fn products_line(
         format!("{units} add f16 products into f32 at half the rate of f16 sums")
     };
     let mut parts = vec![rate];
+    if let Some(PrefillFamily { kernels, probe_ms: Some([matrices, shared]) }) = family {
+        let chosen = match kernels {
+            PrefillKernels::Cooperative => units,
+            PrefillKernels::Tiles => "shared memory",
+        };
+        parts.push(format!(
+            "f16 tile kernels on {chosen} (a probe product of {} x {} by {} rows: {matrices:.3} \
+             ms on {units}, {shared:.3} ms in shared memory)",
+            ares_vulkan::PROBE_OUT,
+            ares_vulkan::PROBE_IN,
+            ares_vulkan::PROBE_ROWS
+        ));
+    }
     if !paths.is_empty() {
         parts.push(format!(
             "tile kernels of the file's layout per weight type (a probe product in ms: int8 / \
@@ -165,7 +186,7 @@ mod tests {
             path: PrefillPath::Int8,
             probe_ms: [0.0; 3],
         };
-        let line = products_line(false, true, &[measured, floats, kept], &[]);
+        let line = products_line(false, true, None, &[measured, floats, kept], &[]);
         assert_eq!(
             line,
             "the tensor cores add f16 products into f32 at half the rate of f16 sums (the cap of \
@@ -175,17 +196,31 @@ mod tests {
              measured: the kept rule)"
         );
         assert_eq!(
-            products_line(true, true, &[], &[]),
+            products_line(true, true, None, &[], &[]),
             "the tensor cores add f16 products into f32 at full rate"
         );
         // Another vendor's device (on Vulkan) is not told of GeForce cards or gpu-unlock.
         assert_eq!(
-            products_line(false, false, &[], &[]),
+            products_line(false, false, None, &[], &[]),
             "the matrix units add f16 products into f32 at half the rate of f16 sums"
         );
         assert_eq!(
-            products_line(true, false, &[], &[]),
+            products_line(true, false, None, &[], &[]),
             "the matrix units add f16 products into f32 at full rate"
+        );
+        // A Vulkan device without matrix units, and one with both families that measured them.
+        let tiles = PrefillFamily { kernels: PrefillKernels::Tiles, probe_ms: None };
+        assert_eq!(
+            products_line(false, false, Some(tiles), &[], &[]),
+            "no matrix units the tile kernels can use: they multiply in shared memory with f32 sums"
+        );
+        let both =
+            PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: Some([0.25, 1.5]) };
+        assert_eq!(
+            products_line(true, true, Some(both), &[], &[]),
+            "the tensor cores add f16 products into f32 at full rate; f16 tile kernels on the \
+             tensor cores (a probe product of 1024 x 4096 by 256 rows: 0.250 ms on the tensor \
+             cores, 1.500 ms in shared memory)"
         );
     }
 

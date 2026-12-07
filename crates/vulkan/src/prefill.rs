@@ -13,6 +13,13 @@
 //!
 //! `shaders/mm_q4_K.comp` is the int8 kernel, `shaders/mm_f16_core.glsl` with a decoder per
 //! type (`mmd_<type>.glsl`) the f16 ones.
+//!
+//! A device without cooperative matrices (Intel's integrated GPUs, AMD before RDNA3, older
+//! NVIDIA cards) runs the f16 path on tiles in shared memory instead (`mm_t_<type>`,
+//! `shaders/mm_tile_core.glsl`, the products of llama.cpp's `mul_mm.comp` without cooperative
+//! matrices, with the same decoders and the same activations): f32 accumulation only, so
+//! [`PrefillPath::F16`] alone. A device with both takes the faster family for the f16 path, by
+//! a measurement when the kernels are loaded ([`PrefillFamily`]).
 
 use ares_core::GgmlType;
 
@@ -20,6 +27,7 @@ use std::sync::Arc;
 
 use crate::device::{ComponentType, Device};
 use crate::error::{Error, Result};
+use crate::instance::Physical;
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::{Event, Stream};
@@ -71,6 +79,62 @@ static CONVERT_F16: &[u8] = spv!("convert_act_f16");
 /// The weight rows and activation rows one workgroup of the prefill kernels computes.
 const TILE: u32 = 64;
 
+/// The shared memory a workgroup of the tile kernels without cooperative matrices takes
+/// (`shaders/mm_tile_head.glsl`): two stages of two tiles of 64 rows of 36 words, and the
+/// table of the types whose codes index 16 values (`MD_TABLE16` in `mmd_common.glsl`).
+const TILE_SHARED_BYTES: u32 = 2 * 2 * TILE * 36 * 4 + 16 * 32 * 4;
+
+/// Which kernels compute the f16 paths of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillKernels {
+    /// On cooperative matrices (`mm_{f,h}_<type>.comp`): [`PrefillPath::F16`] and
+    /// [`PrefillPath::F16Flush`].
+    Cooperative,
+    /// On tiles in shared memory, which every invocation multiplies with fused multiply-adds
+    /// in f32 (`mm_t_<type>`, `shaders/mm_tile_core.glsl`): [`PrefillPath::F16`] only.
+    Tiles,
+}
+
+/// Which kernels serve the f16 paths of a device and how they were chosen, for the load log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefillFamily {
+    pub kernels: PrefillKernels,
+    /// On a device that has both families: the probe product of each (a Q4_K matrix of
+    /// [`PROBE_OUT`] x [`PROBE_IN`] times [`PROBE_ROWS`] rows, the best of three runs) in ms,
+    /// on cooperative matrices and on tiles. `None` where the device has one family (or the
+    /// probe failed, and the cooperative matrices were kept).
+    pub probe_ms: Option<[f32; 2]>,
+}
+
+/// The shape of the probe that chooses between the two families: about the matrices of a small
+/// model, at a prompt's rows.
+pub const PROBE_OUT: u32 = 1024;
+pub const PROBE_IN: u32 = 4096;
+pub const PROBE_ROWS: u32 = 256;
+
+/// Why a device cannot run the tile kernels without cooperative matrices, if it cannot: they
+/// decode the weights to f16 (`shaderFloat16`) and keep their tiles in [`TILE_SHARED_BYTES`] of
+/// shared memory. (They need the quantized weight kernels' features too, as all prefill
+/// kernels do, and nothing of the subgroups: they run at any width.)
+pub(crate) fn tiles_unsupported(physical: &Physical) -> Option<String> {
+    if !physical.shader_float16 {
+        Some("it lacks shaderFloat16, in which the tile kernels decode the weights".into())
+    } else if physical.max_shared_memory < TILE_SHARED_BYTES {
+        Some(format!(
+            "its workgroups have {} bytes of shared memory, the tile kernels need {TILE_SHARED_BYTES}",
+            physical.max_shared_memory
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether the device has cooperative matrices the prefill kernels can use: some shape, and
+/// subgroups of 32 for their pipelines.
+fn has_cooperative(device: &Device) -> bool {
+    !device.info().cooperative_matrix.is_empty() && device.physical().runs_32
+}
+
 /// How the prefill family reads its activations and which of its kernels it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefillPath {
@@ -100,14 +164,20 @@ pub enum Precision {
     Fast,
 }
 
+/// The f16 kernels of one type for the file's layout: the type, the alignment its decoder
+/// needs, the kernel with f32 accumulation and (on cooperative matrices) the one with flushed
+/// f16 accumulation.
+type Generic = (GgmlType, u64, Arc<Lazy>, Option<Arc<Lazy>>);
+
 /// The prefill kernels on one device.
 #[derive(Debug, Clone)]
 pub(crate) struct Prefill {
     int8: Vec<(GgmlType, Function)>,
     convert_f16: Option<Function>,
-    /// The f16 kernels for the file's layout: type, alignment, f32 and flushed f16
-    /// accumulation.
-    generic: Vec<(GgmlType, u64, Arc<Lazy>, Arc<Lazy>)>,
+    /// The f16 kernels for the file's layout.
+    generic: Vec<Generic>,
+    /// Which kernels those are.
+    family: PrefillFamily,
     /// The codebooks of the i-quants (`weights::Quantized::tables`).
     tables: DevicePtr,
     /// Whether the tensor cores run f16 products with f32 accumulation as fast as with f16
@@ -136,42 +206,96 @@ pub(crate) fn has_shape(
 }
 
 impl Prefill {
+    /// Whether the device has prefill kernels of either family (given the quantized weight
+    /// kernels, which the caller checks).
+    pub(crate) fn runs_on(device: &Device) -> bool {
+        has_cooperative(device) || tiles_unsupported(device.physical()).is_none()
+    }
+
     pub(crate) fn load(device: &Device, tables: DevicePtr) -> Result<Self> {
+        let cooperative = has_cooperative(device);
         let main = |image: &[u8]| Module::load_32(device, image)?.function("main");
         // The int8 kernel multiplies int8 matrices of 16 x 32 by 32 x 16 into int32.
-        let int8_product = has_shape(
-            device,
-            (16, 16, 32),
-            ComponentType::I8,
-            ComponentType::I8,
-            ComponentType::I32,
-        );
+        let int8_product = cooperative
+            && has_shape(
+                device,
+                (16, 16, 32),
+                ComponentType::I8,
+                ComponentType::I8,
+                ComponentType::I32,
+            );
         let int8 = if int8_product { vec![(GgmlType::Q4_K, main(MM_Q4_K)?)] } else { Vec::new() };
         // The f16 kernels multiply f16 matrices of 16 x 16 by 16 x 16 into f16 or f32.
-        let f16_product = has_shape(
-            device,
-            (16, 16, 16),
-            ComponentType::F16,
-            ComponentType::F16,
-            ComponentType::F16,
-        ) && has_shape(
-            device,
-            (16, 16, 16),
-            ComponentType::F16,
-            ComponentType::F16,
-            ComponentType::F32,
-        );
-        let convert_f16 = if f16_product { Some(main(CONVERT_F16)?) } else { None };
-        let generic = if f16_product {
+        let f16_product = cooperative
+            && has_shape(
+                device,
+                (16, 16, 16),
+                ComponentType::F16,
+                ComponentType::F16,
+                ComponentType::F16,
+            )
+            && has_shape(
+                device,
+                (16, 16, 16),
+                ComponentType::F16,
+                ComponentType::F16,
+                ComponentType::F32,
+            );
+        let tiles = tiles_unsupported(device.physical()).is_none();
+        // The conversion takes any width of 32 or more, which the quantized kernels ensure.
+        let convert_f16 = match (f16_product, tiles) {
+            (true, _) => Some(main(CONVERT_F16)?),
+            (false, true) => Some(Module::load(device, CONVERT_F16)?.function("main")?),
+            (false, false) => None,
+        };
+        let matrices = |name: &str| Ok::<_, Error>(Lazy::new_32(device, image(name)?));
+        let tile = |name: &str| Ok::<_, Error>(Lazy::new(device, image(name)?));
+        // Where the device has both families, the probe's kernels (Q4_K, f32 accumulation)
+        // are made first; the winner's is kept for the model.
+        let (family, probed) = match (f16_product, tiles) {
+            (true, true) => {
+                let probe = [matrices("mm_f_q4_K")?, tile("mm_t_q4_K")?];
+                let family = match measure_families(device, &probe, tables) {
+                    Ok(ms) => PrefillFamily {
+                        kernels: if ms[1] < ms[0] {
+                            PrefillKernels::Tiles
+                        } else {
+                            PrefillKernels::Cooperative
+                        },
+                        probe_ms: Some(ms),
+                    },
+                    Err(_) => {
+                        PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: None }
+                    }
+                };
+                let [on_matrices, on_tiles] = probe;
+                let kept = match family.kernels {
+                    PrefillKernels::Cooperative => on_matrices,
+                    PrefillKernels::Tiles => on_tiles,
+                };
+                (family, Some(kept))
+            }
+            (true, false) => {
+                (PrefillFamily { kernels: PrefillKernels::Cooperative, probe_ms: None }, None)
+            }
+            _ => (PrefillFamily { kernels: PrefillKernels::Tiles, probe_ms: None }, None),
+        };
+        let generic = if f16_product || tiles {
             GENERIC
                 .iter()
                 .map(|(ty, name, align)| {
-                    Ok((
-                        *ty,
-                        *align,
-                        Lazy::new_32(device, image(&format!("mm_f_{name}"))?),
-                        Lazy::new_32(device, image(&format!("mm_h_{name}"))?),
-                    ))
+                    let (exact, flush) = match family.kernels {
+                        PrefillKernels::Cooperative => (
+                            matrices(&format!("mm_f_{name}"))?,
+                            Some(matrices(&format!("mm_h_{name}"))?),
+                        ),
+                        PrefillKernels::Tiles => (tile(&format!("mm_t_{name}"))?, None),
+                    };
+                    let exact = match &probed {
+                        Some(kept) if *ty == GgmlType::Q4_K => kept.clone(),
+                        _ => exact,
+                    };
+                    Ok((*ty, *align, exact, flush))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -179,7 +303,12 @@ impl Prefill {
         };
         let full_rate = f16_product && measure_full_rate(device).unwrap_or(false);
         let register_operand = f16_product && check_register_operand(device).unwrap_or(false);
-        Ok(Self { int8, convert_f16, generic, tables, full_rate, register_operand })
+        Ok(Self { int8, convert_f16, generic, family, tables, full_rate, register_operand })
+    }
+
+    /// Which kernels serve the f16 paths, and how they were chosen.
+    pub(crate) fn family(&self) -> PrefillFamily {
+        self.family
     }
 
     /// Makes the f16 prefill kernels of `types` now, on all cores.
@@ -188,7 +317,7 @@ impl Prefill {
             .generic
             .iter()
             .filter(|(ty, ..)| types.contains(ty))
-            .flat_map(|(_, _, exact, flush)| [exact, flush])
+            .flat_map(|(_, _, exact, flush)| std::iter::once(exact).chain(flush))
             .collect();
         crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
     }
@@ -207,7 +336,10 @@ impl Prefill {
     pub(crate) fn has_path(&self, path: PrefillPath) -> bool {
         match path {
             PrefillPath::Int8 => !self.int8.is_empty(),
-            PrefillPath::F16 | PrefillPath::F16Flush => self.convert_f16.is_some(),
+            PrefillPath::F16 => self.convert_f16.is_some() && !self.generic.is_empty(),
+            PrefillPath::F16Flush => {
+                self.convert_f16.is_some() && self.generic.iter().any(|(.., f)| f.is_some())
+            }
         }
     }
 
@@ -215,7 +347,8 @@ impl Prefill {
     pub(crate) fn has_matmul(&self, ty: GgmlType, path: PrefillPath) -> bool {
         match path {
             PrefillPath::Int8 => self.int8.iter().any(|(t, _)| *t == ty),
-            PrefillPath::F16 | PrefillPath::F16Flush => self.generic.iter().any(|(t, ..)| *t == ty),
+            PrefillPath::F16 => self.generic.iter().any(|(t, ..)| *t == ty),
+            PrefillPath::F16Flush => self.generic.iter().any(|(t, .., f)| *t == ty && f.is_some()),
         }
     }
 
@@ -248,7 +381,9 @@ impl Prefill {
         let Some(function) = &self.convert_f16 else {
             return Err(Error::Unsupported {
                 device: stream.device().info().name.clone(),
-                reason: "the f16 prefill kernels need cooperative matrices of f16".into(),
+                reason: "the f16 prefill kernels need cooperative matrices of f16, or f16 \
+                         arithmetic and shared memory for their tiles"
+                    .into(),
             });
         };
         if n_in == 0 || !n_in.is_multiple_of(32) || n_rows == 0 {
@@ -312,7 +447,17 @@ impl Prefill {
                 ));
             }
         };
-        let function = if path == PrefillPath::F16 { exact.get()? } else { flush.get()? };
+        let function = match (path, flush) {
+            (PrefillPath::F16, _) => exact.get()?,
+            (_, Some(flush)) => flush.get()?,
+            (_, None) => {
+                return Err(Error::invalid(
+                    "prefill path",
+                    "f16 accumulation needs cooperative matrices, which this device's f16 \
+                     prefill kernels do not use",
+                ));
+            }
+        };
         let block_values = ty.block_values().max(64);
         if n_in == 0 || !n_in.is_multiple_of(block_values) {
             return Err(Error::invalid(
@@ -464,6 +609,62 @@ fn measure_full_rate(device: &Device) -> Result<bool> {
     Ok(best_single < best_half * 1.3)
 }
 
+/// Times the probe product (a Q4_K matrix of [`PROBE_OUT`] x [`PROBE_IN`] times [`PROBE_ROWS`]
+/// rows of f16 activations, all zero) on cooperative matrices and on tiles, `kernels` in that
+/// order, and returns the best of three runs of each in ms. A first run of each makes its
+/// pipeline and lets the clocks of an idle card rise; then the two alternate. A few ms at load,
+/// on a device that has both families.
+fn measure_families(
+    device: &Device,
+    kernels: &[Arc<Lazy>; 2],
+    tables: DevicePtr,
+) -> Result<[f32; 2]> {
+    let stream = Stream::new(device)?;
+    let ty = GgmlType::Q4_K;
+    let weight_bytes = u64::from(PROBE_OUT)
+        * u64::from(PROBE_IN / ty.block_values())
+        * u64::from(ty.block_bytes());
+    let act_bytes = Prefill::activation_bytes(PrefillPath::F16, PROBE_IN, PROBE_ROWS);
+    let w = DeviceBuffer::new(device, weight_bytes)?;
+    let act = DeviceBuffer::new(device, act_bytes)?;
+    let y = DeviceBuffer::new(device, u64::from(PROBE_OUT) * u64::from(PROBE_ROWS) * 4)?;
+    w.write(0, &vec![0u8; weight_bytes as usize])?;
+    act.write(0, &vec![0u8; act_bytes as usize])?;
+    let n_bt = PROBE_ROWS.div_ceil(TILE);
+    let groups = PROBE_OUT.div_ceil(TILE) * n_bt;
+    let grid = crate::kernels::grid_1d(groups, device.physical().max_work_group_count[0]);
+    let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+    let run = |lazy: &Arc<Lazy>| -> Result<f32> {
+        let function = lazy.get()?;
+        let args = Args::new()
+            .ptr(w.ptr())
+            .ptr(act.ptr())
+            .ptr(y.ptr())
+            .ptr(tables)
+            .u32(PROBE_IN)
+            .u32(PROBE_OUT)
+            .u32(PROBE_ROWS)
+            .u32(group_of(PROBE_IN, n_bt));
+        start.record(&stream)?;
+        // SAFETY: the buffers hold the matrix, the prepared activations and the result of the
+        // probe's shape, and live until the stream is synchronised below.
+        unsafe { function.launch(&stream, grid, args)? };
+        end.record(&stream)?;
+        end.synchronize()?;
+        end.elapsed_ms_since(&start)
+    };
+    for lazy in kernels {
+        run(lazy)?;
+    }
+    let mut best = [f32::MAX; 2];
+    for _ in 0..3 {
+        for (lazy, best) in kernels.iter().zip(&mut best) {
+            *best = best.min(run(lazy)?);
+        }
+    }
+    Ok(best)
+}
+
 /// How many activation tiles run together on the same weight tiles: enough that their
 /// activations (64 rows of `n_in` f16 each) fill about 8 MiB of L2, between 2 and 16, and a
 /// divisor of the number of tiles where one is near.
@@ -472,4 +673,41 @@ fn group_of(n_in: u32, n_bt: u32) -> u32 {
     let group = ((8u64 << 20) / tile_bytes).clamp(2, 16) as u32;
     let group = group.min(n_bt);
     (1..=group).rev().find(|g| n_bt.is_multiple_of(*g)).filter(|g| *g * 2 > group).unwrap_or(group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every type of the f16 path has its kernels in both families, so that a device takes the
+    /// same types whichever family serves it.
+    #[test]
+    fn every_f16_type_has_a_kernel_on_matrices_and_on_tiles() {
+        for (ty, name, _) in GENERIC {
+            for kernel in [format!("mm_f_{name}"), format!("mm_h_{name}"), format!("mm_t_{name}")] {
+                assert!(image(&kernel).is_ok(), "{ty}: no {kernel}");
+            }
+        }
+    }
+
+    /// The shared memory the host checks a device for is what the tile kernels declare: two
+    /// stages of two tiles of 64 rows of 9 vectors of 16 bytes, and the 16-entry table.
+    #[test]
+    fn the_shared_memory_of_the_tile_kernels_agrees_with_the_shaders() {
+        let head = include_str!("../shaders/mm_tile_head.glsl");
+        for line in [
+            "const uint MT = 64;",
+            "const uint NT = 64;",
+            "const uint ROW16 = 9;",
+            "const uint ROW = ROW16 * 4;",
+            "shared uint sa[2][MT * ROW];",
+            "shared uint sb[2][NT * ROW];",
+        ] {
+            assert!(head.contains(line), "mm_tile_head.glsl no longer says {line}");
+        }
+        let table = include_str!("../shaders/mmd_common.glsl");
+        assert!(table.contains("shared uint kvlut[16 * 32];"));
+        assert_eq!(TILE, 64);
+        assert_eq!(TILE_SHARED_BYTES, 2 * 2 * 64 * 9 * 16 + 16 * 32 * 4);
+    }
 }

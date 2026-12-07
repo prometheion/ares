@@ -18,7 +18,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Module};
-use crate::prefill::{Precision, Prefill, PrefillPath};
+use crate::prefill::{Precision, Prefill, PrefillFamily, PrefillPath};
 use crate::stream::Stream;
 use crate::weights::{self, Quantized};
 
@@ -59,7 +59,8 @@ struct Set {
     matvec_q4_k: Vec<Function>,
     /// The quantized weight kernels, on a device that can run them.
     quantized: Option<Quantized>,
-    /// The tensor-core kernels for many rows, on a device that has cooperative matrices.
+    /// The kernels for many rows: on cooperative matrices where the device has them, else
+    /// (or where they measured faster) on tiles in shared memory.
     prefill: Option<Prefill>,
     /// The kernels over the device layouts, on a device whose cooperative matrices can be
     /// built in registers.
@@ -147,13 +148,10 @@ impl Kernels {
             None
         };
         let prefill = match &quantized {
-            // The prefill kernels take a subgroup for 32 invocations (four to a workgroup);
-            // their pipelines require 32 where the other kernels run at another width.
-            Some(q)
-                if !device.info().cooperative_matrix.is_empty() && device.physical().runs_32 =>
-            {
-                Some(Prefill::load(device, q.tables())?)
-            }
+            // The prefill kernels on cooperative matrices take a subgroup for 32 invocations
+            // (four to a workgroup), and their pipelines require 32 where the other kernels run
+            // at another width; those on tiles take any width.
+            Some(q) if Prefill::runs_on(device) => Some(Prefill::load(device, q.tables())?),
             _ => None,
         };
         let layouts = match &prefill {
@@ -283,12 +281,25 @@ impl Kernels {
     }
 
     fn prefill(&self) -> Result<&Prefill> {
-        self.0.prefill.as_ref().ok_or_else(|| Error::Unsupported {
-            device: self.0.device.info().name.clone(),
-            reason:
-                "the prefill kernels need cooperative matrices and the quantized weight kernels"
-                    .into(),
+        self.0.prefill.as_ref().ok_or_else(|| {
+            let physical = self.0.device.physical();
+            let reason = match &physical.quantized_unsupported {
+                Some(reason) => {
+                    format!("the prefill kernels need the quantized weight kernels: {reason}")
+                }
+                None => format!(
+                    "the prefill kernels need cooperative matrices, or tiles in shared memory: {}",
+                    crate::prefill::tiles_unsupported(physical).unwrap_or_default()
+                ),
+            };
+            Error::Unsupported { device: self.0.device.info().name.clone(), reason }
         })
+    }
+
+    /// Which kernels serve the f16 prefill path on this device, and the probe that chose them
+    /// where it has both (`None` without prefill kernels): for the load log.
+    pub fn prefill_family(&self) -> Option<PrefillFamily> {
+        self.0.prefill.as_ref().map(Prefill::family)
     }
 
     fn grid_limit(&self) -> u32 {
@@ -298,7 +309,8 @@ impl Kernels {
     /// Whether this device has the prefill kernels of `path` at all: they need
     /// `VK_KHR_cooperative_matrix` with int8 products of 16 x 32 by 32 x 16 into int32
     /// ([`PrefillPath::Int8`]) or f16 products of 16 x 16 by 16 x 16 into f16 and f32
-    /// ([`PrefillPath::F16`], [`PrefillPath::F16Flush`]).
+    /// ([`PrefillPath::F16`], [`PrefillPath::F16Flush`]); without them, f16 arithmetic and
+    /// shared memory for the tile kernels ([`PrefillPath::F16`] only).
     pub fn has_prefill_path(&self, path: PrefillPath) -> bool {
         self.0.prefill.as_ref().is_some_and(|p| p.has_path(path))
     }
@@ -357,8 +369,9 @@ impl Kernels {
     /// as fast as with f16 accumulation ([`Kernels::tensor_cores_full_rate`]: measured at
     /// load), else [`PrefillPath::F16Flush`], which is as fast as int8 on the cards measured
     /// and 20 times more exact; [`PrefillPath::Int8`] on a device that has only int8
-    /// cooperative matrices. Refused on a device without cooperative matrices: the decode
-    /// kernels in batches of 8 rows ([`Kernels::matmul_decode`]) are what it has instead.
+    /// cooperative matrices. A device whose f16 path runs on tiles in shared memory
+    /// ([`Kernels::prefill_family`]: one without cooperative matrices, or where the tiles
+    /// measured faster) has [`PrefillPath::F16`] for both.
     pub fn prefill_path(&self, precision: Precision) -> Result<PrefillPath> {
         let prefill = self.prefill()?;
         let f16 = prefill.has_path(PrefillPath::F16);
@@ -368,10 +381,11 @@ impl Kernels {
                 reason: "no cooperative matrix shape the prefill kernels use".into(),
             });
         }
+        let flush = prefill.has_path(PrefillPath::F16Flush);
         Ok(match precision {
             Precision::Exact | Precision::Fast if !f16 => PrefillPath::Int8,
             Precision::Exact => PrefillPath::F16,
-            Precision::Fast if prefill.full_rate() => PrefillPath::F16,
+            Precision::Fast if prefill.full_rate() || !flush => PrefillPath::F16,
             Precision::Fast => PrefillPath::F16Flush,
         })
     }
@@ -394,8 +408,7 @@ impl Kernels {
     /// `y[b] = W x[b]` for `n_rows` (any number) rows of f32 activations `x`, with the decode
     /// kernels: the rows are quantized and multiplied in batches of [`MAX_BATCH`], each batch
     /// through `scratch` (at least [`Kernels::quantized_activation_bytes`] of `n_in` and
-    /// [`MAX_BATCH`] rows, 16-byte aligned). What a device without cooperative matrices runs
-    /// for a prompt, and the reference for the tensor-core paths: the weights are read once
+    /// [`MAX_BATCH`] rows, 16-byte aligned). The reference for the tile paths: the weights are read once
     /// per batch of 8, so it is memory-bound up to 8 rows and not beyond. The float types
     /// read the f32 copy the quantization keeps of `x`.
     ///
@@ -434,7 +447,9 @@ impl Kernels {
     /// `y[b] = W x[b]` for a matrix `w` of type `ty` with `n_out` rows and `n_in` columns as
     /// the file stores it, and `n_rows` (1 or more) rows of activations that
     /// [`Kernels::prepare_prefill_activations`] has prepared in the format of `path` into
-    /// `act`: the prefill kernel, on the tensor cores. It reads the weights once per 64 rows.
+    /// `act`: the prefill kernel, on the tensor cores (or, for the f16 path of a device whose
+    /// [`Kernels::prefill_family`] is the tiles, on tiles in shared memory). It reads the
+    /// weights once per 64 rows.
     ///
     /// [`PrefillPath::Int8`] computes with the same arithmetic as [`Kernels::matvec`]
     /// (integer products of the weight codes with int8 activations, scaled per sub-block in

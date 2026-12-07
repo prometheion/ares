@@ -31,7 +31,10 @@ On Vulkan, a load without `--devices` takes the discrete GPUs when there is one,
 an integrated GPU next to it (the one in most desktop processors) out, with a log line. A
 Vulkan device that cannot run the model (below Vulkan 1.2, or without what the weight
 kernels need: the integer dot product, 8- and 16-bit storage, subgroups of 32 or 64) is
-skipped and logged as a CUDA device of another class is.
+skipped and logged as a CUDA device of another class is. Prompts run on the device's
+cooperative matrices where it has them (`VK_KHR_cooperative_matrix`), and on tiles in shared
+memory where it has none (Intel's integrated GPUs, AMD before RDNA3, older NVIDIA cards),
+which needs f16 arithmetic (`shaderFloat16`); the load log's line of products says which.
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
 for one RTX 40 card. The default is the tested classes, `86,89,120`. A class that is

@@ -55,6 +55,9 @@ pub use ares_cuda::gate;
 /// A profile of a stream's work on the device (Vulkan's, `ares_vulkan::WorkProfile`).
 pub use ares_vulkan::{KernelTime, WorkProfile};
 
+/// Which kernels serve a Vulkan device's f16 tile path, for the load log.
+pub use ares_vulkan::{PrefillFamily, PrefillKernels};
+
 /// A table of the kernels of a device layout as a report and the log show it, for either
 /// backend: per bucket of rows the kernel of each precision and its probe's time.
 #[derive(Clone, Debug, PartialEq)]

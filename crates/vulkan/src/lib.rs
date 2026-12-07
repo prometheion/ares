@@ -147,7 +147,9 @@ pub use placement::{
     HeapUse, KernelMemory, LARGE_ALLOCATION, LargeAllocation, MemoryLayout, MemoryTypeInfo, Region,
     on_large_allocation,
 };
-pub use prefill::{Precision, PrefillPath};
+pub use prefill::{
+    PROBE_IN, PROBE_OUT, PROBE_ROWS, Precision, PrefillFamily, PrefillKernels, PrefillPath,
+};
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, Q4Kernels,
