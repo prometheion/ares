@@ -1501,7 +1501,9 @@ impl Q4Kernels {
         eps: f32,
     ) -> Result<()> {
         let threads = read_block("read", n)?;
-        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 || rows > READ_MAX_ROWS {
+        // The write alone takes any rows, a block per row; a read at most eight.
+        let max_rows = if norm.is_some() { READ_MAX_ROWS } else { u32::MAX };
+        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 || rows > max_rows {
             return Err(invalid("read", format!("{rows} rows of {hc} streams")));
         }
         let null = DevicePtr::NULL;
@@ -1572,14 +1574,15 @@ impl Q4Kernels {
             .u32(n)
             .u32(rank)
             .f32(eps)
-            .u32(rows)
+            .u32(if norm.is_some() { rows } else { 1 })
             .u32(plan.code())
             .u32(plan.pitch)
             .u32(codes.0 | (codes.1 << 16));
         let blocks = hc * (plan.tiles + u32::from(inject != DevicePtr::NULL));
+        let grid = if norm.is_some() { [blocks, 1, 1] } else { [blocks, rows, 1] };
         // SAFETY: the argument list matches the ares_q4_read_down kernels (one per type of
         // `down`); the ranges are the caller's guarantee.
-        unsafe { function.launch(stream, [blocks, 1, 1], [threads, 1, 1], shared, args) }
+        unsafe { function.launch(stream, grid, [threads, 1, 1], shared, args) }
     }
 
     /// The second launch of a fused read: `lo = silu(down / hc)`, `gate = up

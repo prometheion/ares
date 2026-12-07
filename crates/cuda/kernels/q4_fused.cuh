@@ -429,7 +429,7 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
 // apart, `ring` stages on their way at once, and multiplies the rows of activations with
 // them, `G` at a time (in its registers): the weights are read once for that many.
 // `blockDim.x` is n / 8 rounded up to whole warps, at least 64; n is a multiple of 32; rows at
-// most ARES_MAX_BATCH.
+// most ARES_MAX_BATCH, or any number for the write alone with grid (hc, rows).
 //
 //   write (block_out or peer_out not null):
 //     r_dst[row][c] = r_src[row][c] + (block_out[row] + peer_out[row]) * 2 * sigmoid(inj[row][c] / hc)
@@ -459,6 +459,17 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                                                            float eps, uint32_t rows, uint32_t plan, uint32_t pitch,
                                                            uint32_t blocks) {
     const uint32_t hc = (shape >> 16) & 0xffu;
+    if (gridDim.y > 1) {
+        // The write alone (no norm) of any number of rows: block (c, row) writes row `row`.
+        const size_t row = blockIdx.y;
+        r_src += row * hc * n;
+        r_dst += row * hc * n;
+        block_out = block_out != nullptr ? block_out + row * n : nullptr;
+        peer_out = peer_out != nullptr ? peer_out + row * n : nullptr;
+        peer_flags = peer_flags != nullptr ? peer_flags + row : nullptr;
+        inj = inj != nullptr ? inj + row * hc : nullptr;
+        rows = 1;
+    }
     const uint32_t tiles = shape >> 24;
     const uint32_t all_tiles = tiles + (inject != nullptr ? 1u : 0u);
     float* injp = downp + static_cast<size_t>(rows) * hc * rank;

@@ -16,8 +16,8 @@ use ares_core::GgmlType;
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry,
     CommitSet, Device, DeviceBuffer, IndexerShape, Kernels, KeyFormat, LayerKernels, ListHandOver,
-    MixerMatrix, NgramShape, Plan, Q4Kernels, RopeParams, Segment, SelectionRule, StepRecord,
-    Stream,
+    MixerMatrix, NgramShape, Plan, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule,
+    StepRecord, Stream,
 };
 use ares_quant::act;
 use common::blocks::{TYPES, random_blocks};
@@ -188,6 +188,28 @@ fn the_stream_mixer_matches_its_formulas() {
             }
             let wrote = gpu.read(&r_b, rows * d);
             worst[1] = worst[1].max(rel_max(&wrote, &written));
+            // The write alone of the fused read, a block per row whatever the rows.
+            let r_b = gpu.floats(&r);
+            let partials = gpu.empty(16);
+            let write = ReadWrite { own: Some(out_b.ptr()), inj: inj_b.ptr(), peer: None };
+            unsafe {
+                gpu.q4
+                    .read_down(
+                        &gpu.stream,
+                        r_b.ptr(),
+                        r_b.ptr(),
+                        Some(write),
+                        None,
+                        partials.ptr(),
+                        rows32,
+                        hc32,
+                        n32,
+                        rank as u32,
+                        EPS,
+                    )
+                    .unwrap();
+            }
+            worst[1] = worst[1].max(rel_max(&gpu.read(&r_b, rows * d), &written));
             // Write and norm in one pass give the same residual and its norm.
             let r_b = gpu.floats(&r);
             let xn_b = gpu.empty((rows * d * 4) as u64);
