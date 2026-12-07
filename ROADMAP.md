@@ -17,22 +17,16 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 - **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step, so K and V live in RAM and the VRAM goes to the expert tier.
 - **RAM in a fixed order.** K and V of running sequences come first, then the expert tier, then the prompt cache. The default context follows the RAM. A `--context` the RAM cannot hold, or one that leaves too little for the expert tier or the prompt cache, loads with a warning.
 - **Drafting on mixtures, MTP that never costs:**
-  - #184 decide at load whether MTP pays on a mixture;
-  - #186 the MTP block's second link;
   - #171 the first links of a chain at every step;
-  - #17 a window priced by its rows' misses;
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
   - #192 the MTP block's experts in the tiers;
-  - #199 a drafts test that tells a fault from noise;
-  - #247 a drafter that costs more than it gains is not used.
+  - #247 a drafter that costs more than it gains is not used (a window priced by its rows' misses).
 - **The miss path and correctness:**
-  - #13 the miss path, including AVX-512 CPU experts;
   - #183 the 35B's drift from the reference;
   - #168 near ties in wide steps;
   - #167 the same expert owners across loads;
-  - #166 float experts beyond f16 in a wide step;
-  - #68 a stop on a large RAM tier.
+  - #166 float experts beyond f16 in a wide step.
 - **Memory and the prompt cache with K and V in RAM:**
   - #195 short turns after a long history;
   - #198 a second turn that replays the history;
@@ -40,12 +34,11 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #245 the near pages of K and V for the running request, not idle conversations;
   - #246 a long conversation's next turn that loses its tail, and says nothing;
   - #248 a RAM tier that holds every expert the RAM allows, so prompts stop reading the drive.
-- **Correctness first:** #220 the CPU's expert sums under heavy I/O load; #221 the MTP drafts test under load.
+- **Correctness first:** #237 the far pages of a history need room at the prompt cache's floor.
 - **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #251 the delta rule in prompts in chunks on tensor cores, #196 two cards slower than one on long prompts.
 - **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208) and a small draft model (#23), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
 - **Choice and prompts:**
-  - #187 a quant cap for mixtures;
   - #28 expert pruning's table of similar experts;
   - #172 several prompts in one pass;
   - #173 a prompt of higher priority beside a paused pass.
@@ -63,12 +56,9 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 - **Draft trees, in this order:**
   1. #14 few-row kernels: a step of 8 to 16 rows should cost little more than one. Trees and chains gain only when that holds, on dense and mixture models alike.
   2. #21 draft trees as a shared block: one verification for every drafter (DFlash, MTP, n-gram) and both pipelines, the tree filled from the DFlash lattice with MTP links mixed in, and on mixtures the tree's experts read ahead.
-  3. DFlash on mixtures: #206 the 35B's DFlash2 drafter (RadixArk), #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
+  3. DFlash on mixtures: #230 the taps of a model with hyper-connections, #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
 - **The prompt cache:**
   - #161 resume a prompt at its end: an agent turn asked again;
-  - #77 a shared system prompt with one checkpoint place;
-  - #169 exact tiles before a checkpoint;
-  - #19 host memory and checkpoints;
   - #29 a stop that does not wait for the drive;
   - #30 one cache size across models;
   - #43 reuse K and V after an edit.
@@ -79,21 +69,19 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 A slow drive should not be the user's problem: Strata's speed with much less RAM. This is measured in bytes read a token.
 
 **The target:** Qwen4-35B-A3B at Q8 (UD-Q8_K_XL, about 40 GB of experts) on a machine with 32 GB of RAM and 12 GB of VRAM, streamed from the SSD, with a solid context window.
-- #16 one read per expert, and the other SSD levers.
-- #212 experts sharded over several SSDs by each drive's measured speed (after #16; a RAID0 works until then).
+- #248 and #194 each expert read once per prompt, and a RAM tier that holds every expert the RAM allows.
+- #212 experts sharded over several SSDs by each drive's measured speed (a RAID0 works until then).
 - #211 one placement by marginal value: how much of VRAM, RAM and the SSD each layer gives the expert cache and K and V, measured at load and while running (takes in the near pages, the prompt cache's rank, and #210's tiers).
 - #210 K and V streamed from the SSD beyond RAM (the indexer's picks measured for locality first), and the drive's writes cut to the least: one store shared with the prompt cache, written late and once.
 - #208 the misses computed on an integrated GPU beside the CPU, by a measurement at load (after #207 and the Vulkan expert shaders).
 - #93 read-ahead within the drive's budget.
 - #94 stand-in experts.
-- #24 drafters on a second card, and Flash-Next with 32 GB of RAM.
 
 ## 5. Kernels and dense models
 
-- **The 27B's gaps and prompt attention:** #18, #15. (Few-row steps, #14, moved to step 3.)
 - **Measured choices:** #150, #57.
 - **Experts with gate and up in two types:** #27.
-- **GPU classes:** #25 (Blackwell beyond one card, FP4/FP8; #249 the per-matrix scale of NVFP4 files), #26 (Turing, help wanted).
+- **GPU classes:** #249 the per-matrix scale of NVFP4 files, #26 (Turing, help wanted).
 
 ## 6. Vulkan to parity
 
@@ -107,25 +95,20 @@ Parity comes through the two pipelines. Once both work only through the GPU inte
 Other open issues:
 - **Wiring the mixture kernels in:** #214 how a step hands missing experts to the decode kernels.
 - **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
-- **AMD speed:** #134, wave32 against wave64, and #174, fewer barriers.
-- **NVIDIA through Vulkan:** #144.
-- **Smaller items:** #143, #146, #162, #148, #155.
+- **Speed and smaller items:** #42 (with AMD, NVIDIA-through-Vulkan and quantizer speed folded in), #143, #155.
 
 ## 7. Server and features
 
 - **Models and loading:** #120 two large models at once, #35 a load's plan without loading.
 - **Tools and grammars:** #33, #142, #141.
-- **APIs and input:** #34 Responses (stored, WebSocket), #40 PDF input, #149, #38 keys and roles.
-- **Scheduling and logs:** #31 priorities, #86 progress in the log.
+- **APIs and input:** #34 Responses (stored, WebSocket), #38 keys and roles.
+- **Logs:** #86 progress in the log.
 - **Decision mode:** #82, #83, #84.
-- **Setup and self-check:** #53 preset templates, #159 setup, #160, #111, #129.
+- **Setup and self-check:** #53 preset templates, #111.
 
-## Tests and measurements
+## Tests
 
-- #191 checks owed on hardware; they run between the steps above, not as a step of their own.
-- #10 Ares against other engines and SSD streaming.
-- #11 Flash-Next measurements.
-- #139 and #153, test bounds.
+Hardware checks run between the steps above, not as a step of their own. Test fixes: #155, #168, #221, #224, #225, #235.
 
 ## When Qwen4 is complete
 
@@ -133,7 +116,6 @@ When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qw
 
 ## Later
 
-- #20 image tower levers.
 - #23 a draft model as a drafter.
 - #45 LoRA and adapters per task.
 - #46 audio, video and Gemma 4.
