@@ -78,6 +78,7 @@ repository and are not needed to build, run or test Ares.
 | [`serving-engines-code-survey.md`](studies/serving-engines-code-survey.md) | 2026-11-10 | How vLLM, SGLang, FlashInfer and others build their fast parts, read in their code |
 | [`moe-offload-survey.md`](studies/moe-offload-survey.md) | 2026-11-10 | How the engines Run My AI credits offload mixtures of experts |
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: Strata-HotRod, TokenWing and Strata in their code, a design under the drive's budget, predictors measured offline, stand-ins as a cost-aware pruning rule, a ranked plan |
+| [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels: each kernel family against Ares's, the tensor cores' rates on our cards, what GGUF can carry, ranked levers |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
 | [`codacus-notes.md`](studies/codacus-notes.md) | 2026-11-09 | Notes from reading TheCodacus' llama.cpp fork |
 | [`kvarn-notes.md`](studies/kvarn-notes.md) | 2026-11-09 | Notes on KVarN (beellama.cpp) and TurboQuant K/V formats |
