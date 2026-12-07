@@ -980,8 +980,9 @@ mod tests {
     /// launches of 64 rows that only write keys, and runs links of up to eight: the
     /// buffers of what writing keys skips (the queries, the attention's output, the
     /// experts) hold eight rows, those of the keys and values 64. Until 2026-12-07 the
-    /// block's steps had eight rows at most; a scratch of 64 whole rows took 57 MiB more
-    /// on the 35B where the lean one takes 11.
+    /// block's steps had eight rows at most; on the 35B a frame of 64 whole rows took 57 MiB
+    /// more than one of eight where the lean one takes 11 (the block's buffers in all, with
+    /// the follow's uploads and key inputs, 18 MiB more: `mtp::KEY_LAUNCHES`).
     #[test]
     fn the_mtp_blocks_steps_that_only_write_keys_keep_buffers_for_keys_alone() {
         use crate::qwen4exp::device::mtp::block_options;

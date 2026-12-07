@@ -206,7 +206,11 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   them for nothing; when the loan is back the promotions fill the slots with the block's
   hottest experts from RAM (`return_scratch`). A store without the CPU half has no such
   promotions and lends none of the drafter's slots. Until 2026-12-07 a loan took the model's
-  slots alone and the block kept its 90 to 160 slots through every prompt (#192).
+  slots alone and the block kept its 90 to 160 slots through every prompt (#192). A sequence
+  that generates beside a pass drafts nothing until the pass is done; measured on both cards
+  that cost nothing (the pass's pieces take most of the time: the sequence wrote 17 to 18
+  tokens a second beside it on main and with the pause alike, and the pass ran 2 to 5 % faster:
+  `docs/dev/experiments/qwen4-35b.md`, "Drafting pauses beside a pass").
 - *Steps beside a loan.* A step that runs while the slots are lent (a generating sequence's
   rounds between the pieces of a pass, or the first step after a wide one) finds a layer with
   a row's picks in VRAM, below the floor its RAM slots were planned beside (`Floors`: the two
