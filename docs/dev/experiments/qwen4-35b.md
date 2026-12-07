@@ -553,9 +553,18 @@ one server, `--context 262144`, then two at `--context 1048576`, then one with
 | 1 048 576, two arenas | 591 MiB | 496 MiB in `[heap]`: the same memory, in the main arena |
 | 262 144, `malloc_trim(0)` after the unload (the fix), two cycles | 71, 58 MiB | |
 
-It does not grow from load to load and does not follow the context: it is memory the engine's
-threads freed and the allocator kept (a heap of 64 MiB per thread that allocated, of which only the
-free top is given back), reused by the next load. The unload now gives it back
+It is memory the engine's threads freed and the allocator kept (a heap of 64 MiB per thread that
+allocated, of which only the free top is given back), reused by the next load. It does not follow
+the size of the pool (`--context`), but it does follow the longest prompt (review 1 of the branch,
+06:46, `--ram 16G --context 1048576 --parallel 1`, the build with the trim, whose unload line now
+says what the trim gave back): after one prompt of 220 940 tokens the trim gave back 2.41 GiB and
+2.62 GiB in two loads of one server, 79.7 and 69.0 MiB stayed (17.67 and 19.02 GiB before the
+unload). That is the size of the 2.25 GiB the RTX 4080 machine kept after two prompts of 256k at
+`--ram 36G` (attributed, not measured there: `testing-owed.md`); it is no leak, as the next load
+reuses it and the trim gives it back. A prompt of about 279k tokens at the same settings ended in
+`CUDA_ERROR_ILLEGAL_ADDRESS` between 255k and 279k tokens in both builds tried (744 and 46 near
+pages), after which the process could not open the device again; not looked into on this branch
+(testing-owed: a bisect against main). The unload now gives it back
 (`malloc_trim(0)`, `Loaded::unload`). The engine stopped in 1.1 to 5.2 s in the runs before the fix
 and in 4.5 and 5.1 s with it (the stop joins the threads of a model that has just answered; the
 trim is not seen in it); the loads took 6.2 to 18.4 s.
