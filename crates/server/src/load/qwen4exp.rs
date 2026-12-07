@@ -980,7 +980,13 @@ pub(super) fn outlook(
             "the devices have no room for the indexer's keys next to the experts' slots".to_owned(),
         ));
     }
-    let near = plan::NEAR_PAGES.min(all);
+    // K and V are required memory: a context whose K and V the RAM cannot hold beside the tier's
+    // floor is one on paper (the owner on #187, 2026-12-06).
+    if let Some(Err(why)) = context.ram_verdict(parallel) {
+        return Err(LoadError::NoRoom(why));
+    }
+    let kv_ram = ram.map_or(0, |ram| ram.bytes(all));
+    let near = 1.min(all);
     let opts = Options {
         cells: context.context().min(model_context),
         pool_pages: all,
@@ -1005,6 +1011,10 @@ pub(super) fn outlook(
     })
 }
 
+    /// The context the plan gives, for all sequences together, and what its K and V take of the
+    /// RAM at their most (0 where `--ram` is not named: the outlook knows no RAM then).
+    pub(crate) context: u32,
+    pub(crate) kv_ram: u64,
 /// What the MTP block keeps on the device with the head besides its dense tensors: its pools
 /// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
 /// page-locked RAM).
@@ -1112,6 +1122,8 @@ fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u3
         tracing::warn!(
             "the expert slots cannot lend for a prompt read layer by layer: a prompt read \
              alone takes steps of {own_rows} rows"
+        context: context.context(),
+        kv_ram,
         );
     } else if model.max_rows() > own_rows {
         tracing::info!(
