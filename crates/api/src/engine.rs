@@ -157,6 +157,14 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
+    /// Whether the failure took the devices from the whole process ([`Engine::failure`] says
+    /// why): the CUDA driver keeps an error a kernel caused (an illegal address) for every
+    /// context of the process, and refuses every device to it from then on, so no model can be
+    /// loaded in it again; only a new image of the process can use them (#236). Must not block.
+    fn devices_lost(&self) -> bool {
+        false
+    }
+
     /// What the engine has done since it started and what it holds now, or
     /// `None` for an engine that keeps no such books (or has shut down).
     ///

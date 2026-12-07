@@ -426,10 +426,15 @@ impl Shared {
             if entry.phase != Phase::Loaded {
                 continue;
             }
-            // A step that does not come back: whatever holds the model, the
-            // server restarts. A stuck engine answers nobody any more.
+            // A step that does not come back, or a failure that took the
+            // devices from the process: whatever holds the model, the server
+            // restarts. A stuck engine answers nobody any more, and no model
+            // can be loaded in a process without devices.
             if state.restarting.is_none()
-                && entry.loaded.as_ref().is_some_and(|loaded| loaded.engine.stuck())
+                && entry
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.engine.stuck() || loaded.engine.devices_lost())
             {
                 return Job::Restart(index);
             }
@@ -484,16 +489,27 @@ impl Shared {
 
     /// The engine of entry `index` is stuck in a step ([`Engine::stuck`]): its
     /// threads and the memory of the devices stay where they are, as no unload
-    /// gives them back and the driver may not answer for any more. From now on
-    /// every request is told that the server restarts in place, which the
-    /// server's binary does (`Models::restart_asked`); the model's unit is left
-    /// as it is, for the new image to free.
+    /// gives them back and the driver may not answer for any more. Or its
+    /// failure took the devices from the process ([`Engine::devices_lost`]):
+    /// no model can be loaded in it again. From now on every request is told
+    /// that the server restarts in place, which the server's binary does
+    /// (`Models::restart_asked`); the model's unit is left as it is, for the
+    /// new image to free.
     fn restart(&self, index: usize) {
         let mut state = self.lock();
         let entry = &mut state.entries[index];
-        let why = entry.loaded.as_ref().and_then(|loaded| loaded.engine.failure());
+        let engine = entry.loaded.as_ref().map(|loaded| &loaded.engine);
+        let why = engine.and_then(|engine| engine.failure());
         let why = why.unwrap_or_else(|| "a step did not come back".to_owned());
-        let reason = format!("the engine of the model '{}' is stuck: {why}", entry.preset.id);
+        let reason = if engine.is_some_and(|engine| !engine.stuck() && engine.devices_lost()) {
+            format!(
+                "the engine of the model '{}' failed, and the driver refuses every device to the \
+                 process since: {why}",
+                entry.preset.id
+            )
+        } else {
+            format!("the engine of the model '{}' is stuck: {why}", entry.preset.id)
+        };
         tracing::error!(
             model = entry.preset.id.as_str(),
             "{reason}; the server restarts in place, and the requests in flight and in line are \

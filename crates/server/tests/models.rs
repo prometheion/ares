@@ -644,6 +644,30 @@ async fn an_engine_stuck_in_a_step_asks_for_a_restart_and_every_request_is_told_
     assert_eq!(w.machine.log(), ["load a", "load d", "stop", "unload d"]);
 }
 
+/// A failure that took the devices from the process (the CUDA driver refuses every device to it
+/// after an illegal address, #236): no model can be loaded in it again, so the server restarts in
+/// place as for a stuck engine, and the other models are not offered a load that must fail.
+#[tokio::test]
+async fn an_engine_whose_failure_lost_the_devices_asks_for_a_restart() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.unwrap());
+    drop(w.models.acquire("d").await.unwrap());
+    let why = "device 0: cuEventQuery failed: CUDA_ERROR_ILLEGAL_ADDRESS (700)";
+    w.machine.engine("a").set_devices_lost(why);
+
+    let next = w.request("a").await.unwrap().unwrap_err();
+    let reason = format!(
+        "the engine of the model 'a' failed, and the driver refuses every device to the process \
+         since: {why}"
+    );
+    assert_eq!(next, AcquireError::Restarting { reason: reason.clone() });
+    assert_eq!(w.models.restart_asked().await, reason);
+    let other = w.models.acquire("d").await.unwrap_err();
+    assert_eq!(other, AcquireError::Restarting { reason: reason.clone() });
+    w.models.shutdown().await;
+    assert_eq!(w.machine.log(), ["load a", "load d", "stop", "unload d"]);
+}
+
 // --- start and shutdown -----------------------------------------------------------
 
 #[tokio::test]

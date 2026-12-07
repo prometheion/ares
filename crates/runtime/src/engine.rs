@@ -713,6 +713,10 @@ impl Engine for Runtime {
         self.stuck.load(Ordering::Acquire)
     }
 
+    fn devices_lost(&self) -> bool {
+        self.failure.get().is_some() && ares_cuda::devices_lost().is_some()
+    }
+
     fn end_thinking(&self, id: RequestId) -> Result<bool, EngineError> {
         self.ask(|reply| Command::EndThinking { id, reply })
             .ok_or_else(|| EngineError::Internal("the engine is not running".into()))
