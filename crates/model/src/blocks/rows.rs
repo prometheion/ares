@@ -89,7 +89,8 @@ impl HostTable {
         shape: TableShape,
         read: impl FnOnce(&mut [u8]),
     ) -> Result<Self, ModelError> {
-        let mut table = device.pinned(shape.bytes() as usize)?;
+        // Only the host reads it (into the stages); no device needs to import it (#182).
+        let mut table = device.pinned_for_device(shape.bytes() as usize)?;
         read(&mut table);
         Ok(Self { shape, home: Home::Pinned(table) })
     }
@@ -201,7 +202,8 @@ impl Stage {
     /// A stage of `rows` rows of `table` on `device`.
     pub fn new(device: &HostDevice, table: Arc<HostTable>, rows: u32) -> Result<Self, ModelError> {
         let bytes = Self::locked_bytes(&table.shape(), rows) as usize;
-        Ok(Self { buffer: device.pinned(bytes)?, table, capacity: rows })
+        // The stage's device is the only one that copies from it (#182).
+        Ok(Self { buffer: device.pinned_for_device(bytes)?, table, capacity: rows })
     }
 
     /// The table the rows come from.

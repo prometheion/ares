@@ -70,6 +70,9 @@ struct Machine {
     latches: Mutex<HashMap<String, Gate>>,
     /// Models whose file is broken.
     broken_files: Mutex<HashSet<String>>,
+    /// Models whose load fails with an error that takes the devices from the
+    /// process (an illegal address in a kernel of the load).
+    losing_loads: Mutex<HashSet<String>>,
     /// What every load found.
     sites: Mutex<Vec<(String, Site)>>,
     /// The engine of every model, as last loaded.
@@ -154,6 +157,13 @@ impl Loader for Loads {
         machine.sites.lock().unwrap().push((id.clone(), *site));
         if machine.broken_files.lock().unwrap().contains(&id) {
             return Err(LoadFailure::Failed(format!("the file of {id} is not a model")));
+        }
+        if machine.losing_loads.lock().unwrap().contains(&id) {
+            machine.log.lock().unwrap().push(format!("lose the devices loading {id}"));
+            return Err(LoadFailure::DevicesLost(format!(
+                "device 0: cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (700) while {id} \
+                 was loaded"
+            )));
         }
         // The plan: what the model takes of which device.
         let devices = preset.options.load.devices.clone().unwrap_or_else(|| vec![0]);
@@ -642,6 +652,63 @@ async fn an_engine_stuck_in_a_step_asks_for_a_restart_and_every_request_is_told_
     drop(on_a);
     w.models.shutdown().await;
     assert_eq!(w.machine.log(), ["load a", "load d", "stop", "unload d"]);
+}
+
+/// A failure that took the devices from the process (the CUDA driver refuses every device to it
+/// after an illegal address, #236): no model can be loaded in it again, so the server restarts in
+/// place as for a stuck engine, and the other models are not offered a load that must fail.
+#[tokio::test]
+async fn an_engine_whose_failure_lost_the_devices_asks_for_a_restart() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.unwrap());
+    drop(w.models.acquire("d").await.unwrap());
+    let why = "device 0: cuEventQuery failed: CUDA_ERROR_ILLEGAL_ADDRESS (700)";
+    w.machine.engine("a").set_devices_lost(why);
+
+    let next = w.request("a").await.unwrap().unwrap_err();
+    let reason = format!(
+        "the engine of the model 'a' failed, and the driver refuses every device to the process \
+         since: {why}"
+    );
+    assert_eq!(next, AcquireError::Restarting { reason: reason.clone() });
+    assert_eq!(w.models.restart_asked().await, reason);
+    let other = w.models.acquire("d").await.unwrap_err();
+    assert_eq!(other, AcquireError::Restarting { reason: reason.clone() });
+    w.models.shutdown().await;
+    assert_eq!(w.machine.log(), ["load a", "load d", "stop", "unload d"]);
+}
+
+/// A load that fails with an error that took the devices from the process (a kernel of the load,
+/// the near-page measurement or the experts' upload, ends in an illegal address, #236): every
+/// later load would fail the same way, so the server restarts in place, as for an engine whose
+/// failure did, and everyone who waits for a model is told so.
+#[tokio::test]
+async fn a_load_whose_failure_lost_the_devices_asks_for_a_restart() {
+    let w = world(THREE, &[10, 10]);
+    drop(w.models.acquire("a").await.unwrap());
+    w.machine.losing_loads.lock().unwrap().insert("b".into());
+    let first = w.request("b");
+    let second = w.request("b");
+    let why = "device 0: cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (700) while b was \
+               loaded";
+    let reason = format!(
+        "the load of the model 'b' failed, and the driver refuses every device to the process \
+         since: {why}"
+    );
+    for request in [first, second] {
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error, AcquireError::Restarting { reason: reason.clone() });
+    }
+    assert_eq!(w.models.restart_asked().await, reason);
+    assert_eq!(w.models.restarting().as_deref(), Some(reason.as_str()));
+    // The model that was loaded before is not offered to anyone, and no
+    // other load is tried.
+    let other = w.models.acquire("a").await.unwrap_err();
+    assert_eq!(other, AcquireError::Restarting { reason: reason.clone() });
+    let more = w.models.acquire("d").await.unwrap_err();
+    assert_eq!(more, AcquireError::Restarting { reason: reason.clone() });
+    w.models.shutdown().await;
+    assert_eq!(w.machine.log(), ["load a", "lose the devices loading b", "stop", "unload a"]);
 }
 
 // --- start and shutdown -----------------------------------------------------------

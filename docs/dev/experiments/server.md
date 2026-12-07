@@ -72,12 +72,12 @@ even or worse, so for replies that short the old half was as good. The floor sta
 ## A running request that gives way to a better priority, measured (2026-12-07)
 
 The same branch and machine (RTX 4070 alone, the 27B IQ2_XXS, `--parallel 1 --context 40960`, a build that took
-the gap from a server option, since dropped; the gap 1 and 10), under the exclusive quiet lock; machine load at the start 1.4 to 9.8, and 129 for the last series
+the gap from a server option, since dropped; the gap 1 and 10, compared as "reached" (`>=`) at that time), under the exclusive quiet lock; machine load at the start 1.4 to 9.8, and 129 for the last series
 (others' work that takes no lock; the device was exclusive). Request A (priority 5, `cache_prompt` on, 300 or
 600 tokens, a prompt of 72, 4.4k or 13.2k tokens) holds the one place; request B (priority 0, a prompt of 70
 tokens, 8 tokens out) comes while A generates (5 s after A's 20th chunk) or while A reads its prompt.
 
-| What | gap 1 (any: A gives way) | gap 10 (B is 5 better: A stays) |
+| What | gap 1 as measured (any: A gives way; today's gap 0) | gap 10 (B is 5 better: A stays) |
 | --- | --- | --- |
 | A generates: B's time | 0.30 to 0.34 s, six runs, whatever A's prompt | 7.0, 7.4 and 7.9 s: A's remaining tokens |
 | A generates: A's longest silence | 0.31 to 0.35 s: B's own time | 0.02 s |
@@ -88,10 +88,12 @@ tokens, 8 tokens out) comes while A generates (5 s after A's 20th chunk) or whil
 A request that gave way lost the time of the one that took its place, 0.3 s here, and nothing of its own work: its
 state went to the prompt cache at the spill and came back from there, in the middle of a prompt as well. So a
 larger gap saves no work. It only keeps requests of close priorities from stopping each other, at the price of the
-better one waiting for a place (7 to 13 s here for a difference of 5). So the default is 1, the strict order that
-`priority` always had, and the threshold is no server option (the owner: an option only if it is a real
-trade-off; here the measured effect is on one side only). It stays in `AdmissionConfig::priority_gap` and
-`RuntimeConfig::priority_gap`. Not measured: a prompt cache too small to keep the state of the one that gave way
+better one waiting for a place (7 to 13 s here for a difference of 5). That was the cost of the larger gap, which
+the owner then chose as the default (2026-12-07, "as SGLang does"): 10, exceeded and not reached, as SGLang's
+`priority_scheduling_preemption_threshold` (`schedule_policy.py`, `priority_diff > threshold`, commit 703e763d); a
+request 5 better waits as in the right column above, one 10 better too, one 11 better takes the place. Before that
+the default was 1 (any better request took the place). The measured "gap 1" of the left column is today's gap 0, because it was compared as reached; a gap of 1 now means more than 1 better. The right column (gap 10, a difference of 5) is the same under both comparisons. The threshold is no server option (the owner: an option
+only if it is a real trade-off). It stays in `AdmissionConfig::priority_gap` and `RuntimeConfig::priority_gap`. Not measured: a prompt cache too small to keep the state of the one that gave way
 (it would recompute from its last checkpoint, up to 8192 rows of prompt or 2048 of generation): owed; a cost
 there is what would make the threshold an option.
 

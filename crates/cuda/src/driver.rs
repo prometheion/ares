@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use crate::error::{Error, Result};
-use crate::sys::{Api, CUDA_SUCCESS, CUresult};
+use crate::sys::{Api, CONTEXT_FATAL_ERRORS, CUDA_SUCCESS, CUresult};
 
 pub(crate) struct Driver {
     pub(crate) api: Api,
@@ -72,13 +72,30 @@ impl Driver {
                 "unknown error".to_owned()
             }
         };
-        Err(Error::Driver {
+        let error = Error::Driver {
             call,
             code,
             name: text(self.api.get_error_name),
             description: text(self.api.get_error_string),
-        })
+        };
+        if CONTEXT_FATAL_ERRORS.contains(&code) {
+            let _ = LOST.set(error.to_string());
+        }
+        Err(error)
     }
+}
+
+/// The first error of the process that a kernel left in its context for good.
+static LOST: OnceLock<String> = OnceLock::new();
+
+/// The first error of the process that a kernel left in its context for good (an illegal address
+/// and the like), once there was one. From then on the driver refuses a context of any device in
+/// this process: a context that ends and a new one of the same device or another fail the same way
+/// (#236, measured with driver 615: `cuDevicePrimaryCtxRetain` after the last release, after
+/// `cuDevicePrimaryCtxReset`, and `cuCtxCreate` on the other card), so only a new process can use
+/// the devices again.
+pub fn devices_lost() -> Option<String> {
+    LOST.get().cloned()
 }
 
 /// The CUDA version the installed driver implements, as `(major, minor)`.

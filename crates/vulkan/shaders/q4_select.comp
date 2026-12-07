@@ -5,9 +5,10 @@
 //
 //   mode 0, select: a workgroup of 256 invocations per row. The K-th largest score is found by
 //     a radix select over the bits of the scores (eight rounds of 4 bits); blocks above it are
-//     taken, and of the blocks equal to it the lowest indices. The chosen blocks (and the tail
-//     as one more block) are a bitmap in shared memory, from which every invocation writes the
-//     ranges of its words at offsets given by prefix sums.
+//     taken, and of the blocks equal to it the lowest indices. The numbers of the chosen blocks
+//     (and of the tail as one more block) are a list in shared memory, in ascending order, from
+//     which every invocation writes the ranges of its run of picks at offsets given by prefix
+//     sums.
 //   mode 1, hand-over: a workgroup per row; each list is cut into its reserved pieces of about
 //     equal numbers of cells at range boundaries, and the items of a piece get their
 //     `ranges_off`, `n_ranges` and `total`.
@@ -38,7 +39,12 @@ layout(push_constant, std430) uniform Push {
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint v[]; };
 
 const uint THREADS = 256;
-const uint MAX_WORDS = 2049;  // 2^16 blocks of a row, one bit each, and the bit of the tail
+// The picks of a row: up to 4096 blocks of the budget (SELECT_MAX_PICKS), the block that gives
+// only part of its cells and the tail. Nothing in shared memory grows with the length of the row.
+const uint MAX_PICKS = 4096 + 2;
+// The words of 32 blocks an invocation owns in a window of the pass that writes the picks.
+const uint WORDS_PER_INVOCATION = 4;
+const uint WINDOW = WORDS_PER_INVOCATION * THREADS;
 const uint NONE = 0xffffffffu;
 const uint MAX_PIECES = 64;
 const uint ITEM_WORDS = 12;
@@ -46,8 +52,7 @@ const uint ITEM_RANGES_OFF = 4;
 const uint ITEM_N_RANGES = 5;
 const uint ITEM_TOTAL = 6;
 
-shared uint bitmap[MAX_WORDS + 1];
-shared uint ties[MAX_WORDS + 1];
+shared uint picks[MAX_PICKS];
 shared uint hist[16];
 shared uint scan_buf[THREADS];
 shared uint shared_words[4];
@@ -80,46 +85,51 @@ uint score_key(float score) {
 
 uint g_block, g_bpe;
 uint row_table;
-uint words_of_row;
 uint part;
 uint rem_cells;
 uint tail_cells;
 uint nb_row;
+uint n_picks;
 
-// The kind of the entry word w of the bitmap lies in: 0 converted, 1 exact.
-uint kind_of(uint w) {
-    const uint wpe = g_bpe / 32;
-    return (pc.tables == 0 || (ld(pc.tables + 4 * uint64_t(row_table + w / wpe)) >> 31) != 0u) ? 0u
-                                                                                               : 1u;
+// The kind of the entry block j lies in: 0 converted, 1 exact.
+uint kind_of(uint j) {
+    return (pc.tables == 0 || (ld(pc.tables + 4 * uint64_t(row_table + j / g_bpe)) >> 31) != 0u) ? 0u
+                                                                                                : 1u;
 }
 
-// The start and end bits of the ranges in word w and the cells its blocks give; returns its
-// kind.
-uint scan_word(uint w, out uint starts, out uint ends, out uint cells) {
-    const uint S = bitmap[w];
-    const uint kind = kind_of(w);
-    uint prev = 0, next = 0;
-    if (w > 0 && part != 32 * w - 1 && kind_of(w - 1) == kind) {
-        prev = bitmap[w - 1] >> 31;
+// The cells the picked block j gives.
+uint cells_of(uint j) {
+    return j == part ? rem_cells : (j == nb_row ? tail_cells : g_block);
+}
+
+// Whether a range starts at pick i (block j of kind `kind`): its block does not follow the pick
+// before, or follows the block that gives only part of its cells, or an entry of the other kind.
+bool starts_at(uint i, uint j, uint kind) {
+    if (i == 0) {
+        return true;
     }
-    if (w + 1 < words_of_row && kind_of(w + 1) == kind) {
-        next = bitmap[w + 1] & 1u;
+    const uint before = picks[i - 1];
+    return before + 1 != j || before == part || kind_of(before) != kind;
+}
+
+// Whether a range ends at pick i: the next pick does not go on from it.
+bool ends_at(uint i, uint j, uint kind) {
+    if (i + 1 == n_picks) {
+        return true;
     }
-    starts = S & ~((S << 1) | prev);
-    ends = S & ~((S >> 1) | (next << 31));
-    cells = g_block * bitCount(S);
-    if (part != NONE && (part >> 5) == w) {
-        const uint b = part & 31u;
-        ends |= 1u << b;
-        if (b < 31) {
-            starts |= S & (1u << (b + 1));
-        }
-        cells -= g_block - rem_cells;
+    const uint after = picks[i + 1];
+    return j + 1 != after || j == part || kind_of(after) != kind;
+}
+
+// The lowest `want` set bits of `x` (want <= bitCount(x)).
+uint lowest_bits(uint x, uint want) {
+    uint take = 0;
+    for (uint i = 0; i < want; i++) {
+        const uint last = x & (0u - x);
+        take |= last;
+        x ^= last;
     }
-    if (tail_cells != 0 && (nb_row >> 5) == w) {
-        cells -= g_block - tail_cells;
-    }
-    return kind;
+    return take;
 }
 
 void select_row() {
@@ -133,25 +143,22 @@ void select_row() {
     nb_row = n / B;
     const uint nb = nb_row;
     tail_cells = n % B;
-    words_of_row = nb / 32 + 1;
     const uint64_t s = pc.scores + 4 * uint64_t(gl_WorkGroupID.x) * pc.score_stride;
-    const uint per = max(((nb + THREADS - 1) / THREADS + 31) & ~31u, 32u);
-    const uint j_lo = min(tid * per, nb), j_hi = min(j_lo + per, nb);
     const uint dense_limit = pc.top_k + B - 1;
     const bool dense = n <= dense_limit;
+    const uint max_picks = pc.top_k / B + 2;
 
-    for (uint w = tid; w < words_of_row; w += THREADS) {
-        bitmap[w] = 0;
-    }
     if (tid == 0) {
         shared_words[2] = NONE;
     }
     rem_cells = 0;
+    uint taken = 0;  // the blocks picked, the tail not counted
     barrier();
     if (dense) {
-        for (uint j = j_lo; j < j_hi; j += 32) {
-            bitmap[j >> 5] = j_hi - j >= 32 ? 0xffffffffu : (1u << (j_hi - j)) - 1u;
+        for (uint j = tid; j < nb; j += THREADS) {
+            picks[j] = j;
         }
+        taken = nb;
     } else {
         const uint budget = pc.rule == 0 ? dense_limit - tail_cells : pc.top_k;
         rem_cells = budget % B;
@@ -187,105 +194,103 @@ void select_row() {
             mask |= 15u << shift;
             barrier();
         }
-        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it.
-        const uint tie_words = (nb + 31) / 32;
-        for (uint w = tid; w < tie_words; w += THREADS) {
-            uint above = 0, equal = 0;
-            for (uint b = 0; b < 32; b++) {
-                const uint j = 32 * w + b;
-                if (j < nb) {
-                    const uint key = score_key(FloatRef(s + 4 * j).v[0]);
-                    above |= key > prefix ? 1u << b : 0u;
-                    equal |= key == prefix ? 1u << b : 0u;
+        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it, in
+        // windows of 1024 words of 32 blocks: an invocation builds the masks of the blocks above
+        // and equal of four consecutive words, and one prefix sum over the invocations says the
+        // rank of its first tie and where its picks go.
+        const uint words = (nb + 31) / 32;
+        uint ties_seen = 0;  // ties in the windows before
+        for (uint w0 = 0; w0 < words; w0 += WINDOW) {
+            const uint w_lo = min(w0 + tid * WORDS_PER_INVOCATION, words);
+            const uint w_hi = min(w_lo + WORDS_PER_INVOCATION, words);
+            uint above[WORDS_PER_INVOCATION], equal[WORDS_PER_INVOCATION];
+            uint mine = 0;
+            for (uint w = w_lo; w < w_hi; w++) {
+                uint a = 0, e = 0;
+                for (uint b = 0; b < 32; b++) {
+                    const uint j = 32 * w + b;
+                    if (j < nb) {
+                        const uint key = score_key(FloatRef(s + 4 * j).v[0]);
+                        a |= key > prefix ? 1u << b : 0u;
+                        e |= key == prefix ? 1u << b : 0u;
+                    }
+                }
+                above[w - w_lo] = a;
+                equal[w - w_lo] = e;
+                mine += uint(bitCount(a)) | (uint(bitCount(e)) << 16);
+            }
+            // Both counts of the words before in one sum, 16 bits each (at most 32 768).
+            uint total;
+            const uint before = block_scan(mine, total);
+            const uint left = k_rem > ties_seen ? k_rem - ties_seen : 0u;  // ties still to take
+            uint rank = ties_seen + (before >> 16);
+            uint at = taken + (before & 0xffffu) + min(before >> 16, left);
+            for (uint w = w_lo; w < w_hi; w++) {
+                const uint ties = equal[w - w_lo];
+                uint take = 0;
+                if (rank < k_rem && ties != 0u) {
+                    const uint want = min(k_rem - rank, uint(bitCount(ties)));
+                    take = lowest_bits(ties, want);
+                    if (rem_cells != 0 && rank + want == k_rem) {
+                        // The last block in rank order gives `rem` cells.
+                        shared_words[2] = 32 * w + uint(findMSB(take));
+                    }
+                }
+                rank += uint(bitCount(ties));
+                for (uint chosen = above[w - w_lo] | take; chosen != 0u; chosen &= chosen - 1u) {
+                    if (at < max_picks) {
+                        picks[at] = 32 * w + uint(findLSB(chosen));
+                    }
+                    at++;
                 }
             }
-            bitmap[w] = above;
-            ties[w] = equal;
-        }
-        barrier();
-        // The rank of a tie is the number of ties before it: a prefix sum over the words,
-        // which an invocation owns in runs.
-        const uint run = (tie_words + THREADS - 1) / THREADS;
-        const uint t_lo = min(tid * run, tie_words), t_hi = min(t_lo + run, tie_words);
-        uint mine = 0;
-        for (uint w = t_lo; w < t_hi; w++) {
-            mine += bitCount(ties[w]);
-        }
-        uint all_ties;
-        uint rank = block_scan(mine, all_ties);
-        for (uint w = t_lo; w < t_hi; w++) {
-            uint left = ties[w];
-            const uint count = bitCount(left);
-            if (rank < k_rem && count != 0) {
-                const uint want = min(k_rem - rank, count);
-                uint take = 0, last = 0;
-                for (uint i = 0; i < want; i++) {
-                    last = left & (0u - left);
-                    take |= last;
-                    left ^= last;
-                }
-                bitmap[w] |= take;
-                if (rem_cells != 0 && rank + want == k_rem) {
-                    // The last block in rank order gives `rem` cells.
-                    shared_words[2] = 32 * w + uint(findLSB(last));
-                }
-            }
-            rank += count;
+            taken += (total & 0xffffu) + min(total >> 16, left);
+            ties_seen += total >> 16;
         }
     }
+    n_picks = min(taken + (tail_cells != 0 ? 1u : 0u), max_picks);
     barrier();
     if (tid == 0 && tail_cells != 0) {
-        bitmap[nb >> 5] |= 1u << (nb & 31u);  // the tail, as one more block of `tail` cells
+        picks[n_picks - 1] = nb;  // the tail, as one more block of `tail` cells
     }
     barrier();
     part = shared_words[2];
 
-    // Ranges. An invocation owns consecutive words; list 0 is converted, list 1 exact.
-    const uint wper = (words_of_row + THREADS - 1) / THREADS;
-    const uint w_lo = min(tid * wper, words_of_row), w_hi = min(w_lo + wper, words_of_row);
+    // Ranges. An invocation owns a run of consecutive picks; list 0 is converted, list 1 exact.
+    const uint per = (n_picks + THREADS - 1) / THREADS;
+    const uint i_lo = min(tid * per, n_picks), i_hi = min(i_lo + per, n_picks);
     // Counts per invocation, the two lists packed as 16 bits each.
-    uint n_starts = 0, n_ends = 0, n_cells = 0;
-    for (uint w = w_lo; w < w_hi; w++) {
-        uint starts, ends, cells;
-        const uint shift = 16 * scan_word(w, starts, ends, cells);
-        n_starts += uint(bitCount(starts)) << shift;
-        n_ends += uint(bitCount(ends)) << shift;
-        n_cells += cells << shift;
+    uint n_starts = 0, n_cells = 0;
+    for (uint i = i_lo; i < i_hi; i++) {
+        const uint j = picks[i];
+        const uint kind = kind_of(j);
+        const uint shift = 16 * kind;
+        n_starts += (starts_at(i, j, kind) ? 1u : 0u) << shift;
+        n_cells += cells_of(j) << shift;
     }
-    uint all_starts, all_ends, all_cells;
+    uint all_starts, all_cells;
     const uint start_base = block_scan(n_starts, all_starts);
-    const uint end_base = block_scan(n_ends, all_ends);
     const uint cell_base = block_scan(n_cells, all_cells);
     const uint n_conv = all_starts & 0xffffu;
+    // The ranges begun so far, as indices of the triples, and the cells before, per list.
     uint si[2] = uint[2](start_base & 0xffffu, n_conv + (start_base >> 16));
-    uint ei[2] = uint[2](end_base & 0xffffu, n_conv + (end_base >> 16));
     uint cb[2] = uint[2](cell_base & 0xffffu, cell_base >> 16);
     const uint64_t list = pc.lists + 12 * uint64_t(gl_WorkGroupID.x) * pc.cap;
-    for (uint w = w_lo; w < w_hi; w++) {
-        uint starts, ends, cells;
-        const uint kind = scan_word(w, starts, ends, cells);
-        const uint S = bitmap[w];
-        while (starts != 0u) {
-            const uint b = uint(findLSB(starts));
-            starts &= starts - 1u;
-            uint before = cb[kind] + B * bitCount(S & ((1u << b) - 1u));
-            if (part != NONE && (part >> 5) == w && (part & 31u) < b) {
-                before -= B - rem_cells;
-            }
+    for (uint i = i_lo; i < i_hi; i++) {
+        const uint j = picks[i];
+        const uint kind = kind_of(j);
+        const uint cells = cells_of(j);
+        if (starts_at(i, j, kind)) {
             const uint at = si[kind]++;
             if (at < pc.cap) {
-                Words(list + 12 * uint64_t(at)).v[0] = B * (32 * w + b);
-                Words(list + 12 * uint64_t(at) + 8).v[0] = before;
+                Words(list + 12 * uint64_t(at)).v[0] = B * j;
+                Words(list + 12 * uint64_t(at) + 8).v[0] = cb[kind];
             }
         }
-        while (ends != 0u) {
-            const uint b = uint(findLSB(ends));
-            ends &= ends - 1u;
-            const uint j = 32 * w + b;
-            const uint len = j == part ? rem_cells : (j == nb ? tail_cells : B);
-            const uint at = ei[kind]++;
+        if (ends_at(i, j, kind)) {
+            const uint at = si[kind] - 1;  // the range this pick is in
             if (at < pc.cap) {
-                Words(list + 12 * uint64_t(at) + 4).v[0] = B * j + len;
+                Words(list + 12 * uint64_t(at) + 4).v[0] = B * j + cells;
             }
         }
         cb[kind] += cells;

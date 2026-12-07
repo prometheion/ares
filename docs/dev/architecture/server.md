@@ -295,7 +295,7 @@ priority, latest arrival; a waiting request does not make a running one give
 way. SGLang (`--enable-priority-scheduling`, read in its source through a
 fetch) has `priority`, higher first unless `--schedule-low-priority-values-first`;
 its line is sorted by priority and arrival, a waiting request preempts running
-ones whose priority is worse by more than a threshold (10 by default) when
+ones whose priority is worse by more than a threshold (10 by default, strictly) when
 they free enough tokens, and a full line (`--max-queued-requests`) refuses
 its worst waiting request (503) for a better one, or else the new one.
 
@@ -312,15 +312,26 @@ Here every place where the engine chooses between requests honours it:
   shortage would pick (the fewest generated tokens), as many as it takes, or
   none when all of them would not make it fit (SGLang's rule, its check that
   the victims free enough included), and only when the newcomer's priority is
-  better than the victim's by `AdmissionConfig::priority_gap` (the difference
-  of the two numbers, `RuntimeConfig::priority_gap`; 1: any gap. SGLang's
-  threshold is 10 and has to be exceeded, here it has to be reached). The
-  default is 1 and there is no server option: a request that gave way lost
-  only the time of the one that took its place (0.3 s, also in the middle of
-  a 13.2k prompt; "A running request that gives way to a better priority,
-  measured" in `experiments/server.md`), so a wider gap saves no work and
-  only makes the better request wait (7 to 13 s for a difference of 5): not
-  a trade-off that a server has to choose. The victims are spilled as for a shortage: their pages go to
+  better than the victim's by more than `AdmissionConfig::priority_gap` (the
+  difference of the two numbers; `RuntimeConfig::priority_gap`; 10 by default;
+  0: any better one). That is SGLang's rule as it has it:
+  `priority_scheduling_preemption_threshold`, default 10, in
+  `PrefillAdder.preempt_to_schedule` (`python/sglang/srt/managers/schedule_policy.py`, commit
+  703e763d5f3af75ea3587275d79155c28d3c5d4f), where the victim goes only when
+  `priority_diff > threshold`, strictly, so a request 10 better waits and one
+  11 better takes the place. SGLang's direction differs by default (a higher
+  number is better there); Ares keeps its own, the lower number first, which
+  is SGLang's `--schedule-low-priority-values-first`. Until 2026-12-07 the
+  default was 1 and the comparison "reached" (any better request took the
+  place). There is no server option. The cost of the larger gap is the
+  better request's wait: a request that gave way lost only the time of the one
+  that took its place (0.3 s, also in the middle of a 13.2k prompt; "A running
+  request that gives way to a better priority, measured" in
+  `experiments/server.md`), so a gap saves no work; it only keeps requests of
+  close priorities from stopping each other, and the better request waits for a
+  place, 7 to 13 s in that measurement for a difference of 5, as long as the
+  running one has tokens to write. The owner chose the larger gap as the
+  default (2026-12-07), as SGLang has it. The victims are spilled as for a shortage: their pages go to
   the prefix cache and their state becomes a checkpoint, so they come back as
   a prefix hit, and they do not come back in the pass that made them give
   way. What they let go of is room for the newcomer except the pages of its
@@ -365,11 +376,12 @@ Tests: `ares-sched` (the line, giving way for a place and for pages, nobody
 spilled when it would not do, the shortage's victim, the rows of a step, the
 prompt that does not wait for the debt, the prompt of a worse priority that owes
 generation twice its time, the gap of priority, and the randomized test of
-admission with gaps of 1, 2 and 3), `crates/runtime/tests/priority.rs` (on the
+admission with gaps of 0, 1 and 2, and the default of 10 that has to be exceeded), `crates/runtime/tests/priority.rs` (on the
 synthetic model through the conductor: a request of priority 0 takes the one
 place of a long request of priority 5 and ends first, while one of priority 5
-waits; the long one comes back and says what it says alone; with a gap of 10 a
-request 5 better waits and one 10 better takes the place; a full line takes a
+waits; the long one comes back and says what it says alone; with the default gap of
+10 a request 5 or 10 better waits and one 11 better takes the place, and with a
+gap of 0 one that is 1 better does; a full line takes a
 better priority and refuses the worst waiting request),
 `crates/runtime/tests/conductor.rs` (a prompt of a worse priority beside a
 generating sequence is owed twice its time in rounds, one of the same or a
@@ -419,6 +431,21 @@ stick again. Test hooks:
 step between its dispatch and its collect, and a model file of architecture
 `ares-host` makes the binary serve the host executor's synthetic model, so
 that `tests/binary.rs` runs the whole restart without a GPU.
+
+An engine whose failure took the devices from the process restarts the server the same way
+(`Engine::devices_lost`, #236, as SGLang ends its server when a scheduler fails): a kernel that
+fails with an error the CUDA driver keeps for good (an illegal address, a launch that failed and
+the like, `ares_cuda::devices_lost`) leaves the driver refusing a context of every device to the
+process, also once every handle of the failed one is gone (measured with driver 615:
+`cuDevicePrimaryCtxRetain` after the last release, after `cuDevicePrimaryCtxReset`, and
+`cuCtxCreate` on the other card all fail with the same error). Until 2026-12-07 the server took
+the model down and stayed up, and every later load failed in `cuDevicePrimaryCtxRetain` until the
+process was restarted by hand; a device open says so now (`Error::DevicesLost`) and the router
+restarts in place. A load that fails while `ares_cuda::devices_lost` is set (a kernel of the
+load, the near-page measurement or the experts' upload, ended in such an error) restarts it too:
+the loader says `LoadFailure::DevicesLost`, and the router restarts instead of recording a
+failure that the next request would only meet again. `crates/cuda/tests/fault.rs` causes such an
+error on purpose.
 
 **What the server logs and measures** (`crates/server/src/bridge.rs`,
 `generate.rs`, `routes::tell_refusals`; the owner, 2026-11-26: as informative

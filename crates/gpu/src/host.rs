@@ -59,6 +59,21 @@ impl HostDevice {
         })
     }
 
+    /// `len` bytes of page-locked memory that only this device copies from and to: on Vulkan
+    /// the device's own memory that the host maps, which costs its submissions nothing
+    /// (`ares_vulkan::PinnedBuffer::for_device`: an import of host pages costs RADV's every
+    /// submission, #182); on CUDA [`HostDevice::pinned`].
+    pub fn pinned_for_device(&self, len: usize) -> Result<HostPinned> {
+        Ok(match self {
+            HostDevice::Cuda(device) => {
+                HostPinned::Cuda(ares_cuda::PinnedBuffer::new(device, len)?)
+            }
+            HostDevice::Vulkan(device) => {
+                HostPinned::Vulkan(ares_vulkan::PinnedBuffer::for_device(device, len)?)
+            }
+        })
+    }
+
     /// Locks `len` bytes at `ptr` in place for the devices (`HostRegistration::new` of the
     /// backend; Vulkan refuses `read_only` by name).
     ///

@@ -118,11 +118,6 @@ impl Runtime {
                 "a window has at least one row, its newest token (1: no drafts)".into(),
             ));
         }
-        if config.priority_gap == 0 {
-            return Err(RuntimeError::Config(
-                "the gap of priority before a running request gives way is at least 1".into(),
-            ));
-        }
         if !(config.generation_floor >= 0.0 && config.generation_floor.is_finite()) {
             return Err(RuntimeError::Config(format!(
                 "the rate generation keeps while a prompt is read must be 0 or more tokens a \
@@ -711,6 +706,10 @@ impl Engine for Runtime {
 
     fn stuck(&self) -> bool {
         self.stuck.load(Ordering::Acquire)
+    }
+
+    fn devices_lost(&self) -> bool {
+        self.failure.get().is_some() && ares_cuda::devices_lost().is_some()
     }
 
     fn end_thinking(&self, id: RequestId) -> Result<bool, EngineError> {

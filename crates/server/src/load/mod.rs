@@ -438,6 +438,12 @@ impl Loader for DeviceLoader {
         });
         match loaded {
             Ok(loaded) => Ok(Box::new(loaded)),
+            // A kernel of the load (a measurement, the experts' upload) left an
+            // error the driver keeps for the whole process: no load can
+            // succeed here again (#236).
+            Err(error) if ares_cuda::devices_lost().is_some() => {
+                Err(LoadFailure::DevicesLost(error.to_string()))
+            }
             Err(LoadError::NoRoom(why)) => Err(LoadFailure::NoRoom(why)),
             Err(error) => Err(LoadFailure::Failed(error.to_string())),
         }

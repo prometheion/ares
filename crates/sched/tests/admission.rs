@@ -300,7 +300,7 @@ fn split_spills(out: &Outcome) -> (Vec<u32>, Vec<u32>) {
 /// small one the reservation is thin, many requests run next to each other
 /// and the pool runs short often, which is what exercises the spills.
 /// Arrivals take one of `priorities` priorities at random (from -1 up), and a
-/// running request gives way to a better one only by `gap`.
+/// running request gives way to a better one only by more than `gap`.
 fn run(
     seed: u64,
     capacity: u32,
@@ -508,7 +508,7 @@ fn run(
             assert!(out.admit.is_empty() && out.resume.is_empty(), "{context}");
         }
         // A running request gives way to a newcomer of a better priority, by
-        // the gap, only.
+        // more than the gap, only.
         let best_seated = out
             .resume
             .iter()
@@ -519,7 +519,7 @@ fn run(
         for seq in &outranked {
             let priority = i64::from(world.reqs[seq].priority);
             assert!(
-                priority >= i64::from(best_seated) + i64::from(gap),
+                priority > i64::from(best_seated) + i64::from(gap),
                 "{context}: {seq} outranked"
             );
         }
@@ -773,21 +773,21 @@ fn admission_never_overcommits_and_never_starves() {
         overtaken_max: 0,
     };
     for (seed, capacity, clip, priorities, gap) in [
-        (1u64, 48u32, 256u32, 1u64, 1u32),
-        (0x9e3779b97f4a7c15, 96, 256, 1, 1),
-        (0xdeadbeef, 24, 256, 1, 1),
-        (77, 200, 256, 1, 1),
-        (4242, 12, 256, 1, 1),
-        (9, 64, 256, 1, 1),
-        (5, 64, 16, 1, 1),
-        (6, 160, 16, 1, 1),
-        (7, 32, 16, 1, 1),
-        (11, 48, 256, 3, 1),
-        (12, 96, 16, 3, 1),
-        (13, 24, 256, 2, 1),
-        (14, 160, 16, 3, 1),
-        (15, 48, 256, 4, 2),
-        (16, 96, 16, 4, 3),
+        (1u64, 48u32, 256u32, 1u64, 0u32),
+        (0x9e3779b97f4a7c15, 96, 256, 1, 0),
+        (0xdeadbeef, 24, 256, 1, 0),
+        (77, 200, 256, 1, 0),
+        (4242, 12, 256, 1, 0),
+        (9, 64, 256, 1, 0),
+        (5, 64, 16, 1, 0),
+        (6, 160, 16, 1, 0),
+        (7, 32, 16, 1, 0),
+        (11, 48, 256, 3, 0),
+        (12, 96, 16, 3, 0),
+        (13, 24, 256, 2, 0),
+        (14, 160, 16, 3, 0),
+        (15, 48, 256, 4, 1),
+        (16, 96, 16, 4, 2),
     ] {
         run(seed, capacity, clip, (priorities, gap), 8000, &mut totals);
     }

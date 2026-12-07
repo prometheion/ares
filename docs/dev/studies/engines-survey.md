@@ -192,4 +192,5 @@ Reference to read (2026-11-18): Basalt, https://github.com/jesdga95/basalt (MIT,
 kernels from Infernix; NVIDIA Blackwell only, so it cannot run on these cards): Qwen3.8 Flash-Next
 with MTP, Qwen3.8-27B with DFlash 2 and DeepSeek-V4.1-Flash with DSpark, drafting on by default;
 OpenAI and Anthropic routes, a router, images, documents (PDF, text) and video (NVDEC for
-Flash-Next); experts that do not fit in VRAM in RAM; K/V in int8. Its README gives no speeds.
+Flash-Next); experts that do not fit in VRAM in RAM; K/V in int8. Its README gives no speeds. Its kernels
+were read on 2026-12-07: [basalt.md](basalt.md).
