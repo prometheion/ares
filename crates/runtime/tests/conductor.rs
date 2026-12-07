@@ -840,9 +840,9 @@ fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
     assert!(level < 0.1, "the sequence had {level:.2} of the prompt's time");
     let ahead = owed(1, 0);
     assert!(ahead < 0.1, "the sequence had {ahead:.2} of the prompt's time");
-    // A prompt of a worse priority owes the sequence as much time as it takes.
+    // A prompt of a worse priority owes the sequence twice the time it takes.
     let behind = owed(-1, 0);
-    assert!((0.8..1.25).contains(&behind), "the sequence had {behind:.2} of the prompt's time");
+    assert!((1.6..2.5).contains(&behind), "the sequence had {behind:.2} of the prompt's time");
 }
 
 #[test]

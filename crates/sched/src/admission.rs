@@ -47,9 +47,9 @@
 //!   as many as it needs, or none when all of them would not make it fit
 //!   (SGLang's preemption, which also asks that the victims free enough; it
 //!   has a threshold of the gap between the two priorities, 10 by default,
-//!   where here any gap is enough). They are spilled as for a shortage, so
-//!   that what they computed stays in the prefix cache, and come back when
-//!   there is room for them again.
+//!   which is [`AdmissionConfig::priority_gap`] here). They are spilled as
+//!   for a shortage, so that what they computed stays in the prefix cache, and
+//!   come back when there is room for them again.
 //! - **A sequence in the middle of a paused step gives way to nobody**
 //!   ([`Claims::keep`]): its state is neither before nor after its rows, so
 //!   neither a shortage nor a better priority spills it.
