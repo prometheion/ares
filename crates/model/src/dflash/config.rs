@@ -116,6 +116,10 @@ pub struct Config {
     /// The most cells before a row it attends: a row at `p` sees the cells
     /// of positions above `p - window`.
     pub window: usize,
+    /// Whether a row of the block attends only the rows of the block up to
+    /// its own (RadixArk's drafter for Qwen4-35B-A3B) or every row of it
+    /// (Inco AI's drafters).
+    pub causal: bool,
     /// The token of the rows after the newest one.
     pub mask_token: u32,
     /// The tokens of the selector's tables, which are the model's.
@@ -151,11 +155,10 @@ impl Config {
             return Err(Error::Variant { what: "a drafter without dynamic convolutions".into() });
         }
 
-        if keys.get("attention.causal").and_then(|v| v.as_bool()) != Some(false) {
-            return Err(Error::Variant {
-                what: "causal attention inside the block (attention.causal is not false)".into(),
-            });
-        }
+        let causal = keys
+            .value("attention.causal")?
+            .as_bool()
+            .ok_or_else(|| keys.bad("attention.causal", "is not a boolean"))?;
         let head_dim = keys.uint("attention.key_length")?;
         if keys.uint("attention.value_length")? != head_dim {
             return Err(Error::Variant { what: "keys and values of different lengths".into() });
@@ -217,6 +220,7 @@ impl Config {
             top_k: keys.uint("selector_top_k")?,
             target_layers,
             window: keys.uint("attention.sliding_window")?,
+            causal,
             mask_token,
             n_vocab,
         };
@@ -273,6 +277,12 @@ impl Config {
     /// Drafts of one pass.
     pub fn drafts(&self) -> usize {
         self.block - 1
+    }
+
+    /// The rows of the block that row `r` of it attends: the first `r + 1`
+    /// when the attention is causal, else all of them.
+    pub fn block_rows_seen(&self, r: usize) -> usize {
+        if self.causal { r + 1 } else { self.block }
     }
 
     /// Checks that the drafter fits a model of width `n_embd`, `n_layer`

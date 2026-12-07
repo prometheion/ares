@@ -156,6 +156,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 
+SGLang
+------
+https://github.com/sgl-project/sglang (commit 703e763d5f3af75ea3587275d79155c28d3c5d4f)
+
+Used in: tools/dflash-sglang-ref.py, a numpy rewriting of the computation of a
+DFlash2 drafter (python/sglang/srt/models/dflash.py: DFlash2DraftModel,
+DFlashGroupedConv, CandidateSelector, _get_dflash_attention_type) and of the
+context's keys and values of its worker
+(python/sglang/srt/speculative/dflash_worker_v2.py), which a test of
+crates/model compares Ares's DFlash reference with. No code is copied.
+
+Licensed under the Apache License, Version 2.0 (the same text as Ares's
+LICENSE). Copyright 2023-2024 SGLang Team. SGLang's repository holds no NOTICE
+file.
+
 Crates of the download
 ----------------------
 crates/hub fetches models over HTTPS with ureq and rustls (crates.io, not copied). They bring,
