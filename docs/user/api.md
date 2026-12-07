@@ -218,9 +218,22 @@ that generates (for clients that cannot add a field, such as Claude Code with
 | Place | What a better priority gets |
 | --- | --- |
 | the line | it is taken first |
-| a full device | running requests of a worse priority give way; their state goes to the prompt cache and they resume later |
+| a full device | running requests whose priority is worse by more than 10 give way (see below); their state goes to the prompt cache and they resume later |
 | a step | its rows go first; a prompt that outranks every generating request is read at once; a prompt of a worse priority than a generating one takes a third of the time at most, so that the better request keeps about two thirds of its pace (of the same priority, `--generation-floor` is the rate it keeps) |
 | a full `--queue` | it takes the place of the worst waiting request of a worse priority (which gets 503), else it is refused itself |
+
+A running request gives way only to a request whose priority is better by more
+than 10 (a difference of 11 or more; a request 10 better waits), as in SGLang,
+whose `priority_scheduling_preemption_threshold` is 10 and strictly exceeded
+too. SGLang takes a higher number as better unless it is started with
+`--schedule-low-priority-values-first`; Ares always takes the lower, which is
+that setting. The threshold is no server option. The price is that a request
+that is better by 1 to 10 does not take a running request's place: it waits for
+a free place, which was 7 to 13 seconds in the measurement (a request 5 better
+than one that was generating 300 to 600 tokens; one that gave way lost only
+about 0.3 s, and no work). So use differences of more than 10 where a request
+must go before one that already runs; smaller ones still order the line, the
+rows of a step and the prompts. See `docs/dev/experiments/server.md`.
 
 ## Thinking
 

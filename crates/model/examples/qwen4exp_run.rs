@@ -12,7 +12,7 @@
 //!     [--decode-steps 64] [--every 64]
 //!     [--prefill 2048] [--breakdown] [--serve model|stream|cpu] [--transit 32]
 //!     [--read-ahead on|off] [--predict 2] [--fingerprint FILE] [--kv q8,q8]
-//!     [--near-pages N] [--cpu-workers N] [--windows 1,8]
+//!     [--near-pages N] [--cpu-workers N] [--windows 1,8] [--in-ram on|off|measured]
 //! ```
 //!
 //! - `--spread`: how two devices share the model: a range of layers each
@@ -81,6 +81,9 @@
 //! - `--serve`: how an expert that is in no slot is served: `model` lets the
 //!   store's measured costs decide between an upload and the CPU (what the
 //!   engine does), `stream` uploads every one, `cpu` computes every one.
+//! - `--in-ram on|off|measured`: whether the decode kernels read the misses the RAM tier
+//!   holds where they lie (#219); `measured` (the default) lets each device's measurement at
+//!   load decide, as the engine does.
 //! - `--cpu-workers N`: `N` CPU workers that the scheduler places, instead of one
 //!   on every core but the host thread's: to measure what the workers' cores cost the
 //!   threads that drive the step and read the file.
@@ -91,8 +94,8 @@ use std::time::{Duration, Instant};
 use ares_cuda::{CacheFormat, Device, KeyFormat, Wait};
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
-    DeviceMemory, ModelOptions, Options, PHASES, Placement, Profile, Rows, Session, SessionOptions,
-    Spread, TensorChoice, Wanted, read_time,
+    DeviceMemory, InRam, ModelOptions, Options, PHASES, Placement, Profile, Rows, Session,
+    SessionOptions, Spread, TensorChoice, Wanted, read_time,
 };
 use ares_model::qwen4exp::{Config, Weights};
 use ares_runtime::expert_store::{Serve, StoreStats, WAITED_FOR};
@@ -131,6 +134,7 @@ struct Args {
     rows: u32,
     breakdown: bool,
     serve: Serve,
+    in_ram: InRam,
     stall_s: u64,
     transit: Option<u32>,
     read_ahead: bool,
@@ -173,6 +177,7 @@ fn parse() -> Result<Args, AnyError> {
         rows: 8,
         breakdown: false,
         serve: Serve::Measured,
+        in_ram: InRam::Measured,
         stall_s: 20,
         transit: None,
         read_ahead: false,
@@ -267,6 +272,14 @@ fn parse() -> Result<Args, AnyError> {
                     other => return Err(format!("--serve {other}: stream, cpu or model").into()),
                 }
             }
+            "--in-ram" => {
+                args.in_ram = match value()?.as_str() {
+                    "on" => InRam::Always,
+                    "off" => InRam::Never,
+                    "measured" => InRam::Measured,
+                    other => return Err(format!("--in-ram {other}: on, off or measured").into()),
+                }
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -339,7 +352,7 @@ fn store_line(stats: &StoreStats, steps: usize) -> String {
     let misses = stats.picks.saturating_sub(stats.hits);
     format!(
         "{:.2} % of picks in a slot; per step {:.1} experts outside ({:.1} of them computed on \
-         the CPU, {:.1} uploaded for the step); where their bytes were: {:.1} in RAM, {:.1} in the \
+         the CPU, {:.1} read where they lie in RAM, {:.1} uploaded for the step); where their bytes were: {:.1} in RAM, {:.1} in the \
          file ({:.1} MB read), {:.1} on their way; waiting per step {:.2} ms summed over layers; \
          a miss served from RAM {:.2} ms (median) / {:.2} (99 %), from the file {:.2} / {:.2} ms, a \
          layer's CPU share {:.2} / {:.2} ms (its first job made at {:.3} / {:.2} ms, its last task \
@@ -352,7 +365,8 @@ fn store_line(stats: &StoreStats, steps: usize) -> String {
         100.0 * stats.hits as f64 / stats.picks.max(1) as f64,
         per(misses),
         per(stats.cpu_experts),
-        per(misses.saturating_sub(stats.cpu_experts)),
+        per(stats.far_reads),
+        per(misses.saturating_sub(stats.cpu_experts + stats.far_reads)),
         per(stats.miss_from_ram),
         per(stats.miss_from_disk),
         per(stats.demand_read_bytes) / 1e6,
@@ -659,6 +673,7 @@ fn run() -> Result<(), AnyError> {
         },
         bounds: args.bounds.clone(),
         serve: args.serve,
+        in_ram: args.in_ram,
         stall: Duration::from_secs(args.stall_s),
         transit: args.transit,
         read_ahead: args.read_ahead,
@@ -744,6 +759,9 @@ fn run() -> Result<(), AnyError> {
         opening.elapsed().as_secs_f64(),
         load_average(),
     );
+    for line in session.in_ram() {
+        println!("  {line}");
+    }
     let ram_slots = session.ram_slots();
     if let Some(tensor) = &session.placement().tensor {
         let heads = |device: usize| -> u32 {

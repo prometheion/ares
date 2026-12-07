@@ -65,7 +65,8 @@ static __device__ __forceinline__ float ares_fields_segment_sum(float v, uint32_
 template <int NB, int RPL>
 static __device__ __forceinline__ void ares_expert_down_fields_q20(
     const uint8_t* __restrict__ pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,
-    const uint8_t* __restrict__ record, const int8_t* __restrict__ hq, const float2* __restrict__ hds,
+    const AresFarExpert* far, const uint8_t* __restrict__ record, const int8_t* __restrict__ hq,
+    const float2* __restrict__ hds,
     float* __restrict__ out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,
     uint32_t k) {
     constexpr int GA = ARES_EXPERT_FIELDS_AHEAD;
@@ -103,14 +104,15 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
     for (uint32_t g0 = 0; g0 < n_groups; g0 += GA) {
         uint32_t codes[GA][RPL][4];
         float d[GA][RPL];
-        int32_t slots[GA];
+        bool found[GA];
         uint32_t masks[GA];
 #pragma unroll
         for (int x = 0; x < GA; x++) {
             const uint32_t g = min(g0 + x, n_groups - 1);
             masks[x] = g0 + x < n_groups ? groups[g].rows : 0u;
-            slots[x] = slot_of[groups[g].expert];
-            const uint8_t* down = pool + static_cast<size_t>(max(slots[x], 0)) * stride + down_offset;
+            const uint8_t* down =
+                ares_expert_down_at(pool, stride, down_offset, slot_of, far, groups[g].expert);
+            found[x] = down != nullptr;
 #pragma unroll
             for (int r = 0; r < RPL; r++) {
                 const uint32_t aligned = at[r] & ~3u;
@@ -118,7 +120,7 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
                 uint32_t w[5];
 #pragma unroll
                 for (int i = 0; i < 5; i++) {
-                    w[i] = slots[x] >= 0 ? ares_fields_load(down + aligned + 4 * i) : 0u;
+                    w[i] = found[x] ? ares_fields_load(down + aligned + 4 * i) : 0u;
                 }
                 d[x][r] = __half2float(__ushort_as_half(static_cast<unsigned short>(__funnelshift_rc(w[0], w[1], shift) & 0xFFFF)));
 #pragma unroll
@@ -134,7 +136,7 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
             if (mask == 0u) {
                 continue;
             }
-            if (slots[x] < 0) {
+            if (!found[x]) {
                 if (host != nullptr && host->claim[g] == mine) {
                     on_host = true;
                     continue;
@@ -224,8 +226,9 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
 #define ARES_EXPERT_DOWN_FIELDS_KERNEL(NAME, NB, RPL)                                                 \
     extern "C" __global__ void __launch_bounds__(ARES_EXPERT_FIELDS_WARPS * 32) NAME(                 \
         const uint8_t* pool, uint64_t stride, uint32_t down_offset, const int32_t* slot_of,           \
-        const uint8_t* record, const int8_t* hq, const float2* hds, float* out,                       \
-        const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows, uint32_t k) {      \
-        ares_expert_down_fields_q20<NB, RPL>(pool, stride, down_offset, slot_of, record, hq, hds, out, \
-                                             host, n_ff, n_out, n_rows, k);                           \
+        const AresFarExpert* far, const uint8_t* record, const int8_t* hq, const float2* hds,          \
+        float* out, const AresHostShare* host, uint32_t n_ff, uint32_t n_out, uint32_t n_rows,        \
+        uint32_t k) {                                                                                 \
+        ares_expert_down_fields_q20<NB, RPL>(pool, stride, down_offset, slot_of, far, record, hq, hds, \
+                                             out, host, n_ff, n_out, n_rows, k);                      \
     }

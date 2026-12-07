@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use ares_cuda::FarExpert;
+
 use crate::expert_store::{SlotDevice, StoreError};
 
 enum HostOp {
@@ -40,6 +42,8 @@ enum HostOp {
         token: u32,
         sums: Vec<f32>,
     },
+    /// Records of the tables of experts in RAM: (layer, expert, record).
+    Far(Vec<(usize, u32, FarExpert)>),
     /// Of the uploads: wait until the copies out of slots have run up to this one.
     Barrier(u64),
 }
@@ -76,6 +80,11 @@ pub struct HostSlots {
     lag: bool,
     down: VecDeque<(u64, HostOp)>,
     done_down: u64,
+    /// The tables of experts in RAM as the device has them ([`HostSlots::reading_in_ram`]), and
+    /// as the host wrote them for the next flush.
+    far: Option<Vec<Vec<FarExpert>>>,
+    far_mirror: Vec<Vec<FarExpert>>,
+    far_dirty: Vec<(usize, u32)>,
 }
 
 impl std::fmt::Debug for HostSlots {
@@ -104,7 +113,26 @@ impl HostSlots {
             lag: false,
             down: VecDeque::new(),
             done_down: 0,
+            far: None,
+            far_mirror: Vec::new(),
+            far_dirty: Vec::new(),
         }
+    }
+
+    /// The same, with kernels that read the experts of the RAM tier where they lie: tables
+    /// of experts in RAM for every layer.
+    pub fn reading_in_ram(mut self) -> Self {
+        let tables = vec![vec![FarExpert::default(); self.tables[0].len()]; self.tables.len()];
+        self.far = Some(tables.clone());
+        self.far_mirror = tables;
+        self
+    }
+
+    /// The record of `expert` of `layer` in the tables of experts in RAM as the device has it
+    /// now: `None` where the device reads none there or the record is not published.
+    pub fn far_record(&self, layer: usize, expert: u32) -> Option<FarExpert> {
+        let record = self.far.as_ref()?[layer][expert as usize];
+        (record.gate != 0).then_some(record)
     }
 
     /// The same, with the copies out of slots on a stream of their own that
@@ -201,6 +229,12 @@ impl HostSlots {
                 }
                 HostOp::Deliver { layer, token, sums } => {
                     self.shares[layer].delivered = Some((token, sums));
+                }
+                HostOp::Far(records) => {
+                    let tables = self.far.as_mut().expect("tables of experts in RAM");
+                    for (layer, expert, record) in records {
+                        tables[layer][expert as usize] = record;
+                    }
                 }
                 HostOp::Barrier(_) => {}
             }
@@ -321,6 +355,43 @@ impl SlotDevice for HostSlots {
 
     fn set_entry(&mut self, layer: usize, expert: u32, slot: i32) -> Result<(), StoreError> {
         self.push(HostOp::Entry { layer, expert, slot });
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        layer: usize,
+        expert: u32,
+        record: FarExpert,
+        now: bool,
+    ) -> Result<(), StoreError> {
+        if self.far.is_none() {
+            return Err(StoreError::Plan("the device reads no experts in RAM".into()));
+        }
+        assert_ne!(record.gate, 0, "a record is published with its addresses");
+        self.far_mirror[layer][expert as usize] = record;
+        if now {
+            self.push(HostOp::Far(vec![(layer, expert, record)]));
+        } else {
+            self.far_dirty.push((layer, expert));
+        }
+        Ok(())
+    }
+
+    fn withdraw(&mut self, layer: usize, expert: u32) -> Result<(), StoreError> {
+        assert!(self.far.is_some(), "a record withdrawn on a device that reads none in RAM");
+        self.far_mirror[layer][expert as usize] = FarExpert::default();
+        self.far_dirty.push((layer, expert));
+        Ok(())
+    }
+
+    fn flush_far(&mut self) -> Result<(), StoreError> {
+        let dirty = std::mem::take(&mut self.far_dirty);
+        if !dirty.is_empty() {
+            let records =
+                dirty.into_iter().map(|(l, e)| (l, e, self.far_mirror[l][e as usize])).collect();
+            self.push(HostOp::Far(records));
+        }
         Ok(())
     }
 

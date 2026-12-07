@@ -107,6 +107,7 @@ fn measure(
                 shape,
                 pool.ptr(),
                 slot_table.ptr(),
+                None,
                 record_buf.ptr(),
                 decode_act.ptr(),
                 decode_hidden.ptr(),

@@ -31,8 +31,8 @@ use std::collections::BTreeMap;
 use ares_core::GgmlType;
 use ares_cuda::{
     Device, DeviceBuffer, DevicePtr, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape,
-    HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer,
-    PruneRule, PruneWeights, RouteRecord, Stream, hidden_position,
+    FarExpert, HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune,
+    PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -162,6 +162,8 @@ struct Rig {
     hidden: DeviceBuffer,
     out: DeviceBuffer,
     pool: DeviceBuffer,
+    /// The layer's experts readable in RAM (`FarExpert`), for the tests that read them there.
+    far: Option<DeviceBuffer>,
     /// The layer's host share, for the tests in which the host computes,
     /// and what the host sends through: a stream and pinned memory.
     host: Option<DeviceBuffer>,
@@ -248,6 +250,7 @@ impl Rig {
             hidden: DeviceBuffer::new(device, shape.hidden_bytes(n_rows)).unwrap(),
             out: DeviceBuffer::new(device, values * 4).unwrap(),
             pool: DeviceBuffer::new(device, n_slots * shape.slot_bytes().unwrap()).unwrap(),
+            far: None,
             host: None,
             reply: None,
         }
@@ -310,6 +313,7 @@ impl Rig {
                     shape,
                     self.pool.ptr(),
                     self.table.ptr(),
+                    self.far.as_ref().map(DeviceBuffer::ptr),
                     self.record.ptr(),
                     self.act.ptr(),
                     self.hidden.ptr(),
@@ -1520,6 +1524,108 @@ fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
     upload.synchronize().unwrap();
     let (_, out) = rig.read_out(shape, n_rows);
     assert_eq!(out, reference.out, "{}, {n_rows} rows: waiting changed the result", layer.name);
+}
+
+/// Experts that lie in page-locked RAM mapped for the device, read there by the decode kernels
+/// (#219): half of the picks have no slot and are published in the layer's table of experts in
+/// RAM, each matrix at an offset of its own (as a read from the file leaves them in a RAM slot),
+/// and the last of them only while the step waits for it. The result is the bits of a step that
+/// had every expert in a slot.
+#[test]
+fn experts_in_ram_are_read_where_they_lie() {
+    let Some(gpus) = gpus() else { return };
+    for gate_ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_S, GgmlType::Q4_K] {
+        for (layer, n_rows) in waiting_layers(gate_ty, 41) {
+            for device in gpus {
+                check_experts_in_ram(device, &layer, n_rows);
+            }
+        }
+    }
+}
+
+fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
+    let shape = &layer.shape;
+    let n = shape.n_embd as usize;
+    let mut rng = Rng(11);
+    let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
+    let reference = run_layer(device, layer, &x, n_rows, true);
+
+    let mut rig = Rig::new(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
+    let far = DeviceBuffer::new(device, FarExpert::BYTES * u64::from(shape.n_experts)).unwrap();
+    far.write(0, &vec![0u8; (FarExpert::BYTES * u64::from(shape.n_experts)) as usize]).unwrap();
+    rig.far = Some(far);
+    let record = rig.route(shape, &x, n_rows, 1);
+    let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
+        .unwrap()
+        .groups()
+        .map(|g| g.expert)
+        .collect();
+    type Picks = Vec<(usize, u32)>;
+    let (in_ram, in_vram): (Picks, Picks) =
+        picked.iter().copied().enumerate().partition(|(i, _)| i % 2 == 0);
+    for (slot, (_, expert)) in in_vram.iter().enumerate() {
+        rig.put_expert(shape, slot as u32, &(layer.expert)(*expert));
+        rig.set_entry(*expert, slot as i32);
+    }
+    // Each expert's matrices in mapped host memory, 48 bytes behind a 4096-byte boundary and
+    // each matrix on a boundary of its own, as reads leave them in a RAM slot.
+    let matrices: Vec<[Vec<u8>; 3]> = in_ram.iter().map(|(_, e)| (layer.expert)(*e)).collect();
+    let part =
+        matrices.iter().flat_map(|m| m.iter().map(Vec::len)).max().unwrap().next_multiple_of(4096)
+            + 4096;
+    let (mut ram, at) = PinnedBuffer::mapped(device, 3 * part * in_ram.len() + 64).unwrap();
+    let mut records = Vec::new();
+    for (i, m) in matrices.iter().enumerate() {
+        let mut addresses = [0u64; 3];
+        for (j, matrix) in m.iter().enumerate() {
+            let offset = (3 * i + j) * part + 48;
+            // SAFETY: inside the buffer: each part holds a matrix and its offset.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    matrix.as_ptr(),
+                    ram.as_mut_ptr().add(offset),
+                    matrix.len(),
+                );
+            }
+            addresses[j] = at.offset(offset as u64).as_raw();
+        }
+        let [gate, up, down] = addresses;
+        records.push(FarExpert { gate, up, down });
+    }
+    // Every record but the last is published before the step.
+    let far = rig.far.as_ref().unwrap();
+    let (late, early) = in_ram.split_last().unwrap();
+    for ((_, expert), record) in early.iter().zip(&records) {
+        far.write(FarExpert::BYTES * u64::from(*expert), &record.to_bytes()).unwrap();
+    }
+    rig.enqueue_experts(shape, n_rows, None);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(
+        !rig.stream.is_idle().unwrap(),
+        "{}, {n_rows} rows: the step must wait for the unpublished expert",
+        layer.name
+    );
+    // Published as the store does it: up and down, then gate, on a stream of their own.
+    let publish = Stream::new(device, 0).unwrap();
+    let mut words = PinnedBuffer::new(device, 32).unwrap();
+    let bytes = records.last().unwrap().to_bytes();
+    let base = far.ptr().offset(FarExpert::BYTES * u64::from(late.1));
+    // SAFETY: the pinned words live until the stream is synchronized below; both ranges are
+    // inside the record.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr(), 32);
+        let rest = FarExpert::REST_OFFSET;
+        publish.copy_from_host(base.offset(rest), words.as_ptr().add(rest as usize), 16).unwrap();
+        publish.copy_from_host(base, words.as_ptr(), 8).unwrap();
+    }
+    rig.stream.synchronize().unwrap();
+    publish.synchronize().unwrap();
+    let (_, out) = rig.read_out(shape, n_rows);
+    assert_eq!(
+        out, reference.out,
+        "{}, {n_rows} rows: experts read in RAM changed the result",
+        layer.name
+    );
 }
 
 /// The host computes an expert instead of uploading it: the kernels leave

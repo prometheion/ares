@@ -454,6 +454,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         act: &[u8],
     ) -> Result<usize, StoreError> {
         let picks: Vec<u32> = groups.iter().map(|g| g.expert).collect();
+        if self.far_layer(layer) {
+            return self.routed_far(layer, &picks);
+        }
         let shape = match &self.hybrid {
             Some(hybrid) if hybrid.serve != Serve::Stream => hybrid.shapes[layer],
             _ => return self.routed(layer, &picks),
@@ -516,6 +519,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                         source: Source::OnItsWay,
                         cpu: false,
                         loan: false,
+                        far: false,
                     });
                 }
                 continue;
@@ -667,6 +671,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                     source: *source,
                     cpu: false,
                     loan: !joins,
+                    far: false,
                 });
                 continue;
             }
@@ -687,6 +692,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                     source: *source,
                     cpu: true,
                     loan: false,
+                    far: false,
                 });
             }
         }
@@ -985,6 +991,13 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the running step claimed `expert` of `layer` for the CPU and is still at the
+    /// layer: then no slot and no record in RAM may name it (`kernels/expert_layout.cuh`).
+    pub(super) fn claimed_in_step(&self, layer: usize, expert: u32) -> bool {
+        self.phase[layer] == Phase::Open
+            && self.hybrid.as_ref().is_some_and(|h| h.claimed.contains(&(layer, expert)))
     }
 
     /// A step begins: nothing is claimed.

@@ -687,3 +687,98 @@ memory padded to 20 000 bytes (about 4 blocks per SM) the same launch took 0.586
 is about 5 % of a prompt row at 262k. Whether the slowdown at 8192 and at 262 140 cells is real
 is open until the exclusive A/B on both cards (`testing-owed.md` of the branch); the bound of
 the rows in flight by the L2 is a follow-up issue.
+
+## Misses read where they lie in RAM, and where a decode step's time goes (2026-12-07, branch `model/mixture-decode-overhead`)
+
+The 35B `UD-Q4_K_XL` on the RTX 4070 alone (PCIe 4.0 x16), `--ram 15G` (`--ram-gib 15` in the
+tool): VRAM holds 4 120 to 4 520 of the 10 240 experts and the RAM tier nearly all the rest, so few
+misses come from the drive. Builds: `base` is main at c2b5447b, `far` the branch (#219, the misses
+read in place).
+
+**What the load measured** (`experts in RAM on CUDA0: ...`, the probe of `price_in_ram`): one
+expert of 1.81 MiB read where it lies costs a layer of one row 96 to 108 us; served over the link,
+the kernels waiting while the host uploads it once it sees the step there, 78 to 79 us (its upload
+alone 79 to 81 us); the CPU's job of it 94 to 174 us (110 at load 1.5). The kernels read host memory
+at about 19 GB/s where the copy engine does 23 to 24 GB/s, so the load keeps uploads and the CPU on
+this card. Under the load of other agents' builds (16 to 29) the numbers rose to 182 to 186 us in
+place, 126 to 132 us over the link and 2 101 to 3 159 us on the CPU: the CPU's share of the misses
+is what suffers most from a busy machine.
+
+**The tool, A B A B of the same build** (`qwen4exp_run --in-ram off|on`, decode at 1 000 tokens, 64
+steps, 11:52-11:54, loads 1.4 to 6.8): 15.14 and 14.04 ms a step with uploads and the CPU, 14.39 and
+14.44 read in place. Read in place the waits for misses from RAM are gone (3.84 / 2.19 ms a step
+summed over layers, of which 0.18 / 0.17 the CPU's and 0.83 / 0.77 the uploads', against 1.01 /
+0.97 ms, all of it the drive's), but steps whose misses all came from RAM took 13.84 to 13.91 ms
+against 13.44: the 10 to 11 misses of a step cost the device more in place than the host's uploads
+and the CPU cost the step. In the tool the host is ahead of the device: of 11.3 to 12.8 ms "enqueue"
+a step, the launches are 1.1 to 1.5 ms, "held back by the lead" (waiting for the device) 3.7 to
+4.8 ms, and the store's work served inside those waits the rest.
+
+**The server, A B A B** (`--devices 0 --ram 15G --context 140000 --parallel 1 --drafters none`,
+a warm-up, then for each of a 1k, 32k and 128k prompt the prompt alone and the same prompt with a
+story of 256 tokens; 12:17-12:29, loads 1.4 to 3.5 at the starts; tok/s):
+
+| Build | Decode at 1k | 32k | 128k |
+| --- | --- | --- | --- |
+| base (pair 1) | | | 51.40 |
+| far (pair 1) | 63.55 | 58.66 | 52.43 |
+| far (pair 2) | 64.05 | 59.78 | 52.02 |
+| base (pair 2) | 63.52 | 60.01 | 52.58 |
+
+The base of pair 1 lost its 1k and 32k lines (the script kept the last 40 lines of its output only),
+so at those depths this table is B A only; the runs after the review's fixes below are A B A B.
+The two builds decode alike: the branch reads nothing in place on this card. The step profile says a
+step of one row took 15.1 to 16.8 ms at 1k, 16.5 to 18.0 at 32k and 18.8 to 19.7 at 128k, of which
+the device thread spent 12.1 to 15.8 ms "recording" and 3.0 to 4.0 "waiting". The "recording" is the
+enqueue call, which includes the wait for the lead and the store served inside it, as in the tool:
+it is no measure of the host's own work, and the issue's reading of the RTX 4080 tester's profile
+(12 to 13 ms of host recording in a step of 15 to 16 ms, "the host is busy the whole step") does
+not hold here: the device is busy. The decode beats 40 tokens/s at every depth on this card with the
+RAM tier holding the experts; the tester's 47 to 59 tok/s had 6.8 ms of waits for misses a step,
+which the reads in place are for (testing owed there).
+
+**Again after the review's fixes, against main at 3f7d051d** (`far2` the branch at d3afa542,
+`main` origin/main, the same flags and requests; 14:01-14:12, loads 1.38 to 1.49 at the starts of
+the holds; tok/s):
+
+| Build | Decode at 1k | 32k | 128k |
+| --- | --- | --- | --- |
+| main (pair 1) | 71.72 | 59.39 | 51.04 |
+| far2 (pair 1) | 63.54 | 59.05 | 52.52 |
+| far2 (pair 2) | 64.07 | 58.69 | 52.08 |
+| main (pair 2) | 64.11 | 58.91 | 52.08 |
+| main, far2, far2, main (1k only) | 64.13, 68.75, 71.76, 75.01 | | |
+
+At 1k both builds come out at 64 or at 69 to 75 tok/s, in no order of build: the spread of a 1k
+decode of 256 tokens on this card, which a single pair cannot attribute. At 32k and 128k they are
+within 0.7 tok/s of each other. The load chose uploads and the CPU in every run of the branch (98 /
+97 us in place, 78 to 79 us over the link). So the branch is no slower than main on the 35B here,
+and no faster: nothing of it is on this card's path.
+
+**Flash-Next, A B A B against main** (IQ2_XS on both cards, `--ram 8G --context 16384 --parallel 1
+--drafters none`, decode of 128 tokens at 1k; 14:13-14:21, loads 1.44 to 1.47 at the starts of the
+holds): main 29.33 (the first run, its file not yet in the page cache: 3 293 MiB from the drive),
+54.45 and 52.33 tok/s; the branch 47.74, 52.53 and 58.37. Each run's speed follows what it read from
+the drive (182 to 551 MiB), not the build. The load chose uploads and the CPU on both cards: 59 us
+in place against 53 over the link on the RTX 4070, 542 against 429 on the RTX 3060 (1.44 MiB an
+expert). Since the review the kernels of a device that does not read in place get no table of
+experts in RAM, so their waits are main's.
+
+**With the MTP block** (the branch, the same requests, 12:40-12:49, loads 1.2 to 2.0 at the starts;
+the first load chose the drafter as it is, 1.11 drafts of three right, in 149 s):
+
+| Drafter | Decode at 1k | 32k | 128k | The 128k prompt |
+| --- | --- | --- | --- | --- |
+| none (pairs 1 and 2) | 63.5 to 64.1 | 58.7 to 60.0 | 52.0 to 52.6 | 1 218 to 1 220 tok/s (10 111 tokens), 1.4 GiB from the drive |
+| the block of the model file (`mtp`) | 79.06 (93 of 169 drafts) | 64.24 (83 of 174) | 57.90 (87 of 138) | 178.7 tok/s, 8.3 GiB from the drive |
+| unsloth's `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 73.07 (80 of 173) | 68.28 (83 of 174) | refused: 507, `--ram 15G` had no room for the request's K and V | |
+
+So the block decodes 7 to 24 % faster at every depth, and a long prompt beside it is read 6.8 times
+slower, the drive reading the tier's experts again (#192: the block follows every prompt row eight
+to a launch, and its slots are taken from the tier). One pair each, not A B A B: an indication, not
+a verdict; `Named::mtp_by_default` stays false for the 35B.
+
+**The down matrix into the L2 cache ahead of the down kernel** (tried and left out): the gate and up
+kernel issued `prefetch.global.L2` for the down matrix of an expert it read in RAM. Steps whose
+misses all came from RAM took 13.84 ms read in place with it, as without (13.34 ms with uploads and
+the CPU; tool, 13:06, load 1.4).
