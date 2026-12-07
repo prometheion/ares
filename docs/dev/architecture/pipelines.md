@@ -144,9 +144,11 @@ operations.
 - **The shape** (`dense::Shape`, filled from the file's configuration): the width, the
   vocabulary, the context, the norm's epsilon, the rotary parameters, and per layer its
   kind: a recurrent layer (the delta rule's shape), an attention layer (heads, K/V heads,
-  head size), or neither; its feed-forward width; the MTP layers. The placement, the
-  estimate, the page bytes, the checkpoint bytes and the scratch read only this (since step
-  4). The feed-forward width is one for all layers today, as in every dense file Ares reads.
+  head size, and the indexer of sparse attention where it has one), or neither; its
+  feed-forward width; the streams of the residual and the rank of their mixer; the MTP layers.
+  The placement, the estimate, the page bytes, the checkpoint bytes and the scratch read only
+  this (since step 4). Every dense file Ares runs today has one stream, no indexer and one
+  feed-forward width for all layers (Q4 below gave the table the rest).
 - **The tensors of a layer by role** (`dense::Tensors` and its `LayerTensors`: the norms, the
   mixer's products, the FFN's products, the head, the MTP layer; since step 5). How a role is cut under a tensor
   split (rows by heads, columns, whole) is the pipeline's, from the role's kind.
@@ -361,11 +363,16 @@ parentheses where an agent runs now):
   file of a real model's size is written a piece at a time (`Synthetic::write_streamed`, the
   same bytes as in memory; `q4synth OUT dense-35b|dense-h TYPE`), and llama.cpp's build of
   #33626 reads the small one (`tests/qwen4_dense.rs`).
-- **Q4** (`dense/`, after this round): `Shape` with the number of streams, the mixer's rank,
+- **Q4** (`dense/`, done): `Shape` with the number of streams, the mixer's rank,
   `LayerKind::Attention` with an indexer, a feed-forward width per layer, and the bytes that
   follow (a wide residual's scratch, the indexer's key pages, carries in the slot). `qwen35`
   fills one stream and no indexer. Test: `qwen35`'s estimates, pages and checkpoints byte for
-  byte as before; the 27B decode A B A B.
+  byte as before; the 27B decode A B A B. (`Shape::n_stream`, `mixer_rank`, `ff`,
+  `dense::shape::Indexer`; the estimate counts the streams' and the indexer's row of a step,
+  the pooled keys of a page and the carries of a sequence, and a layer split hands all streams
+  over. The pages, slots, checkpoints and partial states of Qwen3.8-27B are pinned by a host
+  test; shape H's are the design's sums. The part's own scratch for the streams, the indexer's
+  scores of the longest sequence and the recurrent output gate come with Q7.)
 - **Q5** (`qwen4exp`, done): the configuration with a feed-forward kind
   per layer (`feed_forward_length`), the tensors and the MTP block with either, the reference's
   dense feed-forward. The mixture refuses a dense file by name, the server too until Q8. Test:

@@ -440,21 +440,26 @@ impl<B: Gpu, A: DenseArchitecture> std::fmt::Debug for Part<B, A> {
 
 /// The bytes one page (128 cells) takes on a device under `placement`, for K
 /// and V in the formats of `opts`: the converted entries of the attention
-/// blocks the device holds.
+/// blocks the device holds, and the pooled keys of those with an indexer.
 pub fn page_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
+    let keys =
+        |indexer: Option<crate::dense::shape::Indexer>| indexer.map_or(0, |ix| ix.page_bytes());
     placement.devices[index]
         .blocks
         .iter()
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer) && !slice.heads.is_empty())
-                .then(|| geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes())
+            (c.is_attention(layer) && !slice.heads.is_empty()).then(|| {
+                geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes()
+                    + keys(c.indexer(layer))
+            })
         })
         .sum::<u64>()
         // The MTP block's keys and values, on the device that holds it.
         + placement.mtp().filter(|d| d.device == index).map_or(0, |_| {
             geometry(c, MTP_KV, c.attention.n_head_kv as u32).converted_entry_bytes()
+                + keys(c.attention_indexer())
         })
 }
 

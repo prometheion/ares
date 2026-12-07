@@ -415,7 +415,8 @@ impl<A: DenseArchitecture> Model for Dense<A> {
             // A slot more than a step sends, so the sender is never held back
             // by a receiver that still reads.
             lane_slots: parcels + 1,
-            lane_values: rows * d,
+            // A layer split hands the residual over, all its streams.
+            lane_values: rows * self.shape.wide() as u32,
         }
     }
 

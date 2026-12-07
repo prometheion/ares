@@ -206,7 +206,7 @@ impl Placement {
         let blocks = (0..c.n_layer())
             .map(|layer| {
                 let heads = if c.is_attention(layer) { a.n_head_kv } else { r.n_k_heads };
-                Some(BlockSlice { heads: 0..heads as u32, ffn: 0..c.n_ff as u32 })
+                Some(BlockSlice { heads: 0..heads as u32, ffn: 0..c.n_ff(layer) as u32 })
             })
             .collect();
         Self {
@@ -281,10 +281,9 @@ impl Placement {
             return Ok(Self::single(c));
         }
         let (a, r) = (&c.attention, &c.recurrent);
-        if !c.n_ff.is_multiple_of(FFN_UNIT as usize) {
+        if let Some(ff) = c.ff.iter().find(|ff| !ff.is_multiple_of(FFN_UNIT as usize)) {
             return Err(PlacementError(format!(
-                "a feed-forward width of {} is not a multiple of {FFN_UNIT}",
-                c.n_ff
+                "a feed-forward width of {ff} is not a multiple of {FFN_UNIT}"
             )));
         }
         // Key heads per unit: the heads whose value columns fill a block of 256.
@@ -327,7 +326,7 @@ impl Placement {
                     .map(|u| u * key_unit)
                     .collect()
             };
-            let ffn = cuts(c.n_ff as u32 / FFN_UNIT, &of_ffn, &mut carry_f);
+            let ffn = cuts(c.n_ff(layer) as u32 / FFN_UNIT, &of_ffn, &mut carry_f);
             for (i, device) in devices.iter_mut().enumerate() {
                 device.blocks.push(Some(BlockSlice {
                     heads: heads[i]..heads[i + 1],
@@ -476,13 +475,16 @@ mod tests {
     /// KV heads, recurrent blocks of 16 key heads.
     fn config_27b() -> Shape {
         use crate::dense::shape::{Attention, LayerKind, Recurrent, Rope};
-        let kind = |layer: usize| {
-            if (layer + 1).is_multiple_of(4) { LayerKind::Attention } else { LayerKind::Recurrent }
+        let kind = |layer: usize| match (layer + 1).is_multiple_of(4) {
+            true => LayerKind::Attention { indexer: None },
+            false => LayerKind::Recurrent,
         };
         Shape {
             layers: (0..64).map(kind).collect(),
             n_embd: 5120,
-            n_ff: 17408,
+            n_stream: 1,
+            mixer_rank: 0,
+            ff: vec![17408; 64],
             n_vocab: 248_320,
             n_ctx: 262_144,
             rms_eps: 1e-6,

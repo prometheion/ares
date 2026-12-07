@@ -1,6 +1,10 @@
 //! The shape of a dense model: the table an architecture fills from its file's
 //! configuration and that the dense pipeline reads to place the model, estimate
 //! its memory, size its pages, checkpoints and scratch, and build its parts.
+//! Besides Qwen3.5's layers it describes what the dense Qwen4 adds (Q4 of
+//! `docs/dev/architecture/pipelines.md`, "Qwen4 dense"): a residual of several
+//! streams with a stream mixer of a low rank, attention layers whose cells an
+//! indexer picks, and a feed-forward width per layer.
 //! The pipeline's sizes and placements read only this (step 4 of
 //! `docs/dev/architecture/pipelines.md`); an architecture's configuration is
 //! kept only to call the architecture's own code (its tensors, until step 5)
@@ -75,11 +79,58 @@ impl Recurrent {
     }
 }
 
+/// The indexer of a sparse attention layer (Qwen Sparse Attention, as `qwen4exp` has it): it
+/// pools the keys of blocks of `block` cells, and a row past [`Indexer::dense_limit`] cells
+/// reads only the cells its block scores pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexer {
+    /// Indexer query heads (qwen4exp: `attention.indexer.head_count`); the key has one head.
+    pub n_head: usize,
+    /// The width of an indexer query head and of a key (qwen4exp:
+    /// `attention.indexer.key_length`).
+    pub key_dim: usize,
+    /// Cells per block (qwen4exp: `attention.compress_ratios`).
+    pub block: usize,
+    /// The selection budget in cells (qwen4exp: `attention.indexer.top_k`), a multiple of
+    /// `block`.
+    pub top_k: usize,
+}
+
+impl Indexer {
+    /// The most cells a row reads without selection: `top_k + block - 1`.
+    pub fn dense_limit(&self) -> usize {
+        self.top_k + self.block - 1
+    }
+
+    /// The bytes of the pooled keys of one page of [`ares_cuda::ENTRY_CELLS`] cells, which
+    /// lie in VRAM for every page of a sequence: a key of `key_dim` f32 per block.
+    pub fn page_bytes(&self) -> u64 {
+        u64::from(ares_cuda::ENTRY_CELLS) / self.block as u64 * self.key_dim as u64 * 4
+    }
+
+    /// The bytes a sequence carries in its slot for one layer: the raw keys of the cells of
+    /// its unfinished block (`block - 1` at most) and the rotation of the block's first cell
+    /// (`rope_dim` values), f32.
+    pub fn carry_bytes(&self, rope_dim: usize) -> u64 {
+        ((self.block as u64 - 1) * self.key_dim as u64 + rope_dim as u64) * 4
+    }
+
+    /// The bytes a row of a step takes for the indexer of one layer: its queries, its raw key
+    /// and its normed and rotated queries (f32), and the counts of its selection.
+    pub fn row_bytes(&self) -> u64 {
+        (2 * self.n_head * self.key_dim + self.key_dim) as u64 * 4 + 16
+    }
+}
+
 /// What a layer of a dense model mixes its tokens with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
-    /// Attention over the K/V group ([`Shape::attention`]).
-    Attention,
+    /// Attention over the K/V group ([`Shape::attention`]); with an `indexer`, a row past its
+    /// dense limit reads only the cells the indexer picks.
+    Attention {
+        /// The indexer of sparse attention, where the layer has one.
+        indexer: Option<Indexer>,
+    },
     /// The recurrent block ([`Shape::recurrent`]).
     Recurrent,
 }
@@ -90,10 +141,18 @@ pub struct Shape {
     /// The kind of every layer of the model, in order, without the
     /// next-token-prediction layers.
     pub layers: Vec<LayerKind>,
-    /// The width of the hidden state.
+    /// The width of the hidden state: of one stream of the residual.
     pub n_embd: usize,
-    /// The width of the feed-forward part of every layer.
-    pub n_ff: usize,
+    /// The streams of the residual: 1 for a model with one residual (qwen35); several for a
+    /// model whose architecture mixes them in front of each half of a layer and of the head
+    /// (qwen4exp: `hyper_connection.count`).
+    pub n_stream: usize,
+    /// The rank of the stream mixer's read (qwen4exp: `hyper_connection.low_rank`); 0 with one
+    /// stream.
+    pub mixer_rank: usize,
+    /// The width of the feed-forward part of each layer, in order (one entry per layer of
+    /// [`Shape::layers`]).
+    pub ff: Vec<usize>,
     /// The number of tokens: the rows of the embedding table.
     pub n_vocab: usize,
     /// The longest context the model was trained for.
@@ -119,12 +178,53 @@ impl Shape {
 
     /// Whether layer `layer` is an attention layer (otherwise it is recurrent).
     pub fn is_attention(&self, layer: usize) -> bool {
-        self.layers[layer] == LayerKind::Attention
+        matches!(self.layers[layer], LayerKind::Attention { .. })
     }
 
     /// The number of attention layers of the model.
     pub fn n_attention_layers(&self) -> usize {
-        self.layers.iter().filter(|k| **k == LayerKind::Attention).count()
+        (0..self.n_layer()).filter(|&layer| self.is_attention(layer)).count()
+    }
+
+    /// The indexer of layer `layer`, when it is an attention layer that has one.
+    pub fn indexer(&self, layer: usize) -> Option<Indexer> {
+        match self.layers[layer] {
+            LayerKind::Attention { indexer } => indexer,
+            LayerKind::Recurrent => None,
+        }
+    }
+
+    /// The indexer of the model's attention layers, which the MTP layer (an attention layer of
+    /// their kind) has too; `None` when they have none.
+    pub fn attention_indexer(&self) -> Option<Indexer> {
+        (0..self.n_layer()).find_map(|layer| self.indexer(layer))
+    }
+
+    /// The width of the feed-forward part of layer `layer`.
+    pub fn n_ff(&self, layer: usize) -> usize {
+        self.ff[layer]
+    }
+
+    /// The widest feed-forward part of the layers.
+    pub fn widest_ff(&self) -> usize {
+        self.ff.iter().copied().max().unwrap_or(0)
+    }
+
+    /// The width of the residual: all streams together, `n_stream * n_embd`.
+    pub fn wide(&self) -> usize {
+        self.n_stream * self.n_embd
+    }
+
+    /// The bytes a row of a step takes beyond a residual of one stream: the residual's other
+    /// streams, and the stream mixer's read in front of a half (the normed streams, the
+    /// projection down to the rank, the gate from the projection up, the weights of the
+    /// write). Nothing with one stream.
+    pub fn streams_row_bytes(&self) -> u64 {
+        if self.n_stream <= 1 {
+            return 0;
+        }
+        let (d, wide) = (self.n_embd as u64, self.wide() as u64);
+        4 * ((wide - d) + 2 * wide + self.mixer_rank as u64 + self.n_stream as u64)
     }
 
     /// The width of the query, key and value rows of an attention layer:
