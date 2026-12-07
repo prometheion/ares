@@ -559,3 +559,15 @@ free top is given back), reused by the next load. The unload now gives it back
 (`malloc_trim(0)`, `Loaded::unload`). The engine stopped in 1.1 to 5.2 s in the runs before the fix
 and in 4.5 and 5.1 s with it (the stop joins the threads of a model that has just answered; the
 trim is not seen in it); the loads took 6.2 to 18.4 s.
+
+**The floor of two places and the near pages together** (the final build of the branch, RTX 4070
+alone, `followup.sh`, `--ram 15G --context 262144 --parallel 1 --drafters none`, 05:10 at load 35
+with the branch's host checks building beside it, so the times are not a comparison): after the
+30 453-token history three follow-ups of 320 to 410 new tokens each found 30 484 tokens in the
+cache and replayed nothing, in 1.27, 2.51 and 1.56 s; decode 29.7 to 30.9 tokens/s. 747 of the
+first pages were near (65.8 ns a cell, 87 us an upload).
+
+**A control group's limit** (`systemd-run --user --scope -p MemoryMax=14G`, no `--ram`,
+`--context 65536`): the RAM line says "at most 14.00 GiB for the engine (the memory limit of the
+control group the server runs in ...)", with 13.81 GiB available in the group; a request answered,
+and the stop left 79.0 MiB of the process in RAM (13.14 GiB before).

@@ -847,9 +847,14 @@ impl Planning<'_> {
             ),
             Some(tokens) => format!(
                 "so a page in VRAM pays up to a context of {tokens} tokens; K and V of the first \
-                 {} pages stay there, as many as half of the room above the slots' floors \
-                 beside the indexer's keys holds",
-                near.pages
+                 {} pages stay there, {}",
+                near.pages,
+                if most == wanted {
+                    "all the pages of the pool"
+                } else {
+                    "as many as half of the room above the slots' floors beside the indexer's \
+                     keys holds"
+                }
             ),
             None => format!("K and V of the first {} pages stay in VRAM", near.pages),
         };

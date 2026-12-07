@@ -248,7 +248,7 @@ mod tests {
         );
         let group = Cgroup::find(groups, &mounts).unwrap();
         assert!(group.v1);
-        assert_eq!(group.levels, [mount.clone()]);
+        assert_eq!(group.levels, std::slice::from_ref(&mount));
         assert_eq!(group.limit(), Some(8 * gib));
         assert_eq!(group.available(), Some(6 * gib));
         write(&mount, "memory.limit_in_bytes", "9223372036854771712\n");
