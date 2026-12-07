@@ -60,7 +60,6 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 - **The prompt cache:**
   - #161 resume a prompt at its end: an agent turn asked again;
   - #29 a stop that does not wait for the drive;
-  - #30 one cache size across models;
   - #43 reuse K and V after an edit.
 
 ## 4. SSD streaming
