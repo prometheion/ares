@@ -1,0 +1,146 @@
+#version 450
+// The gate of the n-gram block, the gated value and its norm, CUDA's `ares_q4_ngram_gate`
+// (kernels/q4_ngram.cuh): one workgroup per (row, stream).
+//   s        = (rms(key[c]) * norm_key[c] . rms(r[c]) * norm_query[c]) / sqrt(n)
+//   g[c]     = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))
+//   gated[c] = value * g[c],  nrm[c] = rms(gated[c]) * norm_conv[c]
+// The four sums of a stream are taken in float-float arithmetic (an unevaluated sum hi + lo of
+// two f32, about 48 bits; CUDA takes them in f64): the gate is the sigmoid of a square root of a
+// dot product that can be close to zero, where the rounding of an f32 sum would be visible. Each
+// product of two f32 is split exactly into two (Dekker's product, with Veltkamp's split), and
+// the sums are compensated (Knuth's two-sum), first per invocation, then in a tree in shared
+// memory. No f64 and no fma: every step is `precise`, so that no compiler fuses or reorders it,
+// and the device needs nothing beyond f32 (Intel's Gen12 has no shaderFloat64).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t key;
+    uint64_t value;
+    uint64_t r;
+    uint64_t norm_key;
+    uint64_t norm_query;
+    uint64_t norm_conv;
+    uint64_t gated;
+    uint64_t nrm;
+    uint64_t gate_out;
+    uint rows;
+    uint hc;
+    uint n;
+    float eps;
+} pc;
+
+// The high and the low parts of the four sums (key, query, value, dot) of each invocation.
+shared vec4 partial_hi[256];
+shared vec4 partial_lo[256];
+
+float ld(uint64_t base, uint64_t i) { return FloatRef(base + 4 * i).v[0]; }
+
+// a + b = s + e exactly (Knuth's two-sum, any order of magnitudes).
+void two_sum(float a, float b, out float s, out float e) {
+    precise float sum = a + b;
+    precise float bb = sum - a;
+    precise float err = (a - (sum - bb)) + (b - bb);
+    s = sum;
+    e = err;
+}
+
+// a * b = p + e exactly, for products far from overflow and underflow (Dekker's product with
+// Veltkamp's split into 12-bit halves, so that each partial product is exact in f32).
+void two_prod(float a, float b, out float p, out float e) {
+    precise float ca = 4097.0 * a;
+    precise float ah = ca - (ca - a);
+    precise float al = a - ah;
+    precise float cb = 4097.0 * b;
+    precise float bh = cb - (cb - b);
+    precise float bl = b - bh;
+    precise float prod = a * b;
+    precise float err = (((ah * bh - prod) + ah * bl) + al * bh) + al * bl;
+    p = prod;
+    e = err;
+}
+
+// (hi, lo) + (b_hi, b_lo), renormalised so that |lo| is at most half an ulp of hi.
+void ff_add(inout float hi, inout float lo, float b_hi, float b_lo) {
+    float s, e;
+    two_sum(hi, b_hi, s, e);
+    precise float t = e + (lo + b_lo);
+    precise float h = s + t;
+    precise float l = t - (h - s);
+    hi = h;
+    lo = l;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint64_t group = ares_group();
+    const uint row = uint(group / pc.hc);
+    const uint c = uint(group % pc.hc);
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint64_t at = (uint64_t(row) * pc.hc + c) * pc.n;
+    const uint64_t wat = uint64_t(c) * pc.n;
+    const uint64_t vat = uint64_t(row) * pc.n;
+    vec4 hi = vec4(0.0);  // key, query, value, dot
+    vec4 lo = vec4(0.0);
+    for (uint i = t; i < pc.n; i += 256) {
+        const float k = ld(pc.key, at + i);
+        const float q = ld(pc.r, at + i);
+        const float x = ld(pc.value, vat + i);
+        precise float kn = k * ld(pc.norm_key, wat + i);
+        precise float qn = q * ld(pc.norm_query, wat + i);
+        const vec4 a = vec4(k, q, x, kn);
+        const vec4 b = vec4(k, q, x, qn);
+        [[unroll]] for (uint s = 0; s < 4; s++) {
+            float p, e;
+            two_prod(a[s], b[s], p, e);
+            float h = hi[s], l = lo[s];
+            ff_add(h, l, p, e);
+            hi[s] = h;
+            lo[s] = l;
+        }
+    }
+    partial_hi[t] = hi;
+    partial_lo[t] = lo;
+    barrier();
+    for (uint step = 128; step > 0; step >>= 1) {
+        if (t < step) {
+            vec4 h = partial_hi[t], l = partial_lo[t];
+            const vec4 oh = partial_hi[t + step], ol = partial_lo[t + step];
+            [[unroll]] for (uint s = 0; s < 4; s++) {
+                float hs = h[s], ls = l[s];
+                ff_add(hs, ls, oh[s], ol[s]);
+                h[s] = hs;
+                l[s] = ls;
+            }
+            partial_hi[t] = h;
+            partial_lo[t] = l;
+        }
+        barrier();
+    }
+    // Each sum rounded once to f32: correct to the last bit or so of its own size, however
+    // much of the dot product cancelled.
+    precise vec4 total = partial_hi[0] + partial_lo[0];
+    const float width = float(pc.n);
+    const float scale_k = 1.0 / sqrt(total.x / width + pc.eps);
+    const float scale_q = 1.0 / sqrt(total.y / width + pc.eps);
+    precise float s = total.w * scale_k * scale_q / sqrt(width);
+    const float sgn = s > 0.0 ? 1.0 : (s < 0.0 ? -1.0 : 0.0);
+    // The sigmoid in f32, as before in the f64 version: g may differ from CUDA's (f64) by an ulp
+    // or two.
+    const float arg = -sgn * sqrt(max(abs(s), 1e-6));
+    const float g = 1.0 / (1.0 + exp(arg));
+    // rms(value * g): the mean of squares is g^2 times the one of the value.
+    const float scale_g = 1.0 / sqrt(g * g * total.z / width + pc.eps);
+    for (uint i = t; i < pc.n; i += 256) {
+        precise float x = ld(pc.value, vat + i) * g;
+        FloatRef(pc.gated + 4 * (at + i)).v[0] = x;
+        precise float y = x * scale_g * ld(pc.norm_conv, wat + i);
+        FloatRef(pc.nrm + 4 * (at + i)).v[0] = y;
+    }
+    if (pc.gate_out != 0 && t == 0) {
+        FloatRef(pc.gate_out + 4 * (uint64_t(row) * pc.hc + c)).v[0] = g;
+    }
+}
