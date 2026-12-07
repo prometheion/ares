@@ -132,6 +132,7 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_QWEN4_35B_ANSWERS` | answers an engine wrote, which `qwen4exp_35b` judges with the reference (the file's form is in that test) |
 | `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |
+| `ARES_TEST_Q4CAPTURE` | not a model: `crates/model/tools/q4capture` built against a llama.cpp with #33626, which `tests/qwen4_dense.rs` runs on the CPU on the made-up dense Qwen4 files |
 
 `git grep ARES_TEST_` lists the others (directories of captures, devices,
 ports, limits).

@@ -350,9 +350,13 @@ parentheses where an agent runs now):
   `stream_norm`, `stream_write_norm`, `squash`, `mix_quant`) and the n-gram block, with
   `ares-cuda`'s names, `Cuda` forwarding; the Vulkan side comes with `vkmix`'s shaders. This
   brings part of step 11 forward. Test: the q4 kernel tests through the traits on CUDA.
-- **Q3** (`qwen4exp/synthetic.rs`): a small made-up dense `qwen4exp` model and one of the 35B's
+- **Q3** (`qwen4exp/synthetic.rs`, done): a small made-up dense `qwen4exp` model and one of the 35B's
   widths with a dense feed-forward, for every test below; it becomes the small model of the
   tests when `qwen35` retires. Test: the file carries the dense keys and no expert keys.
+  `Shape::small_dense` (T1), `Shape::dense_35b` (T2) and `Shape::dense_h` (T3, shape H); a
+  file of a real model's size is written a piece at a time (`Synthetic::write_streamed`, the
+  same bytes as in memory; `q4synth OUT dense-35b|dense-h TYPE`), and llama.cpp's build of
+  #33626 reads the small one (`tests/qwen4_dense.rs`).
 - **Q4** (`dense/`, after this round): `Shape` with the number of streams, the mixer's rank,
   `LayerKind::Attention` with an indexer, a feed-forward width per layer, and the bytes that
   follow (a wide residual's scratch, the indexer's key pages, carries in the slot). `qwen35`
