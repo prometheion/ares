@@ -94,14 +94,17 @@ fn the_drafter_has_a_line_of_its_own() {
     assert!(drafter.done);
     assert_eq!(
         drafter.written(),
-        "the drafter mtp-Qwen3.8.gguf: fetched, now written in four and two bits"
+        "the drafter mtp-Qwen3.8.gguf: downloaded, now written in four and two bits"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A model by name that is there, a drafter that is not, and a server that has it and is slow.
-#[test]
-fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
+/// A model by name that is there, a drafter that is not, and a server that has it and gives it as
+/// `act` says. Returns what the fetch said, its result, the server and the options of the model.
+fn fetch_the_drafter(
+    scratch_name: &str,
+    act: impl FnOnce(usize) -> Act,
+) -> (String, Result<(), String>, Server, ModelOptions, PathBuf) {
     let server = Server::start();
     let pace = Pace { first: 1 << 20, least: 1 << 20, most: 1 << 20, ..pace() };
     let hub = Hub::at(&server.origin, pace);
@@ -129,13 +132,13 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
     }));
     server.add(&SOURCE, &files[0], &trunk);
     server.add(&SOURCE, &named.mtp.file, &block);
-    let root = scratch("setup-progress-fetch");
+    let root = scratch(scratch_name);
     let dir = Dir::new(&root);
     let stop = AtomicBool::new(false);
     ares_hub::fetch(&hub, &dir, &SOURCE, files, &stop, &mut |_| {}).unwrap();
 
-    // The model is whole; the drafter comes at about a tenth of its size in 100 ms.
-    server.always(Act::Slow(block.len() / 10, Duration::from_millis(100)));
+    // The model is whole; what the drafter's file gets from the server is `act`.
+    server.always(act(block.len()));
     let mut options = LoadOptions::new("tiny");
     (options.named, options.models_dir) = (Some(named), Some(root.clone()));
     options.quant = Some("Q".to_owned());
@@ -145,13 +148,21 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
         DeviceSteps::new(loader, runtime.handle().clone()).every(Duration::from_millis(50));
     let model = ModelOptions { load: options, ..Default::default() };
     let mut said = String::new();
-    steps.fetch(&model, &mut |text| said.push_str(text)).unwrap();
+    let ended = steps.fetch(&model, &mut |text| said.push_str(text));
+    (said, ended, server, model, root)
+}
 
+/// The drafter comes at about a tenth of its size in 100 ms.
+#[test]
+fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
+    let slow = |size| Act::Slow(size / 10, Duration::from_millis(100));
+    let (said, ended, server, model, root) = fetch_the_drafter("setup-progress-fetch", slow);
+    ended.unwrap();
     assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
     assert!(said.contains(" % "), "{said:?}");
     // Whether a line saw its file whole or the download ended in between, it says it is written.
     assert!(
-        said.contains("the drafter mtp.gguf: fetched, now written in four and two bits\n")
+        said.contains("the drafter mtp.gguf: downloaded, now written in four and two bits\n")
             || said.contains("the drafter mtp.gguf: fetched and written in four and two bits\n"),
         "{said:?}"
     );
@@ -160,5 +171,22 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
     // It was fetched, written and its download removed.
     assert!(!server.requests().is_empty());
     assert_eq!(crate::load::drafters_downloading(&model.load).len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A drafter that cannot be had is no failure of the fetch, and the line must not say it was fetched.
+#[test]
+fn a_drafter_that_could_not_be_fetched_is_not_said_to_be_written() {
+    let gone = |_| Act::Status(404, Vec::new());
+    let (said, ended, _server, model, root) = fetch_the_drafter("setup-progress-gone", gone);
+    ended.unwrap();
+    assert!(
+        said.contains(
+            "the drafter mtp.gguf: not fetched, see the log; the model loads without it\n"
+        ),
+        "{said:?}"
+    );
+    assert!(!said.contains("written in four and two bits"), "{said:?}");
+    assert_eq!(crate::load::drafters_downloading(&model.load).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
 }

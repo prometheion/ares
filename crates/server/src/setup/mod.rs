@@ -229,10 +229,14 @@ impl Steps for DeviceSteps {
         }
         let ended = fetching.join().map_err(|_| "the download failed: see the log".to_owned())?;
         self.busy.store(false, Ordering::Release);
-        // A drafter that was fetched and written between two lines still gets its word.
-        if ended.is_ok() {
-            for drafter in drafters.iter().flatten().filter(|drafter| !drafter.done) {
-                say(&format!("  {}\n", drafter.finished()));
+        // Each drafter gets its word once the fetch is over, from what is there: a drafter that could
+        // not be had is no failure of the fetch, and the model loads without it.
+        if ended.is_ok() && drafters.as_ref().is_some_and(|drafters| !drafters.is_empty()) {
+            let still = crate::load::drafters_downloading(&model.load);
+            for drafter in drafters.iter().flatten() {
+                if let Some(word) = drafter.ended(&still) {
+                    say(&format!("  {word}\n"));
+                }
             }
         }
         ended.map_err(|failure| match failure {
@@ -425,14 +429,23 @@ impl DrafterDownload {
         rate_line(&label, have, self.file.bytes, fetched, self.begun.elapsed())
     }
 
-    /// What is said when the download ended and its file was not seen whole.
-    fn finished(&self) -> String {
-        format!("the drafter {}: fetched and written in four and two bits", self.name())
+    /// What is said when the fetch is over, with `still` the drafters that are not there (written):
+    /// that this one is not, or that it was fetched and written between two lines; nothing where its
+    /// line already said it was downloaded and it is written.
+    fn ended(&self, still: &[(&'static ares_hub::Single, Dir)]) -> Option<String> {
+        let name = self.name();
+        if still.iter().any(|(single, _)| single.file.path == self.file.path) {
+            return Some(format!(
+                "the drafter {name}: not fetched, see the log; the model loads without it"
+            ));
+        }
+        (!self.done)
+            .then(|| format!("the drafter {name}: fetched and written in four and two bits"))
     }
 
     /// What is said when its file is whole.
     fn written(&self) -> String {
-        format!("the drafter {}: fetched, now written in four and two bits", self.name())
+        format!("the drafter {}: downloaded, now written in four and two bits", self.name())
     }
 }
 

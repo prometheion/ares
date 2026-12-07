@@ -181,7 +181,7 @@ pub fn how_to_get(role: Role, recommendations: &[Recommendation]) -> String {
     };
     match recommendations.iter().find(|found| found.model == named.name) {
         Some(Recommendation { quant: Some(quant), .. }) => format!(
-            "run `ares setup`, or serve it with `--model {} --quant {quant}`, the quant recommended              here; the files come from {}",
+            "run `ares setup`, or serve it with `--model {} --quant {quant}`, the quant recommended here; the files come from {}",
             named.name,
             role.source()
         ),

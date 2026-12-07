@@ -1098,7 +1098,12 @@ mod tests {
             [recommended("qwen3.8-27b", Some("UD-IQ3_XXS")), recommended("qwen4-35b-a3b", None)];
         let how = found::how_to_get(Role::Dense, &recommendations);
         assert!(how.contains("`ares setup`"), "{how}");
-        assert!(how.contains("--model qwen3.8-27b --quant UD-IQ3_XXS"), "{how}");
+        assert!(
+            how.contains(
+                "--model qwen3.8-27b --quant UD-IQ3_XXS`, the quant recommended here; the files"
+            ),
+            "{how}"
+        );
         assert!(how.contains("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"), "{how}");
         assert!(!how.contains("Q4_K_S"), "{how}");
         // No quant runs here: it says so, with the reason.
