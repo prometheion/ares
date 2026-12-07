@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use ares_core::GgmlType;
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::qwen4exp::device::{Session, SessionOptions};
 use ares_model::qwen4exp::synthetic::{Layout, Shape, Synthetic, Types};
 use ares_model::qwen4exp::weights::FeedForwardWeights;
@@ -45,6 +45,9 @@ const EXPERT_KEYS: [&str; 4] = [
     "qwen4exp.expert_shared_feed_forward_length",
 ];
 
+/// The dense feed-forward part's width.
+const FF: &str = "qwen4exp.feed_forward_length";
+
 #[test]
 fn a_dense_file_carries_the_dense_keys_and_tensors_and_nothing_of_experts() {
     for ngram in [true, false] {
@@ -58,7 +61,7 @@ fn a_dense_file_carries_the_dense_keys_and_tensors_and_nothing_of_experts() {
         ] {
             let what = format!("{name}, n-gram {ngram}");
             let gguf = open(&format!("{name}-{ngram}"), &bytes);
-            assert_eq!(gguf.u64("qwen4exp.feed_forward_length"), Some(ff as u64), "{what}");
+            assert_eq!(gguf.u64(FF), Some(ff as u64), "{what}");
             for key in EXPERT_KEYS {
                 assert!(gguf.get(key).is_none(), "{what}: {key}");
             }
@@ -97,7 +100,7 @@ fn a_dense_file_carries_the_dense_keys_and_tensors_and_nothing_of_experts() {
     assert!(packed.tensors().iter().all(|t| !t.name.contains("expert")));
     // The widths per block, as a file may give them.
     let per_layer = open("per-layer", &model.bytes_with_widths_per_layer());
-    let widths = per_layer.get("qwen4exp.feed_forward_length").expect("the key");
+    let widths = per_layer.get(FF).expect("the key");
     assert_eq!(widths.as_u64(), None, "an array, not one value");
 }
 
@@ -264,6 +267,55 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
             }
         }
     }
+}
+
+/// `gguf`'s file again, without the keys in `drop` and with what `add` adds: a file the made-up
+/// writer does not write.
+fn rewritten(gguf: &Gguf, drop: &[&str], add: impl FnOnce(GgufBuilder) -> GgufBuilder) -> Vec<u8> {
+    let mut file = GgufBuilder::new();
+    for (key, ty, bytes) in gguf.raw_metadata() {
+        if !drop.contains(&key) {
+            file = file.raw(key, ty, bytes);
+        }
+    }
+    file = add(file);
+    for t in gguf.tensors() {
+        file = file.tensor(&t.name, t.dims.as_slice(), t.ty, gguf.data(t).to_vec());
+    }
+    file.build()
+}
+
+/// The layers have experts or a dense feed-forward part, never both and never neither: a file
+/// with keys of both kinds, or with neither, is refused naming them, whatever the rest of the
+/// file is.
+#[test]
+fn a_file_with_both_kinds_of_feed_forward_keys_or_with_neither_is_refused_by_name() {
+    let dense_file = open("kind-dense", &dense(5, false).bytes());
+    let mixture_file = open("kind-mixture", &Synthetic::small(5).bytes());
+    for (name, file) in [("kind-dense-again", &dense_file), ("kind-mixture-again", &mixture_file)] {
+        let again = open(name, &rewritten(file, &[], |b| b));
+        let config = Config::from_gguf(&again).expect("the file rewritten as it was");
+        assert_eq!(config, Config::from_gguf(file).expect("the file"), "{name}");
+    }
+    let refused = |name: &str, bytes: Vec<u8>, keys: &[&str]| {
+        let err = Config::from_gguf(&open(name, &bytes)).expect_err(name);
+        assert!(matches!(err, Error::Inconsistent { .. }), "{name}: {err}");
+        for key in keys {
+            assert!(err.to_string().contains(key), "{name}: {err} does not name {key}");
+        }
+    };
+    // Both: a mixture with a dense width, a dense model with any one of the expert keys.
+    let both = rewritten(&mixture_file, &[], |b| b.u32(FF, 64));
+    refused("kind-both-mixture", both, &[EXPERT_KEYS[0], FF]);
+    for key in EXPERT_KEYS {
+        let both = rewritten(&dense_file, &[], |b| b.u32(key, 4));
+        refused(&format!("kind-both-{key}"), both, &[key, FF]);
+    }
+    // Neither.
+    let neither = rewritten(&dense_file, &[FF], |b| b);
+    refused("kind-neither-dense", neither, &[EXPERT_KEYS[0], FF]);
+    let neither = rewritten(&mixture_file, &EXPERT_KEYS, |b| b);
+    refused("kind-neither-mixture", neither, &[EXPERT_KEYS[0], FF]);
 }
 
 /// The mixture's device session refuses a dense model by name before it looks for a device.
