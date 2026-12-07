@@ -351,14 +351,15 @@ fn read_reference(
 /// The fused read of the stream mixer (`read_down`, `read_up`) with its three matrices in
 /// every weight type: the mixed input and the inject values are those of the f64 formulas
 /// over the decoded weights, and a quantized type gives the bits of its decoded copy in F32,
-/// except for the last bit of a weight of a type with an offset (`d * q + m`, which the device
-/// may fuse). The shapes are the model's (four streams of 2560, rank 320) where a row of `up`
-/// is whole blocks of the type, else rank 256 over streams of 512; one row and five.
+/// except for the last bit of a weight of Q2_K, a type with an offset (`d * q + m`, which the
+/// decoder by the type at run time may fuse; the inlined decoders round as the CPU does). The
+/// shapes are the model's (four streams of 2560, rank 320) where a row of `up` is whole blocks
+/// of the type, else rank 256 over streams of 512; one row and five, and the first of the five
+/// alone, which must give the same bits.
 #[test]
 fn the_fused_read_takes_every_weight_type() {
     let Some(gpus) = gpus() else { return };
-    let offset_types =
-        [GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::Q2_K, GgmlType::Q4_K, GgmlType::Q5_K];
+    let offset_types = [GgmlType::Q2_K];
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x3a91_c4f7_0b2e_6d15);
@@ -382,8 +383,9 @@ fn the_fused_read_takes_every_weight_type() {
                 let r = rng.floats(rows * d, 3.0);
                 let norm = rng.floats(d, 1.5);
                 let (r_b, norm_b) = (gpu.floats(&r), gpu.floats(&norm));
-                let act_bytes = act::Layout::of((rows * n) as u64).bytes;
-                let run = |ty: GgmlType, down: &[u8], inject: &[u8], up: &[u8]| {
+                // A read of the first `rows` rows of `r`.
+                let run = |rows: usize, ty: GgmlType, down: &[u8], inject: &[u8], up: &[u8]| {
+                    let act_bytes = act::Layout::of((rows * n) as u64).bytes;
                     let (down_b, inject_b, up_b) =
                         (gpu.bytes(down), gpu.bytes(inject), gpu.bytes(up));
                     let xn = gpu.empty((rows * d * 4) as u64);
@@ -432,7 +434,13 @@ fn the_fused_read_takes_every_weight_type() {
                     let m = gpu.read_at(&act, act_bytes - (rows * n * 4) as u64, rows * n);
                     (m, gpu.read(&inj, rows * hc))
                 };
-                let (m, inj) = run(ty, &down, &inject, &up);
+                let (m, inj) = run(rows, ty, &down, &inject, &up);
+                // A row read alone gives the bits it gets beside others: drafts must not change
+                // a token.
+                let (m1, inj1) = run(1, ty, &down, &inject, &up);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                assert_eq!(bits(&m1), bits(&m[..n]), "{ty}: row 0 alone and among {rows}");
+                assert_eq!(bits(&inj1), bits(&inj[..hc]), "{ty}: row 0 alone and among {rows}");
                 let (want_m, want_inj) =
                     read_reference(&r, &norm, &down_w, &inject_w, &up_w, (rows, hc, n, rank));
                 worst = worst.max(rel_max(&m, &want_m)).max(rel_max(&inj, &want_inj));
@@ -440,6 +448,7 @@ fn the_fused_read_takes_every_weight_type() {
                     let f32_bytes =
                         |w: &[f32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
                     let (cm, cinj) = run(
+                        rows,
                         GgmlType::F32,
                         &f32_bytes(&down_w),
                         &f32_bytes(&inject_w),

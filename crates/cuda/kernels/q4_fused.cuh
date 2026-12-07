@@ -141,6 +141,11 @@ struct AresQ4Blocks<8> {
 // the scale (and minimum) is found once and their bytes are read in two loads. Each value is
 // the product `AresWeight<TY>::value` computes, in the same order.
 //
+// `a * b + c` with two roundings, as ggml computes it on the CPU.
+static __device__ __forceinline__ float ares_q4_madd(float a, float b, float c) {
+    return __fadd_rn(__fmul_rn(a, b), c);
+}
+
 // Four bytes at a 2-byte boundary.
 static __device__ __forceinline__ uint32_t ares_q4_bytes4(const uint8_t* p) {
     const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
@@ -178,8 +183,8 @@ struct AresQ4Blocks<3> {
         const uint32_t jj = j & 31;
         const float d = ares_f16_at(b), m = ares_f16_at(b + 2);
         const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 4 + (jj & 15)), jj >= 16);
-        return make_float4(ares_q4_byte(q, 0) * d + m, ares_q4_byte(q, 1) * d + m, ares_q4_byte(q, 2) * d + m,
-                           ares_q4_byte(q, 3) * d + m);
+        return make_float4(ares_q4_madd(ares_q4_byte(q, 0), d, m), ares_q4_madd(ares_q4_byte(q, 1), d, m),
+                           ares_q4_madd(ares_q4_byte(q, 2), d, m), ares_q4_madd(ares_q4_byte(q, 3), d, m));
     }
 };
 
@@ -212,8 +217,8 @@ struct AresQ4Blocks<7> {
         const float d = ares_f16_at(b), m = ares_f16_at(b + 2);
         const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 8 + (jj & 15)), jj >= 16) |
                            ares_q4_fifth_bits(ares_q4_bytes4(b + 4), jj);
-        return make_float4(ares_q4_byte(q, 0) * d + m, ares_q4_byte(q, 1) * d + m, ares_q4_byte(q, 2) * d + m,
-                           ares_q4_byte(q, 3) * d + m);
+        return make_float4(ares_q4_madd(ares_q4_byte(q, 0), d, m), ares_q4_madd(ares_q4_byte(q, 1), d, m),
+                           ares_q4_madd(ares_q4_byte(q, 2), d, m), ares_q4_madd(ares_q4_byte(q, 3), d, m));
     }
 };
 
@@ -245,8 +250,8 @@ struct AresQ4Blocks<12> {
         const float a = ares_f16_at(b) * static_cast<float>(sc);
         const float m = ares_f16_at(b + 2) * static_cast<float>(mn);
         const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 16 + chunk * 32 + (within & 31)), high);
-        return make_float4(a * ares_q4_byte(q, 0) - m, a * ares_q4_byte(q, 1) - m, a * ares_q4_byte(q, 2) - m,
-                           a * ares_q4_byte(q, 3) - m);
+        return make_float4(ares_q4_madd(a, ares_q4_byte(q, 0), -m), ares_q4_madd(a, ares_q4_byte(q, 1), -m),
+                           ares_q4_madd(a, ares_q4_byte(q, 2), -m), ares_q4_madd(a, ares_q4_byte(q, 3), -m));
     }
 };
 
@@ -266,8 +271,8 @@ struct AresQ4Blocks<13> {
         const uint32_t shift = 2 * chunk + (high ? 1 : 0);
         const uint32_t bits = ((ares_q4_bytes4(b + 16 + l) >> shift) & 0x01010101u) << 4;
         const uint32_t q = ares_q4_nibbles(ares_q4_bytes4(b + 48 + chunk * 32 + l), high) + bits;
-        return make_float4(a * ares_q4_byte(q, 0) - m, a * ares_q4_byte(q, 1) - m, a * ares_q4_byte(q, 2) - m,
-                           a * ares_q4_byte(q, 3) - m);
+        return make_float4(ares_q4_madd(a, ares_q4_byte(q, 0), -m), ares_q4_madd(a, ares_q4_byte(q, 1), -m),
+                           ares_q4_madd(a, ares_q4_byte(q, 2), -m), ares_q4_madd(a, ares_q4_byte(q, 3), -m));
     }
 };
 
@@ -299,8 +304,12 @@ struct AresQ4Any {
     }
 };
 
+// The products and sums of the read kernels are rounded as written: the compiler fuses a
+// multiply and an add where it likes, and it likes differently in the launches for one row and
+// for several, whose sums must agree to the bit (drafts must not change a token).
 static __device__ __forceinline__ float ares_q4_dot4(float4 a, float4 b) {
-    return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
+    return __fadd_rn(__fadd_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)),
+                     __fadd_rn(__fmul_rn(a.z, b.z), __fmul_rn(a.w, b.w)));
 }
 
 // Starts the copy of the `len` bytes at `src` into shared memory at `dst` by the threads of the
@@ -394,7 +403,7 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
 #pragma unroll
                 for (int t = 0; t < G; t++) {
                     if (G == 1 || static_cast<uint32_t>(t) < rows) {
-                        acc[t] += ares_q4_dot4(x, v[t][k]);
+                        acc[t] = __fadd_rn(acc[t], ares_q4_dot4(x, v[t][k]));
                     }
                 }
             }
@@ -588,7 +597,7 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                         }
                     }
                     v[t][k] = x;
-                    ssq[t] += (x.x * x.x + x.y * x.y) + (x.z * x.z + x.w * x.w);
+                    ssq[t] = __fadd_rn(ssq[t], ares_q4_dot4(x, x));
                 }
             }
         }
@@ -754,7 +763,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
 #pragma unroll
                 for (int t = 0; t < G; t++) {
                     if (G == 1 || static_cast<uint32_t>(t) < rows) {
-                        acc[t] += ares_q4_dot4(x, lo4[t * chunks + k]);
+                        acc[t] = __fadd_rn(acc[t], ares_q4_dot4(x, lo4[t * chunks + k]));
                     }
                 }
             }
