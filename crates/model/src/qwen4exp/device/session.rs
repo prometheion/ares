@@ -278,6 +278,8 @@ pub struct Session<'g> {
     last: StepTime,
     /// The parts' beginnings of the running step on the host's clock.
     begin_time: Duration,
+    /// What each device measured and decided about reading the misses in RAM.
+    in_ram: Vec<String>,
 }
 
 impl std::fmt::Debug for Session<'_> {
@@ -411,7 +413,7 @@ impl<'g> Session<'g> {
             .then(|| cpu_pool(model.cpu_workers, 1).map(|pool| (pool, model.serve)))
             .transpose()?;
         let mut store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
-        decide_in_ram(&mut store, &devices, &layout, model.in_ram)?;
+        let in_ram = decide_in_ram(&mut store, &devices, &layout, model.in_ram)?;
         for (index, part) in parts.iter_mut().enumerate() {
             let layers = part.layer_range();
             part.set_experts(places(&store, layers, &layout, index))?;
@@ -471,7 +473,14 @@ impl<'g> Session<'g> {
             n_out: 0,
             last: StepTime::default(),
             begin_time: Duration::ZERO,
+            in_ram,
         })
+    }
+
+    /// What each device measured at load and decided about reading the misses where they lie
+    /// in RAM (#219), a line per device that measured.
+    pub fn in_ram(&self) -> &[String] {
+        &self.in_ram
     }
 
     /// The placement of the model.

@@ -341,6 +341,10 @@ pub struct InRamPrice {
     pub in_place: f64,
     /// Seconds one expert takes to upload from page-locked RAM into a slot.
     pub upload: f64,
+    /// Seconds a layer's experts of one row take more with one of them uploaded once the host
+    /// has seen its router's point of the step (an event it polls), as the store serves a miss
+    /// over the link: the upload and the host's reaction to the step.
+    pub served: f64,
     /// The bytes of an expert.
     pub expert_bytes: u64,
 }
@@ -350,9 +354,11 @@ impl ExpertKernels {
     /// experts of one row, all in slots and with one of them read where it lies in page-locked
     /// RAM mapped for the device, a different one each launch (from 32 to 64 MiB of them, beyond
     /// the L2 cache), in turn; and uploads of the same experts. The fastest of three rounds
-    /// counts: other work on the machine makes a round slower, never faster. What it takes, for
-    /// a moment: `top_k` slots and a few KiB of VRAM, up to 64 MiB of page-locked RAM. Nothing
-    /// stays.
+    /// counts: other work on the machine makes a round slower, never faster. And the layer with
+    /// that expert served as the store serves a miss over the link: the kernels wait for its
+    /// slot, and the host, which polls an event the step records in front of them, uploads it
+    /// and writes its entry. What it takes, for a moment: `top_k + 1` slots and a few KiB of
+    /// VRAM, up to 64 MiB of page-locked RAM. Nothing stays.
     pub fn price_in_ram(&self, shape: &ExpertShape) -> Result<InRamPrice> {
         const ROUNDS: usize = 3;
         const BURST: u32 = 16;
@@ -369,7 +375,8 @@ impl ExpertKernels {
             return Err(invalid("expert shape", "too few experts to price one in RAM".into()));
         }
         let stream = Stream::new(device, 0)?;
-        let pool = DeviceBuffer::new(device, u64::from(k) * stride)?;
+        // Slot k takes the expert uploaded for the step.
+        let pool = DeviceBuffer::new(device, u64::from(k + 1) * stride)?;
         let (mut host, at) =
             crate::memory::PinnedBuffer::mapped(device, (u64::from(in_ram) * stride) as usize)?;
         // Weights that decode to ordinary values in every type: the same byte everywhere.
@@ -468,7 +475,73 @@ impl ExpertKernels {
             end.synchronize()?;
             upload = upload.min(f64::from(end.elapsed_ms_since(&start)?) / 1e3 / f64::from(BURST));
         }
-        Ok(InRamPrice { in_place: (read - slots).max(0.0), upload, expert_bytes: stride })
+        // Served over the link: record 1 names expert k without a record in RAM and without an
+        // entry; the host uploads it into slot k once it sees the step's event, as the store
+        // does once a route record arrives.
+        far_table.write(u64::from(k) * super::FarExpert::BYTES, &[0u8; 32])?;
+        let side = Stream::new(device, 0)?;
+        let routed = Event::new(device)?;
+        let mut entry = crate::memory::PinnedBuffer::new(device, 8)?;
+        // SAFETY: the pinned word is written before any copy reads it, and lives until the
+        // copies have run.
+        unsafe {
+            std::ptr::copy_nonoverlapping((k as i32).to_le_bytes().as_ptr(), entry.as_mut_ptr(), 4)
+        };
+        let mut served = f64::INFINITY;
+        for _ in 0..ROUNDS {
+            let mut total = 0.0;
+            for i in 0..BURST {
+                slot_table.write(4 * u64::from(k), &(-1i32).to_le_bytes())?;
+                start.record(&stream)?;
+                routed.record(&stream)?;
+                // SAFETY: as for the launches above; the expert gets its slot below.
+                unsafe {
+                    self.experts(
+                        &stream,
+                        shape,
+                        pool.ptr(),
+                        slot_table.ptr(),
+                        Some(far_table.ptr()),
+                        records.ptr().offset(record_bytes),
+                        act.ptr(),
+                        hidden.ptr(),
+                        out.ptr(),
+                        None,
+                        1,
+                        Some(k),
+                    )?
+                };
+                end.record(&stream)?;
+                while !routed.is_done()? {
+                    std::hint::spin_loop();
+                }
+                let from = (u64::from(i % in_ram) * stride) as usize;
+                // SAFETY: inside the pool's spare slot and the pinned buffers, which outlive
+                // the copies (`end` and `side` are waited for below).
+                unsafe {
+                    side.copy_from_host(
+                        pool.ptr().offset(u64::from(k) * stride),
+                        host.as_ptr().add(from),
+                        stride as usize,
+                    )?;
+                    side.copy_from_host(
+                        slot_table.ptr().offset(4 * u64::from(k)),
+                        entry.as_ptr(),
+                        4,
+                    )?;
+                }
+                end.synchronize()?;
+                side.synchronize()?;
+                total += f64::from(end.elapsed_ms_since(&start)?) / 1e3;
+            }
+            served = served.min(total / f64::from(BURST));
+        }
+        Ok(InRamPrice {
+            in_place: (read - slots).max(0.0),
+            upload,
+            served: (served - slots).max(0.0),
+            expert_bytes: stride,
+        })
     }
 }
 

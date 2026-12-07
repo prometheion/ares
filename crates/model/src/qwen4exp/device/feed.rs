@@ -1001,9 +1001,10 @@ pub(super) fn build_store(
 /// Decides for every device of `store` (`devices[d]` its device) whether its decode kernels read
 /// the misses the RAM tier holds where they lie, over the link (#219, `expert_store/far.rs`),
 /// and has the store do so where they do. With [`InRam::Measured`] (the engine's way) a device
-/// reads in place where an expert read so costs a layer of one row no more than its upload
-/// would, nor the CPU's job of it, as measured on the device and by the store's cost model;
-/// the round trip through the host that both of those take on top is not counted. Only where
+/// reads in place where an expert read so costs a layer of one row no more than serving it over
+/// the link would (its upload once the host has seen the step get there,
+/// [`ExpertKernels::price_in_ram`]), nor the CPU's job of it (the store's cost model) after the
+/// same reaction of the host. Only where
 /// the store serves its misses by the measured costs ([`Serve::Measured`]). Returns a line for
 /// the log per device.
 pub(super) fn decide_in_ram(
@@ -1034,11 +1035,16 @@ pub(super) fn decide_in_ram(
                     .cost_model()
                     .and_then(|m| m.job_time((shape.gate_ty, shape.down_ty), 1))
                     .unwrap_or(f64::INFINITY);
-                let on = price.in_place <= price.upload.min(cpu);
+                // The CPU's job comes after the same reaction of the host as an upload.
+                let react = (price.served - price.upload).max(0.0);
+                let on = price.in_place <= price.served.min(react + cpu);
                 lines.push(format!(
-                    "experts in RAM on CUDA{}: one read where it lies costs a layer {:.0} us,                      its upload {:.0} us and the CPU's job {:.0} us ({:.2} MiB an expert): {}",
+                    "experts in RAM on CUDA{}: one read where it lies costs a layer of one row \
+                     {:.0} us, served over the link {:.0} us (its upload {:.0} us), on the CPU \
+                     {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
                     device.ordinal(),
                     price.in_place * 1e6,
+                    price.served * 1e6,
                     price.upload * 1e6,
                     cpu * 1e6,
                     price.expert_bytes as f64 / (1 << 20) as f64,

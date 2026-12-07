@@ -104,9 +104,13 @@ beside the CPU where that is sooner:
   before the tier gives pieces back every record is withdrawn. Wide steps keep their way
   (transit and the CPU); a drafter's layer leaves out what VRAM does not hold. *Whether a
   device reads so* is measured at load (`decide_in_ram`, `ExpertKernels::price_in_ram`): what
-  one expert read in place adds to a layer of one row, against its upload and the CPU's job
-  of it (the cost model's calibration); the host's round trip, which both of those take on top,
-  is not counted. The load logs it (`experts in RAM on CUDA0: ...`). Strata's engine serves its
+  one expert read in place adds to a layer of one row, against the same expert served over the
+  link (the kernels wait for its slot, and the host uploads it once it sees an event the step
+  records in front of them, as the store serves a miss when its route record arrives) and
+  against the CPU's job of it (the cost model's calibration) after the same reaction of the
+  host. The load logs the numbers (`experts in RAM on CUDA0: ...`). On the RTX 4070 (35B,
+  load 16): 108 us in place against an upload of 81 us alone; the waits the tool measures for a
+  layer served so were 134 to 196 us (2026-12-06). Strata's engine serves its
   misses the same way (q4_lite: a pointer per expert into VRAM or page-locked host memory).
 - *A miss* is served by the CPU or over the link, per layer and step by the measured costs
   (`CostModel`: a CPU job by the types of the layer's experts and its pairs, timed at load and
