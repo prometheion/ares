@@ -567,6 +567,7 @@ impl Cache {
         owner: Owner,
         root: bool,
     ) -> Saved {
+        self.newest_by(owner);
         self.reserved.retain(|p| *p != place);
         if self.index.checkpoint(hash).is_some() {
             if root {
@@ -597,6 +598,7 @@ impl Cache {
     /// there already. With `root`, it is at the end of a system prompt or a
     /// tool list, and kept longest. The copy runs with the next record.
     pub(crate) fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
+        self.newest_by(owner);
         if !self.recurrent || self.capacity == 0 {
             return Saved::default();
         }
@@ -712,21 +714,29 @@ impl Cache {
         self.states_out.push(out);
     }
 
+    /// The newest checkpoint is `owner`'s: the one another request resumed from is no longer the
+    /// floor's.
+    fn newest_by(&mut self, owner: Owner) {
+        if self.resumed.is_some_and(|(by, _)| by != owner) {
+            self.resumed = None;
+        }
+    }
+
     /// The checkpoint the newest request resumed from, which the cache keeps beside the newest
     /// where its budget holds the places of the floor ([`super::FLOOR_PLACES`]); `None` where it
     /// holds fewer (a budget of one place), which the newest checkpoint takes.
     fn floor_resumed(&self) -> Option<ChainHash> {
         let places = self.policy_now().capacity();
-        self.resumed.filter(|_| places >= super::FLOOR_PLACES as usize)
+        self.resumed.filter(|_| places >= super::FLOOR_PLACES as usize).map(|(_, hash)| hash)
     }
 
     /// Queues the restore of `id` into `slot` for the next record. The checkpoint is the one the
     /// newest request resumed from, which the floor keeps beside the newest
     /// ([`super::FLOOR_PLACES`]).
-    pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId) {
+    pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId, owner: Owner) {
         let place = id.0 as u32;
         if let Some(hash) = self.placed.get(&place) {
-            self.resumed = Some(*hash);
+            self.resumed = Some((owner, *hash));
         }
         self.restores.push(StateCopy { kind: StateCopyKind::Restore, slot, place });
     }

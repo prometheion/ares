@@ -328,7 +328,8 @@ and after a restart of the server. Nothing is written as it is computed.
     with recurrent state; one place by the owner's decision of 2026-11-16, two
     since 2026-12-06, #198): the same machine leaves the cache those places in
     RAM and no page. They hold the newest checkpoint and the one its request
-    resumed from (`Cache::restore` notes it, and the trim and the room for a save
+    resumed from (`Cache::restore` notes it with its request, which a checkpoint
+    of another request ends, and the trim and the room for a save
     give both up last, `Cache::give_up_ranked`; a budget of one place keeps the
     newest; at the floor the cache takes no more places than these two, though
     the chunk of the second has room for more, `Cache::policy_now`), so a conversation still resumes

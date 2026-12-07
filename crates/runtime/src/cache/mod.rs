@@ -360,9 +360,10 @@ pub(crate) struct Cache {
     /// The checkpoints' part of the floor: [`FLOOR_PLACES`] places as the books lock them
     /// ([`Cache::with_ram`]).
     place_floor: u64,
-    /// The checkpoint the newest request resumed from ([`Cache::restore`]): the floor keeps it
+    /// The checkpoint the newest request resumed from and that request ([`Cache::restore`]): the
+    /// floor keeps it while the newest checkpoint is that request's
     /// beside the newest.
-    resumed: Option<ChainHash>,
+    resumed: Option<(Owner, ChainHash)>,
     /// The pool pages the model keeps in host memory ([`Model::far_pages`]),
     /// and the bytes of host memory that those only the index holds take:
     /// they rank as prompt cache (the owner's rule of 2026-11-22).

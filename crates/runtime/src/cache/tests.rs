@@ -145,7 +145,7 @@ fn a_place_whose_checkpoint_is_dropped_waits_for_the_restore_that_reads_it() {
     // A start restores the place with the next record. Before that record
     // another checkpoint is taken: the budget holds one, so the first is
     // dropped from the index, and its place is not reused yet.
-    cache.restore(3, CheckpointId(0));
+    cache.restore(3, CheckpointId(0), Owner(1));
     let second = cache.save(1, hashes[1], Owner(2), false);
     assert_eq!((second.taken, second.dropped), (false, 1), "the only place is still read");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
@@ -165,7 +165,7 @@ fn a_restore_that_is_cancelled_frees_the_place_that_waited_for_it() {
     let hashes = three_pages(&mut cache, &mut pool);
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     written(&mut cache);
-    cache.restore(3, CheckpointId(0));
+    cache.restore(3, CheckpointId(0), Owner(1));
     assert!(!cache.save(1, hashes[1], Owner(2), false).taken);
     // The sequence that was to restore it ended before the record: the
     // restore is not carried out, and the place is free.
@@ -185,7 +185,7 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     // in that record; a place for a save inside that turn's step then drops it. The save
     // stays, before the restore.
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
-    cache.restore(0, CheckpointId(0));
+    cache.restore(0, CheckpointId(0), Owner(1));
     assert_eq!(cache.reserve(), (None, 1), "the only place is still read");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
@@ -198,7 +198,7 @@ fn a_checkpoint_dropped_before_its_save_ran_keeps_the_save_a_restore_of_its_reco
     );
     // When the restore is cancelled instead, its save has nothing to save.
     assert!(cache.save(1, hashes[1], Owner(2), false).taken);
-    cache.restore(3, CheckpointId(0));
+    cache.restore(3, CheckpointId(0), Owner(1));
     assert_eq!(cache.reserve(), (None, 1));
     assert!(cache.cancel_restore(3));
     let (copies, _) = written(&mut cache);
@@ -218,7 +218,7 @@ fn with_a_drive_a_save_inside_a_step_takes_the_place_its_restore_reads() {
     assert!(f.cache.save(0, hashes[0], Owner(1), false).taken);
     let id = f.cache.index.checkpoint(hashes[0]).unwrap();
     let place = id.0 as u32;
-    f.cache.restore(0, id);
+    f.cache.restore(0, id, Owner(1));
     assert_eq!(f.cache.reserve(), (Some(place), 1), "the place the restore reads");
     assert_eq!(f.cache.index.checkpoint(hashes[0]), None);
     assert!(f.cache.states_out.is_empty());
@@ -1026,7 +1026,7 @@ fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier(
     // cache gives way first, then the tier of experts, and only as a sequence reaches the room,
     // never reserved up front; a short request beside it keeps what it has. Here a long request
     // grows page by page into a limit the tier of experts and the prompt cache fill: a history of
-    // ten far pages with its checkpoint, and a short request's two far pages beside it.
+    // ten far pages with its checkpoints, and a short request's two far pages beside it.
     let mut f = Following::with("grows", false, 4 * STATE + 64 * PAGE);
     let mut devices = Devices::default();
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
@@ -1041,6 +1041,8 @@ fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier(
     };
     let (done, history) = publish(&mut f, &(5000..5040).collect::<Vec<u64>>());
     done.release(&mut f.pool);
+    // Its checkpoints take both places of the floor (#198).
+    assert!(f.cache.save(1, history[4], Owner(1), false).taken);
     assert!(f.cache.save(0, history[9], Owner(1), false).taken);
     written(&mut f.cache);
     // The short request runs on: its sequence holds its two pages.
@@ -1065,6 +1067,12 @@ fn a_request_that_grows_into_the_ram_takes_the_prompt_cache_first_then_the_tier(
         f.trimmed(&mut devices);
         let cached = f.ram.context_cached();
         f.ram.set_context_target(running + cached);
+        // What the trim gave up of the far pages is unlocked before the tier is looked at, as
+        // `Flow::lock_far` unlocks the pieces no page in use lies in.
+        if running + cached < booked {
+            f.ram.release_context(booked - running - cached);
+            booked = running + cached;
+        }
         let allowance = f.ram.experts_allowance();
         if f.ram.experts() > allowance {
             tier_gave_at.get_or_insert(long);

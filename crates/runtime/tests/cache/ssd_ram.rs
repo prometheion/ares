@@ -195,9 +195,10 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     assert_eq!(read, s.counters.ssd.pages_read, "{s}");
     // The checkpoints of the rest of the text went through places too, one
     // at a time: a place whose restore is under way and the place of the
-    // next save, never more.
+    // next save, never more than the floor's two places as the books lock
+    // them (place 0 and the chunk of place 1).
     assert!(s.counters.checkpoints_saved > 0, "{s}");
-    assert!(e.peak.load(Ordering::SeqCst) <= 2 * CHECKPOINT, "{}", e.peak.load(Ordering::SeqCst));
+    assert!(e.peak.load(Ordering::SeqCst) <= PLACE_FLOOR, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
     // And they reach the drive when they leave the place, or when the engine
     // ends (280 cells are 17 full pages, 13 of which the store had, the
