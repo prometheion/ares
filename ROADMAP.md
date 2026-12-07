@@ -47,6 +47,8 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 
 The code is cleaned up into a mixture pipeline and a dense pipeline, each for every model of its kind, on CUDA and Vulkan. A model adds only its layer graph and its tensors. Qwen4's parts are building blocks that both pipelines use: QSA with its indexer, the n-gram table, the gated residual and MTP. K and V in RAM belong to QSA, whatever the pipeline. So a dense Qwen4 such as the coming Qwen4-27B runs on the dense pipeline, and with K and V in RAM more of a card is left for its weights. The design is in `docs/dev/architecture/pipelines.md`, and the dense side has begun.
 
+Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
+
 - **For Qwen4-27B:** #254 an indexer of 16 heads of 256, if the released model keeps transformers' default.
 
 ## 3-5. In parallel, once step 1 has landed
