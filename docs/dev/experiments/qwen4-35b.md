@@ -843,3 +843,11 @@ load of each, 17:03 to 17:30, loads below 1.5 at the starts; every run reads 8 t
 drive, 18 to 26 MiB a token): prompts 594 and 611 tok/s on main against 654 and 666 on the branch
 (+9 to +10 %); stories 33.0 / 32.3 and 32.1 / 36.2 against 30.9 / 34.2 and 30.4 / 32.5, within what
 the drive gives from run to run.
+
+**Where the short answers lose on one card** (`measure2.sh`, the same flags, one pair at 17:50 and
+17:53, loads 1.44 and 1.42): the prompts of the short answers (12 to 19 new tokens) took 163 to 180
+ms without the block and 211 to 265 ms with it; their decodes took the same (17 against 20 ms, 219
+against 245, 526 against 480). The prompts read more from the drive with the block (the 9.6k prompt
+964 against 842 MiB): its embedding rows (272.8 MiB page-locked) and its experts' share of the RAM
+tier leave the model's experts less. A draft vocabulary would cut the rows; the share of the tier
+follows the block's heat.
