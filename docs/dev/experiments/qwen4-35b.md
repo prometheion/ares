@@ -875,7 +875,21 @@ loads 3.0 to 4.9 s). Two runs of the branch on two cards are not understood:
 Four more runs at 128k on two cards (two of each build, loads 22 to 58 from other agents) gave
 no error (branch 18.0 / 31.7, main 15.5 / 33.5 tokens/s), and the tool on both cards at 120 000
 tokens of context read in steps of 512 rows decoded sane text (17.8 ms a step). So: one error in
-five deep runs of the branch on two cards, none in five of main. It is owed (testing-owed.md).
+five deep runs of the branch on two cards, none in five of main.
+
+The repeat (23:33 to 23:58, five pairs at 32k and 128k on two cards, the order alternating, each
+pair started at a load of 0.61 to 1.24; `runs/fix1.out`) gave no error and no slow run:
+
+| Pair | main 32k / 128k | branch 32k / 128k |
+| --- | --- | --- |
+| 1 | 70.32 / 62.34 | 81.83 / 72.25 |
+| 2 (branch first) | 69.88 / 61.92 | 81.98 / 71.25 |
+| 3 | 70.13 / 62.68 | 81.72 / 71.33 |
+| 4 (branch first) | 71.03 / 62.65 | 82.47 / 72.42 |
+| 5 | 70.88 / 63.80 | 82.50 / 71.91 |
+
+So one error in ten deep runs of the branch, none in ten of main, and the branch 16 to 17 % faster
+at 32k and 14 to 15 % at 128k in every pair. The error is not explained; it did not come again.
 
 **Flash-Next** (IQ2_XS, its mixers BF16; `qwen4exp_run --ram-gib 8 --cells 8192 --decode-at 1000
 --decode-steps 48 --breakdown`, `quiet.sh exclusive`, A B A B): on the RTX 4070 alone (20:42, loads
@@ -884,8 +898,19 @@ five deep runs of the branch on two cards, none in five of main. It is owed (tes
 1.5 to 7.9) the median step 18.69 / 17.88 against 16.91 / 17.78 ms (the mixer's phase there
 includes the wait for the worker, 7.8 to 9.6 ms on both builds). The loads at those starts were
 above the gate of 1.5, and the steps differ by less than their noise there, so these runs show
-the tool's device time no slower, not the server's speed; the server A B A B follows below when
-run. The 27B runs no
+the tool's device time no slower, not the server's speed. The server (`srv.sh` with Flash-Next,
+`--ram 8G --context 40000 --parallel 1 --drafters none`, decode tokens/s at 1 000 / 25 000 tokens
+of context, two pairs each, main first, pairs started at loads 0.62 to 1.21; the drive's reads
+raise the load during a run):
+
+| Cards | main | branch |
+| --- | --- | --- |
+| both | 33.84 / 17.10, 31.18 / 22.80 | 32.18 / 21.33, 31.56 / 21.78 |
+| RTX 4070 | 5.16 / 4.51, 5.02 / 4.55 | 5.21 / 4.53, 5.22 / 4.60 |
+
+The drive bounds both: on one card a decode of 256 tokens reads 45 to 80 GB from it, on two 3.3
+to 25 GB (the first run's 32k read the most, 24.9 GB). Within that noise the branch is not slower.
+The 27B runs no
 mixer; the branch changes no kernel of it (a launch's arguments are up to 24 slots instead of 16).
 
 On the RTX 5060 Ti of the test machine (sm_120, 36 multiprocessors) the read of the 35B's shape
