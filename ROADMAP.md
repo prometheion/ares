@@ -20,7 +20,8 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #171 the first links of a chain at every step;
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
-  - #192 the MTP block's experts in the tiers;
+  - #192 the MTP block's experts in the tiers, and what the block still costs;
+  - #258 a long prompt beside the MTP block ends with 507 on one card;
   - #247 a drafter that costs more than it gains is not used (a window priced by its rows' misses).
 - **The miss path and correctness:**
   - #183 the 35B's drift from the reference;
