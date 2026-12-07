@@ -16,8 +16,16 @@
 //! The imports are made and dropped where the caller locks and unlocks the memory, which the
 //! engine does between steps (`ares-cuda`'s gate has the rule); dropping a buffer of this
 //! crate waits for its device, as `cuMemFreeHost` does.
+//!
+//! An import of host pages costs every submission on RADV, more the more bytes are imported
+//! ([`DeviceBuffer::host`] has the reason, #182). So a [`PinnedBuffer`] that only one device
+//! can use, because it is the only device open or it is asked for one device
+//! ([`PinnedBuffer::for_device`]), is memory the driver allocates and the host maps, entered in
+//! the same table; a [`HostRegistration`] of the caller's memory, and a pinned buffer for
+//! several devices, are imports.
 
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use crate::Device;
@@ -41,7 +49,8 @@ fn key(device: &Device) -> usize {
     Arc::as_ptr(&device.0) as usize
 }
 
-/// The imports of one range into every open device, in [`RANGES`] while they live.
+/// The buffers of one range on the devices that use it (imports, or the driver's memory of one
+/// device), in [`RANGES`] while they live.
 struct Imports {
     start: usize,
     /// Dropped after the range left the table (fields drop after `Drop::drop`).
@@ -49,6 +58,20 @@ struct Imports {
 }
 
 impl Imports {
+    /// Enters `len` bytes at `start`, which `buffers` cover on their devices, in the table.
+    fn enter(start: usize, len: usize, buffers: Vec<DeviceBuffer>) -> Result<Self> {
+        let at = buffers.iter().map(|b| (key(b.device()), b.ptr())).collect();
+        let mut ranges = lock(&RANGES);
+        if ranges.iter().any(|r| r.start < start + len && start < r.start + r.len) {
+            return Err(Error::invalid(
+                "page-locked memory",
+                format!("{len} bytes at {start:#x} overlap memory that is locked already"),
+            ));
+        }
+        ranges.push(Range { start, len, at });
+        Ok(Self { start, _buffers: buffers })
+    }
+
     /// Imports `len` bytes at `ptr` (the memory of `pages`, or the caller's) into every open
     /// device and enters them in the table.
     ///
@@ -61,26 +84,14 @@ impl Imports {
             return Err(Error::invalid("page-locked memory", "no device is open"));
         }
         let mut buffers = Vec::with_capacity(devices.len());
-        let mut at = Vec::with_capacity(devices.len());
         for device in &devices {
-            let buffer = match pages {
+            buffers.push(match pages {
                 Some(pages) => DeviceBuffer::import_host(device, pages)?,
                 // SAFETY: the caller's guarantee.
                 None => unsafe { DeviceBuffer::import_host_range(device, ptr, len)? },
-            };
-            at.push((key(device), buffer.ptr()));
-            buffers.push(buffer);
+            });
         }
-        let start = ptr as usize;
-        let mut ranges = lock(&RANGES);
-        if ranges.iter().any(|r| r.start < start + len && start < r.start + r.len) {
-            return Err(Error::invalid(
-                "page-locked memory",
-                format!("{len} bytes at {start:#x} overlap memory that is locked already"),
-            ));
-        }
-        ranges.push(Range { start, len, at });
-        Ok(Self { start, _buffers: buffers })
+        Self::enter(ptr as usize, len, buffers)
     }
 }
 
@@ -109,7 +120,8 @@ pub(crate) fn address(device: &Device, ptr: usize, len: usize) -> Result<DeviceP
         Error::invalid(
             "host copy",
             format!(
-                "the page-locked memory at {ptr:#x} was locked before device {} was opened",
+                "the page-locked memory at {ptr:#x} was locked for other devices, or before \
+                 device {} was opened",
                 device.ordinal()
             ),
         )
@@ -118,12 +130,20 @@ pub(crate) fn address(device: &Device, ptr: usize, len: usize) -> Result<DeviceP
 }
 
 /// Page-locked host memory, freed when dropped: `len` zeroed bytes that every device open
-/// when it was made copies from and to on its streams (CUDA's portable `cuMemHostAlloc`).
-/// It counts against a ledger of host RAM as device memory counts against VRAM.
+/// when it was made copies from and to on its streams (CUDA's portable `cuMemHostAlloc`), or
+/// one device ([`PinnedBuffer::for_device`]). It counts against a ledger of host RAM as device
+/// memory counts against VRAM.
+///
+/// Where one device uses it, it is memory the driver allocates and the host maps; where
+/// several do, host pages that each imports (the module's documentation says why).
 pub struct PinnedBuffer {
-    pages: Arc<HostPages>,
+    ptr: NonNull<u8>,
     len: usize,
+    /// Whether the memory is host pages imported into the devices.
+    imported: bool,
+    /// The buffers on the devices; the pages of an import are dropped after them.
     _imports: Imports,
+    _pages: Option<Arc<HostPages>>,
 }
 
 // SAFETY: the buffer owns its memory exclusively, like a `Box<[u8]>`; the devices that import
@@ -140,45 +160,76 @@ impl std::fmt::Debug for PinnedBuffer {
 
 impl PinnedBuffer {
     /// Allocates `len` zeroed, page-locked bytes for the open devices, `device` among them.
+    /// Where `device` is the only one open, they are its own ([`PinnedBuffer::for_device`]).
     pub fn new(device: &Device, len: usize) -> Result<Self> {
         if len == 0 {
             return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
         }
         let devices = Device::open_devices();
+        let open: Vec<usize> = devices.iter().map(key).collect();
+        if only(&open, key(device)) {
+            return Self::for_device(device, len);
+        }
         let mut refs: Vec<&Device> = devices.iter().collect();
-        if !devices.iter().any(|d| key(d) == key(device)) {
+        if !open.contains(&key(device)) {
             refs.push(device);
         }
         let pages = Arc::new(HostPages::new(&refs, len)?);
         // SAFETY: the pages live as long as the imports (both are fields of the value), and
         // are aligned for every device's imports.
         let imports = unsafe { Imports::new(pages.as_ptr(), pages.len(), Some(&pages))? };
-        Ok(Self { pages, len, _imports: imports })
+        let ptr = NonNull::new(pages.as_ptr()).expect("allocated pages");
+        Ok(Self { ptr, len, imported: true, _imports: imports, _pages: Some(pages) })
+    }
+
+    /// Allocates `len` zeroed, page-locked bytes that only `device` copies from and to: memory
+    /// the driver allocates and the host maps, which costs the device's submissions nothing
+    /// (an import of host pages costs RADV's every submission, `DeviceBuffer::host`). A copy
+    /// on another device's stream is refused.
+    pub fn for_device(device: &Device, len: usize) -> Result<Self> {
+        if len == 0 {
+            return Err(Error::invalid("pinned allocation", "a buffer of 0 bytes was requested"));
+        }
+        let (buffer, ptr) = DeviceBuffer::host(device, len)?;
+        let imports = Imports::enter(ptr.as_ptr() as usize, len, vec![buffer])?;
+        Ok(Self { ptr, len, imported: false, _imports: imports, _pages: None })
+    }
+
+    /// Whether the memory is host pages that the devices import, rather than one device's
+    /// memory that the host maps.
+    pub fn is_import(&self) -> bool {
+        self.imported
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        self.pages.as_ptr()
+        self.ptr.as_ptr()
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.pages.as_ptr()
+        self.ptr.as_ptr()
     }
+}
+
+/// Whether the device `device` (a key of [`RANGES`]) is the only one of the `open` devices, or
+/// none is open: memory for the open devices is then memory for it alone.
+fn only(open: &[usize], device: usize) -> bool {
+    open.iter().all(|&k| k == device)
 }
 
 impl Deref for PinnedBuffer {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: the pages hold at least `len` zeroed bytes owned by `self`; a device writes
+        // SAFETY: the memory holds at least `len` zeroed bytes owned by `self`; a device writes
         // them only through a copy the caller enqueued and waited for.
-        unsafe { std::slice::from_raw_parts(self.pages.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl DerefMut for PinnedBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         // SAFETY: as in `deref`, and `&mut self` makes the access exclusive.
-        unsafe { std::slice::from_raw_parts_mut(self.pages.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
@@ -242,5 +293,21 @@ impl HostRegistration {
         let registration = unsafe { Self::new(device, ptr, len, false)? };
         let at = address(device, ptr as usize, len)?;
         Ok((registration, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_for_the_open_devices_is_one_devices_own_where_it_is_the_only_one() {
+        // The only device open, or none open yet: the buffer is the device's own memory.
+        assert!(only(&[7], 7));
+        assert!(only(&[], 7));
+        assert!(only(&[7, 7], 7));
+        // Another device is open: the buffer is host pages that both import.
+        assert!(!only(&[7, 9], 7));
+        assert!(!only(&[9], 7));
     }
 }

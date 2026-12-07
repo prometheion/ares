@@ -50,7 +50,8 @@ GPU that CUDA 13 does not run on.
   the commands that ran beside it), the time between two batches of one take
   (the device waiting for the host to submit) and before the take's first
   command (between steps, where the runtime takes it once a step), and the
-  device's submissions and host waits. The barriers' own time is not split
+  device's submissions with the host's time in them (`vkQueueSubmit`) and its host waits.
+  The barriers' own time is not split
   out: the shortest kind of command bounds it from above. No timestamp sits at
   the bottom of the pipe inside a batch, because RADV writes one through an
   end-of-pipe event and makes the next barrier wait for that event
@@ -59,8 +60,11 @@ GPU that CUDA 13 does not run on.
   flushed what the barrier asked for. The first version of the profile framed
   every command with a bottom timestamp too; its numbers in
   `docs/dev/experiments/vulkan-step.md` are of that version. The runtime's
-  device threads add the host's time recording and waiting a step and log a
-  line every `STEPS` steps. A kernel is named by its shader (the image's name
+  device threads add the host's time recording a step (split into the upload
+  of the record and the page tables' changes, and the model's and the
+  sampler's commands) and waiting for it, and the conductor's time between
+  steps (its record of the next one), and log a line every `STEPS` steps
+  (#182: a line whose recording is mostly submitting points at the driver). A kernel is named by its shader (the image's name
   in `shader_images.rs`, its variant after `#`), its entry point where that is
   not `main`, and its specialization constants.
 - **Test switch of the step's levers.** `ARES_TEST_VULKAN_STEP=<levers>` (the
@@ -139,7 +143,33 @@ GPU that CUDA 13 does not run on.
   into such memory): a range is imported into every device that is open when
   it is locked (`VK_EXT_external_memory_host`), and a table of the process
   turns a host address into its address on a device, as CUDA's portable
-  memory. A mapping without write access (CUDA's `read_only`, a model file
+  memory. **Memory for one device is the driver's** (#182): a `PinnedBuffer`
+  made where its device is the only one open, or asked for one device
+  (`PinnedBuffer::for_device`, `ares_gpu::HostDevice::pinned_for_device`: the
+  prompt cache's checkpoints and pages and the host's embedding table and
+  stages), is host memory the driver allocates and the host maps, entered in
+  the same table. An import costs every submission on RADV: with buffer
+  device addresses on, RADV names every allocation that is not the device's
+  own in each submission (`radv_amdgpu_winsys_bo_make_resident`), an import
+  of host pages is memory of the user to amdgpu, and amdgpu looks up every
+  page of every such buffer in each submission again (`amdgpu_cs_parser_bos`,
+  `amdgpu_ttm_tt_get_user_pages`). After a long sequence had locked about a
+  GiB of checkpoints, a step of one row on an RX 9070 XT spent 100 ms of the
+  host in its ten submissions, until a restart (read from the sources of
+  Mesa and Linux and the tester's profile; the RTX 4070's driver shows no
+  such cost). Memory the driver allocates without export is the device's own
+  (`AMDGPU_GEM_CREATE_VM_ALWAYS_VALID`) and in no submission's list. A
+  `HostRegistration` of the caller's memory, and a pinned buffer for several
+  devices, stay imports: on RADV their bytes still cost every submission
+  (`a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device`
+  in `tests/gpu.rs` measures both). The kernel cannot pin the driver's
+  mapping for I/O on amdgpu (TTM maps it with `VM_IO | VM_PFNMAP`), so
+  direct I/O on it fails with `EFAULT`; `ares-store` then carries the prompt
+  cache's pages to and from the drive through a transit buffer of 1 MiB per
+  thread, still with direct I/O, and not through the page cache
+  (`direct_io_on_memory_pinned_for_the_device_works_or_fails_with_efault` in
+  `tests/gpu.rs`; NVIDIA's driver on the RTX 4070 and 3060 takes direct I/O
+  on its mapping as it is). A mapping without write access (CUDA's `read_only`, a model file
   mapped read-only) is refused by name where the driver does not import it,
   as NVIDIA's does not (it pins the pages for writing); nothing registers
   such memory today.

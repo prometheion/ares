@@ -47,9 +47,12 @@
 //! A record is a header block of [`BLOCK`] bytes followed by up to
 //! [`MAX_PARTS`] parts, each padded to a multiple of [`BLOCK`], so that parts
 //! are read and written with direct I/O, straight from and into buffers that
-//! are aligned to [`BLOCK`] ([`Aligned`]). On a filesystem without direct I/O,
-//! or with a buffer that is not aligned, the same calls go through the page
-//! cache.
+//! are aligned to [`BLOCK`] ([`Aligned`]). Memory the kernel cannot pin for
+//! I/O (a mapping of a device's memory, as Vulkan's page-locked memory is on
+//! amdgpu) refuses direct I/O with `EFAULT`; such a part goes through a small
+//! aligned transit buffer of the thread's, a piece at a time, still with
+//! direct I/O. On a filesystem without direct I/O, or with a buffer that is
+//! not aligned, the same calls go through the page cache.
 //!
 //! # Threads
 //!
@@ -318,10 +321,15 @@ impl SegFile {
     /// Writes `len` bytes of `buf` at `offset` (a multiple of [`BLOCK`]) and
     /// zeros up to the next block.
     fn write(&self, buf: &[u8], len: usize, offset: u64) -> io::Result<()> {
-        if let Some(direct) = self.direct_for(buf.as_ptr(), buf.len(), len)
-            && direct.write_all_at(&buf[..padded(len)], offset).is_ok()
-        {
-            return Ok(());
+        if let Some(direct) = self.direct_for(buf.as_ptr(), buf.len(), len) {
+            let bytes = &buf[..padded(len)];
+            match caller_buffer(|| direct.write_all_at(bytes, offset)) {
+                Ok(()) => return Ok(()),
+                Err(e) if unpinnable(&e) && write_in_transit(direct, bytes, offset).is_ok() => {
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
         }
         self.buffered.write_all_at(&buf[..len], offset)?;
         let pad = padded(len) - len;
@@ -330,12 +338,89 @@ impl SegFile {
 
     /// Reads `len` bytes at `offset` into the start of `buf`.
     fn read(&self, buf: &mut [u8], len: usize, offset: u64) -> io::Result<()> {
-        if let Some(direct) = self.direct_for(buf.as_ptr(), buf.len(), len)
-            && direct.read_exact_at(&mut buf[..padded(len)], offset).is_ok()
-        {
-            return Ok(());
+        if let Some(direct) = self.direct_for(buf.as_ptr(), buf.len(), len) {
+            let bytes = &mut buf[..padded(len)];
+            match caller_buffer(|| direct.read_exact_at(bytes, offset)) {
+                Ok(()) => return Ok(()),
+                Err(e) if unpinnable(&e) && read_in_transit(direct, bytes, offset).is_ok() => {
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
         }
         self.buffered.read_exact_at(&mut buf[..len], offset)
+    }
+}
+
+/// Bytes of the transit buffer that carries a part the kernel cannot pin.
+const TRANSIT: usize = if cfg!(test) { 2 * BLOCK } else { 1 << 20 };
+
+thread_local! {
+    /// The thread's transit buffer, made on first use ([`TRANSIT`] bytes).
+    static TRANSIT_BUFFER: std::cell::RefCell<Option<Aligned>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether direct I/O failed because the kernel could not pin the caller's
+/// memory (`EFAULT`: a mapping with `VM_IO` or `VM_PFNMAP`).
+fn unpinnable(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EFAULT)
+}
+
+/// Runs direct I/O on the caller's buffer. Tests can make it refuse the
+/// buffer as the kernel refuses a device's mapping.
+fn caller_buffer(io: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if transit_probe::REFUSE.get() {
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    io()
+}
+
+/// Writes `bytes` (a multiple of [`BLOCK`]) at `offset` with direct I/O
+/// through the thread's transit buffer.
+fn write_in_transit(direct: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    TRANSIT_BUFFER.with_borrow_mut(|transit| {
+        let transit = transit.get_or_insert_with(|| Aligned::new(TRANSIT));
+        let mut at = 0;
+        for piece in bytes.chunks(TRANSIT) {
+            transit[..piece.len()].copy_from_slice(piece);
+            direct.write_all_at(&transit[..piece.len()], offset + at)?;
+            at += piece.len() as u64;
+        }
+        #[cfg(test)]
+        transit_probe::USED.set(transit_probe::USED.get() + 1);
+        Ok(())
+    })
+}
+
+/// Reads `bytes.len()` bytes (a multiple of [`BLOCK`]) at `offset` with
+/// direct I/O through the thread's transit buffer.
+fn read_in_transit(direct: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    TRANSIT_BUFFER.with_borrow_mut(|transit| {
+        let transit = transit.get_or_insert_with(|| Aligned::new(TRANSIT));
+        let mut at = 0;
+        for piece in bytes.chunks_mut(TRANSIT) {
+            direct.read_exact_at(&mut transit[..piece.len()], offset + at)?;
+            piece.copy_from_slice(&transit[..piece.len()]);
+            at += piece.len() as u64;
+        }
+        #[cfg(test)]
+        transit_probe::USED.set(transit_probe::USED.get() + 1);
+        Ok(())
+    })
+}
+
+/// What tests see of the transit path, per thread.
+#[cfg(test)]
+pub(crate) mod transit_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Direct I/O refuses the caller's buffers with `EFAULT`.
+        pub(crate) static REFUSE: Cell<bool> = const { Cell::new(false) };
+        /// Parts that were written or read through the transit buffer.
+        pub(crate) static USED: Cell<usize> = const { Cell::new(0) };
     }
 }
 
