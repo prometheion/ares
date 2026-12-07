@@ -29,6 +29,7 @@ pub(super) fn load(options: &LoadOptions, begun: Instant) -> Result<Loaded, Load
         pages: 256,
         cells_per_page: 16,
         max_slots: slots,
+        priority_gap: options.priority_gap.unwrap_or(RuntimeConfig::default().priority_gap),
         warm_up: false,
         watchdog: match options.watchdog {
             None => RuntimeConfig::default().watchdog,

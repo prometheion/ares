@@ -499,11 +499,21 @@ pub const OPTIONS: &[Opt] = &[
     )
     .heading("The line of requests."),
     Opt::model(
+        "--priority-gap",
+        "<N>",
+        "How much better than a running request a waiting one's priority must be for the \
+         running one to give way to it (a lower number is better): the difference of the two \
+         numbers, at least 1. A request that gives way waits at the front of its line and goes \
+         on from the state the prompt cache kept for it [default: 1, any gap]",
+    ),
+    Opt::model(
         "--generation-floor",
         "<TOKENS/S>",
         "The rate every generating request keeps while a prompt is read beside it; the \
          prompt gets the rest of the devices' time, and at least half. 0 reads prompts at \
-         once (a request that generates then gets a token per step of prompt) [default: 20]",
+         once (a request that generates then gets a token per step of prompt). A prompt \
+         of a worse priority than a generating request gets a third of the time at most \
+         [default: 20]",
     ),
     Opt::model(
         "--watchdog",
@@ -1236,6 +1246,14 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         }
         "--queue" => {
             load.queue = Some(number("--queue", value, "a number of requests, 0 or more")?);
+        }
+        "--priority-gap" => {
+            let expected = "a difference of priority, 1 or more";
+            let gap: u32 = number("--priority-gap", value, expected)?;
+            if gap == 0 {
+                return Err(invalid("--priority-gap", value, expected));
+            }
+            load.priority_gap = Some(gap);
         }
         "--generation-floor" => {
             let expected = "a rate in tokens per second, 0 or more";

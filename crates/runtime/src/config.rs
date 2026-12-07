@@ -87,7 +87,8 @@ pub struct RuntimeConfig {
     /// How much better than a running request a waiting one's priority must be
     /// for the running one to give way to it (the difference of the two
     /// numbers, at least 1: any gap). A request that gives way loses its place
-    /// and recomputes from its last checkpoint when it comes back
+    /// and goes on from the state the prompt cache kept for it, or from its last
+    /// checkpoint where the cache gave that up
     /// ([`ares_sched::AdmissionConfig::priority_gap`]).
     pub priority_gap: u32,
     /// The longest a step for prompts takes, in milliseconds, while another

@@ -839,6 +839,10 @@ mod tests {
         assert_eq!(load.kv, Some((CacheFormat::Q8, CacheFormat::F16)));
         assert_eq!(load.draft_vocabulary, Some(PathBuf::from("v.txt")));
         assert_eq!(run(&["--model=m", "--split=layer"]).model.load.split, Some(SplitKind::Layer));
+        // The gap of priority before a running request gives way: the runtime's own (any gap)
+        // unless asked for.
+        assert_eq!(run(&["--model=m"]).model.load.priority_gap, None);
+        assert_eq!(run(&["--model=m", "--priority-gap", "10"]).model.load.priority_gap, Some(10));
         // Pruning of experts only the SSD holds: off unless asked for.
         assert_eq!(run(&["--model=m"]).model.load.expert_prune, None);
         assert_eq!(run(&["--model=m", "--expert-prune", "off"]).model.load.expert_prune, None);
@@ -1119,6 +1123,9 @@ mod tests {
             (&["--context", "0"], "--context"),
             (&["--context", "lots"], "--context"),
             (&["--parallel", "0"], "--parallel"),
+            (&["--priority-gap", "0"], "--priority-gap"),
+            (&["--priority-gap", "-3"], "--priority-gap"),
+            (&["--priority-gap", "wide"], "--priority-gap"),
             (&["--window", "1"], "--window"),
             (&["--window", "wide"], "--window"),
             (&["--kv", "q3"], "--kv"),

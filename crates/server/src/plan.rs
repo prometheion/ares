@@ -170,6 +170,10 @@ pub struct LoadOptions {
     /// The most requests that may wait for a sequence while every sequence
     /// runs. `None`: a request waits until it runs.
     pub queue: Option<u32>,
+    /// How much better than a running request a waiting one's priority must be
+    /// for the running one to give way (`RuntimeConfig::priority_gap`). `None`:
+    /// the runtime's default.
+    pub priority_gap: Option<u32>,
     /// The rate in tokens per second every generating sequence keeps while
     /// prompts are read (`RuntimeConfig::generation_floor`). `None`: the
     /// runtime's default.
@@ -238,6 +242,7 @@ impl LoadOptions {
             chat_variables: Vec::new(),
             chat_template: None,
             queue: None,
+            priority_gap: None,
             generation_floor: None,
             watchdog: None,
             step_profile: None,
