@@ -1,7 +1,10 @@
 //! The two real projectors against what llama.cpp computed for them. These
 //! tests need files that are not in the repository and say so when they skip:
 //!
-//! - `ARES_TEST_QWEN3VL_27B`: `mmproj-BF16.gguf` of Qwen3.8-27B;
+//! - `ARES_TEST_QWEN3VL_27B`: the projector of Qwen3.8-27B. The dumps of the reference
+//!   directory were made with its `mmproj-BF16.gguf`; Unsloth's `mmproj-F16.gguf`, which
+//!   is the one at hand now, has F16 matrices and passes with the looser bounds of
+//!   `Bounds::other_type` (see there);
 //! - `ARES_TEST_QWEN3VL_FLASH`: `mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf`;
 //! - `ARES_TEST_QWEN3VL_REF`: a directory of what llama.cpp's `llama-mtmd-debug`
 //!   wrote on the CPU: `<27b|flash>/<pattern>-<side>-fa<off|on>.bin`
@@ -22,6 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
+use ares_core::GgmlType;
 use ares_gguf::Gguf;
 use ares_model::qwen3vl::{
     Arithmetic, Config, Limits, Reference, Stage, Weights, resize_bicubic, target_size,
@@ -93,7 +97,8 @@ fn cases(dir: &Path) -> Vec<(String, usize)> {
 /// How far a stage's sum may be from the sum llama.cpp printed, as a part of
 /// the sum of the magnitudes, up to the end of the first block: there the two
 /// have done the same operations on the same inputs and differ by the
-/// rounding of `f32` sums. Measured: 5e-6 at most.
+/// rounding of `f32` sums. Measured with the projector the dumps were made
+/// with (BF16 matrices; the Flash-Next one): 5e-6 at most.
 const EARLY_SUM: f64 = 5e-5;
 /// The same for every later stage, where the differences have grown.
 const STAGE_SUM: f64 = 1e-2;
@@ -109,6 +114,36 @@ const ROUNDING_NOISE: f64 = 3.0;
 /// And this much besides, for images on which the roundings change little.
 const FLOOR: f64 = 1e-3;
 
+/// What a projector may be apart from the dumps.
+struct Bounds {
+    /// The first block's stage sums (`EARLY_SUM`).
+    early_sum: f64,
+    /// The rows' distance: `Some` is a fixed bound for both references, `None` the
+    /// one of `ROUNDING_NOISE` and `FLOOR`.
+    rows: Option<f64>,
+}
+
+impl Bounds {
+    /// For a projector whose matrices are of the type the dumps were made with.
+    const SAME_TYPE: Self = Self { early_sum: EARLY_SUM, rows: None };
+
+    /// For a projector with matrices of another type than the dumps' BF16 (#139: the 27B's
+    /// `mmproj-F16.gguf`). llama.cpp's CPU path rounds the input of a matrix to its type, so
+    /// the reference with its roundings (`Arithmetic::ForkCpu`) does what a run with that
+    /// file does, and the dumps are of the run with the other file: the sums of the first
+    /// block are off by up to 5.5e-4 (`27b cb-96`; 1.2e-4 at `gray-64`), and the rows by up
+    /// to 5.0e-2 (`red-160`) where the BF16 file's were 4.3e-2 at most, both references
+    /// alike, which the noise of the roundings does not explain. The same bits come out on
+    /// every x86-64 CPU (the sums were equal with glibc's AVX2 and FMA variants left out, with std's
+    /// AVX2 path off and on one core, on the Intel i5-13400F), so the bounds are those of the
+    /// data and not of a CPU. They still tell a wrong tower, whose rows are off by about 1.
+    /// Dumps made with the F16 file (the fork's `llama-mtmd-debug`, `tools/dump.sh` of the
+    /// reference directory) take the bounds of `Bounds::SAME_TYPE` back.
+    const fn other_type() -> Self {
+        Self { early_sum: 1e-3, rows: Some(1e-1) }
+    }
+}
+
 fn against_llama_cpp(model: &str, tag: &str, n_out: usize) {
     let (Some(path), Some(reference_dir)) = (env_path(model), env_path("ARES_TEST_QWEN3VL_REF"))
     else {
@@ -123,6 +158,9 @@ fn against_llama_cpp(model: &str, tag: &str, n_out: usize) {
     assert_eq!((config.n_out, config.table_side, config.head_dim()), (n_out, 48, 72));
     assert_eq!((config.mean, config.std, config.eps), ([0.5; 3], [0.5; 3], 1e-6));
     let weights = Weights::load(&gguf, &config).unwrap();
+    let matrices = gguf.tensor("v.blk.0.attn_qkv.weight").unwrap().ty;
+    let bounds = if matrices == GgmlType::BF16 { Bounds::SAME_TYPE } else { Bounds::other_type() };
+    eprintln!("{tag}: matrices of type {matrices:?}, first block bound {:.0e}", bounds.early_sum);
     let dir = reference_dir.join(tag);
 
     for (pattern, side) in cases(&dir) {
@@ -247,10 +285,10 @@ fn against_llama_cpp(model: &str, tag: &str, n_out: usize) {
             worst_sum.0
         );
         assert!(
-            worst_early < EARLY_SUM,
+            worst_early < bounds.early_sum,
             "{case}: a sum of the first block is off by {worst_early:.2e}"
         );
-        let allowed = ROUNDING_NOISE * between + FLOOR;
+        let allowed = bounds.rows.unwrap_or(ROUNDING_NOISE * between + FLOOR);
         assert!(
             fork_rel < allowed,
             "{case}: with llama.cpp's roundings {fork_rel:.2e} of {allowed:.2e}"
