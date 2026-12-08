@@ -66,6 +66,7 @@ mod mtp;
 mod pass;
 mod predict;
 mod resume;
+mod two;
 mod wide;
 
 pub use frame::Pieces;
@@ -2569,16 +2570,7 @@ impl Part {
             {
                 // The shared expert, scaled by its scalar gate: what the
                 // routed experts add their weighted outputs to.
-                self.product(stream, &shared.inp, m, self.at(s.s), rows)?;
-                self.shared(stream, shared, m, rows)?;
-                self.q4.gate_scale(
-                    stream,
-                    self.at(s.ysh),
-                    self.at(s.s),
-                    self.at(s.out),
-                    rows,
-                    self.n,
-                )?;
+                self.shared_gated(stream, shared, m, rows)?;
                 self.mark(stream, Phase::Dense)?;
             }
             self.experts.experts(
@@ -2615,28 +2607,7 @@ impl Part {
         let s = self.f.s;
         // SAFETY: scratch and weights of this part; `m` is the caller's.
         unsafe {
-            self.product(stream, &shared.gate, m, self.at(s.sg), rows)?;
-            self.product(stream, &shared.up, m, self.at(s.su), rows)?;
-            // The forms the product reads: both where the types differ.
-            if self.wide_f16(rows) {
-                self.layers.swiglu_f16(
-                    stream,
-                    self.at(s.sg),
-                    self.at(s.su),
-                    self.at(s.out_f16),
-                    rows,
-                    shared.gate.n_out,
-                )?;
-            }
-            if self.wide_int8(rows) {
-                self.layers.swiglu_quant(
-                    stream,
-                    self.at(s.sg),
-                    self.at(s.su),
-                    self.at(s.act),
-                    rows * shared.gate.n_out,
-                )?;
-            }
+            self.shared_up(stream, shared, m, rows, None)?;
             self.product(stream, &shared.down, self.at(s.act), self.at(s.ysh), rows)?;
         }
         Ok(())

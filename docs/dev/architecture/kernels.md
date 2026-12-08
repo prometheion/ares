@@ -43,6 +43,11 @@ each are those of its own launch and compute with the same code (`ares_mmvq_tile
 1 row; RTX 4070 / RTX 3060): gate, up and scalar gate 14.1 -> 7.1 / 17.5 -> 9.6 us;
 down and gate 6.1 -> 3.3 / 7.9 -> 6.5 us; two of 512 x 2048 9.9 -> 6.9 / 11.8 ->
 9.2 us; two of 32 x 2048 8.5 -> 3.4 / 9.5 -> 4.5 us; at 8 rows the gains are larger.
+The mixture's decode steps use it (`model/src/mixture/part/two.rs`): the shared expert
+of a part that routes in three launches where it took six, and through
+`pipeline/halves.rs`'s `Ops::product_two` the recurrent block's qkv and z, its beta and
+alpha, attention's K and V and the indexer's query and key in pairs. The dense pipeline
+keeps two launches (the trait's default); Vulkan has no such kernel yet.
 
 Measured 2026-11-10 against the memory limit of each card (479 GB/s on the
 RTX 4070, 341 GB/s on the RTX 3060, measured with a plain reading kernel), at

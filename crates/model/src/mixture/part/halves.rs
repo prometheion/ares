@@ -91,6 +91,25 @@ impl Ops for Part {
         unsafe { Part::product(self, env.stream, m, act, y, env.record.dims().n_rows) }
     }
 
+    unsafe fn product_two(
+        &self,
+        env: &StepEnv<'_>,
+        a: &Mat,
+        ya: DevicePtr,
+        b: &Mat,
+        yb: DevicePtr,
+        x: Input,
+    ) -> Result<(), ModelError> {
+        let s = self.f.s;
+        let act = match x {
+            Input::Half => self.at(s.m),
+            Input::Core => self.at(s.act),
+        };
+        let rows = env.record.dims().n_rows;
+        // SAFETY: the caller's.
+        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, rows) }
+    }
+
     unsafe fn prepare_for(
         &self,
         env: &StepEnv<'_>,
