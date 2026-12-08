@@ -28,10 +28,10 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
+use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
 };
-use ares_gpu::{DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::ModelError;
 
 use super::choose::{Balance, Chooser, LayoutReport, Layouts, MatrixShape, Prep, Usage};
@@ -307,7 +307,9 @@ struct Tables {
 /// The weights of one device.
 #[derive(Debug)]
 pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
-    arena: B::DeviceBuffer,
+    /// The arena, in as many buffers as the device's largest buffer asks for, cut where tensors
+    /// begin (#257).
+    arena: DeviceArena<B>,
     pub blocks: Vec<BlockW>,
     /// The token embedding, on the device that embeds the step's tokens.
     pub embedding: Option<EmbedW>,
@@ -334,7 +336,7 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
 impl<B: Gpu> DeviceWeights<B> {
     /// The device address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
-        self.arena.ptr().offset(at)
+        self.arena.ptr(at)
     }
 
     /// The address of a matrix.
@@ -380,20 +382,35 @@ impl<B: Gpu> DeviceWeights<B> {
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
         let laid = lay_out::<B>(device, kernels, layers, c, w, plan, draft, index, opts, balance)?;
+        Self::upload(device, kernels, ledger, name, laid, device.max_buffer_bytes())
+    }
+
+    /// Uploads what [`lay_out`] laid out into an arena of buffers of at most `limit` bytes.
+    fn upload(
+        device: &B::Device,
+        kernels: &B::Kernels,
+        ledger: &mut Ledger,
+        name: &str,
+        laid: Laid<'_>,
+        limit: u64,
+    ) -> Result<Self, ModelError> {
         let Laid { items, len, tables, layouts, streams } = laid;
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
         ledger.reserve(format!("{name} weights"), bytes)?;
-        let arena = B::DeviceBuffer::new(device, bytes)?;
+        let starts: Vec<u64> = items.iter().map(|item| item.at).collect();
+        let arena = DeviceArena::<B>::with_limit(device, bytes, &starts, limit)?;
         let begun = Instant::now();
         // A matrix in its device layout is uploaded in the file's and
         // rearranged by a kernel, so its file form needs a place for a
         // moment: the end of the arena, which the tensors written later
         // overwrite, or for the last matrices, which reach into that end
-        // themselves, a scratch buffer of their size.
+        // themselves or whose file form would lie across two of the arena's
+        // buffers, a scratch buffer of their size.
         let tail_of = |item: &Item<'_>| {
             let at = bytes.checked_sub(item.source.len())? / ALIGN * ALIGN;
+            arena.slice(at, item.source.len()).ok()?;
             let end = item.at
                 + B::Kernels::layout_bytes(
                     item.rearrange?.0,
@@ -409,7 +426,7 @@ impl<B: Gpu> DeviceWeights<B> {
             .map(|item| item.source.len())
             .max();
         let scratch =
-            scratch_bytes.map(|b| B::DeviceBuffer::new(device, b.max(ALIGN))).transpose()?;
+            scratch_bytes.map(|b| DeviceArena::<B>::new(device, b.max(ALIGN), &[])).transpose()?;
         let stream = B::Stream::new(device)?;
         let mut reader = Reader::new();
         for item in &items {
@@ -420,11 +437,11 @@ impl<B: Gpu> DeviceWeights<B> {
             let from = match (tail_of(item), &scratch) {
                 (Some(at), _) => {
                     item.source.write(&arena, at, &mut reader)?;
-                    arena.ptr().offset(at)
+                    arena.ptr(at)
                 }
                 (None, Some(scratch)) => {
                     item.source.write(scratch, 0, &mut reader)?;
-                    scratch.ptr()
+                    scratch.ptr(0)
                 }
                 (None, None) => unreachable!("the scratch was sized for this matrix"),
             };
@@ -433,7 +450,7 @@ impl<B: Gpu> DeviceWeights<B> {
             // the bytes of its device layout, which do not overlap `from`;
             // both are aligned to `ALIGN`.
             unsafe {
-                kernels.rearrange(&stream, ty, from, arena.ptr().offset(item.at), n_out, n_in)?;
+                kernels.rearrange(&stream, ty, from, arena.ptr(item.at), n_out, n_in)?;
             }
             // The place of the file form is written again by the next tensor.
             stream.synchronize()?;
@@ -1039,6 +1056,77 @@ mod tests {
             }
         }
         format!("{:x}", all.finalize())
+    }
+
+    /// Each tensor of `items` as the arena of `weights` holds it on the device: its bytes in its
+    /// layout, from its offset.
+    fn tensors(weights: &DeviceWeights<Cuda>, items: &[Item<'_>]) -> Vec<Vec<u8>> {
+        items
+            .iter()
+            .map(|item| {
+                let len = match item.rearrange {
+                    Some((ty, n_out, n_in)) => {
+                        <Cuda as Gpu>::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+                            .unwrap()
+                    }
+                    None => item.source.len(),
+                };
+                let mut bytes = vec![0u8; len as usize];
+                weights.arena.read(item.at, &mut bytes).unwrap();
+                bytes
+            })
+            .collect()
+    }
+
+    /// #257: an arena larger than the device's largest buffer is held in several, cut where
+    /// tensors begin, and every tensor gets the bytes it gets in one buffer, the matrices
+    /// rearranged into the device layout too (whose file form takes the end of the arena for a
+    /// moment, or a scratch buffer where that end lies across a cut).
+    #[test]
+    fn an_arena_cut_into_buffers_holds_every_tensor_as_one_buffer_does() {
+        let (Some(_), Some(path)) =
+            (std::env::var_os("ARES_TEST_CUDA"), std::env::var_os("ARES_TEST_QWEN35_0_8B"))
+        else {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 and ARES_TEST_QWEN35_0_8B");
+            return;
+        };
+        let gguf = Gguf::open(&path).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let c = config.shape();
+        let w: Tensors<'_> = Weights::load(&gguf, &config).unwrap().into();
+        let device = ares_cuda::Device::open(0, Wait::Block).unwrap();
+        let kernels = <Cuda as Gpu>::Kernels::load(&device).unwrap();
+        let layers = <Cuda as Gpu>::LayerKernels::load(&device).unwrap();
+        let placement = Placement::single(&c);
+        let opts = LoadOptions {
+            layouts: Layouts::Device,
+            precision: Precision::Fast,
+            decode_rows: 1,
+            prompt_rows: 512,
+            merged: false,
+        };
+        let lay = || {
+            let plan = &placement.devices[0];
+            lay_out::<Cuda>(&device, &kernels, &layers, &c, &w, plan, None, 0, opts, None).unwrap()
+        };
+        let laid = lay();
+        assert!(laid.items.iter().any(|item| item.rearrange.is_some()), "no matrix rearranged");
+        // The smallest limit the tensors allow, past a fifth of the arena.
+        let bytes = laid.len.next_multiple_of(ALIGN);
+        let mut ends: Vec<u64> = laid.items.iter().map(|item| item.at).collect();
+        ends.push(bytes);
+        let widest = ends.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+        let limit = widest.max(bytes / 5);
+        let mut ledger = Ledger::new("test", u64::MAX);
+        let one = DeviceWeights::upload(&device, &kernels, &mut ledger, "one", lay(), u64::MAX);
+        let cut = DeviceWeights::upload(&device, &kernels, &mut ledger, "cut", lay(), limit);
+        let (one, cut) = (one.unwrap(), cut.unwrap());
+        assert_eq!(one.arena.buffers(), 1);
+        assert!(cut.arena.buffers() > 1, "{} buffers of {limit} bytes", cut.arena.buffers());
+        let (one, cut) = (tensors(&one, &laid.items), tensors(&cut, &laid.items));
+        for (i, (a, b)) in one.iter().zip(&cut).enumerate() {
+            assert!(a == b, "tensor {i} at {} differs in the cut arena", laid.items[i].at);
+        }
     }
 
     #[test]

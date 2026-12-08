@@ -235,8 +235,11 @@ GPU that CUDA 13 does not run on.
   limit is refused by name. On CUDA and under the limit it is one buffer. The pages of K and V
   are one buffer a device: the dense pipeline's plan holds the pool under the device's largest
   buffer (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold,
-  and a named context past it is refused by that limit. The weight arenas pass it until they
-  take `Arena` (the 27B's 6.4 GiB is refused on ANV until then); the DFlash drafter's weights
+  and a named context past it is refused by that limit. The weight arenas of both pipelines
+  are an `Arena` (`dense/load.rs`, `mixture/load.rs`; the 27B's 6.4 GiB are two buffers on
+  ANV): the loader writes each tensor into the buffer that holds it, and a matrix rearranged
+  into the device layout takes its file form's moment at the end of the arena only where that
+  lies in one buffer, else in a scratch buffer of its own; the DFlash drafter's weights
   (about 1 to 2 GiB) and the recurrent state of the slots (its size per sequence times
   `--parallel`, about 150 MiB a sequence for the 27B) are single buffers that stay under it
   unless `--parallel` is in the twenties.

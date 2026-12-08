@@ -19,9 +19,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange,
-};
+use ares_cuda::{Device, DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
+use ares_gpu::{Arena as DeviceArena, Cuda};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
@@ -474,10 +473,20 @@ pub(crate) fn head_bytes(w: &Weights<'_>) -> u64 {
     layout.arena.len.next_multiple_of(ALIGN)
 }
 
+impl Layout<'_> {
+    /// The device memory of the arena laid out, `len` bytes, cut where its tensors begin.
+    fn allocate(&self, device: &Device, len: u64) -> Result<DeviceArena<Cuda>, ModelError> {
+        let starts: Vec<u64> = self.arena.items.iter().map(|item| item.at).collect();
+        Ok(DeviceArena::new(device, len, &starts)?)
+    }
+}
+
 /// The dense weights of one device.
 #[derive(Debug)]
 pub(crate) struct DeviceWeights {
-    arena: DeviceBuffer,
+    /// The arena, in buffers cut where tensors begin as [`DeviceArena`] does on every
+    /// backend (one buffer on CUDA, whose buffers have no limit below its memory).
+    arena: DeviceArena<Cuda>,
     pub layers: Vec<LayerW>,
     pub head: Option<HeadW>,
     /// The input projections of an MTP block; `None` for a part of the model.
@@ -491,7 +500,7 @@ pub(crate) struct DeviceWeights {
 impl DeviceWeights {
     /// The address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
-        self.arena.ptr().offset(at)
+        self.arena.ptr(at)
     }
 
     /// The address of a matrix.
@@ -540,7 +549,7 @@ impl DeviceWeights {
         let head = head.then(|| layout.head(w, order));
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp dense weights", len)?;
-        let arena = DeviceBuffer::new(device, len)?;
+        let arena = layout.allocate(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
         for item in &layout.arena.items {
@@ -573,7 +582,7 @@ impl DeviceWeights {
         let mtp_in = layout.mtp_in(w)?;
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp MTP block weights", len)?;
-        let arena = DeviceBuffer::new(device, len)?;
+        let arena = layout.allocate(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
         for item in &layout.arena.items {

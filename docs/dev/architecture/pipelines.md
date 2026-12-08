@@ -291,7 +291,8 @@ green; a step that moves code changes no arithmetic and no order of launches.
    a round, gives up for the default or goes on alone when one does not tell in time; the dense
    `Balance` is a `Tally`); the weight arena's `Layout` and `Mat` (done: `pipeline/weights.rs`,
    `Arena` and `Mat` with its layout, the mixture's always the file's; the dense arenas' digests
-   are those before); the halves of the `Model` and
+   are those before; on the device both are an `ares_gpu::Arena`, cut where tensors begin under
+   a device's largest buffer, #257); the halves of the `Model` and
    `DeviceModel` impls both write (the `Model` half done: `pipeline/model.rs`, the text half
    written once by `text_half!` over the impl's `ModelText`, the page entries, what the prefix
    cache and the SSD tier are told, the files' part of the state fingerprint; the
