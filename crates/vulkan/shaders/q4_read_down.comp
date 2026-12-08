@@ -1,0 +1,231 @@
+#version 450
+// The first launch of a fused read of the stream mixer, CUDA's `ares_q4_read_down`
+// (kernels/q4_fused.cuh), with its arguments: the write of the last half block's output, the
+// norm of the streams, and `down @ xn` and `inject @ xn` as one partial sum per stream, which
+// q4_read_up.comp adds up. The matrices are of any weight type, each value decoded as ggml
+// decodes it (weight_value.glsl), the sums f32.
+//
+//   write (block_out != 0):
+//     r_dst[row][c] = r_src[row][c] + block_out[row] * 2 * sigmoid(inj[row][c] / hc)
+//   norm (norm != 0):
+//     xn[row][c] = rms(r[row][c]) * norm[c]
+//     downp[row][c][j] = sum_i down[j][c * n + i] * xn[row][c][i]        j < rank
+//     injp[row][c][k]  = sum_i inject[k][c * n + i] * xn[row][c][i]      k < hc, inject != 0
+//   `downp` is `partials`, followed by `injp` at rows * hc * rank values.
+//
+// With a norm: workgroup c * tiles' + tile has stream c of every row and the rows
+// [tile * tile_rows, +tile_rows) of `down` (tile `tiles` is the hc rows of `inject`). It keeps
+// its values of the stream for four rows of activations at a time in registers (`ROW_GROUP`) and
+// walks its rows of the matrix once for those four: the weights are read once for every row of
+// a step of up to four, twice for eight. Tile 0 writes r_dst and xn; with more than one tile
+// r_dst must not be r_src. Without a norm: the write alone, workgroup row * hc + c, any rows.
+// 256 invocations; n is a multiple of 32, at most 4096 (`VALUES` per invocation and row).
+#include "mmvq_common.glsl"
+#include "weight_value.glsl"
+
+#define THREADS 256
+#define VALUES 16
+#define ROW_GROUP 4
+#define MATRIX_ROWS 8
+#define STAGE_WORDS 4096
+
+#include "q4_stage.glsl"
+
+layout(local_size_x = THREADS) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t r_src;
+    uint64_t r_dst;
+    uint64_t block_out;
+    uint64_t inj;
+    uint64_t norm;
+    uint64_t xn;
+    uint64_t down;
+    uint64_t inject;
+    uint64_t partials;
+    uint64_t tables;
+    uint shape;  // type of down | type of inject << 8 | hc << 16 | tiles << 24
+    uint n;
+    uint rank;
+    float eps;
+    uint rows;
+    uint tile_rows;
+    // Rows of the matrix a stage holds, for `down` and for `inject` (at most MATRIX_ROWS; 0:
+    // not staged), and the bytes between two of them in the stage.
+    uint stage_rows;
+    uint pitch;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+// Value `i` of the f32 array at `base`, and a store there.
+float ldf(uint64_t base, uint64_t i) { return F32(base + 4 * i).v[0]; }
+void stf(uint64_t base, uint64_t i, float x) { F32(base + 4 * i).v[0] = x; }
+
+// The sums of a stage per subgroup: at most THREADS / 8 subgroups.
+shared float sums[THREADS / 8][MATRIX_ROWS * ROW_GROUP];
+shared float total[MATRIX_ROWS * ROW_GROUP];
+
+float sigmoid(float x) {
+    precise float d = 1.0 + exp(-x);
+    return 1.0 / d;
+}
+
+// The sums of all invocations of `v[k]` for k < MATRIX_ROWS * ROW_GROUP, into `total`.
+void reduce(inout float v[MATRIX_ROWS * ROW_GROUP]) {
+    [[unroll]] for (uint k = 0; k < MATRIX_ROWS * ROW_GROUP; k++) {
+        const float s = subgroupAdd(v[k]);
+        if (subgroupElect()) {
+            sums[gl_SubgroupID][k] = s;
+        }
+    }
+    barrier();
+    const uint t = gl_LocalInvocationID.x;
+    if (t < MATRIX_ROWS * ROW_GROUP) {
+        precise float s = 0.0;
+        for (uint w = 0; w < gl_NumSubgroups; w++) {
+            s += sums[w][t];
+        }
+        total[t] = s;
+    }
+    barrier();
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint hc = (pc.shape >> 16) & 0xFFu;
+    const uint tiles = pc.shape >> 24;
+    const uint group = uint(ares_group());
+    const bool write = pc.block_out != 0;
+    if (pc.norm == 0) {
+        // The write alone: stream c of row `row`.
+        const uint row = group / hc;
+        const uint c = group % hc;
+        if (row >= pc.rows || !write) {
+            return;
+        }
+        const float factor = 2.0 * sigmoid(ldf(pc.inj, row * hc + c) / float(hc));
+        const uint64_t at = (uint64_t(row) * hc + c) * pc.n;
+        for (uint i = t; i < pc.n; i += THREADS) {
+            precise float y = ldf(pc.r_src, at + i) + ldf(pc.block_out, uint64_t(row) * pc.n + i) * factor;
+            stf(pc.r_dst, at + i, y);
+        }
+        return;
+    }
+    const bool has_inject = pc.inject != 0;
+    const uint all_tiles = tiles + (has_inject ? 1u : 0u);
+    const uint c = group / all_tiles;
+    const uint tile = group % all_tiles;
+    if (c >= hc) {
+        return;
+    }
+    const bool is_inject = tile == tiles;
+    const uint ty = is_inject ? (pc.shape >> 8) & 0xFFu : pc.shape & 0xFFu;
+    const uint64_t matrix = is_inject ? pc.inject : pc.down;
+    const uint j0 = is_inject ? 0u : tile * pc.tile_rows;
+    const uint nj = is_inject ? hc : (j0 >= pc.rank ? 0u : min(pc.rank - j0, pc.tile_rows));
+    const uint64_t row_bytes = weight_row_bytes(ty, hc * pc.n);
+    const uint64_t partials_inject = pc.partials + 4 * uint64_t(pc.rows) * hc * pc.rank;
+
+    float w[VALUES];
+    [[unroll]] for (uint k = 0; k < VALUES; k++) {
+        const uint i = t + k * THREADS;
+        w[k] = i < pc.n ? ldf(pc.norm, uint64_t(c) * pc.n + i) : 0.0;
+    }
+    for (uint g0 = 0; g0 < pc.rows; g0 += ROW_GROUP) {
+        // The group's rows of stream c, written and normed, in registers.
+        float v[ROW_GROUP][VALUES];
+        float ssq[MATRIX_ROWS * ROW_GROUP];
+        [[unroll]] for (uint k = 0; k < MATRIX_ROWS * ROW_GROUP; k++) {
+            ssq[k] = 0.0;
+        }
+        [[unroll]] for (uint r = 0; r < ROW_GROUP; r++) {
+            const uint row = g0 + r;
+            float factor = 0.0;
+            if (write && row < pc.rows) {
+                factor = 2.0 * sigmoid(ldf(pc.inj, row * hc + c) / float(hc));
+            }
+            const uint64_t at = (uint64_t(row) * hc + c) * pc.n;
+            precise float s = 0.0;
+            [[unroll]] for (uint k = 0; k < VALUES; k++) {
+                const uint i = t + k * THREADS;
+                float x = 0.0;
+                if (row < pc.rows && i < pc.n) {
+                    x = ldf(pc.r_src, at + i);
+                    if (write) {
+                        precise float y = x + ldf(pc.block_out, uint64_t(row) * pc.n + i) * factor;
+                        x = y;
+                        if (tile == 0) {
+                            stf(pc.r_dst, at + i, x);
+                        }
+                    }
+                }
+                v[r][k] = x;
+                s += x * x;
+            }
+            ssq[r] = s;
+        }
+        reduce(ssq);
+        [[unroll]] for (uint r = 0; r < ROW_GROUP; r++) {
+            const uint row = g0 + r;
+            precise float mean = total[r] / float(pc.n) + pc.eps;
+            const float scale = inversesqrt(mean);
+            const uint64_t at = (uint64_t(row) * hc + c) * pc.n;
+            [[unroll]] for (uint k = 0; k < VALUES; k++) {
+                const uint i = t + k * THREADS;
+                precise float y = v[r][k] * scale * w[k];
+                v[r][k] = y;
+                if (tile == 0 && row < pc.rows && i < pc.n) {
+                    stf(pc.xn, at + i, y);
+                }
+            }
+        }
+        // The block's rows of the matrix against the group's values, MATRIX_ROWS at a time, or a
+        // stage of them where the type is staged: each row's run of the values of stream c.
+        const uint stage_rows = is_inject ? (pc.stage_rows >> 8) : (pc.stage_rows & 0xFFu);
+        const uint step = stage_rows == 0 ? MATRIX_ROWS : stage_rows;
+        const uint run = uint(weight_row_bytes(ty, pc.n));
+        for (uint jr = 0; jr < nj; jr += step) {
+            uint lead = 0;
+            if (stage_rows != 0) {
+                barrier();
+                const uint64_t first = matrix + uint64_t(j0 + jr) * row_bytes + uint64_t(c) * run;
+                lead = stage_runs(first, row_bytes, run, min(step, nj - jr), pc.pitch);
+                barrier();
+            }
+            float acc[MATRIX_ROWS * ROW_GROUP];
+            [[unroll]] for (uint k = 0; k < MATRIX_ROWS * ROW_GROUP; k++) {
+                acc[k] = 0.0;
+            }
+            [[unroll]] for (uint m = 0; m < MATRIX_ROWS; m++) {
+                if (m < step && jr + m < nj) {
+                    const uint64_t at = matrix + uint64_t(j0 + jr + m) * row_bytes;
+                    [[unroll]] for (uint k = 0; k < VALUES; k++) {
+                        const uint i = t + k * THREADS;
+                        if (i < pc.n) {
+                            const float x = stage_rows != 0
+                                ? staged_value(lead + m * pc.pitch, ty, i)
+                                : weight_value(at, ty, c * pc.n + i, pc.tables);
+                            [[unroll]] for (uint r = 0; r < ROW_GROUP; r++) {
+                                acc[m * ROW_GROUP + r] += x * v[r][k];
+                            }
+                        }
+                    }
+                }
+            }
+            reduce(acc);
+            if (t < MATRIX_ROWS * ROW_GROUP) {
+                const uint m = t / ROW_GROUP;
+                const uint row = g0 + t % ROW_GROUP;
+                if (m < step && jr + m < nj && row < pc.rows) {
+                    const uint j = j0 + jr + m;
+                    if (is_inject) {
+                        stf(partials_inject, (uint64_t(row) * hc + c) * hc + j, total[t]);
+                    } else {
+                        stf(pc.partials, (uint64_t(row) * hc + c) * pc.rank + j, total[t]);
+                    }
+                }
+            }
+        }
+    }
+}

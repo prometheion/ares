@@ -2,7 +2,8 @@
 //! two devices, forwarded to `ares-vulkan`'s twins with the plain data converted. What
 //! `ares-vulkan` does not have is refused by name: the experts read in RAM and their price
 //! (#214), the many-row expert kernels ([`NoExpertRows`]) and the exchange of two devices on
-//! every layer, which needs a route into the peer's memory that a kernel writes and polls.
+//! every layer (and a fused read's part of it), which needs a route into the peer's memory that
+//! a kernel writes and polls.
 
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
@@ -465,21 +466,15 @@ impl crate::ExpertRowKernels<Vulkan> for NoExpertRows {
     }
 }
 
-/// The fused read is not built on Vulkan: a read runs the separate kernels.
-fn no_fused_read(kernels: &ares_vulkan::Q4Kernels) -> crate::Error {
-    unsupported(
-        kernels.device(),
-        "the fused read of a stream mixer (read_down, read_up) is not built on Vulkan; a read \
-         runs the separate kernels",
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 impl crate::MixerKernels<Vulkan> for ares_vulkan::Q4Kernels {
     fn load(device: &ares_vulkan::Device) -> Result<Self> {
         Ok(ares_vulkan::Q4Kernels::load(device)?)
     }
 
+    /// Never: Vulkan's fused read (`ares_vulkan::Q4Kernels::fused_read_fits`) is a first
+    /// version, two to five times slower than the separate kernels on every device measured
+    /// (`docs/dev/experiments/vulkan-mixture-kernels.md`), so a read runs those.
     fn reads_fused(&self, _hc: u32, _n: u32, _rank: u32, _matrices: &[GgmlType]) -> bool {
         false
     }
@@ -621,37 +616,92 @@ impl crate::MixerKernels<Vulkan> for ares_vulkan::Q4Kernels {
 
     unsafe fn read_down(
         &self,
-        _stream: &Stream,
-        _r_src: DevicePtr,
-        _r_dst: DevicePtr,
-        _write: Option<ReadWrite>,
-        _norm: Option<(DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>)>,
-        _partials: DevicePtr,
-        _rows: u32,
-        _hc: u32,
-        _n: u32,
-        _rank: u32,
-        _eps: f32,
+        stream: &Stream,
+        r_src: DevicePtr,
+        r_dst: DevicePtr,
+        write: Option<ReadWrite>,
+        norm: Option<(DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>)>,
+        partials: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+        eps: f32,
     ) -> Result<()> {
-        Err(no_fused_read(self))
+        if write.is_some_and(|w| w.peer.is_some()) {
+            return Err(no_peer(self));
+        }
+        let write = write.map(|w| ares_vulkan::ReadWrite { own: w.own.map(vk), inj: vk(w.inj) });
+        let norm = norm.map(|(weights, xn, down, inject)| {
+            (vk(weights), vk(xn), vk_matrix(down), inject.map(vk_matrix))
+        });
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::read_down(
+                self,
+                stream,
+                vk(r_src),
+                vk(r_dst),
+                write,
+                norm,
+                vk(partials),
+                rows,
+                hc,
+                n,
+                rank,
+                eps,
+            )
+        }?)
     }
 
     unsafe fn read_up(
         &self,
-        _stream: &Stream,
-        _xn: DevicePtr,
-        _partials: DevicePtr,
-        _up: MixerMatrix,
-        _act: DevicePtr,
-        _inj: Option<DevicePtr>,
-        _peer: Option<Departure>,
-        _rows: u32,
-        _hc: u32,
-        _n: u32,
-        _rank: u32,
+        stream: &Stream,
+        xn: DevicePtr,
+        partials: DevicePtr,
+        up: MixerMatrix,
+        act: DevicePtr,
+        inj: Option<DevicePtr>,
+        peer: Option<Departure>,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
     ) -> Result<()> {
-        Err(no_fused_read(self))
+        if peer.is_some() {
+            return Err(no_peer(self));
+        }
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::read_up(
+                self,
+                stream,
+                vk(xn),
+                vk(partials),
+                vk_matrix(up),
+                vk(act),
+                inj.map(vk),
+                rows,
+                hc,
+                n,
+                rank,
+            )
+        }?)
     }
+}
+
+fn vk_matrix(m: MixerMatrix) -> ares_vulkan::MixerMatrix {
+    ares_vulkan::MixerMatrix { ptr: vk(m.ptr), ty: m.ty }
+}
+
+/// A read's exchange with a peer device needs a route into its memory, which Vulkan does not
+/// have.
+fn no_peer(kernels: &ares_vulkan::Q4Kernels) -> crate::Error {
+    unsupported(
+        kernels.device(),
+        "a read that exchanges with a peer device needs a route into the peer's memory, which \
+         Vulkan does not have",
+    )
 }
 
 /// The exchange of two devices on every layer needs a route into the peer's memory that a

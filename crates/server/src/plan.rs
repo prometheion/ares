@@ -295,11 +295,16 @@ pub struct Room {
     pub per_sequence: u64,
     /// One page of K and V.
     pub per_page: u64,
+    /// The most bytes of one buffer the device makes (`ares_gpu::Device::max_buffer_bytes`:
+    /// Vulkan's `maxBufferSize`, 4 GiB on Mesa's Intel driver): the pool's pages are one
+    /// buffer (#257).
+    pub largest_buffer: u64,
 }
 
 /// The pages of sequence state that fit on every device next to the model
-/// and the state of `parallel` sequences. 0 when a device cannot even hold
-/// the model.
+/// and the state of `parallel` sequences, and in one buffer of each (the pool
+/// is one buffer a device: a Vulkan device makes none larger than its
+/// `maxBufferSize`, #257). 0 when a device cannot even hold the model.
 pub fn pages_that_fit(rooms: &[Room], parallel: u32) -> u32 {
     rooms
         .iter()
@@ -309,7 +314,9 @@ pub fn pages_that_fit(rooms: &[Room], parallel: u32) -> u32 {
                 (None, _) => 0,
                 // A device without attention blocks holds no pages.
                 (Some(_), 0) => u32::MAX,
-                (Some(left), per_page) => u32::try_from(left / per_page).unwrap_or(u32::MAX),
+                (Some(left), per_page) => {
+                    u32::try_from(left.min(room.largest_buffer) / per_page).unwrap_or(u32::MAX)
+                }
             }
         })
         .min()
@@ -1036,8 +1043,9 @@ mod tests {
 
     #[test]
     fn pages_are_bound_by_the_fullest_device() {
-        let big = Room { usable: 1000, fixed: 100, per_sequence: 50, per_page: 10 };
-        let small = Room { usable: 500, fixed: 100, per_sequence: 50, per_page: 10 };
+        let big =
+            Room { usable: 1000, fixed: 100, per_sequence: 50, per_page: 10, largest_buffer: !0 };
+        let small = Room { usable: 500, ..big };
         assert_eq!(pages_that_fit(&[big], 2), 80);
         assert_eq!(pages_that_fit(&[big, small], 2), 30);
         assert_eq!(pages_that_fit(&[big, small], 4), 20);
@@ -1046,6 +1054,28 @@ mod tests {
         // A device without attention blocks does not bound the pool.
         assert_eq!(pages_that_fit(&[big, Room { per_page: 0, ..small }], 2), 80);
         assert_eq!(pages_that_fit(&[], 1), 0);
+    }
+
+    /// Review 1 of #257: the pool's pages are one buffer of each device, so a device whose
+    /// largest buffer is below the room left for them (Mesa's Intel driver: 4 GiB, on an iGPU
+    /// with some 45 GiB free) bounds the pool by that buffer, where the load failed at the
+    /// allocation before.
+    #[test]
+    fn pages_are_bound_by_the_largest_buffer_of_a_device() {
+        let gib = 1u64 << 30;
+        let igpu = Room {
+            usable: 45 * gib,
+            fixed: 7 * gib,
+            per_sequence: gib / 8,
+            per_page: 30 << 20,
+            largest_buffer: 4 * gib,
+        };
+        let pages = pages_that_fit(&[igpu], 2);
+        assert_eq!(pages, (4 * gib / (30 << 20)) as u32);
+        assert!(u64::from(pages) * igpu.per_page <= igpu.largest_buffer);
+        // Without the limit the room alone bounds it.
+        let unbounded = Room { largest_buffer: u64::MAX, ..igpu };
+        assert_eq!(pages_that_fit(&[unbounded], 2), ((38 * gib - gib / 4) / (30 << 20)) as u32);
     }
 
     #[test]
@@ -1450,6 +1480,7 @@ mod tests {
                 fixed,
                 per_sequence: 150 * mib,
                 per_page: 30 * mib,
+                largest_buffer: u64::MAX,
             })
         };
         let all = pages_that_fit(&rooms([free, free]), 2);

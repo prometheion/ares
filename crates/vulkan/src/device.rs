@@ -513,6 +513,32 @@ impl Device {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// The most bytes of one buffer this device makes (`maxBufferSize`, at most
+    /// `maxMemoryAllocationSize`): [`crate::DeviceBuffer::new`] refuses a larger one by name, and
+    /// an arena that is larger is cut into buffers under it (#257).
+    pub fn max_buffer_size(&self) -> u64 {
+        self.physical().max_buffer_size
+    }
+
+    /// Whether the device's memory is the system's (an integrated GPU): one pool of memory for
+    /// the device and the host, so the plan counts it once and nothing is copied from RAM to
+    /// "VRAM" (#207).
+    pub fn unified_memory(&self) -> bool {
+        self.physical().unified_memory
+    }
+
+    /// How a step on this device hands the experts' decode kernels a record whose misses the
+    /// host has seen to (#214): [`crate::Handoff::of`] its memory.
+    pub fn handoff(&self) -> crate::Handoff {
+        crate::Handoff::of(self.unified_memory())
+    }
+
+    /// [`Device::handoff`] and why, and whether it was measured on devices of this class
+    /// ([`crate::Handoff::note`]), for the log at load.
+    pub fn handoff_note(&self) -> String {
+        crate::Handoff::note(self.info().vendor_id, self.unified_memory())
+    }
+
     /// Free and total video memory as the driver sees it now. With
     /// `VK_EXT_memory_budget` (every current desktop driver) `free` is the
     /// heap's budget minus its usage, and other processes count against it;

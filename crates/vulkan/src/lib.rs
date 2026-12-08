@@ -155,13 +155,16 @@ pub use prefill::{
 };
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
-    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, Q4Kernels,
-    SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
+    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, NgramShape,
+    Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{
     Descent, PassMode, Phase, SAMPLE_MAX_VOCAB, SampleBatch, SamplePlan, SampleStep, SamplerKernels,
 };
-pub use stream::{DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, Stream, turn_off_step_levers};
+pub use stream::{
+    DEFAULT_BATCH, Event, FIRST_BATCH, MAX_IN_FLIGHT, SUBMISSION_BUDGET, Stream,
+    turn_off_step_levers,
+};
 pub use testing::test_devices;
-pub use timeline::SharedTimeline;
+pub use timeline::{Handoff, HostGate, SharedTimeline};

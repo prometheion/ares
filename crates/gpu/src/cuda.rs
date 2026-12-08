@@ -278,6 +278,23 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
     }
 
+    unsafe fn matvec_exact(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matvec_exact(self, stream, ty, w, q, y, n_in, n_out, n_batch)
+        }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_cuda::Kernels::tensor_cores_full_rate(self)
     }
@@ -434,6 +451,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
     ) -> Result<()> {
         ares_cuda::Kernels::tune_layout_over(self, ty, n_out, n_in, region)?;
         Ok(())
+    }
+
+    fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::prefill_choice(self, ty)?)
     }
 
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {

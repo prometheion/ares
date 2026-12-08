@@ -101,6 +101,21 @@ impl crate::Device<Vulkan> for ares_vulkan::Device {
     fn l2_cache_bytes(&self) -> u32 {
         0
     }
+
+    fn max_buffer_bytes(&self) -> u64 {
+        ares_vulkan::Device::max_buffer_size(self)
+    }
+
+    fn unified_memory(&self) -> bool {
+        ares_vulkan::Device::unified_memory(self)
+    }
+
+    fn expert_handoff(&self) -> crate::ExpertHandoff {
+        match ares_vulkan::Device::handoff(self) {
+            ares_vulkan::Handoff::Split => crate::ExpertHandoff::Split,
+            ares_vulkan::Handoff::Gate => crate::ExpertHandoff::Gate,
+        }
+    }
 }
 
 impl crate::Stream<Vulkan> for ares_vulkan::Stream {
@@ -365,6 +380,33 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
+    unsafe fn matvec_exact(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::Kernels::matvec_exact(
+                self,
+                stream,
+                ty,
+                vk(w),
+                vk(q),
+                vk(y),
+                n_in,
+                n_out,
+                n_batch,
+            )
+        }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_vulkan::Kernels::tensor_cores_full_rate(self)
     }
@@ -590,6 +632,11 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
 
     /// Not measured: the device chose its path at load (`Kernels::prefill_path`).
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        crate::Kernels::prefill_choice(self, ty)
+    }
+
+    /// Vulkan chooses its path from the device's properties at load: never measured.
+    fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
         let path = crate::Kernels::prefill_path_for(self, ty, Precision::Fast)?;
         Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
     }

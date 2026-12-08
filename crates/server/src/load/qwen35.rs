@@ -405,6 +405,7 @@ impl Planning<'_> {
                 fixed: f.weights + f.step + f.exact,
                 per_sequence: f.per_sequence,
                 per_page: f.per_page,
+                largest_buffer: device.largest_buffer,
             })
             .collect();
         plan::pages_that_fit(&rooms, self.parallel)
@@ -626,6 +627,15 @@ impl Planning<'_> {
             // refused.
             Some(context) if fit < plan::pool_pages(context, parallel) => {
                 let held_tokens = plan::pool_tokens(fit, parallel);
+                // The pages are one buffer a device: a device's largest buffer bounds them
+                // whatever is loaded beside (#257).
+                let buffers = buffer_bound(devices, footprint, plan::pool_pages(context, parallel));
+                if !buffers.is_empty() {
+                    return Err(refuse(format!(
+                        "--context {context}: the pages of K and V are one buffer a device and                          {buffers}, which holds about {held_tokens} tokens of context for                          {parallel} sequence{}; name a smaller context, fewer sequences with                          --parallel or K and V in fewer bits with --kv",
+                        if parallel == 1 { "" } else { "s" },
+                    )));
+                }
                 if site.beside {
                     return Err(LoadError::NoRoom(format!(
                         "the devices cannot hold the model with its context of {context} tokens \
@@ -686,6 +696,21 @@ impl Planning<'_> {
 
 /// What other programs and this process already hold of device `h`, for a refusal, where the
 /// driver says and either is enough to matter: the room of a plan is what they leave (#133).
+/// The devices whose largest buffer is below the pool of `pages` pages (the pages are one
+/// buffer a device, #257), for a refusal: empty where none is.
+fn buffer_bound(devices: &[DeviceFacts], footprint: &[Footprint], pages: u32) -> String {
+    join(
+        devices
+            .iter()
+            .zip(footprint)
+            .filter(|(h, f)| u64::from(pages).saturating_mul(f.per_page) > h.largest_buffer)
+            .map(|(h, _)| {
+                format!("device {} makes no buffer over {}", h.ordinal, Bytes(h.largest_buffer))
+            }),
+        ", ",
+    )
+}
+
 fn others_note(h: &DeviceFacts) -> String {
     match h.others {
         Some(e) if e.others.max(e.process) >= OTHERS_WORTH_SAYING => format!(
@@ -969,7 +994,24 @@ mod tests {
             bandwidth: 1.0,
             total: 16 << 30,
             others,
+            largest_buffer: u64::MAX,
         }
+    }
+
+    /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused
+    /// by that buffer, not as no room (which would make another model unload for nothing).
+    #[test]
+    fn a_context_past_a_devices_largest_buffer_names_it() {
+        let gib = 1u64 << 30;
+        let igpu = DeviceFacts { ordinal: 1, largest_buffer: 4 * gib, ..device(None) };
+        let footprint =
+            Footprint { weights: 0, step: 0, per_sequence: 0, per_page: 30 << 20, exact: 0 };
+        let pages = (4 * gib / (30 << 20)) as u32;
+        assert_eq!(buffer_bound(&[device(None), igpu.clone()], &[footprint; 2], pages), "");
+        assert_eq!(
+            buffer_bound(&[device(None), igpu], &[footprint; 2], pages + 1),
+            "device 1 makes no buffer over 4.00 GiB"
+        );
     }
 
     /// #133: a refusal for room says what other programs and this process held of the device
