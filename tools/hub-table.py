@@ -405,7 +405,7 @@ def main():
     written["src/table/sources.rs"] = (
         "//! Written by tools/hub-table.py from what Hugging Face answered: do not edit. Every path, "
         "size\n//! and sha256 is the API's at the revision named beside it.\n\n"
-        "use super::{Single, File, Licence, Named, Norm, Quant, Source};\n\n"
+        "use super::{File, Licence, Named, Norm, Quant, Single, Source};\n\n"
         "#[rustfmt::skip]\npub(super) static MODELS: &[Named] = &[\n" + "\n".join(entries) + "\n];\n\n"
         "#[rustfmt::skip]\npub(super) static REFERENCE: Single = Single {\n"
         f"    source: Source {{\n        repository: \"{repository}\",\n"
