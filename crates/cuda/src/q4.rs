@@ -119,6 +119,13 @@ pub const SELECT_MAX_BLOCKS: u32 = 1 << 21;
 /// The most blocks a row takes ([`IndexerShape::top_k`] / [`IndexerShape::block`]): the picks of a
 /// row are a list in the selection's shared memory.
 pub const SELECT_MAX_PICKS: u32 = 4096;
+/// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
+/// by the window.
+pub const INDEXER_MAX_KEY_DIM: u32 = 256;
+/// The most values of a row's indexer queries ([`IndexerShape::n_head`] times
+/// [`IndexerShape::key_dim`]): the scores of a shape past 4 heads of 128 stage them in shared
+/// memory (32 KiB). transformers' default for a dense Qwen4 is 16 heads of 256, the 35B's 4 of 128.
+pub const INDEXER_MAX_QUERY_VALUES: u32 = 8192;
 /// The most pieces a list is cut into by [`Q4Kernels::hand_over`].
 pub const HAND_OVER_MAX_PIECES: u32 = 64;
 
@@ -217,11 +224,24 @@ impl IndexerShape {
 
     fn check(&self) -> Result<()> {
         let bad = |detail: String| Err(invalid("indexer shape", detail));
-        if self.key_dim == 0 || !self.key_dim.is_multiple_of(32) || self.key_dim > 128 {
-            return bad(format!("key width {} (a multiple of 32, at most 128)", self.key_dim));
+        if self.key_dim == 0
+            || !self.key_dim.is_multiple_of(32)
+            || self.key_dim > INDEXER_MAX_KEY_DIM
+        {
+            return bad(format!(
+                "key width {} (a multiple of 32, at most {INDEXER_MAX_KEY_DIM})",
+                self.key_dim
+            ));
         }
-        if self.n_head == 0 || self.n_head > 4 {
-            return bad(format!("{} query heads (1 to 4)", self.n_head));
+        // The configuration word holds the heads in 8 bits.
+        if self.n_head == 0
+            || self.n_head > 255
+            || self.n_head * self.key_dim > INDEXER_MAX_QUERY_VALUES
+        {
+            return bad(format!(
+                "{} query heads of {} (at most {INDEXER_MAX_QUERY_VALUES} values together)",
+                self.n_head, self.key_dim
+            ));
         }
         if !matches!(self.block, 1 | 2 | 4) {
             return bad(format!("blocks of {} cells (1, 2 or 4)", self.block));
@@ -375,6 +395,7 @@ pub struct Q4Kernels {
     indexer_window: Function,
     indexer_commit: Function,
     block_scores: Function,
+    block_scores_wide: Function,
     select: Function,
     hand_over: Function,
     ngram_decode: Function,
@@ -419,6 +440,7 @@ impl Q4Kernels {
             indexer_window: module.function("ares_q4_indexer_window")?,
             indexer_commit: module.function("ares_q4_indexer_commit")?,
             block_scores: module.function("ares_q4_block_scores")?,
+            block_scores_wide: module.function("ares_q4_block_scores_wide")?,
             select: module.function("ares_q4_select")?,
             hand_over: module.function("ares_q4_hand_over")?,
             ngram_decode: module.function("ares_q4_ngram_decode")?,
@@ -876,15 +898,15 @@ impl Q4Kernels {
             .u32(max_blocks)
             .u32(span)
             .u32(shape.dense_limit());
-        // SAFETY: the argument list matches ares_q4_block_scores.
-        unsafe {
-            self.block_scores.launch(
-                stream,
-                [max_blocks.div_ceil(span), n_rows, 1],
-                [256, 1, 1],
-                0,
-                args,
-            )
+        let grid = [max_blocks.div_ceil(span), n_rows, 1];
+        if shape.n_head <= 4 && shape.key_dim <= 128 {
+            // SAFETY: the argument list matches ares_q4_block_scores.
+            unsafe { self.block_scores.launch(stream, grid, [256, 1, 1], 0, args) }
+        } else {
+            // The row's queries in shared memory: at most 32 KiB by `check`.
+            let staged = shape.n_head * shape.key_dim * 4;
+            // SAFETY: the argument list matches ares_q4_block_scores_wide.
+            unsafe { self.block_scores_wide.launch(stream, grid, [256, 1, 1], staged, args) }
         }
     }
 
@@ -1830,6 +1852,22 @@ mod tests {
         }
         assert!(IndexerShape { top_k: 0, ..shape }.check().is_err());
         assert!(IndexerShape { top_k: 2046, ..shape }.check().is_err());
+    }
+
+    /// The indexer takes the widths a configuration may give (#254): the 35B's 4 heads of 128,
+    /// transformers' dense default of 16 heads of 256, up to 8192 query values a row; wider keys
+    /// or more values than the scores stage are refused by name.
+    #[test]
+    fn the_indexer_takes_any_width_up_to_its_staged_queries() {
+        let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };
+        for (n_head, key_dim) in [(4, 128), (16, 256), (1, 32), (32, 256), (255, 32), (64, 128)] {
+            let wide = IndexerShape { n_head, key_dim, rope_dim: key_dim.min(64), ..shape };
+            assert!(wide.check().is_ok(), "{n_head}x{key_dim}");
+        }
+        for (n_head, key_dim) in [(0, 128), (33, 256), (256, 32), (4, 288), (4, 0), (4, 100)] {
+            let error = IndexerShape { n_head, key_dim, ..shape }.check().unwrap_err().to_string();
+            assert!(error.contains("indexer shape"), "{n_head}x{key_dim}: {error}");
+        }
     }
 
     #[test]

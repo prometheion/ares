@@ -7,7 +7,6 @@
 use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape, Stream as _};
 use ares_runtime::ModelError;
 
-use crate::blocks::invalid;
 use crate::blocks::recurrent::Inputs;
 use crate::dense::{
     AttentionAt, AttentionW, DenseArchitecture, FfnW, Part, Phase, RecurrentAt, RecurrentW, StepEnv,
@@ -32,9 +31,7 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
             Buffer::Value => s.v,
             Buffer::Key => s.k,
             Buffer::Gate => s.kv,
-            Buffer::IndexQuery => {
-                return Err(invalid("the indexer's queries on the dense pipeline"));
-            }
+            Buffer::IndexQuery => s.iq,
         };
         Ok(self.rows(at, width))
     }
@@ -120,12 +117,8 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
         at.geo.head_dim
     }
 
-    fn index_keys(
-        &self,
-        _env: &StepEnv<'_, B>,
-        _at: &AttentionAt,
-    ) -> Result<DevicePtr, ModelError> {
-        Err(invalid("the indexer's keys on the dense pipeline"))
+    fn index_keys(&self, env: &StepEnv<'_, B>, at: &AttentionAt) -> Result<DevicePtr, ModelError> {
+        Part::index_keys(self, env, at)
     }
 
     unsafe fn attention_prep(
@@ -157,13 +150,14 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
 
     unsafe fn index(
         &self,
-        _env: &StepEnv<'_, B>,
-        _at: &AttentionAt,
-        _ix: &IndexerW,
-        _iq: DevicePtr,
-        _raw: DevicePtr,
+        env: &StepEnv<'_, B>,
+        at: &AttentionAt,
+        w: &IndexerW,
+        iq: DevicePtr,
+        raw: DevicePtr,
     ) -> Result<(), ModelError> {
-        Err(invalid("the indexer on the dense pipeline"))
+        // SAFETY: the caller's.
+        unsafe { Part::index(self, env, at, w, iq, raw) }
     }
 
     fn far_stage(
@@ -176,11 +170,12 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
 
     unsafe fn select(
         &self,
-        _env: &StepEnv<'_, B>,
-        _at: &AttentionAt,
-        _iq: DevicePtr,
+        env: &StepEnv<'_, B>,
+        at: &AttentionAt,
+        iq: DevicePtr,
     ) -> Result<(), ModelError> {
-        Err(invalid("the indexer's selection on the dense pipeline"))
+        // SAFETY: the caller's.
+        unsafe { Part::select(self, env, at, iq) }
     }
 
     unsafe fn attend(

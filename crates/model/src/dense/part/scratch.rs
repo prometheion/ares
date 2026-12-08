@@ -4,13 +4,15 @@
 //! [`stage_plan`]).
 
 use ares_cuda::MAX_BATCH;
-use ares_gpu::{CacheGeometry, Gpu, PrefillPath};
+use ares_gpu::{CacheGeometry, Gpu, ListHandOver, ListedRow, PlanConfig as _, PrefillPath};
 use ares_gpu::{Kernels as _, MixerKernels as _, Plan as _};
 use ares_runtime::Split;
 
 use super::super::load::{DeviceWeights, MixerW};
 use super::super::placement::Placement;
-use super::{AttentionAt, Options, RecurrentAt, geometry, mtp, partial_state_bytes};
+use super::{AttentionAt, IndexAt, Options, RecurrentAt, geometry, mtp, partial_state_bytes};
+use crate::blocks::indexer::{self, Indexer, MAX_PIECES};
+use crate::blocks::kv;
 use crate::blocks::recurrent::{self};
 use crate::blocks::slots::SlotLayout;
 use crate::dense::Shape;
@@ -89,6 +91,12 @@ pub(crate) struct Scratch {
     pub(super) inj_a: u64,
     pub(super) inj_f: u64,
     pub(super) zeros: u64,
+    /// The indexer's queries (normed in place) and raw keys of the step's rows, the scores of
+    /// the rows it scores at a time, and the counts of their lists.
+    pub(crate) iq: u64,
+    pub(crate) raw: u64,
+    pub(super) scores: u64,
+    pub(super) counts: u64,
     pub(super) len: u64,
 }
 
@@ -117,11 +125,19 @@ pub(super) struct Survey {
     pub(super) rec_layout: recurrent::Layout,
     pub(super) pool: u64,
     pub(super) state_slots: u64,
+    /// The indexer of the attention blocks, where they have one, and the cells a sequence may
+    /// have (its table's).
+    pub(super) indexer: Option<Indexer>,
+    pub(super) cells: u32,
+    /// The bytes of the raw keys a draft window's rows keep, all blocks together.
+    pub(super) kept_raw: u64,
 }
 
 impl Survey {
     /// The survey of the blocks of `w`, with pools of `pages` pages and
-    /// `exact_slots` exact entries for `max_slots` sequences.
+    /// `exact_slots` exact entries for `max_slots` sequences of up to `cells` cells, and the
+    /// `indexer` of the attention blocks that have one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn of<B: Gpu>(
         c: &Shape,
         w: &DeviceWeights<B>,
@@ -129,6 +145,8 @@ impl Survey {
         pages: u32,
         exact_slots: u32,
         max_slots: u32,
+        cells: u32,
+        indexer: Option<Indexer>,
         plan_config: B::PlanConfig,
     ) -> Self {
         let mut v = Self {
@@ -145,6 +163,9 @@ impl Survey {
             rec_layout: recurrent::Layout::new(opts.state, opts.window_rows),
             pool: 0,
             state_slots: 0,
+            indexer,
+            cells,
+            kept_raw: 0,
         };
         let mut exact_at = 0u64;
         for block in &w.blocks {
@@ -162,10 +183,41 @@ impl Survey {
                     let geo = geometry(c, opts.kv, a.n_kv);
                     v.hq = v.hq.max(u64::from(a.n_head) * u64::from(geo.head_dim));
                     v.hkv = v.hkv.max(u64::from(a.n_kv) * u64::from(geo.head_dim));
-                    a_at = Some(AttentionAt { geo, pool: v.pool, exact: exact_at });
+                    let kv = kv::Layer { geo, pool: v.pool, exact: exact_at };
                     v.pool += u64::from(pages) * geo.converted_entry_bytes();
                     exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
-                    let partial = partial_state_bytes(plan_config, &geo, opts, max_slots);
+                    let mut partial = partial_state_bytes(plan_config, &geo, opts, max_slots);
+                    // The indexer's pooled keys after the block's K and V in the pages, its
+                    // carry in the slot, a draft window's raw keys in the kept buffer; a step
+                    // with a row past the dense limit reads device-made lists, whose partial
+                    // states have a bound of their own.
+                    let index = match (&a.indexer, &v.indexer) {
+                        (Some(_), Some(ix)) => {
+                            let at = IndexAt {
+                                key_pool: v.pool,
+                                carry: v.slot.take(ix.carry_bytes()),
+                                kept_raw: v.kept_raw,
+                            };
+                            v.pool += u64::from(pages) * ix.key_slot_bytes();
+                            v.kept_raw +=
+                                u64::from(opts.window_rows) * u64::from(ix.shape.key_dim) * 4;
+                            let alone = opts.window_rows.max(max_slots);
+                            let rows = u64::from(opts.max_rows);
+                            let lists = indexer::list_state_slots(
+                                plan_config.target_blocks(),
+                                geo.kv_heads,
+                                rows,
+                                alone,
+                            );
+                            let state = u64::from(geo.kv_heads * geo.q_per_kv)
+                                * (u64::from(geo.head_dim) + 1)
+                                * 4;
+                            partial = partial.max(lists * state);
+                            Some(at)
+                        }
+                        _ => None,
+                    };
+                    a_at = Some(AttentionAt { kv, index });
                     v.state_slots = v.state_slots.max(partial);
                 }
                 MixerW::Empty => {}
@@ -280,6 +332,13 @@ impl Scratch {
             s.inj_f = take(rows * u64::from(hc) * 4);
             s.zeros = take(rows * u64::from(hc) * 4);
         }
+        if let Some(ix) = &survey.indexer {
+            let (heads, key) = (u64::from(ix.shape.n_head), u64::from(ix.shape.key_dim));
+            s.iq = take(rows * heads * key * 4);
+            s.raw = take(rows * key * 4);
+            s.scores = take(ix.scores_bytes(rows, 1, survey.cells));
+            s.counts = take(rows * 16);
+        }
         s.len = carve.len;
         s
     }
@@ -305,14 +364,15 @@ pub(super) fn group_bytes(placement: &Placement, opts: &Options, max_slots: u32)
 /// for one: an allocation or a blocking copy inside a step can wait for a kernel
 /// that waits for the other device's thread, the libcuda deadlock of
 /// `ares_cuda::gate`.
-pub(super) fn plan_bytes<C: ares_gpu::PlanConfig>(
-    attention_at: &[Option<AttentionAt>],
+pub(super) fn plan_bytes<B: Gpu>(
+    survey: &Survey,
     placement: &Placement,
     opts: &Options,
-    config: C,
+    config: B::PlanConfig,
     slots: u32,
 ) -> u64 {
-    let mut geos: Vec<CacheGeometry> = attention_at.iter().flatten().map(|a| a.geo).collect();
+    let mut geos: Vec<CacheGeometry> =
+        survey.attention_at.iter().flatten().map(|a| a.geo).collect();
     geos.sort_unstable_by_key(|geo| geo.kv_heads);
     geos.dedup_by_key(|geo| geo.kv_heads);
     let groups = match (placement.split, opts.pipeline_rows) {
@@ -322,9 +382,28 @@ pub(super) fn plan_bytes<C: ares_gpu::PlanConfig>(
     let alone = opts.window_rows.max(slots);
     let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
     let plan = |geo: &CacheGeometry| {
-        config
+        let planned = config
             .plan_bytes_bound(geo.kv_heads, geo.q_per_kv, opts.max_rows, alone, slots, mean)
-            .next_multiple_of(PLAN_LINE)
+            .next_multiple_of(PLAN_LINE);
+        // A step with a row past an indexer's dense limit reads device-made lists: the most
+        // pieces on every row, and the hand-over of each row behind the plan.
+        let listed = survey.indexer.as_ref().map_or(0, |ix| {
+            let pieces = (config.target_blocks() / geo.kv_heads.max(1)).clamp(1, MAX_PIECES);
+            let rows: Vec<ListedRow> = (0..opts.max_rows)
+                .map(|row| ListedRow { row, table: 0, pos: 0, converted: pieces, exact: 1 })
+                .collect();
+            let (plan, _) = <B::Plan as ares_gpu::Plan<B>>::listed(
+                opts.max_rows,
+                &rows,
+                geo.kv_heads,
+                geo.q_per_kv,
+                ix.list_cap(),
+            );
+            plan.bytes().next_multiple_of(PLAN_LINE)
+                + (u64::from(opts.max_rows) * ListHandOver::BYTES as u64)
+                    .next_multiple_of(PLAN_LINE)
+        });
+        planned.max(listed)
     };
     (groups * geos.iter().map(plan).sum::<u64>()).max(PLAN_LINE)
 }

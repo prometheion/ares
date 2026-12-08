@@ -155,8 +155,9 @@ pub use prefill::{
 };
 pub use profile::{KernelTime, WorkProfile};
 pub use q4::{
-    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, NgramShape,
-    Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
+    HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM, INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat,
+    ListHandOver, MixerMatrix, NgramShape, Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS,
+    SELECT_MAX_PICKS, SelectionRule,
 };
 pub use report::{DeviceReport, device_reports};
 pub use sampler::{

@@ -161,12 +161,17 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
                 assert!(agree * 100 >= n * 90, "{name} {precision:?}: top-1 {agree}/{n}");
                 texts.push((name.to_owned(), generated));
             }
-            // The layer split again with the prompt in steps of 64 rows that
-            // are handed over in groups of 16: the two cards then work on
-            // different groups of a step at once.
-            if two {
+            // Both splits again with the prompt in steps of 64 rows cut into groups of 16: under
+            // a layer split the two cards then work on different groups of a step at once, under
+            // a tensor split each block takes the groups in turn. A step of more than 16 rows
+            // says how far it has got as the devices' waits go through it, and has said all of it
+            // when it ends (#86); a decode step says nothing.
+            let in_groups = [
+                ("layer in groups", Spread::Layer(vec![0.5, 0.5])),
+                ("tensor in groups", Spread::Tensor(vec![0.625, 0.375])),
+            ];
+            for (name, spread) in in_groups.into_iter().filter(|_| two) {
                 let opts = Options { pipeline_rows: 16, ..options(precision) };
-                let spread = Spread::Layer(vec![0.5, 0.5]);
                 let (gguf, tokenizer) = common::opened(&path);
                 let model =
                     Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
@@ -182,6 +187,10 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
                         wanted: Wanted::Last,
                     };
                     pick = session.step(&[part]).unwrap()[0].token;
+                    let share = session.last_share();
+                    if chunk.len() > 16 {
+                        assert_eq!(share, Some(1.0), "{name}: a step of {} rows", chunk.len());
+                    }
                 }
                 let mut generated = vec![pick];
                 while generated.len() < 40 {
@@ -194,8 +203,9 @@ fn every_placement_of_the_0_8b_agrees_with_the_reference_on<D: TestDevice>() {
                         wanted: Wanted::Last,
                     };
                     generated.push(session.step(&[part]).unwrap()[0].token);
+                    assert_eq!(session.last_share(), None, "{name}: a decode step");
                 }
-                texts.push(("layer in groups".to_owned(), generated));
+                texts.push((name.to_owned(), generated));
             }
             for (name, generated) in &texts[1..] {
                 let same = generated.iter().zip(&texts[0].1).take_while(|(a, b)| a == b).count();

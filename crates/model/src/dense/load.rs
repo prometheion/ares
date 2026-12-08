@@ -45,7 +45,9 @@ use crate::dense::tensors::{MixerTensors, StreamMixerTensors, Tensors};
 use crate::files::Matrix;
 use crate::pipeline::weights::{self, Arena, Item};
 
-pub(crate) use crate::pipeline::weights::{AttentionW, Mat, MixerW, RecurrentW, StreamMixerW};
+pub(crate) use crate::pipeline::weights::{
+    AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FfnW {
@@ -850,6 +852,32 @@ fn block<'g, B: Gpu>(
             )?;
             let out_shape = columns_shape(&a.out, &out_columns)?;
             let out = layout.choose(&[out_shape], usage, Prep::Launch, mixer_half)?;
+            // The indexer's two projections read the norm of the residual stream too; the layer
+            // is whole on its device (an architecture with an indexer has no tensor split).
+            let indexer = match &a.indexer {
+                None => None,
+                Some(_) if heads.len() != ac.n_head_kv => {
+                    return Err(ModelError::Invalid(format!(
+                        "the indexer of layer {layer} cut by heads: a layer with an indexer is \
+                         whole on its device"
+                    )));
+                }
+                Some(ix) => {
+                    let (q_rows, k_rows) = (one(0..ix.q.rows()), one(0..ix.k.rows()));
+                    let read = layout.choose(
+                        &[rows_shape(&ix.q, &q_rows), rows_shape(&ix.k, &k_rows)],
+                        usage,
+                        normed,
+                        mixer_half,
+                    )?;
+                    Some(IndexerW {
+                        q: layout.rows(&ix.q, q_rows, read[0]),
+                        k: layout.rows(&ix.k, k_rows, read[1]),
+                        q_norm: layout.floats(&ix.q_norm),
+                        k_norm: layout.floats(&ix.k_norm),
+                    })
+                }
+            };
             MixerW::Attention(AttentionW {
                 n_head: q_heads.len() as u32,
                 n_kv: heads.len() as u32,
@@ -859,7 +887,7 @@ fn block<'g, B: Gpu>(
                 out: layout.columns(&a.out, out_columns, out[0]),
                 q_norm: layout.floats(&a.q_norm),
                 k_norm: layout.floats(&a.k_norm),
-                indexer: None,
+                indexer,
             })
         }
     };

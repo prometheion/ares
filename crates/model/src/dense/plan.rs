@@ -20,8 +20,9 @@ use ares_gguf::Gguf;
 use ares_runtime::Split;
 
 use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
-use super::placement::{Placement, PlacementError, block_parts, matrix_bytes};
+use super::placement::{Placement, PlacementError, block_parts, matrix_bytes, stream_mixer_bytes};
 use super::runtime::Spread;
+use crate::blocks::indexer::SCORE_ROWS;
 use crate::dense::arch::check_split;
 use crate::dense::{DenseArchitecture, Shape, Tensors};
 
@@ -49,6 +50,22 @@ impl Footprint {
     /// What the device takes with `parallel` sequences and `pages` pages.
     pub fn total(&self, parallel: u32, pages: u32) -> u64 {
         self.fixed(parallel) + self.per_page * u64::from(pages)
+    }
+}
+
+/// The bytes of the indexer's scores a page of context adds on device `index` (Q7): a part
+/// whose attention has an indexer scores up to [`SCORE_ROWS`] rows at a time over every block
+/// of the longest sequence, 4 bytes each, and a sequence may take every page.
+fn scores_per_page(c: &Shape, placement: &Placement, index: usize, options: &Options) -> u64 {
+    let has_indexer = placement.devices[index].blocks.iter().enumerate().any(|(layer, slice)| {
+        slice.as_ref().is_some_and(|s| !s.heads.is_empty()) && c.indexer(layer).is_some()
+    });
+    match (has_indexer, c.attention_indexer()) {
+        (true, Some(ix)) => {
+            let rows = u64::from(options.max_rows.min(SCORE_ROWS));
+            rows * (u64::from(ares_gpu::ENTRY_CELLS) / ix.block as u64) * 4
+        }
+        _ => 0,
     }
 }
 
@@ -226,6 +243,10 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                         part_of(matrix_bytes(&w.embedding), draft.head_rows as usize, c.n_vocab);
                 }
                 weights += part_of(matrix_bytes(w.head()), plan.head.len(), c.n_vocab);
+                // The stream mixer before the head, where the head is.
+                if !plan.head.is_empty() {
+                    weights += w.head_mixer.as_ref().map_or(0, stream_mixer_bytes);
+                }
                 if let (Some(_), Some(mtp)) =
                     (placement.mtp().filter(|draft| draft.device == index), &w.mtp)
                 {
@@ -269,7 +290,8 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                     // buffers.
                     step: rows * per_row + logits + weights / 64 + 64 * MIB + step_extra,
                     per_sequence,
-                    per_page: page_bytes(c, placement, index, options),
+                    per_page: page_bytes(c, placement, index, options)
+                        + scores_per_page(c, placement, index, options),
                     exact: exact_bytes(c, placement, index, options, parallel),
                 }
             })

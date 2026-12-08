@@ -44,8 +44,10 @@ How Ares runs the model is in [pipelines.md](../architecture/pipelines.md), "Qwe
   converter and graph give sigmoid: the file would then not say which, and Ares would have to take
   the configuration's word over llama.cpp's.
 - **The indexer (guess).** The configuration's default is 16 heads of 256; the 35B has 4 heads of
-  128. Ares's indexer kernels (CUDA and Vulkan, `IndexerShape::check`) take at most 4 heads of at
-  most 128 values today, so a 27B with the default indexer needs wider kernels before it runs.
+  128. Ares's indexer kernels (CUDA and Vulkan, `IndexerShape::check`) took at most 4 heads of at
+  most 128 values until 2026-12-08; since #254 they take keys of up to 256 values and up to 8192
+  query values a row (the block scores of a shape past 4 x 128 stage the row's queries in shared
+  memory on CUDA and read them from the buffer on Vulkan), so the default runs.
 - **No n-gram table (likely).** transformers deletes it; Ares keeps the n-gram block possible for a
   dense file and refuses it by name in the dense pipeline until a dense file has one.
 - **The MTP block (likely).** One indexed attention layer with a dense feed-forward part, as the

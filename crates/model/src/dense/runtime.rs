@@ -568,6 +568,14 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         self.part.logits_per_row()
     }
 
+    fn wait_sharing(
+        &mut self,
+        end: &B::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        self.part.wait_sharing(end, share)
+    }
+
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let record = &step.record;
         // The draft windows of the step before settle the cells they accepted

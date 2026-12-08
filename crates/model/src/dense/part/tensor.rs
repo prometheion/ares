@@ -150,7 +150,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if groups.is_empty() && self.pushes(paths(env)?, dims.n_rows) {
             self.enqueue_blocks(env, block)?;
         } else {
-            (0..self.w.blocks.len()).try_for_each(|i| block(self, i))?;
+            // Launch by launch, a mark behind each block (`part/progress.rs`), as
+            // `enqueue_blocks` records when it launches.
+            (0..self.w.blocks.len()).try_for_each(|i| {
+                block(self, i)?;
+                self.progress.mark(env.stream)
+            })?;
         }
         for g in 0..count {
             let group = self.enter(env, groups, g);

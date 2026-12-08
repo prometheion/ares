@@ -549,6 +549,20 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
         Ok(end.synchronize()?)
     }
 
+    /// [`DeviceModel::wait`] for a model that says how far a long step has got while the host
+    /// waits for it: it raises `share` as [`StepContext::share`] says (the step's share done in
+    /// millionths, plus one, with `fetch_max`), which the conductor reads about once a second
+    /// for the progress of the prompts the step reads. The worker calls this; the default
+    /// waits as [`DeviceModel::wait`] and says nothing.
+    fn wait_sharing(
+        &mut self,
+        end: &B::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        let _ = share;
+        self.wait(end)
+    }
+
     /// The tokens picked for the wanted rows of the step that has just ended,
     /// in the order of the record's runs, before the conductor has seen them.
     /// Only the device that holds the output head is told.

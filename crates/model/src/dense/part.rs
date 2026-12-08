@@ -12,6 +12,7 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use ares_core::Ledger;
 use ares_cuda::{PUSH_MAX_ROWS, PUSH_MAX_VALUES, Segment};
@@ -20,8 +21,9 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, OutputGate,
-    Precision, PushSlot, RopeParams, StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, IndexerShape,
+    KeyFormat, ListHandOver, OutputGate, Precision, PushSlot, RopeParams, SelectionRule,
+    StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -36,11 +38,13 @@ use crate::dense::arch::check_split;
 
 mod dflash;
 mod graph;
+mod index;
 #[path = "mtp.rs"]
 mod mtp;
 mod ops;
 mod products;
 mod profile;
+mod progress;
 mod resume;
 mod scratch;
 mod streams;
@@ -49,10 +53,11 @@ mod tensor;
 use products::{Normed, Prepared};
 use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
-use scratch::{Scratch, Survey, group_bytes, plan_bytes, stage_plan};
+use scratch::{PLAN_LINE, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
 use crate::blocks::forms::Reach;
 use crate::blocks::graphs::{self, StepGraphs};
+use crate::blocks::indexer::{self, Indexer};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Recurrent};
@@ -316,9 +321,34 @@ impl<B: Gpu> std::fmt::Debug for StepEnv<'_, B> {
 /// layer of the recurrent block.
 pub(crate) type RecurrentAt = recurrent::Layer;
 
-/// Where an attention block has its pool, and its geometry: a layer of its
-/// K/V group.
-pub(crate) type AttentionAt = kv::Layer;
+/// Where an attention block has its pool, and its geometry (a layer of its K/V group), and
+/// where its indexer keeps what it keeps, where the attention has one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttentionAt {
+    pub kv: kv::Layer,
+    pub index: Option<IndexAt>,
+}
+
+impl std::ops::Deref for AttentionAt {
+    type Target = kv::Layer;
+
+    fn deref(&self) -> &kv::Layer {
+        &self.kv
+    }
+}
+
+/// Where the indexer of an attention block keeps its pooled keys, its carry and a draft
+/// window's raw keys (`blocks/indexer.rs`, `part/index.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexAt {
+    /// The block's key pool in the engine's pages: a slot of pooled keys per page, at the
+    /// page's number.
+    pub key_pool: u64,
+    /// The block's carry in a sequence's slot of the state arena.
+    pub carry: u64,
+    /// The block's raw keys of the rows of a draft window, in the kept buffer.
+    pub kept_raw: u64,
+}
 
 /// A group of consecutive rows of a step that a layer split hands over on
 /// its own, or whose partial results a tensor split sums on their own: a
@@ -430,9 +460,15 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     use_graphs: bool,
     /// A residual of several streams (`part/streams.rs`), for a shape of more than one.
     streams: Option<streams::Streams<B>>,
-    /// The most cells a row may see, where the attention has an indexer whose selection the
-    /// part does not make (`part/streams.rs`).
+    /// The most cells a row sees without the indexer's selection, where the attention has an
+    /// indexer: a step with a row past it reads device-made lists (`part/index.rs`).
     dense_limit: Option<u32>,
+    /// The indexer of the attention blocks and what it keeps beside their pools, where they
+    /// have one (`part/index.rs`).
+    indexer: Option<index::Index<B>>,
+    /// The marks behind the blocks of a step of a prompt, which say how far it has got
+    /// (`part/progress.rs`), on the part that holds the output head.
+    progress: progress::Progress<B>,
     architecture: PhantomData<A>,
 }
 
@@ -656,14 +692,29 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // what it was measured to run at once on Vulkan).
         let attention_kernels = B::AttentionKernels::load(device)?;
         let plan_config = attention_kernels.plan_config();
-        let mut survey = Survey::of(c, &w, opts, pages, exact_slots, max_slots, plan_config);
+        let indexer = c.attention_indexer().map(|ix| Indexer {
+            shape: IndexerShape {
+                n_head: ix.n_head as u32,
+                key_dim: ix.key_dim as u32,
+                block: ix.block as u32,
+                top_k: ix.top_k as u32,
+                rope_dim: c.attention.rope.dim as u32,
+            },
+            // The pages count f32 keys (`dense::shape::Indexer::page_bytes`); the rule of the
+            // specification, as the mixture's default.
+            keys: KeyFormat::F32,
+            rule: SelectionRule::CellBudget,
+        });
+        let cells = table_stride.saturating_mul(ENTRY_CELLS);
+        let mut survey =
+            Survey::of(c, &w, opts, pages, exact_slots, max_slots, cells, indexer, plan_config);
         // The K/V group of the attention blocks, with the exact pool when their
         // formats have a tile mean.
         let kv = kv::Group::new(
             device,
             ledger,
             &format!("{} attention blocks", A::NAME),
-            survey.attention_at.iter().flatten().copied().collect(),
+            survey.attention_at.iter().flatten().map(|at| at.kv).collect(),
             opts.kv,
             exact_slots,
             pages,
@@ -718,7 +769,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
         let group_bytes = group_bytes(placement, opts, max_slots);
         ledger.reserve(format!("{} group records", A::NAME), group_bytes)?;
-        let plan_bytes = plan_bytes(&survey.attention_at, placement, opts, plan_config, max_slots);
+        let plan_bytes = plan_bytes::<B>(&survey, placement, opts, plan_config, max_slots);
         ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
@@ -751,6 +802,30 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
         });
+        // The marks of a step of a prompt, where the part holds the output head: a block's of
+        // each group under a layer split, a block's under a tensor split (whose groups go
+        // through each block together) or on one device.
+        let groups = match (placement.split, opts.pipeline_rows) {
+            (Split::Single, _) | (_, 0) => 1,
+            (_, per) => opts.max_rows.div_ceil(per) as usize,
+        };
+        let progress_marks = if w.head.is_some() { w.blocks.len() * groups } else { 0 };
+        let progress = progress::Progress::new(device, progress_marks)?;
+        // The indexer's tables and kept keys, where a block of this part has an indexer.
+        let indexer = match survey.indexer {
+            Some(ix) if survey.attention_at.iter().flatten().any(|at| at.index.is_some()) => {
+                Some(index::Index::open(
+                    device,
+                    ledger,
+                    A::NAME,
+                    ix,
+                    max_slots,
+                    table_stride,
+                    survey.kept_raw,
+                )?)
+            }
+            _ => None,
+        };
         // A checkpoint is the slot's recurrent state and, where the draft
         // block is, one row of its carry.
         let mut checkpoint = Checkpoint { extents: vec![state.extent()], host: 0 };
@@ -824,6 +899,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             use_graphs: opts.graphs && streams.is_none(),
             streams,
             dense_limit,
+            indexer,
+            progress,
             architecture: PhantomData,
         })
     }
@@ -962,17 +1039,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         let cells = u64::from(self.table_stride) * u64::from(ENTRY_CELLS);
         step::check_segments(env.segments, self.max_slots, cells, self.opts.kv)?;
-        if let Some(limit) = self.dense_limit
-            && let Some(s) = env.segments.iter().find(|s| s.pos0 as u32 + s.n_rows > limit)
-        {
-            return Err(invalid(format!(
-                "a row at cell {} of slot {}: the dense pipeline reads attention with an indexer \
-                 only within its dense limit of {limit} cells (the selection of the cells a \
-                 row past it reads is not built there yet)",
-                s.pos0 as u32 + s.n_rows - 1,
-                s.slot
-            )));
-        }
         let deferred = env.segments.iter().any(|s| !s.direct);
         if deferred && dims.n_rows > self.opts.window_rows {
             return Err(invalid(format!(
@@ -1012,14 +1078,27 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             marks.begin();
         }
         self.generating = env.segments.iter().all(|s| !s.direct || s.n_rows == 1);
+        // A step of a prompt that launches block by block says how far it has got.
+        self.progress.arm(!self.generating && env.dims.n_rows > GRAPH_ROWS);
         self.prepare_kv(env)?;
         self.plan_groups(env)?;
         self.plans.clear();
+        if let Some(index) = &mut self.indexer {
+            index.listed.clear();
+            index.put_keys(env.stream, env.segments, &self.page_tab)?;
+        }
         let mut planned = 0usize;
         let whole =
             [Group { first_row: 0, dims: env.dims, segments: env.segments.to_vec(), record: 0 }];
-        let groups = if self.groups.is_empty() { &whole[..] } else { &self.groups[..] };
+        // (A copy: a group past the dense limit is planned by a method of the part.)
+        let groups = if self.groups.is_empty() { whole.to_vec() } else { self.groups.clone() };
         for (g, group) in groups.iter().enumerate() {
+            // A group with a row past the indexer's dense limit reads device-made lists.
+            let last = group.segments.iter().map(|s| s.pos0 as u32 + s.n_rows).max().unwrap_or(0);
+            if self.indexer.is_some() && self.dense_limit.is_some_and(|limit| last > limit) {
+                self.plan_lists(env.stream, g, group, last, &mut planned)?;
+                continue;
+            }
             // The K/V group plans the rows: a prompt's together, a generated
             // row as the only row of a step.
             let plans = self.kv.plans(
@@ -1065,6 +1144,95 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.mark(env.stream, Phase::Other)
+    }
+
+    /// The plan of group `g` of the step, whose longest sequence reaches `last` cells, past the
+    /// indexer's dense limit: its rows read device-made lists (`ares_gpu::Plan::listed`), which
+    /// each attention block's selection writes into the plan and hands over (`part/index.rs`).
+    /// The plan and the hand-overs go into the room for plans; the rows' tables are the step's
+    /// copy, with the shadow rows of its draft windows.
+    fn plan_lists(
+        &mut self,
+        stream: &B::Stream,
+        g: usize,
+        group: &Group,
+        last: u32,
+        planned: &mut usize,
+    ) -> Result<(), ModelError> {
+        let index = self.indexer.as_ref().ok_or_else(|| invalid("no indexer"))?;
+        let geo = self.attention_at.iter().flatten().map(|at| at.geo).next();
+        let geo = geo.ok_or_else(|| invalid("an indexer without attention blocks"))?;
+        if self.attention_at.iter().flatten().any(|at| at.geo.kv_heads != geo.kv_heads) {
+            return Err(invalid("device-made lists for blocks of several numbers of KV heads"));
+        }
+        let stride = self.table_stride;
+        let entries = self.kv.entries(&self.page_tab);
+        let shadows = self.kv.shadows(&group.segments, &self.page_tab, stride);
+        let n_rows = group.dims.n_rows;
+        let rows = indexer::listed_rows(
+            &group.segments,
+            n_rows,
+            entries,
+            stride,
+            &shadows,
+            index.shadow_base(),
+            self.plan_config.target_blocks(),
+            geo.kv_heads,
+        );
+        let cap = index.indexer.list_cap();
+        let (plan, hands) =
+            <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+        let state = plan.state_bytes(&geo);
+        if state > self.s.attn_state_bytes {
+            return Err(invalid(format!(
+                "a plan of device-made lists needs {state} bytes of partial states, {} are \
+                 reserved (a step of {n_rows} rows)",
+                self.s.attn_state_bytes
+            )));
+        }
+        let room_bytes = self.plan_host.len();
+        let room = |what: &str| {
+            invalid(format!(
+                "{what} of a step of {n_rows} rows does not fit the {room_bytes} bytes kept for \
+                 the plans of a step"
+            ))
+        };
+        let at = stage_plan::<B>(&mut self.plan_host, planned, &plan)
+            .ok_or_else(|| room("a plan of device-made lists"))?;
+        let hands = ListHandOver::to_bytes(&hands);
+        let hands_at = planned.next_multiple_of(PLAN_LINE as usize);
+        self.plan_host
+            .get_mut(hands_at..hands_at + hands.len())
+            .ok_or_else(|| room("the hand-overs of a plan"))?
+            .copy_from_slice(&hands);
+        *planned = hands_at + hands.len();
+        let base = self.plan_device.ptr().offset(at);
+        let (items, ranges) = plan.list_arrays();
+        // SAFETY: the copy at the end of `begin` puts the plan's bytes at `at` of the device's
+        // room before any launch of the step reads them, and the room lives as long as the part.
+        let buffers = unsafe { plan.on_device(base) };
+        self.plans.push((g, geo.kv_heads, buffers));
+        let listed = index::Listed {
+            group: g,
+            items: base.offset(items),
+            ranges: base.offset(ranges),
+            hands: self.plan_device.ptr().offset(hands_at as u64),
+            max_blocks: (last / index.indexer.shape.block).max(1),
+        };
+        let index = self.indexer.as_mut().ok_or_else(|| invalid("no indexer"))?;
+        let entries = self.kv.entries(&self.page_tab);
+        index.put_tables(stream, &group.segments, entries, &self.page_tab, &shadows)?;
+        index.listed.push(listed);
+        Ok(())
+    }
+
+    /// The tables the step's rows read: the indexer's copy where the group being enqueued reads
+    /// device-made lists, else the step's.
+    pub(crate) fn step_tables(&self, env: &StepEnv<'_, B>) -> DevicePtr {
+        match &self.indexer {
+            Some(index) if index.listed.iter().any(|l| l.group == self.group) => index.tables(),
+            _ => env.tables,
+        }
     }
 
     /// Brings the exact K/V entries of the step up to date: tiles that left
@@ -1293,6 +1461,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         for i in 0..self.w.blocks.len() {
             self.enqueue_block(env, i)?;
+            self.progress.mark(env.stream)?;
         }
         // The next group's rows start from the residual alone: the write of this group's last
         // half goes into its rows now.
@@ -1368,7 +1537,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 )?;
             }
         }
-        Ok(())
+        // SAFETY: nothing of the next step was enqueued yet: the kept keys, the plan and the
+        // rotary rows are the last step's.
+        unsafe { self.commit_index(stream, step, dims) }
     }
 
     /// The first stage of [`Part::enqueue`], for tests that drive a block
@@ -1566,7 +1737,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let Some(stream) = cuda.filter(|_| {
             self.use_graphs && !self.graphs.failed && self.marks.is_none() && rows <= GRAPH_ROWS
         }) else {
-            return (0..n_blocks).try_for_each(|i| block(self, i));
+            return (0..n_blocks).try_for_each(|i| {
+                block(self, i)?;
+                self.progress.mark(env.stream)
+            });
         };
         let mut step_graphs = std::mem::take(&mut self.graphs);
         let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
@@ -1576,6 +1750,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         });
         self.graphs = step_graphs;
         result
+    }
+
+    /// Waits for `end`, behind everything of the step, saying how far a step of a prompt has
+    /// got in `share` as it goes (`part/progress.rs`).
+    pub fn wait_sharing(&self, end: &B::Event, share: &AtomicU32) -> Result<(), ModelError> {
+        self.progress.wait(end, share)
+    }
+
+    /// The marks the last step recorded behind its blocks, which its wait goes through.
+    pub fn progress_marks(&self) -> usize {
+        self.progress.used()
     }
 
     /// Whether steps of few rows run their blocks as CUDA graphs (`Part::enqueue_blocks`):

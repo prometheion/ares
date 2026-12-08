@@ -176,20 +176,39 @@ pub(super) fn matrix_bytes(m: &Matrix<'_>) -> u64 {
 /// part.
 pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
     let l = &w.layers[layer];
-    let ffn = matrix_bytes(&l.ffn.gate) + matrix_bytes(&l.ffn.up) + matrix_bytes(&l.ffn.down);
-    let mixer = match &l.mixer {
-        MixerTensors::Recurrent(r) => {
-            matrix_bytes(&r.qkv)
-                + matrix_bytes(&r.gate)
-                + matrix_bytes(&r.beta)
-                + matrix_bytes(&r.alpha)
-                + matrix_bytes(&r.out)
-        }
-        MixerTensors::Attention(a) => {
-            matrix_bytes(&a.q) + matrix_bytes(&a.k) + matrix_bytes(&a.v) + matrix_bytes(&a.out)
-        }
-    };
+    // A residual of several streams reads and writes each half through a stream mixer of its
+    // own, which goes with the half.
+    let (mixer_streams, ffn_streams) = l
+        .streams
+        .as_ref()
+        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let ffn = matrix_bytes(&l.ffn.gate)
+        + matrix_bytes(&l.ffn.up)
+        + matrix_bytes(&l.ffn.down)
+        + ffn_streams;
+    let mixer = mixer_streams
+        + match &l.mixer {
+            MixerTensors::Recurrent(r) => {
+                matrix_bytes(&r.qkv)
+                    + matrix_bytes(&r.gate)
+                    + matrix_bytes(&r.beta)
+                    + matrix_bytes(&r.alpha)
+                    + matrix_bytes(&r.out)
+            }
+            MixerTensors::Attention(a) => {
+                matrix_bytes(&a.q)
+                    + matrix_bytes(&a.k)
+                    + matrix_bytes(&a.v)
+                    + matrix_bytes(&a.out)
+                    + a.indexer.as_ref().map_or(0, |ix| matrix_bytes(&ix.q) + matrix_bytes(&ix.k))
+            }
+        };
     (mixer, ffn)
+}
+
+/// The stored bytes of a stream mixer's matrices.
+pub(super) fn stream_mixer_bytes(m: &crate::dense::tensors::StreamMixerTensors<'_>) -> u64 {
+    matrix_bytes(&m.down) + matrix_bytes(&m.up) + m.inject.as_ref().map_or(0, matrix_bytes)
 }
 
 /// The stored bytes of block `layer`.

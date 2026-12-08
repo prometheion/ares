@@ -6,7 +6,7 @@
 use ares_core::Ledger;
 use ares_cuda::{Segment, StepRecord};
 use ares_gpu::{Cuda, ENTRY_CELLS, Gpu, GpuDevice, StateFormat, StepDims};
-use ares_gpu::{Device as _, DeviceBuffer as _, Kernels as _, Stream as _};
+use ares_gpu::{Device as _, DeviceBuffer as _, Event as _, Kernels as _, Stream as _};
 use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
@@ -29,6 +29,10 @@ pub struct Harness<B: Gpu, A: DenseArchitecture> {
     state: StateFormat,
     /// The record of the last step, for its commit.
     last: Option<StepRecord>,
+    /// The event behind a step, and the share of it done the part's wait said
+    /// (`part/progress.rs`).
+    end: B::Event,
+    share: std::sync::atomic::AtomicU32,
 }
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -111,6 +115,8 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
             d: c.n_embd,
             state: opts.state,
             last: None,
+            end: B::Event::new(device)?,
+            share: std::sync::atomic::AtomicU32::new(0),
             stream,
         };
         // Slot `s` owns the pages `s * table_stride ..`, in order.
@@ -212,13 +218,22 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
             replay: &[],
         };
         let logits = self.part.enqueue(&env)?;
-        self.stream.synchronize()?;
+        // The wait goes through the step's marks, as the runtime's worker does.
+        self.share.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.end.record(&self.stream)?;
+        self.part.wait_sharing(&self.end, &self.share)?;
         drop(staged);
         self.last = Some(record);
         let Some(logits) = logits else { return Ok(Vec::new()) };
         let mut bytes = vec![0u8; out_rows.len() * logits.stride as usize * 4];
         self.part.scratch().read(self.part.logits_offset(), &mut bytes)?;
         Ok(floats(&bytes))
+    }
+
+    /// How far the last step said it had got as the harness waited for it (the share of it
+    /// done in millionths plus one, 0 for nothing said), and the marks it went through.
+    pub fn progress(&self) -> (u32, usize) {
+        (self.share.load(std::sync::atomic::Ordering::Relaxed), self.part.progress_marks())
     }
 
     /// Commits the draft windows of the last step: `accepted[i]` rows of its

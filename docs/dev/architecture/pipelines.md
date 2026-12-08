@@ -76,6 +76,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | Drafting: DFlash | `part/dflash.rs` | `part/dflash.rs` | Twice (tap, inject, pass, no pass) |
 | The prompt cache: checkpoints, page copies, transfers | `part/resume.rs` | `resume.rs`, `part/resume.rs` | Shared block (`blocks/slots.rs`), two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` in `Part::enqueue_blocks` | none | Pipeline in a model. The mixture lacks it |
+| How far a long step has got (#86): the share the conductor reads about once a second (`StepContext::share`) | `part/progress.rs`: the part that holds the output head records an event behind each block of a prompt step that launches block by block (more than 16 rows; under a layer split behind each block of each group, under a tensor split on every part, the most of them counting), and its wait (`DeviceModel::wait_sharing`) goes through them | `runtime/pass.rs`: a pass raises the share as it goes through the micro-batches of its layers; a step on lent VRAM that is not a pass says nothing until it ends (#86's rest) | Twice, over the runtime's one share and `share_of` |
 | The backend | generic over `B: Gpu` | `ares-cuda` directly | The mixture has no Vulkan |
 | Sessions for tests and tools | `session.rs`, `harness.rs` | `session.rs` | Twice in part; a harness per pipeline is right |
 | Configuration and tensors from the file | `config.rs`, `weights.rs` | `config.rs`, `weights.rs` | Architecture |
@@ -436,8 +437,8 @@ parentheses where an agent runs now):
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
   (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
-  indexer's dense limit; a tensor split, an MTP block, DFlash and a row past the limit are
-  refused by name; a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  indexer's dense limit; a tensor split, an MTP block and DFlash are refused by name (a row
+  past the limit was until chunk C); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
   layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
@@ -447,11 +448,25 @@ parentheses where an agent runs now):
   `q4synth`) runs against the reference on CUDA (`tests/qwen4_dense.rs`,
   `ARES_TEST_QWEN4_T2`: on the RTX 4070 within 3.9e-5, every pick the reference's; its made-up
   layers move its logits little, so T1 at the kernels' sizes stays the test that tells errors
-  apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens). *Left*: the indexer's selection past the dense limit (its window and
-  commit of the pooled keys in the dense part, the kept keys of a draft window and their
-  commit, and the step's plan of device-made lists, whose constructor is `ares-gpu`'s now,
-  `Plan::listed`, one body for both backends' plans, which the mixture builds its plans past
-  the limit with; the dense pipeline caps a sequence at the limit until then); the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens).
+  Since chunk C the dense pipeline selects past the dense limit (`dense/part/index.rs`): the
+  dense load lays out the indexer's weights (its two products read the normed input with the
+  attention's), the part keeps the pooled keys in the engine's pages behind each block's K and
+  V (so they go wherever the page goes: the prefix cache copies them as arrays of the page),
+  the carry in the sequence's slot (so in its checkpoints) and a draft window's raw keys in a
+  kept buffer until the window's commit; a group of a step with a row past the limit reads
+  device-made lists (`ares_gpu::Plan::listed` over `blocks::indexer::listed_rows`, the same
+  rows the mixture builds, with the shadow rows of a window across a tile's leaving point),
+  its tables from the indexer's copy, and each attention block's selection writes the lists
+  into the plan and hands them over. The indexer's kernels take any width a configuration
+  gives (#254: 16 heads of 256 is transformers' dense default). T1 past the limit
+  (`the_dense_pipeline_selects_past_its_dense_limit_as_the_reference`, 515 cells, K/V `f16`,
+  `q8`, `q4`, prompts in steps of 13, draft windows across a tile's leaving point) on CUDA and
+  Vulkan: the rows before the first near tie of a selection within 3e-3 to 7e-3 of the
+  reference, every pick its best or within 0.02 of the RMS of it; through the executor on one
+  card and split by layers (whole and in groups) every pick within 0.003. The server's cap at
+  the dense limit is gone. A dense prompt step says how far it has got while the host waits
+  (#86, `dense/part/progress.rs`, the map's row). *Left*: the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
@@ -470,14 +485,15 @@ parentheses where an agent runs now):
   `DenseArchitecture`, planned with `dense::Shape`; what a builder does not run is its `Kind`'s
   and refused by name: a dense Qwen4's MTP block and image tower); the dispatch sends a
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
-  its indexer in the log, a sequence capped at the indexer's dense limit; `ares setup`'s rule
+  its indexer in the log (its whole context since chunk C, Q7); `ares setup`'s rule
   plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
   no single device holds a model whose architecture does not run under a tensor split
   (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
   outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
   by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
-  the cap, the split by layers and the refusals on the host; T1 served
-  by the `ares` binary on CUDA (`server/tests/real_qwen4_dense.rs`).
+  the whole context, the split by layers and the refusals on the host; T1 served
+  by the `ares` binary on CUDA, a prompt past the dense limit too
+  (`server/tests/real_qwen4_dense.rs`).
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`
   capability, the `before_step` and `make_room` hooks in the shared frame (step 9), the dense
   prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense

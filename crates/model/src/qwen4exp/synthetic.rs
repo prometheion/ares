@@ -67,6 +67,11 @@ pub struct Shape {
     pub n_vocab: usize,
     /// The trained context.
     pub n_ctx: usize,
+    /// A byte-level vocabulary, which the server's tokenizer reads: the 256 bytes in GPT-2's
+    /// byte-level alphabet as its first tokens, through Qwen4's pre-tokenizer, and the rest
+    /// control tokens, which no text makes. Otherwise the tokens are made-up names (`t0`,
+    /// `t1`, ...), which the references and the pipelines take and a tokenizer does not.
+    pub byte_vocab: bool,
     /// Query heads of the attention layers.
     pub n_head: usize,
     /// Key and value heads.
@@ -129,6 +134,7 @@ impl Shape {
             mixer_rank: 5,
             n_vocab: 96,
             n_ctx: 4096,
+            byte_vocab: false,
             n_head: 4,
             n_head_kv: 2,
             head_dim: 12,
@@ -213,6 +219,7 @@ impl Shape {
             n_embd: 2048,
             n_stream: 4,
             mixer_rank: 256,
+            byte_vocab: false,
             n_vocab: 248_320,
             n_ctx: 1_048_576,
             n_head: 16,
@@ -326,6 +333,24 @@ pub struct Synthetic {
     /// of the real n-gram table), whose block divides the row widths. `None`
     /// leaves them `f32`.
     pub lazy_type: Option<GgmlType>,
+}
+
+/// A byte-level vocabulary of `n_vocab` tokens ([`Shape::byte_vocab`]): the 256 bytes in
+/// GPT-2's byte-level alphabet (a printable byte is its own character, the others the
+/// characters from U+0100 on, in order), then control tokens (type 3); and the token types.
+fn byte_vocabulary(n_vocab: usize) -> (Vec<String>, Vec<i32>) {
+    let printable = |b: u8| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
+    let mut tokens: Vec<String> = (0..=255u8)
+        .take(n_vocab)
+        .map(|byte| {
+            let moved = (0..byte).filter(|&b| !printable(b)).count() as u32;
+            let at = if printable(byte) { u32::from(byte) } else { 0x100 + moved };
+            char::from_u32(at).expect("a character of the byte-level alphabet").to_string()
+        })
+        .collect();
+    tokens.extend((256..n_vocab).map(|i| format!("<made {i}>")));
+    let types = (0..n_vocab).map(|i| if i < 256 { 1 } else { 3 }).collect();
+    (tokens, types)
 }
 
 impl Synthetic {
@@ -882,10 +907,16 @@ impl Synthetic {
                 .collect();
             file.put(|f| f.u64_array("qwen4exp.ple.head_offsets", &offsets));
         }
-        let tokens: Vec<String> = (0..s.n_vocab).map(|i| format!("t{i}")).collect();
+        let (tokens, types) = match s.byte_vocab {
+            true => byte_vocabulary(s.n_vocab),
+            false => ((0..s.n_vocab).map(|i| format!("t{i}")).collect(), vec![1; s.n_vocab]),
+        };
         file.put(|f| f.str("tokenizer.ggml.model", "gpt2"));
+        if s.byte_vocab {
+            file.put(|f| f.str("tokenizer.ggml.pre", "qwen4"));
+        }
         file.put(|f| f.str_array("tokenizer.ggml.tokens", &tokens));
-        file.put(|f| f.i32_array("tokenizer.ggml.token_type", &vec![1; s.n_vocab]));
+        file.put(|f| f.i32_array("tokenizer.ggml.token_type", &types));
         file.put(|f| f.str_array::<&str>("tokenizer.ggml.merges", &[]));
     }
 

@@ -304,6 +304,13 @@ impl<A: DenseArchitecture> Session<A> {
         self.last
     }
 
+    /// How far the last step said it had got as the devices' waits went through it, from 0
+    /// to 1 (`dense/part/progress.rs`); `None` for a step that said nothing (one of few rows
+    /// or of decode).
+    pub fn last_share(&self) -> Option<f64> {
+        self.exec.step_share()
+    }
+
     /// How each device has run pieces of its steps as CUDA graphs so far, as of the last
     /// step.
     pub fn graph_counts(&self) -> Vec<GraphCounts> {

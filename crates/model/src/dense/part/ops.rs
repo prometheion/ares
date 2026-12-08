@@ -175,7 +175,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// The attention plan of the step for this device's `n_kv` KV heads of a layer.
-    fn attention_plan(&self, n_kv: u32) -> Result<&B::PlanBuffers, ModelError> {
+    pub(crate) fn attention_plan(&self, n_kv: u32) -> Result<&B::PlanBuffers, ModelError> {
         self.plans
             .iter()
             .find(|(group, heads, _)| *group == self.group && *heads == n_kv)
@@ -209,7 +209,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 plan.rows(),
                 k,
                 v,
-                env.tables,
+                self.step_tables(env),
                 env.pages,
                 self.at(self.s.status),
                 env.replay,
@@ -247,7 +247,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 env.stream,
                 state,
                 plan,
-                env.tables,
+                self.step_tables(env),
                 env.pages,
                 q,
                 gate,

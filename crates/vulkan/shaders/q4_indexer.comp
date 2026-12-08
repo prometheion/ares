@@ -18,7 +18,8 @@
 //   mode 2, scores: score[row][j] = sum_e max(0, u[row][e] . P[j]) for the blocks j < (pos + 1) / B
 //     of the rows row0 .. row0 + grid.y - 1 that see more than `dense_limit` cells; an invocation
 //     per block, the dot products in the order of the values (a first version: CUDA spreads a
-//     block over a warp).
+//     block over a warp). Any width the host's check takes: up to 4 heads of 128 the row's
+//     queries are staged in shared memory, wider ones are read from the buffer.
 //
 // The sums of squares are trees in shared memory over the 64 invocations of a workgroup, so no
 // subgroup operation is needed.
@@ -229,7 +230,10 @@ void commit() {
     }
 }
 
-shared float uu[4 * 128];
+// The row's queries: staged here up to 4 heads of 128 (2 KiB, as CUDA's registers hold them);
+// wider queries are read from the buffer, the same values in the same order.
+const uint STAGED_QUERIES = 4 * 128;
+shared float uu[STAGED_QUERIES];
 
 void scores() {
     const uint t = gl_LocalInvocationID.x;
@@ -244,8 +248,13 @@ void scores() {
     if (gl_WorkGroupID.x * THREADS >= nb) {
         return;
     }
-    for (uint i = t; i < g_ih * g_id; i += THREADS) {
-        uu[i] = ldf(pc.iq + 4 * (uint64_t(row) * g_ih * g_id + i));
+    const uint n_query = g_ih * g_id;
+    const uint64_t queries = pc.iq + 4 * uint64_t(row) * n_query;
+    const bool staged = n_query <= STAGED_QUERIES;
+    if (staged) {
+        for (uint i = t; i < n_query; i += THREADS) {
+            uu[i] = ldf(queries + 4 * i);
+        }
     }
     barrier();
     if (j >= nb) {
@@ -258,7 +267,8 @@ void scores() {
         for (uint i = 0; i < g_id; i++) {
             const float p = g_fmt == 1u ? unpackHalf2x16(uint(Half(key + 2 * i).v[0])).x
                                         : ldf(key + 4 * i);
-            dot += uu[e * g_id + i] * p;
+            const float q = staged ? uu[e * g_id + i] : ldf(queries + 4 * (e * g_id + i));
+            dot += q * p;
         }
         score += max(dot, 0.0);
     }
