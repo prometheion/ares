@@ -1,6 +1,7 @@
 //! Times the fused read of a stream mixer (`Q4Kernels::read_down`, `Q4Kernels::read_up`)
-//! for the weight types its matrices come in, at a few activation rows: each launch alone
-//! and the pair, in microseconds and in GB/s of the bytes of its matrices.
+//! for the weight types its matrices come in, at a few activation rows: each launch alone,
+//! the pair, and the read in one launch (`Q4Kernels::read`), in microseconds and in GB/s of
+//! the bytes of its matrices.
 //!
 //! The mixers of a model are read one after another and never twice in a step, so the
 //! matrices are walked from a pool larger than any L2 cache and every launch reads its
@@ -184,6 +185,25 @@ fn bench(
                         1e-6,
                     )?;
                 }
+                if which == 4 {
+                    kernels.read(
+                        &stream,
+                        (r.ptr(), r.ptr()),
+                        None,
+                        (
+                            norm.ptr(),
+                            xn.ptr(),
+                            MixerMatrix { ptr: downs[at].ptr(), ty },
+                            Some(MixerMatrix { ptr: inject.ptr(), ty: inject_ty }),
+                        ),
+                        partials.ptr(),
+                        (MixerMatrix { ptr: ups[at].ptr(), ty }, act.ptr(), Some(inj.ptr())),
+                        None,
+                        rows,
+                        (hc, n, rank),
+                        1e-6,
+                    )?;
+                }
                 if which & 2 != 0 {
                     kernels.read_up(
                         &stream,
@@ -202,12 +222,13 @@ fn bench(
             }
             Ok(())
         };
-        let mut best = [f32::INFINITY; 3];
+        let mut best = [f32::INFINITY; 4];
         for round in 0..=ROUNDS {
             for (k, best) in best.iter_mut().enumerate() {
                 start.record(&stream)?;
                 for i in 0..BURST as usize {
-                    launch(k as u32 + 1, (round * BURST as usize + i) % copies)?;
+                    let which = if k == 3 { 4 } else { k as u32 + 1 };
+                    launch(which, (round * BURST as usize + i) % copies)?;
                 }
                 end.record(&stream)?;
                 end.synchronize()?;
@@ -218,13 +239,15 @@ fn bench(
         }
         let gb = |bytes: u64, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
         println!(
-            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s",
+            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s",
             best[0] * 1e3,
             gb(matrix_bytes, best[0]),
             best[1] * 1e3,
             gb(matrix_bytes, best[1]),
             best[2] * 1e3,
             gb(2 * matrix_bytes, best[2]),
+            best[3] * 1e3,
+            gb(2 * matrix_bytes, best[3]),
         );
     }
     Ok(())

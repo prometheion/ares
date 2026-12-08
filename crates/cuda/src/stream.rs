@@ -8,16 +8,23 @@
 //! is filled for the whole step, with waits on the other device's events
 //! where partial results cross over.
 
+use std::sync::Mutex;
+
 use crate::device::Device;
 use crate::error::Result;
-use crate::memory::DevicePtr;
+use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::sys::*;
+
+/// The bytes of a stream's counters ([`Stream::counters`]).
+pub(crate) const STREAM_COUNTER_BYTES: u64 = 64;
 
 /// A queue of work on one device, destroyed when dropped.
 #[derive(Debug)]
 pub struct Stream {
     device: Device,
     raw: CUstream,
+    /// Device memory for kernels that count their blocks ([`Stream::counters`]).
+    counters: Mutex<Option<DeviceBuffer>>,
 }
 
 // SAFETY: a stream handle may be used from any thread; the driver serialises
@@ -37,7 +44,7 @@ impl Stream {
         driver.check("cuStreamCreateWithPriority", unsafe {
             (driver.api.stream_create)(&mut raw, CU_STREAM_NON_BLOCKING, priority)
         })?;
-        Ok(Self { device: device.clone(), raw })
+        Ok(Self { device: device.clone(), raw, counters: Mutex::new(None) })
     }
 
     pub fn device(&self) -> &Device {
@@ -168,6 +175,21 @@ impl Stream {
                 self.raw,
             )
         })
+    }
+
+    /// Zeroed device memory of the stream ([`STREAM_COUNTER_BYTES`], 16-byte aligned) for a
+    /// kernel whose blocks count each other: the kernels of a stream run one after another,
+    /// so each may use the words as long as it leaves them zero when it ends. Made, and
+    /// cleared in the stream's order, at the first call.
+    pub(crate) fn counters(&self) -> Result<DevicePtr> {
+        let mut counters = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buffer) = counters.as_ref() {
+            return Ok(buffer.ptr());
+        }
+        let buffer = DeviceBuffer::new(&self.device, STREAM_COUNTER_BYTES)?;
+        // SAFETY: the buffer is of this device and lives as long as the stream.
+        unsafe { self.fill(buffer.ptr(), 0, STREAM_COUNTER_BYTES as usize)? };
+        Ok(counters.insert(buffer).ptr())
     }
 
     /// Enqueues filling `len` bytes at `dst` with `value`.

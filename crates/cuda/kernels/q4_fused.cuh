@@ -18,6 +18,9 @@
 // common quantized types (q4_reads.cu) and `_any` for every type by its id at run
 // time; `inject` is read by the reader of `down` when its type is the same, else by
 // its id. Each comes for one row and for up to eight (`ares_q4_read_rows_*`).
+// q4_read_one.cuh runs both in one launch where one reader takes the three matrices:
+// the two halves below take the number of their block (`item`, `group`) for that, and
+// the second the count it waits for.
 //
 // **Bandwidth.** A read is short (a 35B mixer is 4.5 MB in Q8_0), so it is bound by
 // how many bytes are in flight and by the instructions per value, not by the bus
@@ -487,8 +490,8 @@ ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* bl
 // that multiplies its stream into shared memory in stages of `stage_rows` rows `pitch` bytes
 // apart, `ring` stages on their way at once, and multiplies the rows of activations with
 // them, `G` at a time (in its registers): the weights are read once for that many.
-// `blockDim.x` is n / 8 rounded up to whole warps, at least 64; n is a multiple of 32; rows at
-// most ARES_MAX_BATCH. `norm` is not null: the write alone is ares_q4_read_write.
+// Block `item` of the launch does this. `blockDim.x` is n / 8 rounded up to whole warps, at
+// least 64; n is a multiple of 32; rows at most ARES_MAX_BATCH. `norm` is not null: the write alone is ares_q4_read_write.
 //
 //   write (block_out or peer_out not null):
 //     r_dst[row][c] = r_src[row][c] + (block_out[row] + peer_out[row]) * 2 * sigmoid(inj[row][c] / hc)
@@ -516,7 +519,7 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                                                            float* xn, const uint8_t* down, const uint8_t* inject,
                                                            float* downp, uint32_t shape, uint32_t n, uint32_t rank,
                                                            float eps, uint32_t rows, uint32_t plan, uint32_t pitch,
-                                                           uint32_t blocks) {
+                                                           uint32_t blocks, uint32_t item) {
     const uint32_t hc = (shape >> 16) & 0xffu;
     const uint32_t tiles = shape >> 24;
     const uint32_t all_tiles = tiles + (inject != nullptr ? 1u : 0u);
@@ -524,8 +527,8 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
     __shared__ float part[32][G];
     __shared__ float red[32][ARES_Q4_STAGE_ROWS * G];
     __shared__ uint32_t arrived[ARES_MAX_BATCH];
-    const uint32_t c = blockIdx.x / all_tiles;
-    const uint32_t tile = blockIdx.x - c * all_tiles;
+    const uint32_t c = item / all_tiles;
+    const uint32_t tile = item - c * all_tiles;
     const uint32_t chunks = n >> 2;
     const bool write = block_out != nullptr || peer_out != nullptr;
     const uint32_t lane = threadIdx.x & 31;
@@ -723,12 +726,12 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
                                                          int8_t* act, float* inj, int8_t* peer_act,
                                                          uint32_t* peer_flags, uint32_t token, uint32_t up_ty,
                                                          uint32_t hc, uint32_t n, uint32_t rank, uint32_t rows,
-                                                         uint32_t plan, uint32_t block) {
+                                                         uint32_t plan, uint32_t block, uint32_t group,
+                                                         const uint32_t* ready, uint32_t need) {
     const float* injp = downp + static_cast<size_t>(rows) * hc * rank;
     float* lo = reinterpret_cast<float*>(ares_q4_dynamic);
     float* mixed = lo + static_cast<size_t>(rows) * rank;
     uint8_t* stages = reinterpret_cast<uint8_t*>(mixed + static_cast<size_t>(rows) * hc * 32);
-    const uint32_t group = blockIdx.x;
     const float count = static_cast<float>(hc);
     const uint32_t unit_rows = plan & 0xffu;
     const uint32_t ring = (plan >> 8) & 0xfu;
@@ -753,13 +756,30 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
     for (uint32_t u = 0; u < ring; u++) {
         issue(u, u);
     }
+    // In a read of one launch (ares_q4_read_one) the first half's blocks count up `ready`:
+    // the copies of `up` are on their way while they end.
+    __shared__ uint32_t ready_ok;
+    if (ready != nullptr) {
+        if (threadIdx.x == 0) {
+            const volatile uint32_t* r = ready;
+            uint32_t polls = 0;
+            while (*r < need && ++polls != ARES_Q4_MAX_POLLS) {
+            }
+            __threadfence();
+            ready_ok = *r >= need ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+    const bool ok = ready == nullptr || ready_ok != 0;
     for (uint32_t t = 0; t < rows; t++) {
         for (uint32_t j = threadIdx.x; j < rank; j += blockDim.x) {
             float d = 0.0f;
             for (uint32_t c = 0; c < hc; c++) {
-                d += downp[(static_cast<size_t>(t) * hc + c) * rank + j];
+                // The first launch's sums: read past L1, which a launch of both halves may not
+                // have seen them reach (ares_q4_read_one).
+                d += __ldcg(&downp[(static_cast<size_t>(t) * hc + c) * rank + j]);
             }
-            lo[t * rank + j] = ares_silu(d / count);
+            lo[t * rank + j] = ok ? ares_silu(d / count) : __int_as_float(0x7fc00000);
         }
     }
     if (group == 0 && inj != nullptr) {
@@ -768,7 +788,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
                 const uint32_t k = threadIdx.x;
                 float s = 0.0f;
                 for (uint32_t c = 0; c < hc; c++) {
-                    s += injp[(static_cast<size_t>(t) * hc + c) * hc + k];
+                    s += __ldcg(&injp[(static_cast<size_t>(t) * hc + c) * hc + k]);
                 }
                 inj[static_cast<size_t>(t) * hc + k] = s;
             }
@@ -817,7 +837,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
                 if (ii < unit_rows && p == 0) {
                     const uint32_t i = i0 + ii;
                     mixed[(t * hc + c) * 32 + i] =
-                        xn[(static_cast<size_t>(t) * hc + c) * n + group * 32 + i] * ares_sigmoid(g);
+                        __ldcg(&xn[(static_cast<size_t>(t) * hc + c) * n + group * 32 + i]) * ares_sigmoid(g);
                 }
             }
         }
@@ -888,14 +908,14 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
                                            uint32_t rank, float eps, uint32_t rows, uint32_t plan,               \
                                            uint32_t pitch, uint32_t blocks) {                                    \
         ares_q4_read_down_t<W, G>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down,     \
-                                  inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks);                \
+                                  inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks, blockIdx.x);    \
     }
 #define ARES_Q4_READ_UP(NAME, W, G)                                                                              \
     ARES_KERNEL NAME(const float* xn, const float* downp, const uint8_t* up, int8_t* act, float* inj,            \
                      int8_t* peer_act, uint32_t* peer_flags, uint32_t token, uint32_t up_ty, uint32_t hc,        \
                      uint32_t n, uint32_t rank, uint32_t rows, uint32_t plan, uint32_t block) {                  \
         ares_q4_read_up_t<W, G>(xn, downp, up, act, inj, peer_act, peer_flags, token, up_ty, hc, n, rank, rows,  \
-                                plan, block);                                                                    \
+                                plan, block, blockIdx.x, nullptr, 0);                                            \
     }
 #define ARES_Q4_READS(SUFFIX, W, BOUNDS)                                 \
     ARES_Q4_READ_DOWN(ares_q4_read_down##SUFFIX, W, 1, BOUNDS)           \
