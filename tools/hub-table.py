@@ -75,9 +75,9 @@ MODELS = [
         # The block of the quants before that revision: a load that drafts with it says it is the
         # older one. Its norm is read from the family's quant at each revision named.
         "older_mtp": ("blk.40.nextn.enorm.weight", ["85a51187d937d87d799be9a10fa30732ee31432c"]),
-        # Measured slower with the block than without on one 12 GiB card (its experts take
-        # slots): docs/dev/experiments/qwen4-35b.md.
-        "mtp_by_default": False,
+        # The new block pays on one and two 12 GiB cards at the first load's measurement, which
+        # leaves it out where it does not: docs/dev/experiments/qwen4-35b.md (2026-12-08).
+        "mtp_by_default": True,
         # No DFlash drafter of the model's makers or of incoai's on Hugging Face yet.
         "dflash": None,
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],

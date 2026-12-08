@@ -49,10 +49,9 @@ fn every_entry_is_a_pinned_file() {
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
-    // Qwen4 35B-A3B's block is not surely faster than none on any setup measured yet.
-    let by_default = |name| table::named(name).unwrap().mtp_by_default;
-    assert!(by_default("qwen3.8-27b") && by_default("qwen3.8-flash-next"));
-    assert!(!by_default("qwen4-35b-a3b"));
+    // Every model by name drafts with its block by default; a mixture's first load measures
+    // whether it pays (Qwen4 35B-A3B's new block of 2026-12-07 did on the cards measured).
+    assert!(table::models().iter().all(|model| model.mtp_by_default));
 }
 
 /// Qwen4 35B-A3B's own MTP block is unsloth's of 2026-12-07, newer than its quants' revision, and

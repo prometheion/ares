@@ -1110,7 +1110,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
             },
         },
-        mtp_by_default: false,
+        mtp_by_default: true,
         dflash: None,
         family: &[
             Norm {

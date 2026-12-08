@@ -151,12 +151,11 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp` where the table says so (`Named::mtp_by_default`), else none: Qwen4 35B-A3B's block was
-measured slower than none on one 12 GiB card, and with its experts in the tiers faster on two cards
-in decode only, so it drafts only with `--drafters mtp`. `ares setup` writes `drafters = none` where
-the field is false and no `drafters` key where it is true, so that the preset loads as the model by
-name does (Flash-Next's first load with a setup weighs its block, which a named `drafters = mtp`
-would skip).
+`mtp` where the table says so (`Named::mtp_by_default`), else none; it says so for every model now
+(Qwen4 35B-A3B since unsloth's new block of 2026-12-07, which paid on one and two 12 GiB cards).
+`ares setup` writes `drafters = none` where the field is false and no `drafters` key where it is
+true, so that the preset loads as the model by name does (a mixture's first load with a setup weighs
+its block, which a named `drafters = mtp` would skip).
 
 **An older block.** `Named::mtp` may be at a newer revision than the quants (`Named::source`): the
 35B's table keeps its quants at 85a51187, whose files carry the older block, so that a file fetched
