@@ -924,11 +924,13 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
     let mut options = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
     let gguf = Gguf::open(&options.model).unwrap();
     // A norm of the block, under the names unsloth's files or the model's makers give it.
-    let of_block = |name: &str| name.ends_with("nextn.enorm.weight") || name.contains("pre_fc_norm");
+    let of_block =
+        |name: &str| name.ends_with("nextn.enorm.weight") || name.contains("pre_fc_norm");
     let norm = gguf.tensors().iter().find(|t| of_block(&t.name)).unwrap();
     let data = if older { gguf.data(norm) } else { b"the norm of another block".as_slice() };
     let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
-    let older_mtp = vec![ares_hub::table::Norm { tensor: norm.name.clone().leak(), sha256: sha.leak() }];
+    let older_mtp =
+        vec![ares_hub::table::Norm { tensor: norm.name.clone().leak(), sha256: sha.leak() }];
     let file = File { path: "MTP/mtp-new.gguf", bytes: 1 << 21, sha256: "0" };
     options.named = Some(Box::leak(Box::new(Named {
         name: "tiny",
@@ -969,13 +971,16 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     // Named as a file, it is said too; the table's own block is newer.
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
-    let official = Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
+    let official =
+        Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
     assert_eq!(older_block(&options, &gguf, &official), None);
     // The model drafts with the block in its file, as without the line.
     let plan = plan_of(&options, Mode::Decide);
     let in_file = plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel);
     assert!(in_file || plan.settled == [Drafter::Mtp], "{plan:?}");
-    assert!(!plan.settled.iter().any(|d| matches!(d, Drafter::File(p) if p.ends_with("mtp-new.gguf"))));
+    assert!(
+        !plan.settled.iter().any(|d| matches!(d, Drafter::File(p) if p.ends_with("mtp-new.gguf")))
+    );
 
     let (_root, other) = by_path_with_a_block("drafters-newer", false);
     let gguf = Gguf::open(&other.model).unwrap();

@@ -80,7 +80,8 @@ fn the_35b_drafts_with_unsloths_new_block() {
 fn an_older_block_is_told_by_its_norm() {
     use ares_hub::table::{Licence, Norm, Single, Source};
     use sha2::{Digest, Sha256};
-    let older: String = Sha256::digest(b"the old norm").iter().map(|b| format!("{b:02x}")).collect();
+    let older: String =
+        Sha256::digest(b"the old norm").iter().map(|b| format!("{b:02x}")).collect();
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
     let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "" } };
     let mut model = Named {
