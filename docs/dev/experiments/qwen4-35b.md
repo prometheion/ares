@@ -1161,5 +1161,6 @@ loads 1.17 to 1.47; wall time of each request in ms, first and second run):
 
 The short answers are as fast with the block as without, within the spread of two runs; the old block's 15 to
 45 % on this card does not show. What the server drafts with by default for the 35B is the block of the model
-file, though, and every quant carries the old one (1.13 of three above, against 1.37 to 1.53 for the new file);
-Ares's table pins the file of 2026-12-06 too (sha256 397b01d2...).
+file, though, and the UD-Q4_K_XL here (fetched 2026-12-05) carries the old one (1.13 of three above, against
+1.37 to 1.53 for the new file); whether unsloth's quants of 2026-12-07 carry the new one was not checked. Ares's
+table pins the separate file of 2026-12-06 (sha256 397b01d2...).
