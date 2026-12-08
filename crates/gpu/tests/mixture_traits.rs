@@ -205,6 +205,16 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
     let list_bytes = shape.predict_list_bytes(rows).next_multiple_of(4);
     let lists = s.zeros(2 * list_bytes);
     let picks = s.zeros(16 + 8 * u64::from(wide * shape.top_k));
+    // The split router (logits, then select) into a record of its own; the experts again with
+    // a host share that claims nothing and the count of groups; picks of 5 of the 11 rows into
+    // the larger record (rows 6 to 10).
+    let split_logits = s.zeros(shape.logits_bytes(rows));
+    let split_record = s.zeros(shape.record_bytes(rows));
+    let host = s.zeros(shape.host_share_bytes(rows));
+    let out_shared = s.zeros(u64::from(rows) * 4 * n as u64);
+    let wide_logits = s.zeros(shape.logits_bytes(wide));
+    let picks_into = s.zeros(16 + 8 * u64::from(wide * shape.top_k));
+    let (row0, part) = (6u32, 5u32);
     unsafe {
         experts
             .route(
@@ -271,9 +281,77 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
             .logits_rows(&s.stream, &shape, s.at(routers[0]), s.at(act_wide), s.at(logits), wide)
             .unwrap();
         experts.pick_rows(&s.stream, &shape, s.at(logits), s.at(picks), wide).unwrap();
+        experts
+            .logits(&s.stream, &shape, s.at(routers[0]), s.at(act), s.at(split_logits), rows)
+            .unwrap();
+        experts
+            .select(
+                &s.stream,
+                &shape,
+                s.at(split_logits),
+                s.at(slot_table),
+                s.at(split_record),
+                rows,
+                7,
+            )
+            .unwrap();
+        experts
+            .logits_rows(
+                &s.stream,
+                &shape,
+                s.at(routers[0]),
+                s.at(act_wide),
+                s.at(wide_logits),
+                wide,
+            )
+            .unwrap();
+        let from = s.at(wide_logits).offset(u64::from(row0) * 4 * u64::from(shape.n_experts));
+        experts
+            .pick_rows_into(&s.stream, &shape, from, s.at(picks_into), part, row0, wide)
+            .unwrap();
     }
     let cap = (rows * shape.top_k) as usize;
+    // The distinct experts of the record: the groups of the launch with the host share.
+    let mut ids = s.read_words_at(record, 16, cap);
+    ids.sort_unstable();
+    ids.dedup();
+    unsafe {
+        experts
+            .experts(
+                &s.stream,
+                &shape,
+                s.at(pool),
+                s.at(slot_table),
+                None,
+                s.at(record),
+                s.at(act),
+                s.at(hidden),
+                s.at(out_shared),
+                Some(s.at(host)),
+                rows,
+                Some(ids.len() as u32),
+            )
+            .unwrap();
+    }
+    // Every expert lies in a slot, so the host claims nothing and the sums are the same; the
+    // split router writes the record of the fused one; the picks of rows 6 to 10 go where
+    // `pick_rows` put them.
+    let values = rows as usize * n;
+    close("host share", &s.read_floats(out_shared, values), &s.read_floats(out, values));
+    assert_eq!(s.read_words_at(split_record, 0, 4 + cap), s.read_words_at(record, 0, 4 + cap));
+    close(
+        "split router",
+        &s.read_floats_at(split_record, 16 + 4 * cap, cap),
+        &s.read_floats_at(record, 16 + 4 * cap, cap),
+    );
     let wide_cap = (wide * shape.top_k) as usize;
+    let (k, at) = (shape.top_k as usize, (row0 * shape.top_k) as usize);
+    let into_ids = s.read_words_at(picks_into, 16, wide_cap);
+    assert_eq!(into_ids[at..], s.read_words_at(picks, 16, wide_cap)[at..], "pick_rows_into ids");
+    assert!(into_ids[..at].iter().all(|id| *id == 0), "rows before row0 untouched");
+    let into_weights = s.read_floats_at(picks_into, 16 + 4 * wide_cap, wide_cap);
+    let weights = s.read_floats_at(picks, 16 + 4 * wide_cap, wide_cap);
+    close("pick_rows_into", &into_weights[at..at + part as usize * k], &weights[at..]);
     let present = s.read(present, e);
     assert!(present.iter().enumerate().all(|(i, b)| *b == u8::from(i % 3 != 0)), "present");
     Written {
@@ -364,16 +442,20 @@ fn matrix(rng: &mut Rng, ty: GgmlType, rows: usize, values: usize) -> Vec<u8> {
     }
 }
 
-/// A fused read of a mixer of four streams of 512 values and a rank of 64 for `rows` rows: the
-/// write of the last half block, the norm, `down` and `inject` (`read_down`), then the squash,
-/// `up`, the gated mean as quantized activations and the inject values (`read_up`). Vulkan's
-/// fused read is not its choice (`reads_fused` is false: it is slower than the separate
-/// kernels), but its kernels run through the trait all the same.
-fn fused_step<B: Gpu>(device: &B::Device, rows: u32, types: [GgmlType; 3]) -> Written {
-    let (hc, n, rank) = (4u32, 512u32, 64u32);
+/// A fused read of a mixer of `hc` streams of `n` values and a rank of `rank` for `rows` rows:
+/// the write of the last half block, the norm, `down` and `inject` (`read_down`), then the
+/// squash, `up`, the gated mean as quantized activations and the inject values (`read_up`).
+/// Vulkan's fused read is not its choice (`reads_fused` is false: it is slower than the
+/// separate kernels), but its kernels run through the trait all the same.
+fn fused_step<B: Gpu>(
+    device: &B::Device,
+    rows: u32,
+    types: [GgmlType; 3],
+    (hc, n, rank): (u32, u32, u32),
+) -> Written {
     let mixer = <B::MixerKernels as MixerKernels<B>>::load(device).unwrap();
     let wide = (rows * hc * n) as usize;
-    let mut rng = Rng(41 + u64::from(rows));
+    let mut rng = Rng(41 + u64::from(rows) + u64::from(n));
     let mut s = Step::<B>::new(device);
     let r_src = s.put(&floats(&rng.floats(wide)));
     let r_dst = s.zeros(4 * wide as u64);
@@ -435,6 +517,44 @@ fn fused_step<B: Gpu>(device: &B::Device, rows: u32, types: [GgmlType; 3]) -> Wr
         ],
         words: Vec::new(),
     }
+}
+
+/// The products the stream mixer's separate read takes (`Kernels::matvec_exact`) of a mixer's
+/// three matrices for `rows` rows, in Q8_0, BF16 and F32, and the path of a wide step as chosen
+/// so far (`Kernels::prefill_choice`), which both backends give without measuring.
+fn exact_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
+    let (n_in, n_out) = (2048u32, 320u32);
+    let kernels = B::Kernels::load(device).unwrap();
+    let mut rng = Rng(53 + u64::from(rows));
+    let mut s = Step::<B>::new(device);
+    let x = s.put(&floats(&rng.floats((rows * n_in) as usize)));
+    let act = s.zeros(B::Kernels::quantized_activation_bytes(n_in, rows));
+    unsafe { kernels.quantize_activations(&s.stream, s.at(x), s.at(act), n_in, rows).unwrap() };
+    let mut written = Written::default();
+    for (name, ty) in
+        [("Q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("F32", GgmlType::F32)]
+    {
+        let w = s.put(&matrix(&mut rng, ty, n_out as usize, n_in as usize));
+        let y = s.zeros(u64::from(4 * rows * n_out));
+        unsafe {
+            kernels
+                .matvec_exact(&s.stream, ty, s.at(w), s.at(act), s.at(y), n_in, n_out, rows)
+                .unwrap();
+        }
+        written.floats.push((name, s.read_floats(y, (rows * n_out) as usize)));
+        let choice = kernels.prefill_choice(ty).unwrap();
+        assert_eq!(choice.ty, ty);
+        assert!(!choice.measured, "{name}: nothing was measured");
+    }
+    written
+}
+
+/// `a` and `b` within `1e-5` of the largest of `b` (the same kernels, summed in another order).
+fn close(what: &str, a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(worst <= 1e-5 * scale, "{what}: {worst} of {scale}");
 }
 
 /// The two backends' results agree: values within `1e-4` of the largest of their buffer,
@@ -523,16 +643,28 @@ fn the_experts_and_the_mixer_give_the_same_on_both_backends_through_the_traits()
         agree(&format!("experts of {rows} rows"), cuda, &expert_step::<Vulkan>(&vulkan, rows));
     }
     agree("mixer", &mixer_cuda, &mixer_step::<Vulkan>(&vulkan));
-    let q8 = GgmlType::Q8_0;
-    for types in [[q8, q8, q8], [GgmlType::BF16, GgmlType::F32, q8]] {
-        for rows in [1, 3, 8] {
-            let what = format!("fused read of {rows} rows, {types:?}");
-            agree(
-                &what,
-                &fused_step::<Cuda>(&cuda, rows, types),
-                &fused_step::<Vulkan>(&vulkan, rows, types),
-            );
+    let (q8, bf16) = (GgmlType::Q8_0, GgmlType::BF16);
+    // The small mixer, and the bench's shapes (Flash-Next's 4 x 2560 of rank 320 and the 35B's
+    // 4 x 2048 of rank 256): streams wider than one pass of the shaders, and a BF16 `up` of
+    // rank 320, which the stage holds 16 rows of at a time.
+    for shape in [(4, 512, 64), (4, 2560, 320), (4, 2048, 256)] {
+        for types in [[q8, q8, q8], [bf16, GgmlType::F32, q8], [q8, q8, bf16]] {
+            for rows in [1, 3, 8] {
+                let what = format!("fused read of {rows} rows, {shape:?}, {types:?}");
+                agree(
+                    &what,
+                    &fused_step::<Cuda>(&cuda, rows, types, shape),
+                    &fused_step::<Vulkan>(&vulkan, rows, types, shape),
+                );
+            }
         }
+    }
+    for rows in [1, 3, 8] {
+        agree(
+            &format!("exact products of {rows} rows"),
+            &exact_step::<Cuda>(&cuda, rows),
+            &exact_step::<Vulkan>(&vulkan, rows),
+        );
     }
     vulkan_refusals(&vulkan);
     // Keep the device to the end of the process (see `leave`).
