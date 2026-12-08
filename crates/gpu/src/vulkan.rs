@@ -36,6 +36,8 @@ impl Gpu for Vulkan {
     type Lane = ares_vulkan::Lane;
     type Parcel = ares_vulkan::Parcel;
     type DflashKernels = NoDflash;
+    type IndexerKernels = ares_vulkan::Q4Kernels;
+    type NgramKernels = ares_vulkan::Q4Kernels;
 
     fn cuda_stream(_stream: &ares_vulkan::Stream) -> Option<&ares_cuda::Stream> {
         None
@@ -591,6 +593,42 @@ fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
         n_segs: d.n_segs,
         max_seg_rows: d.max_seg_rows,
         n_out: d.n_out,
+    }
+}
+
+fn vk_indexer(s: crate::IndexerShape) -> ares_vulkan::IndexerShape {
+    ares_vulkan::IndexerShape {
+        n_head: s.n_head,
+        key_dim: s.key_dim,
+        block: s.block,
+        top_k: s.top_k,
+        rope_dim: s.rope_dim,
+    }
+}
+
+fn vk_key_format(f: crate::KeyFormat) -> ares_vulkan::KeyFormat {
+    match f {
+        crate::KeyFormat::F32 => ares_vulkan::KeyFormat::F32,
+        crate::KeyFormat::F16 => ares_vulkan::KeyFormat::F16,
+    }
+}
+
+fn vk_selection(r: crate::SelectionRule) -> ares_vulkan::SelectionRule {
+    match r {
+        crate::SelectionRule::CellBudget => ares_vulkan::SelectionRule::CellBudget,
+        crate::SelectionRule::WholeBlocks => ares_vulkan::SelectionRule::WholeBlocks,
+    }
+}
+
+fn vk_ngram(s: crate::NgramShape) -> ares_vulkan::NgramShape {
+    ares_vulkan::NgramShape {
+        n_stream: s.n_stream,
+        n_embd: s.n_embd,
+        heads: s.heads,
+        row_dim: s.row_dim,
+        ty: s.ty,
+        conv_kernel: s.conv_kernel,
+        dilation: s.dilation,
     }
 }
 
@@ -1749,6 +1787,18 @@ mod tests {
         ] {
             assert_eq!(vk_output_gate(from), to);
         }
+        for (from, to) in [
+            (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
+            (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
+        ] {
+            assert_eq!(vk_key_format(from), to);
+        }
+        for (from, to) in [
+            (crate::SelectionRule::CellBudget, ares_vulkan::SelectionRule::CellBudget),
+            (crate::SelectionRule::WholeBlocks, ares_vulkan::SelectionRule::WholeBlocks),
+        ] {
+            assert_eq!(vk_selection(from), to);
+        }
         for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
         {
             assert_eq!(vk_wire(from), to);
@@ -1883,6 +1933,45 @@ mod tests {
             got.rank,
         ];
         assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// The shapes of the indexer and the n-gram block keep every field: each is set to a value
+    /// of its own.
+    #[test]
+    fn the_qwen4exp_shapes_keep_every_field() {
+        let indexer =
+            crate::IndexerShape { n_head: 3, key_dim: 96, block: 4, top_k: 2048, rope_dim: 64 };
+        assert_eq!(
+            vk_indexer(indexer),
+            ares_vulkan::IndexerShape {
+                n_head: 3,
+                key_dim: 96,
+                block: 4,
+                top_k: 2048,
+                rope_dim: 64
+            }
+        );
+        let ngram = crate::NgramShape {
+            n_stream: 4,
+            n_embd: 2048,
+            heads: 16,
+            row_dim: 128,
+            ty: GgmlType::IQ4_NL,
+            conv_kernel: 4,
+            dilation: 3,
+        };
+        assert_eq!(
+            vk_ngram(ngram),
+            ares_vulkan::NgramShape {
+                n_stream: 4,
+                n_embd: 2048,
+                heads: 16,
+                row_dim: 128,
+                ty: GgmlType::IQ4_NL,
+                conv_kernel: 4,
+                dilation: 3,
+            }
+        );
     }
 
     #[test]
@@ -2023,6 +2112,307 @@ impl crate::Lane<Vulkan> for ares_vulkan::Lane {
 
     fn release(&self, receiver: &Stream, parcel: ares_vulkan::Parcel) -> Result<()> {
         Ok(ares_vulkan::Lane::release(self, receiver, parcel)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Q4Kernels::load(device)?)
+    }
+
+    unsafe fn indexer_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::IndexerShape,
+        format: crate::KeyFormat,
+        eps: f32,
+        attn_rows: DevicePtr,
+        iq: DevicePtr,
+        raw: DevicePtr,
+        q_norm: DevicePtr,
+        k_norm: DevicePtr,
+        rope: DevicePtr,
+        u_out: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::indexer_window`,
+        // which the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::indexer_window(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_indexer(shape),
+                vk_key_format(format),
+                eps,
+                vk(attn_rows),
+                vk(iq),
+                vk(raw),
+                vk(q_norm),
+                vk(k_norm),
+                vk(rope),
+                vk(u_out),
+                vk(carry),
+                carry_stride,
+                vk(key_table),
+                vk(key_pool),
+            )
+        }?)
+    }
+
+    unsafe fn indexer_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::IndexerShape,
+        which: CommitSet,
+        attn_rows: DevicePtr,
+        raw: DevicePtr,
+        rope: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: as in `indexer_window`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::indexer_commit(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_indexer(shape),
+                vk_commit_set(which),
+                vk(attn_rows),
+                vk(raw),
+                vk(rope),
+                vk(carry),
+                carry_stride,
+            )
+        }?)
+    }
+
+    unsafe fn block_scores(
+        &self,
+        stream: &Stream,
+        shape: crate::IndexerShape,
+        format: crate::KeyFormat,
+        attn_rows: DevicePtr,
+        u: DevicePtr,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        scores: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        max_blocks: u32,
+    ) -> Result<()> {
+        // SAFETY: as in `indexer_window`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::block_scores(
+                self,
+                stream,
+                vk_indexer(shape),
+                vk_key_format(format),
+                vk(attn_rows),
+                vk(u),
+                vk(key_table),
+                vk(key_pool),
+                vk(scores),
+                row0,
+                n_rows,
+                max_blocks,
+            )
+        }?)
+    }
+
+    unsafe fn select(
+        &self,
+        stream: &Stream,
+        shape: crate::IndexerShape,
+        rule: crate::SelectionRule,
+        attn_rows: DevicePtr,
+        scores: DevicePtr,
+        tables: Option<DevicePtr>,
+        lists: DevicePtr,
+        counts: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        score_stride: u32,
+        cap: u32,
+    ) -> Result<()> {
+        // SAFETY: as in `indexer_window`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::select(
+                self,
+                stream,
+                vk_indexer(shape),
+                vk_selection(rule),
+                vk(attn_rows),
+                vk(scores),
+                tables.map(vk),
+                vk(lists),
+                vk(counts),
+                row0,
+                n_rows,
+                score_stride,
+                cap,
+            )
+        }?)
+    }
+
+    unsafe fn hand_over(
+        &self,
+        stream: &Stream,
+        hands: DevicePtr,
+        counts: DevicePtr,
+        ranges: DevicePtr,
+        items: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as in `indexer_window`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::hand_over(
+                self,
+                stream,
+                vk(hands),
+                vk(counts),
+                vk(ranges),
+                vk(items),
+                n_rows,
+            )
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Ok(ares_vulkan::Q4Kernels::load(device)?)
+    }
+
+    unsafe fn ngram_decode(
+        &self,
+        stream: &Stream,
+        shape: crate::NgramShape,
+        fetched: DevicePtr,
+        emb: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::ngram_decode`, which
+        // the Vulkan twin shares.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::ngram_decode(
+                self,
+                stream,
+                vk_ngram(shape),
+                vk(fetched),
+                vk(emb),
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn ngram_gate(
+        &self,
+        stream: &Stream,
+        shape: crate::NgramShape,
+        eps: f32,
+        key: DevicePtr,
+        value: DevicePtr,
+        r: DevicePtr,
+        norm_key: DevicePtr,
+        norm_query: DevicePtr,
+        norm_conv: DevicePtr,
+        gated: DevicePtr,
+        nrm: DevicePtr,
+        gate_out: Option<DevicePtr>,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as in `ngram_decode`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::ngram_gate(
+                self,
+                stream,
+                vk_ngram(shape),
+                eps,
+                vk(key),
+                vk(value),
+                vk(r),
+                vk(norm_key),
+                vk(norm_query),
+                vk(norm_conv),
+                vk(gated),
+                vk(nrm),
+                gate_out.map(vk),
+                n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn ngram_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::NgramShape,
+        r: DevicePtr,
+        gated: DevicePtr,
+        nrm: DevicePtr,
+        taps: DevicePtr,
+        taps_type: GgmlType,
+        history: DevicePtr,
+        slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: as in `ngram_decode`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::ngram_window(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_ngram(shape),
+                vk(r),
+                vk(gated),
+                vk(nrm),
+                vk(taps),
+                taps_type,
+                vk(history),
+                slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn ngram_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::NgramShape,
+        which: CommitSet,
+        nrm: DevicePtr,
+        history: DevicePtr,
+        slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: as in `ngram_decode`.
+        Ok(unsafe {
+            ares_vulkan::Q4Kernels::ngram_commit(
+                self,
+                stream,
+                vk(step),
+                vk_dims(dims),
+                vk_ngram(shape),
+                vk_commit_set(which),
+                vk(nrm),
+                vk(history),
+                slot_stride,
+            )
+        }?)
     }
 }
 

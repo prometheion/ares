@@ -189,13 +189,16 @@ impl Config {
 
     /// The dense pipeline's table of this model: its layers' kinds and widths.
     pub fn shape(&self) -> Shape {
-        let kind = |layer| {
-            if self.is_attention(layer) { LayerKind::Attention } else { LayerKind::Recurrent }
+        let kind = |layer| match self.is_attention(layer) {
+            true => LayerKind::Attention { indexer: None },
+            false => LayerKind::Recurrent,
         };
         Shape {
             layers: (0..self.n_layer).map(kind).collect(),
             n_embd: self.n_embd,
-            n_ff: self.n_ff,
+            n_stream: 1,
+            mixer_rank: 0,
+            ff: vec![self.n_ff; self.n_layer],
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
             rms_eps: self.rms_eps,
@@ -263,14 +266,17 @@ mod tests {
         let s = c.shape();
         assert_eq!(s.n_layer(), c.n_layer);
         assert_eq!(
-            (s.n_embd, s.n_ff, s.n_vocab, s.n_ctx, s.rms_eps, s.n_nextn),
-            (c.n_embd, c.n_ff, c.n_vocab, c.n_ctx, c.rms_eps, c.n_nextn)
+            (s.n_embd, s.n_vocab, s.n_ctx, s.rms_eps, s.n_nextn),
+            (c.n_embd, c.n_vocab, c.n_ctx, c.rms_eps, c.n_nextn)
         );
+        assert!((0..c.n_layer).all(|layer| s.n_ff(layer) == c.n_ff));
+        assert_eq!((s.n_stream, s.mixer_rank, s.wide()), (1, 0, c.n_embd));
         assert_eq!((&s.attention, &s.recurrent), (&c.attention, &c.recurrent));
         for layer in 0..c.n_layer {
             assert_eq!(s.is_attention(layer), c.is_attention(layer), "layer {layer}");
         }
-        assert_eq!(s.layers[3], LayerKind::Attention);
+        assert_eq!(s.layers[3], LayerKind::Attention { indexer: None });
+        assert_eq!(s.attention_indexer(), None);
         assert_eq!(s.n_attention_layers(), c.n_attention_layers());
         assert_eq!(s.attention_dims(), c.attention_dims());
     }

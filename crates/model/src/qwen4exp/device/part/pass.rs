@@ -151,9 +151,9 @@ impl PassSizes {
             hc: c.n_stream as u64,
             shape: ExpertShape {
                 n_embd: c.n_embd as u32,
-                n_ff: c.experts.ff as u32,
-                n_experts: c.experts.count as u32,
-                top_k: c.experts.used as u32,
+                n_ff: c.experts().ff as u32,
+                n_experts: c.experts().count as u32,
+                top_k: c.experts().used as u32,
                 gate_ty: ares_core::GgmlType::IQ2_S,
                 down_ty: ares_core::GgmlType::Q2_0,
             },

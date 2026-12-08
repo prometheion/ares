@@ -5,7 +5,8 @@
 //! 32).
 //!
 //! - Every kernel against its `reference::pieces` function with the model's
-//!   weights.
+//!   weights. The indexer's and the n-gram block's run through `ares_gpu`'s
+//!   traits (`IndexerKernels`, `NgramKernels`), as the pipelines call them.
 //! - A chain: steps of a sequence run layer by layer on the device and through
 //!   [`Reference::block_observed`] from the same input, the intermediate
 //!   tensors of the `Observer` compared one by one. The device runs the
@@ -33,6 +34,7 @@ use ares_cuda::{
     SelectionRule as DeviceRule, StepDims, StepRecord, Stream,
 };
 use ares_gguf::Gguf;
+use ares_gpu::{Cuda, IndexerKernels, NgramKernels};
 use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{NgramShape as SyntheticNgram, Shape, Synthetic, Types};
 use ares_model::qwen4exp::weights::{AttentionWeights, Matrix, Mixer, NgramWeights, StreamMixer};
@@ -103,6 +105,14 @@ impl Gpu {
             kernels: Kernels::load(device).unwrap(),
             attention: AttentionKernels::load(device).unwrap(),
         }
+    }
+    /// The indexer's kernels as the pipelines call them: through `ares_gpu`'s trait.
+    fn indexer(&self) -> &impl IndexerKernels<Cuda> {
+        &self.q4
+    }
+    /// The n-gram block's kernels as the pipelines call them: through `ares_gpu`'s trait.
+    fn ngram(&self) -> &impl NgramKernels<Cuda> {
+        &self.q4
     }
     fn bytes(&self, data: &[u8]) -> DeviceBuffer {
         let buffer = DeviceBuffer::new(&self.device, data.len().max(16) as u64).unwrap();
@@ -424,7 +434,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
         let fetched_b = gpu.bytes(&fetched);
         let emb_b = gpu.empty((rows * n * 4) as u64);
         unsafe {
-            gpu.q4
+            gpu.ngram()
                 .ngram_decode(&gpu.stream, shape, fetched_b.ptr(), emb_b.ptr(), rows as u32)
                 .unwrap();
         }
@@ -480,7 +490,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
         let record = StepRecord::new(&segments, &tokens, None, &[]).unwrap();
         let step_b = gpu.bytes(record.as_bytes());
         unsafe {
-            gpu.q4
+            gpu.ngram()
                 .ngram_gate(
                     &gpu.stream,
                     shape,
@@ -497,7 +507,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
                     rows as u32,
                 )
                 .unwrap();
-            gpu.q4
+            gpu.ngram()
                 .ngram_window(
                     &gpu.stream,
                     step_b.ptr(),
@@ -596,7 +606,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
             gpu.layers
                 .rope_table(&gpu.stream, step_b.ptr(), record.dims(), rope_b.ptr(), rope_params(&c))
                 .unwrap();
-            gpu.q4
+            gpu.indexer()
                 .indexer_window(
                     &gpu.stream,
                     step_b.ptr(),
@@ -617,7 +627,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
                     pool_b.ptr(),
                 )
                 .unwrap();
-            gpu.q4
+            gpu.indexer()
                 .block_scores(
                     &gpu.stream,
                     ix,
@@ -658,7 +668,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
             let lists = gpu.empty((rows as u32 * cap * 12).into());
             let counts = gpu.empty(rows as u64 * 16);
             unsafe {
-                gpu.q4
+                gpu.indexer()
                     .select(
                         &gpu.stream,
                         ix,
@@ -902,7 +912,7 @@ fn run_attention(
                 status.ptr(),
             )
             .unwrap();
-        gpu.q4
+        gpu.indexer()
             .indexer_window(
                 &gpu.stream,
                 sa.step.ptr(),
@@ -924,7 +934,7 @@ fn run_attention(
             )
             .unwrap();
         if direct {
-            gpu.q4
+            gpu.indexer()
                 .indexer_commit(
                     &gpu.stream,
                     sa.step.ptr(),
@@ -939,7 +949,7 @@ fn run_attention(
                 )
                 .unwrap();
         }
-        gpu.q4
+        gpu.indexer()
             .block_scores(
                 &gpu.stream,
                 ix,
@@ -954,7 +964,7 @@ fn run_attention(
                 n_blocks.max(1),
             )
             .unwrap();
-        gpu.q4
+        gpu.indexer()
             .select(
                 &gpu.stream,
                 ix,
@@ -987,7 +997,7 @@ fn run_attention(
         .collect();
     let buffers = unsafe { sa.plan.on_device(sa.plan_b.ptr()) };
     unsafe {
-        gpu.q4
+        gpu.indexer()
             .hand_over(&gpu.stream, sa.hands.ptr(), counts.ptr(), ranges, items, rows as u32)
             .unwrap();
         gpu.attention
@@ -1121,7 +1131,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                     let fetched_b = gpu.bytes(&fetched);
                     let emb = Act::new(&gpu, n, rows);
                     unsafe {
-                        gpu.q4
+                        gpu.ngram()
                             .ngram_decode(
                                 &gpu.stream,
                                 ng_shape,
@@ -1136,7 +1146,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                     let gated = gpu.empty((rows * wide * 4) as u64);
                     let nrm = gpu.empty((rows * wide * 4) as u64);
                     unsafe {
-                        gpu.q4
+                        gpu.ngram()
                             .ngram_gate(
                                 &gpu.stream,
                                 ng_shape,
@@ -1153,7 +1163,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                                 rows as u32,
                             )
                             .unwrap();
-                        gpu.q4
+                        gpu.ngram()
                             .ngram_window(
                                 &gpu.stream,
                                 sa.step.ptr(),
@@ -1168,7 +1178,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                                 ng_shape.history_len(),
                             )
                             .unwrap();
-                        gpu.q4
+                        gpu.ngram()
                             .ngram_commit(
                                 &gpu.stream,
                                 sa.step.ptr(),
@@ -1270,7 +1280,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                 let step_b = gpu.bytes(record.as_bytes());
                 let plan_rows = sa.plan_b.ptr().offset(sa.plan.layout().rows);
                 unsafe {
-                    gpu.q4
+                    gpu.ngram()
                         .ngram_commit(
                             &gpu.stream,
                             step_b.ptr(),
@@ -1284,7 +1294,7 @@ fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
                         .unwrap();
                     for (al, keep) in attention.iter().zip(&kept) {
                         if let (Some(al), Some(keep)) = (al, keep) {
-                            gpu.q4
+                            gpu.indexer()
                                 .indexer_commit(
                                     &gpu.stream,
                                     step_b.ptr(),

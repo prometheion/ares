@@ -164,7 +164,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         let (c, w) = (&self.shape, &self.tensors);
         let r = &c.recurrent;
         let a = &c.attention;
-        let (d, f) = (c.n_embd as u64, c.n_ff as u64);
+        let (d, f) = (c.n_embd as u64, c.widest_ff() as u64);
         let (kd, vd, cd) = (r.key_dim() as u64, r.value_dim() as u64, r.conv_dim() as u64);
         let (hq, hkv) = ((a.n_head * a.head_dim) as u64, (a.n_head_kv * a.head_dim) as u64);
         let rows = u64::from(options.max_rows);
@@ -179,7 +179,10 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                 + vd.max(hq)
                 + 2 * hkv)
             + 4 * a.rope.dim as u64
-            + 3 * widest;
+            + 3 * widest
+            // A residual of several streams and its mixer; the indexer of an attention layer.
+            + c.streams_row_bytes()
+            + c.attention_indexer().map_or(0, |ix| ix.row_bytes());
         let values_per_key = (r.n_v_heads / r.n_k_heads.max(1)) as u64;
 
         placement
@@ -193,9 +196,13 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                     let Some(slice) = slice else { continue };
                     let (mixer, ffn) = block_parts(w, layer);
                     let heads = slice.heads.len();
-                    weights += part_of(ffn, slice.ffn.len(), c.n_ff);
+                    weights += part_of(ffn, slice.ffn.len(), c.n_ff(layer));
                     if c.is_attention(layer) {
                         weights += part_of(mixer, heads, a.n_head_kv);
+                        // The indexer's carry of an unfinished block.
+                        if let Some(ix) = c.indexer(layer).filter(|_| heads > 0) {
+                            per_sequence += ix.carry_bytes(a.rope.dim);
+                        }
                     } else {
                         weights += part_of(mixer, heads, r.n_k_heads);
                         // The convolution's window and the delta-rule
@@ -640,6 +647,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Qwen3.8-27B's configuration as `qwen35` reads it.
+    fn config_27b() -> crate::qwen35::Config {
+        use crate::qwen35::config::{Attention, Recurrent, Rope};
+        crate::qwen35::Config {
+            n_layer: 64,
+            n_embd: 5120,
+            n_ff: 17408,
+            n_vocab: 248_320,
+            n_ctx: 262_144,
+            rms_eps: 1e-6,
+            full_attention_interval: 4,
+            n_nextn: 1,
+            attention: Attention {
+                n_head: 24,
+                n_head_kv: 4,
+                head_dim: 256,
+                rope: Rope { dim: 64, sections: [11, 11, 10, 0], freq_base: 1e7 },
+            },
+            recurrent: Recurrent {
+                conv_kernel: 4,
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_k_dim: 128,
+                head_v_dim: 128,
+            },
+        }
+    }
+
+    /// What Qwen3.8-27B's pages, exact entries, recurrent slots, checkpoints and attention
+    /// states take on each device, on one device and under a tensor split, with and without
+    /// the MTP block, in two formats of K and V and of the state: per device the page, the
+    /// exact entries of two sequences, the slot, the checkpoint and the partial states of two
+    /// sequences. The numbers were taken before the shape grew the streams, the indexer and a
+    /// feed-forward width per layer (Q4 of `docs/dev/architecture/pipelines.md`), and stay.
+    #[test]
+    fn the_27b_takes_the_bytes_it_took_before_the_shape_grew() {
+        use crate::dense::{checkpoint_bytes, state_slot_bytes};
+        use ares_cuda::{CacheFormat, StateFormat};
+        let c = config_27b().shape();
+        let plain = [Placement::single(&c), Placement::tensor(&c, &[0.625, 0.375]).unwrap()];
+        let mut got = Vec::new();
+        for placement in plain {
+            let mtp = placement.clone().with_mtp(&c, None).unwrap();
+            for placement in [placement, mtp] {
+                for (kv, state) in
+                    [(CacheFormat::Q8, StateFormat::F32), (CacheFormat::Q5, StateFormat::F16)]
+                {
+                    let opts =
+                        Options { kv: (kv, kv), state, window_rows: 16, ..Options::default() };
+                    for device in 0..placement.n_devices() {
+                        got.push(vec![
+                            page_bytes(&c, &placement, device, &opts),
+                            exact_bytes(&c, &placement, device, &opts, 2),
+                            state_slot_bytes(&c, &placement, device, state),
+                            checkpoint_bytes(&c, &placement, device, state),
+                            attention_state_bytes(&c, &placement, device, &opts, 2, 46),
+                        ]);
+                    }
+                }
+            }
+        }
+        let before: Vec<Vec<u64>> = vec![
+            vec![4456448, 0, 156893184, 156893184, 82207104],
+            vec![2949120, 117440512, 81395712, 81395712, 120892800],
+            vec![4608000, 8388608, 156893184, 156913664, 82207104],
+            vec![3100672, 125829120, 81395712, 81416192, 120892800],
+            vec![2785280, 0, 98058240, 98058240, 75699864],
+            vec![1671168, 0, 58834944, 58834944, 68008368],
+            vec![1843200, 73400320, 50872320, 50872320, 104714136],
+            vec![1105920, 44040192, 30523392, 30523392, 87351216],
+            vec![2936832, 8388608, 98058240, 98078720, 75699864],
+            vec![1671168, 0, 58834944, 58834944, 68008368],
+            vec![1994752, 81788928, 50872320, 50892800, 104714136],
+            vec![1105920, 44040192, 30523392, 30523392, 87351216],
+        ];
+        assert_eq!(got, before);
+    }
+
+    /// Shape H of `docs/dev/studies/qwen4-dense.md` (the guess of Qwen4-27B's: Qwen3.8-27B's
+    /// trunk with four streams of rank 320 and an indexer of 16 heads of 256 on its attention
+    /// layers) by hand, with the MTP block.
+    fn shape_h() -> Shape {
+        use crate::dense::shape::{Indexer, LayerKind};
+        let mut c = config_27b().shape();
+        let indexer = Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
+        for kind in &mut c.layers {
+            if let LayerKind::Attention { indexer: ix } = kind {
+                *ix = Some(indexer);
+            }
+        }
+        (c.n_stream, c.mixer_rank) = (4, 320);
+        c
+    }
+
+    /// The design's sums of section 7 for shape H (`/var/tmp/ares-qwen4dense/design.md`, now
+    /// `docs/dev/studies/qwen4-dense.md`): K and V in `q8` take about 36 KiB a token with the
+    /// MTP layer, the indexer's pooled keys 4.25 KiB (16 attention layers and the MTP layer,
+    /// a key of 256 f32 per block of 4 cells), one sequence's recurrent state about 0.15 GiB;
+    /// and what a step's row takes grows by the three more streams and their mixer.
+    #[test]
+    fn shape_h_takes_the_bytes_the_design_sums() {
+        use crate::dense::{checkpoint_bytes, state_slot_bytes};
+        use ares_cuda::{CacheFormat, ENTRY_CELLS, StateFormat};
+        let (h, plain) = (shape_h(), config_27b().shape());
+        let opts = Options { kv: (CacheFormat::Q8, CacheFormat::Q8), ..Options::default() };
+        let single = |c: &Shape| Placement::single(c).with_mtp(c, None).unwrap();
+        let (with_keys, without) =
+            (page_bytes(&h, &single(&h), 0, &opts), page_bytes(&plain, &single(&plain), 0, &opts));
+        let cells = u64::from(ENTRY_CELLS);
+        assert_eq!((with_keys - without) / cells, 17 * 256, "the pooled keys a token");
+        let kv = without as f64 / cells as f64 / 1024.0;
+        assert!((35.0..37.5).contains(&kv), "K and V: {kv:.2} KiB a token");
+        let slot = state_slot_bytes(&h, &single(&h), 0, StateFormat::F32);
+        let carries = 16 * (3 * 256 + 64) * 4;
+        assert_eq!(slot, state_slot_bytes(&plain, &single(&plain), 0, StateFormat::F32) + carries);
+        let gib = slot as f64 / f64::from(1u32 << 30);
+        assert!((0.14..0.16).contains(&gib), "a sequence's state: {gib:.3} GiB");
+        // The MTP block's carry: the residual's four streams and its indexer's.
+        let checkpoint = checkpoint_bytes(&h, &single(&h), 0, StateFormat::F32);
+        assert_eq!(checkpoint - slot, 4 * 5120 * 4 + (3 * 256 + 64) * 4);
+        // A step's row: three more streams of 5120, the normed streams, the gate and the rank
+        // of the mixer's read and its four write weights; the indexer's queries and key.
+        assert_eq!(h.streams_row_bytes(), 4 * (3 * 5120 + 2 * 20480 + 320 + 4));
+        let ix = h.attention_indexer().unwrap();
+        assert_eq!(ix.row_bytes(), (2 * 16 * 256 + 256) * 4 + 16);
+        assert_eq!(plain.streams_row_bytes(), 0);
     }
 
     fn close(a: &[f64], b: &[f64]) -> bool {

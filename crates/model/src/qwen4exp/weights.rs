@@ -22,8 +22,8 @@ use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
 pub use crate::files::Matrix;
-use crate::files::Table;
-use crate::qwen4exp::config::Config;
+use crate::files::{FileError, Table};
+use crate::qwen4exp::config::{Config, FeedForward};
 use crate::qwen4exp::error::{Error, Result};
 
 /// What a tensor of the file that the table does not take is not part of.
@@ -174,6 +174,27 @@ pub struct Moe<'g> {
     pub shared_down: Matrix<'g>,
 }
 
+/// A dense feed-forward part, `down (silu(gate x) * (up x))`: the dense Qwen4's in place of
+/// the experts.
+#[derive(Clone, Debug)]
+pub struct DenseFfn<'g> {
+    /// Gate, `N` to `FF` (`ffn_gate.weight`).
+    pub gate: Matrix<'g>,
+    /// Up projection, `N` to `FF` (`ffn_up.weight`).
+    pub up: Matrix<'g>,
+    /// Down projection, `FF` to `N` (`ffn_down.weight`).
+    pub down: Matrix<'g>,
+}
+
+/// The feed-forward part of a layer ([`FeedForward`]).
+#[derive(Clone, Debug)]
+pub enum FeedForwardWeights<'g> {
+    /// The mixture of experts (boxed: it is much larger than a dense part).
+    Experts(Box<Moe<'g>>),
+    /// A dense one.
+    Dense(DenseFfn<'g>),
+}
+
 /// The weights of a recurrent layer.
 #[derive(Clone, Debug)]
 pub struct RecurrentWeights<'g> {
@@ -264,10 +285,25 @@ pub struct Layer<'g> {
     pub ffn_mixer: StreamMixer<'g>,
     /// The recurrent or attention part.
     pub mixer: Mixer<'g>,
-    /// The mixture of experts.
-    pub moe: Moe<'g>,
+    /// The feed-forward part: the mixture of experts, or a dense one.
+    pub ffn: FeedForwardWeights<'g>,
     /// The n-gram embedding, on the layer that has it.
     pub ngram: Option<NgramWeights<'g>>,
+}
+
+impl<'g> Layer<'g> {
+    /// The mixture of experts.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a layer with a dense feed-forward part. The mixture pipeline, which reads
+    /// this, opens only models with experts ([`Config::mixture_only`]).
+    pub fn moe(&self) -> &Moe<'g> {
+        match &self.ffn {
+            FeedForwardWeights::Experts(moe) => moe,
+            FeedForwardWeights::Dense(_) => panic!("a dense qwen4exp layer has no experts"),
+        }
+    }
 }
 
 /// Every weight of a `qwen4exp` model.
@@ -321,7 +357,7 @@ impl<'g> Weights<'g> {
                 attn_mixer: stream_mixer(t, c, layer, "attn")?,
                 ffn_mixer: stream_mixer(t, c, layer, "ffn")?,
                 mixer,
-                moe: moe(t, c, layer)?,
+                ffn: feed_forward(t, c, layer, c.feed_forward[layer])?,
                 ngram,
             });
         }
@@ -338,9 +374,9 @@ impl<'g> Weights<'g> {
 }
 
 /// The weights of the model's MTP block (section 4 of the specification):
-/// one layer of the attention kind with its own mixture of experts, the two
-/// projections that make its input, and its own final mixer. Its output head
-/// is the model's.
+/// one layer of the attention kind with its own mixture of experts (a dense
+/// feed-forward part in a dense model's block), the two projections that make
+/// its input, and its own final mixer. Its output head is the model's.
 #[derive(Clone, Debug)]
 pub struct MtpWeights<'g> {
     /// Norm weight over the embedding of the paired token, `N` values
@@ -359,8 +395,9 @@ pub struct MtpWeights<'g> {
     /// inject (`hyper_connection_mixer`).
     pub output_mixer: StreamMixer<'g>,
     /// The tensors that hold gate, up and down of the routed experts (gate and
-    /// up are one tensor in a file of Strata's packing).
-    expert_tensors: [String; 3],
+    /// up are one tensor in a file of Strata's packing); `None` in a dense
+    /// model's block.
+    expert_tensors: Option<[String; 3]>,
 }
 
 /// One of the MTP block's two input projections, `N` to `N`: columns of every
@@ -446,7 +483,9 @@ impl MtpForm {
                 let named = layer.filter(|layer| {
                     gguf.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some()
                 });
-                let in_model = gguf.tensor("blk.0.ffn_gate_inp.weight").is_some();
+                // Every layer of the model has its mixers' norms; a file of the block alone
+                // has the block's layer only.
+                let in_model = gguf.tensor("blk.0.hc_attn_norm.weight").is_some();
                 Some(match named {
                     Some(layer) => Self::Named { layer, in_model },
                     None => Self::Packed { in_model: true },
@@ -526,7 +565,7 @@ impl<'g> MtpWeights<'g> {
         let mut table = Table::new(gguf);
         let t = &mut table;
         let c = config;
-        let (n, wide, e, ix) = (c.n_embd, c.wide(), &c.experts, &c.indexer);
+        let (n, wide, ix) = (c.n_embd, c.wide(), &c.indexer);
         let (q_dim, kv_dim) = c.attention_dims();
         let layer = |what: &str| format!("mtp.layers.0.{what}");
         let mixer = |t: &mut Table<'g>, prefix: &str, inject: bool| {
@@ -568,19 +607,45 @@ impl<'g> MtpWeights<'g> {
                 ix.key_dim,
             )?,
         };
-        let [gate, up] = fused_experts(t, &layer("mlp.experts.gate_up_proj"), n, e.ff, e.count)?;
-        let moe = Moe {
-            router: t.matrix(&layer("mlp.gate.weight"), n, e.count)?,
-            gate,
-            up,
-            down: experts(t, &layer("mlp.experts.down_proj"), e.ff, n, e.count)?,
-            shared_gate_inp: t.floats(&layer("mlp.shared_expert_gate.weight"), &[n as u64, 1])?,
-            shared_gate: t.matrix(&layer("mlp.shared_expert.gate_proj.weight"), n, e.shared_ff)?,
-            shared_up: t.matrix(&layer("mlp.shared_expert.up_proj.weight"), n, e.shared_ff)?,
-            shared_down: t.matrix(&layer("mlp.shared_expert.down_proj.weight"), e.shared_ff, n)?,
+        // A dense model's block has transformers' names of the dense Qwen4's feed-forward part.
+        let names =
+            ["gate_proj", "up_proj", "down_proj"].map(|m| layer(&format!("mlp.{m}.weight")));
+        let (ffn, expert_tensors) = match block_feed_forward(gguf, c, &names[0])? {
+            FeedForward::Dense { ff } => {
+                (FeedForwardWeights::Dense(dense_ffn(t, &names, n, ff)?), None)
+            }
+            FeedForward::Experts => {
+                let e = c.experts();
+                let fused = layer("mlp.experts.gate_up_proj");
+                let [gate, up] = fused_experts(t, &fused, n, e.ff, e.count)?;
+                let moe = Moe {
+                    router: t.matrix(&layer("mlp.gate.weight"), n, e.count)?,
+                    gate,
+                    up,
+                    down: experts(t, &layer("mlp.experts.down_proj"), e.ff, n, e.count)?,
+                    shared_gate_inp: t
+                        .floats(&layer("mlp.shared_expert_gate.weight"), &[n as u64, 1])?,
+                    shared_gate: t.matrix(
+                        &layer("mlp.shared_expert.gate_proj.weight"),
+                        n,
+                        e.shared_ff,
+                    )?,
+                    shared_up: t.matrix(
+                        &layer("mlp.shared_expert.up_proj.weight"),
+                        n,
+                        e.shared_ff,
+                    )?,
+                    shared_down: t.matrix(
+                        &layer("mlp.shared_expert.down_proj.weight"),
+                        e.shared_ff,
+                        n,
+                    )?,
+                };
+                let tensors = [fused.clone(), fused, layer("mlp.experts.down_proj")];
+                (FeedForwardWeights::Experts(Box::new(moe)), Some(tensors))
+            }
         };
         let whole = |matrix: Matrix<'g>| Projection { columns: 0..matrix.cols(), matrix };
-        let fused = layer("mlp.experts.gate_up_proj");
         let weights = Self {
             norm_embedding: norm_plus_one(t, "mtp.pre_fc_norm_embedding.weight", n)?,
             norm_hidden: norm_plus_one(t, "mtp.pre_fc_norm_hidden.weight", wide)?,
@@ -590,11 +655,11 @@ impl<'g> MtpWeights<'g> {
                 attn_mixer,
                 ffn_mixer,
                 mixer: Mixer::Attention(attention),
-                moe,
+                ffn,
                 ngram: None,
             },
             output_mixer,
-            expert_tensors: [fused.clone(), fused, layer("mlp.experts.down_proj")],
+            expert_tensors,
         };
         table.finish(OF, |name| !in_model || name.starts_with(MTP_PREFIX))?;
         Ok(weights)
@@ -633,6 +698,7 @@ impl<'g> MtpWeights<'g> {
                 ),
             });
         }
+        let kind = block_feed_forward(gguf, c, &name("ffn_gate.weight"))?;
         let weights = Self {
             norm_embedding: t.vector(&name("nextn.enorm.weight"), n)?,
             norm_hidden: t.vector(&name("nextn.hnorm.weight"), wide)?,
@@ -642,7 +708,7 @@ impl<'g> MtpWeights<'g> {
                 attn_mixer: stream_mixer(t, c, layer, "attn")?,
                 ffn_mixer: stream_mixer(t, c, layer, "ffn")?,
                 mixer: Mixer::Attention(attention(t, c, layer)?),
-                moe: moe(t, c, layer)?,
+                ffn: feed_forward(t, c, layer, kind)?,
                 ngram: None,
             },
             output_mixer: StreamMixer {
@@ -651,7 +717,8 @@ impl<'g> MtpWeights<'g> {
                 up: t.matrix(&name("nextn.hc_head_up.weight"), c.mixer_rank, wide)?,
                 inject: None,
             },
-            expert_tensors: ["gate", "up", "down"].map(|m| name(&format!("ffn_{m}_exps.weight"))),
+            expert_tensors: (kind == FeedForward::Experts)
+                .then(|| ["gate", "up", "down"].map(|m| name(&format!("ffn_{m}_exps.weight")))),
         };
         if in_model {
             let block = MtpForm::Named { layer, in_model };
@@ -684,7 +751,8 @@ pub struct ExpertPlace {
 impl MtpWeights<'_> {
     /// Where gate, up and down of the routed experts are in `gguf`, the file
     /// the table was built from: what a reader of the file needs to fetch an
-    /// expert. `None` when `gguf` is another file.
+    /// expert. `None` when `gguf` is another file, or the block is a dense
+    /// model's.
     pub fn expert_places(&self, gguf: &Gguf) -> Option<[ExpertPlace; 3]> {
         let place = |name: &str, stack: &ExpertStack<'_>| {
             let info = gguf.tensor(name)?;
@@ -696,7 +764,11 @@ impl MtpWeights<'_> {
                 len: stack.expert_bytes(),
             })
         };
-        let (moe, [gate, up, down]) = (&self.layer.moe, &self.expert_tensors);
+        let ([gate, up, down], FeedForwardWeights::Experts(moe)) =
+            (self.expert_tensors.as_ref()?, &self.layer.ffn)
+        else {
+            return None;
+        };
         Some([place(gate, &moe.gate)?, place(up, &moe.up)?, place(down, &moe.down)?])
     }
 }
@@ -779,9 +851,51 @@ fn stream_mixer<'g>(
     })
 }
 
+/// The feed-forward part of `layer` (the MTP block's too) of the kind `kind`.
+fn feed_forward<'g>(
+    t: &mut Table<'g>,
+    c: &Config,
+    layer: usize,
+    kind: FeedForward,
+) -> Result<FeedForwardWeights<'g>> {
+    Ok(match kind {
+        FeedForward::Experts => FeedForwardWeights::Experts(Box::new(moe(t, c, layer)?)),
+        FeedForward::Dense { ff } => {
+            let names = ["gate", "up", "down"].map(|m| format!("blk.{layer}.ffn_{m}.weight"));
+            FeedForwardWeights::Dense(dense_ffn(t, &names, c.n_embd, ff)?)
+        }
+    })
+}
+
+/// A dense feed-forward part of width `ff` over `n` values from its gate, up and down
+/// tensors.
+fn dense_ffn<'g>(
+    t: &mut Table<'g>,
+    names: &[String; 3],
+    n: usize,
+    ff: usize,
+) -> Result<DenseFfn<'g>> {
+    Ok(DenseFfn {
+        gate: t.matrix(&names[0], n, ff)?,
+        up: t.matrix(&names[1], n, ff)?,
+        down: t.matrix(&names[2], ff, n)?,
+    })
+}
+
+/// The MTP block's feed-forward part: what the configuration says, or for a dense model
+/// whose widths the file gives per block without the block's, the width of the block's gate
+/// `gate` (`[N, FF]`).
+fn block_feed_forward(gguf: &Gguf, c: &Config, gate: &str) -> Result<FeedForward> {
+    if let Some(kind) = c.block_feed_forward {
+        return Ok(kind);
+    }
+    let info = gguf.tensor(gate).ok_or_else(|| FileError::MissingTensor { name: gate.into() })?;
+    Ok(FeedForward::Dense { ff: info.dims.get(1) as usize })
+}
+
 fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Moe<'g>> {
     let name = |what: &str| format!("blk.{layer}.{what}");
-    let (n, e) = (c.n_embd, &c.experts);
+    let (n, e) = (c.n_embd, c.experts());
     Ok(Moe {
         router: t.matrix(&name("ffn_gate_inp.weight"), n, e.count)?,
         gate: experts(t, &name("ffn_gate_exps.weight"), n, e.ff, e.count)?,

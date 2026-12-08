@@ -404,7 +404,7 @@ mod tests {
             .str("general.architecture", "qwen4exp")
             .u32("qwen4exp.block_count", 48)
             .u32("qwen4exp.embedding_length", 2560)
-            .tensor_f32("blk.0.ffn_gate_inp.weight", &[4], &[0.0; 4])
+            .tensor_f32("blk.0.hc_attn_norm.weight", &[4], &[0.0; 4])
             .write(dir.join("flash.gguf"))
             .unwrap();
         std::fs::create_dir_all(dir.join("drafters")).unwrap();
@@ -432,7 +432,7 @@ mod tests {
                 .u32("qwen4exp.nextn_predict_layers", 1)
                 .tensor_f32("blk.40.nextn.eh_proj.weight", &[4], &[0.0; 4]);
             let builder = match model {
-                true => builder.tensor_f32("blk.0.ffn_gate_inp.weight", &[4], &[0.0; 4]),
+                true => builder.tensor_f32("blk.0.hc_attn_norm.weight", &[4], &[0.0; 4]),
                 false => builder,
             };
             builder.write(dir.join(file)).unwrap();

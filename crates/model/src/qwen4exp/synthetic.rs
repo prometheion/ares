@@ -14,11 +14,21 @@
 //!
 //! The file carries every tensor of section 2.3 and the metadata of 2.2, with
 //! a placeholder vocabulary so that llama.cpp loads it.
+//!
+//! A model with a dense feed-forward part in place of the experts
+//! ([`Shape::dense_ff`]) is the dense Qwen4 (Qwen4-27B,
+//! `docs/dev/studies/qwen4-dense.md`) as llama.cpp's converter writes it:
+//! `feed_forward_length` and `blk.N.ffn_{gate,up,down}.weight`, no expert key
+//! and no expert tensor. Files of a real model's size are written a piece at a
+//! time ([`Synthetic::write_streamed`]), with the same bytes as the files built
+//! in memory.
 
+use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use ares_core::GgmlType;
-use ares_gguf::GgufBuilder;
+use ares_gguf::{Dims, GgufBuilder, Planned, Writer};
 
 /// The n-gram embedding of a made-up model.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +105,11 @@ pub struct Shape {
     pub expert_ff: usize,
     /// The inner width of the shared expert.
     pub shared_ff: usize,
+    /// The inner width of a dense feed-forward part in every layer and in the MTP block, in
+    /// place of the experts (`feed_forward_length` and `blk.N.ffn_{gate,up,down}.weight`): a
+    /// dense model of the architecture, as Qwen4-27B is. `None` for a mixture of experts; the
+    /// file of a dense model holds nothing of the four expert fields above.
+    pub dense_ff: Option<usize>,
     /// The n-gram embedding, when the model has one.
     pub ngram: Option<NgramShape>,
 }
@@ -133,6 +148,7 @@ impl Shape {
             n_expert_used: 3,
             expert_ff: 10,
             shared_ff: 14,
+            dense_ff: None,
             ngram: Some(NgramShape {
                 layer: 1,
                 ngram_size: 3,
@@ -143,6 +159,81 @@ impl Shape {
                 head_vocab: vec![101, 103, 107, 109],
                 spare_rows: 4,
             }),
+        }
+    }
+
+    /// The dense model of the tests (T1 of `docs/dev/architecture/pipelines.md`, "Qwen4
+    /// dense"): [`Shape::small`] with a dense feed-forward part of 40 in place of the experts,
+    /// with its n-gram layer (set [`Shape::ngram`] to `None` for the model without one, which
+    /// Qwen4-27B most likely is).
+    pub fn small_dense() -> Self {
+        Self {
+            n_expert: 0,
+            n_expert_used: 0,
+            expert_ff: 0,
+            shared_ff: 0,
+            dense_ff: Some(40),
+            ..Self::small()
+        }
+    }
+
+    /// Qwen4-35B-A3B's widths with a dense feed-forward part of 6144 in place of its experts
+    /// (T2): 40 layers of 2048, four streams of rank 256, 16 query and 2 key/value heads of
+    /// 256 (64 values rotated), an indexer of 4 heads of 128 with blocks of 4 and a budget of
+    /// 2048, recurrent layers of 16 key and 32 value heads of 128, the vocabulary of 248 320
+    /// and the context of 1 048 576, no n-gram table. About 4.2 B parameters: write it with
+    /// [`Synthetic::write_streamed`].
+    pub fn dense_35b() -> Self {
+        Self {
+            n_layer: 40,
+            n_embd: 2048,
+            n_stream: 4,
+            mixer_rank: 256,
+            n_vocab: 248_320,
+            n_ctx: 1_048_576,
+            n_head: 16,
+            n_head_kv: 2,
+            head_dim: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10, 0],
+            rope_base: 10_000_000.0,
+            interval: 4,
+            indexer_heads: 4,
+            indexer_dim: 128,
+            block: 4,
+            top_k: 2048,
+            conv_kernel: 4,
+            n_k_heads: 16,
+            n_v_heads: 32,
+            state_size: 128,
+            n_expert: 0,
+            n_expert_used: 0,
+            expert_ff: 0,
+            shared_ff: 0,
+            dense_ff: Some(6144),
+            ngram: None,
+        }
+    }
+
+    /// Shape H of `docs/dev/studies/qwen4-dense.md`, the guess of Qwen4-27B's shape Ares
+    /// plans with (T3): Qwen3.8-27B's trunk (64 layers of 5120, a feed-forward part of 17 408,
+    /// 24 query and 4 key/value heads of 256, recurrent layers of 16 key and 48 value heads of
+    /// 128, every fourth layer attention) with Qwen4's parts (four streams of rank 320, an
+    /// indexer of 16 heads of 256 with blocks of 4 and a budget of 2048), the vocabulary of
+    /// 248 320 and a context of 262 144, no n-gram table. 28.9 B parameters.
+    pub fn dense_h() -> Self {
+        Self {
+            n_layer: 64,
+            n_embd: 5120,
+            mixer_rank: 320,
+            n_ctx: 262_144,
+            n_head: 24,
+            n_head_kv: 4,
+            indexer_heads: 16,
+            indexer_dim: 256,
+            n_v_heads: 48,
+            dense_ff: Some(17_408),
+            ..Self::dense_35b()
         }
     }
 
@@ -186,10 +277,15 @@ pub enum Types {
     /// quantized in the real file).
     Shipped,
     /// The types of [`Types::Shipped`], and the matrices of the recurrent and attention
-    /// layers and of the shared experts quantized as the real file has them (IQ4_NL, a
-    /// type whose block divides the row widths), so that the products with them take the
-    /// weight kernels' integer and tile paths.
+    /// layers, of the shared experts and of the dense feed-forward part quantized as the real
+    /// file has them (IQ4_NL, a type whose block divides the row widths), so that the products
+    /// with them take the weight kernels' integer and tile paths.
     Quantized,
+    /// The types of [`Types::Shipped`], and the matrices of [`Types::Quantized`], the
+    /// embedding and the head in this weight type, for files of a real model's size (shape H
+    /// in Q4_K). A type the writer has an encoder for holds the encoding of the values; every
+    /// other type holds made-up blocks, as [`Synthetic::bytes_with_experts`] describes.
+    Weights(GgmlType),
 }
 
 /// A made-up model.
@@ -227,8 +323,19 @@ impl Synthetic {
     /// Panics when [`Synthetic::lazy_type`] names a type that cannot hold the
     /// rows of this shape.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut file = File::default();
+        let mut file = File::new(self);
         self.metadata(&mut file);
+        self.tensors(&mut file, None, None);
+        file.build()
+    }
+
+    /// The bytes of [`Synthetic::bytes`] with `feed_forward_length` as one value per block
+    /// in place of one for all, as a file may give it (llama.cpp reads either). For a dense
+    /// model only.
+    pub fn bytes_with_widths_per_layer(&self) -> Vec<u8> {
+        assert!(self.shape.dense_ff.is_some(), "a dense model's widths");
+        let mut file = File::new(self);
+        self.metadata_full(&mut file, false, true);
         self.tensors(&mut file, None, None);
         file.build()
     }
@@ -245,7 +352,7 @@ impl Synthetic {
     /// Panics when a type cannot hold the rows of this shape (gate and up have rows of
     /// `n_embd` values, down of `expert_ff`) or holds no weights.
     pub fn bytes_with_experts(&self, gate_ty: GgmlType, down_ty: GgmlType) -> Vec<u8> {
-        let mut file = File::default();
+        let mut file = File::new(self);
         self.metadata(&mut file);
         self.tensors(&mut file, Some((gate_ty, down_ty)), None);
         file.build()
@@ -266,7 +373,7 @@ impl Synthetic {
         experts: Option<(GgmlType, GgmlType)>,
         float_path: GgmlType,
     ) -> Vec<u8> {
-        let mut file = File::default();
+        let mut file = File::new(self);
         self.metadata(&mut file);
         self.tensors(&mut file, experts, Some(float_path));
         file.build()
@@ -283,13 +390,15 @@ impl Synthetic {
     /// norm weights as the `w` of `1 + w`, gate and up of the routed experts in
     /// one tensor and the indexer's two projections in one. The types follow
     /// [`Synthetic::types`]; `experts` gives the routed experts another type
-    /// (gate and up, down), as [`Synthetic::bytes_with_experts`] does.
+    /// (gate and up, down), as [`Synthetic::bytes_with_experts`] does. A dense
+    /// model's block has a dense feed-forward part (`mlp.gate_proj`, `mlp.up_proj`,
+    /// `mlp.down_proj`, the names of transformers' dense Qwen4).
     ///
     /// # Panics
     ///
     /// Panics when a type cannot hold the rows of this shape.
     pub fn draft_bytes(&self, experts: Option<(GgmlType, GgmlType)>) -> Vec<u8> {
-        let mut file = File::default();
+        let mut file = File::new(self);
         file.put(|f| f.str("general.architecture", "qwen4exp-mtp"));
         file.put(|f| f.str("general.name", "ares synthetic qwen4exp MTP block"));
         self.mtp_tensors(&mut file, experts);
@@ -313,7 +422,7 @@ impl Synthetic {
         copies: bool,
     ) -> Vec<u8> {
         let s = &self.shape;
-        let mut file = File::default();
+        let mut file = File::new(self);
         let layer = s.n_layer;
         file.put(|f| f.str("general.architecture", "qwen4exp"));
         file.put(|f| f.str("general.name", "ares synthetic qwen4exp MTP block, the fork's names"));
@@ -324,8 +433,9 @@ impl Synthetic {
         self.named_block(&mut file, experts, false);
         if copies {
             for name in ["token_embd.weight", "output.weight"] {
-                let values = self.normal(&format!("copy {name}"), s.n_embd * s.n_vocab, 1.0, 0.0);
-                file.tensor(name, &[s.n_embd, s.n_vocab], GgmlType::F32, &values);
+                let values = Values::Normal { scale: 1.0, mean: 0.0 };
+                let dims = [s.n_embd, s.n_vocab];
+                file.made_as(name, &format!("copy {name}"), &dims, GgmlType::F32, values);
             }
         }
         file.build()
@@ -342,15 +452,99 @@ impl Synthetic {
     /// (`nextn_predict_layers` 1, the per-layer arrays one entry longer), its mixers merged as
     /// the model's are.
     pub fn bytes_merged(&self, experts: Option<(GgmlType, GgmlType)>, block: bool) -> Vec<u8> {
-        let mut kept = File::keeping();
-        self.tensors(&mut kept, experts, None);
-        let mut file = File::default();
+        let mut file = File::new(self);
         self.metadata_with(&mut file, block);
-        write_merged(&mut file, kept.take_kept());
-        if block {
-            self.named_block(&mut file, experts, true);
-        }
+        self.merged_tensors(&mut file, experts, block);
         file.build()
+    }
+
+    /// The model's tensors as [`Synthetic::bytes_merged`] lays them out, into `file`.
+    fn merged_tensors(&self, file: &mut File, experts: Option<(GgmlType, GgmlType)>, block: bool) {
+        let mut kept = File::keeping(self);
+        self.tensors(&mut kept, experts, None);
+        write_merged(file, kept.take_kept());
+        if block {
+            self.named_block(file, experts, true);
+        }
+    }
+
+    /// Writes the file of [`Synthetic::bytes`] (`layout` [`Layout::Separate`]) or of
+    /// [`Synthetic::bytes_merged`] without other expert types ([`Layout::Merged`]) to `path`, a
+    /// piece at a time: the values of each tensor are made in pieces of rows on every core
+    /// and written as they are made, so a file of a real model's size (shapes
+    /// [`Shape::dense_35b`] and [`Shape::dense_h`]) takes little memory and as long as the
+    /// drive needs. The bytes are those of the file built in memory. The MTP block of
+    /// [`Layout::Merged`] is made in memory, one layer.
+    pub fn write_streamed(&self, path: impl AsRef<Path>, layout: Layout) -> io::Result<()> {
+        let (meta, tensors) = self.planned(layout);
+        let planned: Vec<Planned> = tensors
+            .iter()
+            .map(|(name, dims, ty, _)| {
+                let dims: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
+                let dims = Dims::new(&dims).expect("a tensor has at most four dimensions");
+                Planned { name: name.clone(), dims, ty: *ty }
+            })
+            .collect();
+        let mut writer = Writer::create(path.as_ref(), &meta.builder, &planned)?;
+        for (_, dims, ty, content) in &tensors {
+            self.stream(&mut writer, dims, *ty, content)?;
+        }
+        writer.finish(|_| Ok::<(), io::Error>(()))
+    }
+
+    /// The tensors of the file of `layout`, their names, dimensions and types in the order
+    /// the file has them: what [`Synthetic::write_streamed`] writes, without making a value.
+    pub fn plan(&self, layout: Layout) -> Vec<(String, Vec<usize>, GgmlType)> {
+        let (_, tensors) = self.planned(layout);
+        tensors.into_iter().map(|(name, dims, ty, _)| (name, dims, ty)).collect()
+    }
+
+    /// The metadata of the file of `layout` and its tensors, not made.
+    fn planned(&self, layout: Layout) -> (File<'_>, Vec<Kept>) {
+        let mut meta = File::new(self);
+        let mut kept = File::keeping(self);
+        match layout {
+            Layout::Separate => {
+                self.metadata(&mut meta);
+                self.tensors(&mut kept, None, None);
+            }
+            Layout::Merged { block } => {
+                self.metadata_with(&mut meta, block);
+                self.merged_tensors(&mut kept, None, block);
+            }
+        }
+        (meta, kept.take_kept())
+    }
+
+    /// Makes `content`, a tensor of `dims` and `ty`, in pieces of rows on every core and
+    /// writes them in order.
+    fn stream(
+        &self,
+        writer: &mut Writer,
+        dims: &[usize],
+        ty: GgmlType,
+        content: &Content,
+    ) -> io::Result<()> {
+        /// Values of a piece: a few tens of MiB for each core.
+        const PIECE_VALUES: usize = 1 << 22;
+        let (cols, rows) = (dims[0], dims[1..].iter().product::<usize>());
+        let per_piece = (PIECE_VALUES / cols.max(1)).max(1);
+        let pieces: Vec<Range<usize>> =
+            (0..rows).step_by(per_piece).map(|r| r..(r + per_piece).min(rows)).collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for batch in pieces.chunks(cores) {
+            let made: Vec<Vec<u8>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|rows| scope.spawn(|| self.make(dims, ty, content, rows.clone())))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("a piece is made")).collect()
+            });
+            for piece in made {
+                writer.write(&piece)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes the MTP block of [`Synthetic::draft_bytes`] into `file` under the fork's names,
@@ -358,13 +552,17 @@ impl Synthetic {
     /// [`Synthetic::bytes_merged`] does.
     fn named_block(&self, file: &mut File, experts: Option<(GgmlType, GgmlType)>, merged: bool) {
         let s = &self.shape;
-        let mut packed = File::keeping();
+        let mut packed = File::keeping(self);
         self.mtp_tensors(&mut packed, experts);
         let mut tensors: std::collections::HashMap<String, (Vec<usize>, GgmlType, Vec<u8>)> =
             packed
                 .take_kept()
                 .into_iter()
-                .map(|(name, dims, ty, data)| (name, (dims, ty, data)))
+                .map(|(name, dims, ty, content)| {
+                    let rows = dims[1..].iter().product();
+                    let data = self.make(&dims, ty, &content, 0..rows);
+                    (name, (dims, ty, data))
+                })
                 .collect();
         let mut take = |name: &str| tensors.remove(name).unwrap_or_else(|| panic!("no {name}"));
         let layer = s.n_layer;
@@ -397,7 +595,7 @@ impl Synthetic {
             .flat_map(|(e, h)| e.iter().chain(h).copied())
             .collect();
         file.raw_tensor(&named("nextn.eh_proj.weight"), &[2 * dims[0], dims[1]], ty, eh);
-        let renamed = [
+        let mut renamed = vec![
             ("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight", true),
             ("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight", true),
             ("mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight", true),
@@ -419,12 +617,21 @@ impl Synthetic {
             ("mtp.layers.0.self_attn.k_norm.weight", "attn_k_norm.weight", true),
             ("mtp.layers.0.self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight", true),
             ("mtp.layers.0.self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight", true),
-            ("mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight", false),
-            ("mtp.layers.0.mlp.experts.down_proj", "ffn_down_exps.weight", false),
-            ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", false),
-            ("mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", false),
-            ("mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", false),
         ];
+        renamed.extend_from_slice(match s.dense_ff {
+            Some(_) => &[
+                ("mtp.layers.0.mlp.gate_proj.weight", "ffn_gate.weight", false),
+                ("mtp.layers.0.mlp.up_proj.weight", "ffn_up.weight", false),
+                ("mtp.layers.0.mlp.down_proj.weight", "ffn_down.weight", false),
+            ],
+            None => &[
+                ("mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight", false),
+                ("mtp.layers.0.mlp.experts.down_proj", "ffn_down_exps.weight", false),
+                ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", false),
+                ("mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", false),
+                ("mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", false),
+            ],
+        });
         for (from, to, norm) in renamed {
             let (dims, ty, data) = take(from);
             file.raw_tensor(&named(to), &dims, ty, if norm { plus_one(data) } else { data });
@@ -447,18 +654,22 @@ impl Synthetic {
                 }
             }
         }
-        let (dims, ty, data) = take("mtp.layers.0.mlp.shared_expert_gate.weight");
-        file.raw_tensor(&named("ffn_gate_inp_shexp.weight"), &dims[..1], ty, data);
+        if s.dense_ff.is_none() {
+            let (dims, ty, data) = take("mtp.layers.0.mlp.shared_expert_gate.weight");
+            file.raw_tensor(&named("ffn_gate_inp_shexp.weight"), &dims[..1], ty, data);
+        }
         let (dims, ty, data) = take("mtp.layers.0.self_attn.indexer.index_qk_proj.weight");
         let queries = s.indexer_heads * s.indexer_dim;
         let (q, k) = split(&data, 1, dims[1], queries);
         file.raw_tensor(&named("indexer.q_proj.weight"), &[dims[0], queries], ty, q);
         file.raw_tensor(&named("indexer.k_proj.weight"), &[dims[0], dims[1] - queries], ty, k);
-        let (dims, ty, data) = take("mtp.layers.0.mlp.experts.gate_up_proj");
-        let (gate, up) = split(&data, dims[2], dims[1], dims[1] / 2);
-        let one = [dims[0], dims[1] / 2, dims[2]];
-        file.raw_tensor(&named("ffn_gate_exps.weight"), &one, ty, gate);
-        file.raw_tensor(&named("ffn_up_exps.weight"), &one, ty, up);
+        if s.dense_ff.is_none() {
+            let (dims, ty, data) = take("mtp.layers.0.mlp.experts.gate_up_proj");
+            let (gate, up) = split(&data, dims[2], dims[1], dims[1] / 2);
+            let one = [dims[0], dims[1] / 2, dims[2]];
+            file.raw_tensor(&named("ffn_gate_exps.weight"), &one, ty, gate);
+            file.raw_tensor(&named("ffn_up_exps.weight"), &one, ty, up);
+        }
         assert!(tensors.is_empty(), "every tensor of the block is renamed: {:?}", tensors.keys());
     }
 
@@ -467,11 +678,21 @@ impl Synthetic {
     /// them) and the block's of [`Synthetic::draft_bytes`], under the same
     /// names, for `--drafters mtp`.
     pub fn bytes_with_mtp(&self, experts: (GgmlType, GgmlType)) -> Vec<u8> {
-        let mut file = File::default();
+        let mut file = File::new(self);
         self.metadata(&mut file);
         self.tensors(&mut file, Some(experts), None);
         self.mtp_tensors(&mut file, Some(experts));
         file.build()
+    }
+
+    /// The type of the matrices of the recurrent and attention layers, of the shared experts
+    /// and of the dense feed-forward part; and of the embedding and the head.
+    fn dense_types(&self) -> (GgmlType, GgmlType) {
+        match self.types {
+            Types::F32 | Types::Shipped => (GgmlType::F32, GgmlType::F32),
+            Types::Quantized => (GgmlType::IQ4_NL, GgmlType::F32),
+            Types::Weights(ty) => (ty, ty),
+        }
     }
 
     /// Adds the tensors of the MTP block to `file`.
@@ -479,18 +700,15 @@ impl Synthetic {
         let s = &self.shape;
         let (n, wide, lr) = (s.n_embd, s.wide(), s.mixer_rank);
         let shipped = self.types != Types::F32;
-        let dense = if self.types == Types::Quantized { GgmlType::IQ4_NL } else { GgmlType::F32 };
+        let (dense, _) = self.dense_types();
         let bf16 = if shipped { GgmlType::BF16 } else { GgmlType::F32 };
         let lazy = self.lazy_type.unwrap_or(GgmlType::F32);
         let f32t = GgmlType::F32;
         let matrix = |file: &mut File, name: &str, dims: &[usize], gain: f32, ty: GgmlType| {
-            let scale = gain / (dims[0] as f32).sqrt();
-            let values = self.normal(name, dims.iter().product(), scale, 0.0);
-            file.tensor(name, dims, ty, &values);
+            file.matrix(name, dims, gain, ty);
         };
         let vector = |file: &mut File, name: &str, dims: &[usize], scale: f32, mean: f32| {
-            let values = self.normal(name, dims.iter().product(), scale, mean);
-            file.tensor(name, dims, f32t, &values);
+            file.made(name, dims, f32t, Values::Normal { scale, mean });
         };
         // The two projections keep the scale of what they read: the residual
         // of a made-up trunk and its embeddings have an RMS of about one.
@@ -530,19 +748,17 @@ impl Synthetic {
         );
         vector(file, &name("self_attn.indexer.q_layernorm.weight"), &[idx], 0.1, 0.0);
         vector(file, &name("self_attn.indexer.k_layernorm.weight"), &[idx], 0.1, 0.0);
+        if let Some(ff) = s.dense_ff {
+            matrix(file, &name("mlp.gate_proj.weight"), &[n, ff], 1.5, dense);
+            matrix(file, &name("mlp.up_proj.weight"), &[n, ff], 1.5, dense);
+            matrix(file, &name("mlp.down_proj.weight"), &[ff, n], 1.0, dense);
+            return;
+        }
         // The real block's router is BF16 where the model's own are F32.
         matrix(file, &name("mlp.gate.weight"), &[n, s.n_expert], 6.0, bf16);
         let stack = |file: &mut File, what: &str, dims: &[usize], gain: f32, which: usize| {
-            let name = name(what);
-            match experts.map(|types| [types.0, types.1][which]) {
-                Some(ty) if has_encoder(ty) => matrix(file, &name, dims, gain, ty),
-                Some(ty) => {
-                    let rms = gain / (dims[0] as f32).sqrt();
-                    let data = self.made_up_blocks(&name, ty, dims, rms);
-                    file.raw_tensor(&name, dims, ty, data);
-                }
-                None => matrix(file, &name, dims, gain, lazy),
-            }
+            let ty = experts.map_or(lazy, |types| [types.0, types.1][which]);
+            file.matrix(&name(what), dims, gain, ty);
         };
         stack(file, "mlp.experts.gate_up_proj", &[n, 2 * s.expert_ff, s.n_expert], 1.5, 0);
         stack(file, "mlp.experts.down_proj", &[s.expert_ff, n, s.n_expert], 1.0, 1);
@@ -559,13 +775,20 @@ impl Synthetic {
     /// The metadata of the model, with `block` of a file that carries its MTP block as the
     /// layer after the model's: one block more, its entries at the end of the arrays.
     fn metadata_with(&self, file: &mut File, block: bool) {
+        self.metadata_full(file, block, false);
+    }
+
+    /// [`Synthetic::metadata_with`], with a dense model's `feed_forward_length` as one value
+    /// per block when `widths_per_layer`.
+    fn metadata_full(&self, file: &mut File, block: bool, widths_per_layer: bool) {
         let s = &self.shape;
         file.put(|f| f.str("general.architecture", "qwen4exp"));
         file.put(|f| f.str("general.name", "ares synthetic qwen4exp"));
         let u = |file: &mut File, key: &str, value: usize| {
             file.put(|f| f.u32(&format!("qwen4exp.{key}"), value as u32));
         };
-        u(file, "block_count", s.n_layer + usize::from(block));
+        let blocks = s.n_layer + usize::from(block);
+        u(file, "block_count", blocks);
         if block {
             u(file, "nextn_predict_layers", 1);
         }
@@ -599,10 +822,18 @@ impl Synthetic {
         u(file, "ssm.conv_kernel", s.conv_kernel);
         u(file, "hyper_connection.count", s.n_stream);
         u(file, "hyper_connection.low_rank", s.mixer_rank);
-        u(file, "expert_count", s.n_expert);
-        u(file, "expert_used_count", s.n_expert_used);
-        u(file, "expert_feed_forward_length", s.expert_ff);
-        u(file, "expert_shared_feed_forward_length", s.shared_ff);
+        match s.dense_ff {
+            Some(ff) if widths_per_layer => {
+                file.put(|f| f.u32_array("qwen4exp.feed_forward_length", &vec![ff as u32; blocks]))
+            }
+            Some(ff) => u(file, "feed_forward_length", ff),
+            None => {
+                u(file, "expert_count", s.n_expert);
+                u(file, "expert_used_count", s.n_expert_used);
+                u(file, "expert_feed_forward_length", s.expert_ff);
+                u(file, "expert_shared_feed_forward_length", s.shared_ff);
+            }
+        }
         if let Some(g) = &s.ngram {
             let heads = (g.ngram_size - 1) * g.heads_per_ngram;
             file.put(|f| f.u32_array("qwen4exp.ple.layers", &[g.layer as u32]));
@@ -643,31 +874,23 @@ impl Synthetic {
         let s = &self.shape;
         let (n, wide, lr) = (s.n_embd, s.wide(), s.mixer_rank);
         let shipped = self.types != Types::F32;
-        let dense = if self.types == Types::Quantized { GgmlType::IQ4_NL } else { GgmlType::F32 };
+        let (dense, ends) = self.dense_types();
         let bf16 = if shipped { GgmlType::BF16 } else { GgmlType::F32 };
         let lazy = self.lazy_type.unwrap_or(GgmlType::F32);
         let f32t = GgmlType::F32;
         // A matrix `[cols, rows]` whose outputs have about `gain` times the
         // RMS of its inputs.
         let matrix = |file: &mut File, name: &str, dims: &[usize], gain: f32, ty: GgmlType| {
-            let scale = gain / (dims[0] as f32).sqrt();
-            let values = self.normal(name, dims.iter().product(), scale, 0.0);
-            file.tensor(name, dims, ty, &values);
+            file.matrix(name, dims, gain, ty);
         };
 
         // A matrix the device multiplies unquantized: BF16 as shipped, or `float_path`.
-        let exact = |file: &mut File, name: &str, dims: &[usize], gain: f32| match float_path {
-            Some(ty) if !has_encoder(ty) => {
-                let rms = gain / (dims[0] as f32).sqrt();
-                let data = self.made_up_blocks(name, ty, dims, rms);
-                file.raw_tensor(name, dims, ty, data);
-            }
-            Some(ty) => matrix(file, name, dims, gain, ty),
-            None => matrix(file, name, dims, gain, bf16),
+        let exact = |file: &mut File, name: &str, dims: &[usize], gain: f32| {
+            file.matrix(name, dims, gain, float_path.unwrap_or(bf16));
         };
 
-        matrix(file, "token_embd.weight", &[n, s.n_vocab], (n as f32).sqrt(), f32t);
-        matrix(file, "output.weight", &[n, s.n_vocab], 3.0, f32t);
+        matrix(file, "token_embd.weight", &[n, s.n_vocab], (n as f32).sqrt(), ends);
+        matrix(file, "output.weight", &[n, s.n_vocab], 3.0, ends);
         exact(file, "output_hc_down.weight", &[wide, lr], 2.0);
         exact(file, "output_hc_up.weight", &[lr, wide], 2.0);
         if let Some(g) = &s.ngram {
@@ -683,27 +906,26 @@ impl Synthetic {
                 exact(file, &name(&format!("hc_{which}_up.weight")), &[lr, wide], 2.0);
                 exact(file, &name(&format!("hc_{which}_inject.weight")), &[wide, s.n_stream], 2.0);
             }
-            // The router's logits are spread over several units.
-            matrix(file, &name("ffn_gate_inp.weight"), &[n, s.n_expert], 6.0, f32t);
-            let stack = |file: &mut File, what: &str, dims: &[usize], gain: f32, which: usize| {
-                let name = name(what);
-                match experts.map(|types| [types.0, types.1][which]) {
-                    Some(ty) if has_encoder(ty) => matrix(file, &name, dims, gain, ty),
-                    Some(ty) => {
-                        let rms = gain / (dims[0] as f32).sqrt();
-                        let data = self.made_up_blocks(&name, ty, dims, rms);
-                        file.raw_tensor(&name, dims, ty, data);
-                    }
-                    None => matrix(file, &name, dims, gain, lazy),
-                }
-            };
-            stack(file, "ffn_gate_exps.weight", &[n, s.expert_ff, s.n_expert], 1.5, 0);
-            stack(file, "ffn_up_exps.weight", &[n, s.expert_ff, s.n_expert], 1.5, 0);
-            stack(file, "ffn_down_exps.weight", &[s.expert_ff, n, s.n_expert], 1.0, 1);
-            matrix(file, &name("ffn_gate_inp_shexp.weight"), &[n], 2.0, f32t);
-            matrix(file, &name("ffn_gate_shexp.weight"), &[n, s.shared_ff], 1.5, dense);
-            matrix(file, &name("ffn_up_shexp.weight"), &[n, s.shared_ff], 1.5, dense);
-            matrix(file, &name("ffn_down_shexp.weight"), &[s.shared_ff, n], 1.0, dense);
+            if let Some(ff) = s.dense_ff {
+                matrix(file, &name("ffn_gate.weight"), &[n, ff], 1.5, dense);
+                matrix(file, &name("ffn_up.weight"), &[n, ff], 1.5, dense);
+                matrix(file, &name("ffn_down.weight"), &[ff, n], 1.0, dense);
+            } else {
+                // The router's logits are spread over several units.
+                matrix(file, &name("ffn_gate_inp.weight"), &[n, s.n_expert], 6.0, f32t);
+                let stack =
+                    |file: &mut File, what: &str, dims: &[usize], gain: f32, which: usize| {
+                        let ty = experts.map_or(lazy, |types| [types.0, types.1][which]);
+                        file.matrix(&name(what), dims, gain, ty);
+                    };
+                stack(file, "ffn_gate_exps.weight", &[n, s.expert_ff, s.n_expert], 1.5, 0);
+                stack(file, "ffn_up_exps.weight", &[n, s.expert_ff, s.n_expert], 1.5, 0);
+                stack(file, "ffn_down_exps.weight", &[s.expert_ff, n, s.n_expert], 1.0, 1);
+                matrix(file, &name("ffn_gate_inp_shexp.weight"), &[n], 2.0, f32t);
+                matrix(file, &name("ffn_gate_shexp.weight"), &[n, s.shared_ff], 1.5, dense);
+                matrix(file, &name("ffn_up_shexp.weight"), &[n, s.shared_ff], 1.5, dense);
+                matrix(file, &name("ffn_down_shexp.weight"), &[s.shared_ff, n], 1.0, dense);
+            }
             if s.is_attention(layer) {
                 let (q_dim, kv_dim) = (s.n_head * s.head_dim, s.n_head_kv * s.head_dim);
                 matrix(file, &name("attn_q.weight"), &[n, q_dim * 2], 1.5, dense);
@@ -737,8 +959,7 @@ impl Synthetic {
         // so that the softmax is not flat.
         let vector =
             |file: &mut File, name: &str, dims: &[usize], scale: f32, mean: f32, ty: GgmlType| {
-                let values = self.normal(name, dims.iter().product(), scale, mean);
-                file.tensor(name, dims, ty, &values);
+                file.made(name, dims, ty, Values::Normal { scale, mean });
             };
         vector(file, "output_hc_norm.weight", &[wide], 0.1, 1.0, f32t);
         for layer in 0..s.n_layer {
@@ -756,12 +977,8 @@ impl Synthetic {
                 vector(file, &name("ssm_dt.bias"), &[s.n_v_heads], 1.0, 0.0, f32t);
                 vector(file, &name("ssm_norm.weight"), &[s.state_size], 0.1, 1.0, f32t);
                 // ssm_a = -exp(A_log): negative, over two orders of magnitude.
-                let a: Vec<f32> = self
-                    .normal(&name("ssm_a"), s.n_v_heads, 1.2, -1.0)
-                    .iter()
-                    .map(|x| -x.exp())
-                    .collect();
-                file.tensor(&name("ssm_a"), &[s.n_v_heads], f32t, &a);
+                let values = Values::NegExp { scale: 1.2, mean: -1.0 };
+                file.made(&name("ssm_a"), &[s.n_v_heads], f32t, values);
             }
             if let Some(g) = s.ngram.as_ref().filter(|g| g.layer == layer) {
                 let f16 = if shipped { GgmlType::F16 } else { GgmlType::F32 };
@@ -773,12 +990,61 @@ impl Synthetic {
         }
     }
 
-    /// Valid blocks of `ty` for a tensor of `dims` whose rows have `dims[0]`
-    /// values: every byte is drawn from the seed and the tensor's name, and
-    /// the scales of a block are then set so that the decoded values have about the
-    /// RMS `rms` ([`set_scale`]). For the quantized types, in which any bytes are a
-    /// block once the scales are finite.
-    fn made_up_blocks(&self, name: &str, ty: GgmlType, dims: &[usize], rms: f32) -> Vec<u8> {
+    /// The stored bytes of the rows `rows` of `content`, a tensor of `dims` and `ty` whose
+    /// rows have `dims[0]` values.
+    fn make(&self, dims: &[usize], ty: GgmlType, content: &Content, rows: Range<usize>) -> Vec<u8> {
+        let cols = dims[0];
+        match content {
+            Content::Bytes(data) => {
+                let n_rows = dims[1..].iter().product::<usize>().max(1);
+                let row = data.len() / n_rows;
+                data[rows.start * row..rows.end * row].to_vec()
+            }
+            Content::Made { name, values: Values::MadeUp { rms } } => {
+                let per_row = cols / ty.block_values() as usize;
+                self.made_up_blocks(name, ty, dims, *rms, rows.start * per_row..rows.end * per_row)
+            }
+            Content::Made { name, values } => {
+                let (scale, mean, negate) = match *values {
+                    Values::Normal { scale, mean } => (scale, mean, false),
+                    Values::NegExp { scale, mean } => (scale, mean, true),
+                    Values::MadeUp { .. } => unreachable!("matched above"),
+                };
+                let mut v = self.normal_at(name, rows.start * cols, rows.len() * cols, scale, mean);
+                if negate {
+                    v.iter_mut().for_each(|x| *x = -x.exp());
+                }
+                encode(name, cols, ty, &v)
+            }
+            Content::Rows(parts) => {
+                let mut out = Vec::new();
+                let mut first = 0;
+                for (part_dims, part) in parts {
+                    let part_rows = part_dims[1..].iter().product::<usize>();
+                    let (from, to) = (rows.start.max(first), rows.end.min(first + part_rows));
+                    if from < to {
+                        out.extend(self.make(part_dims, ty, part, from - first..to - first));
+                    }
+                    first += part_rows;
+                }
+                out
+            }
+        }
+    }
+
+    /// The blocks `blocks` of valid blocks of `ty` for a tensor of `dims` whose rows have
+    /// `dims[0]` values: every byte is drawn from the seed and the tensor's name, and the
+    /// scales of a block are then set so that the decoded values have about the RMS `rms`
+    /// ([`set_scale`]). For the quantized types, in which any bytes are a block once the
+    /// scales are finite. Any range of blocks is the same bytes as in the whole tensor.
+    fn made_up_blocks(
+        &self,
+        name: &str,
+        ty: GgmlType,
+        dims: &[usize],
+        rms: f32,
+        blocks: Range<usize>,
+    ) -> Vec<u8> {
         let (values, block) = (ty.block_values() as usize, ty.block_bytes() as usize);
         assert!(dims[0].is_multiple_of(values), "{ty} cannot hold rows of {} values", dims[0]);
         let n_blocks = dims.iter().product::<usize>() / values;
@@ -786,29 +1052,31 @@ impl Synthetic {
         for byte in name.bytes() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let mut state = hash ^ self.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed;
-        let mut next = move || {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
+        let start = hash ^ self.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed;
+        // The `k`-th draw (from 0) of the tensor's sequence: byte `k` of the blocks, then the
+        // jitter of each block.
+        let draw = |k: usize| splitmix(start.wrapping_add((k as u64 + 1).wrapping_mul(GOLDEN)));
+        let bytes_of = |range: Range<usize>| -> Vec<u8> {
+            range
+                .flat_map(|b| (b * block..(b + 1) * block).map(|k| (draw(k) >> 32) as u8))
+                .collect()
         };
-        let mut data: Vec<u8> = (0..n_blocks * block).map(|_| (next() >> 32) as u8).collect();
         // What the bytes decode to with a scale of one, over the first blocks.
         let sample = n_blocks.min(64);
-        for blk in data.chunks_exact_mut(block).take(sample) {
+        let mut first = bytes_of(0..sample);
+        for blk in first.chunks_exact_mut(block) {
             set_scale(ty, blk, 1.0);
         }
         let mut decoded = vec![0.0f32; sample * values];
-        ares_quant::dequantize(ty, &data[..sample * block], &mut decoded)
+        ares_quant::dequantize(ty, &first, &mut decoded)
             .unwrap_or_else(|e| panic!("tensor '{name}' as {ty}: {e}"));
         let unit = (decoded.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
             / decoded.len() as f64)
             .sqrt() as f32;
-        for blk in data.chunks_exact_mut(block) {
+        let mut data = bytes_of(blocks.clone());
+        for (blk, b) in data.chunks_exact_mut(block).zip(blocks) {
             // Between 0.75 and 1.25 times the scale that gives `rms`.
-            let jitter = 0.75 + (next() >> 40) as f32 / 16_777_216.0 * 0.5;
+            let jitter = 0.75 + (draw(n_blocks * block + b) >> 40) as f32 / 16_777_216.0 * 0.5;
             set_scale(ty, blk, rms / unit * jitter);
         }
         data
@@ -817,21 +1085,20 @@ impl Synthetic {
     /// `count` values of mean `mean` and standard deviation `scale`, bounded
     /// by `2 * sqrt(3) * scale` around the mean, that depend only on the seed
     /// and `name`: each is the sum of four uniform numbers, which needs no
-    /// function of the math library.
-    fn normal(&self, name: &str, count: usize, scale: f32, mean: f32) -> Vec<f32> {
+    /// function of the math library. They are values `first ..` of the
+    /// tensor's sequence.
+    fn normal_at(&self, name: &str, first: usize, count: usize, scale: f32, mean: f32) -> Vec<f32> {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for byte in name.bytes() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let mut state = hash ^ self.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Four draws a value.
+        let mut state = (hash ^ self.seed.wrapping_mul(GOLDEN))
+            .wrapping_add((4 * first as u64).wrapping_mul(GOLDEN));
         let mut uniform = move || {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
+            state = state.wrapping_add(GOLDEN);
             // 24 random bits as a number in [-0.5, 0.5).
-            (z >> 40) as f32 / 16_777_216.0 - 0.5
+            (splitmix(state) >> 40) as f32 / 16_777_216.0 - 0.5
         };
         (0..count)
             .map(|_| {
@@ -839,6 +1106,77 @@ impl Synthetic {
                 mean + sum * 3.0f32.sqrt() * scale
             })
             .collect()
+    }
+}
+
+/// How a file is laid out ([`Synthetic::write_streamed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// As [`Synthetic::bytes`]: every product a tensor of its own.
+    Separate,
+    /// As [`Synthetic::bytes_merged`], with its MTP block after the layers when `block`.
+    Merged { block: bool },
+}
+
+/// The step of the generators' state.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The output function of SplitMix64.
+fn splitmix(state: u64) -> u64 {
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// How the values of a tensor are made from the seed and a name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Values {
+    /// [`Synthetic::normal_at`]'s values, encoded as the tensor's type.
+    Normal { scale: f32, mean: f32 },
+    /// `-exp(x)` of those.
+    NegExp { scale: f32, mean: f32 },
+    /// [`Synthetic::made_up_blocks`] of about this RMS.
+    MadeUp { rms: f32 },
+}
+
+/// What a tensor holds: its bytes, or how they are made.
+#[derive(Clone, Debug)]
+enum Content {
+    /// The stored bytes.
+    Bytes(Vec<u8>),
+    /// The values drawn for `name` (the tensor's own name, or the name of a part of a merged
+    /// tensor).
+    Made { name: String, values: Values },
+    /// The rows of each part, of its dimensions, in turn.
+    Rows(Vec<(Vec<usize>, Content)>),
+}
+
+/// The values `values` as stored rows of `cols` values of `ty`.
+fn encode(name: &str, cols: usize, ty: GgmlType, values: &[f32]) -> Vec<u8> {
+    match ty {
+        GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        GgmlType::F16 => {
+            values.iter().flat_map(|&v| ares_quant::f32_to_f16(v).to_le_bytes()).collect()
+        }
+        GgmlType::BF16 => {
+            values.iter().flat_map(|&v| ares_quant::f32_to_bf16(v).to_le_bytes()).collect()
+        }
+        GgmlType::IQ4_NL => iq4_nl_rows(cols, values),
+        other => {
+            // Row by row, so that every row is whole blocks.
+            let mut data = Vec::new();
+            let row_bytes = other
+                .bytes_for(cols as u64)
+                .unwrap_or_else(|| panic!("{other} cannot hold rows of {cols} values"));
+            for row in values.chunks_exact(cols) {
+                let at = data.len();
+                data.resize(at + row_bytes as usize, 0u8);
+                ares_quant::quantize(other, row, &mut data[at..])
+                    .unwrap_or_else(|e| panic!("tensor '{name}' as {other}: {e}"));
+            }
+            data
+        }
     }
 }
 
@@ -863,11 +1201,10 @@ fn write_merged(file: &mut File, tensors: Vec<Kept>) {
         ("hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight"),
         ("hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_down_inject.weight"),
     ];
-    let mut all: std::collections::HashMap<String, Kept3> = tensors
-        .iter()
-        .map(|(name, dims, ty, data)| (name.clone(), (dims.clone(), *ty, data.clone())))
-        .collect();
-    for (name, ..) in &tensors {
+    let names: Vec<String> = tensors.iter().map(|(name, ..)| name.clone()).collect();
+    let mut all: std::collections::HashMap<String, (Vec<usize>, GgmlType, Content)> =
+        tensors.into_iter().map(|(name, dims, ty, content)| (name, (dims, ty, content))).collect();
+    for name in &names {
         let Some(found) = all.remove(name) else { continue };
         let (layer, what) =
             name.strip_prefix("blk.").and_then(|rest| rest.split_once('.')).unwrap_or(("", ""));
@@ -877,16 +1214,21 @@ fn write_merged(file: &mut File, tensors: Vec<Kept>) {
                 let other = if what == a { b } else { a };
                 let other = all.remove(&format!("blk.{layer}.{other}")).expect("both of a pair");
                 let (first, second) = if what == a { (found, other) } else { (other, found) };
-                let (dims, ty, data) = merge_rows(first, second);
-                file.raw_tensor(&format!("blk.{layer}.{merged}"), &dims, ty, data);
+                assert!(
+                    first.1 == second.1 && first.0[0] == second.0[0],
+                    "rows of one width and type are merged"
+                );
+                let dims = vec![first.0[0], first.0[1] + second.0[1]];
+                let content = Content::Rows(vec![(first.0, first.2), (second.0, second.2)]);
+                file.content(&format!("blk.{layer}.{merged}"), &dims, first.1, content);
             }
-            _ => file.raw_tensor(name, &found.0, found.1, found.2),
+            _ => file.content(name, &found.0, found.1, found.2),
         }
     }
 }
 
-/// Whether the writer encodes values as `ty` ([`File::tensor`]); of the other weight types
-/// it makes blocks of made-up content.
+/// Whether the writer encodes values as `ty` ([`encode`]); of the other weight types it
+/// makes blocks of made-up content.
 fn has_encoder(ty: GgmlType) -> bool {
     use GgmlType::{BF16, F16, F32, IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0};
     matches!(ty, F32 | F16 | BF16 | IQ4_NL | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0)
@@ -947,20 +1289,24 @@ const MULTIPLIERS: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
 
 /// The file being written: a builder of `ares_gguf` that the writes below
 /// change in place.
-#[derive(Default)]
-struct File {
+struct File<'s> {
+    synthetic: &'s Synthetic,
     builder: GgufBuilder,
-    /// When set, the tensors are kept here instead of being written.
+    /// When set, the tensors are kept here, not made, instead of being written.
     kept: Option<Vec<Kept>>,
 }
 
-/// A tensor kept by a [`File`]: its name, dimensions, type and stored bytes.
-type Kept = (String, Vec<usize>, GgmlType, Vec<u8>);
+/// A tensor kept by a [`File`]: its name, dimensions, type and content.
+type Kept = (String, Vec<usize>, GgmlType, Content);
 
-impl File {
+impl<'s> File<'s> {
+    fn new(synthetic: &'s Synthetic) -> Self {
+        Self { synthetic, builder: GgufBuilder::default(), kept: None }
+    }
+
     /// A file that keeps its tensors for [`File::take_kept`].
-    fn keeping() -> Self {
-        Self { kept: Some(Vec::new()), ..Self::default() }
+    fn keeping(synthetic: &'s Synthetic) -> Self {
+        Self { kept: Some(Vec::new()), ..Self::new(synthetic) }
     }
 
     fn take_kept(&mut self) -> Vec<Kept> {
@@ -971,39 +1317,42 @@ impl File {
         self.builder = write(std::mem::take(&mut self.builder));
     }
 
-    /// Adds a tensor of `values` in GGUF dimension order, encoded as `ty`.
-    fn tensor(&mut self, name: &str, dims: &[usize], ty: GgmlType, values: &[f32]) {
-        let data = match ty {
-            GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            GgmlType::F16 => {
-                values.iter().flat_map(|&v| ares_quant::f32_to_f16(v).to_le_bytes()).collect()
-            }
-            GgmlType::BF16 => {
-                values.iter().flat_map(|&v| ares_quant::f32_to_bf16(v).to_le_bytes()).collect()
-            }
-            GgmlType::IQ4_NL => iq4_nl_rows(dims[0], values),
-            other => {
-                // Row by row, so that every row is whole blocks.
-                let (cols, mut data) = (dims[0], Vec::new());
-                let row_bytes = other
-                    .bytes_for(cols as u64)
-                    .unwrap_or_else(|| panic!("{other} cannot hold rows of {cols} values"));
-                for row in values.chunks_exact(cols) {
-                    let at = data.len();
-                    data.resize(at + row_bytes as usize, 0u8);
-                    ares_quant::quantize(other, row, &mut data[at..])
-                        .unwrap_or_else(|e| panic!("tensor '{name}' as {other}: {e}"));
-                }
-                data
-            }
+    /// Adds a matrix `[cols, rows, ...]` in GGUF dimension order whose outputs have about
+    /// `gain` times the RMS of its inputs, as `ty`: the encoding of made-up values where the
+    /// writer has an encoder for `ty` ([`has_encoder`]), made-up blocks of that RMS where not.
+    fn matrix(&mut self, name: &str, dims: &[usize], gain: f32, ty: GgmlType) {
+        let rms = gain / (dims[0] as f32).sqrt();
+        let values = match has_encoder(ty) {
+            true => Values::Normal { scale: rms, mean: 0.0 },
+            false => Values::MadeUp { rms },
         };
+        self.made(name, dims, ty, values);
+    }
+
+    /// Adds a tensor of `values` drawn for its name, encoded as `ty`.
+    fn made(&mut self, name: &str, dims: &[usize], ty: GgmlType, values: Values) {
+        self.made_as(name, name, dims, ty, values);
+    }
+
+    /// Adds a tensor of `values` drawn for the name `draw`, encoded as `ty`.
+    fn made_as(&mut self, name: &str, draw: &str, dims: &[usize], ty: GgmlType, values: Values) {
+        self.content(name, dims, ty, Content::Made { name: draw.to_owned(), values });
+    }
+
+    /// Adds a tensor of `content`, made now unless the file keeps its tensors.
+    fn content(&mut self, name: &str, dims: &[usize], ty: GgmlType, content: Content) {
+        if let Some(kept) = &mut self.kept {
+            return kept.push((name.to_owned(), dims.to_vec(), ty, content));
+        }
+        let rows = dims[1..].iter().product();
+        let data = self.synthetic.make(dims, ty, &content, 0..rows);
         self.raw_tensor(name, dims, ty, data);
     }
 
     /// Adds a tensor whose stored bytes are `data`.
     fn raw_tensor(&mut self, name: &str, dims: &[usize], ty: GgmlType, data: Vec<u8>) {
         if let Some(kept) = &mut self.kept {
-            return kept.push((name.to_owned(), dims.to_vec(), ty, data));
+            return kept.push((name.to_owned(), dims.to_vec(), ty, Content::Bytes(data)));
         }
         let dims: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
         self.put(|file| file.tensor(name, &dims, ty, data));

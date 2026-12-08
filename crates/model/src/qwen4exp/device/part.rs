@@ -675,7 +675,7 @@ impl Part {
         )?;
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
-        let moes: Vec<&Moe<'_>> = layers.clone().map(|l| &weights.layers[l].moe).collect();
+        let moes: Vec<&Moe<'_>> = layers.clone().map(|l| weights.layers[l].moe()).collect();
         let mut part =
             Self::assemble(c, opts, index, role, head, f, w, device, ledger, starts, "qwen4exp")?;
         if let Some(order) = order {
@@ -686,7 +686,7 @@ impl Part {
             part.head_tokens = Some(tokens);
         }
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
-            part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts.count)?);
+            part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts().count)?);
         }
         part.measure_experts(&moes);
         Ok(part)

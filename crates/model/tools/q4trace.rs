@@ -271,7 +271,7 @@ impl Prefetch {
                 stack[slot] = (
                     usize::from(info.part),
                     info.offset,
-                    info.size as usize / config.experts.count,
+                    info.size as usize / config.experts().count,
                 );
             }
             stacks.push(stack);
@@ -348,14 +348,15 @@ fn run(args: &[String]) -> Result<(), AnyError> {
 
     let started = Instant::now();
     let gguf = Gguf::open(model)?;
-    let config = Config::from_gguf(&gguf)?;
+    // A routing trace needs experts; `main` prints the error by its `Debug`, so its message.
+    let config = Config::from_gguf(&gguf)?.mixture_only().map_err(|e| e.to_string())?;
     let weights = Weights::load(&gguf, &config)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     println!(
         "opened in {:.1} s: {} layers, {} experts, vocabulary {}",
         started.elapsed().as_secs_f64(),
         config.n_layer,
-        config.experts.count,
+        config.experts().count,
         config.n_vocab
     );
 
@@ -375,8 +376,8 @@ fn run(args: &[String]) -> Result<(), AnyError> {
     let mut state = SequenceState::new(&config);
     let mut trace = Trace {
         n_layer: config.n_layer,
-        n_expert: config.experts.count,
-        k: config.experts.used,
+        n_expert: config.experts().count,
+        k: config.experts().used,
         n_prompt: prompt_tokens.len(),
         tokens: Vec::new(),
         ids: Vec::new(),
@@ -486,7 +487,7 @@ fn probe_rule(
             .window(state, tokens, LogitRows::All)
     };
     let (budget, whole) = (run(SelectionRule::CellBudget)?, run(SelectionRule::WholeBlocks)?);
-    let (v, k, block) = (config.n_vocab, config.experts.used, config.indexer.block);
+    let (v, k, block) = (config.n_vocab, config.experts().used, config.indexer.block);
     println!("selection rules at cells {}..{}:", state.position(), state.position() + tokens.len());
     for tail in 0..block {
         let (mut rows, mut worst, mut sum, mut same_pick, mut other_experts) =

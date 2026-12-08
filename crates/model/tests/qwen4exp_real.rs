@@ -43,13 +43,16 @@ fn flash_next_continues_a_german_prompt_as_strata_does() {
     // The table is built without reading the experts or the n-gram table.
     eprintln!("configuration and weight table in {:.1} s", started.elapsed().as_secs_f64());
     assert_eq!((config.n_layer, config.n_embd, config.n_stream), (48, 2560, 4));
-    assert_eq!((config.experts.count, config.experts.used, config.experts.ff), (512, 10, 640));
+    assert_eq!(
+        (config.experts().count, config.experts().used, config.experts().ff),
+        (512, 10, 640)
+    );
     assert_eq!(config.n_attention_layers(), 12);
     assert_eq!(config.indexer.dense_limit(), 2051);
     let ngram = config.ngram.as_ref().expect("the model has the n-gram layer");
     assert_eq!((ngram.layer, ngram.n_heads(), ngram.row_dim), (1, 16, 160));
     assert_eq!(ngram.table_rows, 320_001_536);
-    assert_eq!(weights.layers[0].moe.down.expert_bytes(), 460_800);
+    assert_eq!(weights.layers[0].moe().down.expert_bytes(), 460_800);
 
     let reference = Reference::new(&config, &weights).keep_residual(false);
     let mut state = SequenceState::new(&config);
@@ -126,9 +129,9 @@ fn the_mtp_block_guesses_what_the_trunk_writes() {
     // An expert's gate is 640 rows of 2560 values in the file's type: Strata's
     // packing keeps gate and up of an expert side by side in one tensor (Q2_0:
     // 460 800 bytes each), the model's own MTP files in tensors of their own.
-    let moe = &head.layer.moe;
+    let moe = head.layer.moe();
     let gate_bytes =
-        moe.gate.ty().bytes_for(config.n_embd as u64).unwrap() as usize * config.experts.ff;
+        moe.gate.ty().bytes_for(config.n_embd as u64).unwrap() as usize * config.experts().ff;
     assert_eq!(moe.gate.expert_bytes(), gate_bytes);
     let packed = file.architecture() == Some("qwen4exp-mtp");
     let span = if packed { (gate_bytes, 2 * gate_bytes) } else { (0, gate_bytes) };

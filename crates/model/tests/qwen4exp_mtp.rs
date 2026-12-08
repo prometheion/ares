@@ -45,7 +45,7 @@ fn the_made_up_block_loads_as_described() {
     // Gate and up are the two halves of an expert's slab of the fused tensor.
     let fused = file.data(file.tensor("mtp.layers.0.mlp.experts.gate_up_proj").expect("tensor"));
     let per = fused.len() / s.n_expert;
-    let moe = &head.layer.moe;
+    let moe = head.layer.moe();
     assert_eq!((moe.gate.ty(), moe.down.ty()), (GgmlType::Q8_0, GgmlType::F16));
     assert_eq!(moe.gate.expert_bytes(), per / 2);
     assert_eq!(moe.gate.expert(5).bytes(), &fused[5 * per..5 * per + per / 2]);
@@ -117,7 +117,10 @@ fn a_model_file_that_carries_its_block_as_the_layer_after_its_own_gives_that_blo
     assert!(MtpWeights::is_block_file(&own) && !MtpWeights::in_model_file(&own));
     let alone = MtpWeights::load(&own, &config).expect("the block of a file of its own");
     assert_eq!(carried.fc_hidden.matrix.bytes(), alone.fc_hidden.matrix.bytes());
-    assert_eq!(carried.layer.moe.down.expert(3).bytes(), alone.layer.moe.down.expert(3).bytes());
+    assert_eq!(
+        carried.layer.moe().down.expert(3).bytes(),
+        alone.layer.moe().down.expert(3).bytes()
+    );
     let (a, b) = (&carried.layer.ffn_mixer, &alone.layer.ffn_mixer);
     assert_eq!(a.down.bytes(), b.down.bytes());
     assert_eq!(a.inject.map(|m| m.bytes()), b.inject.map(|m| m.bytes()));
@@ -334,7 +337,7 @@ fn a_block_under_the_forks_names_is_the_packed_block() {
 
         // Gate, up and down of an expert are the same bytes, each from a
         // tensor of its own.
-        let (ma, mb) = (&a.layer.moe, &b.layer.moe);
+        let (ma, mb) = (a.layer.moe(), b.layer.moe());
         for e in [0, 5, model.shape.n_expert - 1] {
             assert_eq!(ma.gate.expert(e).bytes(), mb.gate.expert(e).bytes());
             assert_eq!(ma.up.expert(e).bytes(), mb.up.expert(e).bytes());

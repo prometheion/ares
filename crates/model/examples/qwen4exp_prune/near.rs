@@ -43,7 +43,7 @@ impl CalibrationWriter {
     pub fn create(path: &Path, c: &Config) -> Result<Self, AnyError> {
         let mut out = BufWriter::new(std::fs::File::create(path)?);
         out.write_all(MAGIC)?;
-        for v in [c.n_layer as u32, c.n_embd as u32, c.experts.used as u32, 0u32] {
+        for v in [c.n_layer as u32, c.n_embd as u32, c.experts().used as u32, 0u32] {
             out.write_all(&v.to_le_bytes())?;
         }
         Ok(Self {
@@ -51,7 +51,7 @@ impl CalibrationWriter {
             path: path.to_owned(),
             n_layer: c.n_layer,
             n_embd: c.n_embd,
-            k: c.experts.used,
+            k: c.experts().used,
             rows: 0,
             pending: Vec::new(),
         })
@@ -197,9 +197,9 @@ fn dequant_row(cal: &Calibration, layer: usize, row: usize) -> Vec<f32> {
 fn shape_of(c: &Config, moe: &Moe<'_>) -> ExpertShape {
     ExpertShape {
         n_embd: c.n_embd as u32,
-        n_ff: c.experts.ff as u32,
-        n_experts: c.experts.count as u32,
-        top_k: c.experts.used as u32,
+        n_ff: c.experts().ff as u32,
+        n_experts: c.experts().count as u32,
+        top_k: c.experts().used as u32,
         gate_ty: moe.gate.ty(),
         down_ty: moe.down.ty(),
     }
@@ -374,7 +374,7 @@ fn weight_sketch(moe: &Moe<'_>, e: usize, dim: usize) -> Vec<f32> {
 
 pub fn near(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let path = args.calibration.clone().ok_or("--calibration FILE is needed")?;
     let out = args.out.clone().ok_or("--out DIR is needed")?;
@@ -389,7 +389,7 @@ pub fn near(args: &Args) -> Result<(), AnyError> {
     let cal = read_calibration(&path, span)?;
     let features = Features::detect();
     let key = profile_key(&gguf, &c);
-    let n_experts = c.experts.count;
+    let n_experts = c.experts().count;
     let n = c.n_embd;
     // A table being made is kept beside the finished one, so that a run cut
     // short goes on where it stopped.
@@ -408,7 +408,7 @@ pub fn near(args: &Args) -> Result<(), AnyError> {
     );
     for &layer in &wanted {
         let begun = Instant::now();
-        let moe = &w.layers[layer].moe;
+        let moe = w.layers[layer].moe();
         let shape = shape_of(&c, moe);
         // The router's scores of every row, and its rows' cosines.
         let rows_f32: Vec<Vec<f32>> = (0..cal.rows).map(|r| dequant_row(&cal, layer, r)).collect();

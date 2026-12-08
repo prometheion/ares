@@ -45,6 +45,7 @@ const KNOWN_KEYS: &[&str] = &[
     "expert_used_count",
     "expert_feed_forward_length",
     "expert_shared_feed_forward_length",
+    "feed_forward_length",
     "ple.layers",
     "ple.ngram_size",
     "ple.heads_per_ngram",
@@ -174,6 +175,20 @@ pub struct Experts {
     pub shared_ff: usize,
 }
 
+/// The feed-forward part of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedForward {
+    /// The mixture of experts ([`Config::experts`]).
+    Experts,
+    /// A dense SwiGLU, `down (silu(gate x) * (up x))`, of inner width `ff`
+    /// (`feed_forward_length`): the dense Qwen4 (Qwen4-27B,
+    /// `docs/dev/studies/qwen4-dense.md`).
+    Dense {
+        /// The inner width.
+        ff: usize,
+    },
+}
+
 /// The hashed n-gram embedding ("PLE") of one layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ngram {
@@ -254,8 +269,19 @@ pub struct Config {
     pub indexer: Indexer,
     /// The recurrent layers.
     pub recurrent: Recurrent,
-    /// The mixture of experts.
-    pub experts: Experts,
+    /// The mixture of experts of a model whose layers have experts; `None` for a dense model.
+    /// [`Config::experts`] reads it where only a mixture can be.
+    pub mixture: Option<Experts>,
+    /// The feed-forward part of every layer, `n_layer` entries: the experts in every layer of
+    /// a mixture (the file has `expert_count`), a dense part of the width
+    /// `feed_forward_length` gives in every layer of a dense model (the file has that key,
+    /// one value for every block or one per block, and no expert key).
+    pub feed_forward: Vec<FeedForward>,
+    /// The MTP block's feed-forward part as the metadata gives it: the experts of a mixture,
+    /// the dense width of `feed_forward_length` when it is one value for every block or an
+    /// array that covers the block. `None` for a dense model whose widths are per block in a
+    /// file without its block: the block's own tensors give the width then.
+    pub block_feed_forward: Option<FeedForward>,
     /// The hashed n-gram embedding, when the model has one.
     pub ngram: Option<Ngram>,
 }
@@ -433,14 +459,12 @@ impl Config {
                 n_v_heads,
                 head_dim: state_size,
             },
-            experts: Experts {
-                count: keys.uint("expert_count")?,
-                used: keys.uint("expert_used_count")?,
-                ff: keys.uint("expert_feed_forward_length")?,
-                shared_ff: keys.uint("expert_shared_feed_forward_length")?,
-            },
+            mixture: None,
+            feed_forward: Vec::new(),
+            block_feed_forward: None,
             ngram: None,
         };
+        Self::feed_forward(&keys, &mut config, block_count)?;
 
         if value_length != head_dim {
             return inconsistent(format!(
@@ -477,10 +501,12 @@ impl Config {
                 "ssm.time_step_rank {n_v_heads} is not a multiple of ssm.group_count {n_k_heads}"
             ));
         }
-        if config.experts.used > config.experts.count {
+        if let Some(experts) = &config.mixture
+            && experts.used > experts.count
+        {
             return inconsistent(format!(
                 "expert_used_count {} is more than expert_count {}",
-                config.experts.used, config.experts.count
+                experts.used, experts.count
             ));
         }
         if config.attention_layers.iter().any(|&a| a) && block == 0 {
@@ -490,6 +516,70 @@ impl Config {
         config.n_vocab = vocabulary(gguf, n_embd)?;
         config.ngram = Self::ngram(gguf, &keys, &config)?;
         Ok(config)
+    }
+
+    /// The feed-forward part of the layers and of the MTP block: the experts when the file
+    /// has `expert_count`, a dense part when it has `feed_forward_length` instead (one value
+    /// for every block, or one per block of `block_count`), as llama.cpp's converter writes
+    /// the dense Qwen4.
+    fn feed_forward(keys: &Keys<'_>, config: &mut Config, block_count: usize) -> Result<()> {
+        let inconsistent = |what: String| Err(Error::Inconsistent { what });
+        const EXPERT_KEYS: [&str; 4] = [
+            "expert_count",
+            "expert_used_count",
+            "expert_feed_forward_length",
+            "expert_shared_feed_forward_length",
+        ];
+        let n_layer = config.n_layer;
+        let Some(widths) = keys.get("feed_forward_length") else {
+            if keys.get("expert_count").is_none() {
+                return inconsistent(format!(
+                    "the file has neither {} nor {}: its layers have no feed-forward part",
+                    keys.name("expert_count"),
+                    keys.name("feed_forward_length")
+                ));
+            }
+            config.mixture = Some(Experts {
+                count: keys.uint("expert_count")?,
+                used: keys.uint("expert_used_count")?,
+                ff: keys.uint("expert_feed_forward_length")?,
+                shared_ff: keys.uint("expert_shared_feed_forward_length")?,
+            });
+            config.feed_forward = vec![FeedForward::Experts; n_layer];
+            config.block_feed_forward = Some(FeedForward::Experts);
+            return Ok(());
+        };
+        if let Some(key) = EXPERT_KEYS.iter().find(|key| keys.get(key).is_some()) {
+            return inconsistent(format!(
+                "{} and {}: a layer has experts or a dense feed-forward part",
+                keys.name(key),
+                keys.name("feed_forward_length")
+            ));
+        }
+        let (widths, one) = match widths.as_u64() {
+            Some(ff) => (vec![ff; block_count], true),
+            None => {
+                let widths = keys.required_uints("feed_forward_length")?;
+                if widths.len() != block_count {
+                    let problem = format!("has {} entries for {block_count} blocks", widths.len());
+                    return Err(keys.bad("feed_forward_length", problem).into());
+                }
+                (widths, false)
+            }
+        };
+        if let Some(at) = widths.iter().position(|&ff| ff == 0) {
+            let problem = format!("gives block {at} no width");
+            return Err(keys.bad("feed_forward_length", problem).into());
+        }
+        let dense = |ff: u64| FeedForward::Dense { ff: ff as usize };
+        config.feed_forward = widths[..n_layer].iter().map(|&ff| dense(ff)).collect();
+        // The block's entry of the array, or the one value of all blocks.
+        config.block_feed_forward = match (config.n_nextn, one) {
+            (1, _) => Some(dense(widths[n_layer])),
+            (_, true) => Some(dense(widths[0])),
+            _ => None,
+        };
+        Ok(())
     }
 
     fn ngram(gguf: &Gguf, keys: &Keys<'_>, config: &Config) -> Result<Option<Ngram>> {
@@ -584,6 +674,30 @@ impl Config {
             }
         }
         Ok(Some(ngram))
+    }
+
+    /// The mixture of experts.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a dense model. The mixture pipeline, which reads this, opens only models
+    /// with experts ([`Config::mixture_only`]).
+    pub fn experts(&self) -> &Experts {
+        self.mixture.as_ref().expect("a dense qwen4exp model has no experts")
+    }
+
+    /// Whether the layers have a dense feed-forward part in place of experts.
+    pub fn is_dense(&self) -> bool {
+        self.mixture.is_none()
+    }
+
+    /// This configuration, when its layers have experts: what the mixture pipeline opens. A
+    /// dense model is refused by name ([`Error::Dense`]).
+    pub fn mixture_only(self) -> Result<Self> {
+        match self.mixture {
+            Some(_) => Ok(self),
+            None => Err(Error::Dense),
+        }
     }
 
     /// Whether layer `layer` is an attention layer (otherwise it is recurrent).

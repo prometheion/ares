@@ -78,6 +78,26 @@ fn the_file_is_recognised_as_a_model_the_build_runs() {
     assert!(!stderr.contains("has no implementation"), "{stderr}");
 }
 
+/// A dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is refused
+/// by name before a device is touched, until the dense pipeline runs it.
+#[test]
+fn a_dense_file_of_the_architecture_is_refused_by_name() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4exp-binary");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dense.gguf");
+    let model = Synthetic { shape: Shape::small_dense(), ..made_up() };
+    std::fs::write(&path, model.bytes_merged(None, true)).unwrap();
+    let output = common::process::ares()
+        .args(["--port", "0", "--model", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let why = "a dense qwen4exp model; the dense pipeline does not run it yet";
+    assert!(stderr.contains(why), "{stderr}");
+    assert!(!stderr.contains("listening"), "nothing is served: {stderr}");
+}
+
 #[test]
 fn options_that_mean_nothing_for_a_mixture_of_experts_are_refused_by_name() {
     let stderr = refuses(&["--shares", "0.5,0.5"], "--shares");

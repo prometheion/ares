@@ -1148,7 +1148,7 @@ impl Routing {
             owned: Some(
                 (0..c.n_layer)
                     .map(|layer| {
-                        (0..c.experts.count as u32)
+                        (0..c.experts().count as u32)
                             .map(|expert| placement.owner(layer, expert) == index)
                             .collect()
                     })

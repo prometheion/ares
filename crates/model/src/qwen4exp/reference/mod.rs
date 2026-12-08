@@ -64,7 +64,8 @@ use std::collections::BTreeMap;
 use crate::qwen4exp::config::{Config, SelectionRule};
 use crate::qwen4exp::error::{Error, Result};
 use crate::qwen4exp::weights::{
-    AttentionWeights, Mixer, Moe, NgramWeights, RecurrentWeights, StreamMixer, Weights,
+    AttentionWeights, DenseFfn, FeedForwardWeights, Mixer, Moe, NgramWeights, RecurrentWeights,
+    StreamMixer, Weights,
 };
 
 use ops::{matmul, par_ranges};
@@ -210,8 +211,8 @@ pub trait Observer {
     /// | `ngram_out` | `D` | the residual after the n-gram block |
     /// | `attn_in` | `N` | the read in front of the recurrent or attention part |
     /// | `attn_out` | `N` | the output of the recurrent or attention part |
-    /// | `ffn_in` | `N` | the read in front of the mixture of experts |
-    /// | `ffn_out` | `N` | the output of the mixture of experts |
+    /// | `ffn_in` | `N` | the read in front of the feed-forward part (experts or dense) |
+    /// | `ffn_out` | `N` | the output of the feed-forward part |
     /// | `layer_out` | `D` | the residual after the layer |
     /// | `final_mix` | `N` | the read in front of the output head |
     fn tensor(&mut self, _layer: Option<usize>, _name: &'static str, _rows: usize, _data: &[f32]) {}
@@ -600,9 +601,10 @@ impl<'a, 'g> Reference<'a, 'g> {
     ///
     /// # Panics
     ///
-    /// Panics when `layer` is out of range or `m` is not `n` rows.
+    /// Panics when `layer` is out of range, `m` is not `n` rows, or the model
+    /// is dense ([`Config::is_dense`]): its layers have no router.
     pub fn router_logits(&self, layer: usize, m: &[f32], n: usize) -> Vec<f32> {
-        matmul(self.threads, &self.weights.layers[layer].moe.router, m, n)
+        matmul(self.threads, &self.weights.layers[layer].moe().router, m, n)
     }
 
     /// The residual behind the first half of `layer`: `r`, the residual that
@@ -665,7 +667,7 @@ impl<'a, 'g> Reference<'a, 'g> {
 
         let (m, inj) = self.read(&weights.ffn_mixer, r, n);
         observer.tensor(Some(layer), "ffn_in", n, &m);
-        let (out, routing) = self.moe(&weights.moe, &m, n, layer, observer);
+        let (out, routing) = self.feed_forward(&weights.ffn, &m, n, layer, observer);
         observer.tensor(Some(layer), "ffn_out", n, &out);
         self.write(r, &out, &inj, n);
         observer.tensor(Some(layer), "layer_out", n, r);
@@ -1118,6 +1120,32 @@ impl<'a, 'g> Reference<'a, 'g> {
         (out, LayerRows::Attention { k, v, raw, pooled })
     }
 
+    /// The feed-forward part over `n` rows `m` (`[n, N]`): the mixture of experts, or a
+    /// dense one (whose layers route nothing).
+    fn feed_forward(
+        &self,
+        w: &FeedForwardWeights<'_>,
+        m: &[f32],
+        n: usize,
+        layer: usize,
+        observer: &mut dyn Observer,
+    ) -> (Vec<f32>, Routing) {
+        match w {
+            FeedForwardWeights::Experts(moe) => self.moe(moe, m, n, layer, observer),
+            FeedForwardWeights::Dense(dense) => (self.dense_ffn(dense, m, n), Routing::default()),
+        }
+    }
+
+    /// A dense feed-forward part over `n` rows `m`: `down (silu(gate m) * (up m))`, as the
+    /// shared expert is computed.
+    fn dense_ffn(&self, w: &DenseFfn<'_>, m: &[f32], n: usize) -> Vec<f32> {
+        let gate = matmul(self.threads, &w.gate, m, n);
+        let up = matmul(self.threads, &w.up, m, n);
+        let mut act = vec![0.0f32; gate.len()];
+        pieces::expert_act(&gate, &up, &mut act);
+        matmul(self.threads, &w.down, &act, n)
+    }
+
     /// 3.7, the mixture of experts over `n` rows `m` (`[n, N]`). An expert's
     /// matrices are fetched from the file for the rows that picked it.
     fn moe(
@@ -1129,7 +1157,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         observer: &mut dyn Observer,
     ) -> (Vec<f32>, Routing) {
         let c = self.config;
-        let (n_embd, e) = (c.n_embd, &c.experts);
+        let (n_embd, e) = (c.n_embd, c.experts());
         let k = e.used;
 
         let logits = matmul(self.threads, &w.router, m, n); // [n, E]

@@ -192,7 +192,7 @@ impl Qwen4Exp {
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
         }
-        let config = Config::from_gguf(&gguf)?;
+        let config = Config::from_gguf(&gguf)?.mixture_only()?;
         let context = context.clamp(1, config.n_ctx as u32);
         if opts.part.cells != context {
             return choice("the cells of a sequence are the context of the model");
@@ -235,7 +235,7 @@ impl Qwen4Exp {
             pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
         }
         if opts.part.prune.is_some() {
-            pinned += PruneMask::bytes(config.n_layer, config.experts.count);
+            pinned += PruneMask::bytes(config.n_layer, config.experts().count);
         }
         // The n-gram table is read from the file row by row as tokens need them, never held
         // whole; the cache of its rows is the engine's memory to run, counted in `--ram`.
@@ -683,7 +683,7 @@ impl Qwen4Exp {
             flow.lock_feed()
                 .fill(
                     c.n_layer,
-                    c.experts.count,
+                    c.experts().count,
                     &|layer, expert| placement.owner(layer, expert),
                     experts_of,
                 )

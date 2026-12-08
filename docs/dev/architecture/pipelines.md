@@ -144,9 +144,11 @@ operations.
 - **The shape** (`dense::Shape`, filled from the file's configuration): the width, the
   vocabulary, the context, the norm's epsilon, the rotary parameters, and per layer its
   kind: a recurrent layer (the delta rule's shape), an attention layer (heads, K/V heads,
-  head size), or neither; its feed-forward width; the MTP layers. The placement, the
-  estimate, the page bytes, the checkpoint bytes and the scratch read only this (since step
-  4). The feed-forward width is one for all layers today, as in every dense file Ares reads.
+  head size, and the indexer of sparse attention where it has one), or neither; its
+  feed-forward width; the streams of the residual and the rank of their mixer; the MTP layers.
+  The placement, the estimate, the page bytes, the checkpoint bytes and the scratch read only
+  this (since step 4). Every dense file Ares runs today has one stream, no indexer and one
+  feed-forward width for all layers (Q4 below gave the table the rest).
 - **The tensors of a layer by role** (`dense::Tensors` and its `LayerTensors`: the norms, the
   mixer's products, the FFN's products, the head, the MTP layer; since step 5). How a role is cut under a tensor
   split (rows by heads, columns, whole) is the pipeline's, from the role's kind.
@@ -301,9 +303,8 @@ Gated DeltaNet, Qwen Sparse Attention (QSA: attention whose cells an indexer pic
 residual of several streams with a stream mixer in front of each half and of the head (hc),
 an MTP block, and a dense SwiGLU in place of the experts; most likely no n-gram table.
 llama.cpp converts it to the same GGUF architecture, `qwen4exp`, with `feed_forward_length`
-and `blk.N.ffn_{gate,up,down}` in place of the expert tensors. The design, its facts and its
-sums: `/var/tmp/ares-qwen4dense/design.md` (2026-12-06, with its review), whose facts about
-the model belong in a study under `docs/dev/studies/`.
+and `blk.N.ffn_{gate,up,down}` in place of the expert tensors. What is known of the model and
+what is a guess: [studies/qwen4-dense.md](../studies/qwen4-dense.md).
 
 **One architecture, two pipelines, shared blocks.** `qwen4exp` stays one architecture (its
 configuration, tensors, reference and made-up models). A file whose layers have experts runs
@@ -344,24 +345,40 @@ single stream.
 **The steps**, each a pull request with its test (the design's D-items; owners in
 parentheses where an agent runs now):
 
-- **Q1** (docs): this section (done) and the study of the model's facts.
+- **Q1** (docs, done): this section and the study of the model's facts
+  ([studies/qwen4-dense.md](../studies/qwen4-dense.md)).
 - **Q2** (`ares-gpu`, `ares-cuda`): traits for the indexer (`indexer_window`, `indexer_commit`,
   `block_scores`, `select`, `hand_over`), the stream mixer (`read_down`, `read_up`,
   `stream_norm`, `stream_write_norm`, `squash`, `mix_quant`) and the n-gram block, with
   `ares-cuda`'s names, `Cuda` forwarding; the Vulkan side comes with `vkmix`'s shaders. This
   brings part of step 11 forward. Test: the q4 kernel tests through the traits on CUDA.
-- **Q3** (`qwen4exp/synthetic.rs`): a small made-up dense `qwen4exp` model and one of the 35B's
+  *The indexer and the n-gram block: done* (`IndexerKernels`, `NgramKernels`; both backends
+  forward, since `ares-vulkan` has the kernels with CUDA's arguments, #215; the model's kernel
+  tests call them through the traits, and `ares-gpu`'s `q4_traits` holds the two backends to
+  each other). The stream mixer's traits wait for the rewrite of its kernels (#193).
+- **Q3** (`qwen4exp/synthetic.rs`, done): a small made-up dense `qwen4exp` model and one of the 35B's
   widths with a dense feed-forward, for every test below; it becomes the small model of the
   tests when `qwen35` retires. Test: the file carries the dense keys and no expert keys.
-- **Q4** (`dense/`, after this round): `Shape` with the number of streams, the mixer's rank,
+  `Shape::small_dense` (T1), `Shape::dense_35b` (T2) and `Shape::dense_h` (T3, shape H); a
+  file of a real model's size is written a piece at a time (`Synthetic::write_streamed`, the
+  same bytes as in memory; `q4synth OUT dense-35b|dense-h TYPE`), and llama.cpp's build of
+  #33626 reads the small one (`tests/qwen4_dense.rs`).
+- **Q4** (`dense/`, done): `Shape` with the number of streams, the mixer's rank,
   `LayerKind::Attention` with an indexer, a feed-forward width per layer, and the bytes that
   follow (a wide residual's scratch, the indexer's key pages, carries in the slot). `qwen35`
   fills one stream and no indexer. Test: `qwen35`'s estimates, pages and checkpoints byte for
-  byte as before; the 27B decode A B A B.
-- **Q5** (`qwen4exp`, after `memplan` and `mtpmix`): the configuration with a feed-forward kind
+  byte as before; the 27B decode A B A B. (`Shape::n_stream`, `mixer_rank`, `ff`,
+  `dense::shape::Indexer`; the estimate counts the streams' and the indexer's row of a step,
+  the pooled keys of a page and the carries of a sequence, and a layer split hands all streams
+  over. The pages, slots, checkpoints and partial states of Qwen3.8-27B are pinned by a host
+  test; shape H's are the design's sums. The part's own scratch for the streams, the indexer's
+  scores of the longest sequence and the recurrent output gate come with Q7.)
+- **Q5** (`qwen4exp`, done): the configuration with a feed-forward kind
   per layer (`feed_forward_length`), the tensors and the MTP block with either, the reference's
   dense feed-forward. The mixture refuses a dense file by name, the server too until Q8. Test:
   the reference against llama.cpp's on Q3's files; every mixture test unchanged.
+  (`Config::feed_forward`, `FeedForward`, `Config::experts()` where only a mixture can be,
+  `Config::mixture_only`; `weights::FeedForwardWeights`, `Layer::moe()`.)
 - **Q6** (`blocks/indexer.rs`, `blocks/mixer.rs`, beside step 9): the indexer and the stream
   mixer out of `qwen4exp/device` into blocks over Q2's traits; the mixture calls them. Test: the
   `qwen4exp` GPU suites give the same bits; the 35B decode A B A B.

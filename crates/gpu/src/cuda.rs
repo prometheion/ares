@@ -35,6 +35,8 @@ impl Gpu for Cuda {
     type Lane = ares_cuda::Lane;
     type Parcel = ares_cuda::Parcel;
     type DflashKernels = ares_cuda::DflashKernels;
+    type IndexerKernels = ares_cuda::Q4Kernels;
+    type NgramKernels = ares_cuda::Q4Kernels;
 
     fn cuda_stream(stream: &ares_cuda::Stream) -> Option<&ares_cuda::Stream> {
         Some(stream)
@@ -1486,6 +1488,268 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
                 drafts,
                 probs,
                 sequences,
+            )
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Q4Kernels::load(device)?)
+    }
+
+    unsafe fn indexer_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::IndexerShape,
+        format: crate::KeyFormat,
+        eps: f32,
+        attn_rows: DevicePtr,
+        iq: DevicePtr,
+        raw: DevicePtr,
+        q_norm: DevicePtr,
+        k_norm: DevicePtr,
+        rope: DevicePtr,
+        u_out: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::indexer_window`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::indexer_window(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                eps,
+                attn_rows,
+                iq,
+                raw,
+                q_norm,
+                k_norm,
+                rope,
+                u_out,
+                carry,
+                carry_stride,
+                key_table,
+                key_pool,
+            )
+        }?)
+    }
+
+    unsafe fn indexer_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::IndexerShape,
+        which: CommitSet,
+        attn_rows: DevicePtr,
+        raw: DevicePtr,
+        rope: DevicePtr,
+        carry: DevicePtr,
+        carry_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::indexer_commit`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::indexer_commit(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                which,
+                attn_rows,
+                raw,
+                rope,
+                carry,
+                carry_stride,
+            )
+        }?)
+    }
+
+    unsafe fn block_scores(
+        &self,
+        stream: &Stream,
+        shape: crate::IndexerShape,
+        format: crate::KeyFormat,
+        attn_rows: DevicePtr,
+        u: DevicePtr,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        scores: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        max_blocks: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::block_scores`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::block_scores(
+                self, stream, shape, format, attn_rows, u, key_table, key_pool, scores, row0,
+                n_rows, max_blocks,
+            )
+        }?)
+    }
+
+    unsafe fn select(
+        &self,
+        stream: &Stream,
+        shape: crate::IndexerShape,
+        rule: crate::SelectionRule,
+        attn_rows: DevicePtr,
+        scores: DevicePtr,
+        tables: Option<DevicePtr>,
+        lists: DevicePtr,
+        counts: DevicePtr,
+        row0: u32,
+        n_rows: u32,
+        score_stride: u32,
+        cap: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::select`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::select(
+                self,
+                stream,
+                shape,
+                rule,
+                attn_rows,
+                scores,
+                tables,
+                lists,
+                counts,
+                row0,
+                n_rows,
+                score_stride,
+                cap,
+            )
+        }?)
+    }
+
+    unsafe fn hand_over(
+        &self,
+        stream: &Stream,
+        hands: DevicePtr,
+        counts: DevicePtr,
+        ranges: DevicePtr,
+        items: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::hand_over`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::hand_over(self, stream, hands, counts, ranges, items, n_rows)
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::NgramKernels<Cuda> for ares_cuda::Q4Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Q4Kernels::load(device)?)
+    }
+
+    unsafe fn ngram_decode(
+        &self,
+        stream: &Stream,
+        shape: crate::NgramShape,
+        fetched: DevicePtr,
+        emb: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::ngram_decode`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::ngram_decode(self, stream, shape, fetched, emb, n_rows)
+        }?)
+    }
+
+    unsafe fn ngram_gate(
+        &self,
+        stream: &Stream,
+        shape: crate::NgramShape,
+        eps: f32,
+        key: DevicePtr,
+        value: DevicePtr,
+        r: DevicePtr,
+        norm_key: DevicePtr,
+        norm_query: DevicePtr,
+        norm_conv: DevicePtr,
+        gated: DevicePtr,
+        nrm: DevicePtr,
+        gate_out: Option<DevicePtr>,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::ngram_gate`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::ngram_gate(
+                self, stream, shape, eps, key, value, r, norm_key, norm_query, norm_conv, gated,
+                nrm, gate_out, n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn ngram_window(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::NgramShape,
+        r: DevicePtr,
+        gated: DevicePtr,
+        nrm: DevicePtr,
+        taps: DevicePtr,
+        taps_type: GgmlType,
+        history: DevicePtr,
+        slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::ngram_window`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::ngram_window(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                r,
+                gated,
+                nrm,
+                taps,
+                taps_type,
+                history,
+                slot_stride,
+            )
+        }?)
+    }
+
+    unsafe fn ngram_commit(
+        &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: crate::NgramShape,
+        which: CommitSet,
+        nrm: DevicePtr,
+        history: DevicePtr,
+        slot_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::ngram_commit`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::ngram_commit(
+                self,
+                stream,
+                step,
+                dims,
+                shape,
+                which,
+                nrm,
+                history,
+                slot_stride,
             )
         }?)
     }

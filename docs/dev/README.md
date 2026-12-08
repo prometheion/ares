@@ -73,6 +73,7 @@ repository and are not needed to build, run or test Ares.
 | --- | --- | --- |
 | [`qwen35-architecture.md`](studies/qwen35-architecture.md) | kept with the code | The specification of `qwen35` (Qwen3.5 and Qwen3.8 dense), which the CPU reference implements, with its proof against llama.cpp |
 | [`qwen4exp-architecture.md`](studies/qwen4exp-architecture.md) | 2026-11-10 | The specification of `qwen4exp` (Qwen3.8 Flash-Next) |
+| [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | Qwen4-27B before its release: what transformers and llama.cpp say of the dense Qwen4, the guesses Ares plans with (shape H) and what follows for the file Ares reads |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
@@ -132,6 +133,7 @@ named, one variable for each file, the same in every crate:
 | `ARES_TEST_QWEN4_35B_ANSWERS` | answers an engine wrote, which `qwen4exp_35b` judges with the reference (the file's form is in that test) |
 | `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |
+| `ARES_TEST_Q4CAPTURE` | not a model: `crates/model/tools/q4capture` built against a llama.cpp with #33626, which `tests/qwen4_dense.rs` runs on the CPU on the made-up dense Qwen4 files |
 
 `git grep ARES_TEST_` lists the others (directories of captures, devices,
 ports, limits).

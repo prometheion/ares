@@ -134,7 +134,7 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
         return Err("the recording runs on one device: the store's layers are the model's".into());
     }
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     let opts = SessionOptions {
         model: ModelOptions {
@@ -155,8 +155,8 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
         n_layer: c.n_layer,
         wide: c.wide(),
         n_embd: c.n_embd,
-        used: c.experts.used,
-        n_experts: c.experts.count,
+        used: c.experts().used,
+        n_experts: c.experts().count,
     };
     let texts = args.get("--text-file").ok_or("--text-file A.txt,B.txt is needed")?;
     for path in texts.split(',') {
@@ -458,11 +458,16 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let limit: usize = args.get("--rows").map_or(Ok(usize::MAX), |v| v.parse())?;
     let only_generated = args.get("--only").is_some_and(|v| v == "generated");
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?;
+    let c = Config::from_gguf(&gguf)?.mixture_only()?;
     let w = Weights::load(&gguf, &c)?;
     println!(
         "{} layers, {} experts of which {} are picked, mixer rank {}, {} streams of {}",
-        c.n_layer, c.experts.count, c.experts.used, c.mixer_rank, c.n_stream, c.n_embd
+        c.n_layer,
+        c.experts().count,
+        c.experts().used,
+        c.mixer_rank,
+        c.n_stream,
+        c.n_embd
     );
     for path in inputs.split(',') {
         let (dims, rows) = load(path, limit)?;

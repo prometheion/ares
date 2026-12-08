@@ -390,7 +390,7 @@ fn time_choice(
     // The pools of K/V, and every expert of a layer in one of a few slots of
     // zeros: expert `e` in slot `e` modulo their number.
     let (layout, _) = Layout::new(gguf, c, w, placement, None)?;
-    let n_experts = c.experts.count;
+    let n_experts = c.experts().count;
     let mut pools = Vec::with_capacity(2);
     let mut slots = Vec::with_capacity(2);
     let mut tables = Vec::with_capacity(2);
@@ -407,7 +407,7 @@ fn time_choice(
         let l2 = u64::from(device.info().l2_cache_bytes);
         let count = (SLOTS_OVER_L2 * l2)
             .div_ceil(stride)
-            .max(2 * c.experts.used as u64)
+            .max(2 * c.experts().used as u64)
             .min(n_experts as u64)
             .max(1);
         let pool = DeviceBuffer::new(device, count * stride)?;

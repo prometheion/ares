@@ -36,7 +36,7 @@ pub fn step_rows(gguf: &Gguf, devices: &[Device], opts: &Options) -> Result<u32,
         .iter()
         .map(|d| memory_of(d.info().total_memory, ares_cuda::vram::vram_limit(d.ordinal())))
         .collect();
-    step_rows_for(&Config::from_gguf(gguf)?, &total, opts)
+    step_rows_for(&Config::from_gguf(gguf)?.mixture_only()?, &total, opts)
 }
 
 /// The memory a device of `total` bytes counts with for the rows of a step under `limit`: the
@@ -117,7 +117,7 @@ pub fn tier_want(
     placement: &Placement,
     room: &[u64],
 ) -> Result<TierWant, OpenError> {
-    let config = Config::from_gguf(gguf)?;
+    let config = Config::from_gguf(gguf)?.mixture_only()?;
     let weights = Weights::load(gguf, &config)?;
     let head = mtp.map(|file| MtpWeights::load(file, &config)).transpose()?;
     let device = (0..placement.n_devices()).find(|d| placement.part(&config, *d).head).unwrap_or(0);
@@ -148,7 +148,7 @@ pub fn tier_want(
 /// of that device's room already ([`Options::drafter_bytes`]).
 pub fn slot_floors(config: &Config, placement: &Placement) -> Vec<u64> {
     let all: u64 = placement.devices.iter().map(|d| d.experts).sum();
-    let mut store = StoreConfig::new(1, config.experts.used as u32, Vec::new(), 0);
+    let mut store = StoreConfig::new(1, config.experts().used as u32, Vec::new(), 0);
     store.cpu_serves = true;
     let per_slot = (store.vram_floor() as u64 * 11).div_ceil(10);
     placement
@@ -157,7 +157,7 @@ pub fn slot_floors(config: &Config, placement: &Placement) -> Vec<u64> {
         .map(|d| {
             // One expert of every layer the device holds slots for.
             let round = if placement.tensor.is_some() { all } else { d.experts };
-            let round = round / config.experts.count.max(1) as u64;
+            let round = round / config.experts().count.max(1) as u64;
             per_slot * round
         })
         .collect()
@@ -224,13 +224,13 @@ pub fn batch_rows(
     page_bytes: &[u64],
     asked: u32,
 ) -> Result<u32, OpenError> {
-    let config = Config::from_gguf(gguf)?;
+    let config = Config::from_gguf(gguf)?.mixture_only()?;
     let weights = Weights::load(gguf, &config)?;
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, None)?;
     let own = opts.part.own_rows();
     // A layer keeps a row's picks while a loan runs (`ExpertStore::scratch_floor`); a store
     // without the CPU half (`Serve::Stream`) keeps a step's, which this does not count.
-    let floor = config.experts.used as u64;
+    let floor = config.experts().used as u64;
     // Per device: the bytes of a slot of each of its layers, and of the
     // layers of each of its pools (slots of one size), the largest first: a
     // loan takes a piece of each.
@@ -294,7 +294,7 @@ pub fn place(
     devices: &[Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {
-    let config = Config::from_gguf(gguf)?;
+    let config = Config::from_gguf(gguf)?.mixture_only()?;
     let weights = Weights::load(gguf, &config)?;
     place_in(gguf, &config, &weights, devices, opts)
 }
@@ -310,7 +310,12 @@ pub fn page_parts(
     placement: &Placement,
 ) -> Result<Vec<(u64, u64)>, OpenError> {
     let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
-    page_parts_for(&Config::from_gguf(gguf)?, &multiprocessors, &opts.part, placement)
+    page_parts_for(
+        &Config::from_gguf(gguf)?.mixture_only()?,
+        &multiprocessors,
+        &opts.part,
+        placement,
+    )
 }
 
 /// The options of the MTP block's part beside a head's part opened with `part`

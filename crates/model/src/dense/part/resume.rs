@@ -28,16 +28,22 @@ use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::placement::Placement;
 
-/// The bytes of one sequence's recurrent state on device `index` of
-/// `placement`.
+/// The bytes of one sequence's state on device `index` of `placement`: the
+/// recurrent state of its recurrent blocks, and the carry of the indexer of its
+/// attention blocks that have one.
 pub fn state_slot_bytes(c: &Shape, placement: &Placement, index: usize, state: StateFormat) -> u64 {
     let r = &c.recurrent;
     let mut slot = SlotLayout::new();
     for (layer, slice) in placement.devices[index].blocks.iter().enumerate() {
-        let Some(slice) = slice.as_ref().filter(|s| !c.is_attention(layer) && !s.heads.is_empty())
-        else {
+        let Some(slice) = slice.as_ref().filter(|s| !s.heads.is_empty()) else {
             continue;
         };
+        if c.is_attention(layer) {
+            if let Some(indexer) = c.indexer(layer) {
+                slot.take(indexer.carry_bytes(c.attention.rope.dim));
+            }
+            continue;
+        }
         let n_k = slice.heads.len() as u32;
         let shape = ares_cuda::RecurrentShape {
             n_k_heads: n_k,
@@ -50,11 +56,14 @@ pub fn state_slot_bytes(c: &Shape, placement: &Placement, index: usize, state: S
     slot.bytes()
 }
 
-/// The bytes of one checkpoint on device `index`: its recurrent state, and the
-/// MTP block's carry row where the block is.
+/// The bytes of one checkpoint on device `index`: its state, and where the MTP
+/// block is, the block's carry: the last row of the residual (all its streams)
+/// and the block's indexer carry where its attention has an indexer.
 pub fn checkpoint_bytes(c: &Shape, placement: &Placement, index: usize, state: StateFormat) -> u64 {
-    let carry =
-        placement.mtp().filter(|draft| draft.device == index).map_or(0, |_| c.n_embd as u64 * 4);
+    let carry = placement.mtp().filter(|draft| draft.device == index).map_or(0, |_| {
+        c.wide() as u64 * 4
+            + c.attention_indexer().map_or(0, |ix| ix.carry_bytes(c.attention.rope.dim))
+    });
     state_slot_bytes(c, placement, index, state) + carry
 }
 

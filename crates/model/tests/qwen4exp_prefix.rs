@@ -251,14 +251,14 @@ fn rig(setup: &Setup) -> Rig {
 /// Brings every expert into a slot, so that no step leaves one to the CPU
 /// (whose arithmetic is not the device's: a made-up model has near ties).
 fn warm(model: &Qwen4Exp) {
-    let n_experts = model.config().experts.count as u32;
+    let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     assert!(
-        vram_slots >= model.config().n_layer * model.config().experts.count,
+        vram_slots >= model.config().n_layer * model.config().experts().count,
         "every expert has a slot"
     );
     model.take_store_stats();
