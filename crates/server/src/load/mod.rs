@@ -653,6 +653,12 @@ pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
     Ok(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?.is_dense())
 }
 
+/// Whether the builder of the dense model of `gguf` drafts with an MTP block: not a dense Qwen4's
+/// yet ([`dense::QWEN4_DENSE`]), whose file's block then drafts nothing by default.
+pub(crate) fn block_drafts(gguf: &Gguf) -> bool {
+    !matches!(dense_qwen4(gguf), Ok(true)) || dense::QWEN4_DENSE.mtp.is_ok()
+}
+
 /// Opens the model file of `options`; one that is not there may have been meant as a model by name.
 fn open(options: &LoadOptions) -> Result<Gguf, LoadError> {
     match Gguf::open(&options.model) {

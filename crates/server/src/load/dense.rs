@@ -294,6 +294,8 @@ struct Asked {
     promised: bool,
     vocabulary: Option<Arc<[u32]>>,
     projector: Option<Projector>,
+    /// The file has an MTP block the architecture's builder does not draft with yet.
+    block_unbuilt: bool,
 }
 
 impl Asked {
@@ -408,7 +410,19 @@ impl Asked {
             return Err(refuse("--context must be at least 1"));
         }
         let projector = open_projector(options, config.n_embd)?;
-        Ok(Self { kv, parallel, window, mtp, mtp_file, dflash, promised, vocabulary, projector })
+        let block_unbuilt = config.n_nextn == 1 && kind.mtp.is_err();
+        Ok(Self {
+            kv,
+            parallel,
+            window,
+            mtp,
+            mtp_file,
+            dflash,
+            promised,
+            vocabulary,
+            projector,
+            block_unbuilt,
+        })
     }
 
     /// Whether a model drafter takes part.
@@ -924,6 +938,10 @@ fn log_drafting(options: &LoadOptions, asked: &Asked, held: &[Held], placement: 
         match (asked.drafts(), &placement.draft) {
             (false, _) => match options.drafters {
                 Some(_) => "no drafters (--drafters none): no speculation".to_owned(),
+                None if asked.block_unbuilt => {
+                    "no model drafter (its MTP block is not built here yet): no speculation"
+                        .to_owned()
+                }
                 None => "no model drafter (the file has no MTP block): no speculation".to_owned(),
             },
             (true, Some(draft)) => format!(
