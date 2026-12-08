@@ -1083,3 +1083,99 @@ and from the drive, and until they do its links leave out the experts they miss.
 % on the branch). That cost follows every loan, not the pause, so lending the block's slots only
 while no sequence generates would not remove it; filling the block's slots first when a loan comes
 back might (issue text in the hand-back of #192).
+
+## The first load with a drafter, and unsloth's MTP file of 2026-12-07 (2026-12-08, branch `model/mtp-file-oom`, #231)
+
+The report: on the RTX 4080 16 GB, the 35B with unsloth's new MTP file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+sha256 09ee7bbe..., the same 32 tensors, types and shapes as the file of 2026-12-06, other weights) failed to
+load at 262,144 tokens every time and at 131,072 now and then, and a load that worked took about 126 s against
+17 s without a drafter. UD-Q4_K_XL here, `--parallel 1 --kv q8 --ram 10G`, a fresh `--models-dir` and a fresh
+expert profile (`XDG_CACHE_HOME`) for each first load, loads 1.4 to 19 (a correctness run; other agents built).
+
+**What fails here.** On these cards not memory: the load ends in the measurement of a step's price after the
+fill of the tiers (`measuring the price of a step: ... no outcome for the window of slot 0`, #231's error). The
+fill is a request (the warm-up text, 32 tokens written after it) when there is no expert profile yet; when its
+last step verified drafts, the windows wait for the next record to commit them, and the first probe of the
+measurement carried only its own commit. Every device refuses such a record, the engine fails, and so did the
+load of the drafter as it is. The warm-up writes the profile before the measurement (`fill_tiers`), so only the
+first form of a first load can hit this: the Q4 that the choice went on with, and every later load, filled from
+the profile, ran no warm-up and never failed (`runs/b-4070-256k-new.log`: the second load "found ... filled from
+it"). Every old-binary first load here ended loaded with Q4, undecided, and its next load would decide.
+
+**What this does not explain.** The tester's symptoms: a failed load at 262,144 tokens every time (here every
+form but the first loads), at 131,072 now and then, and about 126 s at every load (here only the first load
+after a fresh profile measures, and the second decides). The bug would explain them only if his loads ran the
+warm-up every time: no profile directory (no `--cache`, no absolute `XDG_CACHE_HOME`, no `HOME`), a profile
+that is "ignored", or one that "brought nothing into the tiers" (`tiers.rs`; the log's `expert profile` line
+says which). Memory was not tested in his setup either (16 GB, `--vram 14.8G`, `--ram 24G`, 262,144 tokens):
+the runs here are 12 GB cards with `--ram 10G --kv q8`, and page-locked RAM was not looked at. Both stay open
+until his log is in (testing-owed). Before the fix (e36045ef), first loads with the warm-up on the RTX 4070
+alone:
+
+| Drafter | Context | The drafter as it is |
+| --- | --- | --- |
+| the new file | 262,144 | failed 3 of 3: loaded with Q4, nothing decided |
+| the new file | 131,072 | failed 1 of 1 |
+| the model file's block | 262,144 | failed 1 of 1 |
+
+After it (b1fb095d, 54c5dc1b) every first load measured all three forms and kept one:
+
+| Drafter | Cards | Context | Drafts of three right: as it is, Q2, Q4 | Kept | First load |
+| --- | --- | --- | --- | --- | --- |
+| the new file | RTX 4070 | 262,144 | 1.44, 1.41, 1.40 / 1.53, 1.39, 1.53 / 1.48, 1.38, 1.47 | as it is (3 of 3) | 143-179 s |
+| the new file | RTX 4070 | 131,072 | 1.37, 1.37, 1.38 | as it is | 185 s |
+| the new file | RTX 4070 | 131,072, from a profile | 1.29, 1.45, not measured | Q2 | 328 s |
+| the file of 2026-12-06 | RTX 4070 | 262,144 | 1.09, 0.97, 1.12 / 1.14, 0.98, 1.05 | as it is | 175 and 369 s |
+| the model file's block | RTX 4070 | 262,144 | 1.13, 1.06, 1.07 / 1.14, 0.98, 1.06 | as it is | 147 and 361 s |
+| the new file | both cards | 262,144 | 1.71, 1.51, 1.59 / 1.62, 1.51, 1.59 | as it is | 154-196 s |
+| the new file | both cards | 131,072 | 1.59, 1.57, 1.65 | as it is | 139 s |
+
+The second load with the kept file took 44 s, 25 s of it the fill from the profile (the first load's four
+loads and three measurements are by design). The new file gets about a third more drafts of three right than
+the old one and the model file's block, on one card and on two.
+
+**Memory.** Nothing ran short on these cards (not his setup, see above): the peak VRAM (nvidia-smi every 0.5 s through the whole first
+load) was 11,703 to 11,767 MiB on the 12,282 MiB cards with any drafter and 11,659 without, under the plan's
+11.52 GiB (11,796 MiB). The plan counts the block: with the new file as it is the room for expert slots is
+7.95 GiB against 8.12 without a drafter, and the step buffers 398.2 MiB against 371.2. The tester's RAM is a
+machine's (62.6 GiB, no container), so a container's limit, which `MemAvailable` would not show, is not his case.
+
+**Does the new block pay? A B A B on one card.** RTX 4070 alone, UD-Q4_K_XL, `--context 65536 --parallel 1
+--kv q8 --ram 14G`, A `--drafters none`, B `--drafters <the new file>` (kept as it is, from the first load
+above), the same expert profile for all, `quiet.sh exclusive`, loads 1.40 to 1.47 at the starts, 20:45 to
+20:55. A summary of a 1,129-token and of a 31,983-token text, 384 tokens, greedy, `cache_prompt: false`; each
+run its own load (the first B ran before the first A):
+
+| Run | 1k prompt tok/s | 1k decode tok/s | 1k drafts accepted | 32k prompt tok/s | 32k decode tok/s | 32k drafts accepted |
+| --- | --- | --- | --- | --- | --- | --- |
+| B0 | 923 | 84.4 | 183 of 280 (65 %) | 2068 | 91.7 | 207 of 331 (63 %) |
+| A1 | 1118 | 84.7 | | 2102 | 77.8 | |
+| B1 | 414 | 85.8 | 160 of 233 (69 %) | 1151 | 98.9 | 180 of 278 (65 %) |
+| A2 | 1021 | 86.3 | | 2114 | 77.0 | |
+| B2 | 981 | 104.8 | 202 of 306 (66 %) | 2063 | 90.7 | 205 of 332 (62 %) |
+
+B1's fill read from the drive (32.1 s against 14.0 to 14.4 for the others), so its prompts are the drive's.
+Greedy decoding wrote another text at every load, the runs without a drafter included: the replies of any two
+runs part after 130 to 250 characters (the `token_hash` of each differs, `runs/ab-*.reply`), so each run read
+its own text, and decode speed and acceptance depend on it. The decode comparison rests on the 32k runs, where
+the three runs with the block agree and the two without it do: after a 32k text the block decodes 17 to 28 %
+faster (90.7 to 98.9 against 77.0 and 77.8). After 1k it is as fast in two runs, and B2's 104.8 came with a text
+no other run wrote, so whether that is the block or the text is open (testing-owed: repeat the 1k runs); prompts are 2 % slower at 32k and 4 to 17 % at 1k. 62 to 69 % of the
+drafts are accepted. The block of 2026-12-06 decoded stories 6 to 17 % faster on this card ("The MTP block's
+fixed costs" above), and its cost to short answers on one card (15 to 45 %) is what kept `mtp_by_default` off;
+short answers were not measured again here.
+
+Short answers in the same setup (three questions of 33 to 35 tokens, at most 64 tokens, A B A B from 20:55,
+loads 1.17 to 1.47; wall time of each request in ms, first and second run):
+
+| Question | Tokens written (A; B) | A none | B new block |
+| --- | --- | --- | --- |
+| the capital of France | 8; 8 | 416, 360 | 291, 439 |
+| three primes above 10 | 23 and 64; 64 and 56 | 558, 1013 | 1061, 930 |
+| days of a leap year (German) | 11; 11 | 349, 267 | 358, 265 |
+
+The short answers are as fast with the block as without, within the spread of two runs; the old block's 15 to
+45 % on this card does not show. What the server drafts with by default for the 35B is the block of the model
+file, though, and the UD-Q4_K_XL here (fetched 2026-12-05) carries the old one (1.13 of three above, against
+1.37 to 1.53 for the new file); whether unsloth's quants of 2026-12-07 carry the new one was not checked. Ares's
+table pins the separate file of 2026-12-06 (sha256 397b01d2...).

@@ -26,7 +26,7 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Feature | In one line |
 | --- | --- |
 | Speculative decoding | model drafts and the n-gram drafter; a step verifies as many drafts as pay, by their probability and the measured price of a step |
-| Drafters by kind | `--drafters mtp` or `dflash`: fetched from the official source where the model file carries none, written in 4 and 2 bits, the one that surely drafts as well in the fewest bits kept ([models.md](models.md#drafters)) |
+| Drafters by kind | `--drafters mtp` or `dflash`: fetched from the official source where the model file carries none, written in 4 and 2 bits, the one that surely drafts as well in the fewest bits kept; what cannot be decided is kept with its reason for that setup, and a model that does not load with its drafters is loaded without them ([models.md](models.md#drafters)) |
 | An MTP block on a mixture only where it pays | Flash-Next's block drafts by default where the first load with the devices and options did not measure it slower, twice, than the model without it; its experts share the tiers and a link leaves out what VRAM does not hold ([models.md](models.md#drafters)) |
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one (safetensors and `config.json`, such as RadixArk's for Qwen4 35B-A3B) as a `dflash` file in BF16 and Q8_0, and Q4_K_M through llama.cpp's quantizer; causal drafters run beside Inco AI's ([models.md](models.md#drafters)) |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |

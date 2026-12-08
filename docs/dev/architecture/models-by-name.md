@@ -180,6 +180,7 @@ removed by the next one: the temporary file is locked while it is written.
 <models-dir>/drafters/
   <model>-mtp-<source>-q4.gguf, -q2.gguf    what is chosen from; afterwards the one that is kept
   <model>-mtp-<source>.choice               what is kept, with the numbers it was chosen by
+  <model>-mtp-<source>.<setup>.held         what loaded without a decision with one setup, and why
   download/<repository>/<file>              a drafter while it comes; removed when both are written
 ```
 
@@ -209,8 +210,18 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
 - A row of a window that the model left (an expert that is on the drive) tests no draft: with Flash-Next and little RAM
   the second and the third draft are tested by fewer chains, and the number is less sure; the log says how many.
 - Fewer than 100 chains say nothing: the baseline is kept, so that it is not tried at every start. A baseline that
-  does not load (too large for the cards), a candidate that does not load, and a stop leave it undecided: the
-  model is served with what loaded, and the next load measures.
+  does not load (too large for the cards), a candidate that does not load, and a measurement that fails leave it
+  undecided: the model is served with what loaded, and that is kept with the reason in a `.held` file of the
+  setup (the devices, the limits, the context and the options of drafting, as the weigh's `.pays` files are,
+  `setup`), so the next load with that setup takes it without measuring (#231: measured again at every load, two
+  minutes each). Another setup decides for itself (the drafter as it is that did not fit at 262,144 tokens may
+  at 131,072), and nothing is removed. A stop is no result: nothing is written, and the next load measures.
+- A load that fails with its drafters, whatever the reason, is loaded again without them, with the error in the
+  log (`load`): a drafter is never the reason a model is not served. A load that fails without them fails (the
+  trunk is at fault, and nothing of the drafter is written), and a lack of room beside another model is made
+  room for, as before. Where no form of a drafter loaded and the model then loads without it, `none` is held for
+  the setup, and later loads with it leave the drafter out and say so. A baseline that loaded and was measured
+  and then does not load again writes nothing. Deleting a `.held` file measures again.
 
 With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and
 `ares_server::load` (tests, examples) use what was kept (of a download that
