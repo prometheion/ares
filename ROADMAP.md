@@ -8,9 +8,18 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 - the dense hybrids Qwen3.5 and Qwen3.8 (0.8B, 27B);
 - the mixtures Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4exp`).
 
-## 1. Qwen4 through the mixture pipeline
+## 1. Two pipelines, and Qwen4's parts for both (now)
 
-**Next:** the mixture side of step 2 comes first, with the Vulkan wiring, so that every speed fix below lands in the final structure and serves every mixture. Beside it run the fixes that do not touch the code it moves: #251, #246, #247, #230, #231. The rest of this step follows it.
+The code is cleaned up into a mixture pipeline and a dense pipeline, each for every model of its kind, on CUDA and Vulkan. A model adds only its layer graph and its tensors. Qwen4's parts are building blocks that both pipelines use: QSA with its indexer, the n-gram table, the gated residual and MTP. K and V in RAM belong to QSA, whatever the pipeline. So a dense Qwen4 such as the coming Qwen4-27B runs on the dense pipeline, and with K and V in RAM more of a card is left for its weights. The design is in `docs/dev/architecture/pipelines.md`, and the dense side has begun.
+
+Vulkan comes with it: the rebuild puts the mixture pipeline on the GPU interface, where the mixture's Vulkan kernels already are. Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
+
+- **For Qwen4-27B:** #254 an indexer of 16 heads of 256, if the released model keeps transformers' default.
+- **Every split for every model:** tensor and layer split for mixtures and dense models, with and without peer access, and a mixture's tensor split over more than two cards.
+
+## 2. Speed and correctness of the mixtures (after step 1)
+
+Every fix here lands in the final structure of step 1 and serves every mixture (and, where it is a Qwen4 part, the dense Qwen4 too). It takes in what is general in the study of Basalt's kernels: the stream mixers' read and write in one launch (#193), the chain of a layer's small launches (#265), the delta rule in prompts on tensor cores (#251), DFlash2's taps (#230), weight tiles read ahead in a ring for prompts and the experts of a decode step, and the draft head's top tokens without writing its logits. The 35B is measured again with the updated MTP block.
 
 Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one code path. They are meant for ordinary machines: one card first, then two, and a machine with 16 GB of RAM and about 4 GB of VRAM.
 
@@ -22,6 +31,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #192 the MTP block's experts in the tiers, and what the block still costs;
   - #258 a long prompt beside the MTP block ends with 507 on one card;
   - #247 a drafter that costs more than it gains is not used (a window priced by its rows' misses).
+  - #231 the drafter's first-load measurement that fails on 16 GB cards.
 - **The miss path and correctness:**
   - #183 the 35B's drift from the reference;
   - #168 near ties in wide steps;
@@ -43,17 +53,9 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #172 several prompts in one pass;
   - #173 a prompt of higher priority beside a paused pass.
 
-## 2. Two pipelines, and Qwen4's parts for both
+## 3-5. In parallel, once steps 1 and 2 have landed
 
-The code is cleaned up into a mixture pipeline and a dense pipeline, each for every model of its kind, on CUDA and Vulkan. A model adds only its layer graph and its tensors. Qwen4's parts are building blocks that both pipelines use: QSA with its indexer, the n-gram table, the gated residual and MTP. K and V in RAM belong to QSA, whatever the pipeline. So a dense Qwen4 such as the coming Qwen4-27B runs on the dense pipeline, and with K and V in RAM more of a card is left for its weights. The design is in `docs/dev/architecture/pipelines.md`, and the dense side has begun.
-
-Vulkan comes with it: the rebuild puts the mixture pipeline on the GPU interface, where the mixture's Vulkan kernels already are. Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
-
-- **For Qwen4-27B:** #254 an indexer of 16 heads of 256, if the released model keeps transformers' default.
-
-## 3-5. In parallel, once step 1 has landed
-
-The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mixtures, and SSD streaming run side by side: they touch different parts of the mixture pipeline.
+The dense Qwen4 (below, "Models" and step 1), DFlash and the prompt cache on mixtures, and SSD streaming run side by side: they touch different parts of the mixture pipeline.
 
 ## 3. DFlash and the prompt cache on mixtures
 
@@ -86,7 +88,7 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 
 ## 6. Vulkan: speed and what is left
 
-The mixture models come to Vulkan with step 2: their shaders exist, the kernels are behind the GPU interface, and the rebuild wires them in (#214 how a step hands missing experts to the decode kernels), so that every model runs on Vulkan as on CUDA. What is left after that is speed and the rarer paths (#42):
+The mixture models come to Vulkan with step 1: their shaders exist, the kernels are behind the GPU interface, and the rebuild wires them in (#214 how a step hands missing experts to the decode kernels), so that every model runs on Vulkan as on CUDA. What is left after that is speed and the rarer paths (#42):
 - **Prompts of mixtures:** many-row expert kernels on Vulkan (today a prompt runs the decode kernels in pieces of 8 rows), and an int8 tile path for devices without cooperative matrices (#216's rest).
 - **Integrated GPUs:** #256 Intel's subgroup width (the decode kernels spill), #255 prompt steps bounded by their measured price on a driver with a timeout, #207 one memory pool and a sampler without FP64.
 - **The fused read of the stream mixers** on Vulkan, which is correct but still slower than the separate chain (#42).
