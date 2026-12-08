@@ -140,6 +140,7 @@ impl Conductor {
                         counters.drafts_rejected += (made - accepted) as u64;
                         // Positions up to the first rejected one were tested;
                         // a draft no exact row tested was no draft.
+                        a.drafts.count_window(source, made.min(right + 1), right);
                         for i in 0..made.min(right + 1) {
                             let at = i.min(counters.drafts_tested_at[source].len() - 1);
                             counters.drafts_tested_at[source][at] += 1;

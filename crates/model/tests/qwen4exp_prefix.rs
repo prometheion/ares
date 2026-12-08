@@ -439,7 +439,7 @@ fn a_conversation_continued_over_several_turns_is_answered_as_without_a_cache() 
         for (turn, said) in warm.iter().enumerate().skip(1) {
             // The turn before ended in a tail whose state is its checkpoint:
             // everything of it but its last token comes from the cache.
-            let before = warm[turn - 1].usage;
+            let before = &warm[turn - 1].usage;
             assert!(
                 said.usage.cached_prompt_tokens + 1
                     >= before.prompt_tokens + before.completion_tokens,

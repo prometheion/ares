@@ -388,7 +388,7 @@ async fn the_reports_of_a_scripted_engine_reach_every_api() {
     let script = || {
         MockEngine::script(vec![
             text("ok"),
-            Step::Send(Event::Done { finish: FinishReason::StopString(1), usage }),
+            Step::Send(Event::Done { finish: FinishReason::StopString(1), usage: usage.clone() }),
         ])
     };
     let chat = json!({"model": "mock", "messages": [{"role": "user", "content": "a"}], "stop": ["x", "END"]});

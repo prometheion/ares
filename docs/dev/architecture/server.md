@@ -468,7 +468,13 @@ time of the prompt, `Usage::prompt_time`, over the rows it ran for it: the
 computed and the replayed), `eval time` (the tokens after the first over the
 time after the first token), `total time`, and `draft acceptance` (accepted of
 proposed, the mean length `1 + accepted / windows` and the mean chain
-`proposed / windows`, from the request's own counts, `Usage::drafts`). Until
+`proposed / windows`, from the request's own counts, `Usage::drafts`; at trace level
+then one `spec statistics` line for each source that drafted, from `Drafts::by_source`:
+the windows, the mean length, the drafts tested and accepted at each position of a draft
+(a draft is tested when those before it in its window were accepted, so the counts are the
+engine's `drafts_tested_at` and `drafts_accepted_at` for this request alone) and the share
+of the windows that accepted each position, as llama.cpp's `common_speculative_print_stats`
+does; the conductor fills them in `commit.rs` with the engine's own counters). Until
 2026-11-26 the end was one line of fields whose prompt rate divided the
 computed tokens by the time from the hand-over, queue and cache restore
 included (0.6 tokens/s for one token computed of 55). The same fields as

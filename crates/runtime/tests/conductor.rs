@@ -1001,6 +1001,47 @@ fn the_ngram_drafter_joins_the_model_drafter_when_there_is_one() {
     assert!(c.steps - before.steps < 80, "{c:?}");
 }
 
+/// The request's own counts of its drafts by source and position are the engine's counters for
+/// the request that ran alone (`Usage::drafts`, which the server writes into its log at trace
+/// level).
+#[test]
+fn a_request_counts_its_drafts_by_source_and_position_as_the_engine_does() {
+    let model = model(never_repeating);
+    let rt = runtime_with(&model, RuntimeConfig { window_rows: 8, ..config(true, 4096) }, |e| {
+        e.with_delay(Duration::from_micros(200)).without_sleeping()
+    });
+    alone(&rt, "written twice", Some(200));
+    let before = snapshot(&rt).counters;
+    let run = alone(&rt, "written twice", Some(200));
+    let c = snapshot(&rt).counters;
+    let drafts = run.usage.drafts.expect("the engine counts the request's drafts");
+    let by_source = drafts.by_source.as_ref().expect("a request with drafts has them by source");
+    for source in 0..ares_runtime::DRAFT_SOURCES {
+        for at in 0..ares_runtime::DRAFT_POSITIONS {
+            assert_eq!(
+                u64::from(by_source[source].tested[at]),
+                c.drafts_tested_at[source][at] - before.drafts_tested_at[source][at],
+                "tested at {at} of source {source}: {by_source:?}"
+            );
+            assert_eq!(
+                u64::from(by_source[source].accepted[at]),
+                c.drafts_accepted_at[source][at] - before.drafts_accepted_at[source][at],
+                "accepted at {at} of source {source}: {by_source:?}"
+            );
+        }
+    }
+    // The n-gram drafter made them, and the sums agree with the request's totals.
+    assert!(by_source[0].windows > 0 && by_source[0].accepted.iter().sum::<u32>() > 150);
+    assert_eq!(by_source[1], ares_api::SourceDrafts::default());
+    let accepted: u32 = by_source.iter().flat_map(|s| s.accepted).sum();
+    assert_eq!(accepted, drafts.accepted, "{drafts:?}");
+    assert_eq!(by_source.iter().map(|s| s.windows).sum::<u32>(), drafts.windows, "{drafts:?}");
+    // A request that drafted nothing has none.
+    let rt = runtime(&model, false);
+    let drafts = alone(&rt, "a text", Some(20)).usage.drafts.expect("counted");
+    assert_eq!((drafts.proposed, drafts.by_source.is_none()), (0, true));
+}
+
 #[test]
 fn the_model_hears_once_that_the_steps_that_measure_are_done() {
     // Their picks are no text's: Flash-Next's heat learns nothing from them.

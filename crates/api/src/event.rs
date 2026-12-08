@@ -68,8 +68,14 @@ pub struct Progress {
     pub elapsed: std::time::Duration,
 }
 
+/// The positions of a draft that [`Drafts::by_source`] tells apart; later ones count as the last.
+pub const DRAFT_POSITIONS: usize = 16;
+
+/// Where drafts come from: the n-gram drafter (0), an MTP block (1), a DFlash drafter (2).
+pub const DRAFT_SOURCES: usize = 3;
+
 /// The drafts of one request ([`Usage::drafts`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drafts {
     /// Draft tokens the request's windows carried to be verified.
     pub proposed: u32,
@@ -77,6 +83,38 @@ pub struct Drafts {
     pub accepted: u32,
     /// The windows that carried drafts: the steps that verified some.
     pub windows: u32,
+    /// The same by where the drafts came from and their position in the draft; `None` until a
+    /// window carried drafts.
+    #[serde(default)]
+    pub by_source: Option<Box<[SourceDrafts; DRAFT_SOURCES]>>,
+}
+
+/// The drafts of one request that one source made, by their position in the draft
+/// ([`Drafts::by_source`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDrafts {
+    /// The windows that carried drafts of this source.
+    pub windows: u32,
+    /// Drafts put to the test at each position: a draft is tested when every draft before it in
+    /// its window was accepted, so a draft after the first rejected one does not count.
+    pub tested: [u32; DRAFT_POSITIONS],
+    /// Those of them the model's picks confirmed.
+    pub accepted: [u32; DRAFT_POSITIONS],
+}
+
+impl Drafts {
+    /// Counts one window of `source` ([`DRAFT_SOURCES`]) that carried drafts: `tested` of them
+    /// were put to the test, the first `accepted` of those were confirmed.
+    pub fn count_window(&mut self, source: usize, tested: usize, accepted: usize) {
+        let by_source = self.by_source.get_or_insert_with(Default::default);
+        let counts = &mut by_source[source.min(DRAFT_SOURCES - 1)];
+        counts.windows += 1;
+        for place in 0..tested {
+            let at = place.min(DRAFT_POSITIONS - 1);
+            counts.tested[at] += 1;
+            counts.accepted[at] += u32::from(place < accepted);
+        }
+    }
 }
 
 /// The probability of a generated token and of the alternatives it had.
@@ -124,7 +162,7 @@ pub enum FinishReason {
 /// the same request never share, and the replayed rows and the drafts depend
 /// on what else ran and on the drafts that were allowed; they are left out of
 /// the comparison.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// All tokens of the prompt, including the cached ones.
     pub prompt_tokens: u32,
@@ -179,6 +217,30 @@ impl Eq for Usage {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_counts_its_tested_drafts_by_source_and_position() {
+        let mut drafts = Drafts::default();
+        assert!(drafts.by_source.is_none());
+        // Four drafts made, the first two accepted, the third rejected: three were tested.
+        drafts.count_window(1, 3, 2);
+        // Nothing accepted: only the first was tested.
+        drafts.count_window(1, 1, 0);
+        drafts.count_window(0, 2, 2);
+        let by_source = drafts.by_source.as_ref().unwrap();
+        assert_eq!(by_source[1].windows, 2);
+        assert_eq!(by_source[1].tested[..4], [2, 1, 1, 0]);
+        assert_eq!(by_source[1].accepted[..4], [1, 1, 0, 0]);
+        assert_eq!(by_source[0].windows, 1);
+        assert_eq!(by_source[0].tested[..3], [1, 1, 0]);
+        assert_eq!(by_source[0].accepted[..3], [1, 1, 0]);
+        assert_eq!(by_source[2], SourceDrafts::default());
+        // Positions past the last place count at the last.
+        drafts.count_window(2, DRAFT_POSITIONS + 3, DRAFT_POSITIONS + 3);
+        let last = drafts.by_source.as_ref().unwrap()[2];
+        assert_eq!(last.tested[DRAFT_POSITIONS - 1], 4);
+        assert_eq!(last.accepted[DRAFT_POSITIONS - 1], 4);
+    }
 
     #[test]
     fn only_text_and_probabilities_are_non_terminal() {

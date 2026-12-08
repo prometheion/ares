@@ -229,11 +229,11 @@ pub struct DeviceTimes {
 
 /// The positions of a draft that [`Counters`] tells apart; later ones count as
 /// the last.
-pub const DRAFT_POSITIONS: usize = 16;
+pub const DRAFT_POSITIONS: usize = ares_api::DRAFT_POSITIONS;
 
 /// Where drafts come from, for the statistics: the n-gram drafter, an MTP block, a
 /// DFlash drafter.
-pub const DRAFT_SOURCES: usize = 3;
+pub const DRAFT_SOURCES: usize = ares_api::DRAFT_SOURCES;
 
 /// Counts that go with the times.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
