@@ -1540,6 +1540,111 @@ impl DeviceModel for Towered {
     }
 }
 
+/// A device part that keeps the rows of each step and how far the step said it had got when
+/// the part's enqueue came back (`StepContext::share`, as the runtime encodes it).
+struct Watched {
+    part: Box<dyn DeviceModel>,
+    seen: Arc<Mutex<Vec<(u32, u32)>>>,
+}
+
+impl DeviceModel for Watched {
+    fn logits_per_row(&self) -> u32 {
+        self.part.logits_per_row()
+    }
+    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+        let out = self.part.enqueue(step);
+        let share = step.share.load(std::sync::atomic::Ordering::Relaxed);
+        self.seen.lock().unwrap().push((step.record.rows(), share));
+        out
+    }
+    fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
+        self.part.wait(end)
+    }
+    fn picked(&mut self, picks: &[Pick]) {
+        self.part.picked(picks)
+    }
+    fn logit_tokens(&self) -> ares_cuda::DevicePtr {
+        self.part.logit_tokens()
+    }
+    fn model_drafts(&self) -> Option<ModelDrafts> {
+        self.part.model_drafts()
+    }
+    fn transfer(
+        &mut self,
+        cx: &TransferContext<'_>,
+        item: &mut DeviceTransfer,
+    ) -> Result<(), ModelError> {
+        self.part.transfer(cx, item)
+    }
+    fn model_draft_ms(&mut self) -> f64 {
+        self.part.model_draft_ms()
+    }
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        self.part.model_draft_probs(out)
+    }
+    fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
+        self.part.rows_not_exact(out)
+    }
+    fn paused(&self) -> bool {
+        self.part.paused()
+    }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
+}
+
+/// A step wider than the decode kernels that is not read layer by layer says how far it has
+/// got as the host goes through its layers (#86): when a part's enqueue comes back its
+/// layers are through the host, so on one device such a step has said all of it, and under a
+/// split the device with the last layers has; a step of a few rows says nothing.
+#[test]
+fn a_wide_step_that_is_no_pass_says_how_far_it_has_got() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(1);
+    let n_layer = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_layer;
+    let full = ares_runtime::share_of(1, 1);
+    for placement in placements() {
+        let devices = open_devices(placement);
+        // Steps of up to 32 rows, none read layer by layer.
+        let mut opts = options(placement, n_layer, 16, MAX_ROWS, 32);
+        opts.pass_rows = 0;
+        let gguf = Gguf::open(&path).unwrap();
+        let inner = Arc::new(
+            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (part, kept) = (inner.clone(), seen.clone());
+        let model: Arc<dyn Model> =
+            Arc::new(made(&inner, Cache::Off).open(move |cx| {
+                Ok(Box::new(Watched { part: part.open(cx)?, seen: kept.clone() }))
+            }));
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            ..RuntimeConfig::default()
+        };
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        let answer = ask(&runtime, 1, &prompt(30, 5), 4);
+        runtime.shutdown();
+        assert_eq!(answer.len(), 4, "{placement:?}");
+        let seen = seen.lock().unwrap().clone();
+        let wide: Vec<u32> = seen.iter().filter(|(rows, _)| *rows > 8).map(|s| s.1).collect();
+        let narrow: Vec<u32> =
+            seen.iter().filter(|(rows, _)| (1..=8).contains(rows)).map(|s| s.1).collect();
+        eprintln!("{placement:?}: wide steps' shares {wide:?}, narrow steps' {narrow:?}");
+        assert!(!wide.is_empty(), "{placement:?}: no step of more than 8 rows: {seen:?}");
+        assert!(wide.iter().all(|s| *s > 0), "{placement:?}: a wide step said nothing: {seen:?}");
+        assert_eq!(wide.iter().max(), Some(&full), "{placement:?}: {seen:?}");
+        assert!(narrow.iter().all(|s| *s == 0), "{placement:?}: a narrow step said: {seen:?}");
+    }
+}
+
 /// The greedy tokens of the CPU reference after `prompt`, whose rows `inputs.rows` are an
 /// image's at the rotary positions `spans` gives every cell.
 fn reference_answer_with(

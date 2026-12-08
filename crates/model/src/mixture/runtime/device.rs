@@ -3,6 +3,7 @@
 //! [`Flow`] the device threads share.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ares_cuda::{Device, DevicePtr, Event, MAX_BATCH, StepRecord, Stream};
 use ares_runtime::{
@@ -416,6 +417,13 @@ impl Qwen4ExpDevice {
                 let (index, routing) = (self.index, &self.routing);
                 let turn = Turn { part, index, env: &env, routing, pass: false };
                 wide_layer(&self.flow, i, &mut [turn])?;
+                // A wide step that is not a pass says how far it has got (#86): the host is
+                // through a layer once the device has routed it and the layer's experts are
+                // brought, so the model's layers before and this part's so far are done. Under
+                // a split the most of the devices' counts is the step's.
+                let done = (self.part.layer_range().start + i + 1) as u64;
+                let share = ares_runtime::share_of(done, self.model_layers as u64);
+                step.share.fetch_max(share, Ordering::Relaxed);
             }
             self.flow.pump()?;
         }
