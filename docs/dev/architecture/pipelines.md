@@ -265,8 +265,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
    order. The norm weight and the matrices that read a half's input are one list
    (`Part::readers`), which both the tensor split's merge and the default `read_half` use. The
    merge stands in for the default `read_half` and `write_half`, so an architecture that
-   overrides either sets `DenseArchitecture::TENSOR_SPLIT` to false and the estimate and the
-   part refuse a tensor split for it by name. The ledger's names start with the
+   overrides either set `DenseArchitecture::TENSOR_SPLIT` to false and the estimate and the
+   part refused a tensor split for it by name. Since Q10 a residual of several streams is the
+   pipeline's too (the merge sums the partial results alone, the sum is written into the
+   streams, and the architecture's own read reads the next half's input from them on every
+   device): `qwen4exp::Architecture` overrides both and keeps `TENSOR_SPLIT` true; only an
+   architecture that reads or writes a half another way still sets it to false. The ledger's names start with the
    architecture's name (`A::NAME`, `A::MTP_LABEL`); for `qwen35` they are what they were. Tests: the host suite and the dense GPU suites on CUDA and Vulkan; the 27B decode
    A B A B, 23.635 against 23.637 ms a step: no difference
    ([experiments/pipelines.md](../experiments/pipelines.md)).
@@ -442,8 +446,8 @@ parentheses where an agent runs now):
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
   (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
-  indexer's dense limit; a tensor split, an MTP block and DFlash are refused by name (a row
-  past the limit was until chunk C); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  indexer's dense limit; an MTP block and DFlash are refused by name (a row past the limit
+  was until chunk C, a tensor split until Q10); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
   layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
