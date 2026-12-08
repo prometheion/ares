@@ -63,7 +63,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
 | Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `Mat`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `Mat`, `DeviceWeights`) | Twice (`Layout::{push, floats, rows, columns}`, `value_ranges`, `Mat`). Which tensor goes where is the architecture's |
 | The layouts of the weights, measured at load | `choose.rs` (`Chooser`, `Layouts`, `Balance`) | none: every dense matrix in the file's layout | Pipeline in a model. The mixture lacks it |
-| Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime/meeting.rs` (`Meeting<T>`) | Twice (issue #50) |
+| Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime.rs`, `runtime/parts.rs` (`Meeting<T>`) | One since step 9: `pipeline/meeting.rs` (`Meeting<T>`, and `Tally<T>` on it, which `Balance` is) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
 | Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
@@ -284,7 +284,10 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `Profile<N>` over a pipeline's `N` phases, with the merges of a tensor split, the copies of
    the prefix cache and the pause of the mixture's for both; `dense::Profile` and
    `qwen4exp::device::Profile` name it with their phases); `Meeting` and `Balance` on
-   one rendezvous; the weight arena's `Layout` and `Mat`; the halves of the `Model` and
+   one rendezvous (done: `pipeline/meeting.rs`, the mixture's `Meeting<T>` with a limit of its
+   own and arrivals that do not wait, and `Tally<T>` on it, where each device tells a value once
+   a round, gives up for the default or goes on alone when one does not tell in time; the dense
+   `Balance` is a `Tally`); the weight arena's `Layout` and `Mat`; the halves of the `Model` and
    `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
 10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of

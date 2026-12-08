@@ -32,9 +32,9 @@ use super::super::placement::PartPlan;
 use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
-use super::meeting::Meeting;
 use super::{Qwen4Exp, pass, widest_rows};
 use crate::blocks::far::FarPool;
+use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
 
