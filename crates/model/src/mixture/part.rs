@@ -74,8 +74,8 @@ pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, 
 
 use super::board::Board;
 use super::load::{
-    AttentionW, CoreW, DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, RecurrentW,
-    Role, SharedW,
+    AttentionW, DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, RecurrentW, Role,
+    SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
@@ -1155,7 +1155,7 @@ impl Part {
     /// Whether the part computes a share of the recurrent or attention half
     /// of its layer `i`.
     pub fn has_core(&self, i: usize) -> bool {
-        self.w.layers.get(i).is_some_and(|l| !matches!(l.core, CoreW::None))
+        self.w.layers.get(i).is_some_and(|l| !matches!(l.core, MixerW::Empty))
     }
 
     fn at(&self, offset: u64) -> DevicePtr {
@@ -2010,7 +2010,7 @@ impl Part {
     fn read(
         &mut self,
         stream: &Stream,
-        mixer: &MixerW,
+        mixer: &StreamMixerW,
         write: Option<ReadWrite>,
         inj: Option<DevicePtr>,
         m: DevicePtr,
@@ -2237,15 +2237,15 @@ impl Part {
         // The residual streams before this layer are in place now.
         self.dflash_tap(env, layer.layer)?;
         let own = match &layer.core {
-            CoreW::Recurrent(r) => {
+            MixerW::Recurrent(r) => {
                 self.recurrent(env, i, r)?;
                 true
             }
-            CoreW::Attention(a) => {
+            MixerW::Attention(a) => {
                 self.attend(env, i, a)?;
                 true
             }
-            CoreW::None => false,
+            MixerW::Empty => false,
         };
         self.pending = Some(Pending::Core {
             own,
@@ -2289,7 +2289,7 @@ impl Part {
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
         match &layer.core {
-            CoreW::Recurrent(r) => {
+            MixerW::Recurrent(r) => {
                 self.swap(env, Some(self.exchange_no(env, i, X_CORE_INPUT)), None, None)?;
                 self.prepare_arrival(env.stream, rows)?;
                 self.recurrent(env, i, r)?;
@@ -2298,8 +2298,8 @@ impl Part {
                     exchange: Some(self.exchange_no(env, i, X_CORE_PARTIAL)),
                 });
             }
-            CoreW::Attention(_) => return Err(invalid("an attention layer on a worker")),
-            CoreW::None => {}
+            MixerW::Attention(_) => return Err(invalid("an attention layer on a worker")),
+            MixerW::Empty => {}
         }
         // The mixer writes the input of the mixture of experts straight into
         // this layer's buffer. The shared expert's scalar gate is computed
@@ -2506,6 +2506,7 @@ impl Part {
         let s = self.f.s;
         let geo = self.f.geo;
         let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
+        let ix = a.indexer.ok_or_else(|| invalid("an attention layer without its indexer"))?;
         let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
         let hq = self.attn_shape.n_head * self.attn_shape.head_dim;
         let deferred = env.segments.iter().any(|s| !s.direct);
@@ -2542,11 +2543,11 @@ impl Part {
             // the buffers hold, and nothing below looks at what comes of them.
             if !keys_only {
                 self.product(stream, &a.q, m, qg, rows)?;
-                self.product(stream, &a.indexer_q, m, iq, rows)?;
+                self.product(stream, &ix.q, m, iq, rows)?;
             }
             self.product(stream, &a.k, m, k_raw, rows)?;
             self.product(stream, &a.v, m, v, rows)?;
-            self.product(stream, &a.indexer_k, m, raw, rows)?;
+            self.product(stream, &ix.k, m, raw, rows)?;
             self.mark(stream, Phase::Dense)?;
             // Rows that only write keys prepare the keys alone: their buffers of queries
             // may hold fewer rows (`Options::whole_rows`).
@@ -2585,7 +2586,7 @@ impl Part {
                 0,
                 rows,
             )?;
-            let norms = (self.w.at(a.indexer_q_norm), self.w.at(a.indexer_k_norm));
+            let norms = (self.w.at(ix.q_norm), self.w.at(ix.k_norm));
             indexer.window::<Cuda>(
                 &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
                 keys,
@@ -2976,7 +2977,7 @@ impl Part {
     /// that holds experts only has none; its windows need nothing kept, and their
     /// commit nothing done.
     fn holds_state(&self) -> bool {
-        self.w.layers.iter().any(|l| l.ngram.is_some() || !matches!(l.core, CoreW::None))
+        self.w.layers.iter().any(|l| l.ngram.is_some() || !matches!(l.core, MixerW::Empty))
     }
 
     /// Whether the last step left draft windows that wait for their commit.
@@ -3051,7 +3052,7 @@ impl Part {
                     )?;
                 }
                 match (&layer.core, self.f.recurrent[i], self.f.attention[i]) {
-                    (CoreW::Recurrent(r), Some(at), _) => {
+                    (MixerW::Recurrent(r), Some(at), _) => {
                         self.rec.commit(
                             &self.layers,
                             stream,
@@ -3064,7 +3065,7 @@ impl Part {
                             self.f.slot_bytes,
                         )?;
                     }
-                    (CoreW::Attention(_), _, Some(at)) => {
+                    (MixerW::Attention(_), _, Some(at)) => {
                         let plan =
                             self.plan.as_ref().ok_or_else(|| invalid("the step had no plan"))?;
                         let kept = self
@@ -3088,7 +3089,7 @@ impl Part {
                             carry,
                         )?;
                     }
-                    (CoreW::None, _, _) => {}
+                    (MixerW::Empty, _, _) => {}
                     _ => return Err(invalid("a layer without its state")),
                 }
             }

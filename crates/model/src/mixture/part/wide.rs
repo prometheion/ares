@@ -32,8 +32,8 @@ use ares_cuda::{ExpertShape, PrefillChoice, PrefillPath};
 use ares_quant::act;
 
 use super::{
-    ActivationForm, CoreW, Device, DevicePtr, DeviceWeights, Event, ExpertRowKernels, Frame,
-    GgmlType, Kernels, MAX_BATCH, Mat, ModelError, MoeW, Options, Part, Phase, PinnedBuffer,
+    ActivationForm, Device, DevicePtr, DeviceWeights, Event, ExpertRowKernels, Frame, GgmlType,
+    Kernels, MAX_BATCH, Mat, MixerW, ModelError, MoeW, Options, Part, Phase, PinnedBuffer,
     Precision, Role, StepEnv, Stream, WeightLayout, invalid,
 };
 
@@ -133,13 +133,14 @@ fn dense_types(w: &DeviceWeights) -> Vec<GgmlType> {
     let mut types = Vec::new();
     for layer in &w.layers {
         match &layer.core {
-            CoreW::Recurrent(r) => {
+            MixerW::Recurrent(r) => {
                 types.extend([r.qkv.ty, r.z.ty, r.alpha.ty, r.beta.ty, r.out.ty])
             }
-            CoreW::Attention(a) => {
-                types.extend([a.q.ty, a.k.ty, a.v.ty, a.out.ty, a.indexer_q.ty, a.indexer_k.ty])
+            MixerW::Attention(a) => {
+                types.extend([a.q.ty, a.k.ty, a.v.ty, a.out.ty]);
+                types.extend(a.indexer.iter().flat_map(|ix| [ix.q.ty, ix.k.ty]));
             }
-            CoreW::None => {}
+            MixerW::Empty => {}
         }
         if let Some(shared) = &layer.moe.shared {
             types.extend([shared.gate.ty, shared.up.ty, shared.down.ty]);

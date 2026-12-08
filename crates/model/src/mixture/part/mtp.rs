@@ -50,7 +50,7 @@ use super::{
     ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
     wide,
 };
-use crate::mixture::load::{CoreW, DeviceWeights, Mat};
+use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::MtpWeights;
@@ -336,7 +336,7 @@ impl Part {
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
             })?;
-        let (CoreW::Attention(a), Some((mixer, _))) = (&layer.core, layer.mixers) else {
+        let (MixerW::Attention(a), Some((mixer, _))) = (&layer.core, layer.mixers) else {
             return Err(invalid("only an attention layer with its mixers writes keys alone"));
         };
         let rows = env.record.dims().n_rows;
