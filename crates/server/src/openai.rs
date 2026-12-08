@@ -263,7 +263,8 @@ async fn collect_one(mut reply: Generation, prompt_only: bool) -> Result<Collect
             Step::Progress(_) => {}
             Step::Pieces(pieces) => take(pieces),
             Step::Probs(more) => probs.extend(more),
-            Step::End(End { rest, finish, stop, usage, timings }) => {
+            Step::End(end) => {
+                let End { rest, finish, stop, usage, timings } = *end;
                 take(rest);
                 if prompt_only {
                     // The token the engine ran for is not part of the answer.
@@ -319,7 +320,10 @@ async fn collect(
         })
         .collect();
     // One prompt, however many completions of it.
-    let usage = done.iter().skip(1).fold(done[0].usage, |sum, c| add_completion(sum, c.usage));
+    let usage = done
+        .iter()
+        .skip(1)
+        .fold(done[0].usage.clone(), |sum, c| add_completion(sum, c.usage.clone()));
     Ok(json_response(head.complete(choices, usage, done[0].timings)))
 }
 
@@ -393,7 +397,7 @@ struct Shared {
 impl Shared {
     fn add(&self, usage: Usage) {
         let mut total = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        *total = Some(match *total {
+        *total = Some(match total.take() {
             None => usage,
             Some(sum) => add_completion(sum, usage),
         });
@@ -406,8 +410,8 @@ impl Shared {
             return Vec::new();
         }
         let mut events = Vec::new();
-        if include_usage && let Some(usage) = *self.usage.lock().unwrap_or_else(|p| p.into_inner())
-        {
+        let usage = self.usage.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if include_usage && let Some(usage) = usage {
             events.push(Ok(SseEvent::default().data(head.usage_chunk(usage))));
         }
         events.push(Ok(SseEvent::default().data("[DONE]")));
@@ -511,7 +515,8 @@ impl Chunks {
                     self.phase = Phase::Pull;
                     return Some(self.head.progress_chunk(&progress));
                 }
-                Phase::Ready(Step::End(End { rest, finish, stop, usage, timings })) => {
+                Phase::Ready(Step::End(end)) => {
+                    let End { rest, finish, stop, usage, timings } = *end;
                     self.enqueue(rest);
                     let finish = finish_reason(finish, self.calls);
                     self.phase = Phase::Finish { finish, stop, usage, timings };

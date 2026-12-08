@@ -456,7 +456,7 @@ impl Active {
             queued: self.stop.queued(),
             replayed_prompt_tokens: self.progress.replayed(self.replayed),
             prompt_time: self.stop.prompt_time(),
-            drafts: Some(self.drafts),
+            drafts: Some(self.drafts.clone()),
         }
     }
 

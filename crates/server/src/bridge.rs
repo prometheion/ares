@@ -57,7 +57,8 @@
 //! (from its 100th token, once in 3 s, as llama.cpp's `print_timings_tg`: the
 //! rate since the first token and over the last 3 s), and at its end the prompt's
 //! rate over the rows the engine ran for it, the rate of generation, the total
-//! and the drafts. The same in fields, for a program, is the debug line
+//! and the drafts (at trace level also how each source's drafts did at each position of a
+//! draft, [`tell_positions`]). The same in fields, for a program, is the debug line
 //! `request finished`.
 //!
 //! # Decisions
@@ -73,8 +74,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_api::{
-    DecisionOutcome, DecisionRequest, DecisionResult, DecisionSink, Engine, EngineStats, Event,
-    EventSink, FinishReason, GenerateRequest, Progress, RequestId, TokenProbs, Usage,
+    DRAFT_SOURCES, DecisionOutcome, DecisionRequest, DecisionResult, DecisionSink, Drafts, Engine,
+    EngineStats, Event, EventSink, FinishReason, GenerateRequest, Progress, RequestId, TokenProbs,
+    Usage,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
@@ -549,7 +551,7 @@ impl Run {
             Event::Logprobs(probs) => Ok(Item::Probs(probs)),
             Event::Done { finish, usage } => {
                 self.guard.disarm();
-                let timings = self.timings(usage).await;
+                let timings = self.timings(&usage).await;
                 let rate = |rate: Option<f64>| rate.map_or("-".to_owned(), |r| format!("{r:.1}"));
                 let count = |n: Option<u64>| n.map_or("-".to_owned(), |n| n.to_string());
                 let queued = usage.queued.map(|queued| queued.as_secs_f64() * 1e3);
@@ -606,7 +608,7 @@ impl Run {
     }
 
     /// The times of the request that just ended with `usage`.
-    async fn timings(&mut self, usage: Usage) -> Timings {
+    async fn timings(&mut self, usage: &Usage) -> Timings {
         let end = self.marks.end.load(Ordering::Acquire);
         let first = match self.marks.first.load(Ordering::Acquire) {
             0 => end,
@@ -614,7 +616,7 @@ impl Run {
         };
         // The engine's own counts of the request's drafts, or the difference of
         // its totals for a request that ran alone.
-        let drafts = match usage.drafts {
+        let drafts = match &usage.drafts {
             Some(drafts) => Some((u64::from(drafts.proposed), u64::from(drafts.accepted))),
             None => self.seat.drafts(&self.engine).await,
         };
@@ -768,7 +770,7 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
         prompt_ms + generated_ms,
         rows + timings.generated_tokens,
     );
-    if let Some(drafts) = usage.drafts.filter(|d| d.proposed > 0) {
+    if let Some(drafts) = usage.drafts.as_ref().filter(|d| d.proposed > 0) {
         let windows = f64::from(drafts.windows.max(1));
         tracing::info!(
             "request {id} draft acceptance = {:.5} ({:5} accepted / {:5} proposed), mean len = {:5.2}, mean chain = {:5.2}",
@@ -778,12 +780,44 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
             1.0 + f64::from(drafts.accepted) / windows,
             f64::from(drafts.proposed) / windows,
         );
+        tell_positions(id, drafts);
     } else if usage.drafts.is_none()
         && let Some((proposed, accepted)) = timings.drafts.filter(|d| d.0 > 0)
     {
         tracing::info!(
             "request {id} draft acceptance = {:.5} ({accepted:5} accepted / {proposed:5} proposed)",
             accepted as f64 / proposed as f64,
+        );
+    }
+}
+
+/// How the drafts of each source did at each position of a draft, one trace line per source
+/// that made some, laid out as llama.cpp's `common_speculative_print_stats`
+/// (`common/speculative.cpp` of <https://github.com/ggml-org/llama.cpp>, commit f6d944f, MIT; see
+/// THIRD-PARTY-NOTICES): the mean length, and the share of the windows that accepted each
+/// position (`#acc rate/pos`). The counts it comes from go beside it: the drafts put to the test
+/// at each position (only those after accepted ones are) and those accepted.
+fn tell_positions(id: RequestId, drafts: &Drafts) {
+    const NAMES: [&str; DRAFT_SOURCES] = ["ngram", "mtp", "dflash"];
+    if !tracing::enabled!(tracing::Level::TRACE) {
+        return;
+    }
+    let Some(by_source) = &drafts.by_source else { return };
+    for (name, counts) in NAMES.iter().zip(by_source.iter()).filter(|(_, c)| c.windows > 0) {
+        // Up to the last position that was tested.
+        let reach = counts.tested.iter().rposition(|n| *n > 0).map_or(0, |at| at + 1);
+        let list =
+            |text: &dyn Fn(usize) -> String| (0..reach).map(text).collect::<Vec<_>>().join(", ");
+        let windows = f64::from(counts.windows);
+        let accepted: u32 = counts.accepted.iter().sum();
+        tracing::trace!(
+            "request {id} spec statistics {name:>6}: #windows = {:4}, #tested = {:5}, #acc = {accepted:5}, #mean acc len = {:.2}, #tested/pos = ({}), #acc/pos = ({}), #acc rate/pos = ({})",
+            counts.windows,
+            counts.tested.iter().sum::<u32>(),
+            1.0 + f64::from(accepted) / windows,
+            list(&|at| counts.tested[at].to_string()),
+            list(&|at| counts.accepted[at].to_string()),
+            list(&|at| format!("{:.3}", f64::from(counts.accepted[at]) / windows)),
         );
     }
 }

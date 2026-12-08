@@ -260,7 +260,7 @@ impl Output {
 }
 
 /// How a reply ended.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Ending {
     /// `stop` or `length`.
     pub finish: &'static str,
@@ -488,7 +488,7 @@ impl Head {
             tools: &echo.tools,
             top_p: &echo.top_p,
             truncation: echo.truncation,
-            usage: ending.map(|ending| ending.usage.into()),
+            usage: ending.map(|ending| ending.usage.clone().into()),
             user: &echo.user,
             metadata: &echo.metadata,
             timings: ending.map(|ending| ending.timings.into()),

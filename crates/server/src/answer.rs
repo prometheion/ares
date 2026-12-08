@@ -75,7 +75,7 @@ async fn whole<W: Writer>(mut reply: Generation, mut writer: W) -> Result<Respon
         match reply.next().await? {
             Step::Pieces(pieces) => writer.take(pieces),
             Step::Probs(_) | Step::Progress(_) => {}
-            Step::End(end) => return Ok(json_response(writer.whole(end))),
+            Step::End(end) => return Ok(json_response(writer.whole(*end))),
         }
     }
 }
@@ -149,7 +149,7 @@ impl<W: Writer> Events<W> {
                 Ok(Step::Progress(progress)) => self.writer.progress(&progress, &mut self.queue),
                 Ok(Step::Probs(_)) => {}
                 Ok(Step::End(end)) => {
-                    self.writer.end(end, &mut self.queue);
+                    self.writer.end(*end, &mut self.queue);
                     self.over = true;
                 }
                 Err(error) => {

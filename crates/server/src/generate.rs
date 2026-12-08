@@ -205,7 +205,8 @@ pub(crate) enum Step {
     Pieces(Vec<Piece>),
     /// The probabilities of the tokens whose text went out.
     Probs(Vec<TokenProbs>),
-    End(End),
+    /// Boxed: the usage it carries is large.
+    End(Box<End>),
 }
 
 /// How a reply ended.
@@ -291,7 +292,13 @@ impl Generation {
                 Item::Probs(probs) => Step::Probs(probs),
                 Item::Done { finish, stopped_by, usage, timings } => {
                     let stop = stopped_by.and_then(|index| self.stops.get(index).cloned());
-                    Step::End(End { rest: self.sorter.finish(), finish, stop, usage, timings })
+                    Step::End(Box::new(End {
+                        rest: self.sorter.finish(),
+                        finish,
+                        stop,
+                        usage,
+                        timings,
+                    }))
                 }
             });
         }
