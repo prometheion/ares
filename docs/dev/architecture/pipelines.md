@@ -448,9 +448,10 @@ parentheses where an agent runs now):
   `ARES_TEST_QWEN4_T2`: on the RTX 4070 within 3.9e-5, every pick the reference's; its made-up
   layers move its logits little, so T1 at the kernels' sizes stays the test that tells errors
   apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens). *Left*: the indexer's selection past the dense limit (its window and
-  commit of the pooled keys in the dense part, and a plan of device-made lists, which needs a
-  constructor in `ares-gpu`, `Plan::listed`, over both backends' plans; the dense pipeline
-  caps a sequence at the limit until then); the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  commit of the pooled keys in the dense part, the kept keys of a draft window and their
+  commit, and the step's plan of device-made lists, whose constructor is `ares-gpu`'s now,
+  `Plan::listed`, one body for both backends' plans, which the mixture builds its plans past
+  the limit with; the dense pipeline caps a sequence at the limit until then); the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual

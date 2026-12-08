@@ -1577,6 +1577,8 @@ impl crate::Plan<Vulkan> for ares_vulkan::Plan {
         // SAFETY: the caller's guarantee.
         unsafe { ares_vulkan::Plan::on_device(self, vk(base)) }
     }
+
+    crate::attention::listed_plan!(ares_vulkan);
 }
 
 impl crate::PlanBuffers for ares_vulkan::PlanBuffers {

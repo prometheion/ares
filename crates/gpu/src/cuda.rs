@@ -1097,6 +1097,8 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
         // SAFETY: the caller's guarantee.
         unsafe { ares_cuda::Plan::on_device(self, base) }
     }
+
+    crate::attention::listed_plan!(ares_cuda);
 }
 
 impl crate::PlanBuffers for ares_cuda::PlanBuffers {

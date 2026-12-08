@@ -47,12 +47,11 @@ use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
-    ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnItem, AttnRow, AttnShape,
-    CacheFormat, CommitSet, Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event,
-    ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MAX_BATCH, MixerMatrix, PinnedBuffer, Plan, Planner,
-    Precision, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord,
-    Stream, WeightLayout,
+    ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnRow, CacheFormat, CommitSet,
+    Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event, ExpertChoice, ExpertKernels,
+    ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels, KeyFormat, LayerKernels,
+    ListHandOver, MAX_BATCH, MixerMatrix, PinnedBuffer, Plan, Planner, Precision, Q4Kernels,
+    ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord, Stream, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -81,7 +80,7 @@ use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
 use crate::blocks::indexer::{Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
-use ares_gpu::Cuda;
+use ares_gpu::{Cuda, ListedRow};
 
 use crate::blocks::invalid;
 use crate::blocks::kv;
@@ -1558,16 +1557,8 @@ impl Part {
         let step_pieces = (config.target_blocks / (n_rows * geo.kv_heads)).clamp(1, MAX_PIECES);
         let alone_pieces = (config.target_blocks / geo.kv_heads).clamp(1, MAX_PIECES);
         let cap = ix.max_ranges(0);
-        let mut plan = Plan {
-            rows: vec![AttnRow::default(); n_rows as usize],
-            row_ids: (0..n_rows).collect(),
-            ranges: vec![0; (n_rows * cap * 3) as usize],
-            needs_merge: true,
-            ..Plan::default()
-        };
         // Per row: its pieces of the converted list and of the exact list.
-        let mut lists = Vec::with_capacity(n_rows as usize);
-        let mut slots = 0;
+        let mut rows = Vec::with_capacity(n_rows as usize);
         for s in env.segments {
             let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
             let table = s.slot * stride;
@@ -1581,50 +1572,11 @@ impl Part {
                 };
                 let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
                 let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
-                plan.rows[row as usize] =
-                    AttnRow { table, pos, slot_base: slots, n_slots: converted + exact };
-                slots += converted + exact;
-                lists.push((row, converted, exact));
+                rows.push(ListedRow { row, table, pos, converted, exact });
             }
         }
-        // The items of the converted lists, then those of the exact lists: the
-        // two kinds run on different kernels, a launch each.
-        let mut hands = vec![ListHandOver::default(); n_rows as usize];
-        for exact_list in [false, true] {
-            let start = plan.items.len();
-            for &(row, converted, exact) in &lists {
-                let hand = &mut hands[row as usize];
-                let (pieces, first) = if exact_list {
-                    (hand.item_exact, hand.pieces_exact) = (plan.items.len() as u32, exact);
-                    (exact, converted)
-                } else {
-                    (hand.item_conv, hand.pieces_conv) = (plan.items.len() as u32, converted);
-                    (converted, 0)
-                };
-                for piece in 0..pieces {
-                    for kv_head in 0..geo.kv_heads {
-                        // Flag 1: the item reads converted entries.
-                        plan.items.push(AttnItem {
-                            table: plan.rows[row as usize].table,
-                            row0: row,
-                            n_rows: 1,
-                            kv_head,
-                            flags: u32::from(!exact_list),
-                            slot: first + piece,
-                            ..AttnItem::default()
-                        });
-                    }
-                }
-            }
-            if plan.items.len() > start {
-                let shape = AttnShape::for_vecs(geo.q_per_kv);
-                plan.groups.push((shape, start..plan.items.len()));
-            }
-        }
-        for (row, hand) in hands.iter_mut().enumerate() {
-            (hand.ranges_off, hand.kv_heads) = (row as u32 * cap * 3, geo.kv_heads);
-        }
-        plan.state_slots = slots;
+        let (plan, hands) =
+            <Plan as ares_gpu::Plan<Cuda>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
     }
