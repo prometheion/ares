@@ -745,3 +745,84 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial).unwrap();
     assert!(!files.choice().exists() && files.level(Level::Q2).exists());
 }
+
+/// What could not be decided is written down with the reason, so that the next load takes what
+/// loaded without measuring again (#231: the measurement failed at every load on a 16 GB card
+/// and took two minutes each time); where no form of it loads, the next load leaves it out.
+/// Deleting the file measures again. A stop is no result and writes nothing.
+#[test]
+fn what_could_not_be_decided_is_kept_with_its_reason_and_not_measured_again() {
+    let root = scratch("drafters-undecided");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source.clone())]));
+    let plan = plan_of(&options, Mode::Decide);
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    assert_eq!(choices(candidates), [FILE, Q2, Q4]);
+
+    // The drafter as it is does not load: Q4 is loaded and kept, with the reason.
+    let mut trial = Scripted::new(&[None, Some(0.8), Some(0.8)]);
+    let (_, drafter) = choose(wanted, files, candidates, &mut trial).unwrap();
+    assert_eq!(drafter, Drafter::File(files.level(Level::Q4)));
+    let text = fs::read_to_string(files.choice()).unwrap();
+    assert!(text.starts_with("q4\nencoder 1\nnothing was decided: "), "{text}");
+    assert!(text.contains("the drafter as it is does not load: file is too large"), "{text}");
+    let again = plan_of(&options, Mode::Decide);
+    assert_eq!((again.settled, again.open.len()), (vec![drafter], 0), "nothing is measured");
+
+    // Deleted, it is measured again; a stop writes nothing.
+    fs::remove_file(files.choice()).unwrap();
+    let plan = plan_of(&options, Mode::Decide);
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.stop_at = 1;
+    choose(wanted, files, candidates, &mut trial).unwrap();
+    assert!(!files.choice().exists());
+
+    // No form of it loads: the choice fails, and later loads leave it out.
+    let mut trial = Scripted::new(&[None, None, None]);
+    let error = choose(wanted, files, candidates, &mut trial).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("file is too large"), "{error}");
+    let text = fs::read_to_string(files.choice()).unwrap();
+    assert!(text.starts_with("none\nencoder 1\nno form of it loads: "), "{text}");
+    let without = plan_of(&options, Mode::Decide);
+    assert!(without.settled.is_empty() && without.open.is_empty(), "{without:?}");
+    assert!(source.exists(), "the operator's file stays");
+}
+
+/// A load that fails with its drafters is loaded without them, and says why: a drafter is never
+/// the reason a model is not served (#231). A load that fails without them fails, and another
+/// model's room is made, not worked around.
+#[test]
+fn a_model_that_does_not_load_with_its_drafters_is_loaded_without_them() {
+    let root = scratch("drafters-fallback");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source)]));
+    options.window = Some(4);
+    let mut asked: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut one = |options: &LoadOptions| {
+        let drafters = options.drafters.as_ref().map_or(0, Vec::len);
+        asked.push((drafters, options.window));
+        if drafters > 0 {
+            return Err(LoadError::Start("no outcome for the window of slot 0".into()));
+        }
+        super::super::host::load(options, Instant::now())
+    };
+    let loaded = load(&options, Mode::UseKept, &STOP, &mut one).unwrap();
+    loaded.unload();
+    assert_eq!(asked, [(1, Some(4)), (0, None)]);
+
+    let mut full = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        Err(LoadError::NoRoom("beside the other".into()))
+    };
+    let error = load(&options, Mode::UseKept, &STOP, &mut full).unwrap_err();
+    assert!(matches!(error, LoadError::NoRoom(_)), "{error}");
+    let mut broken = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        Err(LoadError::Model("a broken file".into()))
+    };
+    let error = load(&options, Mode::UseKept, &STOP, &mut broken).unwrap_err();
+    assert!(error.to_string().contains("a broken file"), "{error}");
+}

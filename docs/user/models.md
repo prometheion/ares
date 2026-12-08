@@ -137,7 +137,10 @@ the measurement is sure of it (one-sided 95 %, by the spread of its chains): whe
 as it is is kept. The log says the numbers. A drafter never changes what the model says, only how many drafts are accepted. This first load
 takes up to four loads and a minute of measuring; every load after it takes the kept file at once. It is in
 `drafters` of the models directory, with a `.choice` file beside it that says what was measured; delete that and the
-next load measures again. The download is deleted once both files are written and compared with it; a file
+next load measures again. Where the measurement cannot decide (the drafter as it is does not fit, or the measurement
+fails), what loaded is kept with the reason, and where no form of the drafter loads, the model is loaded without it
+and later loads leave it out: the `.choice` file says so, and deleting it tries again. A model that does not load
+with its drafters is loaded without them, and the log says why. The download is deleted once both files are written and compared with it; a file
 you named is never changed or deleted.
 
 **Without the network**, or with a wrong checksum, the model is loaded without that drafter and the log says so, with

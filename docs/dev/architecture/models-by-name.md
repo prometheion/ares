@@ -209,8 +209,14 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
 - A row of a window that the model left (an expert that is on the drive) tests no draft: with Flash-Next and little RAM
   the second and the third draft are tested by fewer chains, and the number is less sure; the log says how many.
 - Fewer than 100 chains say nothing: the baseline is kept, so that it is not tried at every start. A baseline that
-  does not load (too large for the cards), a candidate that does not load, and a stop leave it undecided: the
-  model is served with what loaded, and the next load measures.
+  does not load (too large for the cards), a candidate that does not load, and a measurement that fails leave it
+  undecided: the model is served with what loaded, and that is kept with the reason in the `.choice` file, so the
+  next load takes it without measuring (#231: measured again at every load, a first load took two minutes each
+  time). Where no form of it loads, `none` is kept, and later loads leave the drafter out and say so. Deleting the
+  file measures again. A stop is no result: nothing is written, and the next load measures.
+- A load that fails with its drafters, whatever the reason, is loaded again without them, with the error in the
+  log (`load`): a drafter is never the reason a model is not served. A load that fails without them fails, and a
+  lack of room beside another model is made room for, as before.
 
 With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and
 `ares_server::load` (tests, examples) use what was kept (of a download that

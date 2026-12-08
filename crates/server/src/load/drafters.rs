@@ -263,6 +263,8 @@ struct Files {
 enum Choice {
     AsItIs,
     Level(Level),
+    /// No form of it loaded at the first load: the model is loaded without it.
+    Without,
 }
 
 impl Choice {
@@ -270,11 +272,13 @@ impl Choice {
         match self {
             Choice::AsItIs => "file",
             Choice::Level(level) => level.name(),
+            Choice::Without => "none",
         }
     }
 
     fn of(name: &str) -> Option<Self> {
-        let all = [Choice::AsItIs, Choice::Level(Level::Q4), Choice::Level(Level::Q2)];
+        let all =
+            [Choice::AsItIs, Choice::Level(Level::Q4), Choice::Level(Level::Q2), Choice::Without];
         all.into_iter().find(|choice| choice.name() == name)
     }
 }
@@ -350,7 +354,7 @@ impl Files {
     /// What was chosen, where it is there.
     fn kept(&self) -> Option<Choice> {
         self.chosen().filter(|choice| match choice {
-            Choice::AsItIs => true,
+            Choice::AsItIs | Choice::Without => true,
             Choice::Level(level) => self.has(*level),
         })
     }
@@ -396,6 +400,7 @@ impl Candidate {
             Choice::AsItIs => "the drafter as it is",
             Choice::Level(Level::Q4) => "Q4",
             Choice::Level(Level::Q2) => "Q2",
+            Choice::Without => "the model without it",
         }
     }
 }
@@ -509,6 +514,13 @@ fn state(
         }
         Some(Choice::AsItIs) if as_it_is.is_some() => {
             return Ok(as_it_is.expect("just looked"));
+        }
+        Some(Choice::Without) => {
+            return Ok(State::Missing(format!(
+                "no form of it loaded at the first load with it ({}; delete that file to try \
+                 again)",
+                files.choice().display()
+            )));
         }
         _ => {}
     }
@@ -847,12 +859,35 @@ pub(super) fn load(
     let Some(Plan { options, mut settled, open, weigh }) = plan(options, mode, stop)? else {
         return one(options);
     };
-    let loaded = load_drafters(&options, &mut settled, open, stop, one)?;
-    match weigh {
-        Some((files, setup)) if !settled.is_empty() => {
-            weigh_block(loaded, &options, &settled, &files, &setup, stop, one)
+    let drafts = !settled.is_empty() || !open.is_empty();
+    let loaded =
+        load_drafters(&options, &mut settled, open, stop, one).and_then(|loaded| match weigh {
+            Some((files, setup)) if !settled.is_empty() => {
+                weigh_block(loaded, &options, &settled, &files, &setup, stop, one)
+            }
+            _ => Ok(loaded),
+        });
+    match loaded {
+        // Another model of this server makes room, and a stop loads nothing.
+        Err(LoadError::NoRoom(why)) => Err(LoadError::NoRoom(why)),
+        Err(error) if drafts && !stop.load(Ordering::Acquire) => {
+            // A drafter is never the reason a model is not served.
+            tracing::warn!(
+                "the model is loaded without its drafters, since the load with them failed: {error}"
+            );
+            one(&plain(&options))
         }
-        _ => Ok(loaded),
+        loaded => loaded,
+    }
+}
+
+/// `options` without a drafter, and without the options of drafting.
+fn plain(options: &LoadOptions) -> LoadOptions {
+    LoadOptions {
+        drafters: Some(Vec::new()),
+        window: None,
+        draft_vocabulary: None,
+        ..options.clone()
     }
 }
 
@@ -878,12 +913,7 @@ fn weigh_block(
     let begun = Instant::now();
     let Some(first) = acceptance::speed(&loaded, stop)? else { return Ok(loaded) };
     loaded.unload();
-    let plain_options = LoadOptions {
-        drafters: Some(Vec::new()),
-        window: None,
-        draft_vocabulary: None,
-        ..options.clone()
-    };
+    let plain_options = plain(options);
     let plain = one(&plain_options)?;
     let Some(without) = acceptance::speed(&plain, stop)? else { return Ok(plain) };
     plain.unload();
@@ -980,15 +1010,66 @@ fn choose<T: Trial>(
         candidates.len() + 1,
     );
     let begun = Instant::now();
-    let outcome = decide(candidates, trial)?;
+    let outcome = match decide(candidates, trial) {
+        Ok(outcome) => outcome,
+        Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
+        Err(error) if trial.stopped() => return Err(error),
+        Err(error) => {
+            // Written down, so that the next load does not try every form again.
+            let why = format!(
+                "no form of it loads: {error}\nmodel {} and drafter {}, by ares {}. Without this \
+                 file Ares tries again.",
+                files.about.model,
+                files.about.source,
+                env!("CARGO_PKG_VERSION")
+            );
+            match files.keep(Choice::Without, &why) {
+                Ok(()) => tracing::warn!(
+                    "drafter {kind}: no form of it loads, and later loads leave it out ({}; delete \
+                     that file to try again)",
+                    files.choice().display()
+                ),
+                Err(e) => {
+                    tracing::warn!("{}: {e}: the next load tries again", files.choice().display())
+                }
+            }
+            return Err(error);
+        }
+    };
     let chosen = &candidates[outcome.loaded_with];
     let seconds = begun.elapsed().as_secs_f64();
     if let Some(why) = &outcome.undecided {
-        tracing::warn!(
-            "drafter {kind}: nothing is decided, and the next load measures again: {why}; loaded \
-             with {}",
-            chosen.title()
+        if outcome.stopped {
+            tracing::warn!(
+                "drafter {kind}: nothing is decided, and the next load measures again: {why}; \
+                 loaded with {}",
+                chosen.title()
+            );
+            return Ok((outcome.loaded, chosen.drafter.clone()));
+        }
+        // What loaded is kept as it is, with the reason: a load that measures again
+        // would fail the same way, and it takes minutes.
+        let text = format!(
+            "nothing was decided: {why}\nmodel {} and drafter {}, by ares {}. Without this file \
+             Ares measures again.",
+            files.about.model,
+            files.about.source,
+            env!("CARGO_PKG_VERSION")
         );
+        match files.keep(chosen.choice, &text) {
+            Ok(()) => tracing::warn!(
+                "drafter {kind}: nothing is decided: {why}; loaded with {}, which later loads take \
+                 without measuring ({}; delete that file to measure again)",
+                chosen.title(),
+                files.choice().display()
+            ),
+            Err(e) => tracing::warn!(
+                "drafter {kind}: nothing is decided: {why}; loaded with {}, and the next load \
+                 measures again ({}: {e})",
+                chosen.title(),
+                files.choice().display()
+            ),
+        }
         return Ok((outcome.loaded, chosen.drafter.clone()));
     }
     let measured = super::join(
@@ -1025,6 +1106,11 @@ pub(super) trait Trial {
     fn measure(&mut self, loaded: &Self::Loaded) -> Result<Option<Measured>, LoadError>;
 
     fn unload(&mut self, loaded: Self::Loaded);
+
+    /// Whether a stop ended it: what it left is no result.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// How a choice ended: what is loaded, with which of the candidates, what was measured of which, and
@@ -1034,6 +1120,8 @@ struct Outcome<L> {
     loaded_with: usize,
     measured: Vec<(usize, Measured)>,
     undecided: Option<String>,
+    /// A stop ended it, which says nothing of the drafter.
+    stopped: bool,
 }
 
 /// Chooses among `candidates` the first that drafts as well as the first of all, the baseline: it is
@@ -1049,6 +1137,11 @@ fn decide<T: Trial>(
         loaded_with,
         measured,
         undecided: Some(why),
+        stopped: false,
+    };
+    let stopped = |loaded, loaded_with, measured| Outcome {
+        stopped: true,
+        ..undecided(loaded, loaded_with, measured, "it was stopped".to_owned())
     };
     let baseline = match trial.load(&candidates[0]) {
         Ok(loaded) => loaded,
@@ -1065,11 +1158,10 @@ fn decide<T: Trial>(
             return Err(error);
         }
     };
-    let stopped = || "it was stopped".to_owned();
     let mut measured = Vec::new();
     match trial.measure(&baseline) {
         Ok(Some(found)) => measured.push((0, found)),
-        Ok(None) => return Ok(undecided(baseline, 0, measured, stopped())),
+        Ok(None) => return Ok(stopped(baseline, 0, measured)),
         Err(error) => return Ok(undecided(baseline, 0, measured, error.to_string())),
     }
     let base = measured[0].1;
@@ -1078,7 +1170,13 @@ fn decide<T: Trial>(
         return Ok(undecided(baseline, 0, measured, why));
     }
     if !base.counts() || candidates.len() == 1 {
-        return Ok(Outcome { loaded: baseline, loaded_with: 0, measured, undecided: None });
+        return Ok(Outcome {
+            loaded: baseline,
+            loaded_with: 0,
+            measured,
+            undecided: None,
+            stopped: false,
+        });
     }
     let mut loaded = baseline;
     for (at, candidate) in candidates.iter().enumerate().skip(1) {
@@ -1094,16 +1192,22 @@ fn decide<T: Trial>(
             Ok(Some(found)) => {
                 measured.push((at, found));
                 if found.is_as_good_as(&base) {
-                    return Ok(Outcome { loaded, loaded_with: at, measured, undecided: None });
+                    return Ok(Outcome {
+                        loaded,
+                        loaded_with: at,
+                        measured,
+                        undecided: None,
+                        stopped: false,
+                    });
                 }
             }
-            Ok(None) => return Ok(undecided(loaded, at, measured, stopped())),
+            Ok(None) => return Ok(stopped(loaded, at, measured)),
             Err(error) => return Ok(undecided(loaded, at, measured, error.to_string())),
         }
     }
     trial.unload(loaded);
     let loaded = trial.load(&candidates[0])?;
-    Ok(Outcome { loaded, loaded_with: 0, measured, undecided: None })
+    Ok(Outcome { loaded, loaded_with: 0, measured, undecided: None, stopped: false })
 }
 
 /// The trial of a real load.
@@ -1139,6 +1243,10 @@ impl Trial for Real<'_> {
 
     fn unload(&mut self, loaded: Loaded) {
         loaded.unload();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 }
 
