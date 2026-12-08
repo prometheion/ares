@@ -220,8 +220,8 @@ impl Qwen4Exp {
             |build| self.build_flow(build, cx.ram, cx.device),
         )?;
 
-        // This part learns where its experts are, and its peer's ports.
-        let (flow, places, lendable, mask, peer, slots, n_slots) = {
+        // This part learns where its experts are, and its peers' ports.
+        let (flow, places, lendable, mask, peers, slots, n_slots) = {
             let build = self.meeting.lock();
             let build = &build.value;
             if let Some(block) = &mut block {
@@ -230,19 +230,22 @@ impl Qwen4Exp {
             }
             let _ = self.lone_rows.set(build.lone_rows);
             let _ = self.pass_span.set(build.pass_rows);
-            // Two devices on every layer: what the other tells this one.
-            let peer = self.placement.tensor.is_some().then(|| {
-                let other = 1 - index;
-                let lent =
-                    build.lent_at[other].as_ref().map(|at| at.address(build.lent_raw[other]));
-                Peer { lent, ..build.peers[other].clone() }
+            // Every device on every layer: what each tells the others.
+            let peers: Option<Vec<Peer>> = self.placement.tensor.is_some().then(|| {
+                (0..n)
+                    .map(|d| {
+                        let lent =
+                            build.lent_at[d].as_ref().map(|at| at.address(build.lent_raw[d]));
+                        Peer { lent, ..build.peers[d].clone() }
+                    })
+                    .collect()
             });
             (
                 build.flow.clone().ok_or_else(|| invalid("no flow was made"))?,
                 build.places[index].clone(),
                 build.lendable[index].clone(),
                 build.prune_mask.clone(),
-                peer,
+                peers,
                 build.slot_bytes[index],
                 build.n_slots[index],
             )
@@ -254,13 +257,15 @@ impl Qwen4Exp {
             }
             part.prepare_passes()?;
         }
-        let PartPlan { role, first, shares, head } = self.placement.part(c, index);
-        part.lend_rows(c, &PartShape { role, first, shares, head }, self.max_rows(), &lendable)?;
+        let plan = self.placement.part(c, index);
+        let PartPlan { role, first, shares, head, peers: n_peers } = plan;
+        let shape = PartShape { role, first, shares, head, peers: n_peers };
+        part.lend_rows(c, &shape, self.max_rows(), &lendable)?;
         if let Some(mask) = mask {
             part.set_prune_mask(mask);
         }
-        if let Some(peer) = peer {
-            open::connect(&mut part, &self.placement, c, index, peer)?;
+        if let Some(peers) = peers {
+            open::connect(&mut part, &self.placement, c, index, &peers)?;
         }
         let report = PartReport::of(&part, index, slots, n_slots, cx.ledger);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
@@ -429,13 +434,13 @@ impl Qwen4Exp {
         config.ram_bytes = reach;
         config.ram_piece = self.opts.ram_piece.unwrap_or(PIECE) as u64;
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None).map_err(|e| {
-            // With both devices on every layer each holds a share of the
+            // With every device on every layer each holds a share of the
             // experts of every layer, and every one of those needs its slots.
             let shared = self.placement.tensor.is_some()
                 && matches!(e, StoreError::Plan(ref text) if text.starts_with("device"));
             invalid(if shared {
                 format!(
-                    "{e}. Both devices hold a share of the experts of each of the {} layers; \
+                    "{e}. Every device holds a share of the experts of each of the {} layers; \
                      with the layers split between the devices (--split layer) each holds the \
                      slots of its own layers only",
                     c.n_layer
@@ -576,8 +581,8 @@ impl Qwen4Exp {
             *lendable = store.lendable_pieces(d);
         }
         let lent_of = |build: &Build, d: usize, rows: u32| {
-            let PartPlan { role, first, shares, head } = self.placement.part(c, d);
-            let shape = PartShape { role, first, shares, head };
+            let PartPlan { role, first, shares, head, peers } = self.placement.part(c, d);
+            let shape = PartShape { role, first, shares, head, peers };
             let opts = Options { max_rows: rows, own_rows: own, ..o.clone() };
             let mp = build.multiprocessors[d];
             let frame = Frame::new_in(c, &opts, &shape, mp, &build.lendable[d])?;

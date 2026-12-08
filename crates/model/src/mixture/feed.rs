@@ -431,9 +431,9 @@ impl Feed {
     }
 
     /// The model prunes: `mask` is the one its parts copy at the start of a
-    /// step, which the store writes from here on. With two devices on every
-    /// layer, `owner` is the mixer's index and, per layer and expert, 1 where
-    /// the other device owns the expert.
+    /// step, which the store writes from here on. With every device on every
+    /// layer, `owner` is the mixer's index and, per layer and expert, the device
+    /// that owns the expert ([`super::Placement::owners`]).
     pub(super) fn set_prune(
         &mut self,
         mask: Arc<PruneMask>,
@@ -1061,7 +1061,7 @@ impl FeedPrune {
         let n = self.n_experts;
         let owned = |e: u32| match &self.owner {
             None => true,
-            Some((mixer, owner)) => (owner[layer * n + e as usize] != 0) == (index != *mixer),
+            Some((_, owner)) => usize::from(owner[layer * n + e as usize]) == index,
         };
         let mut pruned = 0u64;
         let mut stood_in = 0u64;

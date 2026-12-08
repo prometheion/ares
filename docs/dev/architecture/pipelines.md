@@ -543,7 +543,15 @@ context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `mempl
   and the indexer on every device; cut by rank and once are not built, and nothing measured
   chooses among them yet.
 - How the mixture's tensor split takes N devices (the owner, 2026-12-08: every split on as many
-  cards as a machine has). Today it is one mixer and one worker; the plan (roles of one mixer and
-  N-1 workers, the exchange's kernels over arrays of arrivals and departures, a route per pair)
-  is in chunk D's hand-back. The dense pipeline's splits and the mixture's split by layers take
-  N devices already.
+  cards as a machine has). Built (chunk E): one mixer and N-1 workers; the mixer takes its
+  share of a recurrent layer's key heads and the workers the rest in even shares in their
+  order; experts are owned by a device index (`Placement::owners`, the mixer's table
+  `peer_owners`), dealt over all devices by room or by a recorded routing; the exchange's
+  kernels take regions of arrivals (summed in the order of the workers) and lists of
+  departures; `--split tensor` takes any number of devices. Open: N=3 on a machine with three
+  cards (two here: N=2 runs through the new shapes with the same bits, the kernels take three
+  peers on one card); the roles trial over N (it times two; more are placed by their reads'
+  speed, the workers' shares even, not by their speeds); a route per pair (today one route
+  for all pairs, the peer route only when every pair has it); the default by measurement (the
+  load does not put more than two devices on every layer unless asked). The dense pipeline's
+  splits and the mixture's split by layers take N devices already.

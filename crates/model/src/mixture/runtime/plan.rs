@@ -253,8 +253,8 @@ pub fn batch_rows(
         let wide = Options { max_rows: rows, own_rows: own, ..opts.part.clone() };
         let narrow = Options { max_rows: own, own_rows: 0, ..opts.part.clone() };
         let fits = devices.iter().enumerate().all(|(d, device)| {
-            let PartPlan { role, first, shares, head } = placement.part(&config, d);
-            let shape = PartShape { role, first, shares, head };
+            let PartPlan { role, first, shares, head, peers } = placement.part(&config, d);
+            let shape = PartShape { role, first, shares, head, peers };
             let mp = device.info().multiprocessors;
             let (Ok(f), Ok(g)) =
                 (Frame::new(&config, &wide, &shape, mp), Frame::new(&config, &narrow, &shape, mp))
@@ -344,8 +344,8 @@ pub fn page_parts_for(
 ) -> Result<Vec<(u64, u64)>, OpenError> {
     let mut parts = Vec::with_capacity(multiprocessors.len());
     for (index, multiprocessors) in multiprocessors.iter().enumerate() {
-        let PartPlan { role, first, shares, head } = placement.part(config, index);
-        let shape = PartShape { role, first, shares, head };
+        let PartPlan { role, first, shares, head, peers } = placement.part(config, index);
+        let shape = PartShape { role, first, shares, head, peers };
         parts.push(Frame::new(config, opts, &shape, *multiprocessors)?.page_parts());
     }
     Ok(parts)
@@ -354,9 +354,9 @@ pub fn page_parts_for(
 /// Where the model of `gguf` would go on devices that are not open, by what
 /// is known of them: their `memory`, whether two of them share every layer and
 /// how they reach each other (`shared`: the load's choice, by default where each
-/// can write the other's memory), and which is the faster. A plan by numbers: two
-/// devices that share every layer are given a nominal choice, the faster one the
-/// mixer with half the recurrent heads, where a load measures it.
+/// can write the other's memory), and which is the faster. A plan by numbers: devices
+/// that share every layer are given a nominal choice, the faster one the mixer with its
+/// even share of the recurrent heads, where a load measures it.
 pub fn place_for(
     gguf: &Gguf,
     config: &Config,
@@ -366,8 +366,12 @@ pub fn place_for(
     faster: usize,
 ) -> Result<Placement, OpenError> {
     let weights = Weights::load(gguf, config)?;
-    Ok(if let Some(route) = shared.filter(|_| memory.len() == 2 && reads_fused(config, &weights)) {
-        let choice = TensorChoice { mixer: faster.min(1), core_share: 0.5, shared_on_mixer: false };
+    Ok(if let Some(route) = shared.filter(|_| memory.len() >= 2 && reads_fused(config, &weights)) {
+        let choice = TensorChoice {
+            mixer: faster.min(memory.len() - 1),
+            core_share: 1.0 / memory.len() as f64,
+            shared_on_mixer: false,
+        };
         Placement::tensor(config, &weights, opts, memory, &choice, route)?
     } else {
         Placement::plan(config, &weights, opts, memory)?
@@ -385,8 +389,8 @@ pub(super) fn place_in(
     let pages = u64::from(opts.part.pages());
     let mut page_bytes = Vec::with_capacity(devices.len());
     for (index, device) in devices.iter().enumerate() {
-        let PartPlan { role, first, shares, head } = placement.part(config, index);
-        let shape = PartShape { role, first, shares, head };
+        let PartPlan { role, first, shares, head, peers } = placement.part(config, index);
+        let shape = PartShape { role, first, shares, head, peers };
         let frame = Frame::new(config, &opts.part, &shape, device.info().multiprocessors)?;
         page_bytes.push(frame.pool_bytes().div_ceil(pages));
     }

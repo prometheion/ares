@@ -85,9 +85,9 @@ pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Rou
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, nvml_available};
 pub use q4::{
-    Arrival, Departure, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM, INDEXER_MAX_QUERY_VALUES,
-    IndexerShape, KeyFormat, ListHandOver, MixerMatrix, NgramShape, Q4Kernels, ReadWrite,
-    SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
+    Arrival, Arrivals, Departure, Departures, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM,
+    INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, NgramShape,
+    Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
 pub use sampler::{

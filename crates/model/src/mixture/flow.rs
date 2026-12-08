@@ -198,15 +198,15 @@ pub(super) struct Flow {
 /// kernels write: the flags, and how many exchanges a step numbers.
 pub(super) struct Exit {
     escape: Escape,
-    flags: DevicePtr,
-    /// On the host route, the flags of the part's mailbox, which its relays wait for.
-    mailbox: Option<HostFlags>,
+    /// Per region of the exchange buffer its flags and, on the host route, the flags of the
+    /// part's mailbox, which its relays wait for.
+    flags: Vec<(DevicePtr, Option<HostFlags>)>,
     per_step: u32,
 }
 
 impl Exit {
-    /// The exit of a part on `device` whose flags are the `n` at `flags`, in steps that number
-    /// `per_step` exchanges.
+    /// The exit of a part on `device` whose flags are the `n` at each of `flags` (with the
+    /// mailbox's of each on the host route), in steps that number `per_step` exchanges.
     ///
     /// # Safety
     ///
@@ -214,12 +214,11 @@ impl Exit {
     /// the flow ([`Flow::close_exit`]).
     pub(super) unsafe fn new(
         device: &Device,
-        flags: DevicePtr,
+        flags: Vec<(DevicePtr, Option<HostFlags>)>,
         n: u32,
-        mailbox: Option<HostFlags>,
         per_step: u32,
     ) -> Result<Self, ModelError> {
-        Ok(Self { escape: Escape::new(device, n as usize)?, flags, mailbox, per_step })
+        Ok(Self { escape: Escape::new(device, n as usize)?, flags, per_step })
     }
 
     /// Writes the flags ahead of every exchange of step `step` and of any step near it: the
@@ -229,10 +228,12 @@ impl Exit {
         // SAFETY: the flags are the escape's and the mailbox's, and live as long as the exit
         // (`Exit::new`).
         unsafe {
-            if let Some(mailbox) = &self.mailbox {
-                mailbox.write(ahead);
+            for (flags, mailbox) in &self.flags {
+                if let Some(mailbox) = mailbox {
+                    mailbox.write(ahead);
+                }
+                self.escape.write(*flags, ahead)?;
             }
-            self.escape.write(self.flags, ahead)?;
         }
         Ok(())
     }

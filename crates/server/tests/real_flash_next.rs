@@ -128,7 +128,7 @@ fn flash_next_answers_in_both_placements() {
         return;
     }
     for (offset, split, placement) in
-        [(0, "tensor", "both devices on every layer"), (1, "layer", "layers 0..")]
+        [(0, "tensor", "2 devices on every layer"), (1, "layer", "layers 0..")]
     {
         let mut server = flash_server(&model, port(offset), split);
         let log = server.logged().join("\n");

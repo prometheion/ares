@@ -14,10 +14,10 @@
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry,
-    CommitSet, Device, DeviceBuffer, IndexerShape, Kernels, KeyFormat, LayerKernels, ListHandOver,
-    MixerMatrix, NgramShape, Plan, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule,
-    StepRecord, Stream,
+    Arrival, Arrivals, AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat,
+    CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexerShape, Kernels,
+    KeyFormat, LayerKernels, ListHandOver, MixerMatrix, NgramShape, Plan, Q4Kernels, ReadWrite,
+    RopeParams, Segment, SelectionRule, StepRecord, Stream,
 };
 use ares_quant::act;
 use common::blocks::{TYPES, random_blocks};
@@ -191,7 +191,7 @@ fn the_stream_mixer_matches_its_formulas() {
             // The write alone of the fused read, a block per row whatever the rows.
             let r_b = gpu.floats(&r);
             let partials = gpu.empty(16);
-            let write = ReadWrite { own: Some(out_b.ptr()), inj: inj_b.ptr(), peer: None };
+            let write = ReadWrite { own: Some(out_b.ptr()), inj: inj_b.ptr(), peers: None };
             unsafe {
                 gpu.q4
                     .read_down(
@@ -404,6 +404,260 @@ fn fused_read(
     }
     let m = gpu.read_at(&act, act_bytes - (rows * n * 4) as u64, rows * n);
     (m, gpu.read(&inj, rows * hc))
+}
+
+/// The exchange of a mixer with any number of workers, on one device (each peer's memory
+/// stands in for another device's): the write in front of a read adds every peer's partial
+/// output to its own, in the order of the peers, after their flags, in the write alone and in
+/// the fused read alike, and reads no region past the peers it is told; the fused read writes
+/// the mixed input into every peer's memory with its flags; the route split gives each peer
+/// the groups of the experts it owns, with their pairs counted anew and no slot.
+#[test]
+fn the_exchange_takes_any_number_of_peers() {
+    let Some(gpus) = gpus() else { return };
+    let gpu = Gpu::new(&gpus[0]);
+    let mut rng = Rng(0x9e37);
+    let (rows, hc, n, rank) = (3usize, 4usize, 256usize, 64usize);
+    let d = hc * n;
+    let token = 77u32;
+    let (r, own, inj, norm) = (
+        rng.floats(rows * d, 3.0),
+        rng.floats(rows * n, 2.0),
+        rng.floats(rows * hc, 6.0),
+        rng.floats(d, 1.5),
+    );
+    // Three regions of an exchange buffer, each its flags (rounded to 64 bytes) and a partial
+    // output, as a mixer of three workers has them.
+    let flag_bytes = 64usize;
+    let stride = flag_bytes + rows * n * 4;
+    let partials: Vec<Vec<f32>> = (0..3).map(|_| rng.floats(rows * n, 2.0)).collect();
+    let mut exchange = vec![0u8; 3 * stride];
+    for (k, p) in partials.iter().enumerate() {
+        for row in 0..rows {
+            exchange[k * stride + row * 4..][..4].copy_from_slice(&token.to_le_bytes());
+        }
+        for (i, v) in p.iter().enumerate() {
+            exchange[k * stride + flag_bytes + i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let exchange_b = gpu.bytes(&exchange);
+    let (own_b, inj_b, norm_b) = (gpu.floats(&own), gpu.floats(&inj), gpu.floats(&norm));
+    let arrivals = |count: u32| Arrivals {
+        first: Arrival {
+            data: exchange_b.ptr().offset(flag_bytes as u64),
+            flags: exchange_b.ptr(),
+            token,
+        },
+        count,
+        stride: stride as u64,
+    };
+    let write = |count: u32| ReadWrite {
+        own: Some(own_b.ptr()),
+        inj: inj_b.ptr(),
+        peers: Some(arrivals(count)),
+    };
+    let expected = |count: usize| {
+        let mut out: Vec<f64> = r.iter().map(|v| f64::from(*v)).collect();
+        for row in 0..rows {
+            for c in 0..hc {
+                let factor = 2.0 * sigmoid(f64::from(inj[row * hc + c]) / hc as f64);
+                for i in 0..n {
+                    let sum: f64 = f64::from(own[row * n + i])
+                        + partials[..count].iter().map(|p| f64::from(p[row * n + i])).sum::<f64>();
+                    out[(row * hc + c) * n + i] =
+                        f64::from(r[(row * hc + c) * n + i]) + sum * factor;
+                }
+            }
+        }
+        out
+    };
+    let scratch = gpu.empty(Q4Kernels::read_partials(rows as u32, hc as u32, rank as u32) * 4);
+    let write_alone = |count: u32| {
+        let r_b = gpu.floats(&r);
+        unsafe {
+            gpu.q4
+                .read_down(
+                    &gpu.stream,
+                    r_b.ptr(),
+                    r_b.ptr(),
+                    Some(write(count)),
+                    None,
+                    scratch.ptr(),
+                    rows as u32,
+                    hc as u32,
+                    n as u32,
+                    rank as u32,
+                    EPS,
+                )
+                .unwrap();
+        }
+        gpu.read(&r_b, rows * d)
+    };
+    let down = random_blocks(&mut rng, GgmlType::F32, rank * d);
+    let inject = random_blocks(&mut rng, GgmlType::F32, hc * d);
+    let (down_b, inject_b) = (gpu.bytes(&down), gpu.bytes(&inject));
+    let xn = gpu.empty((rows * d * 4) as u64);
+    let fused_write = |count: u32| {
+        let (src, dst) = (gpu.floats(&r), gpu.empty((rows * d * 4) as u64));
+        let matrix = |b: &DeviceBuffer| MixerMatrix { ptr: b.ptr(), ty: GgmlType::F32 };
+        unsafe {
+            gpu.q4
+                .read_down(
+                    &gpu.stream,
+                    src.ptr(),
+                    dst.ptr(),
+                    Some(write(count)),
+                    Some((norm_b.ptr(), xn.ptr(), matrix(&down_b), Some(matrix(&inject_b)))),
+                    scratch.ptr(),
+                    rows as u32,
+                    hc as u32,
+                    n as u32,
+                    rank as u32,
+                    EPS,
+                )
+                .unwrap();
+        }
+        gpu.read(&dst, rows * d)
+    };
+    for count in [1u32, 2, 3] {
+        let alone = write_alone(count);
+        let worst = rel_max(&alone, &expected(count as usize));
+        report(&format!("write with {count} peer(s)"), worst);
+        assert!(worst < 1e-5, "{count} peers: {worst}");
+        assert_eq!(
+            fused_write(count),
+            alone,
+            "{count} peers: the fused read writes as the write alone"
+        );
+    }
+    // A region past the peers is not read: poisoned, the write of two peers is the same.
+    let two = write_alone(2);
+    exchange_b.write(2 * stride as u64 + flag_bytes as u64, &vec![0xFFu8; rows * n * 4]).unwrap();
+    assert_eq!(write_alone(2), two);
+
+    // The mixed input goes to every peer, with its flags.
+    let up = random_blocks(&mut rng, GgmlType::F32, d * rank);
+    let up_b = gpu.bytes(&up);
+    let act_bytes = act::Layout::of((rows * n) as u64).bytes;
+    let n_flags = Q4Kernels::read_flags(rows as u32, n as u32) as usize;
+    let act = gpu.empty(act_bytes);
+    let to: Vec<(DeviceBuffer, DeviceBuffer)> =
+        (0..3).map(|_| (gpu.empty(act_bytes), gpu.words(&vec![0; n_flags]))).collect();
+    let list: Vec<u8> = to
+        .iter()
+        .flat_map(|(data, flags)| {
+            Departures::entry(&Departure { data: data.ptr(), flags: flags.ptr(), token: 0 })
+        })
+        .collect();
+    let list_b = gpu.bytes(&list);
+    unsafe {
+        gpu.q4
+            .read_up(
+                &gpu.stream,
+                xn.ptr(),
+                scratch.ptr(),
+                MixerMatrix { ptr: up_b.ptr(), ty: GgmlType::F32 },
+                act.ptr(),
+                None,
+                Some(Departures { list: list_b.ptr(), count: 3, token }),
+                rows as u32,
+                hc as u32,
+                n as u32,
+                rank as u32,
+            )
+            .unwrap();
+    }
+    let mine = gpu.read_bytes(&act, 0, act_bytes as usize);
+    for (k, (data, flags)) in to.iter().enumerate() {
+        assert_eq!(gpu.read_bytes(data, 0, act_bytes as usize), mine, "peer {k}'s mixed input");
+        assert!(gpu.read_words(flags, n_flags).iter().all(|f| *f == token), "peer {k}'s flags");
+    }
+
+    // The route split: experts 0..6 owned by this device (0) and peers 0 and 1 (1, 2).
+    let (k_top, cap) = (2usize, rows * 2);
+    let owner: [u8; 6] = [0, 1, 2, 0, 2, 1];
+    let groups: [(u32, i32, u32); 6] = [
+        (0, 3, 0b001),
+        (1, 5, 0b011),
+        (2, -1, 0b100),
+        (3, -1, 0b110),
+        (4, 2, 0b001),
+        (5, 0, 0b100),
+    ];
+    let group_bytes = 48usize;
+    let record_bytes = 16 + 8 * cap + cap * group_bytes;
+    let mut record = vec![0u8; record_bytes];
+    let header = [9u32, groups.len() as u32, 2, (rows * k_top) as u32];
+    for (i, v) in header.iter().enumerate() {
+        record[i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..2 * cap {
+        record[16 + i * 4..][..4].copy_from_slice(&(1000 + i as u32).to_le_bytes());
+    }
+    let mut first = 0u32;
+    for (g, (expert, slot, rows_of)) in groups.iter().enumerate() {
+        let at = 16 + 8 * cap + g * group_bytes;
+        record[at..][..4].copy_from_slice(&expert.to_le_bytes());
+        record[at + 4..][..4].copy_from_slice(&slot.to_le_bytes());
+        record[at + 8..][..4].copy_from_slice(&rows_of.to_le_bytes());
+        record[at + 12..][..4].copy_from_slice(&first.to_le_bytes());
+        record[at + 16..][..4].copy_from_slice(&(0.5f32 + g as f32).to_le_bytes());
+        first += rows_of.count_ones();
+    }
+    let (record_b, owner_b, own_b) =
+        (gpu.bytes(&record), gpu.bytes(&owner), gpu.empty(record_bytes as u64));
+    let peers: Vec<(DeviceBuffer, DeviceBuffer)> =
+        (0..2).map(|_| (gpu.empty(record_bytes as u64), gpu.words(&[0]))).collect();
+    let list: Vec<u8> = peers
+        .iter()
+        .flat_map(|(data, flag)| {
+            Departures::entry(&Departure { data: data.ptr(), flags: flag.ptr(), token: 0 })
+        })
+        .collect();
+    let list_b = gpu.bytes(&list);
+    unsafe {
+        gpu.q4
+            .route_split(
+                &gpu.stream,
+                record_b.ptr(),
+                owner_b.ptr(),
+                own_b.ptr(),
+                Departures { list: list_b.ptr(), count: 2, token },
+                None,
+                cap as u32,
+            )
+            .unwrap();
+    }
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let check = |bytes: &[u8], device: u8, who: &str| {
+        let mine: Vec<usize> =
+            (0..groups.len()).filter(|g| owner[groups[*g].0 as usize] == device).collect();
+        assert_eq!(word(bytes, 0), 9, "{who}: the token");
+        assert_eq!(word(bytes, 4), mine.len() as u32, "{who}: groups");
+        let missing = mine.iter().filter(|g| groups[**g].1 < 0).count() as u32;
+        assert_eq!(word(bytes, 8), if device == 0 { missing } else { 0 }, "{who}: missing");
+        assert_eq!(bytes[16..16 + 8 * cap], record[16..16 + 8 * cap], "{who}: the pairs");
+        let mut first = 0u32;
+        for (j, g) in mine.iter().enumerate() {
+            let at = 16 + 8 * cap + j * group_bytes;
+            let (expert, slot, rows_of) = groups[*g];
+            assert_eq!(word(bytes, at), expert, "{who}: group {j}");
+            let slot_found = word(bytes, at + 4) as i32;
+            assert_eq!(slot_found, if device == 0 { slot } else { -1 }, "{who}: group {j}'s slot");
+            assert_eq!(word(bytes, at + 12), first, "{who}: group {j}'s first pair");
+            assert_eq!(
+                bytes[at + 16..at + 20],
+                record[16 + 8 * cap + g * group_bytes + 16..][..4],
+                "{who}"
+            );
+            first += rows_of.count_ones();
+        }
+    };
+    check(&gpu.read_bytes(&own_b, 0, record_bytes), 0, "this device");
+    for (k, (data, flag)) in peers.iter().enumerate() {
+        check(&gpu.read_bytes(data, 0, record_bytes), k as u8 + 1, &format!("peer {k}"));
+        assert_eq!(gpu.read_words(flag, 1), [token], "peer {k}'s flag");
+    }
 }
 
 /// The fused read of the stream mixer (`read_down`, `read_up`) with its three matrices in

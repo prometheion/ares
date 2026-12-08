@@ -387,16 +387,31 @@ impl<'g> Session<'g> {
                         .collect()
                 })
                 .collect();
-            let worker = 1 - mixer;
-            let worker_picks = opts
-                .worker_picks
-                .unwrap_or(times[mixer] / (times[0] + times[1]).max(1e-9))
-                .clamp(0.0, 1.0);
-            let mut picks = [1.0 - worker_picks; 2];
-            picks[worker] = worker_picks;
+            // The workers' share of the picks is their speed's share of all devices' (or as
+            // asked), each worker's its speed's share of the workers'.
+            let speed: Vec<f64> = times.iter().map(|t| 1.0 / t.max(1e-12)).collect();
+            let all: f64 = speed.iter().sum();
+            let workers = all - speed[mixer];
+            let default = if times.len() == 2 {
+                times[mixer] / (times[0] + times[1]).max(1e-9)
+            } else {
+                workers / all.max(1e-12)
+            };
+            let worker_picks = opts.worker_picks.unwrap_or(default).clamp(0.0, 1.0);
+            let picks: Vec<f64> = (0..times.len())
+                .map(|d| match d {
+                    d if d == mixer => 1.0 - worker_picks,
+                    _ if times.len() == 2 => worker_picks,
+                    d => worker_picks * speed[d] / workers.max(1e-12),
+                })
+                .collect();
             let expert = layout.shapes[0].slot_bytes().unwrap_or(1 << 20);
-            let uploads = [upload_time(&devices[0], expert)?, upload_time(&devices[1], expert)?];
-            placement.assign(routing, &slots, picks, usize::from(uploads[1] < uploads[0]));
+            let uploads =
+                devices.iter().map(|d| upload_time(d, expert)).collect::<Result<Vec<_>, _>>()?;
+            // What a step misses is owned where an upload is fastest (the first of equals).
+            let tail =
+                (0..uploads.len()).fold(0, |b, d| if uploads[d] < uploads[b] { d } else { b });
+            placement.assign(routing, &slots, &picks, tail);
         }
         open::connect_all(&mut parts, &placement, c)?;
         let mut pinned = Ledger::new("pinned RAM", ram_bytes + (1 << 30));

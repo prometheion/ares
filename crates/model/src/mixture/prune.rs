@@ -289,10 +289,9 @@ impl PruneStats {
     }
 }
 
-/// With two devices on every layer: the mixer's index and, per layer and
-/// expert, 1 where the other device owns the expert; `None` for whole
-/// layers per device.
+/// With every device on every layer: the mixer's index and, per layer and
+/// expert, the device that owns the expert; `None` for whole layers per device.
 pub(super) fn owners(placement: &Placement, c: &Config) -> Option<(usize, Vec<u8>)> {
     let mixer = placement.tensor.as_ref()?.mixer;
-    Some((mixer, placement.others(c, mixer)))
+    Some((mixer, placement.owners(c)))
 }
