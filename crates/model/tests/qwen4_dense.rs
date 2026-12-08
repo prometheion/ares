@@ -518,3 +518,130 @@ const CAPTURED: [(usize, [f32; 6]); 3] = [
     (20, [1.69999, -2.00909, 1.76153, -0.0255823, 1.07543, -0.923373]),
     (47, [-0.836691, 1.51336, -1.98177, 0.666673, -0.217316, -0.613887]),
 ];
+
+/// How far a row of logits is from another, as a share of the other's RMS.
+fn rel_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (mut diff, mut norm) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        diff += (f64::from(*g) - f64::from(*w)).powi(2);
+        norm += f64::from(*w).powi(2);
+    }
+    (diff / norm.max(1e-30)).sqrt()
+}
+
+/// How far `token` falls behind the best of `logits`, as a share of their RMS.
+fn behind(logits: &[f32], token: u32) -> f64 {
+    let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let rms =
+        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
+    f64::from(best - logits[token as usize]) / rms.max(1e-30)
+}
+
+fn arg_max(logits: &[f32]) -> u32 {
+    logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
+}
+
+/// The dense pipeline runs a dense Qwen4 (`qwen4exp::Architecture`, Q7): a made-up dense file of
+/// three streams (T1 at sizes the kernels take, with a budget of 128 cells, so that the rows stay
+/// within the indexer's dense limit) gives the reference's logits on
+/// one CUDA device, in steps of one to twelve rows and through a draft window and its commit;
+/// a row past the dense limit is refused by name.
+#[test]
+fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit() {
+    use ares_cuda::{CacheFormat, Device, Segment, Wait};
+    use ares_gpu::Cuda;
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::Architecture;
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    // Sizes the dense pipeline's kernels take (rows of whole groups of 32), as the mixture's
+    // runtime tests have them.
+    let shape = Shape {
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        indexer_heads: 3,
+        indexer_dim: 128,
+        dense_ff: Some(512),
+        top_k: 128,
+        ngram: None,
+        ..Shape::small_dense()
+    };
+    let model = Synthetic { shape, ..Synthetic::small(7) };
+    let gguf = open("dense-pipeline", &model.bytes());
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    let limit = config.indexer.dense_limit();
+    let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let device = Device::open(ordinal, Wait::Block).expect("open device");
+    for kv in [CacheFormat::F16, CacheFormat::Q8] {
+        let opts = Options {
+            kv: (kv, kv),
+            max_rows: 16,
+            logit_rows: 8,
+            window_rows: 8,
+            ..Options::default()
+        };
+        let mut harness =
+            Harness::<Cuda, Architecture>::open(&device, &dense, &tensors, &opts, 1, 256).unwrap();
+        let tokens = model.shape.tokens(80, 9);
+        let mut state = SequenceState::new(&config);
+        let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
+        for n in [8usize, 1, 5, 12, 1, 1, 3, 9, 1, 7] {
+            let step = &tokens[at..at + n];
+            let segment =
+                [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
+            let got = harness.step(&segment, step, &[n as u32 - 1]).unwrap();
+            let window = reference.window(&state, step, LogitRows::Last).unwrap();
+            let want = window.logits_of(n - 1).unwrap();
+            worst = worst.max(rel_rms(&got, want));
+            behind_most = behind_most.max(behind(want, arg_max(&got)));
+            reference.commit(&mut state, &window, n).unwrap();
+            at += n;
+        }
+        // A window of the next token and three drafts that are not the text's; one accepted.
+        let mut drafts = vec![tokens[at]];
+        drafts.extend(tokens[at + 1..at + 4].iter().map(|t| (t + 7) % config.n_vocab as u32));
+        let window_rows = [Segment { row0: 0, n_rows: 4, slot: 0, pos0: at as i32, direct: false }];
+        let got = harness.step(&window_rows, &drafts, &[0, 1, 2, 3]).unwrap();
+        let want_window = reference.window(&state, &drafts, LogitRows::All).unwrap();
+        let n_vocab = config.n_vocab;
+        for row in 0..4 {
+            let want = want_window.logits_of(row).unwrap();
+            worst = worst.max(rel_rms(&got[row * n_vocab..(row + 1) * n_vocab], want));
+        }
+        harness.commit(&[1]).unwrap();
+        reference.commit(&mut state, &want_window, 1).unwrap();
+        at += 1;
+        // The next certain row reads the committed state.
+        let next = [tokens[at]];
+        let segment = [Segment { row0: 0, n_rows: 1, slot: 0, pos0: at as i32, direct: true }];
+        let got = harness.step(&segment, &next, &[0]).unwrap();
+        let window = reference.window(&state, &next, LogitRows::Last).unwrap();
+        worst = worst.max(rel_rms(&got, window.logits_of(0).unwrap()));
+        eprintln!(
+            "RES dense Qwen4, K/V {kv:?}: {at} cells, logits within {worst:.2e} of the reference \
+             (relative RMS); the picks at most {behind_most:.3} of the RMS behind its best"
+        );
+        assert!(worst < 5e-2, "{kv:?}: logits {worst:.2e} from the reference");
+        assert!(behind_most < 0.13, "{kv:?}: a pick {behind_most:.3} behind the reference's best");
+        // A row past the dense limit is refused by name.
+        let past = vec![tokens[0]; 8];
+        let segment =
+            [Segment { row0: 0, n_rows: 8, slot: 0, pos0: limit as i32 - 4, direct: true }];
+        let error = harness.step(&segment, &past, &[7]).unwrap_err().to_string();
+        assert!(error.contains("dense limit"), "{error}");
+    }
+}

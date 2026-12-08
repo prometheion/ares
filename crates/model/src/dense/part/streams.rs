@@ -1,0 +1,230 @@
+//! A residual of several streams in the dense pipeline (Q7 of `docs/dev/architecture/pipelines.md`):
+//! the dense Qwen4's, whose every half block reads its input from the streams through a stream
+//! mixer and writes its output back through it (`blocks/mixer.rs`). The part keeps the residual
+//! in two buffers, `x` and `x2`: a read that takes the write of the half before goes from the
+//! one to the other, so that every block of its launch reads the streams as they were. The write
+//! of a half is pending until the next read (or the head's) takes it in.
+//!
+//! The reads are fused (two launches that stage the mixer's matrices), in pieces of
+//! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers is refused at open
+//! by name, as are a split and the drafters (not built for several streams yet). A row past the
+//! indexer's dense limit is refused by name: the selection of the cells it reads is not on the
+//! dense pipeline yet, and within the limit every row reads all its cells, which is what the
+//! attention without the indexer computes.
+
+use ares_gpu::{DevicePtr, Gpu, MixerKernels as _, MixerMatrix, ReadWrite};
+use ares_gpu::{LayerKernels as _, Stream as _};
+use ares_runtime::ModelError;
+
+use super::super::load::{Mat, StreamMixerW};
+use super::graph::Half;
+use super::profile::Phase;
+use super::scratch::READ_ROWS;
+use super::{Part, Prepared, StepEnv};
+use crate::blocks::invalid;
+use crate::blocks::mixer::{Mixer, MixerWeights, Read};
+use crate::dense::DenseArchitecture;
+use crate::dense::arch::{HalfKind, LayerHalf};
+
+/// What a part of a residual of several streams keeps between its reads.
+pub(super) struct Streams<B: Gpu> {
+    pub(super) mixer: Mixer,
+    pub(super) kernels: B::MixerKernels,
+    /// Whether the residual is in `x2`.
+    flipped: bool,
+    /// The write of the half before: its output and its inject (offsets of the scratch).
+    pending: Option<(u64, u64)>,
+    /// Where the inject of the last read went.
+    last_inj: u64,
+}
+
+impl<B: Gpu> Streams<B> {
+    pub(super) fn new(mixer: Mixer, kernels: B::MixerKernels) -> Self {
+        Self { mixer, kernels, flipped: false, pending: None, last_inj: 0 }
+    }
+}
+
+impl<B: Gpu> std::fmt::Debug for Streams<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streams").field("mixer", &self.mixer).finish_non_exhaustive()
+    }
+}
+
+impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+    fn streams(&self) -> Result<&Streams<B>, ModelError> {
+        self.streams.as_ref().ok_or_else(|| invalid("a part of one stream read its streams"))
+    }
+
+    fn mixer_weights(&self, m: &StreamMixerW, inject: bool) -> MixerWeights {
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        MixerWeights {
+            norm: self.w.at(m.norm),
+            down: matrix(&m.down),
+            up: matrix(&m.up),
+            inject: m.inject.as_ref().filter(|_| inject).map(matrix),
+        }
+    }
+
+    /// The residual as the reads so far left it.
+    fn residual(&self) -> (DevicePtr, DevicePtr) {
+        let (x, x2) = (self.at(self.s.x), self.at(self.s.x2));
+        match self.streams.as_ref().is_some_and(|s| s.flipped) {
+            true => (x2, x),
+            false => (x, x2),
+        }
+    }
+
+    /// Starts a step: the embedding is written into `x`.
+    pub(super) fn streams_begin(&mut self) {
+        if let Some(st) = &mut self.streams {
+            (st.flipped, st.pending) = (false, None);
+        }
+    }
+
+    /// The embedding of the step's rows, which the gather left in `xn` (`d` values a row), in
+    /// every stream of the residual: the write of the embedding into zeroed streams, as the
+    /// mixture's first part writes it.
+    pub(super) fn embed_into_streams(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        let st = self.streams()?;
+        let (stream, n) = (env.stream, env.dims.n_rows);
+        let (x, xn, zeros) = (self.at(self.s.x), self.at(self.s.xn), self.at(self.s.zeros));
+        let (hc, d) = (st.mixer.hc, self.d);
+        // SAFETY: `x` holds the step's rows of every stream, `xn` its rows of one, `zeros` its
+        // injects.
+        unsafe {
+            stream.fill(x, 0, (u64::from(n) * u64::from(hc * d) * 4) as usize)?;
+            st.kernels.stream_write(stream, x, xn, zeros, n, hc, d)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the input of `half` from the streams through the half's mixer, with the pending
+    /// write of the half before, and prepares it for the half's products
+    /// ([`DenseArchitecture::read_half`] of an architecture with several streams).
+    pub(crate) fn stream_read(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        half: &LayerHalf<'_>,
+    ) -> Result<(), ModelError> {
+        let (block, which) = match &half.kind {
+            HalfKind::Recurrent { block, .. } | HalfKind::Attention { block, .. } => {
+                (*block, Half::Mixer)
+            }
+            HalfKind::Ffn { block, .. } => (*block, Half::Ffn),
+        };
+        let i = self
+            .w
+            .blocks
+            .iter()
+            .position(|b| b.layer == block.layer)
+            .ok_or_else(|| invalid("a half of a block this device does not hold"))?;
+        let mixers = self.w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
+        let mixer = mixers.blocks[i][usize::from(which == Half::Ffn)];
+        let inj = if which == Half::Mixer { self.s.inj_a } else { self.s.inj_f };
+        self.read_streams(env, &mixer, Some(inj))?;
+        let readers =
+            self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
+        let (stream, n) = (env.stream, env.dims.n_rows);
+        let xn = self.at(self.s.xn);
+        // SAFETY: `xn` holds the step's rows of `d` values; the scratch the prepared forms of the
+        // widest input.
+        unsafe { self.prepare(stream, xn, self.d, n, readers.mats(), Prepared::default()) }
+    }
+
+    /// The half's output (in the partial rows) and its inject wait for the next read
+    /// ([`DenseArchitecture::write_half`] of an architecture with several streams).
+    pub(crate) fn stream_pend(&mut self) -> Result<(), ModelError> {
+        let p = self.s.p;
+        let st = self.streams.as_mut().ok_or_else(|| invalid("no streams"))?;
+        st.pending = Some((p, st.last_inj));
+        Ok(())
+    }
+
+    /// The rows whose logits are wanted, read from the streams through the head's mixer with
+    /// the write of the last half, into the head's input
+    /// ([`DenseArchitecture::read_head`] of an architecture with several streams).
+    pub(crate) fn stream_head(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        let mixers = self.w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
+        let head = mixers.head.ok_or_else(|| invalid("no mixer of the head on this device"))?;
+        self.read_streams(env, &head, None)?;
+        let (stream, dims) = (env.stream, env.dims);
+        // SAFETY: `xn` holds the step's rows of `d` values, `picked` `logit_rows` rows (`n_out`
+        // is checked against it).
+        unsafe {
+            self.layers.gather_rows(
+                stream,
+                env.step,
+                dims,
+                self.at(self.s.xn),
+                None,
+                self.at(self.s.picked),
+                self.d,
+                self.eps,
+            )?;
+        }
+        self.mark(stream, Phase::Layers)
+    }
+
+    /// The read of `mixer` for every row of the step, in pieces of [`READ_ROWS`] rows, with
+    /// the pending write: the mixed input's values in `xn` (`d` a row), the inject in `inj`
+    /// where given.
+    fn read_streams(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        mixer: &StreamMixerW,
+        inj: Option<u64>,
+    ) -> Result<(), ModelError> {
+        let (stream, n) = (env.stream, env.dims.n_rows);
+        let weights = self.mixer_weights(mixer, inj.is_some());
+        let st = self.streams()?;
+        let (mix, hc, d) = (st.mixer, u64::from(st.mixer.hc), u64::from(self.d));
+        let write = st.pending.map(|(own, inj)| (self.at(own), self.at(inj)));
+        let (src, other) = self.residual();
+        let dst = if write.is_some() { other } else { src };
+        let (sxn, partials, sm, xn) =
+            (self.at(self.s.sxn), self.at(self.s.partials), self.at(self.s.sm), self.at(self.s.xn));
+        let mut row0 = 0u32;
+        while row0 < n {
+            let rows = READ_ROWS.min(n - row0);
+            let at = u64::from(row0);
+            let read = Read {
+                write: write.map(|(own, inj)| ReadWrite {
+                    own: Some(own.offset(at * d * 4)),
+                    inj: inj.offset(at * hc * 4),
+                    peer: None,
+                }),
+                xn: sxn,
+                partials,
+                m: sm,
+                inj: inj.map(|inj| self.at(inj).offset(at * hc * 4)),
+                rows,
+            };
+            let width = hc * d * 4;
+            let st = self.streams()?;
+            // SAFETY: the residual's buffers hold the step's rows of every stream, the read's
+            // buffers `READ_ROWS` rows, `xn` the step's rows of one stream; the weights are in
+            // the arena.
+            unsafe {
+                mix.fused_read::<B>(
+                    &st.kernels,
+                    stream,
+                    &weights,
+                    (src.offset(at * width), dst.offset(at * width)),
+                    &read,
+                    None,
+                )?;
+                // The mixed input's values, which the read leaves behind its activations.
+                let values = sm.offset(ares_quant::act::Layout::of(d * u64::from(rows)).values_at);
+                stream.copy(xn.offset(at * d * 4), values, (u64::from(rows) * d * 4) as usize)?;
+            }
+            row0 += rows;
+        }
+        let st = self.streams.as_mut().ok_or_else(|| invalid("no streams"))?;
+        st.flipped ^= write.is_some();
+        st.pending = None;
+        if let Some(inj) = inj {
+            st.last_inj = inj;
+        }
+        self.mark(stream, Phase::Layers)
+    }
+}

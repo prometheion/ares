@@ -5,7 +5,7 @@
 
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{CacheGeometry, Gpu, PrefillPath};
-use ares_gpu::{Kernels as _, Plan as _};
+use ares_gpu::{Kernels as _, MixerKernels as _, Plan as _};
 use ares_runtime::Split;
 
 use super::super::load::{DeviceWeights, MixerW};
@@ -72,8 +72,24 @@ pub(crate) struct Scratch {
     pub(super) attn_state: u64,
     pub(super) attn_state_bytes: u64,
     pub(super) status: u64,
+    /// For a residual of several streams (`streams.rs`): the other buffer of the residual,
+    /// which a read that writes goes to; a read's normed streams and the partials between its
+    /// two launches, for [`READ_ROWS`] rows; the half's input of those rows as activations; the
+    /// injects of the two halves of a layer, for all rows; and zeros, the inject of the
+    /// embedding's write. All 0 for one stream.
+    pub(super) x2: u64,
+    pub(super) sxn: u64,
+    pub(super) partials: u64,
+    pub(super) sm: u64,
+    pub(super) inj_a: u64,
+    pub(super) inj_f: u64,
+    pub(super) zeros: u64,
     pub(super) len: u64,
 }
+
+/// The most rows a fused read of a stream mixer takes in one launch (`ares_cuda::Q4Kernels`'s
+/// `READ_MAX_ROWS`): a step of more rows reads them in pieces of this many.
+pub(super) const READ_ROWS: u32 = 8;
 
 /// What the blocks of a part ask of the step's buffers and of the pools, read
 /// off its weights: the widest row of each kind of buffer, where each block
@@ -174,6 +190,7 @@ impl Scratch {
     ) -> Self {
         let Survey { cd, vd, kd, nv, hq, hkv, f, state_slots, .. } = *survey;
         let (d, rows) = (c.n_embd as u64, u64::from(opts.max_rows));
+        let wide = d * c.n_stream as u64;
         let mut s = Scratch::default();
         let mut carve = Carve::default();
         let mut take = |bytes: u64| carve.take(bytes);
@@ -182,7 +199,7 @@ impl Scratch {
         // A part that stages none has no such buffer: nothing in front of the
         // others.
         s.stage = stage.map_or(0, &mut take);
-        s.x = take(rows * d * 4);
+        s.x = take(rows * wide * 4);
         s.xn = take(rows * d * 4);
         s.p = take(rows * d * 4);
         // The buffers of a mixer (the projections, the queries and keys, the
@@ -242,6 +259,17 @@ impl Scratch {
         s.attn_state = take(state_slots);
         s.attn_state_bytes = state_slots;
         s.status = take(16);
+        if c.n_stream > 1 {
+            let (hc, rank) = (c.n_stream as u32, c.mixer_rank as u32);
+            let piece = u64::from(READ_ROWS.min(opts.max_rows));
+            s.x2 = take(rows * wide * 4);
+            s.sxn = take(piece * wide * 4);
+            s.partials = take(B::MixerKernels::read_partials(piece as u32, hc, rank) * 4);
+            s.sm = take(ares_quant::act::Layout::of(d * piece).bytes);
+            s.inj_a = take(rows * u64::from(hc) * 4);
+            s.inj_f = take(rows * u64::from(hc) * 4);
+            s.zeros = take(rows * u64::from(hc) * 4);
+        }
         s.len = carve.len;
         s
     }

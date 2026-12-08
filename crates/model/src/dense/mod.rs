@@ -1,7 +1,9 @@
 //! The dense pipeline: a model whose weights live wholly on the GPUs, placed on
 //! one or more devices, with the step built from the kernels of `ares-gpu` on
 //! CUDA or Vulkan. Every dense model runs through it; today that is `qwen35`
-//! (Qwen3.5 and Qwen3.8 dense). The pipeline reads a model's shape from
+//! (Qwen3.5 and Qwen3.8 dense), and the dense Qwen4 (`qwen4exp/arch.rs`) on one
+//! device within its indexer's dense limit, its residual of several streams read
+//! through its stream mixers (`part/streams.rs`). The pipeline reads a model's shape from
 //! [`Shape`] and its tensors by role from [`Tensors`], and runs its layer graph,
 //! all of which the architecture gives it ([`DenseArchitecture`]; `qwen35/arch.rs`
 //! for `qwen35`). The pipeline is generic over the architecture and

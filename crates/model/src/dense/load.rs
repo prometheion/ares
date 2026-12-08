@@ -41,7 +41,7 @@ use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gath
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
-use crate::dense::tensors::{MixerTensors, Tensors};
+use crate::dense::tensors::{MixerTensors, StreamMixerTensors, Tensors};
 use crate::files::Matrix;
 use crate::pipeline::weights::{self, Arena, Item};
 
@@ -104,6 +104,26 @@ pub(crate) struct BlockW {
     pub mixer: MixerW,
     /// `None` when the device holds no row of the feed-forward part.
     pub ffn: Option<FfnW>,
+}
+
+/// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
+/// per value and stream) and its matrices in the file's layout, which the fused read reads as
+/// they are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamMixerW {
+    pub norm: u64,
+    pub down: Mat,
+    pub up: Mat,
+    pub inject: Option<Mat>,
+}
+
+/// The stream mixers of a model of several residual streams on a device: two per block of
+/// [`DeviceWeights::blocks`] (in front of its mixer and of its feed-forward part) and the one in
+/// front of the head, where the device holds the head.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamsW {
+    pub blocks: Vec<[StreamMixerW; 2]>,
+    pub head: Option<StreamMixerW>,
 }
 
 /// The model's MTP block (its next-token-prediction block) on the device
@@ -302,6 +322,8 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
     /// The draft head (the first rows of the output head here), on the device
     /// of the draft plan, for the MTP block or a drafter from a file.
     pub draft_head: Option<Mat>,
+    /// The stream mixers of a model of several residual streams.
+    pub streams: Option<StreamsW>,
     /// How long the upload took, the rearranging of the matrices in their
     /// device layout included.
     pub upload: Duration,
@@ -358,7 +380,7 @@ impl<B: Gpu> DeviceWeights<B> {
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
         let laid = lay_out::<B>(device, kernels, layers, c, w, plan, draft, index, opts, balance)?;
-        let Laid { items, len, tables, layouts } = laid;
+        let Laid { items, len, tables, layouts, streams } = laid;
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
@@ -425,6 +447,7 @@ impl<B: Gpu> DeviceWeights<B> {
             head_tokens,
             mtp,
             draft_head,
+            streams,
             upload: begun.elapsed(),
             layouts,
         })
@@ -438,6 +461,8 @@ struct Laid<'g> {
     len: u64,
     tables: Tables,
     layouts: LayoutReport,
+    /// The stream mixers, apart from the tables (whose digest a test holds for one stream).
+    streams: Option<StreamsW>,
 }
 
 /// Lays out the arena of what `plan` gives device `index` ([`DeviceWeights::load`]).
@@ -468,9 +493,9 @@ fn lay_out<'g, B: Gpu>(
     chooser.decide(arena.len, balance.map(|b| (b, index)))?;
     let arena = Arena { items: Vec::new(), len: 0, ranges: arena.ranges };
     let mut layout = Layout { arena, chooser, model, normed };
-    let tables = tables(&mut layout, c, w, plan, draft, index)?;
+    let (tables, streams) = tables(&mut layout, c, w, plan, draft, index)?;
     let Layout { arena: Arena { items, len, .. }, chooser, .. } = layout;
-    Ok(Laid { items, len, tables, layouts: chooser.finish() })
+    Ok(Laid { items, len, tables, layouts: chooser.finish(), streams })
 }
 
 /// Lays out what `plan` gives device `index`: the rows of the embedding table
@@ -484,7 +509,7 @@ fn tables<'g, B: Gpu>(
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
     index: usize,
-) -> Result<Tables, ModelError> {
+) -> Result<(Tables, Option<StreamsW>), ModelError> {
     let model = layout.model;
     let own_draft = draft.filter(|d| d.device == index);
     // The next-token-prediction block and the rows of the embedding table its
@@ -565,9 +590,26 @@ fn tables<'g, B: Gpu>(
         embeds: plan.embedding,
     });
     let mut blocks = Vec::new();
+    let mut streams = (c.n_stream > 1).then(StreamsW::default);
     for (layer, slice) in plan.blocks.iter().enumerate() {
         let Some(slice) = slice else { continue };
         blocks.push(block(layout, c, w, layer, slice)?);
+        if let Some(streams) = &mut streams {
+            let mixers = w.layers[layer].streams.as_ref().ok_or_else(|| {
+                ModelError::Invalid(format!(
+                    "layer {layer} of several streams has no stream mixers"
+                ))
+            })?;
+            streams
+                .blocks
+                .push([stream_mixer(layout, &mixers.mixer), stream_mixer(layout, &mixers.ffn)]);
+        }
+    }
+    if let (Some(streams), Some(_)) = (&mut streams, &head) {
+        let mixer = w.head_mixer.as_ref().ok_or_else(|| {
+            ModelError::Invalid("a model of several streams without the mixer of its head".into())
+        })?;
+        streams.head = Some(stream_mixer(layout, mixer));
     }
     let output_norm = layout.floats(&w.output_norm);
     let draft_head = match (own_draft, &head) {
@@ -578,7 +620,21 @@ fn tables<'g, B: Gpu>(
         (Some(plan), Some(head)) => Some(mtp(layout, c, w, plan, head)?),
         _ => None,
     };
-    Ok(Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head })
+    Ok((Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head }, streams))
+}
+
+/// Lays out a stream mixer: its norm's weights and its matrices in the file's layout, which the
+/// fused read reads as they are (`blocks/mixer.rs`).
+fn stream_mixer<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
+    m: &StreamMixerTensors<'g>,
+) -> StreamMixerW {
+    StreamMixerW {
+        norm: layout.floats(&m.norm),
+        down: layout.arena.whole(&m.down),
+        up: layout.arena.whole(&m.up),
+        inject: m.inject.as_ref().map(|i| layout.arena.whole(i)),
+    }
 }
 
 /// Lays out the rows of the output head `m` that a device holds ([`head_parts`]),
