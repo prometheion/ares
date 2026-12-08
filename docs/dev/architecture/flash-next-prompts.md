@@ -91,7 +91,8 @@ width (`device/part/wide.rs`, `device/misses.rs`):
   that came from the file and that is hotter than what the RAM tier would give up for it is
   copied there from staging; the others are forgotten. What the adopted experts evict goes down to RAM like every
   evicted expert.
-- *The sizes* come from the budgets at load (`plan_transit`): a device's transit holds half
+- *The sizes* come from the budgets at load (the store's `StoreConfig::plan_transit`, from the
+  mixture's layout of the experts): a device's transit holds half
   of the experts of a layer that the device computes and that have no slot in VRAM (56 to 58
   slots per device on this machine with both cards on every layer, 1.44 MiB each, taken
   from the bytes for slots: a slot less for every layer), staging twice the experts of a layer that no tier holds (165 to 250
@@ -227,7 +228,7 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   (`ExpertStore::scratch_floor`; test
   `a_streaming_step_of_many_rows_beside_a_loan_of_all_it_can_give_ends`), so it lends
   `(max_rows - 1) * top_k` slots per layer fewer than a store with the CPU half. The width
-  of a prompt's step (`batch_rows`, `qwen4exp/device/runtime/plan.rs`) still counts a row's
+  of a prompt's step (`batch_rows`, `mixture/runtime/plan.rs`) still counts a row's
   picks as the floor in every mode: under `Serve::Stream` (a measurement mode, not the
   server's) it plans with more lendable VRAM than the store gives.
 - *The way back.* The slots go back, empty, at the end of the first step that does not run

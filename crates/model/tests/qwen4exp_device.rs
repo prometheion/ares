@@ -36,7 +36,7 @@ use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
 use ares_runtime::expert_store::{ExpertNeighbours, Near, ProfileKey, Serve, StoreStats};
 use common::gpu::devices;
-use common::helpers::is_near_best;
+use common::helpers::{is_near_best, selection_near_ties};
 
 mod common;
 
@@ -212,17 +212,7 @@ struct Expected {
 /// devices on every layer, 2026-11-27, at scores 20.2737 against 20.2728 and 28.2704 against
 /// 28.2694). That is the model's near tie, not the engine's error.
 fn selection_is_a_near_tie(block: usize, cells: &[u32], scores: &[f32]) -> bool {
-    let taken = |j: usize| cells.iter().filter(|c| **c as usize / block == j).count();
-    let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-    let picked = order.iter().take_while(|j| taken(**j) > 0).count();
-    let close = |a: usize, b: usize| {
-        let (a, b) = (scores[order[a]], scores[order[b]]);
-        (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0)
-    };
-    let partial = picked > 0 && taken(order[picked - 1]) < block;
-    (picked > 0 && picked < scores.len() && close(picked - 1, picked))
-        || (partial && picked >= 2 && close(picked - 2, picked - 1))
+    !selection_near_ties(block, cells, scores, 1e-3).is_empty()
 }
 
 /// Feeds every layer the reference's input and keeps the worst difference of
@@ -1611,7 +1601,8 @@ fn check_expert_types(
 /// float expert's weights as f16, where it would be an infinity. The store finds such an
 /// expert when it reads it, steps of up to eight rows compute it as stored (the decode kernels
 /// multiply the weights in f32: the most likely tokens are the reference's, up to near ties),
-/// and a wide step that picks it is refused with an error that names it, where it computed
+/// a wide step gives it to the CPU's share, which computes it as stored (#166), and without that
+/// share a wide step that picks it is refused with an error that names it, where it computed
 /// infinities before. Every expert of layer 0 has a down weight of 70144 (BF16 0x4789).
 #[test]
 fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
@@ -1666,19 +1657,38 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
         worst = worst.max(error);
         reference.commit(&mut state, &window, tokens.len()).unwrap();
     }
+    // A wide step gives the expert to the CPU's share, which computes it as stored (#166).
     session.restart(0).unwrap();
-    let refused = session.step(&[Rows {
-        slot: 0,
-        tokens: &prompt[..20],
-        direct: true,
-        wanted: Wanted::Last,
-    }]);
-    let error = refused.expect_err("a wide step that picks the expert is refused").to_string();
+    let wide = &prompt[..20];
+    let picks = session
+        .step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }])
+        .expect("a wide step with the CPU's share")
+        .to_vec();
+    let window = reference.window(&SequenceState::new(&c), wide, LogitRows::Last).unwrap();
+    let want = window.logits_of(wide.len() - 1).unwrap();
+    let got = session.logits(0).unwrap();
+    let wide_error = rel_rms(got, want);
+    assert!(got.iter().all(|v| v.is_finite()), "a wide step's logits {wide_error:.2e}");
+    assert!(is_near_best(picks[0], want, wide_error), "a wide step's token ({wide_error:.2e})");
+    let cpu = session.take_store_stats().cpu_experts;
+    drop(session);
+    // Without the CPU's share (every miss streamed) nothing computes it as stored in a wide
+    // step: refused by name.
+    let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    opts.model.part.max_rows = 64;
+    opts.model.serve = Serve::Stream;
+    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
+    session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+    let refused =
+        session.step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }]);
+    let error = refused.expect_err("a wide step without the CPU's share is refused").to_string();
     eprintln!(
         "  BEYOND {} device(s): the logits of steps of up to eight rows differ from the \
-         reference's by at most {worst:.2e} (relative RMS); a wide step: {error}",
+         reference's by at most {worst:.2e} (relative RMS), of a wide step with the CPU's share \
+         by {wide_error:.2e} ({cpu} experts on the CPU); without the share: {error}",
         devices.len()
     );
+    assert!(cpu > 0, "the CPU computed none of the wide step's experts");
     assert!(error.contains("of layer 0") && error.contains("beyond the range of f16"), "{error}");
 }
 
@@ -2279,4 +2289,97 @@ impl Probe for PerLayer<'_, '_> {
         }
         self.inner.after(layer, out);
     }
+}
+
+/// Keeps what every attention layer gave the rows of a step, and the residual every layer left;
+/// fed with `inputs`, it gives every layer those inputs (the residual after the layer before)
+/// in place of its own.
+#[derive(Default)]
+struct Rows75 {
+    inputs: Option<Vec<Vec<f32>>>,
+    residuals: Vec<Vec<f32>>,
+    cores: Vec<Vec<f32>>,
+}
+
+impl Probe for Rows75 {
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        let inputs = self.inputs.as_ref()?;
+        (layer > 0).then(|| inputs[layer - 1].clone())
+    }
+
+    fn after(&mut self, _layer: usize, out: LayerOut<'_>) {
+        self.residuals.push(out.residual.to_vec());
+        self.cores.push(out.core.to_vec());
+    }
+}
+
+/// A draft window's rows past the indexer's dense limit read a tile that leaves the newest cells
+/// inside the window as the same rows read it in steps of their own (#75): converted from its
+/// leaving point on. With K and V in `q5` (128 newest cells exact) tile 1 leaves at cell 384;
+/// the rows 380 to 387 run once one a step and once as a window of eight, every layer fed the
+/// same input, after the same prompt: the attention layers give the window's rows what they give
+/// the rows alone. Before the fix the window's rows from 384 on read the tile's exact entry.
+#[test]
+fn a_window_reads_a_tile_that_leaves_inside_it_as_its_rows_alone_do() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(19);
+    let gguf = open("leaving", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let text = synthetic.shape.tokens(388, 21);
+    let prompt = |session: &mut Session<'_>| {
+        for at in (0..380).step_by(8) {
+            let tokens = &text[at..(at + 8).min(380)];
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }]).unwrap();
+        }
+    };
+    let n = c.n_layer;
+    // One row a step: each layer's input (the residual of the layer before) and core output.
+    let mut alone = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    prompt(&mut alone);
+    let (mut inputs, mut cores) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    for at in 380..388 {
+        let mut probe = Rows75::default();
+        let tokens = &text[at..at + 1];
+        alone
+            .step_probed(
+                &[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }],
+                &mut probe,
+            )
+            .unwrap();
+        for layer in 0..n {
+            inputs[layer].extend_from_slice(&probe.residuals[layer]);
+            cores[layer].extend_from_slice(&probe.cores[layer]);
+        }
+    }
+    drop(alone);
+    // The same rows as a window, each layer fed the inputs of the rows alone.
+    let mut windowed = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    prompt(&mut windowed);
+    let mut probe = Rows75 { inputs: Some(inputs), ..Rows75::default() };
+    let tokens = &text[380..388];
+    windowed
+        .step_probed(&[Rows { slot: 0, tokens, direct: false, wanted: Wanted::None }], &mut probe)
+        .unwrap();
+    let width = c.n_embd;
+    let mut worst = [0.0f64; 2];
+    for layer in (0..n).filter(|l| c.is_attention(*l)) {
+        for row in 0..8 {
+            let got = &probe.cores[layer][row * width..(row + 1) * width];
+            let want = &cores[layer][row * width..(row + 1) * width];
+            let past = usize::from(380 + row >= 384);
+            worst[past] = worst[past].max(rel_rms(got, want));
+        }
+    }
+    eprintln!(
+        "  {} device(s): attention of a window's rows against the rows alone: before the leaving \
+         point {:.2e}, from it on {:.2e} (relative RMS)",
+        devices.len(),
+        worst[0],
+        worst[1]
+    );
+    // A row of a window reads the same cells in the same form as alone, with the same pieces:
+    // the same bits (0 on the RTX 4070 and 4.0e-2 from the leaving point on before the fix).
+    assert!(worst[0] < 1e-3, "before the leaving point {:.2e}", worst[0]);
+    assert!(worst[1] < 1e-3, "from the leaving point on {:.2e}", worst[1]);
 }

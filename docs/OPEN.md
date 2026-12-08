@@ -218,9 +218,9 @@ marks a line that only a GPU run can settle or check.
       reporter's timeline (SIGTERM shortly after an engine failure and its reload). It did not abort
       here; the orderly `_exit` now ends the process without those handlers. Open: what keeps
       Flash-Next's memory after its runtime is dropped when the stop meets a fill of the tiers
-      (`qwen4exp/device/runtime/parts.rs`, the expert store's threads), and why that stop takes
+      (`mixture/runtime/parts.rs`, the expert store's threads), and why that stop takes
       35 s. Still unexplained: what aborts on the reporter's machine. The suspects the code leaves: the
-      watch of the machine's memory upgrades Flash-Next's flow (`qwen4exp/device/runtime/parts.rs`,
+      watch of the machine's memory upgrades Flash-Next's flow (`mixture/runtime/parts.rs`,
       `on_experts`) and can hold, and then free, the tier of experts on its own thread after the
       engine's ordered stop; a device thread that did not stop in time (`GpuExecutor::shutdown`); a
       panic in the drain of a large prompt cache. A logged "panicked" line in the reporter's log, or
@@ -331,10 +331,10 @@ Tests that fail:
       Files: `crates/sched/src/drafting.rs`, `crates/runtime/src/conductor/measure.rs`,
       `crates/sched/src/price.rs`.
 - [ ] GPU. `ares-model --test qwen4exp_runtime`
-      `the_mtp_block_drafts_what_the_reference_drafts_in_every_placement` failed once in the merge
-      check of 2026-11-22 (first links), passed three times alone. In one of those runs the policy
-      kept asking the made-up block for 21 chains (78 drafts, none accepted) where it otherwise
-      stops after one; then the allowance of one parting chain in five is at its edge. Why the
+      `the_mtp_block_drafts_what_the_reference_drafts_in_every_placement` failed in runs where the
+      policy kept asking the made-up block for 21 to 38 chains (none accepted) where it otherwise
+      stops after one. The first links that failed then had read another block than the reference
+      at a near tie of the indexer's scores, which the judge now checks (#266, 2026-12-08). Why the
       policy keeps asking a block that is never right is open (the policy only moved, into
       `ares_sched::Drafting`). Files: `crates/sched/src/drafting.rs`,
       `crates/sched/src/confidence.rs`, the test.
@@ -374,27 +374,8 @@ Wrong behaviour:
       those rows. Each share now waits for the mixer's read of the one before. The first links
       from cells 325 and 329 that part farther than a near tie (the same tokens, 0.62 and 0.77 of
       the RMS behind) do so in every placement and after steps as well, when a chain is made at
-      every step: not a matter of the pass (the next item).
-- [ ] GPU. The MTP block with a chain at every step: the made-up model's first links from a few
-      cells part from the reference's farther than a near tie, in every placement and whatever read
-      the prompt (#72's report of 2026-11-28 on one device; found on `server/clean-unload`,
-      2026-12-03). In `qwen4exp_runtime`, seed 1, `prompt(300, 3)` and 40 tokens with
-      `Runtime::measure_drafts(Some((DrafterKind::Mtp, 4)))` (37 or 38 chains): the first links
-      from cells 325 and 329 draft 81 and 4 where the reference drafts 45 and 78, 0.624 and 0.768
-      of the RMS behind (`MTP_LOGIT_ERROR` is 0.06); the same tokens and gaps on one device, split
-      by layers and with both devices on every layer, after a pass or steps of 16 rows; so do cells
-      323 and 332 (0.15 and 0.10). In 2 of 56 runs (2026-12-04) the chain from cell 300, the second
-      after the prompt, also drafted 7 where the reference drafts 22 (1.04 of the RMS behind), once
-      after a pass on one device and once after steps split by layers. A request
-      with `prompt(40, 7)` shows the same at cells 49, 51 (0.71), 54 and 71 (0.2 to 0.3), inside
-      the first tile, where K and V are f16. With the policy's own chains #72 saw it in 30 to 36
-      chains on one device. Not known yet: a defect (the provisional cells of the chain before, or
-      the indexer's carried keys saved and restored around chains) or the block's K/V format
-      against the reference's f32. Next: chains at every other step only; the block's K/V held
-      exact; the reference's block K/V quantized as the device's. The test
-      `the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step` fails on it and is
-      `#[ignore]`d until then (`--ignored` runs it). Files: `crates/model/src/qwen4exp/device/mtp.rs`,
-      `crates/model/src/blocks/mtp.rs`, `crates/model/tests/qwen4exp_runtime.rs`.
+      every step: not a matter of the pass. They read another block than the reference at a near
+      tie of the indexer's scores (#171, 2026-12-08).
 - [ ] GPU. Runs that should give the same bits do not (found while measuring pruning, IQ2_XS, two
       cards, the tool `qwen4exp_prune`, 1000 tokens teacher-forced after a prompt of 256): with the
       prompt in steps of eight rows the next texts in the same slot after `Session::restart`
@@ -405,7 +386,7 @@ Wrong behaviour:
       `dev/architecture/flash-next.md` which paths are reproducible. The CPU computing misses
       (two runs differ by KL 0.0063, top-1 96.8 %) and a wide step's `red.add` in arrival order
       (KL 0.0065) are accepted by the owner's rule (2026-11-23). Files:
-      `crates/model/src/qwen4exp/device/session.rs`, `crates/model/examples/qwen4exp_prune/`.
+      `crates/model/src/mixture/session.rs`, `crates/model/examples/qwen4exp_prune/`.
 - [ ] GPU. The 27B, seen 2026-11-17 (main 6bcc626 as well): with `max_tokens` 40 the first greedy
       reply to `real_drafts.rs`' German question after a start (IQ2_XXS, one card, fast kernels) and
       the same request again, its prefix from the cache, are different tokens (hashes
@@ -453,7 +434,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are
       still decoded on the host for every pass (both models). Files:
       `crates/model/src/dflash/device.rs` (`pass_layers`), `dense/part/dflash.rs`,
-      `qwen4exp/device/part/dflash.rs`, `crates/model/src/blocks/rows.rs`.
+      `mixture/part/dflash.rs`, `crates/model/src/blocks/rows.rs`.
       *Not done on `fix/model-sweep` (2026-11-25):* what it takes: `pass_layers` writes a pass's
       `block` rows per sequence on the host (the newest token's row decoded through the `embed`
       callback, then the mask row) and uploads them, 16 rows of `n_embd` f32 a sequence (320 KiB
@@ -461,13 +442,9 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       `block - 1`, the newest token's row gathered from the table's staged rows (`rows::source`,
       `embed_gather`) into a row of its own and copied to row 0; the drafter's device test against
       the reference (`crates/model/tests/dflash.rs`, the 27B's drafter file) checks it.
-- [ ] Flash-Next past the dense limit: a draft window's row that reaches across the point where
-      a tile leaves the newest cells reads that tile exact, the row alone reads it converted
-      (`Group::ahead` is planned for rows within the limit only; the lists are made on the
-      device from the table, which still names the exact entry). A shadow row of the table for
-      such rows would close it. Files: `crates/model/src/blocks/kv.rs`, `blocks/forms.rs`,
-      `crates/model/src/qwen4exp/device/part.rs` (`build_plan`). *Not done on `fix/model-sweep`
-      (2026-11-25).*
+- [x] Flash-Next past the dense limit: a draft window's row that reaches across the point where
+      a tile leaves the newest cells read that tile exact, the row alone reads it converted.
+      Closed 2026-12-08 (#75): a shadow row of the table (`kv::Shadow`) for such rows.
 - [ ] Transit adoption (`transit_adopt`, the prompt chunks' experts taking VRAM slots after a
       wide step) asks only "hotter than the coldest member" (with the swap margin when the member
       has to be copied down), not the rule of a promotion (`promote_hot`); it was left for the work
@@ -483,8 +460,8 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       in VRAM for nothing. Open only as a measurement (adoptions per prompt and the decode after it
       with the margin on both), if someone doubts it.
 - [ ] The MTP block's experts are not in the usage profile (they are filled in the order of their
-      numbers at the start). Files: `crates/model/src/qwen4exp/device/usage.rs`,
-      `qwen4exp/device/feed.rs` (`fill_mtp`), `crates/runtime/src/expert_store/profile.rs`.
+      numbers at the start). Files: `crates/model/src/mixture/usage.rs`,
+      `mixture/feed.rs` (`fill_mtp`), `crates/runtime/src/expert_store/profile.rs`.
       *Looked at on `fix/model-sweep` (2026-11-25), not a gap:* the MTP block's layer is resident
       (`feed.rs`, `spec_of(.., true)`; its bytes, every expert, come out of the device's budget
       before the tiers), and `fill_mtp` brings all of its experts when the parts open, before the
@@ -493,7 +470,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       resident (a block larger than VRAM), which nothing plans.
 - [ ] Float experts beyond the f16 range are not caught in the many-row kernels (`WeightRange` is
       applied to the dense matrices and the router only). Files:
-      `crates/model/src/qwen4exp/device/load.rs`, `qwen4exp/device/part/wide.rs`,
+      `crates/model/src/mixture/load.rs`, `mixture/part/wide.rs`,
       `crates/cuda/src/experts.rs`.
       *Looked at on `fix/model-sweep` (2026-11-25), not done:* the many-row kernels turn a float
       expert's weights into f16 (`EngMmFloat`, `mm_types_more.cuh`; beyond 65504 an infinity). The
@@ -557,7 +534,7 @@ Runs on a GPU with no code to write; the place each result goes is the experimen
 ### Flash-Next, other
 - [ ] Flash-Next with several sequences: a generated row is planned alone (no prefix read
       together with other sequences, `alone_pieces`); its cost with three sequences was not
-      measured. Then, if it pays: `crates/model/src/qwen4exp/device/part.rs` (`build_plan`),
+      measured. Then, if it pays: `crates/model/src/mixture/part.rs` (`build_plan`),
       `blocks/kv.rs` (`plan_rows`).
 - [ ] Left of K and V in `q7` to `q4` (done 2026-11-16): the share of drafts accepted with the
       MTP block's `q4` K and V was not measured on Flash-Next (`blocks/mtp.rs`, `MTP_KV`).
@@ -678,7 +655,7 @@ Pieces of real work, days each, in the order of work where the owner placed them
       the decode kernels take (the pass's `MAX_BATCH`). And the last request's end state is not on
       the drive after an engine ends: its save waits for a record that does not come, so a next turn
       after a restart resumes at its prompt's anchor and computes the reply's rows once; a record of
-      copies alone at the drain would write it. Files: `crates/model/src/qwen4exp/device/runtime.rs`
+      copies alone at the drain would write it. Files: `crates/model/src/mixture/runtime.rs`
       (`saves_inside_steps`), `crates/runtime/src/cache/ssd/pump.rs` (`drain`).
 - [ ] Reuse of K/V blocks away from the prefix, as CacheBlend does, opt-in like pruning (the owner,
       2026-11-18; approximate: the output diverges, measured and bounded by a dial, off by
@@ -814,10 +791,11 @@ The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what wa
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).
 - [ ] Runtime: the running means of the store (their weights differ: one would change what the
-      store decides early on); the transit sizing that lives in the model (`plan_transit`);
-      `write_record` (290 lines) and `step` (335) of the conductor in smaller parts.
-- [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the profile
-      marks of both parts, `Balance` beside `Meeting`, the record's token offset read by hand (an
+      store decides early on); `write_record` (290 lines) and `step` (335) of the conductor in
+      smaller parts. (The transit sizing is the store's since 2026-12-08:
+      `StoreConfig::plan_transit`.)
+- [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the
+      record's token offset read by hand (an
       `ares-cuda` accessor), the large functions left (`enqueue_pass` 233 lines, Flash-Next's
       `Part::assemble` 233, `Config::from_gguf` 193, `Drafter::pass_layers` 203; `Frame::widest`
       and the 27B's `open_balanced` went down to 277 and 222 lines in stages) and the names of the
@@ -888,7 +866,7 @@ TokenWing): [`dev/studies/engines-survey.md`](dev/studies/engines-survey.md).
       row of VRAM (the step's staged and decoded rows, plans, predictions) and 28 KiB of page-locked
       RAM; the parcels of a split by layers (80 KiB a row of VRAM on the receiving card and as much
       page-locked RAM); the step's inputs in page-locked RAM (about 20 KiB a row a part). Files:
-      `qwen4exp/device/runtime.rs`, `runtime/plan.rs`, `part.rs` (`inbox_host`).
+      `mixture/runtime.rs`, `runtime/plan.rs`, `part.rs` (`inbox_host`).
 - [ ] Decode waits for the drive: 2-7 % of the picks come from the file (17-25 reads a token
       at 3.3-4.6 ms each, 27-90 MB a token), and the layers waited 64 ms a token of 77 on
       German prose. The read-ahead of predictions was used 50-63 % where it read, but few

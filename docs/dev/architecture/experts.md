@@ -5,7 +5,7 @@ while the model serves, the store's heat, went with the model. A start filled
 them by reading a text of German, English and code (41 to 44 s on 2026-11-11, 20
 to 32 s on 2026-11-16), and the first texts unlike it waited for the drive. Now the heat outlives the
 model, as Strata's `expert_profile_save` and Run My AI's table of usage do
-(`expert_store/profile.rs`, `expert_store/fill.rs`, `qwen4exp/device/usage.rs`):
+(`expert_store/profile.rs`, `expert_store/fill.rs`, `mixture/usage.rs`):
 
 - *What it is.* The heat of every expert of every layer of the model as the store
   has it: one for every expert a step picks, whatever rows pick it (a wide step's

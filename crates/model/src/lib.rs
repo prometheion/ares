@@ -10,8 +10,10 @@
 //! parts of a step every model is built from, and `files` is what every model
 //! reads from its GGUF files the same way. The dense pipeline ([`dense`]) runs
 //! every dense model on the devices, generic over its architecture
-//! (`qwen35::device` names it for `qwen35`); `qwen4exp` still carries the
-//! mixture's own (`docs/dev/architecture/pipelines.md`).
+//! (`qwen35::device` names it for `qwen35`), and the mixture pipeline
+//! ([`mixture`]) the mixtures, so far `qwen4exp`'s (`qwen4exp::device` names
+//! it); [`pipeline`] holds what both share around the blocks
+//! (`docs/dev/architecture/pipelines.md`).
 
 mod blocks;
 pub mod chat;
@@ -19,6 +21,8 @@ pub mod dense;
 pub mod dflash;
 pub mod drafters;
 pub mod files;
+pub mod mixture;
+pub mod pipeline;
 pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen4exp;

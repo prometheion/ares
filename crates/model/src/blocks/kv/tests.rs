@@ -795,3 +795,29 @@ fn replayed_rows_are_left_out_of_the_runs() {
     // A step of replays alone.
     assert!(runs(&[(0, 6)], 0, 6).is_empty());
 }
+
+/// A draft window that reaches across the point where a tile leaves the newest cells has a
+/// shadow row: the sequence's row with the leaving tile's converted entry, which its rows from
+/// that point on read (#75); a window that does not reach across it, a prompt's rows and a
+/// sequence without such a tile have none.
+#[test]
+fn a_window_across_a_tiles_leaving_point_reads_the_converted_entry_from_there_on() {
+    use super::super::forms::Ahead;
+    use super::shadows;
+    use ares_cuda::Segment;
+    let stride = 4;
+    // Slot 0: pages 0, 1, 2 exact (no flag); slot 1: pages 10, 11.
+    let entries = [0, 1, 2, 0, 10, 11, 0, 0];
+    let converted = |page: u32| page | PAGE_ENTRY;
+    let ahead = |slot: u32| (slot == 0).then_some(Ahead { slot: 0, from: 300, tile: 1, page: 1 });
+    let window = |slot, pos0, n_rows| Segment { row0: 0, n_rows, slot, pos0, direct: false };
+    let got = shadows(&[window(0, 298, 5), window(1, 298, 5)], &entries, stride, ahead, converted);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].slot, got[0].from), (0, 300));
+    assert_eq!(got[0].entries, [0, 1 | PAGE_ENTRY, 2, 0]);
+    // Not across the point: before it, from it on, or a prompt's rows.
+    assert!(shadows(&[window(0, 290, 5)], &entries, stride, ahead, converted).is_empty());
+    assert!(shadows(&[window(0, 300, 5)], &entries, stride, ahead, converted).is_empty());
+    let prompt = Segment { direct: true, ..window(0, 298, 5) };
+    assert!(shadows(&[prompt], &entries, stride, ahead, converted).is_empty());
+}

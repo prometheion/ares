@@ -165,7 +165,12 @@ writes with the block what it writes without, token for token: greedy, with
 drafts of the n-gram drafter that are accepted, with `"draft": false`, and sampled with
 a seed (`tests/qwen4exp_runtime.rs`); the block's chains are the CPU reference's
 from the same cells (first links 33 of 33, 18 of 18 and 32 of 34 in one run of
-the three placements). Two sequences that share their steps part from what each
+the three placements). The block starts from the device's residual after the last
+layer, which is not the reference's to the bit, and a row past the dense limit
+then reads another block where two blocks' scores lie within a few hundredths of
+each other: with a chain at every step two first links in 38 did so (1.6e-2 and
+2.9e-2 apart). Such a link is held to the reference's draft from the other block
+(`Reference::swap_blocks`), which it is (#171). Two sequences that share their steps part from what each
 writes alone at a near tie, with the block and without it (the reference has the
 two tokens 0.003 apart at a spread of 1.5): what a row's sums are depends on the
 shape of its step, drafts or not. On the real file the comparison is made with
@@ -213,12 +218,17 @@ tokens in steps of eight rows and 150 tokens one a step, the logits of every ste
   of eight rows too (there in every run, at the same token). Whether that is a near tie of
   the routers that the bound of one layer does not cover or an error of a kernel is open
   (#158).
-- *Other bits between loads* with both cards on every layer: a device owns the share of the
-  experts its slots are of both (`Placement::owner`), and the slots follow the free VRAM at
-  load, so two loads divide the experts a little differently (the share moved in its seventh
-  digit between processes here); an expert that changes owner is summed into the other
-  device's partial, and the merge adds the partials in another grouping. Split by layers
-  there is no such division.
+- *The same bits between loads* with both cards on every layer since 2026-12-08 (#167): a
+  device owns the share of the experts its slots are of both (`Placement::owner`), and the
+  slots follow the free VRAM at load, which moved the share in its seventh digit between
+  processes; an expert that changed owner was summed into the other device's partial, and the
+  merge added the partials in another grouping. The share is now taken in 64ths
+  (`SHARE_STEPS`, about 190 MiB of a 12 GiB card), which the free VRAM of two loads does not
+  move unless it lies at the edge of a step: on the two local cards two loads give every step
+  the same bits (`qwen4exp_bits --spread pinned --hashes`), but a process that holds a CUDA
+  context and 64 MiB on one of them moves the share by a step or two and the bits from the first
+  step on. Owners that hold across such loads would be kept with the split the server keeps
+  under `--cache` (#167 is open for that). Split by layers there is no such division.
 
 **A step that has to wait for experts.** The experts a layer needs are known
 when its router has run, so a step cannot be enqueued whole and left alone:
@@ -543,15 +553,19 @@ product with them decodes each weight as ggml does and sums in f32
   weight beyond 65504 would be an infinity. A file's experts are not read at load (a
   streamed model's would all have to be), so the store looks at the bytes of such an expert
   when it reads one (`ExpertStore::check_values`, one pass over a read's bytes, set up in
-  `feed.rs`), and a wide step whose rows pick an expert found beyond f16 fails with an error
+  `feed.rs`). A wide step gives such an expert to the CPU's share, which computes it as
+  stored, where the store has a CPU half and the expert lies in the RAM tier (the store's
+  `wide_split` keeps it there, #166: a step of 20 rows with every expert of layer 0 beyond f16
+  gave the reference's logits within 5.2e-4). Where it cannot (every miss streamed, or the
+  expert only on the drive), a wide step whose rows pick it fails with an error
   that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
   where it computed infinities before (#76). The refusal takes the engine down, not only the
   request: the picks are known only on the device in the middle of the step, and the runtime
   treats every error of a step as a failure of the devices (`Conductor::fail`: every running
   and waiting request ends with the error, and every later request is refused with it until
   the server is restarted). Before, the rows of that request got infinite or NaN logits and
-  the server served on. A path that computes such an expert in a wide step (the decode
-  kernels eight rows at a time, or the CPU) is not built; no file in use has float experts.
+  the server served on. A path for the rest (the decode kernels eight rows at a time) is not
+  built; no file in use has float experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the
@@ -578,7 +592,7 @@ those go to the CPU whatever the cost model said, and the VRAM tier never evicts
 The refusals name the limit: the card, the slots its bytes hold per layer and what a
 layer needs, or the RAM the floors need (then `--ram`).
 
-**The prefix cache** (`crates/model/src/qwen4exp/device/resume.rs`, on the
+**The prefix cache** (`crates/model/src/mixture/resume.rs`, on the
 shared slot block). Flash-Next takes part as the 27B does, with the levels in
 RAM and on SSD; what differs is what a checkpoint and a page hold:
 

@@ -238,7 +238,11 @@ The blocks so far:
   list of cells in converted entries, read on the direct kernel, and one of
   cells in exact entries, read on the tensor cores, each with its pieces. A
   generated row has the pieces it has as the only row of a step, the rows of
-  a prompt share the step's. The selection is Flash-Next's; the group owns
+  a prompt share the step's. A draft window's rows from the point where a tile
+  leaves the newest cells inside the window on read a shadow row of the table
+  that names the tile's converted entry (`kv::Shadow`, behind the sequences'
+  rows), as the same rows alone do; until 2026-12-08 they read the tile exact
+  (#75). The selection is Flash-Next's; the group owns
   which entries the lists name. The kernel keeps a row's picks as a list of
   block numbers (`top_k / block + 2` words of shared memory), as SGLang's
   top-k keeps its indices, so a row of any length up to `SELECT_MAX_BLOCKS`
@@ -252,6 +256,23 @@ The blocks so far:
   726 MiB (about 515 slots with `q4`). With `q8` a decode row is planned as
   before (the same bits; the attention takes 0.51 ms of a step on the first
   card before and after).
+- **The indexer** (`blocks/indexer.rs`): the indexer of sparse attention
+  (QSA), with its pooled keys per page (in VRAM for every page, beside the
+  layer's K and V), its carry per sequence slot (the raw keys of the block
+  not complete yet), and the three things a step does with them: the window
+  (the queries normed and rotated, the blocks the rows complete pooled), the
+  commit of the raw keys of the rows that count (a draft window's at the next
+  step), and the selection of the cells a row past the dense limit reads
+  (block scores and lists a few hundred rows at a time, handed over to the
+  attention's plan). Over the backend's `IndexerKernels`; the mixture's
+  attention layers run on it, and the one Qwen4 builder will.
+- **The stream mixer** (`blocks/mixer.rs`): the read of a residual of several
+  streams into a half block: the pending write of the half before, the norm,
+  the mixer's low-rank gate and the mix into the half's input with its inject,
+  either fused (two launches that stage the mixer's matrices, for a few rows)
+  or as the chain of separate kernels around the pipeline's exact products.
+  Over the backend's `MixerKernels`; the mixture's parts read every half and
+  the head through it.
 - **The recurrent block** (`blocks/recurrent.rs`): the layers of the gated
   delta rule with their extents in a sequence's slot (a convolution window
   and the delta-rule matrices per layer) and the inputs a draft window keeps.

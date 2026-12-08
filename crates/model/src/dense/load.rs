@@ -27,45 +27,25 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Kernels, WeightRange};
+use ares_core::Ledger;
+use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
 };
-use ares_gpu::{DeviceBuffer as _, Kernels as _, Stream as _};
 use ares_runtime::ModelError;
 
 use super::choose::{Balance, Chooser, LayoutReport, Layouts, MatrixShape, Prep, Usage};
 use super::placement::{BlockSlice, DevicePlan, DraftPlan};
 pub(crate) use crate::blocks::arena::read_matrix;
-use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather, row_bytes};
+use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
-use crate::dense::tensors::{MixerTensors, Tensors};
+use crate::dense::tensors::{MixerTensors, StreamMixerTensors, Tensors};
 use crate::files::Matrix;
+use crate::pipeline::weights::{self, Arena, Item};
 
-/// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
-/// offset `at` of the arena, in `layout`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Mat {
-    pub ty: GgmlType,
-    pub n_in: u32,
-    pub n_out: u32,
-    pub at: u64,
-    pub layout: WeightLayout,
-    /// What the size of its weights leaves of the tile kernels (a float
-    /// matrix; any other takes them all).
-    pub range: WeightRange,
-}
-
-impl Mat {
-    /// The bytes of the matrix in the arena.
-    pub fn bytes(&self) -> u64 {
-        // The bytes of a layout are the same on every backend (`ares_quant::layout`).
-        Kernels::layout_bytes(self.ty, self.layout, self.n_out, self.n_in).unwrap_or(0)
-    }
-}
+pub(crate) use crate::pipeline::weights::Mat;
 
 /// A device's slice of a recurrent block.
 #[derive(Clone, Debug)]
@@ -126,6 +106,26 @@ pub(crate) struct BlockW {
     pub ffn: Option<FfnW>,
 }
 
+/// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
+/// per value and stream) and its matrices in the file's layout, which the fused read reads as
+/// they are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamMixerW {
+    pub norm: u64,
+    pub down: Mat,
+    pub up: Mat,
+    pub inject: Option<Mat>,
+}
+
+/// The stream mixers of a model of several residual streams on a device: two per block of
+/// [`DeviceWeights::blocks`] (in front of its mixer and of its feed-forward part) and the one in
+/// front of the head, where the device holds the head.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamsW {
+    pub blocks: Vec<[StreamMixerW; 2]>,
+    pub head: Option<StreamMixerW>,
+}
+
 /// The model's MTP block (its next-token-prediction block) on the device
 /// that holds it, whole.
 #[derive(Clone, Debug)]
@@ -145,57 +145,23 @@ pub(crate) struct MtpW {
     pub head: Mat,
 }
 
-/// One tensor of the arena.
-struct Item<'g> {
-    at: u64,
-    source: Source<'g>,
-    /// For a matrix in its device layout: its type, rows and columns. The
-    /// source is the matrix in the file's layout.
-    rearrange: Option<(GgmlType, u32, u32)>,
-}
-
-/// The arena being laid out.
+/// The arena being laid out (`pipeline/weights.rs`), with the chooser of the layouts.
 struct Layout<'g, 'c, B: Gpu> {
-    items: Vec<Item<'g>>,
-    len: u64,
+    arena: Arena<'g>,
     chooser: Chooser<'c, B>,
     /// What the matrices of the model's blocks are used for.
     model: Usage,
     /// How the norm in front of a half block is prepared for its products.
     normed: Prep,
-    ranges: Ranges,
 }
 
 impl<'g, B: Gpu> Layout<'g, '_, B> {
     fn push(&mut self, source: Source<'g>) -> u64 {
-        let at = self.len.next_multiple_of(ALIGN);
-        self.len = at + source.len();
-        self.items.push(Item { at, source, rearrange: None });
-        at
+        self.arena.push(source)
     }
 
     fn floats(&mut self, values: &[f32]) -> u64 {
-        self.push(Source::Floats(values.to_vec()))
-    }
-
-    /// A matrix of `n_out` rows of `n_in` values of `ty` whose bytes in the
-    /// file's layout are `source`, placed in `layout`.
-    fn matrix(
-        &mut self,
-        ty: GgmlType,
-        n_out: u32,
-        n_in: u32,
-        source: Source<'g>,
-        layout: WeightLayout,
-        range: WeightRange,
-    ) -> Mat {
-        self.chooser.placed(ty, layout, n_out, n_in);
-        let at = self.len.next_multiple_of(ALIGN);
-        let mat = Mat { ty, n_in, n_out, at, layout, range };
-        let rearrange = (layout == WeightLayout::Device).then_some((ty, n_out, n_in));
-        self.len = at + mat.bytes().max(source.len());
-        self.items.push(Item { at, source, rearrange });
-        mat
+        self.arena.floats(values)
     }
 
     /// The layouts for matrices of `shapes` that read the same input; `half`
@@ -220,15 +186,8 @@ impl<'g, B: Gpu> Layout<'g, '_, B> {
     /// Rows `rows` of `m` (range after range) as a matrix of its own.
     fn rows(&mut self, m: &Matrix<'g>, rows: Vec<Range<usize>>, layout: WeightLayout) -> Mat {
         let (ty, n_out, n_in) = rows_shape(m, &rows);
-        let source = match rows.as_slice() {
-            [one] => {
-                let size = row_bytes(m);
-                Source::Bytes(&m.bytes()[one.start * size..one.end * size])
-            }
-            _ => Source::Rows(*m, rows),
-        };
-        let range = self.ranges.of(m);
-        self.matrix(ty, n_out, n_in, source, layout, range)
+        self.chooser.placed(ty, layout, n_out, n_in);
+        self.arena.rows(m, rows, layout)
     }
 
     /// Columns `columns` of every row of `m` (range after range, whole blocks
@@ -236,12 +195,8 @@ impl<'g, B: Gpu> Layout<'g, '_, B> {
     /// own.
     fn columns(&mut self, m: &Matrix<'g>, columns: Vec<Range<usize>>, layout: WeightLayout) -> Mat {
         let n_in = columns.iter().map(|r| r.len()).sum::<usize>() as u32;
-        let source = match columns.as_slice() {
-            [one] if one.start == 0 && one.end == m.cols() => Source::Bytes(m.bytes()),
-            _ => Source::Columns(*m, columns),
-        };
-        let range = self.ranges.of(m);
-        self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range)
+        self.chooser.placed(m.ty(), layout, m.rows() as u32, n_in);
+        self.arena.columns(m, columns, layout)
     }
 }
 
@@ -257,7 +212,7 @@ fn one(range: Range<usize>) -> Vec<Range<usize>> {
 
 /// The shape of rows `rows` of `m` as a matrix of their own.
 fn rows_shape(m: &Matrix<'_>, rows: &[Range<usize>]) -> MatrixShape {
-    (m.ty(), rows.iter().map(|r| r.len()).sum::<usize>() as u32, m.cols() as u32)
+    weights::rows_shape(m, rows)
 }
 
 /// The shape of columns `columns` of `m` as a matrix of their own; they must
@@ -352,7 +307,9 @@ struct Tables {
 /// The weights of one device.
 #[derive(Debug)]
 pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
-    arena: B::DeviceBuffer,
+    /// The arena, in as many buffers as the device's largest buffer asks for, cut where tensors
+    /// begin (#257).
+    arena: DeviceArena<B>,
     pub blocks: Vec<BlockW>,
     /// The token embedding, on the device that embeds the step's tokens.
     pub embedding: Option<EmbedW>,
@@ -367,6 +324,8 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
     /// The draft head (the first rows of the output head here), on the device
     /// of the draft plan, for the MTP block or a drafter from a file.
     pub draft_head: Option<Mat>,
+    /// The stream mixers of a model of several residual streams.
+    pub streams: Option<StreamsW>,
     /// How long the upload took, the rearranging of the matrices in their
     /// device layout included.
     pub upload: Duration,
@@ -377,7 +336,7 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
 impl<B: Gpu> DeviceWeights<B> {
     /// The device address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
-        self.arena.ptr().offset(at)
+        self.arena.ptr(at)
     }
 
     /// The address of a matrix.
@@ -423,20 +382,35 @@ impl<B: Gpu> DeviceWeights<B> {
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
         let laid = lay_out::<B>(device, kernels, layers, c, w, plan, draft, index, opts, balance)?;
-        let Laid { items, len, tables, layouts } = laid;
+        Self::upload(device, kernels, ledger, name, laid, device.max_buffer_bytes())
+    }
+
+    /// Uploads what [`lay_out`] laid out into an arena of buffers of at most `limit` bytes.
+    fn upload(
+        device: &B::Device,
+        kernels: &B::Kernels,
+        ledger: &mut Ledger,
+        name: &str,
+        laid: Laid<'_>,
+        limit: u64,
+    ) -> Result<Self, ModelError> {
+        let Laid { items, len, tables, layouts, streams } = laid;
         let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
         ledger.reserve(format!("{name} weights"), bytes)?;
-        let arena = B::DeviceBuffer::new(device, bytes)?;
+        let starts: Vec<u64> = items.iter().map(|item| item.at).collect();
+        let arena = DeviceArena::<B>::with_limit(device, bytes, &starts, limit)?;
         let begun = Instant::now();
         // A matrix in its device layout is uploaded in the file's and
         // rearranged by a kernel, so its file form needs a place for a
         // moment: the end of the arena, which the tensors written later
         // overwrite, or for the last matrices, which reach into that end
-        // themselves, a scratch buffer of their size.
+        // themselves or whose file form would lie across two of the arena's
+        // buffers, a scratch buffer of their size.
         let tail_of = |item: &Item<'_>| {
             let at = bytes.checked_sub(item.source.len())? / ALIGN * ALIGN;
+            arena.slice(at, item.source.len()).ok()?;
             let end = item.at
                 + B::Kernels::layout_bytes(
                     item.rearrange?.0,
@@ -452,7 +426,7 @@ impl<B: Gpu> DeviceWeights<B> {
             .map(|item| item.source.len())
             .max();
         let scratch =
-            scratch_bytes.map(|b| B::DeviceBuffer::new(device, b.max(ALIGN))).transpose()?;
+            scratch_bytes.map(|b| DeviceArena::<B>::new(device, b.max(ALIGN), &[])).transpose()?;
         let stream = B::Stream::new(device)?;
         let mut reader = Reader::new();
         for item in &items {
@@ -463,11 +437,11 @@ impl<B: Gpu> DeviceWeights<B> {
             let from = match (tail_of(item), &scratch) {
                 (Some(at), _) => {
                     item.source.write(&arena, at, &mut reader)?;
-                    arena.ptr().offset(at)
+                    arena.ptr(at)
                 }
                 (None, Some(scratch)) => {
                     item.source.write(scratch, 0, &mut reader)?;
-                    scratch.ptr()
+                    scratch.ptr(0)
                 }
                 (None, None) => unreachable!("the scratch was sized for this matrix"),
             };
@@ -476,7 +450,7 @@ impl<B: Gpu> DeviceWeights<B> {
             // the bytes of its device layout, which do not overlap `from`;
             // both are aligned to `ALIGN`.
             unsafe {
-                kernels.rearrange(&stream, ty, from, arena.ptr().offset(item.at), n_out, n_in)?;
+                kernels.rearrange(&stream, ty, from, arena.ptr(item.at), n_out, n_in)?;
             }
             // The place of the file form is written again by the next tensor.
             stream.synchronize()?;
@@ -490,6 +464,7 @@ impl<B: Gpu> DeviceWeights<B> {
             head_tokens,
             mtp,
             draft_head,
+            streams,
             upload: begun.elapsed(),
             layouts,
         })
@@ -503,6 +478,8 @@ struct Laid<'g> {
     len: u64,
     tables: Tables,
     layouts: LayoutReport,
+    /// The stream mixers, apart from the tables (whose digest a test holds for one stream).
+    streams: Option<StreamsW>,
 }
 
 /// Lays out the arena of what `plan` gives device `index` ([`DeviceWeights::load`]).
@@ -526,15 +503,16 @@ fn lay_out<'g, B: Gpu>(
     // The tensors are laid out twice: once for the chooser to see every
     // matrix and what the weights take in all, and, when it has probed
     // and decided, once more with the layouts it chose.
-    let ranges = Ranges::default();
-    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    let arena = Arena::with_ranges(Ranges::default());
+    let mut layout = Layout { arena, chooser, model, normed };
     tables(&mut layout, c, w, plan, draft, index)?;
-    let Layout { len, mut chooser, ranges, .. } = layout;
-    chooser.decide(len, balance.map(|b| (b, index)))?;
-    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
-    let tables = tables(&mut layout, c, w, plan, draft, index)?;
-    let Layout { items, len, chooser, .. } = layout;
-    Ok(Laid { items, len, tables, layouts: chooser.finish() })
+    let Layout { arena, mut chooser, .. } = layout;
+    chooser.decide(arena.len, balance.map(|b| (b, index)))?;
+    let arena = Arena { items: Vec::new(), len: 0, ranges: arena.ranges };
+    let mut layout = Layout { arena, chooser, model, normed };
+    let (tables, streams) = tables(&mut layout, c, w, plan, draft, index)?;
+    let Layout { arena: Arena { items, len, .. }, chooser, .. } = layout;
+    Ok(Laid { items, len, tables, layouts: chooser.finish(), streams })
 }
 
 /// Lays out what `plan` gives device `index`: the rows of the embedding table
@@ -548,7 +526,7 @@ fn tables<'g, B: Gpu>(
     plan: &DevicePlan,
     draft: Option<&DraftPlan>,
     index: usize,
-) -> Result<Tables, ModelError> {
+) -> Result<(Tables, Option<StreamsW>), ModelError> {
     let model = layout.model;
     let own_draft = draft.filter(|d| d.device == index);
     // The next-token-prediction block and the rows of the embedding table its
@@ -629,9 +607,26 @@ fn tables<'g, B: Gpu>(
         embeds: plan.embedding,
     });
     let mut blocks = Vec::new();
+    let mut streams = (c.n_stream > 1).then(StreamsW::default);
     for (layer, slice) in plan.blocks.iter().enumerate() {
         let Some(slice) = slice else { continue };
         blocks.push(block(layout, c, w, layer, slice)?);
+        if let Some(streams) = &mut streams {
+            let mixers = w.layers[layer].streams.as_ref().ok_or_else(|| {
+                ModelError::Invalid(format!(
+                    "layer {layer} of several streams has no stream mixers"
+                ))
+            })?;
+            streams
+                .blocks
+                .push([stream_mixer(layout, &mixers.mixer), stream_mixer(layout, &mixers.ffn)]);
+        }
+    }
+    if let (Some(streams), Some(_)) = (&mut streams, &head) {
+        let mixer = w.head_mixer.as_ref().ok_or_else(|| {
+            ModelError::Invalid("a model of several streams without the mixer of its head".into())
+        })?;
+        streams.head = Some(stream_mixer(layout, mixer));
     }
     let output_norm = layout.floats(&w.output_norm);
     let draft_head = match (own_draft, &head) {
@@ -642,7 +637,21 @@ fn tables<'g, B: Gpu>(
         (Some(plan), Some(head)) => Some(mtp(layout, c, w, plan, head)?),
         _ => None,
     };
-    Ok(Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head })
+    Ok((Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head }, streams))
+}
+
+/// Lays out a stream mixer: its norm's weights and its matrices in the file's layout, which the
+/// fused read reads as they are (`blocks/mixer.rs`).
+fn stream_mixer<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
+    m: &StreamMixerTensors<'g>,
+) -> StreamMixerW {
+    StreamMixerW {
+        norm: layout.floats(&m.norm),
+        down: layout.arena.whole(&m.down),
+        up: layout.arena.whole(&m.up),
+        inject: m.inject.as_ref().map(|i| layout.arena.whole(i)),
+    }
 }
 
 /// Lays out the rows of the output head `m` that a device holds ([`head_parts`]),
@@ -957,7 +966,9 @@ mod tests {
             Source::Bytes(bytes) => {
                 format!("bytes {} {}", bytes.as_ptr() as usize - base, bytes.len())
             }
-            Source::Rows(m, ranges) => format!("rows {} {} {ranges:?}", at(m), row_bytes(m)),
+            Source::Rows(m, ranges) => {
+                format!("rows {} {} {ranges:?}", at(m), crate::blocks::arena::row_bytes(m))
+            }
             Source::Columns(m, ranges) => {
                 format!("columns {} {} {} {:?} {ranges:?}", at(m), m.rows(), m.cols(), m.ty())
             }
@@ -1045,6 +1056,77 @@ mod tests {
             }
         }
         format!("{:x}", all.finalize())
+    }
+
+    /// Each tensor of `items` as the arena of `weights` holds it on the device: its bytes in its
+    /// layout, from its offset.
+    fn tensors(weights: &DeviceWeights<Cuda>, items: &[Item<'_>]) -> Vec<Vec<u8>> {
+        items
+            .iter()
+            .map(|item| {
+                let len = match item.rearrange {
+                    Some((ty, n_out, n_in)) => {
+                        <Cuda as Gpu>::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+                            .unwrap()
+                    }
+                    None => item.source.len(),
+                };
+                let mut bytes = vec![0u8; len as usize];
+                weights.arena.read(item.at, &mut bytes).unwrap();
+                bytes
+            })
+            .collect()
+    }
+
+    /// #257: an arena larger than the device's largest buffer is held in several, cut where
+    /// tensors begin, and every tensor gets the bytes it gets in one buffer, the matrices
+    /// rearranged into the device layout too (whose file form takes the end of the arena for a
+    /// moment, or a scratch buffer where that end lies across a cut).
+    #[test]
+    fn an_arena_cut_into_buffers_holds_every_tensor_as_one_buffer_does() {
+        let (Some(_), Some(path)) =
+            (std::env::var_os("ARES_TEST_CUDA"), std::env::var_os("ARES_TEST_QWEN35_0_8B"))
+        else {
+            eprintln!("skipped: set ARES_TEST_CUDA=1 and ARES_TEST_QWEN35_0_8B");
+            return;
+        };
+        let gguf = Gguf::open(&path).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        let c = config.shape();
+        let w: Tensors<'_> = Weights::load(&gguf, &config).unwrap().into();
+        let device = ares_cuda::Device::open(0, Wait::Block).unwrap();
+        let kernels = <Cuda as Gpu>::Kernels::load(&device).unwrap();
+        let layers = <Cuda as Gpu>::LayerKernels::load(&device).unwrap();
+        let placement = Placement::single(&c);
+        let opts = LoadOptions {
+            layouts: Layouts::Device,
+            precision: Precision::Fast,
+            decode_rows: 1,
+            prompt_rows: 512,
+            merged: false,
+        };
+        let lay = || {
+            let plan = &placement.devices[0];
+            lay_out::<Cuda>(&device, &kernels, &layers, &c, &w, plan, None, 0, opts, None).unwrap()
+        };
+        let laid = lay();
+        assert!(laid.items.iter().any(|item| item.rearrange.is_some()), "no matrix rearranged");
+        // The smallest limit the tensors allow, past a fifth of the arena.
+        let bytes = laid.len.next_multiple_of(ALIGN);
+        let mut ends: Vec<u64> = laid.items.iter().map(|item| item.at).collect();
+        ends.push(bytes);
+        let widest = ends.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+        let limit = widest.max(bytes / 5);
+        let mut ledger = Ledger::new("test", u64::MAX);
+        let one = DeviceWeights::upload(&device, &kernels, &mut ledger, "one", lay(), u64::MAX);
+        let cut = DeviceWeights::upload(&device, &kernels, &mut ledger, "cut", lay(), limit);
+        let (one, cut) = (one.unwrap(), cut.unwrap());
+        assert_eq!(one.arena.buffers(), 1);
+        assert!(cut.arena.buffers() > 1, "{} buffers of {limit} bytes", cut.arena.buffers());
+        let (one, cut) = (tensors(&one, &laid.items), tensors(&cut, &laid.items));
+        for (i, (a, b)) in one.iter().zip(&cut).enumerate() {
+            assert!(a == b, "tensor {i} at {} differs in the cut arena", laid.items[i].at);
+        }
     }
 
     #[test]

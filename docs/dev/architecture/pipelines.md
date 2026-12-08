@@ -28,7 +28,7 @@ changes the same files.
 
 - `qwen35/device/` (about 9 500 lines; `dense/` since step 2 below): the dense models, Qwen3.5-0.8B and Qwen3.8-27B. Generic
   over the backend (`B: ares_gpu::Gpu`), so it runs on CUDA and on one Vulkan device.
-- `qwen4exp/device/` (about 19 500 lines): the mixtures, Qwen3.8-Flash-Next and
+- `qwen4exp/device/` (about 19 500 lines; `mixture/` since step 10 below): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. CUDA only: it calls `ares-cuda` directly (the expert kernels, the
   indexer's kernels, `Q4Kernels`).
 
@@ -46,7 +46,7 @@ Beside them, what both already share:
   attention, sampler, mesh and DFlash kernels, and since step 11's kernel half the mixture's:
   the experts (`ExpertKernels`, `ExpertRowKernels`), the stream mixer (`MixerKernels`), the
   exchange of two devices on every layer (`ExchangeKernels`), the indexer and the n-gram block.
-  `qwen4exp/device` still calls `ares-cuda` directly until the wiring (step 11's other half).
+  `mixture/` still calls `ares-cuda` directly until the wiring (step 11's other half).
 - `ares-runtime`: the `Model` and `DeviceModel` traits, the conductor, the expert store and
   the RAM books (`PinnedRam`).
 
@@ -56,20 +56,20 @@ What each concern is today. **Twice**: the same logic written in both models. **
 model**: logic of a pipeline that lives inside one model and is named after it.
 **Architecture**: what is truly the model's own.
 
-| Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`) | Kind |
+| Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`, now `mixture/`) | Kind |
 | --- | --- | --- | --- |
 | The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Dense<A>`; `qwen35::device::Qwen35` names `Dense<qwen35::Architecture>`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
 | The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
 | Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or both devices on every layer, with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
-| Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `Mat`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `Mat`, `DeviceWeights`) | Twice (`Layout::{push, floats, rows, columns}`, `value_ranges`, `Mat`). Which tensor goes where is the architecture's |
+| Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `DeviceWeights`) | One arena and `Mat` since step 9 (`pipeline/weights.rs`: `Arena::{push, floats, matrix, whole, rows, columns}`); each pipeline's `Layout` wraps it (the dense one with its chooser). Which tensor goes where is the architecture's |
 | The layouts of the weights, measured at load | `choose.rs` (`Chooser`, `Layouts`, `Balance`) | none: every dense matrix in the file's layout | Pipeline in a model. The mixture lacks it |
-| Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime/meeting.rs` (`Meeting<T>`) | Twice (issue #50) |
+| Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime.rs`, `runtime/parts.rs` (`Meeting<T>`) | One since step 9: `pipeline/meeting.rs` (`Meeting<T>`, and `Tally<T>` on it, which `Balance` is) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
 | Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
-| Profile of a step's kernels | `part.rs` (`Marks`, `Profile`, 6 phases) | `part.rs` (`Marks`, `Profile`, 8 phases) | Twice (issue #50) |
+| Profile of a step's kernels | `part/profile.rs` (6 phases) | `part.rs` (8 phases) | One since step 9: `pipeline/profile.rs` (`Profile<N>`, `Marks<B, N>`); the phases are each pipeline's table |
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
 | Drafting: MTP | `mtp.rs` (`Mtp`, `PartLayer` for `blocks/mtp.rs`) | `mtp.rs` (`MtpBlock`, `BlockLayer` for `blocks/mtp.rs`), `part/mtp.rs` | Shared driver, two adapters. The adapter is the architecture's layer; where the block lives and what it costs is the pipeline's |
@@ -282,10 +282,28 @@ green; a step that moves code changes no arithmetic and no order of launches.
 
 ### After `speed35`
 
-9. **The shared frame** (`pipeline/`): one `Profile` and `Marks`; `Meeting` and `Balance` on
-   one rendezvous; the weight arena's `Layout` and `Mat`; the halves of the `Model` and
-   `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
-10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
+9. **The shared frame** (`pipeline/`): one `Profile` and `Marks` (done: `pipeline/profile.rs`,
+   `Profile<N>` over a pipeline's `N` phases, with the merges of a tensor split, the copies of
+   the prefix cache and the pause of the mixture's for both; `dense::Profile` and
+   `qwen4exp::device::Profile` name it with their phases); `Meeting` and `Balance` on
+   one rendezvous (done: `pipeline/meeting.rs`, the mixture's `Meeting<T>` with a limit of its
+   own and arrivals that do not wait, and `Tally<T>` on it, where each device tells a value once
+   a round, gives up for the default or goes on alone when one does not tell in time; the dense
+   `Balance` is a `Tally`); the weight arena's `Layout` and `Mat` (done: `pipeline/weights.rs`,
+   `Arena` and `Mat` with its layout, the mixture's always the file's; the dense arenas' digests
+   are those before; on the device both are an `ares_gpu::Arena`, cut where tensors begin under
+   a device's largest buffer, #257); the halves of the `Model` and
+   `DeviceModel` impls both write (the `Model` half done: `pipeline/model.rs`, the text half
+   written once by `text_half!` over the impl's `ModelText`, the page entries, what the prefix
+   cache and the SSD tier are told, the files' part of the state fingerprint; the
+   `DeviceModel` halves enqueue the commits, the MTP block's following, the tables and the
+   copies in another order in each pipeline, so they wait for step 10, where the mixture's
+   order can be the dense one's without moving launches between two moves); DFlash's hooks
+   (with step 11: the mixture's `Part` is CUDA's until then). Each its own pull request
+   (#50).
+10. **The mixture pipeline's module** (`mixture/`, done: `qwen4exp/device` moved there whole,
+   with `qwen4exp::device` re-exporting it, nothing changed but paths), as steps 2 and 3 did for
+   the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.
 11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
@@ -293,11 +311,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
     `MixerKernels`, `ExchangeKernels` beside `IndexerKernels` and `NgramKernels`; `Vulkan`
     forwards to `ares-vulkan` where it has the kernel and refuses by name where it does not:
     [vulkan.md](vulkan.md), "The mixture models' kernels"; `tests/mixture_traits.rs` holds the
-    backends to each other). The wiring of `qwen4exp/device` onto them is the other half.
+    backends to each other). The wiring of `mixture/` onto them is the other half.
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
-13. **#49**: the transit sizing into the expert store, the store's running means (measured),
+13. **#49**: the transit sizing into the expert store (done: `StoreConfig::plan_transit`, which
+    the mixture calls with its layout of the experts), the store's running means (measured),
     the conductor's large functions.
 14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).
@@ -388,12 +407,40 @@ parentheses where an agent runs now):
 - **Q6** (`blocks/indexer.rs`, `blocks/mixer.rs`, beside step 9): the indexer and the stream
   mixer out of `qwen4exp/device` into blocks over Q2's traits; the mixture calls them. Test: the
   `qwen4exp` GPU suites give the same bits; the 35B decode A B A B.
-- **Q7** (`qwen4exp`): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
+  *The indexer: done* (`blocks::indexer::Indexer` over `ares_gpu::IndexerKernels`: its window,
+  commit and selection in `SCORE_ROWS` pieces with the hand-over, the sizes of its pooled keys,
+  carries and scores, the refusal past `SELECT_MAX_BLOCKS`, the key table's entries; the mixture's
+  part calls it with `Cuda`'s kernels, the same launches in the same order). *The stream mixer's
+  read: done* (`blocks::mixer::Mixer` over `ares_gpu::MixerKernels`, the traits of `vkwire`'s
+  52c60a9d: the fused read, and the chain of separate kernels around the pipeline's three exact
+  products; the mixture's `Part::read` calls it with `Cuda`'s kernels; the pending write (its
+  `Pending` and `take_write`, numbered by the exchanges with a peer) and the peer's push stay the
+  mixture's).
+- **Q7** (`qwen4exp`; *the first part done*: `qwen4exp::Architecture` (`qwen4exp/arch.rs`) is the
+  dense pipeline's builder of a dense Qwen4, its halves read and written through
+  `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
+  fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
+  (`dense/halves.rs`), on one device or split by layers (whole steps and groups) within the
+  indexer's dense limit; a tensor split, an MTP block, DFlash and a row past the limit are
+  refused by name; a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
+  executor every pick within 0.003 of the RMS of the reference's best on one card and split by
+  layers. *Left*: the indexer's selection past the dense limit, whose plan of
+  device-made lists needs a constructor in `ares-gpu`, and the chain read for devices without
+  the fused read, which needs an exact product there (both asked of `vkwire`); the MTP adapter;
+  the server's dispatch (Q8). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
+  of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
+  and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
+  of several streams (`LayerTensors::streams`, `Tensors::head_mixer`) and of the indexer
+  (`AttentionTensors::indexer`); a layer with experts or the n-gram block is refused by name):
+  the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
   as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
   shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
   replays, checkpoints, the layer split); MTP drafts change no token.
-- **Q8** (`ares-server`): a `qwen4exp` file without experts goes to the dense load; the
+- **Q8** (`ares-server`; *the self-check's roles: done*, a dense `qwen4exp` file is no mixture's
+  role in `selfcheck/found.rs`): a `qwen4exp` file without experts goes to the dense load; the
   self-check's roles and `ares setup`'s rule count the indexer's keys in VRAM and K and V in
   `--ram`. Test: the dispatch and the refusals on the host.
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`

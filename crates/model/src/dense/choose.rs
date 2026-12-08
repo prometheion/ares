@@ -87,7 +87,6 @@
 //! weights are placed.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
@@ -101,6 +100,8 @@ use ares_gpu::{
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
+
+use crate::pipeline::meeting::Tally;
 
 /// How the layout of each weight matrix is chosen when a model is loaded.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,64 +298,30 @@ struct Told {
 
 /// Where the devices of a tensor split tell each other, while each loads its
 /// weights, what the weight products cost it: see the module. One per model;
-/// every device tells once per load and waits for the others.
-#[derive(Debug, Default)]
+/// every device tells once per load and waits for the others (the pipelines'
+/// rendezvous, `pipeline/meeting.rs`).
+#[derive(Debug)]
 pub struct Balance {
-    state: Mutex<BalanceState>,
-    changed: Condvar,
-}
-
-#[derive(Debug, Default)]
-struct BalanceState {
-    told: Vec<Option<Told>>,
-    /// The devices that have read the round that is complete.
-    read: usize,
+    tally: Tally<Told>,
 }
 
 impl Balance {
     /// For `devices` devices.
     pub fn new(devices: usize) -> Self {
-        Self {
-            state: Mutex::new(BalanceState { told: vec![None; devices], read: 0 }),
-            changed: Condvar::new(),
-        }
+        Self { tally: Tally::new(devices, PATIENCE) }
     }
 
     /// Tells the others that device `index` will tell nothing, because it
     /// failed before it could: they decide on their own at once, where they
     /// would wait for it for two minutes. Does not wait.
     pub fn give_up(&self, index: usize) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = state.told.get_mut(index)
-            && slot.is_none()
-        {
-            *slot = Some(Told::default());
-            self.changed.notify_all();
-        }
+        self.tally.give_up(index);
     }
 
     /// Tells the others what device `index` measured and returns what every
     /// device told, once all have; `None` when one does not tell in time.
     fn exchange(&self, index: usize, told: Told) -> Option<Vec<Told>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if index >= state.told.len() {
-            return None;
-        }
-        state.told[index] = Some(told);
-        self.changed.notify_all();
-        let begun = Instant::now();
-        while state.told.iter().any(Option::is_none) {
-            let left = PATIENCE.checked_sub(begun.elapsed())?;
-            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        let all: Vec<Told> = state.told.iter().flatten().cloned().collect();
-        // When every device has read the round, the next load starts anew.
-        state.read += 1;
-        if state.read == state.told.len() {
-            state.told.fill(None);
-            state.read = 0;
-        }
-        Some(all)
+        self.tally.tell(index, told)
     }
 }
 
@@ -627,8 +594,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         // The probes of every group, on weights as large as the device's.
         let free = self.device.room()?;
         let l2 = u64::from(self.device.l2_cache_bytes());
-        let least = PROBE_WEIGHT_BYTES.max(2 * l2);
-        let room = weight_bytes.min(free.saturating_sub(PROBE_HEADROOM_BYTES)).max(least);
+        let room = probe_room(weight_bytes, free, l2, self.device.max_buffer_bytes());
         let groups = self.groups.clone();
         let mut costed = Vec::with_capacity(groups.len());
         let mut outcome = Ok(());
@@ -1252,9 +1218,32 @@ fn relative_cost(ms: [f64; 2], reference: [f64; 2], prompt_slack: f64, prompt_we
     fraction(0, 0.0) + prompt_weight * fraction(1, prompt_slack)
 }
 
+/// The bytes of weights the probes cycle through: the device's weights, within its free memory
+/// less [`PROBE_HEADROOM_BYTES`] and within its largest buffer (#257: the probe's weights are one
+/// buffer, and the 27B's 6.4 GiB passed the 4 GiB of Mesa's ANV), and at least
+/// [`PROBE_WEIGHT_BYTES`] and twice the L2 cache, so a product finds its weights in no cache.
+fn probe_room(weight_bytes: u64, free: u64, l2: u64, largest_buffer: u64) -> u64 {
+    let least = PROBE_WEIGHT_BYTES.max(2 * l2);
+    weight_bytes.min(free.saturating_sub(PROBE_HEADROOM_BYTES)).min(largest_buffer).max(least)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probes_weights_stay_within_the_devices_largest_buffer() {
+        const GIB: u64 = 1 << 30;
+        // The 27B's 6.4 GiB on the Arc iGPU: 46 GiB free, buffers of at most 4 GiB.
+        let weights = 6867265536;
+        assert_eq!(probe_room(weights, 46 * GIB, 0, 4 * GIB), 4 * GIB);
+        // On CUDA (no limit below the memory) the weights, or the free memory less the headroom.
+        assert_eq!(probe_room(weights, 46 * GIB, 0, u64::MAX), weights);
+        assert_eq!(probe_room(weights, 4 * GIB, 0, u64::MAX), 4 * GIB - PROBE_HEADROOM_BYTES);
+        // Never below twice the L2 cache nor the least the probes take.
+        assert_eq!(probe_room(1 << 20, 46 * GIB, 0, 4 * GIB), PROBE_WEIGHT_BYTES);
+        assert_eq!(probe_room(1 << 20, 46 * GIB, 48 << 20, 4 * GIB), 96 << 20);
+    }
 
     #[test]
     fn prompts_count_as_far_as_they_wait_for_the_device() {

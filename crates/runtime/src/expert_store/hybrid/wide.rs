@@ -100,9 +100,10 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Which of the misses of `layer` in a wide step the CPU computes: `misses` are the
     /// experts with no slot and the number of rows that picked each. Only experts in the RAM
     /// tier can go to the CPU; the cost model splits those between the CPU and the link,
-    /// behind the uploads of the others (which transit brings from the file). None without
-    /// a CPU half or when every miss is streamed ([`Serve::Stream`]); every one it can take
-    /// with [`Serve::Cpu`].
+    /// behind the uploads of the others (which transit brings from the file), and keeps an
+    /// expert beyond the range of f16 ([`ExpertStore::beyond_range`]) on the CPU, which computes
+    /// it as stored. None without a CPU half or when every miss is streamed
+    /// ([`Serve::Stream`]); every one it can take with [`Serve::Cpu`].
     pub fn wide_split(&self, layer: usize, misses: &[(u32, u32)]) -> Vec<bool> {
         let mut on_cpu = vec![false; misses.len()];
         let Some(hybrid) = self.hybrid.as_ref() else { return on_cpu };
@@ -121,7 +122,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             .map(|i| Miss {
                 pairs: misses[*i].1,
                 heat: heat[misses[*i].0 as usize],
-                cpu_only: false,
+                // An expert with a weight beyond f16, which the device's many-row kernels hold
+                // as f16, is the CPU's (#166).
+                cpu_only: self.beyond_range(layer, misses[*i].0).is_some(),
             })
             .collect();
         let shape = hybrid.shapes[layer];

@@ -20,8 +20,8 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, Precision, PushSlot,
-    RopeParams, StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, OutputGate,
+    Precision, PushSlot, RopeParams, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -43,10 +43,11 @@ mod products;
 mod profile;
 mod resume;
 mod scratch;
+mod streams;
 mod tensor;
 
 use products::{Normed, Prepared};
-use profile::Marks;
+use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
 use scratch::{Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
@@ -353,6 +354,8 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     // Model sizes.
     d: u32,
     eps: f32,
+    /// How the gated norm of a recurrent block gates its output ([`super::Recurrent::gate`]).
+    gate: OutputGate,
     rope: RopeParams,
     attn_head_dim: u32,
     scratch: B::DeviceBuffer,
@@ -425,6 +428,11 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// first block), and whether steps use them.
     graphs: StepGraphs<usize>,
     use_graphs: bool,
+    /// A residual of several streams (`part/streams.rs`), for a shape of more than one.
+    streams: Option<streams::Streams<B>>,
+    /// The most cells a row may see, where the attention has an indexer whose selection the
+    /// part does not make (`part/streams.rs`).
+    dense_limit: Option<u32>,
     architecture: PhantomData<A>,
 }
 
@@ -714,12 +722,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
-        let marks = opts.profile.as_ref().map(|profile| Marks {
-            profile: profile.clone(),
-            events: Vec::new(),
-            merges: Vec::new(),
-            phases: Vec::new(),
-        });
+        let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         // What the step's buffers grew by for the MTP block, at most: K and
         // V of all its heads, queries as wide, partial states.
         let mtp_growth =
@@ -743,6 +746,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             table,
         )?;
         let dflash = dflash::open(c, weights, placement, opts, index, device, ledger, max_slots)?;
+        let streams = streams_of(c, &w, placement, mtp.is_some() || dflash.is_some(), device)?;
+        let dense_limit = c.layers.iter().find_map(|kind| match kind {
+            super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
+            _ => None,
+        });
         // A checkpoint is the slot's recurrent state and, where the draft
         // block is, one row of its carry.
         let mut checkpoint = Checkpoint { extents: vec![state.extent()], host: 0 };
@@ -768,6 +776,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             rotary: Vec::new(),
             d: d as u32,
             eps: c.rms_eps,
+            gate: c.recurrent.gate,
             rope: RopeParams {
                 dim: rope.dim as u32,
                 freq_base: rope.freq_base,
@@ -810,7 +819,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             mtp,
             dflash,
             graphs: StepGraphs::default(),
-            use_graphs: opts.graphs,
+            // The pending write and the residual's buffer of several streams are the host's
+            // state between the halves, which a recorded step would not move.
+            use_graphs: opts.graphs && streams.is_none(),
+            streams,
+            dense_limit,
             architecture: PhantomData,
         })
     }
@@ -949,6 +962,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         let cells = u64::from(self.table_stride) * u64::from(ENTRY_CELLS);
         step::check_segments(env.segments, self.max_slots, cells, self.opts.kv)?;
+        if let Some(limit) = self.dense_limit
+            && let Some(s) = env.segments.iter().find(|s| s.pos0 as u32 + s.n_rows > limit)
+        {
+            return Err(invalid(format!(
+                "a row at cell {} of slot {}: the dense pipeline reads attention with an indexer \
+                 only within its dense limit of {limit} cells (the selection of the cells a \
+                 row past it reads is not built there yet)",
+                s.pos0 as u32 + s.n_rows - 1,
+                s.slot
+            )));
+        }
         let deferred = env.segments.iter().any(|s| !s.direct);
         if deferred && dims.n_rows > self.opts.window_rows {
             return Err(invalid(format!(
@@ -963,6 +987,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// of the last step's checks, its profile, and the attention plans.
     fn begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.check(env)?;
+        self.streams_begin();
         if self.has_deferred {
             return Err(invalid(
                 "the draft windows of the last step were not committed before this step",
@@ -983,6 +1008,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.flush_profile()?;
+        if let Some(marks) = &mut self.marks {
+            marks.begin();
+        }
         self.generating = env.segments.iter().all(|s| !s.direct || s.n_rows == 1);
         self.prepare_kv(env)?;
         self.plan_groups(env)?;
@@ -1257,11 +1285,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// One group of a step under a layer split: its rows from the device
     /// before, this device's blocks, its rows to the device after.
     fn enqueue_group(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        // Every group's rows start in `x`: the first device embedded the whole step there, the
+        // others receive each group there.
+        self.streams_begin();
         if self.index > 0 {
             self.enqueue_receive(env)?;
         }
         for i in 0..self.w.blocks.len() {
             self.enqueue_block(env, i)?;
+        }
+        // The next group's rows start from the residual alone: the write of this group's last
+        // half goes into its rows now.
+        if self.streams.is_some() {
+            self.streams_hand_over(env)?;
         }
         self.enqueue_handover(env)
     }
@@ -1270,12 +1306,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     fn enqueue_receive(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let exchange =
             env.exchange.ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
-        let bytes = env.dims.n_rows as usize * self.d as usize * 4;
+        // A residual of several streams arrives whole, with the write of the device before's
+        // last half taken in.
+        let width = self.residual_width();
+        let bytes = env.dims.n_rows as usize * width as usize * 4;
         let received = exchange.receive()?;
         // SAFETY: the parcel holds the rows and `x` has room for them; the
         // copy is ordered after the parcel's arrival by the stream.
-        unsafe { env.stream.copy(self.rows(self.s.x, self.d), received, bytes)? };
+        unsafe { env.stream.copy(self.rows(self.s.x, width), received, bytes)? };
         exchange.release()?;
+        self.streams_received();
         self.mark(env.stream, Phase::Exchange)
     }
 
@@ -1286,7 +1326,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let exchange = env
                 .exchange
                 .ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
-            exchange.send(self.rows(self.s.x, self.d), env.dims.n_rows * self.d)?;
+            let (residual, width) = match self.streams.is_some() {
+                true => (self.streams_hand_over(env)?, self.residual_width()),
+                false => (self.rows(self.s.x, self.d), self.d),
+            };
+            exchange.send(residual, env.dims.n_rows * width)?;
             self.mark(env.stream, Phase::Exchange)?;
         }
         Ok(())
@@ -1421,7 +1465,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     fn enqueue_input(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let (stream, dims) = (env.stream, env.dims);
-        let x = self.at(self.s.x);
+        // With several streams the embedding goes into every stream, from `xn`.
+        let x = self.at(if self.streams.is_some() { self.s.xn } else { self.s.x });
         if self.w.embedding.is_some_and(|e| e.embeds) {
             let source = self.embed_rows()?;
             // SAFETY: the kept rows are in the arena, the staged rows in the
@@ -1430,6 +1475,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             unsafe {
                 self.layers.embed_gather(stream, env.step, dims, &source, x)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
+            }
+            if self.streams.is_some() {
+                self.embed_into_streams(env)?;
             }
             self.mark(stream, Phase::Layers)?;
         }
@@ -1632,4 +1680,56 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         stream.synchronize()?;
         Ok(())
     }
+}
+
+/// The residual of several streams of a part of shape `c` (`part/streams.rs`), or `None` for
+/// one stream: refused by name where it is not built yet (a split, a drafter) and where the
+/// device cannot read the model's mixers fused.
+fn streams_of<B: Gpu>(
+    c: &Shape,
+    w: &DeviceWeights<B>,
+    placement: &Placement,
+    drafter: bool,
+    device: &B::Device,
+) -> Result<Option<streams::Streams<B>>, ModelError> {
+    use ares_gpu::MixerKernels as _;
+    if c.n_stream <= 1 {
+        return Ok(None);
+    }
+    if placement.split == Split::Tensor {
+        return Err(invalid(format!(
+            "a model of {} residual streams runs on one device or split by layers in the dense \
+             pipeline",
+            c.n_stream
+        )));
+    }
+    if drafter {
+        return Err(invalid(
+            "a model of several residual streams drafts in the dense pipeline only once its drafters read the streams",
+        ));
+    }
+    let mixer = crate::blocks::mixer::Mixer {
+        hc: c.n_stream as u32,
+        n: c.n_embd as u32,
+        rank: c.mixer_rank as u32,
+        eps: c.rms_eps,
+    };
+    let kernels = B::MixerKernels::load(device)?;
+    let streams = w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
+    let types: Vec<ares_core::GgmlType> = streams
+        .blocks
+        .iter()
+        .flatten()
+        .chain(&streams.head)
+        .flat_map(|m| [Some(m.down.ty), Some(m.up.ty), m.inject.map(|i| i.ty)])
+        .flatten()
+        .collect();
+    if !kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types) {
+        return Err(invalid(format!(
+            "this device has no fused read of stream mixers of {} streams of {} values and rank \
+             {}, which the dense pipeline reads a residual of several streams with",
+            mixer.hc, mixer.n, mixer.rank
+        )));
+    }
+    Ok(Some(streams::Streams::new(mixer, kernels)))
 }

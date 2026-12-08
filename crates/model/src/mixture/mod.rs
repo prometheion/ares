@@ -1,6 +1,8 @@
-//! `qwen4exp` on devices: the dense weights of a GGUF file placed on one or
-//! more GPUs, the routed experts in the tiers of the expert store, and the
-//! step built from the kernels of `ares-cuda`.
+//! The mixture pipeline (`docs/dev/architecture/pipelines.md`): a mixture of
+//! experts on devices, so far the `qwen4exp` architecture's (`qwen4exp::device`
+//! names this module). The dense weights of a GGUF file placed on one or more
+//! GPUs, the routed experts in the tiers of the expert store, and the step
+//! built from the kernels of `ares-cuda`.
 //!
 //! - [`Placement`] decides which device holds what of which layer and what
 //!   each has left for expert slots: a range of layers per device, or both

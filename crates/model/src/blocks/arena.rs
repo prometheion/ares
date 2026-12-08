@@ -3,6 +3,10 @@
 //! columns of a matrix gathered into a matrix of their own (the same bytes per
 //! value, never decoded), or values the host made.
 //!
+//! On the device the arena is an [`ares_gpu::Arena`]: one range of offsets in
+//! as few buffers as the device's largest buffer allows, cut where a tensor
+//! begins (#257), so a tensor's writes and its address lie in one buffer.
+//!
 //! The bytes of the model file are uploaded from its mapping where its pages
 //! are in the page cache; the others are read from the file with ordinary
 //! reads into the loader's memory and uploaded from there ([`MappedFiles`]).
@@ -11,7 +15,7 @@ use std::ops::Range;
 
 use ares_core::GgmlType;
 use ares_cuda::WeightRange;
-use ares_gpu::{DeviceBuffer as _, Gpu, GpuBuffer};
+use ares_gpu::{Arena, Gpu};
 use ares_runtime::ModelError;
 
 use crate::files::Matrix;
@@ -55,9 +59,9 @@ impl Source<'_> {
 
     /// Writes the bytes at offset `at` of `arena`. The upload has reached
     /// the device when this returns.
-    pub(crate) fn write<T: GpuBuffer>(
+    pub(crate) fn write<B: Gpu>(
         &self,
-        arena: &T,
+        arena: &Arena<B>,
         at: u64,
         reader: &mut Reader,
     ) -> Result<(), ModelError> {
@@ -88,28 +92,23 @@ impl Source<'_> {
                         }
                     }
                 }
-                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, gathered)?;
+                arena.write(at, gathered)?;
             }
             Source::Floats(f) => {
                 let bytes = &mut reader.gathered;
                 bytes.clear();
                 bytes.extend(f.iter().flat_map(|v| v.to_le_bytes()));
-                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)?;
+                arena.write(at, bytes)?;
             }
             Source::Words(w) => {
                 let bytes = &mut reader.gathered;
                 bytes.clear();
                 bytes.extend(w.iter().flat_map(|v| v.to_le_bytes()));
-                write_at::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)?;
+                arena.write(at, bytes)?;
             }
         }
         Ok(())
     }
-}
-
-/// A synchronous write of `bytes` at offset `at` of `arena`.
-fn write_at<B: Gpu>(arena: &B::DeviceBuffer, at: u64, bytes: &[u8]) -> Result<(), ModelError> {
-    Ok(arena.write(at, bytes)?)
 }
 
 /// The bytes read from a file at a time.
@@ -258,18 +257,9 @@ impl Reader {
 
     /// Uploads `bytes` to offset `at` of `arena`: at once from where they are
     /// when their pages are in memory, otherwise a piece at a time.
-    pub(crate) fn upload<T: GpuBuffer>(
+    pub(crate) fn upload<B: Gpu>(
         &mut self,
-        arena: &T,
-        at: u64,
-        bytes: &[u8],
-    ) -> Result<(), ModelError> {
-        self.upload_on::<T::Gpu>(ares_gpu::buffer_of(arena), at, bytes)
-    }
-
-    fn upload_on<B: Gpu>(
-        &mut self,
-        arena: &B::DeviceBuffer,
+        arena: &Arena<B>,
         at: u64,
         bytes: &[u8],
     ) -> Result<(), ModelError> {

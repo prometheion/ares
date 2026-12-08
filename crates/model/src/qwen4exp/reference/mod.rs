@@ -348,6 +348,9 @@ pub struct Reference<'a, 'g> {
     rule: SelectionRule,
     keep_residual: bool,
     depth: usize,
+    /// Two blocks of one attention layer whose scores the selection takes the other way round
+    /// (layer, block, block); see [`Reference::swap_blocks`].
+    swapped: Option<(usize, usize, usize)>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -363,6 +366,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             rule: SelectionRule::default(),
             keep_residual: true,
             depth: usize::MAX,
+            swapped: None,
         }
     }
 
@@ -377,6 +381,16 @@ impl<'a, 'g> Reference<'a, 'g> {
     /// 1 of the specification).
     pub fn selection_rule(mut self, rule: SelectionRule) -> Self {
         self.rule = rule;
+        self
+    }
+
+    /// In attention layer `layer`, a row past the dense limit selects its cells as if blocks
+    /// `a` and `b` had each other's scores. What a device reads when its scores of two blocks
+    /// that lie next to each other in the order (a near tie) come out the other way round: the
+    /// tests judge such a row against this selection. A row that does not see both blocks
+    /// selects as without it.
+    pub fn swap_blocks(mut self, layer: usize, a: usize, b: usize) -> Self {
+        self.swapped = Some((layer, a, b));
         self
     }
 
@@ -1080,7 +1094,14 @@ impl<'a, 'g> Reference<'a, 'g> {
             } else {
                 Vec::new()
             };
-            let selected = pieces::select_cells(self.rule, ix, visible, &scores);
+            let selected = match self.swapped {
+                Some((swapped, a, b)) if swapped == layer && a.max(b) < scores.len() => {
+                    let mut scores = scores.clone();
+                    scores.swap(a, b);
+                    pieces::select_cells(self.rule, ix, visible, &scores)
+                }
+                _ => pieces::select_cells(self.rule, ix, visible, &scores),
+            };
             observer.selection(layer, t, &selected, &scores);
             cells.push(selected);
         }

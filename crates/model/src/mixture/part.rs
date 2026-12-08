@@ -43,8 +43,7 @@
 //! step.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
@@ -80,6 +79,10 @@ use super::load::{
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
+use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
+use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
+use ares_gpu::Cuda;
+
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -100,10 +103,6 @@ const MAX_PIECES: u32 = 16;
 /// ([`Part::measure_experts`]): they are read from the file once, 12 to 35 MB for
 /// Flash-Next's files.
 const SAMPLED_EXPERTS: usize = 8;
-
-/// The rows of a step whose block scores one launch holds: a step past the
-/// dense limit scores and selects its rows this many at a time.
-const SCORE_ROWS: u32 = 256;
 
 /// The choices of a device implementation.
 #[derive(Clone, Debug)]
@@ -301,58 +300,14 @@ pub const PHASES: [Phase; 8] = [
     Phase::Rows,
 ];
 
-/// Device time per phase and device, added up over steps.
-#[derive(Debug, Default)]
-pub struct Profile {
-    inner: Mutex<Vec<(u64, [f64; 8])>>,
-    /// Steps are not timed while this is set: the timed events cost a part
-    /// of a step themselves.
-    paused: AtomicBool,
-}
+/// The phases that are an exchange with the other devices.
+const BETWEEN: [bool; 8] = [false, false, false, false, false, true, false, false];
 
-impl Profile {
-    /// An empty profile.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Device time per phase and device, added up over steps (the pipelines' profile with the
+/// mixture's phases).
+pub type Profile = crate::pipeline::profile::Profile<8>;
 
-    fn add(&self, device: usize, ms: &[f64; 8]) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.len() <= device {
-            inner.resize(device + 1, (0, [0.0; 8]));
-        }
-        inner[device].0 += 1;
-        for (total, ms) in inner[device].1.iter_mut().zip(ms) {
-            *total += ms;
-        }
-    }
-
-    /// Per device: the steps counted and the milliseconds per phase, in the
-    /// order of [`PHASES`].
-    pub fn totals(&self) -> Vec<(u64, [f64; 8])> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Forgets everything counted so far.
-    pub fn reset(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-
-    /// Stops (`true`) or resumes the timing of steps, from the next step on.
-    pub fn pause(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
-    }
-}
-
-struct Marks {
-    profile: Arc<Profile>,
-    /// Whether the step being enqueued is timed.
-    on: bool,
-    events: Vec<Event>,
-    /// The phase that ends at each event recorded in this step (the first
-    /// event starts the step).
-    phases: Vec<Phase>,
-}
+type Marks = crate::pipeline::profile::Marks<ares_gpu::Cuda, 8>;
 
 /// One step, as a part needs it.
 #[derive(Clone, Copy)]
@@ -485,6 +440,9 @@ struct StepPlan {
     hands: Option<Vec<ListHandOver>>,
     /// The blocks the longest row sees.
     max_blocks: u32,
+    /// The shadow rows of the tables that rows of draft windows read from a tile's leaving point
+    /// on (`kv::Shadow`, #75), to be written in front of the step.
+    shadows: Vec<kv::Shadow>,
 }
 
 /// One device's part of the model.
@@ -513,6 +471,8 @@ pub struct Part {
     wide: u32,
     rank: u32,
     eps: f32,
+    /// The stream mixers (`blocks/mixer.rs`).
+    mixer: Mixer,
     n_vocab: u32,
     rope: RopeParams,
     attn_shape: AttentionShape,
@@ -868,12 +828,7 @@ impl Part {
                 group.written(0, &entries);
                 group
             });
-        let marks = opts.profile.as_ref().map(|profile| Marks {
-            profile: profile.clone(),
-            on: false,
-            events: Vec::new(),
-            phases: Vec::new(),
-        });
+        let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         let kernels = Kernels::load(device)?;
         let wide_state = (opts.max_rows > MAX_BATCH)
             .then(|| wide::State::open(device, &kernels, &w, opts, &f))
@@ -902,6 +857,12 @@ impl Part {
             wide: c.wide() as u32,
             rank: c.mixer_rank as u32,
             eps: c.rms_eps,
+            mixer: Mixer {
+                hc: c.n_stream as u32,
+                n: c.n_embd as u32,
+                rank: c.mixer_rank as u32,
+                eps: c.rms_eps,
+            },
             n_vocab: c.n_vocab as u32,
             rope: RopeParams {
                 dim: a.rope.dim as u32,
@@ -1025,7 +986,7 @@ impl Part {
 
     /// Of those, the bytes of pooled keys.
     pub fn key_page_bytes(&self) -> u64 {
-        self.f.attention.iter().flatten().count() as u64 * self.f.ix.key_slot_bytes(self.opts.keys)
+        self.f.attention.iter().flatten().count() as u64 * self.f.indexer.key_slot_bytes()
     }
 
     /// Bytes of the step scratch, the kept window inputs, the route records
@@ -1430,7 +1391,7 @@ impl Part {
             // The device names a page whose K and V are in host memory by its
             // slot there; the keys of every page are in VRAM.
             words[i] = self.kv.as_ref().map_or(entry, |kv| kv.device_entry(entry));
-            words[total + i] = entry & !PAGE_ENTRY;
+            words[total + i] = Indexer::key_entry(entry);
             count += 1;
         }
         if let Some(kv) = &mut self.kv {
@@ -1511,30 +1472,19 @@ impl Part {
     // --- profile -------------------------------------------------------------
 
     fn mark(&mut self, stream: &Stream, phase: Phase) -> Result<(), ModelError> {
-        let Some(marks) = self.marks.as_mut().filter(|m| m.on) else { return Ok(()) };
-        let used = marks.phases.len();
-        if marks.events.len() <= used {
-            marks.events.push(Event::timed(&self.device)?);
+        match &mut self.marks {
+            Some(marks) => marks.mark(&self.device, stream, phase as usize),
+            None => Ok(()),
         }
-        marks.events[used].record(stream)?;
-        marks.phases.push(phase);
-        Ok(())
     }
 
     /// Adds the device time of the step that ran last to the profile. Waits
     /// for the device; call it when the step has ended.
     pub fn flush_profile(&mut self) -> Result<(), ModelError> {
-        let Some(marks) = &mut self.marks else { return Ok(()) };
-        let mut ms = [0.0f64; 8];
-        for i in 1..marks.phases.len() {
-            let elapsed = marks.events[i].elapsed_ms_since(&marks.events[i - 1])?;
-            ms[marks.phases[i] as usize] += f64::from(elapsed);
+        match &mut self.marks {
+            Some(marks) => marks.flush(self.index),
+            None => Ok(()),
         }
-        if marks.phases.len() > 1 {
-            marks.profile.add(self.index, &ms);
-        }
-        marks.phases.clear();
-        Ok(())
     }
 
     // --- the step ------------------------------------------------------------
@@ -1597,9 +1547,13 @@ impl Part {
             kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
             let plan = planner.finish();
             self.check_states(&plan)?;
-            return Ok(StepPlan { plan, hands: None, max_blocks });
+            return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new() });
         }
         let entries = kv.entries(&self.entries);
+        // A window's rows from a tile's leaving point on read a shadow row of the tables, behind
+        // the rows of the sequences and their keys' (`Frame::tables_bytes`).
+        let shadows = kv.shadows(env.segments, &self.entries, stride);
+        let shadow_base = 2 * self.opts.table_entries();
         let step_pieces = (config.target_blocks / (n_rows * geo.kv_heads)).clamp(1, MAX_PIECES);
         let alone_pieces = (config.target_blocks / geo.kv_heads).clamp(1, MAX_PIECES);
         let cap = ix.max_ranges(0);
@@ -1616,9 +1570,14 @@ impl Part {
         for s in env.segments {
             let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
             let table = s.slot * stride;
+            let shadow = shadows.iter().find(|sh| sh.slot == s.slot);
             for t in 0..s.n_rows {
                 let (row, pos) = (s.row0 + t, s.pos0 as u32 + t);
-                let tiles = &entries[table as usize..][..(pos / ENTRY_CELLS + 1) as usize];
+                let need = (pos / ENTRY_CELLS + 1) as usize;
+                let (table, tiles) = match shadow.filter(|sh| pos >= sh.from) {
+                    Some(sh) => (shadow_base + table, &sh.entries[..need]),
+                    None => (table, &entries[table as usize..][..need]),
+                };
                 let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
                 let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
                 plan.rows[row as usize] =
@@ -1666,7 +1625,52 @@ impl Part {
         }
         plan.state_slots = slots;
         self.check_states(&plan)?;
-        Ok(StepPlan { plan, hands: Some(hands), max_blocks })
+        Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
+    }
+
+    /// Writes the shadow rows of the step's tables (`kv::Shadow`) behind the rows of the
+    /// sequences and their keys: the entries of the shadow, and the keys of the sequence's row,
+    /// which name the same pages.
+    fn write_shadows(&mut self, stream: &Stream, shadows: &[kv::Shadow]) -> Result<(), ModelError> {
+        if shadows.is_empty() {
+            return Ok(());
+        }
+        let (total, stride) =
+            (self.opts.table_entries() as usize, self.opts.table_stride() as usize);
+        if self.tables_host.len() < 4 * 4 * total {
+            return Err(invalid("shadow rows of the tables of a group without exact entries"));
+        }
+        // SAFETY: the mirror holds four regions of `total` words where the group keeps exact
+        // entries (`Frame::tables_bytes`); the copies of the step before have run (its stream
+        // ran empty).
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.tables_host.as_mut_ptr().cast::<u32>(),
+                self.tables_host.len() / 4,
+            )
+        };
+        for shadow in shadows {
+            let row = shadow.slot as usize * stride;
+            let at = 2 * total + row;
+            words[at..at + stride].copy_from_slice(&shadow.entries);
+            for (key, entry) in words[at + total..at + total + stride]
+                .iter_mut()
+                .zip(&self.entries[row..row + stride])
+            {
+                *key = Indexer::key_entry(*entry);
+            }
+            for at in [at, at + total] {
+                // SAFETY: both ranges are inside the tables and the mirror.
+                unsafe {
+                    stream.copy_from_host(
+                        self.tables.ptr().offset(4 * at as u64),
+                        self.tables_host.as_ptr().add(4 * at),
+                        4 * stride,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The attention plan of a step whose rows only write keys and values: the
@@ -1687,7 +1691,7 @@ impl Part {
                 };
             }
         }
-        StepPlan { plan, hands: None, max_blocks: 1 }
+        StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new() }
     }
 
     /// The far slots that the sequences of the step reach: one more than the
@@ -1768,8 +1772,7 @@ impl Part {
         self.lay_out(stream, n)?;
         self.far_reach = self.far_reach(env);
         if let Some(marks) = &mut self.marks {
-            marks.phases.clear();
-            marks.on = !marks.profile.paused.load(Ordering::Relaxed);
+            marks.begin();
         }
         self.mark(stream, Phase::Other)?;
         if let Some(prune) = self.prune.as_ref().filter(|_| n <= MAX_BATCH) {
@@ -1818,6 +1821,9 @@ impl Part {
             (true, false) => Some(self.build_plan(env)?),
             (true, true) => Some(self.keys_plan(env)),
         };
+        if let Some(step_plan) = &plan {
+            self.write_shadows(stream, &step_plan.shadows)?;
+        }
         let ib = self.f.inbox;
         // The record and the plan go from the inbox, or from the next buffer
         // of the ring once the device has read what it held.
@@ -2012,51 +2018,38 @@ impl Part {
         rows: u32,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let (hc, n, wide, rank) = (self.hc, self.n, self.wide, self.rank);
+        let (n, wide, rank) = (self.n, self.wide, self.rank);
         let xn = self.act_values(s.xn, wide, rows);
-        let norm = self.w.at(mixer.norm);
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        let weights = MixerWeights {
+            norm: self.w.at(mixer.norm),
+            down: matrix(&mixer.down),
+            up: matrix(&mixer.up),
+            inject: mixer.inject.as_ref().map(matrix),
+        };
+        let read = Read { write, xn, partials: self.at(s.partials), m, inj, rows };
         // The fused read is made for a few rows: each block multiplies its rows by the
         // mixer's matrices out of the cache. A wide step takes the separate kernels instead,
         // whose products multiply eight rows at a time over several streams.
         let wide_step = Self::is_wide(rows);
         if self.fused && !wide_step {
-            let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
-            let inject = mixer.inject.as_ref().filter(|_| inj.is_some()).map(matrix);
             // A read that writes goes from one residual buffer to the other:
             // every block of the launch reads the streams.
             let writes = write.is_some_and(|w| w.own.is_some() || w.peer.is_some());
             let (src, dst) = (self.r(), if writes { self.r_other() } else { self.r() });
             // SAFETY: scratch of this part sized for the most rows; weights
             // in the arena; a peer's memory as `set_peer` was told.
-            unsafe {
-                self.q4.read_down(
+            let wrote = unsafe {
+                self.mixer.fused_read::<Cuda>(
+                    &self.q4,
                     stream,
-                    src,
-                    dst,
-                    write,
-                    Some((norm, xn, matrix(&mixer.down), inject)),
-                    self.at(s.partials),
-                    rows,
-                    hc,
-                    n,
-                    rank,
-                    self.eps,
-                )?;
-                self.q4.read_up(
-                    stream,
-                    xn,
-                    self.at(s.partials),
-                    matrix(&mixer.up),
-                    m,
-                    inj.filter(|_| inject.is_some()),
+                    &weights,
+                    (src, dst),
+                    &read,
                     push,
-                    rows,
-                    hc,
-                    n,
-                    rank,
-                )?;
-            }
-            self.flipped ^= writes;
+                )?
+            };
+            self.flipped ^= wrote;
             return self.mark(stream, Phase::Mixers);
         }
         if !wide_step
@@ -2064,45 +2057,28 @@ impl Part {
         {
             return Err(invalid("an exchange with a peer needs the fused read"));
         }
-        let r = self.r();
-        let lo = self.act_values(s.lo, rank, rows);
+        let chain = Chain {
+            xn_in: self.at(s.xn),
+            down: self.at(s.down),
+            lo: self.act_values(s.lo, rank, rows),
+            lo_in: self.at(s.lo),
+            gate: self.at(s.gate),
+        };
+        let product = |which: Product, input: DevicePtr, output: DevicePtr| {
+            let m = match which {
+                Product::Down => &mixer.down,
+                Product::Up => &mixer.up,
+                Product::Inject => mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?,
+            };
+            // SAFETY: as the read's.
+            unsafe { self.exact_product(stream, m, input, output, rows) }
+        };
         // SAFETY: scratch of this part sized for the most rows; weights in
         // the arena; a peer's memory as `set_peer` was told.
         unsafe {
-            let write = match write {
-                // The peer's share of the block before is written to the streams in a
-                // launch of its own, which waits for it.
-                Some(w) if w.peer.is_some() => {
-                    self.q4.read_down(
-                        stream,
-                        r,
-                        r,
-                        Some(w),
-                        None,
-                        self.at(s.partials),
-                        rows,
-                        hc,
-                        n,
-                        rank,
-                        self.eps,
-                    )?;
-                    None
-                }
-                other => other,
-            };
-            match write.and_then(|w| w.own.map(|out| (out, w.inj))) {
-                Some((out, inj)) => {
-                    self.q4.stream_write_norm(stream, r, out, inj, norm, xn, rows, hc, n, self.eps)
-                }
-                None => self.q4.stream_norm(stream, r, norm, xn, rows, hc, n, self.eps),
-            }?;
-            self.exact_product(stream, &mixer.down, self.at(s.xn), self.at(s.down), rows)?;
-            self.q4.squash(stream, self.at(s.down), lo, rows * rank, hc)?;
-            self.exact_product(stream, &mixer.up, self.at(s.lo), self.at(s.gate), rows)?;
-            if let (Some(inject), Some(inj)) = (&mixer.inject, inj) {
-                self.exact_product(stream, inject, self.at(s.xn), inj, rows)?;
-            }
-            self.q4.mix_quant(stream, xn, self.at(s.gate), m, rows, hc, n)?;
+            let r = self.r();
+            self.mixer
+                .chain_read::<Cuda>(&self.q4, stream, &weights, r, &read, &chain, &product)?;
             if let Some(to) = push {
                 // The peer gets the mixed values and prepares them itself.
                 let values = self.act_values(s.m, n, rows);
@@ -2528,7 +2504,7 @@ impl Part {
         let (stream, dims) = (env.stream, env.record.dims());
         let rows = dims.n_rows;
         let s = self.f.s;
-        let (geo, ix) = (self.f.geo, self.f.ix);
+        let geo = self.f.geo;
         let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
         let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
         let hq = self.attn_shape.n_head * self.attn_shape.head_dim;
@@ -2544,10 +2520,12 @@ impl Part {
         let ib = self.f.inbox;
         let step = self.inbox_at(ib.record);
         let tables = self.tables.ptr();
-        let key_table = self.tables.ptr().offset(4 * u64::from(self.opts.table_entries()));
-        let key_pool = env.pools.offset(at.key_pool);
-        let carry = self.state.ptr().offset(at.carry);
-        let carry_stride = self.f.slot_bytes / 4;
+        let keys = Keys {
+            table: self.tables.ptr().offset(4 * u64::from(self.opts.table_entries())),
+            pool: env.pools.offset(at.key_pool),
+        };
+        let carry = Carry { at: self.state.ptr().offset(at.carry), stride: self.f.slot_bytes / 4 };
+        let indexer = self.f.indexer;
         // Taken out for the launches and put back: the marks need the part.
         let step_plan = self.plan.take().ok_or_else(|| invalid("the step has no plan"))?;
         let layout = step_plan.plan.layout();
@@ -2607,36 +2585,21 @@ impl Part {
                 0,
                 rows,
             )?;
-            self.q4.indexer_window(
-                stream,
-                step,
-                dims,
-                ix,
-                self.opts.keys,
-                self.eps,
-                plan_rows,
-                iq,
-                raw,
-                self.w.at(a.indexer_q_norm),
-                self.w.at(a.indexer_k_norm),
-                rope,
-                iq,
-                carry,
-                carry_stride,
-                key_table,
-                key_pool,
+            let norms = (self.w.at(a.indexer_q_norm), self.w.at(a.indexer_k_norm));
+            indexer.window::<Cuda>(
+                &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
+                keys,
             )?;
-            self.q4.indexer_commit(
+            indexer.commit::<Cuda>(
+                &self.q4,
                 stream,
                 step,
                 dims,
-                ix,
                 CommitSet::Direct,
                 plan_rows,
                 raw,
                 rope,
                 carry,
-                carry_stride,
             )?;
             if keys_only {
                 self.plan = Some(step_plan);
@@ -2655,47 +2618,22 @@ impl Part {
                 self.pass_stage(env, i, &layer)?
             };
             if step_plan.hands.is_some() {
-                let (ranges, items) = (base.offset(layout.ranges), base.offset(layout.items));
-                let (scores, counts) = (self.at(s.scores), self.at(s.counts));
-                // Without exact entries every entry is in the pool of stored
-                // formats: one list.
-                let kinds = self.group()?.has_exact().then_some(tables);
-                let cap = ix.max_ranges(0);
-                // The rows are scored and selected `SCORE_ROWS` at a time, into
-                // the one buffer of scores; the lists and counts are the rows'.
-                let mut row0 = 0;
-                while row0 < rows {
-                    let n = SCORE_ROWS.min(rows - row0);
-                    self.q4.block_scores(
-                        stream,
-                        ix,
-                        self.opts.keys,
-                        plan_rows,
-                        iq,
-                        key_table,
-                        key_pool,
-                        scores,
-                        row0,
-                        n,
-                        step_plan.max_blocks,
-                    )?;
-                    self.q4.select(
-                        stream,
-                        ix,
-                        self.opts.rule,
-                        plan_rows,
-                        scores,
-                        kinds,
-                        ranges.offset(u64::from(row0) * u64::from(cap) * 12),
-                        counts.offset(u64::from(row0) * 16),
-                        row0,
-                        n,
-                        step_plan.max_blocks,
-                        cap,
-                    )?;
-                    row0 += n;
-                }
-                self.q4.hand_over(stream, self.inbox_at(ib.hands), counts, ranges, items, rows)?;
+                let selection = Selection {
+                    plan_rows,
+                    u: iq,
+                    keys,
+                    scores: self.at(s.scores),
+                    // Without exact entries every entry is in the pool of stored
+                    // formats: one list.
+                    kinds: self.group()?.has_exact().then_some(tables),
+                    ranges: base.offset(layout.ranges),
+                    counts: self.at(s.counts),
+                    rows,
+                    max_blocks: step_plan.max_blocks,
+                    hands: self.inbox_at(ib.hands),
+                    items: base.offset(layout.items),
+                };
+                indexer.select::<Cuda>(&self.q4, stream, &selection)?;
             }
             self.group()?.attend(
                 &kernels,
@@ -3134,17 +3072,20 @@ impl Part {
                             .as_ref()
                             .ok_or_else(|| invalid("no draft windows were reserved"))?;
                         let plan_rows = self.inbox_at(ib.plan).offset(plan.plan.layout().rows);
-                        self.q4.indexer_commit(
+                        let carry = Carry {
+                            at: self.state.ptr().offset(at.carry),
+                            stride: self.f.slot_bytes / 4,
+                        };
+                        self.f.indexer.commit::<Cuda>(
+                            &self.q4,
                             stream,
                             step,
                             dims,
-                            self.f.ix,
                             CommitSet::Deferred,
                             plan_rows,
                             kept.ptr().offset(at.kept_raw),
                             self.at(s.rope),
-                            self.state.ptr().offset(at.carry),
-                            self.f.slot_bytes / 4,
+                            carry,
                         )?;
                     }
                     (CoreW::None, _, _) => {}

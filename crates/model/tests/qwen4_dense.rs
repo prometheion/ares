@@ -7,6 +7,7 @@
 //! built against such a build (`crates/model/tools/q4capture/README.md`); it runs on the CPU.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
@@ -17,6 +18,8 @@ use ares_model::qwen4exp::{
     Config, Error, FeedForward, LogitRows, MtpState, MtpWeights, Reference, SelectionRule,
     SequenceState, Weights,
 };
+
+mod common;
 
 /// Writes `bytes` as a model file of its own and opens it.
 fn open(name: &str, bytes: &[u8]) -> Gguf {
@@ -269,6 +272,95 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
     }
 }
 
+/// The shape the dense pipeline reads of a dense Qwen4 says what its configuration says: the
+/// streams and their mixer's rank, an indexer on every attention layer, the recurrent output
+/// gated by the sigmoid, the dense width of every layer; and the bytes the estimate counts for
+/// what Qwen4 adds (a row of the streams, the indexer's pooled keys of a page and its carry).
+#[test]
+fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
+    use ares_model::dense::LayerKind;
+    let model = dense(3, false);
+    let gguf = open("shape", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let shape = config.shape();
+    assert_eq!(shape.n_layer(), config.n_layer);
+    let s = &model.shape;
+    assert_eq!(
+        (shape.n_embd, shape.n_stream, shape.mixer_rank),
+        (s.n_embd, s.n_stream, s.mixer_rank)
+    );
+    assert_eq!(shape.ff, vec![model.shape.dense_ff.unwrap(); config.n_layer]);
+    assert_eq!(shape.recurrent.gate, ares_gpu::OutputGate::Sigmoid);
+    assert_eq!(shape.recurrent.head_k_dim, config.recurrent.head_dim);
+    assert_eq!(shape.recurrent.value_dim(), config.recurrent.value_dim());
+    for (layer, kind) in shape.layers.iter().enumerate() {
+        match kind {
+            LayerKind::Attention { indexer: Some(ix) } => {
+                assert!(config.is_attention(layer));
+                assert_eq!(
+                    (ix.n_head, ix.key_dim),
+                    (config.indexer.n_head, config.indexer.key_dim)
+                );
+                assert_eq!(ix.dense_limit(), config.indexer.dense_limit());
+            }
+            LayerKind::Recurrent => assert!(!config.is_attention(layer)),
+            other => panic!("layer {layer}: {other:?}"),
+        }
+    }
+    assert_eq!(shape.attention.n_head_kv, config.attention.n_head_kv);
+    assert_eq!(shape.attention.rope.sections, config.attention.rope.sections);
+}
+
+/// The tensors by role the dense pipeline reads of a dense Qwen4 are the file's: the stream
+/// mixers of every layer and of the head, the indexer of every attention layer, the dense
+/// feed-forward parts; a file with the n-gram block or with experts is refused by name.
+#[test]
+fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
+    use ares_model::dense::MixerTensors;
+    use ares_model::qwen4exp::weights::Mixer;
+    let model = dense(4, false);
+    let gguf = open("tensors", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let same = |a: &ares_model::files::Matrix<'_>, b: &ares_model::files::Matrix<'_>| {
+        a.bytes().as_ptr() == b.bytes().as_ptr() && a.bytes().len() == b.bytes().len()
+    };
+    let tensors = weights.clone().dense_tensors().expect("a dense model");
+    assert!(tensors.output_norm.is_empty() && tensors.mtp.is_none());
+    assert!(same(tensors.output.as_ref().unwrap(), &weights.output));
+    let head = tensors.head_mixer.as_ref().expect("the head's mixer");
+    assert!(same(&head.down, &weights.output_mixer.down) && head.inject.is_none());
+    for (layer, (t, w)) in tensors.layers.iter().zip(&weights.layers).enumerate() {
+        let streams = t.streams.as_ref().expect("the stream mixers");
+        assert!(same(&streams.mixer.up, &w.attn_mixer.up), "layer {layer}");
+        assert!(same(&streams.ffn.down, &w.ffn_mixer.down), "layer {layer}");
+        assert_eq!(streams.mixer.norm, w.attn_mixer.norm, "layer {layer}");
+        match (&t.mixer, &w.mixer) {
+            (MixerTensors::Attention(a), Mixer::Attention(b)) => {
+                let ix = a.indexer.as_ref().expect("the indexer");
+                assert!(same(&ix.q, &b.indexer_q) && same(&ix.k, &b.indexer_k), "layer {layer}");
+                assert_eq!(ix.k_norm, b.indexer_k_norm, "layer {layer}");
+                assert!(same(&a.q, &b.q) && same(&a.out, &b.out), "layer {layer}");
+            }
+            (MixerTensors::Recurrent(a), Mixer::Recurrent(b)) => {
+                assert!(same(&a.qkv, &b.qkv) && same(&a.out, &b.out), "layer {layer}");
+                assert_eq!(a.a, b.a, "layer {layer}");
+            }
+            _ => panic!("layer {layer}: another kind"),
+        }
+    }
+    let with_ngram = dense(4, true);
+    let gguf = open("tensors-ngram", &with_ngram.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
+    assert!(err.to_string().contains("n-gram"), "{err}");
+    let mixture = Synthetic::small(4);
+    let gguf = open("tensors-experts", &mixture.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
+    assert!(err.to_string().contains("experts") || err.to_string().contains("n-gram"), "{err}");
+}
+
 /// `gguf`'s file again, without the keys in `drop` and with what `add` adds: a file the made-up
 /// writer does not write.
 fn rewritten(gguf: &Gguf, drop: &[&str], add: impl FnOnce(GgufBuilder) -> GgufBuilder) -> Vec<u8> {
@@ -429,3 +521,224 @@ const CAPTURED: [(usize, [f32; 6]); 3] = [
     (20, [1.69999, -2.00909, 1.76153, -0.0255823, 1.07543, -0.923373]),
     (47, [-0.836691, 1.51336, -1.98177, 0.666673, -0.217316, -0.613887]),
 ];
+
+/// How far a row of logits is from another, as a share of the other's RMS.
+fn rel_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (mut diff, mut norm) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        diff += (f64::from(*g) - f64::from(*w)).powi(2);
+        norm += f64::from(*w).powi(2);
+    }
+    (diff / norm.max(1e-30)).sqrt()
+}
+
+/// How far `token` falls behind the best of `logits`, as a share of their RMS.
+fn behind(logits: &[f32], token: u32) -> f64 {
+    let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let rms =
+        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
+    f64::from(best - logits[token as usize]) / rms.max(1e-30)
+}
+
+fn arg_max(logits: &[f32]) -> u32 {
+    logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
+}
+
+/// The dense pipeline runs a dense Qwen4 (`qwen4exp::Architecture`, Q7): a made-up dense file of
+/// three streams (T1 at sizes the kernels take, with a budget of 128 cells, so that the rows stay
+/// within the indexer's dense limit) gives the reference's logits on
+/// one CUDA device, in steps of one to twelve rows and through a draft window and its commit;
+/// a row past the dense limit is refused by name.
+#[test]
+fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit() {
+    use ares_cuda::{CacheFormat, Device, Segment, Wait};
+    use ares_gpu::Cuda;
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::Architecture;
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    let model = dense_at_kernel_sizes(7);
+    let gguf = open("dense-pipeline", &model.bytes());
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    let limit = config.indexer.dense_limit();
+    let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let device = Device::open(ordinal, Wait::Block).expect("open device");
+    for kv in [CacheFormat::F16, CacheFormat::Q8] {
+        let opts = Options {
+            kv: (kv, kv),
+            max_rows: 16,
+            logit_rows: 8,
+            window_rows: 8,
+            ..Options::default()
+        };
+        let mut harness =
+            Harness::<Cuda, Architecture>::open(&device, &dense, &tensors, &opts, 1, 256).unwrap();
+        let tokens = model.shape.tokens(80, 9);
+        let mut state = SequenceState::new(&config);
+        let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
+        for n in [8usize, 1, 5, 12, 1, 1, 3, 9, 1, 7] {
+            let step = &tokens[at..at + n];
+            let segment =
+                [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
+            let got = harness.step(&segment, step, &[n as u32 - 1]).unwrap();
+            let window = reference.window(&state, step, LogitRows::Last).unwrap();
+            let want = window.logits_of(n - 1).unwrap();
+            worst = worst.max(rel_rms(&got, want));
+            behind_most = behind_most.max(behind(want, arg_max(&got)));
+            reference.commit(&mut state, &window, n).unwrap();
+            at += n;
+        }
+        // A window of the next token and three drafts that are not the text's; one accepted.
+        let mut drafts = vec![tokens[at]];
+        drafts.extend(tokens[at + 1..at + 4].iter().map(|t| (t + 7) % config.n_vocab as u32));
+        let window_rows = [Segment { row0: 0, n_rows: 4, slot: 0, pos0: at as i32, direct: false }];
+        let got = harness.step(&window_rows, &drafts, &[0, 1, 2, 3]).unwrap();
+        let want_window = reference.window(&state, &drafts, LogitRows::All).unwrap();
+        let n_vocab = config.n_vocab;
+        for row in 0..4 {
+            let want = want_window.logits_of(row).unwrap();
+            worst = worst.max(rel_rms(&got[row * n_vocab..(row + 1) * n_vocab], want));
+        }
+        harness.commit(&[1]).unwrap();
+        reference.commit(&mut state, &want_window, 1).unwrap();
+        at += 1;
+        // The next certain row reads the committed state.
+        let next = [tokens[at]];
+        let segment = [Segment { row0: 0, n_rows: 1, slot: 0, pos0: at as i32, direct: true }];
+        let got = harness.step(&segment, &next, &[0]).unwrap();
+        let window = reference.window(&state, &next, LogitRows::Last).unwrap();
+        worst = worst.max(rel_rms(&got, window.logits_of(0).unwrap()));
+        eprintln!(
+            "RES dense Qwen4, K/V {kv:?}: {at} cells, logits within {worst:.2e} of the reference \
+             (relative RMS); the picks at most {behind_most:.3} of the RMS behind its best"
+        );
+        assert!(worst < 5e-2, "{kv:?}: logits {worst:.2e} from the reference");
+        assert!(behind_most < 0.13, "{kv:?}: a pick {behind_most:.3} behind the reference's best");
+        // A row past the dense limit is refused by name.
+        let past = vec![tokens[0]; 8];
+        let segment =
+            [Segment { row0: 0, n_rows: 8, slot: 0, pos0: limit as i32 - 4, direct: true }];
+        let error = harness.step(&segment, &past, &[7]).unwrap_err().to_string();
+        assert!(error.contains("dense limit"), "{error}");
+    }
+}
+
+/// The made-up dense Qwen4 the dense pipeline's tests run: T1 at sizes the kernels take (rows of
+/// whole groups of 32, a mixer of rank 32 that the fused read takes), with a budget of 128 cells,
+/// so that the rows stay within the indexer's dense limit.
+fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
+    let shape = Shape {
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        dense_ff: Some(512),
+        top_k: 128,
+        ngram: None,
+        ..Shape::small_dense()
+    };
+    Synthetic { shape, ..Synthetic::small(seed) }
+}
+
+/// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device and split by
+/// layers over two, whole and with the prompt handed over in groups of eight rows: every
+/// placement picks the reference's most likely token or a near tie of it, at every row of a
+/// prompt of 48 and of 30 tokens written after it.
+#[test]
+fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers() {
+    use ares_cuda::{Device, Wait};
+    use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
+    use ares_model::qwen4exp::Architecture;
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    let model = dense_at_kernel_sizes(11);
+    let path = dir().join("q4d-dense-session.gguf");
+    std::fs::write(&path, model.bytes()).unwrap();
+    let gguf = Gguf::open(&path).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let prompt = model.shape.tokens(48, 13);
+    let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
+    if ares_cuda::device_count().unwrap_or(0) >= 2 {
+        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
+        placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+    }
+    for (name, spread, ordinals, pipeline_rows) in placements {
+        let options = Options {
+            max_rows: 16,
+            logit_rows: 16,
+            window_rows: 8,
+            pipeline_rows,
+            ..Options::default()
+        };
+        let tokenizer = common::model::byte_tokenizer(None);
+        let dense = Arc::new(
+            Dense::<Architecture>::new(
+                Gguf::open(&path).unwrap(),
+                tokenizer,
+                "d",
+                &spread,
+                options,
+                128,
+            )
+            .unwrap(),
+        );
+        let devices: Vec<Device> =
+            ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+        let mut session = Session::start(dense, devices, 1, 128, 256 << 20).unwrap();
+        let mut picks = Vec::new();
+        for (i, chunk) in prompt.chunks(16).enumerate() {
+            let rows = Rows {
+                slot: 0,
+                position: (i * 16) as u32,
+                tokens: chunk,
+                direct: true,
+                wanted: Wanted::All,
+            };
+            picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
+        }
+        let mut text = prompt.clone();
+        text.push(*picks.last().unwrap());
+        while text.len() < prompt.len() + 30 {
+            let rows = Rows {
+                slot: 0,
+                position: (text.len() - 1) as u32,
+                tokens: &text[text.len() - 1..],
+                direct: true,
+                wanted: Wanted::Last,
+            };
+            let pick = session.step(&[rows]).unwrap()[0].token;
+            picks.push(pick);
+            text.push(pick);
+        }
+        // Every pick against the reference's logits of its row, along the text written.
+        let window =
+            reference.window(&SequenceState::new(&config), &text[..text.len() - 1], LogitRows::All);
+        let window = window.unwrap();
+        let worst = (0..picks.len())
+            .map(|row| behind(window.logits_of(row).unwrap(), picks[row]))
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "RES dense Qwen4 {name}: {} picks, the furthest {worst:.3} of the RMS behind",
+            picks.len()
+        );
+        assert!(worst < 0.13, "{name}: a pick {worst:.3} of the RMS behind the reference's best");
+    }
+}

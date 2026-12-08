@@ -1,0 +1,308 @@
+//! The indexer of sparse attention (QSA, Qwen Sparse Attention: the attention of the
+//! `qwen4exp` architecture, whose rows past the dense limit read the cells an indexer picks), as
+//! a block both pipelines run: one launch sequence for each thing the indexer does in a step,
+//! over the backend's indexer kernels ([`ares_gpu::IndexerKernels`]).
+//!
+//! What the indexer keeps (`docs/dev/studies/qwen4exp-architecture.md`, section 3.5):
+//!
+//! - **Pooled keys**, per page and attention layer, one per block of `block` cells: the mean of
+//!   the block's raw keys, normed and rotated to the block's first cell. They lie in the key
+//!   pool beside the layer's K and V and go wherever the page goes ([`Indexer::key_slot_bytes`]).
+//!   The key table names each page's slot in the pool.
+//! - **The carry**, per sequence slot and attention layer: the raw keys of the block that is not
+//!   complete yet ([`Indexer::carry_bytes`]), which the next rows complete.
+//!
+//! What a step does with them, in the model's order:
+//!
+//! - [`Indexer::window`]: the rows' indexer queries normed and rotated, and the blocks the
+//!   rows complete pooled into the key pool from the carry and the rows' raw keys;
+//! - [`Indexer::commit`]: the raw keys of the rows that count go into the carry (a direct row
+//!   at once, a draft window's accepted rows at the next step's commit);
+//! - [`Indexer::select`]: the rows past the dense limit score the blocks they see
+//!   ([`SCORE_ROWS`] rows at a time, into one buffer of scores), select their cells as lists
+//!   by the kind of entry the tables name, and hand the lists over to the attention's plan.
+//!
+//! Which products make the queries and raw keys, where the scratch lies and how the lists are
+//! read are the model's and its pipeline's; the formats, the shapes and the order of the
+//! launches are the block's.
+
+use ares_gpu::{
+    CommitSet, DevicePtr, Gpu, IndexerKernels, IndexerShape, KeyFormat, SELECT_MAX_BLOCKS,
+    SelectionRule, StepDims,
+};
+use ares_runtime::ModelError;
+
+use super::invalid;
+
+/// Rows past the dense limit score and select this many at a time, into one buffer of scores: a
+/// row's scores take 4 bytes per block of the longest sequence (256 KiB a row at 262 144
+/// cells), so the buffer does not grow with the rows of a step.
+pub(crate) const SCORE_ROWS: u32 = 256;
+
+/// The indexer of a model's attention layers: its shape and how it keeps and selects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Indexer {
+    pub shape: IndexerShape,
+    /// How the pooled keys are stored.
+    pub keys: KeyFormat,
+    /// How a row past the dense limit picks its cells.
+    pub rule: SelectionRule,
+}
+
+/// Where a layer's carries lie: the first sequence slot's, and the words from one slot to the
+/// next.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Carry {
+    pub at: DevicePtr,
+    pub stride: u64,
+}
+
+/// A layer's pooled keys: the key table (a page's slot in the pool) and the layer's pool.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Keys {
+    pub table: DevicePtr,
+    pub pool: DevicePtr,
+}
+
+/// The inputs and outputs of the selection of a step's rows ([`Indexer::select`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Selection {
+    /// The rows of the attention's plan (each row's sequence, cell and window).
+    pub plan_rows: DevicePtr,
+    /// The rows' indexer queries, as [`Indexer::window`] left them.
+    pub u: DevicePtr,
+    pub keys: Keys,
+    /// The buffer of scores of [`SCORE_ROWS`] rows ([`Indexer::scores_bytes`]).
+    pub scores: DevicePtr,
+    /// The page tables, where entries of two kinds (exact and converted) are listed apart;
+    /// `None` where every entry is of one kind: one list.
+    pub kinds: Option<DevicePtr>,
+    /// The rows' lists (of [`Indexer::list_cap`] ranges of 12 bytes each) and counts (16 bytes
+    /// a row).
+    pub ranges: DevicePtr,
+    pub counts: DevicePtr,
+    pub rows: u32,
+    /// The blocks of the longest sequence a row may see.
+    pub max_blocks: u32,
+    /// Where the lists are handed over to: the hand-over records and the plan's items.
+    pub hands: DevicePtr,
+    pub items: DevicePtr,
+}
+
+impl Indexer {
+    /// Refuses sequences of `cells` cells that the selection cannot take: past
+    /// [`SELECT_MAX_BLOCKS`] blocks its kernels' digit counts and lists would overflow (#236 was
+    /// the same kind of bound, met at 262 144 cells and checked nowhere).
+    pub fn check_cells(&self, cells: u32) -> Result<(), ModelError> {
+        if cells.div_ceil(self.shape.block) > SELECT_MAX_BLOCKS {
+            return Err(invalid(format!(
+                "sequences of {cells} cells: the indexer's selection takes at most {} cells",
+                u64::from(SELECT_MAX_BLOCKS) * u64::from(self.shape.block)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bytes of a page's pooled keys in one layer.
+    pub fn key_slot_bytes(&self) -> u64 {
+        self.shape.key_slot_bytes(self.keys)
+    }
+
+    /// Bytes of a sequence's carry in one layer.
+    pub fn carry_bytes(&self) -> u64 {
+        self.shape.carry_len() * 4
+    }
+
+    /// The blocks a row of a sequence of up to `cells` cells may see.
+    pub fn max_blocks(&self, cells: u32) -> u64 {
+        u64::from(cells.div_ceil(self.shape.block)).max(1)
+    }
+
+    /// Bytes of the buffer of scores of a step of up to `rows` rows over sequences of up to
+    /// `cells` cells, in `layers` attention layers that keep their scores apart.
+    pub fn scores_bytes(&self, rows: u64, layers: u64, cells: u32) -> u64 {
+        rows.min(u64::from(SCORE_ROWS)) * layers * self.max_blocks(cells) * 4
+    }
+
+    /// The key table's entry of a page whose page-table entry is `entry`: the keys of every
+    /// page are in VRAM, in the pool's slot of the page's number, whatever form and place its
+    /// K and V have.
+    pub fn key_entry(entry: u32) -> u32 {
+        entry & !super::PAGE_ENTRY
+    }
+
+    /// The most ranges of a row's list.
+    pub fn list_cap(&self) -> u32 {
+        self.shape.max_ranges(0)
+    }
+
+    /// The rows' indexer queries normed and rotated (into `u`, which may be `iq`), and the
+    /// blocks the rows complete pooled into the key pool, from the carry and `raw`, the rows'
+    /// raw keys. `step` is the step's record on the device, `rope` its rotary table.
+    ///
+    /// # Safety
+    ///
+    /// The contract of `ares_cuda::Q4Kernels::indexer_window`: every pointer holds what the
+    /// step's `dims` and the shape ask of it, on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn window<B: Gpu>(
+        &self,
+        kernels: &B::IndexerKernels,
+        stream: &B::Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        eps: f32,
+        plan_rows: DevicePtr,
+        iq: DevicePtr,
+        raw: DevicePtr,
+        norms: (DevicePtr, DevicePtr),
+        rope: DevicePtr,
+        u: DevicePtr,
+        carry: Carry,
+        keys: Keys,
+    ) -> Result<(), ModelError> {
+        let (q_norm, k_norm) = norms;
+        // SAFETY: the caller's.
+        unsafe {
+            kernels.indexer_window(
+                stream,
+                step,
+                dims,
+                self.shape,
+                self.keys,
+                eps,
+                plan_rows,
+                iq,
+                raw,
+                q_norm,
+                k_norm,
+                rope,
+                u,
+                carry.at,
+                carry.stride,
+                keys.table,
+                keys.pool,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The raw keys of the rows of `which` into their sequences' carries: the direct rows of a
+    /// step, or the accepted rows of the draft windows of the step before.
+    ///
+    /// # Safety
+    ///
+    /// The contract of `ares_cuda::Q4Kernels::indexer_commit`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn commit<B: Gpu>(
+        &self,
+        kernels: &B::IndexerKernels,
+        stream: &B::Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        which: CommitSet,
+        plan_rows: DevicePtr,
+        raw: DevicePtr,
+        rope: DevicePtr,
+        carry: Carry,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe {
+            kernels.indexer_commit(
+                stream,
+                step,
+                dims,
+                self.shape,
+                which,
+                plan_rows,
+                raw,
+                rope,
+                carry.at,
+                carry.stride,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The selection of the cells each row past the dense limit reads: the rows' block scores
+    /// and lists, [`SCORE_ROWS`] rows at a time, and the hand-over of the lists to the
+    /// attention's plan.
+    ///
+    /// # Safety
+    ///
+    /// The contracts of `ares_cuda::Q4Kernels::{block_scores, select, hand_over}`.
+    pub unsafe fn select<B: Gpu>(
+        &self,
+        kernels: &B::IndexerKernels,
+        stream: &B::Stream,
+        s: &Selection,
+    ) -> Result<(), ModelError> {
+        let cap = self.list_cap();
+        let mut row0 = 0;
+        // SAFETY: the caller's.
+        unsafe {
+            while row0 < s.rows {
+                let n = SCORE_ROWS.min(s.rows - row0);
+                kernels.block_scores(
+                    stream,
+                    self.shape,
+                    self.keys,
+                    s.plan_rows,
+                    s.u,
+                    s.keys.table,
+                    s.keys.pool,
+                    s.scores,
+                    row0,
+                    n,
+                    s.max_blocks,
+                )?;
+                kernels.select(
+                    stream,
+                    self.shape,
+                    self.rule,
+                    s.plan_rows,
+                    s.scores,
+                    s.kinds,
+                    s.ranges.offset(u64::from(row0) * u64::from(cap) * 12),
+                    s.counts.offset(u64::from(row0) * 16),
+                    row0,
+                    n,
+                    s.max_blocks,
+                    cap,
+                )?;
+                row0 += n;
+            }
+            kernels.hand_over(stream, s.hands, s.counts, s.ranges, s.items, s.rows)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn indexer() -> Indexer {
+        let shape = IndexerShape { n_head: 4, key_dim: 128, block: 64, top_k: 2048, rope_dim: 64 };
+        Indexer { shape, keys: KeyFormat::F32, rule: SelectionRule::CellBudget }
+    }
+
+    #[test]
+    fn sequences_past_what_the_selection_takes_are_refused_by_name() {
+        let ix = indexer();
+        let most = SELECT_MAX_BLOCKS * ix.shape.block;
+        assert!(ix.check_cells(most).is_ok());
+        let error = ix.check_cells(most + 1).unwrap_err().to_string();
+        assert!(error.contains("the indexer's selection takes at most"), "{error}");
+    }
+
+    #[test]
+    fn the_scores_do_not_grow_past_the_rows_scored_at_a_time() {
+        let ix = indexer();
+        assert_eq!(ix.max_blocks(0), 1);
+        assert_eq!(ix.max_blocks(65), 2);
+        let cells = 262_144;
+        assert_eq!(ix.scores_bytes(8, 1, cells), 8 * 4096 * 4);
+        assert_eq!(ix.scores_bytes(4096, 2, cells), u64::from(SCORE_ROWS) * 2 * 4096 * 4);
+    }
+}

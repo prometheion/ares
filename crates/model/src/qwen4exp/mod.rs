@@ -7,13 +7,14 @@
 //! (Qwen4-27B, `docs/dev/studies/qwen4-dense.md`): the same architecture, which
 //! the mixture pipeline refuses by name ([`Config::mixture_only`]).
 
+mod arch;
 pub mod config;
-pub mod device;
 mod error;
 pub mod reference;
 pub mod synthetic;
 pub mod weights;
 
+pub use arch::Architecture;
 pub use config::{Config, FeedForward, SelectionRule};
 pub use error::{Error, Result};
 pub use reference::{
@@ -21,3 +22,9 @@ pub use reference::{
     Window,
 };
 pub use weights::{MtpWeights, Weights};
+
+/// The mixture pipeline ([`crate::mixture`]) under the name its callers know: a `qwen4exp` file
+/// with experts runs there (`docs/dev/architecture/pipelines.md`, step 10).
+pub mod device {
+    pub use crate::mixture::*;
+}

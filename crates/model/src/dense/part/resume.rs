@@ -19,10 +19,10 @@
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
 use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
 
-use super::{MTP_KV, Options, Part, Profile, geometry, invalid};
+use super::{MTP_KV, Options, Part, geometry, invalid};
 use crate::blocks::recurrent;
 use crate::blocks::slots::{
-    self, CopyCounts, CopyTimes, Declared, GroupDecl, PageGroup, Pages, Places, SlotLayout,
+    self, CopyCounts, Declared, GroupDecl, PageGroup, Pages, Places, SlotLayout,
 };
 use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
@@ -228,22 +228,5 @@ impl<B: Gpu, A: DenseArchitecture> slots::Copies<B> for Part<B, A> {
         if let Some(profile) = &self.opts.profile {
             profile.add_copies(self.index, counts, ms);
         }
-    }
-}
-
-impl Profile {
-    fn add_copies(&self, device: usize, counts: CopyCounts, ms: [f64; 3]) {
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if data.copies.len() <= device {
-            data.copies.resize(device + 1, CopyTimes::default());
-        }
-        data.copies[device].add(counts, ms);
-    }
-
-    /// Per device, what the copies of the prefix cache took, over the steps
-    /// since the profile was made or reset. A step's copies are counted when
-    /// the next step's are enqueued.
-    pub fn copies(&self) -> Vec<CopyTimes> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).copies.clone()
     }
 }

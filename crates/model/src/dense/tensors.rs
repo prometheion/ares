@@ -23,6 +23,9 @@ pub struct Tensors<'g> {
     pub layers: Vec<LayerTensors<'g>>,
     /// The MTP layer (the model's next-token-prediction block), when it has one.
     pub mtp: Option<MtpTensors<'g>>,
+    /// The stream mixer in front of the head, for a residual of several streams
+    /// ([`super::Shape::n_stream`]); its read norms the streams, and `output_norm` is empty.
+    pub head_mixer: Option<StreamMixerTensors<'g>>,
 }
 
 impl<'g> Tensors<'g> {
@@ -33,17 +36,44 @@ impl<'g> Tensors<'g> {
 }
 
 /// The tensors of one layer: a mixer and a feed-forward part, each behind a norm of the
-/// residual stream.
+/// residual stream, or behind a stream mixer of a residual of several streams.
 #[derive(Clone, Debug)]
 pub struct LayerTensors<'g> {
-    /// The weight of the norm in front of the mixer.
+    /// The weight of the norm in front of the mixer; empty behind a stream mixer.
     pub mixer_norm: Vec<f32>,
-    /// The weight of the norm in front of the feed-forward part.
+    /// The weight of the norm in front of the feed-forward part; empty behind a stream mixer.
     pub ffn_norm: Vec<f32>,
     /// The mixer: a recurrent block or attention.
     pub mixer: MixerTensors<'g>,
     /// The feed-forward part.
     pub ffn: FfnTensors<'g>,
+    /// The stream mixers in front of the two halves, for a residual of several streams.
+    pub streams: Option<LayerStreams<'g>>,
+}
+
+/// The stream mixers of a layer of a residual of several streams: what reads each half's
+/// input from the streams and takes its output back into them (`blocks/mixer.rs`).
+#[derive(Clone, Debug)]
+pub struct LayerStreams<'g> {
+    /// In front of the mixer.
+    pub mixer: StreamMixerTensors<'g>,
+    /// In front of the feed-forward part.
+    pub ffn: StreamMixerTensors<'g>,
+}
+
+/// A stream mixer of `n_stream` streams of `n_embd` values and rank `mixer_rank`
+/// ([`super::Shape`]).
+#[derive(Clone, Debug)]
+pub struct StreamMixerTensors<'g> {
+    /// The weight of the streams' norm, a value per value and stream.
+    pub norm: Vec<f32>,
+    /// The streams' normed values to the low rank, per stream.
+    pub down: Matrix<'g>,
+    /// The low rank to the mixer's gate.
+    pub up: Matrix<'g>,
+    /// The normed streams to what the half's write adds back to every stream; `None` in front
+    /// of the head.
+    pub inject: Option<Matrix<'g>>,
 }
 
 /// The mixer of a layer, by its kind ([`super::LayerKind`]).
@@ -95,6 +125,22 @@ pub struct AttentionTensors<'g> {
     /// The weight of the norm over each query head.
     pub q_norm: Vec<f32>,
     /// The weight of the norm over each key head.
+    pub k_norm: Vec<f32>,
+    /// The indexer whose selection a row past its dense limit reads, where the attention has
+    /// one ([`super::shape::Indexer`]).
+    pub indexer: Option<IndexerTensors<'g>>,
+}
+
+/// The tensors of the indexer of a sparse attention layer (`blocks/indexer.rs`).
+#[derive(Clone, Debug)]
+pub struct IndexerTensors<'g> {
+    /// The indexer's queries, `n_embd` to `n_head * key_dim`.
+    pub q: Matrix<'g>,
+    /// The raw key of a cell, `n_embd` to `key_dim`.
+    pub k: Matrix<'g>,
+    /// The weight of the norm over each query head.
+    pub q_norm: Vec<f32>,
+    /// The weight of the norm over a pooled key.
     pub k_norm: Vec<f32>,
 }
 

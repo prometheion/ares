@@ -58,6 +58,11 @@ pub struct DeviceMemory {
     pub multiprocessors: u32,
 }
 
+/// The steps an expert share of two devices on every layer is taken in: a 64th, about 190 MiB
+/// of a card of 12 GiB, far more than the free VRAM moves between two loads, and far less than
+/// what would unbalance the devices.
+const SHARE_STEPS: f64 = 64.0;
+
 /// One device's share of the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePlan {
@@ -371,11 +376,17 @@ impl Placement {
             });
         }
         // A device owns the share of the experts that its slots are of all
-        // slots; with more room than experts, every expert has a slot.
+        // slots; with more room than experts, every expert has a slot. The
+        // share is taken in steps of `SHARE_STEPS`: the room follows the free
+        // VRAM at load, which moves by megabytes between two loads, and an
+        // expert whose point lay at the edge of the shares changed owner and was
+        // summed into the other partial (GitHub issue #167).
         let room: u64 = plans.iter().map(|p| p.slots).sum();
+        let first = if room == 0 { 0.5 } else { plans[0].slots as f64 / room as f64 };
+        let first = (first * SHARE_STEPS).round() / SHARE_STEPS;
         let mut expert_share = Vec::with_capacity(2);
-        for plan in &mut plans {
-            let share = if room == 0 { 0.5 } else { plan.slots as f64 / room as f64 };
+        for (device, plan) in plans.iter_mut().enumerate() {
+            let share = if device == 0 { first } else { 1.0 - first };
             plan.experts = (share * all_experts as f64) as u64;
             // A layer's owners are not cut exactly by the share, so a device
             // with room may hold more of a layer than its share of it.
@@ -749,4 +760,42 @@ pub fn ram_tier_bytes(want: Option<u64>, wanted: u64) -> u64 {
     use ares_runtime::MemorySource;
     let available = || ares_runtime::Meminfo.available();
     want.unwrap_or_else(|| available().map_or(1 << 30, |bytes| bytes / 2)).min(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two loads whose devices report free VRAM a few megabytes apart give both devices the
+    /// same share of the experts, and every expert the same owner (#167): the share followed
+    /// the free VRAM to its seventh digit, and an expert at the edge changed owner.
+    #[test]
+    fn two_loads_with_other_free_vram_give_the_experts_the_same_owners() {
+        let path = std::env::temp_dir().join(format!("owners-{}.gguf", std::process::id()));
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        // Experts as wide as the expert kernels take them.
+        (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
+        std::fs::write(&path, synthetic.bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let place = |budgets: [u64; 2]| {
+            let memory = budgets.map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+            Placement::tensor(&c, &w, &opts, &memory, &choice).unwrap()
+        };
+        let mib = 1u64 << 20;
+        let a = place([11_000 * mib, 9_000 * mib]);
+        for budgets in [[11_003 * mib, 9_000 * mib], [11_000 * mib, 8_995 * mib + 12_345]] {
+            let b = place(budgets);
+            let (sa, sb) = (a.tensor.as_ref().unwrap(), b.tensor.as_ref().unwrap());
+            assert_eq!(sa.expert_share, sb.expert_share, "{budgets:?}");
+            assert_eq!(a.owners(&c), b.owners(&c), "{budgets:?}");
+        }
+        let share = &a.tensor.as_ref().unwrap().expert_share;
+        assert!((share[0] + share[1] - 1.0).abs() < 1e-12, "{share:?}");
+        assert!(share[0] > 0.5, "the device with more room owns more: {share:?}");
+    }
 }

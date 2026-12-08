@@ -144,6 +144,7 @@ impl Config {
                 n_v_heads,
                 head_k_dim: state_size,
                 head_v_dim: inner_size / n_v_heads,
+                gate: ares_gpu::OutputGate::Silu,
             },
         };
 
@@ -254,6 +255,7 @@ mod tests {
                 n_v_heads: 48,
                 head_k_dim: 128,
                 head_v_dim: 128,
+                gate: ares_gpu::OutputGate::Silu,
             },
         }
     }

@@ -5,14 +5,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ares_api::{ChatFormat, EngineError, ModelCard, Prompt};
 use ares_gguf::Gguf;
 use ares_gpu::Device as _;
 use ares_gpu::{DevicePtr, ENTRY_CELLS, Gpu, Vulkan};
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, GraphCounts,
-    LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob,
-    TransferContext, Vision,
+    DeviceContext, DeviceModel, DeviceTransfer, Drafter, Durable, GraphCounts, LinkSpec, Logits,
+    Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob, TransferContext,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -20,17 +18,17 @@ use ares_tokenizer::{ChatOptions, Tokenizer};
 use super::choose::{Balance, LayoutReport};
 use super::load::{read_matrix, table_shape};
 use super::part::{
-    Exchange, MTP_KV, MtpBytes, MtpStep, Options, PAGE_ENTRY, Part, PartSetup, StepEnv,
-    TAILS_PER_SLOT, declared, page_bytes,
+    Exchange, MTP_KV, MtpBytes, MtpStep, Options, Part, PartSetup, StepEnv, declared, page_bytes,
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
-use crate::blocks::slots::{self, Declared};
+use crate::blocks::slots::Declared;
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
 use crate::dense::Shape;
 use crate::dense::{DenseArchitecture, Tensors};
+use crate::pipeline::model::{self, text_half};
 use crate::qwen3vl::{Projector, TowerAt};
 
 /// How to spread the model over the devices.
@@ -303,18 +301,8 @@ impl<A: DenseArchitecture> Dense<A> {
     /// - which heads of every block each device holds, since the bytes are
     ///   laid out per device.
     fn state_fingerprint(&self) -> Vec<u8> {
-        let mut out = format!("{} state 1\0", A::NAME).into_bytes();
-        for part in 0..self.gguf.n_parts() {
-            crate::files::identity(self.gguf.path(part as u16), &mut out);
-        }
-        if let Some(file) =
-            self.options.mtp_file.as_ref().filter(|_| self.placement.mtp().is_some())
-        {
-            out.extend_from_slice(b"mtp block\0");
-            for part in 0..file.n_parts() {
-                crate::files::identity(file.path(part as u16), &mut out);
-            }
-        }
+        let drafter = self.options.mtp_file.as_deref().filter(|_| self.placement.mtp().is_some());
+        let mut out = model::fingerprint_files(A::NAME, &self.gguf, drafter);
         let draft = self.placement.mtp().map(|draft| (draft.device, MTP_KV));
         let settings = format!(
             "kv {:?} draft {:?} state {:?} precision {:?} split {:?}",
@@ -338,43 +326,10 @@ impl<A: DenseArchitecture> Dense<A> {
 }
 
 impl<A: DenseArchitecture> Model for Dense<A> {
-    fn card(&self) -> ModelCard {
-        self.text.card()
-    }
+    text_half!();
 
     fn vocab(&self) -> u32 {
         self.shape.n_vocab as u32
-    }
-
-    fn ends(&self, token: u32) -> bool {
-        self.text.ends(token)
-    }
-
-    fn encode(&self, prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
-        self.text.encode(prompt)
-    }
-
-    fn encode_with_boundaries(
-        &self,
-        prompt: &Prompt,
-    ) -> Result<ares_runtime::EncodedPrompt, EngineError> {
-        self.text.encode_with_boundaries(prompt)
-    }
-
-    fn vision(&self) -> Option<Vision> {
-        self.text.vision()
-    }
-
-    fn chat_format(&self) -> Option<ChatFormat> {
-        Some(self.text.format.clone())
-    }
-
-    fn piece(&self, token: u32, text: &mut Vec<u8>) {
-        self.text.piece(token, text);
-    }
-
-    fn context(&self) -> ContextSpec {
-        ContextSpec::NONE
     }
 
     fn split(&self) -> Split {
@@ -455,18 +410,11 @@ impl<A: DenseArchitecture> Model for Dense<A> {
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
-        Some(slots::prefix_cache(&self.declared(), Some(TAILS_PER_SLOT)))
+        Some(model::prefix_cache(&self.declared()))
     }
 
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {
-        if cells_per_page != ENTRY_CELLS {
-            return None;
-        }
-        Some(slots::durable(&self.declared(), self.state_fingerprint()))
-    }
-
-    fn page_entry(&self, page: u32) -> u32 {
-        page | PAGE_ENTRY
+        model::durable(&self.declared(), cells_per_page, || self.state_fingerprint())
     }
 
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {

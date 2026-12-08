@@ -673,6 +673,7 @@ mod tests {
                 n_v_heads: 48,
                 head_k_dim: 128,
                 head_v_dim: 128,
+                gate: ares_gpu::OutputGate::Silu,
             },
         }
     }
