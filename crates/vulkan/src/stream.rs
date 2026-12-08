@@ -23,6 +23,14 @@
 //!   up. At the start of a step the device then waits for the host to record
 //!   16 commands, not 256 (#134), for at most four submissions more a step
 //!   (16, 32, 64 and 128 commands where one batch of 256 was);
+//! - sooner where the device is slow: each batch takes the device's time of its commands with
+//!   two timestamps (its start, once all earlier work has finished, and its end), and the next
+//!   batch holds no more commands than run in [`SUBMISSION_BUDGET`] at the cost per command
+//!   measured last (which rises at once and falls slowly). A driver ends a submission that runs
+//!   too long and loses its work (i915 after 20 s, Windows' TDR after 2 s, amdgpu's job
+//!   timeout): on the Arrow Lake iGPU every prompt step of 16 rows or more of the 27B ran
+//!   past i915's 20 s in batches of 256 commands and gave garbage (#255). A fast device's
+//!   batches stay as above; a single command that alone outlasts the timeout is not split;
 //! - when [`flush`](Stream::flush), [`synchronize`](Stream::synchronize),
 //!   [`is_idle`](Stream::is_idle), [`Event::record`] or
 //!   [`wait_event`](Stream::wait_event) is called, or the stream is dropped.
@@ -124,6 +132,38 @@ pub const FIRST_BATCH: u32 = 16;
 /// Submitted batches of a stream that may be unfinished at once.
 pub const MAX_IN_FLIGHT: usize = 32;
 
+/// The device time a batch of a stream is held to, by its commands' measured cost (the module's
+/// documentation): a quarter of the shortest timeout of a submission among the drivers Ares
+/// runs under (Windows' TDR, 2 s), so that a slow device never loses a step's work to it.
+pub const SUBMISSION_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The most commands of a batch whose commands cost `command_ns` each, so that it runs within
+/// `budget_ns`: at least one, at most `batch`; `batch` while nothing is measured.
+fn time_limit(command_ns: f64, budget_ns: u64, batch: u32) -> u32 {
+    if command_ns <= 0.0 || !command_ns.is_finite() {
+        return batch;
+    }
+    ((budget_ns as f64 / command_ns).floor().min(f64::from(batch)) as u32).max(1)
+}
+
+/// The cost per command after a batch measured `sample`: at once when it is more than the cost
+/// so far, else a quarter of the way down, so that a light batch after heavy ones does not open
+/// the way for a heavy batch of the stream's full size.
+fn next_cost(previous: f64, sample: f64) -> f64 {
+    if sample >= previous { sample } else { previous + (sample - previous) / 4.0 }
+}
+
+/// The device's clock of a stream's batches ([`SUBMISSION_BUDGET`]).
+struct Clock {
+    /// Two timestamps per command buffer: the start of its batch and its end.
+    pools: HashMap<vk::CommandBuffer, vk::QueryPool>,
+    /// Submitted batches whose times are not read yet: the timeline value that marks each
+    /// done, its buffer and its commands.
+    pending: VecDeque<(u64, vk::CommandBuffer, u32)>,
+    /// Nanoseconds a command of the stream took, as measured last ([`next_cost`]).
+    command_ns: f64,
+}
+
 /// The levers of a step that [`turn_off_step_levers`] has turned off, for the streams made
 /// after it: bits of [`NARROW_BARRIERS`], [`GROWING_BATCHES`] and [`INDEPENDENT`].
 static LEVERS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -215,6 +255,8 @@ struct State {
     linked: Vec<Weak<StreamInner>>,
     /// The timestamps of every command, on a device whose streams are profiled.
     profile: Option<Profiling>,
+    /// The device time of every batch, where the queue writes timestamps.
+    clock: Option<Clock>,
     /// What the commands of the open buffer since its last barrier were, for the barrier
     /// before the next.
     since: Since,
@@ -316,6 +358,8 @@ pub(crate) struct StreamInner {
     timed: u32,
     /// The levers of a step turned off for this stream ([`turn_off_step_levers`]).
     off: u8,
+    /// The device time a batch is held to ([`SUBMISSION_BUDGET`]), in nanoseconds.
+    budget_ns: u64,
     state: Mutex<State>,
 }
 
@@ -326,7 +370,7 @@ impl std::fmt::Debug for StreamInner {
 }
 
 impl StreamInner {
-    fn create(device: &Device, batch: u32) -> Result<Self> {
+    fn create(device: &Device, batch: u32, budget: std::time::Duration) -> Result<Self> {
         let raw = device.raw();
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -364,6 +408,7 @@ impl StreamInner {
             batch,
             timed: batch.min(MOST_TIMED),
             off: LEVERS_OFF.load(std::sync::atomic::Ordering::Relaxed),
+            budget_ns: u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX),
             state: Mutex::new(State {
                 open: None,
                 commands: 0,
@@ -377,6 +422,11 @@ impl StreamInner {
                 signals: Vec::new(),
                 linked: Vec::new(),
                 profile,
+                clock: (device.physical().timestamp_valid_bits > 0).then(|| Clock {
+                    pools: HashMap::new(),
+                    pending: VecDeque::new(),
+                    command_ns: 0.0,
+                }),
                 since: Since::default(),
                 independent: false,
             }),
@@ -397,9 +447,13 @@ impl StreamInner {
         let done = self.device.timeline_value(self.timeline)?;
         // A buffer's timestamps are read before it is recorded again.
         self.read_timestamps(state, done);
+        self.read_clock(state, done);
         let growing = self.off & GROWING_BATCHES == 0;
         state.limit =
             next_limit(state.limit, self.batch, state.filled, done >= state.submitted, growing);
+        if let Some(clock) = &state.clock {
+            state.limit = state.limit.min(time_limit(clock.command_ns, self.budget_ns, self.batch));
+        }
         while let Some((cb, value)) = state.in_flight.front().copied() {
             if value > done {
                 break;
@@ -458,6 +512,35 @@ impl StreamInner {
             // batch finished and `read_timestamps` ran above).
             unsafe { raw.cmd_reset_query_pool(cb, pool, 0, self.timed + 1) };
             profile.stamps.clear();
+        }
+        if let Some(clock) = &mut state.clock {
+            let pool = match clock.pools.get(&cb) {
+                Some(pool) => *pool,
+                None => {
+                    let info = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2);
+                    // SAFETY: the device is alive and its queue writes timestamps.
+                    let pool = match unsafe { raw.create_query_pool(&info, None) } {
+                        Ok(pool) => pool,
+                        Err(code) => {
+                            // SAFETY: the buffer is recording and owned by this stream.
+                            let _ = unsafe { raw.end_command_buffer(cb) };
+                            state.free.push(cb);
+                            return Err(Error::vk("vkCreateQueryPool", code));
+                        }
+                    };
+                    clock.pools.insert(cb, pool);
+                    pool
+                }
+            };
+            // SAFETY: the buffer is recording; the pool's earlier times were read (its batch
+            // finished and `read_clock` ran above). At the bottom of the pipe the start is
+            // written once all earlier work has finished: the batch's own time follows.
+            unsafe {
+                raw.cmd_reset_query_pool(cb, pool, 0, 2);
+                raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
+            }
         }
         state.open = Some(cb);
         state.commands = 0;
@@ -562,7 +645,7 @@ impl StreamInner {
         if cb.is_none() && !(force && pending) {
             return Ok(());
         }
-        state.commands = 0;
+        let commands = std::mem::take(&mut state.commands);
         state.bound = vk::Pipeline::null();
         let raw = self.device.raw();
         if let Some(cb) = cb {
@@ -591,6 +674,9 @@ impl StreamInner {
                 );
                 if let Some((pool, at)) = end {
                     raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, at);
+                }
+                if let Some(pool) = state.clock.as_ref().map(|clock| clock.pools[&cb]) {
+                    raw.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
                 }
                 raw.end_command_buffer(cb)
             };
@@ -627,8 +713,47 @@ impl StreamInner {
                 let stamps = std::mem::take(&mut profile.stamps);
                 profile.pending.push_back((value, cb, stamps));
             }
+            if let Some(clock) = &mut state.clock {
+                clock.pending.push_back((value, cb, commands));
+            }
         }
         Ok(())
+    }
+
+    /// Reads the device time of the batches that have finished (the timeline is at `done`)
+    /// into the stream's cost per command ([`Clock`]).
+    fn read_clock(&self, state: &mut State, done: u64) {
+        let Some(clock) = &mut state.clock else { return };
+        let physical = self.device.physical();
+        let mask = match physical.timestamp_valid_bits {
+            bits if bits >= 64 => u64::MAX,
+            bits => (1u64 << bits) - 1,
+        };
+        while let Some(&(value, cb, commands)) = clock.pending.front() {
+            if value > done {
+                break;
+            }
+            clock.pending.pop_front();
+            if commands == 0 {
+                continue;
+            }
+            let mut ticks = [0u64; 2];
+            // SAFETY: the pool is alive and the batch that wrote these queries has finished;
+            // without the wait flag the call does not block.
+            let read = unsafe {
+                self.device.raw().get_query_pool_results(
+                    clock.pools[&cb],
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            if read.is_ok() {
+                let ns = (ticks[1].wrapping_sub(ticks[0]) & mask) as f64
+                    * f64::from(physical.timestamp_period);
+                clock.command_ns = next_cost(clock.command_ns, ns / f64::from(commands));
+            }
+        }
     }
 
     /// Reads the timestamps of the profiled batches that have finished (the timeline is at
@@ -744,8 +869,9 @@ impl Drop for StreamInner {
         let _ = self.drain();
         let raw = self.device.raw();
         let state = self.state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pools: Vec<vk::QueryPool> =
+        let mut pools: Vec<vk::QueryPool> =
             state.profile.as_ref().map_or_else(Vec::new, |p| p.pools.values().copied().collect());
+        pools.extend(state.clock.iter().flat_map(|c| c.pools.values().copied()));
         // SAFETY: everything submitted has finished (or the device is lost);
         // the objects are destroyed once, and destroying the pool frees the
         // command buffers allocated from it.
@@ -777,7 +903,18 @@ impl Stream {
     /// A small number starts the device sooner and costs a submission per
     /// batch; with 1 every command is submitted at once.
     pub fn with_batch(device: &Device, commands: u32) -> Result<Self> {
-        let inner = Arc::new(StreamInner::create(device, commands)?);
+        Self::with_batch_and_budget(device, commands, SUBMISSION_BUDGET)
+    }
+
+    /// A new stream that submits after every `commands` commands and after as many as run in
+    /// `budget` of device time ([`SUBMISSION_BUDGET`] for every other stream; a test sets a
+    /// short one).
+    pub fn with_batch_and_budget(
+        device: &Device,
+        commands: u32,
+        budget: std::time::Duration,
+    ) -> Result<Self> {
+        let inner = Arc::new(StreamInner::create(device, commands, budget)?);
         device.register_stream(&inner);
         Ok(Self { inner })
     }
@@ -1374,6 +1511,24 @@ mod tests {
         assert_eq!(next_limit(256, 7, false, true, true), 7);
         assert_eq!(next_limit(7, 7, true, false, true), 7);
         assert_eq!(next_limit(16, DEFAULT_BATCH, false, true, false), DEFAULT_BATCH);
+    }
+
+    /// A batch is held to the budget by the cost per command its stream measured last (#255): a
+    /// step of the 27B whose 256 commands took i915's 20 s takes batches of 6 commands under
+    /// half a second; a fast device's batches keep their size.
+    #[test]
+    fn a_batch_holds_as_many_commands_as_run_in_the_budget() {
+        let budget = SUBMISSION_BUDGET.as_nanos() as u64;
+        let slow = 20e9 / 256.0;
+        assert_eq!(time_limit(slow, budget, DEFAULT_BATCH), 6);
+        assert_eq!(time_limit(10e3, budget, DEFAULT_BATCH), DEFAULT_BATCH);
+        // Nothing measured yet, and a command that alone outlasts the budget.
+        assert_eq!(time_limit(0.0, budget, DEFAULT_BATCH), DEFAULT_BATCH);
+        assert_eq!(time_limit(3e9, budget, DEFAULT_BATCH), 1);
+        // The cost rises at once and falls a quarter of the way.
+        assert_eq!(next_cost(10.0, 100.0), 100.0);
+        assert_eq!(next_cost(100.0, 20.0), 80.0);
+        assert_eq!(next_cost(0.0, 5.0), 5.0);
     }
 
     #[test]

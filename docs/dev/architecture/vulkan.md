@@ -21,6 +21,18 @@ GPU that CUDA 13 does not run on.
   step of the 27B fell from 0.35 to 0.15 ms, measured with the profile on and
   an earlier rule that restarted at 16 whenever the device had caught up,
   `docs/dev/experiments/vulkan-step.md`).
+- **A batch is bounded in device time** (#255). Each batch takes its device time with two
+  timestamps (its start, written once all earlier work has finished, and its end); the next
+  holds no more commands than run in `SUBMISSION_BUDGET` (0.5 s, a quarter of Windows' TDR) at
+  the cost per command measured last, which rises at once and falls a quarter of the way per
+  batch. A driver ends a submission that runs too long and loses its work: on the Arrow Lake
+  iGPU (i915, 20 s) every prompt step of 16 rows or more of the 27B ran past it in batches of
+  256 commands and answered garbage. A fast device's batches keep their sizes (`tests/gpu.rs`:
+  48 copies of 256 MiB in 2 batches as usual, one a batch under a budget of 1 ms, on the RTX
+  4070, the RTX 3060 and the Arrow Lake iGPU). What this cannot split is one command that alone
+  outlasts the timeout; the rows of a prompt step bounded by the measured price of a step, and
+  the step-price measurement at load stopping at the first step of seconds, are the pipelines'
+  (#255's other two points).
 - **Barriers.** Kernels take addresses, so a stream cannot see which commands
   depend on which: it puts a barrier before every command. Its source is the
   stages and writes of the commands since the last barrier (kernels, copies or

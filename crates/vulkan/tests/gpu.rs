@@ -16,7 +16,7 @@
 //! then run with `-- --nocapture` to see what they say.
 
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
 use ares_vulkan::{
@@ -579,6 +579,48 @@ fn large_allocations_take_device_memory_and_are_described() {
         eprintln!("{name}: {a:?}; the kernel's count {kernel:?}");
         assert!(kernel.and_then(|k| k.displaced()).unwrap_or(0) < bytes, "{name}");
         drop((large, small));
+    }
+}
+
+/// A stream holds a batch to its budget of device time by the cost per command it measured
+/// (#255): copies of 256 MiB, each longer than a budget of a millisecond, go one a batch once the
+/// first batch was measured, where the stream's size would have taken them in a few batches.
+/// The stream's own budget (half a second) keeps them in batches as before.
+#[test]
+fn a_stream_holds_its_batches_to_a_budget_of_device_time() {
+    if gpus().is_none() {
+        return;
+    }
+    for Gpu { device, .. } in &isolated() {
+        if device.profile_streams(true).is_err() {
+            eprintln!("{}: no timestamps, skipped", device.info().name);
+            continue;
+        }
+        let len = 256usize << 20;
+        let a = DeviceBuffer::new(device, len as u64).unwrap();
+        let b = DeviceBuffer::new(device, len as u64).unwrap();
+        let run = |stream: &Stream, copies: u32| {
+            stream.take_profile().unwrap();
+            for _ in 0..copies {
+                // SAFETY: two whole buffers of `len` bytes, alive until the synchronisation.
+                unsafe { stream.copy(b.ptr(), a.ptr(), len).unwrap() };
+            }
+            stream.synchronize().unwrap();
+            stream.take_profile().unwrap().expect("a profiled stream").submits
+        };
+        let short =
+            Stream::with_batch_and_budget(device, DEFAULT_BATCH, Duration::from_millis(1)).unwrap();
+        // The first run measures the cost; the second is held to it.
+        run(&short, 16);
+        let submits = run(&short, 48);
+        let usual = Stream::new(device).unwrap();
+        run(&usual, 16);
+        let usual_submits = run(&usual, 48);
+        let name = &device.info().name;
+        eprintln!("{name}: 48 copies of 256 MiB in {submits} batches, {usual_submits} as usual");
+        assert!(submits >= 40, "{name}: {submits} batches");
+        assert!(usual_submits <= 8, "{name}: {usual_submits} batches");
+        device.profile_streams(false).unwrap();
     }
 }
 
