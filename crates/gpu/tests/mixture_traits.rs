@@ -531,9 +531,7 @@ fn exact_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
     let act = s.zeros(B::Kernels::quantized_activation_bytes(n_in, rows));
     unsafe { kernels.quantize_activations(&s.stream, s.at(x), s.at(act), n_in, rows).unwrap() };
     let mut written = Written::default();
-    for (name, ty) in
-        [("Q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("F32", GgmlType::F32)]
-    {
+    for (name, ty) in [("Q8_0", GgmlType::Q8_0), ("BF16", GgmlType::BF16), ("F32", GgmlType::F32)] {
         let w = s.put(&matrix(&mut rng, ty, n_out as usize, n_in as usize));
         let y = s.zeros(u64::from(4 * rows * n_out));
         unsafe {
