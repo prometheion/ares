@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, MAX_BATCH, Segment, StepRecord, Stream};
+use ares_cuda::{Device, DeviceBuffer, MAX_BATCH, Route, Segment, StepRecord, Stream};
 use ares_gguf::Gguf;
 
 use super::Error;
@@ -125,8 +125,9 @@ pub enum RoleMemory {
 const MEMORY_FORMAT: &str = "ares roles 1";
 
 /// Times the worker's roles as [`trial`] does, or reads what a trial of the
-/// same model, cards, driver and binary kept in `dir` when the choice it kept
-/// fits the devices now; a trial measured now is written there.
+/// same model, cards, driver, route between the cards and binary kept in `dir`
+/// when the choice it kept fits the devices now; a trial measured now is written
+/// there.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remembered_or_trial(
     gguf: &Gguf,
@@ -139,9 +140,10 @@ pub(super) fn remembered_or_trial(
     dir: Option<&Path>,
 ) -> Result<RoleTrial, Error> {
     let Some(dir) = dir else { return trial(gguf, c, w, devices, part, memory, choices) };
-    let path = dir.join(memory_name(gguf, devices, wide_rows(part)));
+    let route = Route::between(devices)?;
+    let path = dir.join(memory_name(gguf, devices, route, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
-        && Placement::tensor(c, w, part, memory, &kept.kept).is_ok()
+        && Placement::tensor(c, w, part, memory, &kept.kept, route).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
         return Ok(kept);
@@ -169,8 +171,11 @@ fn wide_rows(part: &Options) -> u32 {
 /// The name of the file that keeps the trial of `devices` for the model in `gguf`:
 /// a fingerprint of the model's files, of the cards (name and UUID, in order), of the
 /// driver (its version and the CUDA version it implements), of this binary (its size and
-/// when it was written) and of the rows of the wide step.
-fn memory_name(gguf: &Gguf, devices: &[Device], wide_rows: u32) -> String {
+/// when it was written) and of the step: the route between the cards and the rows of the
+/// wide step. The patched driver with peer access and the system's without it can report
+/// the same version, so the route is a part of its own: a trial measured with peer writes
+/// is not kept for a load through host memory, nor the other way.
+fn memory_name(gguf: &Gguf, devices: &[Device], route: Route, wide_rows: u32) -> String {
     let mut key = MEMORY_FORMAT.as_bytes().to_vec();
     for part in 0..gguf.n_parts() {
         crate::files::identity(gguf.path(part as u16), &mut key);
@@ -189,8 +194,20 @@ fn memory_name(gguf: &Gguf, devices: &[Device], wide_rows: u32) -> String {
             meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         key.extend_from_slice(&written.unwrap_or_default().as_nanos().to_le_bytes());
     }
-    key.extend_from_slice(&wide_rows.to_le_bytes());
+    key.extend_from_slice(&step_key(route, wide_rows));
     memory_file_name(&key)
+}
+
+/// The step's part of a remembered trial's key: the route between the cards and the
+/// rows of the wide step.
+fn step_key(route: Route, wide_rows: u32) -> [u8; 5] {
+    let mut key = [0; 5];
+    key[0] = match route {
+        Route::Peer => b'p',
+        Route::Host => b'h',
+    };
+    key[1..].copy_from_slice(&wide_rows.to_le_bytes());
+    key
 }
 
 /// The file name for `key`: two hashes of it in hex. The binary is part of every key,
@@ -316,6 +333,7 @@ pub(super) fn trial(
         prune: None,
         ..part.clone()
     };
+    let route = Route::between(devices)?;
     let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::Invalid(e.to_string()))?;
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
@@ -323,7 +341,7 @@ pub(super) fn trial(
     for choice in choices {
         // The placement as the load will make it, with the model's options:
         // a choice that does not fit is no choice.
-        let placement = match Placement::tensor(c, w, part, memory, choice) {
+        let placement = match Placement::tensor(c, w, part, memory, choice, route) {
             Ok(placement) => placement,
             Err(e) => {
                 refused.push((*choice, e.to_string()));
@@ -612,7 +630,8 @@ mod tests {
     }
 
     /// A trial written to its file reads back as it was, bit for bit; a file that is
-    /// not whole is no trial; the name changes with every part of the key.
+    /// not whole is no trial; the name changes with every part of the key, the route
+    /// between the cards among them.
     #[test]
     fn a_remembered_trial_reads_back_as_it_was_kept() {
         let mut share = time(0.6180339887, 17.4, Some(1020.5));
@@ -639,5 +658,13 @@ mod tests {
         assert_eq!(name, memory_file_name(b"model cards driver binary 512"));
         assert_ne!(name, memory_file_name(b"model cards driver binary 256"));
         assert!(name.ends_with(".roles") && name.len() == 32 + 6, "{name}");
+        let step = |route, rows| {
+            let mut key = b"model cards driver binary".to_vec();
+            key.extend_from_slice(&step_key(route, rows));
+            memory_file_name(&key)
+        };
+        assert_ne!(step(Route::Peer, 512), step(Route::Host, 512), "the route is kept apart");
+        assert_ne!(step(Route::Host, 512), step(Route::Host, 0));
+        assert_eq!(step(Route::Host, 512), step(Route::Host, 512));
     }
 }

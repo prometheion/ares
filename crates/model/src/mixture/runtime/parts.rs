@@ -166,6 +166,9 @@ impl Qwen4Exp {
 
         // The room each device has left decides the slots of the store.
         let room = open::slot_room(cx.ledger.free(), &self.layout, c, &self.opts);
+        if let Some(tensor) = &self.placement.tensor {
+            part.take_route(tensor.route)?;
+        }
         let (peer, board, holds_mtp) = (Peer::of(&part), part.board(), block.is_some());
         let (lent, multiprocessors) = (part.lent_bytes(), cx.device.info().multiprocessors);
         self.meeting.meet(

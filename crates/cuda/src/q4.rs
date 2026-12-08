@@ -418,6 +418,7 @@ pub struct Q4Kernels {
     swap: Function,
     route_split: Function,
     route_recv: Function,
+    relay: Function,
 }
 
 fn check_streams(what: &'static str, hc: u32, n: u32) -> Result<()> {
@@ -454,6 +455,7 @@ impl Q4Kernels {
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
+            relay: module.function("ares_q4_relay")?,
         })
     }
 
@@ -1327,6 +1329,11 @@ const READ_MAX_VALUES: u32 = 4096;
 const READ_MAX_RING: u32 = 8;
 const READ_STAGE_ROWS: u32 = 8;
 const READ_STAGE_BYTES: u32 = 12 << 10;
+/// The threads of a block of [`Q4Kernels::relay`], the bytes one block copies before a relay
+/// takes more blocks, and the most blocks of one.
+const RELAY_THREADS: u32 = 256;
+const RELAY_BLOCK_BYTES: u64 = 64 << 10;
+const RELAY_MAX_BLOCKS: u32 = 128;
 /// The threads of a block of the second launch (`ARES_Q4_UP_THREADS`).
 const READ_UP_THREADS: u32 = 256;
 /// The most rows a fused read takes (`ARES_MAX_BATCH`).
@@ -1828,6 +1835,55 @@ impl Q4Kernels {
             .u32(cap);
         // SAFETY: the argument list matches ares_q4_route_recv.
         unsafe { self.route_recv.launch(stream, [1, 1, 1], [32, 1, 1], 0, args) }
+    }
+
+    /// The host route of an exchange, for devices without peer access: a peer's kernels write
+    /// into page-locked host memory (`from`: the data, `n_flags` flags and the exchange's
+    /// token), and this launch carries it to where this device's kernels wait for it (`to`:
+    /// `bytes` of data and as many flags, in this device's memory). It waits until the flags
+    /// hold the token, copies the bytes and then sets the flags at `to` to the values it found,
+    /// so that the kernel behind it on the stream finds them as if the peer had written there.
+    /// A relay whose flags never come copies and sets nothing.
+    ///
+    /// # Safety
+    ///
+    /// `from` must be page-locked host memory mapped for this device (data of `bytes` bytes
+    /// and `n_flags` flags), `to` this device's memory of the same sizes, both 16-byte aligned,
+    /// alive until the launch has run.
+    pub unsafe fn relay(
+        &self,
+        stream: &Stream,
+        from: Arrival,
+        to: Departure,
+        n_flags: u32,
+        bytes: u64,
+    ) -> Result<()> {
+        if !bytes.is_multiple_of(16) {
+            return Err(invalid("relay", format!("{bytes} bytes (a multiple of 16)")));
+        }
+        check_all_aligned("relay", &[from.data, to.data], 16)?;
+        check_all_aligned("relay flags", &[from.flags, to.flags], 4)?;
+        let launch = |blocks: u32, bytes: u64, flags: DevicePtr| {
+            let args = Args::new()
+                .ptr(from.data)
+                .ptr(from.flags)
+                .ptr(to.data)
+                .ptr(flags)
+                .u32(n_flags)
+                .u32(from.token)
+                .u64(bytes);
+            // SAFETY: the argument list matches ares_q4_relay; the ranges are the caller's.
+            unsafe { self.relay.launch(stream, [blocks, 1, 1], [RELAY_THREADS, 1, 1], 0, args) }
+        };
+        // A block reads a few kilobytes at a time over the link; a large relay (the rows of a
+        // wide step) copies with many blocks and sets the flags in a launch of its own, after
+        // every block has copied.
+        let blocks = bytes.div_ceil(RELAY_BLOCK_BYTES).clamp(1, u64::from(RELAY_MAX_BLOCKS)) as u32;
+        if blocks == 1 {
+            return launch(1, bytes, to.flags);
+        }
+        launch(blocks, bytes, DevicePtr::NULL)?;
+        launch(1, 0, to.flags)
     }
 }
 

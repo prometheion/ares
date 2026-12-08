@@ -797,7 +797,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             table,
         )?;
         let dflash = dflash::open(c, weights, placement, opts, index, device, ledger, max_slots)?;
-        let streams = streams_of(c, &w, placement, mtp.is_some() || dflash.is_some(), device)?;
+        let streams = streams_of(c, &w, mtp.is_some() || dflash.is_some(), device)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
@@ -1868,25 +1868,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 }
 
 /// The residual of several streams of a part of shape `c` (`part/streams.rs`), or `None` for
-/// one stream: refused by name where it is not built yet (a split, a drafter) and where the
-/// device cannot read the model's mixers fused.
+/// one stream: refused by name where it is not built yet (a drafter) and where the device
+/// cannot read the model's mixers fused.
 fn streams_of<B: Gpu>(
     c: &Shape,
     w: &DeviceWeights<B>,
-    placement: &Placement,
     drafter: bool,
     device: &B::Device,
 ) -> Result<Option<streams::Streams<B>>, ModelError> {
     use ares_gpu::MixerKernels as _;
     if c.n_stream <= 1 {
         return Ok(None);
-    }
-    if placement.split == Split::Tensor {
-        return Err(invalid(format!(
-            "a model of {} residual streams runs on one device or split by layers in the dense \
-             pipeline",
-            c.n_stream
-        )));
     }
     if drafter {
         return Err(invalid(

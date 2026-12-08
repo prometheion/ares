@@ -233,6 +233,10 @@ impl Qwen4Exp {
             };
             // The entries the store copies through are a ring of 256 KiB.
             pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
+            // Without peer access the peer writes to the part through host memory.
+            if placement.tensor.as_ref().is_some_and(|t| t.route == ares_cuda::Route::Host) {
+                pinned += super::part::Part::mailbox_bytes(&frame);
+            }
         }
         if opts.part.prune.is_some() {
             pinned += PruneMask::bytes(config.n_layer, config.experts().count);

@@ -2312,4 +2312,16 @@ impl crate::ExchangeKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::route_recv`.
         Ok(unsafe { ares_cuda::Q4Kernels::route_recv(self, stream, arrival, slot_table, cap) }?)
     }
+
+    unsafe fn relay(
+        &self,
+        stream: &Stream,
+        from: crate::Arrival,
+        to: crate::Departure,
+        n_flags: u32,
+        bytes: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::relay`.
+        Ok(unsafe { ares_cuda::Q4Kernels::relay(self, stream, from, to, n_flags, bytes) }?)
+    }
 }

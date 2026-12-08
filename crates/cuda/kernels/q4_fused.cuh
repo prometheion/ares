@@ -1067,3 +1067,47 @@ ARES_KERNEL ares_q4_route_recv(uint8_t* record, const int32_t* slot_of, const ui
     }
     head->n_missing = missing;
 }
+
+// The host route of an exchange (no peer access): what a peer's kernels wrote into page-locked
+// host memory (`src`, announced by the `n_flags` flags at `src_flags`) is carried to where this
+// device's kernels wait for it. Every block waits until the flags hold `token` or a later
+// number, then copies its share of the `bytes` (a multiple of 16) to `dst`. With `dst_flags`
+// (a launch of one block) the flags are then set there to the values the block found, so a
+// kernel behind the relay that waits for `token` goes on, and one let go by the host (which
+// writes the flags far ahead) stays let go. Flags that never come: nothing is copied or set,
+// and the kernel behind waits as it would for the peer.
+ARES_KERNEL ares_q4_relay(const uint8_t* src, const uint32_t* src_flags, uint8_t* dst, uint32_t* dst_flags,
+                          uint32_t n_flags, uint32_t token, unsigned long long bytes) {
+    __shared__ uint32_t arrived;
+    if (threadIdx.x == 0) {
+        arrived = 1u;
+    }
+    __syncthreads();
+    bool mine = true;
+    for (uint32_t f = threadIdx.x; f < n_flags; f += blockDim.x) {
+        mine = ares_q4_wait(&src_flags[f], token) && mine;
+    }
+    if (!mine) {
+        arrived = 0u;
+    }
+    __syncthreads();
+    if (arrived == 0u) {
+        return;
+    }
+    __threadfence_system();
+    const unsigned long long chunks = bytes >> 4;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    for (unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < chunks;
+         i += stride) {
+        reinterpret_cast<uint4*>(dst)[i] = __ldcv(reinterpret_cast<const uint4*>(src) + i);
+    }
+    if (dst_flags == nullptr) {
+        return;
+    }
+    __threadfence();
+    __syncthreads();
+    for (uint32_t f = threadIdx.x; f < n_flags; f += blockDim.x) {
+        const uint32_t value = reinterpret_cast<const volatile uint32_t*>(src_flags)[f];
+        reinterpret_cast<volatile uint32_t*>(dst_flags)[f] = value;
+    }
+}

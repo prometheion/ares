@@ -129,13 +129,26 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let group = self.enter(env, groups, g);
             self.post(&group, g as u32)?;
         }
+        // A residual of several streams: a merge sums the partial results alone, the sum goes
+        // into the streams (the first is the embedding), and the half reads its input from them
+        // through its stream mixer, which every device holds whole.
+        let streams = self.streams.is_some();
         let block = |part: &mut Self, i: usize| -> Result<(), ModelError> {
             let block: BlockW = part.w.blocks[i].clone();
             for half in [Half::Mixer, Half::Ffn] {
-                let readers = part.readers(&block, half);
+                let readers = if streams { None } else { part.readers(&block, half) };
                 for g in 0..count {
                     let group = part.enter(env, groups, g);
                     part.collect(&group, g as u32, readers)?;
+                    if streams {
+                        // The half before this one: the feed-forward part of the block before,
+                        // or this block's mixer; none before the first (the embedding).
+                        let before = match half {
+                            Half::Mixer => (i > 0).then_some(Half::Ffn),
+                            Half::Ffn => Some(Half::Mixer),
+                        };
+                        part.streams_from_merged(&group, before)?;
+                    }
                     if half == Half::Mixer {
                         part.dflash_tap(&group, i)?;
                     }
@@ -160,6 +173,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         for g in 0..count {
             let group = self.enter(env, groups, g);
             self.collect(&group, g as u32, None)?;
+            if streams {
+                self.streams_from_merged(&group, Some(Half::Ffn))?;
+            }
         }
         Ok(())
     }
@@ -212,7 +228,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     ) -> Result<(), ModelError> {
         let (stream, n) = (env.stream, env.dims.n_rows);
         let exchange = paths(env)?;
-        let (x, p) = (self.rows(self.s.x, self.d), self.rows(self.s.p, self.d));
+        let p = self.rows(self.s.p, self.d);
+        // The sum goes into the residual stream, or for a residual of several streams into
+        // `merged`, from zero.
+        let x = match self.streams.is_some() {
+            false => self.rows(self.s.x, self.d),
+            true => {
+                let merged = self.rows(self.s.merged, self.d);
+                // SAFETY: `merged` holds the step's rows of `d` values.
+                unsafe { stream.fill(merged, 0, (u64::from(n) * u64::from(self.d) * 4) as usize)? };
+                merged
+            }
+        };
         let (norm, normed) = match readers {
             None => (MergeNorm::None, Normed::No),
             Some(readers) => {

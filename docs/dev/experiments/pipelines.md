@@ -39,3 +39,23 @@ exclusive quiet lock and the GPU lock, then three with the order reversed. Loads
 
 The means are 23.635 and 23.637 ms a step; the architecture's calls are monomorphized and
 the launches are the same in the same order. No difference.
+
+## The mixture's exchange through host memory (2026-12-08, chunk D of the rebuild)
+
+Flash-Next IQ2_XS (`qwen4exp_run`, release, `--devices 0,1 --spread tensor --mixer 0 --core-share
+0.5 --shared worker --ram-gib 8 --cells 4096 --decode-at 1000 --decode-steps 64 --prefill 512`), RTX
+4070 + RTX 3060, peer route (`ARES_LIBCUDA`, the patched driver) against the host route (the
+system's driver: the mailbox and the relays), A B A B under the exclusive lock; the machine was
+not quiet (loads 6 to 12 at the starts).
+
+| Route | Decode at 1000 cells, median (mean) | Prompt of 512 in steps of 8 rows |
+| --- | ---: | ---: |
+| peer | 19.13 (20.59) ms | 25.21 s |
+| host | 20.59 (21.48) ms | 25.20 s |
+| peer | 19.89 (20.58) ms | 24.80 s |
+| host | 21.02 (22.01) ms | 25.33 s |
+
+The host route costs about 1.3 ms a decode step (five relays a layer, each a launch that polls
+host memory); the prompt's time is the experts read from the file in both. Wide steps (the
+relay of many rows) are not measured.
+

@@ -19,7 +19,7 @@ use ares_gpu::{DevicePtr, Gpu, Kernels as _, MixerKernels as _, MixerMatrix, Rea
 use ares_gpu::{LayerKernels as _, Stream as _};
 use ares_runtime::ModelError;
 
-use super::super::load::{Mat, StreamMixerW};
+use super::super::load::{BlockW, Mat, StreamMixerW};
 use super::graph::Half;
 use super::profile::Phase;
 use super::scratch::READ_ROWS;
@@ -161,6 +161,37 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Ok(())
     }
 
+    /// Under a tensor split, the sum of the devices' partial results of the rows being enqueued
+    /// (in `merged`) into the streams: the first sum (`of` none) is the embedding, written into
+    /// zeroed streams as [`Part::embed_into_streams`] writes it; every later one the output of
+    /// half `of`, written in place with the inject of that half's read (the groups of a step
+    /// pass a half one after the other, so the read of the next half may have run for another
+    /// group). Nothing is left pending, so the read behind it reads the streams where they are.
+    pub(super) fn streams_from_merged(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        of: Option<Half>,
+    ) -> Result<(), ModelError> {
+        let Some(half) = of else {
+            let st = self.streams()?;
+            let (stream, n, hc, d) = (env.stream, env.dims.n_rows, st.mixer.hc, self.d);
+            let (x, merged) = (self.residual().0, self.rows(self.s.merged, d));
+            let zeros = self.rows(self.s.zeros, hc);
+            // SAFETY: `x` holds the rows being enqueued of every stream, `merged` their rows of
+            // one, `zeros` their injects.
+            unsafe {
+                stream.fill(x, 0, (u64::from(n) * u64::from(hc * d) * 4) as usize)?;
+                st.kernels.stream_write(stream, x, merged, zeros, n, hc, d)?;
+            }
+            return Ok(());
+        };
+        let inj = if half == Half::Mixer { self.s.inj_a } else { self.s.inj_f };
+        let st = self.streams.as_mut().ok_or_else(|| invalid("no streams"))?;
+        st.pending = Some((self.s.merged, inj));
+        self.streams_hand_over(env)?;
+        Ok(())
+    }
+
     /// Reads the input of `half` from the streams through the half's mixer, with the pending
     /// write of the half before, and prepares it for the half's products
     /// ([`DenseArchitecture::read_half`] of an architecture with several streams).
@@ -175,6 +206,26 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
             HalfKind::Ffn { block, .. } => (*block, Half::Ffn),
         };
+        self.stream_read_alone(env, block, which)?;
+        let readers =
+            self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
+        let (stream, n) = (env.stream, env.dims.n_rows);
+        let xn = self.rows(self.s.xn, self.d);
+        // SAFETY: `xn` holds the step's rows of `d` values; the scratch the prepared forms of the
+        // widest input.
+        unsafe { self.prepare(stream, xn, self.d, n, readers.mats(), Prepared::default()) }
+    }
+
+    /// The read of half `which` of `block` from the streams through the half's mixer, with the
+    /// pending write: the half's input in `xn` and its inject, which the write after the half
+    /// takes. Under a tensor split a device that holds nothing of a half reads it as well, for
+    /// the inject (the streams of every device take the same writes).
+    pub(super) fn stream_read_alone(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        block: &BlockW,
+        which: Half,
+    ) -> Result<(), ModelError> {
         let i = self
             .w
             .blocks
@@ -184,14 +235,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let mixers = self.w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
         let mixer = mixers.blocks[i][usize::from(which == Half::Ffn)];
         let inj = if which == Half::Mixer { self.s.inj_a } else { self.s.inj_f };
-        self.read_streams(env, &mixer, Some(inj))?;
-        let readers =
-            self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
-        let (stream, n) = (env.stream, env.dims.n_rows);
-        let xn = self.rows(self.s.xn, self.d);
-        // SAFETY: `xn` holds the step's rows of `d` values; the scratch the prepared forms of the
-        // widest input.
-        unsafe { self.prepare(stream, xn, self.d, n, readers.mats(), Prepared::default()) }
+        self.read_streams(env, &mixer, Some(inj))
     }
 
     /// The half's output (in the partial rows) and its inject wait for the next read

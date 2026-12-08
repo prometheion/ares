@@ -68,7 +68,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime.rs`, `runtime/parts.rs` (`Meeting<T>`) | One since step 9: `pipeline/meeting.rs` (`Meeting<T>`, and `Tally<T>` on it, which `Balance` is) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
-| Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
+| Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline. One route rule since step 9 (`ares_cuda::Route::between`): peer writes with peer access, page-locked host memory without, in both (the mixture's mailbox and relay, `mixture/part/mailbox.rs`) |
 | Profile of a step's kernels | `part/profile.rs` (6 phases) | `part.rs` (8 phases) | One since step 9: `pipeline/profile.rs` (`Profile<N>`, `Marks<B, N>`); the phases are each pipeline's table |
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
@@ -265,8 +265,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
    order. The norm weight and the matrices that read a half's input are one list
    (`Part::readers`), which both the tensor split's merge and the default `read_half` use. The
    merge stands in for the default `read_half` and `write_half`, so an architecture that
-   overrides either sets `DenseArchitecture::TENSOR_SPLIT` to false and the estimate and the
-   part refuse a tensor split for it by name. The ledger's names start with the
+   overrides either set `DenseArchitecture::TENSOR_SPLIT` to false and the estimate and the
+   part refused a tensor split for it by name. Since Q10 a residual of several streams is the
+   pipeline's too (the merge sums the partial results alone, the sum is written into the
+   streams, and the architecture's own read reads the next half's input from them on every
+   device): `qwen4exp::Architecture` overrides both and keeps `TENSOR_SPLIT` true; only an
+   architecture that reads or writes a half another way still sets it to false. The ledger's names start with the
    architecture's name (`A::NAME`, `A::MTP_LABEL`); for `qwen35` they are what they were. Tests: the host suite and the dense GPU suites on CUDA and Vulkan; the 27B decode
    A B A B, 23.635 against 23.637 ms a step: no difference
    ([experiments/pipelines.md](../experiments/pipelines.md)).
@@ -300,7 +304,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `DeviceModel` halves enqueue the commits, the MTP block's following, the tables and the
    copies in another order in each pipeline, so they wait for step 10, where the mixture's
    order can be the dense one's without moving launches between two moves); DFlash's hooks
-   (with step 11: the mixture's `Part` is CUDA's until then). Each its own pull request
+   (with step 11: the mixture's `Part` is CUDA's until then); one exchange between devices
+   (done: one route rule, `ares_cuda::Route::between`, for the dense mesh and the mixture's
+   exchange of two devices on every layer; without peer access the mixture's kernels write
+   into a mailbox in page-locked host memory and the receiving part relays it in front of the
+   kernel that waits, so `--split tensor` runs without peer access, same bits as with it; the
+   default without peer access stays the split by layers). Each its own pull request
    (#50).
 10. **The mixture pipeline's module** (`mixture/`, done: `qwen4exp/device` moved there whole,
    with `qwen4exp::device` re-exporting it, nothing changed but paths), as steps 2 and 3 did for
@@ -437,8 +446,8 @@ parentheses where an agent runs now):
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
   (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
-  indexer's dense limit; a tensor split, an MTP block and DFlash are refused by name (a row
-  past the limit was until chunk C); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  indexer's dense limit; an MTP block and DFlash are refused by name (a row past the limit
+  was until chunk C, a tensor split until Q10); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
   layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
@@ -473,8 +482,8 @@ parentheses where an agent runs now):
   of several streams (`LayerTensors::streams`, `Tensors::head_mixer`) and of the indexer
   (`AttentionTensors::indexer`); a layer with experts or the n-gram block is refused by name):
   the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
-  as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
-  through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
+  as the dense pipeline's `DenseArchitecture` (one card, the layer split and since Q10 the
+  tensor split; `ple.*` refused by name), and the MTP adapter for the
   shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
   replays, checkpoints, the layer split); MTP drafts change no token.
 - **Q8** (`ares-server`; *the self-check's roles: done*, a dense `qwen4exp` file is no mixture's
@@ -487,10 +496,10 @@ parentheses where an agent runs now):
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
   its indexer in the log (its whole context since chunk C, Q7); `ares setup`'s rule
   plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
-  no single device holds a model whose architecture does not run under a tensor split
-  (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
-  outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
-  by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
+  no single device holds a model whose architecture does not take a tensor split by default
+  (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`, false for a dense Qwen4 since Q10), the load
+  and the outlook split it by layers; `--split tensor` puts it under a tensor split (Q10). K and
+  V stay in VRAM until Q9. Tests: the dispatch,
   the whole context, the split by layers and the refusals on the host; T1 served
   by the `ares` binary on CUDA, a prompt past the dense limit too
   (`server/tests/real_qwen4_dense.rs`).
@@ -499,9 +508,26 @@ parentheses where an agent runs now):
   prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense
   pipeline's input; the context from RAM. Test: far pages forced give the bits of all near;
   the measurements of a 27B-shaped file at 1 k, 32 k and 128 k on the three links.
-- **Q10** (later): the tensor split for Qwen4 dense (the mixers whole or cut by rank, the
-  indexer on both cards or once), chosen by measurement; the n-gram block in the dense pipeline
-  only when a dense file has one.
+- **Q10** (*the first choice done*): the tensor split for Qwen4 dense. Built: **the mixers
+  whole and the indexer on both cards**. A merge of the split sums the devices' partial results
+  of a half alone (into `merged`, from zero), every device writes the sum into its streams in
+  place with the inject of that half's read (`Part::streams_from_merged`), and the next half
+  reads its input from them through its stream mixer, which every device holds whole; a device
+  that holds none of a half's heads or units still reads it, for the inject (`no_share`), so
+  the streams of every device take the same writes. Every device that holds heads of an
+  attention layer holds its whole indexer and selects the same cells for its heads. The head of
+  a KV group's output columns must be whole blocks of 256 (`per_kv * head_dim`, was
+  `head_dim`). VRAM of each choice, per device, on the 35B's shape (T2): the mixers whole 0.67
+  GiB on every device (cut by rank: about half of it each, and an exchange of the partial
+  low-rank sums in every read), the indexer on both 7 MiB of weights and its pooled keys (16
+  KiB a page and attention layer) on every device (once: none of it on the other, and an
+  exchange of the selected lists in every attention layer). Not built: the mixers cut by rank
+  and the indexer once, and the measurement that chooses among the four; and the measurement
+  of the tensor split against the split by layers, so a load takes the tensor split only when
+  asked (`TENSOR_SPLIT_BY_DEFAULT = false`; testing-owed). Tests: T1 at kernel sizes (past the
+  dense limit, whole and in groups) and T2 through `dense::Session` on every placement against
+  the reference on the two local cards, with and without peer access. The n-gram block in the
+  dense pipeline only when a dense file has one.
 
 The shortest path to a 27B that answers on CUDA (one card or the layer split, its whole
 context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `memplan` and `mtpmix`.
@@ -513,4 +539,11 @@ context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `mempl
 - Where `Shape` and the tensors by role live once they are one table for both pipelines
   ("Qwen4 dense": yes, with the feed-forward dense or experts): they stay in `dense/` until the
   mixture's step 10 moves them to `pipeline/`.
-- How the tensor split cuts Qwen4's stream mixers and its indexer (Q10 measures).
+- How the tensor split cuts Qwen4's stream mixers and its indexer: Q10 built the mixers whole
+  and the indexer on every device; cut by rank and once are not built, and nothing measured
+  chooses among them yet.
+- How the mixture's tensor split takes N devices (the owner, 2026-12-08: every split on as many
+  cards as a machine has). Today it is one mixer and one worker; the plan (roles of one mixer and
+  N-1 workers, the exchange's kernels over arrays of arrivals and departures, a route per pair)
+  is in chunk D's hand-back. The dense pipeline's splits and the mixture's split by layers take
+  N devices already.

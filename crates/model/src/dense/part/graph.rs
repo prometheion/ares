@@ -80,6 +80,21 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Readers { weight: self.w.at(norm), mats, count }
     }
 
+    /// A half this device holds nothing of (a tensor split's share of none of its heads or
+    /// units): its partial result is zero. A residual of several streams still reads the half's
+    /// input, whose inject the write of the summed result takes on every device.
+    fn no_share(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        block: &BlockW,
+        half: Half,
+    ) -> Result<(), ModelError> {
+        if self.streams.is_some() {
+            self.stream_read_alone(env, block, half)?;
+        }
+        self.zero_partial(env)
+    }
+
     /// This device's partial result of `half` of block `i` for the rows of
     /// the group, into the partial rows: the architecture reads the half's input and
     /// computes it, or nothing of the half is here and the result is zero.
@@ -100,11 +115,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     let state = self.attention_at[i].ok_or_else(|| invalid("attention pool"))?;
                     HalfKind::Attention { block, weights, state }
                 }
-                MixerW::Empty => return self.zero_partial(env),
+                MixerW::Empty => return self.no_share(env, block, half),
             },
             Half::Ffn => match &block.ffn {
                 Some(weights) => HalfKind::Ffn { block, weights },
-                None => return self.zero_partial(env),
+                None => return self.no_share(env, block, half),
             },
         };
         let half = LayerHalf { kind };

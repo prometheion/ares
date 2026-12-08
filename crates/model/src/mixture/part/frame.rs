@@ -422,6 +422,9 @@ pub(crate) struct Frame {
     /// buffer (flags, then a partial output); 0 for a whole part.
     pub(super) x_flags: u32,
     pub(super) x_bytes: u64,
+    /// Bytes of the mixed input of a half block as a mixer pushes it in a wide step (`m_raw`
+    /// of the widest step); 0 when steps have at most [`MAX_BATCH`] rows.
+    pub(super) m_raw_bytes: u64,
     /// Bytes of the table that says which experts the peer owns.
     pub(super) owner_bytes: u64,
     /// Bytes of page-locked memory per layer for the address tables of the rounds of a
@@ -805,6 +808,7 @@ impl Frame {
             ng,
             plan_config,
             x_flags,
+            m_raw_bytes: if opts.max_rows > MAX_BATCH { rows * n * 4 } else { 0 },
             x_bytes: if shape.role == Role::Whole {
                 0
             } else {
