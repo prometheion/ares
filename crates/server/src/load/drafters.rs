@@ -152,7 +152,10 @@ fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<St
     let new = &named.mtp;
     let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
     Some(format!(
-        "drafter mtp: {} is an older MTP block of {} than the one {} has published since (revision          {revision}), which gets more drafts right; it drafts as it is. To draft with the new block,          update the model file with {}'s MTP/graft_mtp.py, fetch the model file again at that          revision or later, or name the new block's file ({}) with --drafters",
+        "drafter mtp: {} is an older MTP block of {} than the one {} has published since \
+         (revision {revision}), which gets more drafts right; it drafts as it is. To draft with the \
+         new block, update the model file with {}'s MTP/graft_mtp.py, fetch the model file again \
+         at that revision or later, or name the new block's file ({}) with --drafters",
         wanted.title(),
         named.title,
         new.source.repository,

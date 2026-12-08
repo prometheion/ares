@@ -968,6 +968,7 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
+    assert!(!said.contains("  "), "one line of single spaces: {said}");
     // Named as a file, it is said too; the table's own block is newer.
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
