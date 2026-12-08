@@ -218,12 +218,13 @@ tokens in steps of eight rows and 150 tokens one a step, the logits of every ste
   of eight rows too (there in every run, at the same token). Whether that is a near tie of
   the routers that the bound of one layer does not cover or an error of a kernel is open
   (#158).
-- *Other bits between loads* with both cards on every layer: a device owns the share of the
-  experts its slots are of both (`Placement::owner`), and the slots follow the free VRAM at
-  load, so two loads divide the experts a little differently (the share moved in its seventh
-  digit between processes here); an expert that changes owner is summed into the other
-  device's partial, and the merge adds the partials in another grouping. Split by layers
-  there is no such division.
+- *The same bits between loads* with both cards on every layer since 2026-12-08 (#167): a
+  device owns the share of the experts its slots are of both (`Placement::owner`), and the
+  slots follow the free VRAM at load, which moved the share in its seventh digit between
+  processes; an expert that changed owner was summed into the other device's partial, and the
+  merge added the partials in another grouping. The share is now taken in 64ths
+  (`SHARE_STEPS`, about 190 MiB of a 12 GiB card), which the free VRAM of two loads does not
+  move unless it lies at the edge of a step. Split by layers there is no such division.
 
 **A step that has to wait for experts.** The experts a layer needs are known
 when its router has run, so a step cannot be enqueued whole and left alone:
