@@ -47,7 +47,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 
 The code is cleaned up into a mixture pipeline and a dense pipeline, each for every model of its kind, on CUDA and Vulkan. A model adds only its layer graph and its tensors. Qwen4's parts are building blocks that both pipelines use: QSA with its indexer, the n-gram table, the gated residual and MTP. K and V in RAM belong to QSA, whatever the pipeline. So a dense Qwen4 such as the coming Qwen4-27B runs on the dense pipeline, and with K and V in RAM more of a card is left for its weights. The design is in `docs/dev/architecture/pipelines.md`, and the dense side has begun.
 
-Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
+Vulkan comes with it: the rebuild puts the mixture pipeline on the GPU interface, where the mixture's Vulkan kernels already are. Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
 
 - **For Qwen4-27B:** #254 an indexer of 16 heads of 256, if the released model keeps transformers' default.
 
@@ -84,19 +84,13 @@ A slow drive should not be the user's problem: Strata's speed with much less RAM
 - **Experts with gate and up in two types:** #27.
 - **GPU classes:** #249 the per-matrix scale of NVFP4 files, #26 (Turing, help wanted).
 
-## 6. Vulkan to parity
+## 6. Vulkan: speed and what is left
 
-**Targets:** AMD, Intel and older NVIDIA.
-
-Parity comes through the two pipelines. Once both work only through the GPU interface, the host side comes to Vulkan as it is: tiers, K and V in RAM, drafting, the prompt cache and scheduling. What Vulkan needs on top is the kernels (#42):
-1. **The mixture models' shaders**, begun beside steps 1 and 2: experts, router, the QSA indexer and attention, the stream mixers, the n-gram rows, MTP.
-2. **Wiring them in** with the mixture pipeline's move onto the GPU interface.
-3. **Then:** integrated GPUs with unified memory (#207: a sampler without FP64, one memory pool; #216 prompt kernels without cooperative matrices, which also opens AMD before RDNA3 and older NVIDIA), several cards, the image tower, DFlash, `--vram`, and tuning on AMD and Intel.
-
-Other open issues:
-- **Wiring the mixture kernels in:** #214 how a step hands missing experts to the decode kernels.
-- **Integrated GPUs and drivers:** #255 a step that outlasts the driver's timeout, #256 Intel's subgroup width, #257 buffers above maxBufferSize.
-- **Speed and smaller items:** #42 (with AMD, NVIDIA-through-Vulkan and quantizer speed folded in), #143, #155.
+The mixture models come to Vulkan with step 2: their shaders exist, the kernels are behind the GPU interface, and the rebuild wires them in (#214 how a step hands missing experts to the decode kernels), so that every model runs on Vulkan as on CUDA. What is left after that is speed and the rarer paths (#42):
+- **Prompts of mixtures:** many-row expert kernels on Vulkan (today a prompt runs the decode kernels in pieces of 8 rows), and an int8 tile path for devices without cooperative matrices (#216's rest).
+- **Integrated GPUs:** #256 Intel's subgroup width (the decode kernels spill), #255 prompt steps bounded by their measured price on a driver with a timeout, #207 one memory pool and a sampler without FP64.
+- **The fused read of the stream mixers** on Vulkan, which is correct but still slower than the separate chain (#42).
+- **The rest:** several cards, the image tower, DFlash and `--vram` on Vulkan; tuning on AMD and Intel; #143, #155.
 
 ## 7. Server and features
 
