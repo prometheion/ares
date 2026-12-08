@@ -974,14 +974,15 @@ fn weigh_block(
          with it again (three loads)"
     );
     let begun = Instant::now();
-    let Some(first) = acceptance::speed(&loaded, stop)? else { return Ok(loaded) };
+    let (loaded, first) = speed_of(loaded, stop)?;
+    let Some(first) = first else { return Ok(loaded) };
     loaded.unload();
     let plain_options = plain(options);
-    let plain = one(&plain_options)?;
-    let Some(without) = acceptance::speed(&plain, stop)? else { return Ok(plain) };
+    let (plain, without) = speed_of(one(&plain_options)?, stop)?;
+    let Some(without) = without else { return Ok(plain) };
     plain.unload();
-    let again = one(&with(options, settled.to_vec()))?;
-    let Some(second) = acceptance::speed(&again, stop)? else { return Ok(again) };
+    let (again, second) = speed_of(one(&with(options, settled.to_vec()))?, stop)?;
+    let Some(second) = second else { return Ok(again) };
     let (pays, said) = weigh_verdict(&first, &without, &second);
     let said = format!("{said}; measured in {:.0} s", begun.elapsed().as_secs_f64());
     if pays {
@@ -1003,6 +1004,22 @@ fn weigh_block(
     }
     again.unload();
     one(&plain_options)
+}
+
+/// The speed of `loaded` ([`acceptance::speed`]). Where that fails the model is unloaded before the
+/// error is returned: the load that follows (the model without its drafters) finds its memory
+/// given back, the expert slots freed on other threads included, which a drop does not wait for.
+fn speed_of(
+    loaded: Loaded,
+    stop: &AtomicBool,
+) -> Result<(Loaded, Option<acceptance::Speed>), LoadError> {
+    match acceptance::speed(&loaded, stop) {
+        Ok(speed) => Ok((loaded, speed)),
+        Err(error) => {
+            loaded.unload();
+            Err(error)
+        }
+    }
 }
 
 /// The verdict of [`weigh_block`] on the block measured as `first`, then `second`, around the
