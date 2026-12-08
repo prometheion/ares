@@ -802,8 +802,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
         });
-        // The marks of a step of a prompt: a block's of each group, where the part holds the
-        // output head.
+        // The marks of a step of a prompt, where the part holds the output head: a block's of
+        // each group under a layer split, a block's under a tensor split (whose groups go
+        // through each block together) or on one device.
         let groups = match (placement.split, opts.pipeline_rows) {
             (Split::Single, _) | (_, 0) => 1,
             (_, per) => opts.max_rows.div_ceil(per) as usize,
