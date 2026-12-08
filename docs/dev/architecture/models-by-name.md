@@ -126,7 +126,7 @@ so that a later Ares that would recommend another fetches nothing new.
 
 ## The recommendation
 
-`recommend.rs` asks the planner about every quant: for the dense model `Planning` of `load/qwen35.rs`, which
+`recommend.rs` asks the planner about every quant: for a dense model (by its architecture, or a `qwen4exp` header without experts) `Planning` of `load/dense.rs`, which
 works on `DeviceFacts` and so decides a load and an outlook with the same code; for the mixture the
 placement of `ares-model` (`place_for`, `page_parts_for`, `step_rows_for`), the rule of the indexer's keys (`plan::key_pages`)
 and the context that follows the RAM (`plan::KvRam`, with the RAM the recommendation counts as the limit), whose K and V

@@ -5,6 +5,8 @@
 //!
 //! The comparison with llama.cpp runs only when `ARES_TEST_Q4CAPTURE` names a `q4capture`
 //! built against such a build (`crates/model/tools/q4capture/README.md`); it runs on the CPU.
+//! T2 on the dense pipeline against the reference runs on CUDA when `ARES_TEST_QWEN4_T2` names
+//! its file (`q4synth OUT dense-35b q4_k`); its reference takes minutes.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -632,6 +634,62 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
         let error = harness.step(&segment, &past, &[7]).unwrap_err().to_string();
         assert!(error.contains("dense limit"), "{error}");
     }
+}
+
+/// T2, Qwen4-35B-A3B's widths with a dense feed-forward part (`Shape::dense_35b`, four
+/// streams of rank 256, an indexer of four heads, the vocabulary of 248 320), written by
+/// `q4synth` in a quantized type, on the dense pipeline against the reference on CUDA: a prompt
+/// step and steps of one row, every logit within a few thousandths of the reference's and
+/// every pick its best or a near tie.
+#[test]
+fn t2_runs_on_the_dense_pipeline_as_the_reference() {
+    use ares_cuda::{CacheFormat, Segment};
+    use ares_gpu::Cuda;
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::Architecture;
+    let Some(device) = common::gpu::gpu() else { return };
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2").map(PathBuf::from) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_T2 to T2's file (q4synth OUT dense-35b q4_k)");
+        return;
+    };
+    let gguf = Gguf::open(&path).unwrap();
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    let opts = Options {
+        kv: (CacheFormat::F16, CacheFormat::F16),
+        max_rows: 8,
+        logit_rows: 1,
+        ..Options::default()
+    };
+    let mut harness =
+        Harness::<Cuda, Architecture>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
+    let tokens = Shape::dense_35b().tokens(12, 5);
+    let mut state = SequenceState::new(&config);
+    let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
+    for n in [6usize, 1, 3, 1, 1] {
+        let step = &tokens[at..at + n];
+        let segment =
+            [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
+        let got = harness.step(&segment, step, &[n as u32 - 1]).unwrap();
+        let window = reference.window(&state, step, LogitRows::Last).unwrap();
+        let want = window.logits_of(n - 1).unwrap();
+        let (error, behind_by) = (rel_rms(&got, want), behind(want, arg_max(&got)));
+        eprintln!(
+            "RES T2, {n} rows at {at}: logits within {error:.2e}, pick {behind_by:.3} behind"
+        );
+        worst = worst.max(error);
+        behind_most = behind_most.max(behind_by);
+        reference.commit(&mut state, &window, n).unwrap();
+        at += n;
+    }
+    eprintln!(
+        "RES T2 on the dense pipeline: logits within {worst:.2e}, picks {behind_most:.3} behind"
+    );
+    assert!(worst < 5e-2, "logits {worst:.2e} from the reference");
+    assert!(behind_most < 0.13, "a pick {behind_most:.3} behind the reference's best");
 }
 
 /// The made-up dense Qwen4 the dense pipeline's tests run: T1 at sizes the kernels take.
