@@ -15,7 +15,7 @@ The code is cleaned up into a mixture pipeline and a dense pipeline, each for ev
 Vulkan comes with it: the rebuild puts the mixture pipeline on the GPU interface, where the mixture's Vulkan kernels already are. Both pipelines share one exchange between cards: direct writes where the cards have peer access, page-locked host memory where they do not. So a mixture can share every layer over two cards without peer access too, where the measurement at load says it pays.
 
 - **For Qwen4-27B:** #254 an indexer of 16 heads of 256, if the released model keeps transformers' default.
-- **Every split for every model:** tensor and layer split for mixtures and dense models, with and without peer access, and a mixture's tensor split over more than two cards.
+- **Every split for every model:** tensor and layer split for mixtures and dense models, with and without peer access, over any number of cards.
 
 ## 2. Speed and correctness of the mixtures (after step 1)
 
