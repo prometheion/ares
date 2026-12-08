@@ -592,9 +592,12 @@ on a discrete card the step is split at a layer whose record may miss (the host 
 record, enqueues the uploads and then the experts: 21 to 36 us a layer more on the RTX 4070, 3060
 and 5060 Ti); on unified memory the whole step is enqueued ahead and the layer's experts wait behind
 a `HostGate`, a timeline semaphore the host signals once it has written the misses where the device
-reads them (213 to 226 us a layer on the Arc iGPU against 246 to 334 split; on one queue an upload
-cannot run behind a closed gate, so a discrete card cannot take it). Nothing that waits for the
-queue may run while a gate holds it.
+reads them (207 to 211 us a layer on the Arc iGPU with the host's write into imported host memory,
+against 306 to 327 split; on one queue an upload cannot run behind a closed gate, so a discrete
+card cannot take it). Nothing that waits for the queue may run while a gate holds it. The rule is
+measured on Intel's integrated and NVIDIA's discrete GPUs only; the server logs each Vulkan
+device's handoff at load and names a class it was not measured on (`Handoff::measured_on`: AMD's
+cards and APUs, other integrated GPUs).
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer

@@ -262,14 +262,45 @@ pub enum Handoff {
 impl Handoff {
     /// The handoff of a device: [`Handoff::Gate`] on unified memory, where the host writes a
     /// missing expert where the device reads it and the gate cost a layer less than the split
-    /// (the Arc iGPU of Arrow Lake: 213 to 226 us more than the same work with no host in it,
-    /// against 246 to 334 for the split), else [`Handoff::Split`]: on a discrete card an upload
-    /// is a copy of the one queue, which cannot run behind a closed gate, and the gate saves
-    /// only 1 to 11 us a layer there (RTX 4070 17 against 21, RTX 3060 25 against 36, RTX 5060
-    /// Ti 26 against 27 to 30; `examples/vk_handoff_bench.rs`,
-    /// `docs/dev/experiments/vulkan-mixture-kernels.md`).
+    /// (the Arc iGPU of Arrow Lake, the host writing 1 KiB a layer into imported host memory as
+    /// the split uploads it: 207 to 211 us more than the same work with no host in it, against
+    /// 306 to 327 for the split), else [`Handoff::Split`]: on a discrete card an upload is a
+    /// copy of the one queue, which cannot run behind a closed gate, and the gate saves 0 to 6
+    /// us a layer there (RTX 4070 17 to 18 against 20, RTX 3060 27 to 30 against 33, RTX 5060
+    /// Ti 24 to 27 against 23 to 27; `examples/vk_handoff_bench.rs`,
+    /// `docs/dev/experiments/vulkan-mixture-kernels.md`). Measured on these classes only
+    /// ([`Handoff::measured_on`]).
     pub fn of(unified_memory: bool) -> Self {
         if unified_memory { Self::Gate } else { Self::Split }
+    }
+
+    /// Whether the rule of [`Handoff::of`] was measured on devices of this class (PCI vendor
+    /// `vendor_id`, unified memory or not): Intel's integrated GPUs (the Arc iGPU of Arrow
+    /// Lake) and NVIDIA's discrete cards (RTX 4070, 3060, 5060 Ti). Every other class takes the
+    /// rule of its memory unmeasured: AMD's discrete cards and APUs, NVIDIA's and other
+    /// vendors' integrated GPUs, Intel's discrete cards. Where the host's write into memory the
+    /// device reads is slower than a copy of the queue (an APU whose pool lies in a carve-out,
+    /// uncached host writes), the gate can lose there; `examples/vk_handoff_bench.rs` decides.
+    pub fn measured_on(vendor_id: u32, unified_memory: bool) -> bool {
+        matches!((vendor_id, unified_memory), (0x8086, true) | (0x10de, false))
+    }
+
+    /// The handoff of a device and why, for the log at load.
+    pub fn note(vendor_id: u32, unified_memory: bool) -> String {
+        let handoff = Self::of(unified_memory);
+        let (how, memory) = match handoff {
+            Self::Gate => ("a host gate", "unified memory"),
+            Self::Split => ("a split at the layer", "memory of its own"),
+        };
+        let measured = if Self::measured_on(vendor_id, unified_memory) {
+            "measured on devices of its class".to_owned()
+        } else {
+            format!(
+                "not measured on devices of its class (vendor {vendor_id:#06x}, {memory}): \
+                 vk_handoff_bench decides (#214)"
+            )
+        };
+        format!("the experts' misses are handed over by {how}, by its {memory}; {measured}")
     }
 }
 
@@ -283,5 +314,23 @@ mod tests {
     fn the_handoff_follows_the_memory_of_the_device() {
         assert_eq!(Handoff::of(true), Handoff::Gate);
         assert_eq!(Handoff::of(false), Handoff::Split);
+    }
+
+    /// Review 1 of #214: the classes the rule was not measured on are named, and the log at
+    /// load says so for them.
+    #[test]
+    fn the_log_names_a_class_the_rule_was_not_measured_on() {
+        let (intel, nvidia, amd) = (0x8086, 0x10de, 0x1002);
+        assert!(Handoff::measured_on(intel, true) && Handoff::measured_on(nvidia, false));
+        for (vendor, unified) in [(amd, true), (amd, false), (intel, false), (nvidia, true)] {
+            assert!(!Handoff::measured_on(vendor, unified), "{vendor:#x} {unified}");
+        }
+        assert_eq!(
+            Handoff::note(amd, true),
+            "the experts' misses are handed over by a host gate, by its unified memory; not \
+             measured on devices of its class (vendor 0x1002, unified memory): \
+             vk_handoff_bench decides (#214)"
+        );
+        assert!(Handoff::note(nvidia, false).ends_with("; measured on devices of its class"));
     }
 }

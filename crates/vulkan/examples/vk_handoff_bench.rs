@@ -12,9 +12,11 @@
 //!   and enqueues the experts. Works on every device; the device idles while the host reacts.
 //! - `gate`: the whole step enqueued ahead, the experts of each layer behind a gate the host
 //!   opens ([`ares_vulkan::HostGate`], a timeline semaphore it signals) once it has read the
-//!   layer's record. No submission in the host's reaction, but whatever the device must do
-//!   before the gate (an upload) has to be written by the host itself: it cannot be a later
-//!   batch of the one queue.
+//!   layer's record and written the table itself into host memory the device reads
+//!   ([`ares_vulkan::HostPages`] imported with [`DeviceBuffer::import_host`]), which the
+//!   experts read behind the gate (a copy of the table into device memory): the same write and
+//!   read as the split's upload, done the way the gate must do it, since an upload cannot be a
+//!   later batch of the one queue. No submission in the host's reaction.
 //!
 //! (A kernel that polls host memory for the host's write, CUDA's way, never sees it on this
 //! machine's NVIDIA driver, `src/mesh.rs`, and holds the queue: not measured here.)
@@ -26,7 +28,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ares_vulkan::{Device, DeviceBuffer, Event, HostGate, Result, StagingBuffer, Stream, devices};
+use std::sync::Arc;
+
+use ares_vulkan::{
+    Device, DeviceBuffer, Event, HostGate, HostPages, Result, StagingBuffer, Stream, devices,
+};
 
 const LAYERS: usize = 40;
 const ROUTER_BYTES: usize = 1 << 20;
@@ -44,10 +50,14 @@ struct Rig {
     /// A record copied to the host per layer, and the table the host writes.
     host: Vec<StagingBuffer>,
     upload: StagingBuffer,
+    /// The tables the host writes for the gate, one a layer, in host memory the device reads.
+    written: Arc<HostPages>,
+    written_buffer: DeviceBuffer,
 }
 
 impl Rig {
     fn new(device: &Device) -> Result<Self> {
+        let written = Arc::new(HostPages::new(&[device], LAYERS * TABLE_BYTES)?);
         Ok(Self {
             router: DeviceBuffer::new(device, ROUTER_BYTES as u64)?,
             record: DeviceBuffer::new(device, RECORD_BYTES as u64)?,
@@ -58,7 +68,28 @@ impl Rig {
                 .map(|_| StagingBuffer::new(device, RECORD_BYTES))
                 .collect::<Result<_>>()?,
             upload: StagingBuffer::new(device, TABLE_BYTES)?,
+            written: written.clone(),
+            written_buffer: DeviceBuffer::import_host(device, &written)?,
         })
+    }
+
+    /// What the host writes for the gate: the layer's table, into the pages the device reads.
+    fn write_table(&self, i: usize) {
+        let table = [i as u8; TABLE_BYTES];
+        // SAFETY: the pages hold a table a layer; the device reads layer `i`'s only behind its
+        // gate, which opens after this write.
+        unsafe {
+            let at = self.written.as_ptr().add(i * TABLE_BYTES);
+            std::ptr::copy_nonoverlapping(table.as_ptr(), at, TABLE_BYTES)
+        };
+    }
+
+    /// The device's read of the table the host wrote, behind the gate.
+    fn read_table(&self, stream: &Stream, i: usize) -> Result<()> {
+        let from = self.written_buffer.ptr().offset((i * TABLE_BYTES) as u64);
+        // SAFETY: the table and the imported pages are the rig's, alive until the stream is
+        // synchronised.
+        unsafe { stream.copy(self.table.ptr(), from, TABLE_BYTES) }
     }
 
     /// The router of layer `i`: its work and its record on the way to the host.
@@ -123,6 +154,7 @@ fn gate(rig: &Rig, device: &Device, stream: &Stream, base: u64) -> Result<Durati
                 }
                 event.synchronize()?;
                 std::hint::black_box(rig.read(i));
+                rig.write_table(i);
                 gate.open(base + i as u64 + 1)?;
             }
             Ok(())
@@ -132,6 +164,7 @@ fn gate(rig: &Rig, device: &Device, stream: &Stream, base: u64) -> Result<Durati
             event.record(stream)?;
             recorded.store(i + 1, Ordering::Release);
             gate.wait(stream, base + i as u64 + 1)?;
+            rig.read_table(stream, i)?;
             rig.experts(stream)?;
         }
         stream.synchronize()?;

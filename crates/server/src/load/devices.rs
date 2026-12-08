@@ -645,6 +645,7 @@ pub(crate) fn describe(held: &Held) {
         );
         if let Opened::Vulkan(device, _) = &held.device {
             super::placement::describe_memory(device);
+            tracing::info!("device {}: {}", info.ordinal, device.handoff_note());
         }
         return;
     }

@@ -533,6 +533,12 @@ impl Device {
         crate::Handoff::of(self.unified_memory())
     }
 
+    /// [`Device::handoff`] and why, and whether it was measured on devices of this class
+    /// ([`crate::Handoff::note`]), for the log at load.
+    pub fn handoff_note(&self) -> String {
+        crate::Handoff::note(self.info().vendor_id, self.unified_memory())
+    }
+
     /// Free and total video memory as the driver sees it now. With
     /// `VK_EXT_memory_budget` (every current desktop driver) `free` is the
     /// heap's budget minus its usage, and other processes count against it;

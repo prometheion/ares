@@ -134,3 +134,25 @@ Either costs only for layers whose record may miss. A kernel that polls host mem
 host's write (CUDA's way, and the third option of #214) is not measured: on this machine's NVIDIA
 driver it never sees the write (`src/mesh.rs`), and it holds the queue. Not measured on AMD (no
 card here).
+
+**Again with the gate doing the same write (review 1, 2026-12-08).** The gate above wrote nothing
+where the device reads, where the split uploads its 1 KiB a layer, so its margin was partly the
+omitted write. Now the host writes the layer's 1 KiB itself into host memory the device reads
+(`HostPages` imported with `DeviceBuffer::import_host`, a table a layer) before it opens the gate,
+and the experts copy it into device memory behind the gate: the split's write and read, done the
+way the gate must. Two runs each; local load 1.47 at the start (quiet.sh exclusive), the LLM host
+11.2 (its exclusive lock holds the GPUs and the quiet lock but other users' load stayed):
+
+| device | inline | split | gate (with the write) |
+| --- | ---: | ---: | ---: |
+| RTX 4070 | 29.4 / 29.4 | 49.1 / 49.7 (+19.7 / +20.3) | 46.8 / 47.4 (+17.4 / +18.0) |
+| RTX 3060 | 72.8 / 72.6 | 105.4 / 105.5 (+32.7 / +32.8) | 99.4 / 102.9 (+26.7 / +30.3) |
+| RTX 5060 Ti | 35.2 / 35.3 | 58.5 / 62.1 (+23.3 / +26.8) | 59.3 / 62.3 (+24.1 / +27.0) |
+| Arc iGPU | 450.6 / 450.2 | 777.8 / 756.4 (+327.2 / +306.2) | 657.4 / 661.0 (+206.8 / +210.8) |
+
+The iGPU's gate keeps its margin with the write (about 100 us a layer), so the choice stands for
+it; the NVIDIA cards stay on the split (the gate cannot carry an upload there, and saves 0 to 6
+us). The rule is by the device's memory, measured on Intel's integrated and NVIDIA's discrete GPUs
+only; the server logs the handoff of each Vulkan device at load and says when its class was not
+measured (`Handoff::measured_on`, `Device::handoff_note`): AMD's discrete cards and APUs, every
+other integrated GPU.
