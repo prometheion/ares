@@ -80,8 +80,10 @@ model list, the loads and events of router mode) and what every handler
 uses; `metrics.rs` is `/metrics`, with `metrics/latency.rs`. The options are
 `options.rs` (the table), `defaults.rs`, `ini.rs`, `preset.rs` and the
 binary's `cli.rs`; `models.rs` keeps the models of router mode, and `load/`
-with `plan.rs` loads one onto the devices: `load/qwen35.rs` the dense model and
-`load/qwen4exp.rs` Flash-Next, each in its phases (what was asked and can be
+with `plan.rs` loads one onto the devices: `load/dense.rs` a dense model (every dense
+architecture: Qwen3.5 and Qwen3.8, and a `qwen4exp` file without experts, which the dispatch
+sends there by the file, `load::dense_qwen4`) and `load/qwen4exp.rs` the mixtures (Flash-Next,
+Qwen4-35B-A3B), each in its phases (what was asked and can be
 refused before a device is touched, the devices and the split, the shares or
 the role of the second device, the context, the rows of a step, the plan in
 the log, the model built, the engine started, what it took), sharing

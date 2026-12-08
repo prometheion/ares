@@ -88,12 +88,12 @@ const TRIAL_CONTEXT: u32 = 8192;
 const NEAR_DRIVE_READ: u64 = 32 << 20;
 
 /// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
-/// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is refused by
-/// name until the dense pipeline runs it (`docs/dev/architecture/pipelines.md`, "Qwen4 dense").
+/// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is the dense
+/// pipeline's (`super::dense_qwen4`), which the dispatch sends there; here it is refused by name.
 fn mixture_config(gguf: &Gguf) -> Result<Config, LoadError> {
     let config = Config::from_gguf(gguf).map_err(model_error)?;
     if config.is_dense() {
-        let why = "a dense qwen4exp model; the dense pipeline does not run it yet";
+        let why = "a dense qwen4exp model is the dense pipeline's, not the mixture's";
         return Err(LoadError::Model(why.into()));
     }
     Ok(config)

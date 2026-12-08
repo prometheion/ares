@@ -45,47 +45,7 @@ use crate::dense::tensors::{MixerTensors, StreamMixerTensors, Tensors};
 use crate::files::Matrix;
 use crate::pipeline::weights::{self, Arena, Item};
 
-pub(crate) use crate::pipeline::weights::Mat;
-
-/// A device's slice of a recurrent block.
-#[derive(Clone, Debug)]
-pub(crate) struct RecurrentW {
-    /// The geometry of the slice: its key heads and their value heads.
-    pub shape: RecurrentShape,
-    pub qkv: Mat,
-    pub z: Mat,
-    pub beta: Mat,
-    pub alpha: Mat,
-    pub out: Mat,
-    /// Offsets of f32 vectors: the taps of the convolution, the decay bias and
-    /// factor per value head, the weight of the gated norm.
-    pub taps: u64,
-    pub dt_bias: u64,
-    pub ssm_a: u64,
-    pub ssm_norm: u64,
-}
-
-/// A device's slice of an attention block.
-#[derive(Clone, Debug)]
-pub(crate) struct AttentionW {
-    /// Query heads and KV heads of the slice.
-    pub n_head: u32,
-    pub n_kv: u32,
-    pub q: Mat,
-    pub k: Mat,
-    pub v: Mat,
-    pub out: Mat,
-    pub q_norm: u64,
-    pub k_norm: u64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum MixerW {
-    Recurrent(RecurrentW),
-    Attention(AttentionW),
-    /// The device holds no head of this block: its partial result is zero.
-    Empty,
-}
+pub(crate) use crate::pipeline::weights::{AttentionW, Mat, MixerW, RecurrentW, StreamMixerW};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FfnW {
@@ -104,17 +64,6 @@ pub(crate) struct BlockW {
     pub mixer: MixerW,
     /// `None` when the device holds no row of the feed-forward part.
     pub ffn: Option<FfnW>,
-}
-
-/// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
-/// per value and stream) and its matrices in the file's layout, which the fused read reads as
-/// they are.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StreamMixerW {
-    pub norm: u64,
-    pub down: Mat,
-    pub up: Mat,
-    pub inject: Option<Mat>,
 }
 
 /// The stream mixers of a model of several residual streams on a device: two per block of
@@ -774,6 +723,7 @@ fn mtp<'g, B: Gpu>(
         out: layout.columns(&a.out, all(&a.out), out[0]),
         q_norm: layout.floats(&a.q_norm),
         k_norm: layout.floats(&a.k_norm),
+        indexer: None,
     };
     let (gate, up) = (&n.ffn.gate, &n.ffn.up);
     let inner = layout.choose(
@@ -909,6 +859,7 @@ fn block<'g, B: Gpu>(
                 out: layout.columns(&a.out, out_columns, out[0]),
                 q_norm: layout.floats(&a.q_norm),
                 k_norm: layout.floats(&a.k_norm),
+                indexer: None,
             })
         }
     };
@@ -992,7 +943,10 @@ mod tests {
             hash.update(format!("\n{} {} {:?} ", item.at, item.source.len(), item.rearrange));
             hash_source(&mut hash, &item.source, base);
         }
-        hash.update(format!("{} {:?}", laid.len, laid.tables));
+        // The tables as they printed before an attention's weights named their indexer (step
+        // 10): the dense pipeline reads none yet.
+        let tables = format!("{:?}", laid.tables).replace(", indexer: None", "");
+        hash.update(format!("{} {tables}", laid.len));
         format!("{:x}", hash.finalize())
     }
 

@@ -35,7 +35,7 @@ mod vulkan;
 
 pub use arena::Arena;
 pub use ares_vulkan::HostGate;
-pub use attention::{AttentionKernels, Plan, PlanBuffers, PlanConfig, Planner};
+pub use attention::{AttentionKernels, ListedRow, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
 pub use host::{HostDevice, HostLock, HostPinned};

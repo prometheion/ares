@@ -345,8 +345,9 @@ block's too, which it never gives up) is refused (they are required memory, and 
 end with a 507). The numbers above were measured before the plan took the store's want (it
 took the experts without a VRAM slot, 2.5 GiB less on the 35B at `--ram 15G`); with it the
 default context at `--ram 8G` and `4G` stays half of the free RAM, as the tier wants more. The
-dense loader (`load/qwen35.rs`) reads the attention kind too and refuses an indexed one: its
-pipeline has no far pools yet. What a dense
+dense loader (`load/dense.rs`) reads the attention kind too: its pipeline has no far pools yet,
+so it keeps K and V in VRAM and caps a sequence of an indexed attention (a dense Qwen4) at the
+indexer's dense limit, until the dense pipeline has the selection past it. What a dense
 pipeline needs to use it: the attention kind of its file, the K and V of a far
 page over its devices (`per_page`), the pages whose keys fit in VRAM, and its
 pools opened with `near_pages` (`ares_model::blocks::far`).

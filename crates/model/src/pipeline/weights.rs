@@ -11,7 +11,7 @@ use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
-use ares_gpu::WeightLayout;
+use ares_gpu::{RecurrentShape, WeightLayout};
 
 /// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at offset `at` of the
 /// arena, in `layout`.
@@ -36,6 +36,72 @@ impl Mat {
         // The bytes of a layout are the same on every backend (`ares_quant::layout`).
         Kernels::layout_bytes(self.ty, self.layout, self.n_out, self.n_in).unwrap_or(0)
     }
+}
+
+// The weights of a layer's halves by role, one table for both pipelines (each fills them with
+// its own cut of the tensors: a device's slice under a split, the whole layer otherwise).
+
+/// A device's slice of a recurrent block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecurrentW {
+    /// The geometry of the slice: its key heads and their value heads.
+    pub shape: RecurrentShape,
+    pub qkv: Mat,
+    pub z: Mat,
+    pub beta: Mat,
+    pub alpha: Mat,
+    pub out: Mat,
+    /// Offsets of f32 vectors: the taps of the convolution, the decay bias and
+    /// factor per value head, the weight of the gated norm.
+    pub taps: u64,
+    pub dt_bias: u64,
+    pub ssm_a: u64,
+    pub ssm_norm: u64,
+}
+
+/// A device's slice of an attention block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttentionW {
+    /// Query heads and KV heads of the slice.
+    pub n_head: u32,
+    pub n_kv: u32,
+    pub q: Mat,
+    pub k: Mat,
+    pub v: Mat,
+    pub out: Mat,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    /// The indexer of sparse attention, where the layer has one and the device reads it.
+    pub indexer: Option<IndexerW>,
+}
+
+/// The indexer of a layer of sparse attention (`blocks/indexer.rs`): the products of its
+/// queries and keys and the offsets of their norms' `f32` weights.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexerW {
+    pub q: Mat,
+    pub k: Mat,
+    pub q_norm: u64,
+    pub k_norm: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MixerW {
+    Recurrent(RecurrentW),
+    Attention(AttentionW),
+    /// The device holds no head of this block: its partial result is zero.
+    Empty,
+}
+
+/// A stream mixer on a device (`blocks/mixer.rs`): the offset of its norm's weights (a value
+/// per value and stream) and its matrices in the file's layout, which the fused read reads as
+/// they are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamMixerW {
+    pub norm: u64,
+    pub down: Mat,
+    pub up: Mat,
+    pub inject: Option<Mat>,
 }
 
 /// One tensor of an arena.

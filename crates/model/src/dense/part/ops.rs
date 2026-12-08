@@ -174,36 +174,33 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Ok(())
     }
 
-    /// The K/V group's part of an attention layer for the rows of the step: the keys `k` and
-    /// values `v` appended to the pool of `state` (a replay's rows append none), then the
-    /// attention of the queries `q` over every sequence's cells into `out`, gated by `gate`,
-    /// with the scores scaled by `scale`. `n_kv` is this device's KV heads of the layer.
+    /// The attention plan of the step for this device's `n_kv` KV heads of a layer.
+    fn attention_plan(&self, n_kv: u32) -> Result<&B::PlanBuffers, ModelError> {
+        self.plans
+            .iter()
+            .find(|(group, heads, _)| *group == self.group && *heads == n_kv)
+            .map(|(_, _, plan)| plan)
+            .ok_or_else(|| invalid("the step has no attention plan"))
+    }
+
+    /// The keys `k` and values `v` of the rows of the step appended to the pool of `state` (a
+    /// replay's rows append none). `n_kv` is this device's KV heads of the layer.
     ///
     /// # Safety
     ///
     /// The buffers must address the rows of the step of the layer's widths; the tables of the
     /// step hold the entries its plan names.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn append_and_attend(
+    pub(crate) unsafe fn append(
         &self,
         env: &StepEnv<'_, B>,
         state: &AttentionAt,
         n_kv: u32,
         k: DevicePtr,
         v: DevicePtr,
-        q: DevicePtr,
-        gate: Option<DevicePtr>,
-        out: DevicePtr,
-        scale: f32,
     ) -> Result<(), ModelError> {
         let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
-        let plan = self
-            .plans
-            .iter()
-            .find(|(group, heads, _)| *group == self.group && *heads == n_kv)
-            .map(|(_, _, plan)| plan)
-            .ok_or_else(|| invalid("the step has no attention plan"))?;
-        // SAFETY: the caller's contract; the pool holds the pages the tables name.
+        let plan = self.attention_plan(n_kv)?;
+        // SAFETY: the caller's.
         unsafe {
             self.kv.append(
                 &kernels,
@@ -218,7 +215,33 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 env.replay,
                 self.row_base,
                 env.dims.n_rows,
-            )?;
+            )
+        }
+    }
+
+    /// The attention of the queries `q` of the rows of the step over every sequence's cells of
+    /// `state` into `out`, gated by `gate`, with the scores scaled by `scale` (K and V beyond
+    /// VRAM read from `stage`, where they are staged).
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::append`], behind it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn attend(
+        &self,
+        env: &StepEnv<'_, B>,
+        state: &AttentionAt,
+        n_kv: u32,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        out: DevicePtr,
+        scale: f32,
+        stage: Option<DevicePtr>,
+    ) -> Result<(), ModelError> {
+        let kernels = self.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
+        let plan = self.attention_plan(n_kv)?;
+        // SAFETY: the caller's.
+        unsafe {
             self.kv.attend(
                 &kernels,
                 env.stream,
@@ -231,12 +254,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 out,
                 self.at(self.s.attn_state),
                 scale,
-                None,
+                stage,
             )
         }
     }
 
-    /// The scale of the attention's scores of this model: one over the root of its head size.
     pub(crate) fn attention_scale(&self) -> f32 {
         1.0 / (self.attn_head_dim as f32).sqrt()
     }

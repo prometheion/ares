@@ -78,24 +78,34 @@ fn the_file_is_recognised_as_a_model_the_build_runs() {
     assert!(!stderr.contains("has no implementation"), "{stderr}");
 }
 
-/// A dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is refused
-/// by name before a device is touched, until the dense pipeline runs it.
+/// A dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) goes to the
+/// dense pipeline's load, by the file (Q8 of `docs/dev/architecture/pipelines.md`), which
+/// refuses by name what its builder does not run yet before a device is touched.
 #[test]
-fn a_dense_file_of_the_architecture_is_refused_by_name() {
+fn a_dense_file_of_the_architecture_goes_to_the_dense_load_which_refuses_by_name() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4exp-binary");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dense.gguf");
-    let model = Synthetic { shape: Shape::small_dense(), ..made_up() };
+    let model = Synthetic { shape: Shape { ngram: None, ..Shape::small_dense() }, ..made_up() };
     std::fs::write(&path, model.bytes_merged(None, true)).unwrap();
-    let output = common::process::ares()
-        .args(["--port", "0", "--model", path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    let why = "a dense qwen4exp model; the dense pipeline does not run it yet";
-    assert!(stderr.contains(why), "{stderr}");
-    assert!(!stderr.contains("listening"), "nothing is served: {stderr}");
+    let path = path.to_str().unwrap();
+    let refused = |args: &[&str], why: &str| {
+        let output = common::process::ares()
+            .args(["--port", "0", "--model", path])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(why), "{args:?} should say {why:?}: {stderr}");
+        assert!(!stderr.contains("listening"), "{args:?}: nothing is served: {stderr}");
+        assert!(!stderr.contains("dense pipeline does not run it"), "{stderr}");
+        stderr
+    };
+    let stderr = refused(&["--drafters", "mtp"], "--drafters: no drafter runs here yet");
+    assert!(stderr.contains("on the dense pipeline"), "the dispatch says where: {stderr}");
+    refused(&["--mmproj", "tower.gguf"], "--mmproj: a dense qwen4exp model takes no image tower");
+    refused(&["--expert-prune", "similar:8"], "it has no mixture of experts");
 }
 
 #[test]

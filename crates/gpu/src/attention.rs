@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::{AttendBuffers, CacheFormat, CacheGeometry, DevicePtr, Gpu, Result};
+use crate::{AttendBuffers, CacheFormat, CacheGeometry, DevicePtr, Gpu, ListHandOver, Result};
 
 /// The attention kernels of a device, with `ares_cuda::AttentionKernels`'s methods.
 ///
@@ -129,10 +129,141 @@ pub trait Plan<B: Gpu>: Clone + Send + std::fmt::Debug {
     ///
     /// `base` must hold the bytes [`Plan::write`] wrote while the buffers are used.
     unsafe fn on_device(&self, base: DevicePtr) -> B::PlanBuffers;
+
+    /// The plan of a step whose rows read the cells a device-made list gives them: the
+    /// indexer's selection of rows past its dense limit (`IndexerKernels::select`), which writes
+    /// each row's ranges at its [`ListHandOver::ranges_off`] (room for `cap` ranges a row) and
+    /// hands its pieces over. Each of `rows` (in the step's order of sequences) reads in
+    /// `converted` pieces over entries of stored formats and `exact` pieces over exact entries,
+    /// one item per piece and KV head of the device's `kv_heads`; the rows of a step are
+    /// `n_rows`, and `q_per_kv` query heads read a KV head.
+    fn listed(
+        n_rows: u32,
+        rows: &[ListedRow],
+        kv_heads: u32,
+        q_per_kv: u32,
+        cap: u32,
+    ) -> (Self, Vec<ListHandOver>)
+    where
+        Self: Sized;
 }
+
+/// A row of a step whose cells a list gives ([`Plan::listed`]): its number in the step, its
+/// table and position, and its pieces over the two kinds of entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListedRow {
+    pub row: u32,
+    pub table: u32,
+    pub pos: u32,
+    pub converted: u32,
+    pub exact: u32,
+}
+
+/// [`Plan::listed`] over a backend's plan types (`ares_cuda`'s and `ares_vulkan`'s, which have
+/// the same fields): one body for both.
+macro_rules! listed_plan {
+    ($backend:ident) => {
+        fn listed(
+            n_rows: u32,
+            rows: &[$crate::ListedRow],
+            kv_heads: u32,
+            q_per_kv: u32,
+            cap: u32,
+        ) -> (Self, Vec<$crate::ListHandOver>) {
+            use $backend::{AttnItem, AttnRow, AttnShape};
+            let mut plan = $backend::Plan {
+                rows: vec![AttnRow::default(); n_rows as usize],
+                row_ids: (0..n_rows).collect(),
+                ranges: vec![0; (n_rows * cap * 3) as usize],
+                needs_merge: true,
+                ..$backend::Plan::default()
+            };
+            let mut slots = 0;
+            for r in rows {
+                let n_slots = r.converted + r.exact;
+                plan.rows[r.row as usize] =
+                    AttnRow { table: r.table, pos: r.pos, slot_base: slots, n_slots };
+                slots += n_slots;
+            }
+            // The items of each kind of entry, all rows' together: a launch each.
+            let mut hands = vec![$crate::ListHandOver::default(); n_rows as usize];
+            for exact_list in [false, true] {
+                let start = plan.items.len();
+                for r in rows {
+                    let hand = &mut hands[r.row as usize];
+                    let (pieces, first) = if exact_list {
+                        (hand.item_exact, hand.pieces_exact) = (plan.items.len() as u32, r.exact);
+                        (r.exact, r.converted)
+                    } else {
+                        (hand.item_conv, hand.pieces_conv) = (plan.items.len() as u32, r.converted);
+                        (r.converted, 0)
+                    };
+                    for piece in 0..pieces {
+                        for kv_head in 0..kv_heads {
+                            plan.items.push(AttnItem {
+                                table: r.table,
+                                row0: r.row,
+                                n_rows: 1,
+                                kv_head,
+                                flags: u32::from(!exact_list),
+                                slot: first + piece,
+                                ..AttnItem::default()
+                            });
+                        }
+                    }
+                }
+                if plan.items.len() > start {
+                    plan.groups.push((AttnShape::for_vecs(q_per_kv), start..plan.items.len()));
+                }
+            }
+            for (row, hand) in hands.iter_mut().enumerate() {
+                (hand.ranges_off, hand.kv_heads) = (row as u32 * cap * 3, kv_heads);
+            }
+            plan.state_slots = slots;
+            (plan, hands)
+        }
+    };
+}
+pub(crate) use listed_plan;
 
 /// A plan on a device (`ares_cuda::PlanBuffers`).
 pub trait PlanBuffers: Send + Sync + std::fmt::Debug {
     /// The rows' records (`AttnRow`), which the merge and the kernels after attention read.
     fn rows(&self) -> DevicePtr;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListedRow, Plan};
+    use crate::{Cuda, Vulkan};
+
+    /// Two sequences past the dense limit, one with a piece of exact entries: both backends'
+    /// plans of the lists are the same, item for item, and say where each row's pieces are.
+    #[test]
+    fn a_listed_plan_is_the_same_on_both_backends_and_hands_each_row_its_items() {
+        let rows = [
+            ListedRow { row: 0, table: 0, pos: 4100, converted: 3, exact: 0 },
+            ListedRow { row: 1, table: 0, pos: 4101, converted: 3, exact: 1 },
+            ListedRow { row: 2, table: 64, pos: 9000, converted: 2, exact: 1 },
+        ];
+        let (cuda, hands) = <ares_cuda::Plan as Plan<Cuda>>::listed(3, &rows, 2, 8, 5);
+        let (vulkan, vk_hands) = <ares_vulkan::Plan as Plan<Vulkan>>::listed(3, &rows, 2, 8, 5);
+        assert_eq!(hands, vk_hands);
+        assert_eq!(cuda.state_slots, 10);
+        assert_eq!(cuda.state_slots, vulkan.state_slots);
+        assert_eq!((cuda.ranges.len(), cuda.row_ids.len()), (45, 3));
+        assert_eq!(format!("{:?}", cuda.items), format!("{:?}", vulkan.items));
+        assert_eq!(format!("{:?}", cuda.rows), format!("{:?}", vulkan.rows));
+        // Converted pieces first (one launch), then the exact ones (another), two KV heads each.
+        assert_eq!(cuda.items.len(), (3 + 3 + 2 + 1 + 1) * 2);
+        assert_eq!(cuda.groups.len(), 2);
+        assert_eq!((cuda.groups[0].1.clone(), cuda.groups[1].1.clone()), (0..16, 16..20));
+        assert_eq!((hands[1].item_conv, hands[1].pieces_conv), (6, 3));
+        assert_eq!((hands[1].item_exact, hands[1].pieces_exact), (16, 1));
+        assert_eq!((hands[2].ranges_off, hands[2].kv_heads), (30, 2));
+        // A row's exact piece takes the slot after its converted ones.
+        let exact = &cuda.items[18];
+        assert_eq!((exact.row0, exact.slot, exact.flags), (2, 2, 0));
+        assert_eq!((cuda.rows[2].slot_base, cuda.rows[2].n_slots), (7, 3));
+    }
 }

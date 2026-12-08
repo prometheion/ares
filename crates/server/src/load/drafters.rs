@@ -136,7 +136,7 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     let list = match &options.drafters {
         Some(list) => list.clone(),
         None if options.named.is_some_and(|named| named.mtp_by_default)
-            || (block && !mixture(gguf)) =>
+            || (block && !mixture(gguf) && super::block_drafts(gguf)) =>
         {
             vec![Drafter::Mtp]
         }

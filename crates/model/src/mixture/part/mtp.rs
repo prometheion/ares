@@ -50,9 +50,10 @@ use super::{
     ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
     wide,
 };
-use crate::mixture::load::{CoreW, DeviceWeights, Mat};
+use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
 use crate::qwen4exp::Config;
+use crate::qwen4exp::arch;
 use crate::qwen4exp::weights::MtpWeights;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
@@ -336,14 +337,15 @@ impl Part {
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
             })?;
-        let (CoreW::Attention(a), Some((mixer, _))) = (&layer.core, layer.mixers) else {
+        let (MixerW::Attention(a), Some((mixer, _))) = (&layer.core, layer.mixers) else {
             return Err(invalid("only an attention layer with its mixers writes keys alone"));
         };
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
         let write = self.take_write();
         self.read(env.stream, &mixer, write, Some(self.at(s.inj_a)), self.at(s.m), None, rows)?;
-        self.attend_rows(env, i, a, true)
+        let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
+        arch::follow(self, env, a, (i, at))
     }
 
     /// Ends a step whose rows only wrote keys ([`Part::enqueue_keys`]): no
