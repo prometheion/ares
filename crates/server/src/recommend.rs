@@ -131,6 +131,7 @@ fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
         bandwidth: crate::load::bandwidth(info),
         total: info.total_memory,
         others: None,
+        largest_buffer: u64::MAX,
     };
     Ok(crate::load::usable_cuda(options)?.iter().map(of).collect())
 }
@@ -149,6 +150,9 @@ fn vulkan(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
         bandwidth: 0.0,
         total: largest.total_memory,
         others: None,
+        // Not opened, so not known: a recommendation's context may be longer than a load's
+        // on a device with a small largest buffer (#257).
+        largest_buffer: u64::MAX,
     }])
 }
 
@@ -513,6 +517,7 @@ mod tests {
             bandwidth: f64::from(bus) * f64::from(mhz) * 1e6,
             total: total * GIB,
             others: None,
+            largest_buffer: u64::MAX,
         }
     }
 

@@ -41,6 +41,7 @@ fn machine() -> Machine {
         bandwidth: 1.5e12,
         total: 12 << 30,
         others: None,
+        largest_buffer: u64::MAX,
     };
     Machine {
         backend: Backend::Cuda,

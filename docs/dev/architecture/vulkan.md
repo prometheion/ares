@@ -232,7 +232,14 @@ GPU that CUDA 13 does not run on.
   the driver is asked. An arena that is larger is held by `ares_gpu::Arena`: one range of
   offsets in buffers cut where a tensor begins, each under the limit, so that no tensor lies
   across two (the addresses of two buffers are not contiguous); a tensor alone larger than the
-  limit is refused by name. On CUDA and under the limit it is one buffer.
+  limit is refused by name. On CUDA and under the limit it is one buffer. The pages of K and V
+  are one buffer a device: the dense pipeline's plan holds the pool under the device's largest
+  buffer (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold,
+  and a named context past it is refused by that limit. The weight arenas pass it until they
+  take `Arena` (the 27B's 6.4 GiB is refused on ANV until then); the DFlash drafter's weights
+  (about 1 to 2 GiB) and the recurrent state of the slots (its size per sequence times
+  `--parallel`, about 150 MiB a sequence for the 27B) are single buffers that stay under it
+  unless `--parallel` is in the twenties.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row
