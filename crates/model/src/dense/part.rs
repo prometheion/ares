@@ -20,8 +20,8 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, Precision, PushSlot,
-    RopeParams, StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, OutputGate,
+    Precision, PushSlot, RopeParams, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -353,6 +353,8 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     // Model sizes.
     d: u32,
     eps: f32,
+    /// How the gated norm of a recurrent block gates its output ([`super::Recurrent::gate`]).
+    gate: OutputGate,
     rope: RopeParams,
     attn_head_dim: u32,
     scratch: B::DeviceBuffer,
@@ -763,6 +765,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             rotary: Vec::new(),
             d: d as u32,
             eps: c.rms_eps,
+            gate: c.recurrent.gate,
             rope: RopeParams {
                 dim: rope.dim as u32,
                 freq_base: rope.freq_base,

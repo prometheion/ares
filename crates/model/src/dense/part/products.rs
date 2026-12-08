@@ -4,7 +4,7 @@
 //! the residual stream.
 
 use ares_cuda::{MAX_BATCH, WeightRange};
-use ares_gpu::{ActivationForm, DevicePtr, Gpu, OutputGate, Precision, PrefillPath, WeightLayout};
+use ares_gpu::{ActivationForm, DevicePtr, Gpu, Precision, PrefillPath, WeightLayout};
 use ares_gpu::{Kernels as _, LayerKernels as _, Stream as _};
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -222,7 +222,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             if forms.f16 && shape.n_v_heads <= B::LayerKernels::GATED_NORM_F16_MAX_HEADS {
                 self.layers.gated_norm_f16(
                     stream,
-                    OutputGate::Silu,
+                    self.gate,
                     o,
                     z,
                     weight,
@@ -238,7 +238,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 let at = u64::from(first) * u64::from(shape.value_dim()) * 4;
                 self.layers.gated_norm_quant(
                     stream,
-                    OutputGate::Silu,
+                    self.gate,
                     o.offset(at),
                     z.offset(at),
                     weight,

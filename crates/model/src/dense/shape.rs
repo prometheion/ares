@@ -11,6 +11,8 @@
 //! and for the server. `qwen35::Config::shape` fills this one for Qwen3.5 and
 //! Qwen3.8 dense.
 
+use ares_gpu::OutputGate;
+
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
@@ -58,6 +60,9 @@ pub struct Recurrent {
     /// The width of a value head (qwen35: `ssm.inner_size /
     /// ssm.time_step_rank`, which must equal `ssm.state_size`).
     pub head_v_dim: usize,
+    /// How the gated norm gates the delta rule's output with `z`: SiLU (qwen35), or the
+    /// sigmoid (qwen4exp, as llama.cpp computes it; its GGUF has no key for it).
+    pub gate: OutputGate,
 }
 
 impl Recurrent {

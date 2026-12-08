@@ -414,7 +414,9 @@ parentheses where an agent runs now):
   products; the mixture's `Part::read` calls it with `Cuda`'s kernels; the pending write (its
   `Pending` and `take_write`, numbered by the exchanges with a peer) and the peer's push stay the
   mixture's).
-- **Q7** (`qwen4exp`): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
+- **Q7** (`qwen4exp`; *begun*: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
+  of a SiLU it hard-coded): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
   as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
   shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
