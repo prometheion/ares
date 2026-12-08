@@ -193,10 +193,16 @@ pub struct KernelMemory {
 impl KernelMemory {
     /// The bytes that live outside the region they were allocated for: per region, what was
     /// allocated for it less what lives there, where that is more. `None` where no region has
-    /// both counts.
+    /// both counts. Intel's regions of system memory (`system0` of i915 and xe) are left out:
+    /// what is not resident there is not elsewhere but not touched yet (on the Arrow Lake iGPU,
+    /// whose only memory is system memory, 72 MiB of 110 MiB were "displaced" so, #207).
     pub fn displaced(&self) -> Option<u64> {
-        let both: Vec<(u64, u64)> =
-            self.regions.iter().filter_map(|r| Some((r.total?, r.resident?))).collect();
+        let both: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .filter(|r| !r.name.starts_with("system"))
+            .filter_map(|r| Some((r.total?, r.resident?)))
+            .collect();
         (!both.is_empty())
             .then(|| both.iter().map(|(total, resident)| total.saturating_sub(*resident)).sum())
     }
@@ -697,6 +703,13 @@ mod tests {
         both.add(memory);
         assert_eq!(both.region("vram0").expect("vram0").resident, Some(16 << 20));
         assert_eq!(parse_size("12 TiB"), None);
+        // i915 on an iGPU: system memory not resident yet is not displaced (#207).
+        let i915 = "drm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t5\n\
+                    drm-total-system0:\t112184 KiB\ndrm-resident-system0:\t41268 KiB\n\
+                    drm-total-stolen-local0:\t0\ndrm-resident-stolen-local0:\t0\n";
+        let memory = parse_fdinfo(i915).expect("a DRM file").memory;
+        assert_eq!(memory.region("system0").expect("system0").total, Some(112184 << 10));
+        assert_eq!(memory.displaced(), Some(0));
     }
 
     #[test]
