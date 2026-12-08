@@ -497,7 +497,10 @@ GPU that CUDA 13 does not run on.
 ## The mixture models' kernels (#42)
 
 The plan of 2026-12-06 ([pipelines.md](pipelines.md), steps 10 and 11): both pipelines call the
-devices only through `ares-gpu`, so the host logic of the mixture (the tiers, K and V in RAM,
+devices only through `ares-gpu` (the traits are there: `ExpertKernels`, `ExpertRowKernels`,
+`MixerKernels`, `ExchangeKernels`, `IndexerKernels`, `NgramKernels`; the Vulkan side forwards
+to the kernels below and refuses by name what is missing, `crates/gpu/src/vulkan/mixture.rs`,
+held to CUDA through the traits by `crates/gpu/tests/mixture_traits.rs`), so the host logic of the mixture (the tiers, K and V in RAM,
 drafting, the prompt cache) comes to Vulkan with them, and what Vulkan itself lacks is the
 kernels `qwen4exp` launches (Qwen3.8-Flash-Next, Qwen4-35B-A3B). They are written in
 `ares-vulkan` beside the pipeline work, each with the arguments of its CUDA entry point, so
@@ -515,6 +518,8 @@ same references.
 | Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | the rows of a step by sequence; a replay segment writes no cells (the indexer reads the bit) | has |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
+| A drafter's expert layers (`ExpertKernels`) | `present`, `count_picks` | the bytes of the experts in VRAM, which a drafter's layer prunes by, and the router's picks counted for the host | has (`shaders/expert_drafter.comp`) |
+| Experts in RAM (`ExpertKernels`) | `experts` with `far`, `price_in_ram` | an expert read where it lies in page-locked RAM, and what that costs a step | missing: refused by name (#214) |
 | Choice of the expert kernels (`ExpertKernels`) | `choice`, `keep_choice`, `measure` with `ExpertChoice` and `ExpertSample` | which of CUDA's forms of the decode kernels (same bits) runs a shape, measured at load | has: one form, so `measure` probes nothing and chooses the default |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |

@@ -1,0 +1,43 @@
+#version 450
+// Two small kernels of a drafter's expert layers, CUDA's `ares_expert_present` and
+// `ares_expert_count_picks` (kernels/expert_drafter.cuh), one invocation per item:
+//   mode 0, present:     present[e] = slot_of[e] >= 0 ? 1 : 0, a byte per expert of a layer
+//                        (the drafter routes with it as the pruning's bytes, PruneRule::Skip);
+//   mode 1, count picks: counts[id] += 1 for every pair of a route record (its ids, which
+//                        pruning leaves as the router made them), an atomic add per pair.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t src;  // mode 0: the slot table (i32 per expert); mode 1: the route record
+    uint64_t dst;  // mode 0: the bytes of present experts; mode 1: the counts (u32 per expert)
+    uint mode;
+    uint n_items;  // mode 0: the experts; mode 1: the pairs (rows times picks)
+    uint n_experts;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer IntRef { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CountRef { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer ByteOut { uint8_t v[]; };
+
+// The bytes of a route record's header (`AresRouteHeader`): its ids follow it.
+const uint HEADER_BYTES = 16;
+
+void main() {
+    const uint64_t i = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (i >= pc.n_items) {
+        return;
+    }
+    if (pc.mode == 0) {
+        const int slot = IntRef(pc.src + 4 * i).v[0];
+        ByteOut(pc.dst + i).v[0] = uint8_t(slot >= 0 ? 1 : 0);
+    } else {
+        const uint id = WordRef(pc.src + HEADER_BYTES + 4 * i).v[0];
+        if (id < pc.n_experts) {
+            atomicAdd(CountRef(pc.dst + 4 * uint64_t(id)).v[0], 1u);
+        }
+    }
+}

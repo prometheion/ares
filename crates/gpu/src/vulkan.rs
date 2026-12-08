@@ -1,6 +1,10 @@
 //! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the plain data
 //! converted from `ares-cuda`'s types.
 
+mod mixture;
+
+pub use mixture::NoExpertRows;
+
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
 
@@ -38,6 +42,10 @@ impl Gpu for Vulkan {
     type DflashKernels = NoDflash;
     type IndexerKernels = ares_vulkan::Q4Kernels;
     type NgramKernels = ares_vulkan::Q4Kernels;
+    type ExpertKernels = ares_vulkan::ExpertKernels;
+    type ExpertRowKernels = NoExpertRows;
+    type MixerKernels = ares_vulkan::Q4Kernels;
+    type ExchangeKernels = ares_vulkan::Q4Kernels;
 
     fn cuda_stream(_stream: &ares_vulkan::Stream) -> Option<&ares_cuda::Stream> {
         None

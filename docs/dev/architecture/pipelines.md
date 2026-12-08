@@ -43,8 +43,10 @@ Beside them, what both already share:
 - `dflash/`: the DFlash drafter, generic over the backend.
 - `ares-gpu`: the backend interface (traits with `ares-cuda`'s methods; `Cuda` forwards,
   `Vulkan` converts the plain data). It covers the device layer and the weight, layer,
-  attention, sampler, mesh and DFlash kernels. It has no expert kernels and none of
-  Flash-Next's.
+  attention, sampler, mesh and DFlash kernels, and since step 11's kernel half the mixture's:
+  the experts (`ExpertKernels`, `ExpertRowKernels`), the stream mixer (`MixerKernels`), the
+  exchange of two devices on every layer (`ExchangeKernels`), the indexer and the n-gram block.
+  `qwen4exp/device` still calls `ares-cuda` directly until the wiring (step 11's other half).
 - `ares-runtime`: the `Model` and `DeviceModel` traits, the conductor, the expert store and
   the RAM books (`PinnedRam`).
 
@@ -302,7 +304,11 @@ green; a step that moves code changes no arithmetic and no order of launches.
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.
 11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
-    `Cuda` forwarding. Vulkan refuses by name until wave E brings the shaders.
+    `Cuda` forwarding. *The kernel half: done* (`ExpertKernels`, `ExpertRowKernels`,
+    `MixerKernels`, `ExchangeKernels` beside `IndexerKernels` and `NgramKernels`; `Vulkan`
+    forwards to `ares-vulkan` where it has the kernel and refuses by name where it does not:
+    [vulkan.md](vulkan.md), "The mixture models' kernels"; `tests/mixture_traits.rs` holds the
+    backends to each other). The wiring of `qwen4exp/device` onto them is the other half.
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
