@@ -269,6 +269,45 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
     }
 }
 
+/// The shape the dense pipeline reads of a dense Qwen4 says what its configuration says: the
+/// streams and their mixer's rank, an indexer on every attention layer, the recurrent output
+/// gated by the sigmoid, the dense width of every layer; and the bytes the estimate counts for
+/// what Qwen4 adds (a row of the streams, the indexer's pooled keys of a page and its carry).
+#[test]
+fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
+    use ares_model::dense::LayerKind;
+    let model = dense(3, false);
+    let gguf = open("shape", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let shape = config.shape();
+    assert_eq!(shape.n_layer(), config.n_layer);
+    let s = &model.shape;
+    assert_eq!(
+        (shape.n_embd, shape.n_stream, shape.mixer_rank),
+        (s.n_embd, s.n_stream, s.mixer_rank)
+    );
+    assert_eq!(shape.ff, vec![model.shape.dense_ff.unwrap(); config.n_layer]);
+    assert_eq!(shape.recurrent.gate, ares_gpu::OutputGate::Sigmoid);
+    assert_eq!(shape.recurrent.head_k_dim, config.recurrent.head_dim);
+    assert_eq!(shape.recurrent.value_dim(), config.recurrent.value_dim());
+    for (layer, kind) in shape.layers.iter().enumerate() {
+        match kind {
+            LayerKind::Attention { indexer: Some(ix) } => {
+                assert!(config.is_attention(layer));
+                assert_eq!(
+                    (ix.n_head, ix.key_dim),
+                    (config.indexer.n_head, config.indexer.key_dim)
+                );
+                assert_eq!(ix.dense_limit(), config.indexer.dense_limit());
+            }
+            LayerKind::Recurrent => assert!(!config.is_attention(layer)),
+            other => panic!("layer {layer}: {other:?}"),
+        }
+    }
+    assert_eq!(shape.attention.n_head_kv, config.attention.n_head_kv);
+    assert_eq!(shape.attention.rope.sections, config.attention.rope.sections);
+}
+
 /// `gguf`'s file again, without the keys in `drop` and with what `add` adds: a file the made-up
 /// writer does not write.
 fn rewritten(gguf: &Gguf, drop: &[&str], add: impl FnOnce(GgufBuilder) -> GgufBuilder) -> Vec<u8> {

@@ -721,4 +721,64 @@ impl Config {
         let a = &self.attention;
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
     }
+
+    /// The shape the dense pipeline reads of a dense model (Q7 of
+    /// `docs/dev/architecture/pipelines.md`): its streams and their mixer's rank, an indexer
+    /// on every attention layer, the recurrent output gated by the sigmoid (llama.cpp's, which
+    /// the reference takes; the GGUF has no key for it), and each layer's dense width. A layer
+    /// of experts has no dense width: 0 (the dense pipeline opens dense files only).
+    pub fn shape(&self) -> crate::dense::Shape {
+        use crate::dense::shape::{self, LayerKind};
+        let ix = &self.indexer;
+        let indexer = shape::Indexer {
+            n_head: ix.n_head,
+            key_dim: ix.key_dim,
+            block: ix.block,
+            top_k: ix.top_k,
+        };
+        let (a, r) = (&self.attention, &self.recurrent);
+        crate::dense::Shape {
+            layers: self
+                .attention_layers
+                .iter()
+                .map(|&attention| match attention {
+                    true => LayerKind::Attention { indexer: Some(indexer) },
+                    false => LayerKind::Recurrent,
+                })
+                .collect(),
+            n_embd: self.n_embd,
+            n_stream: self.n_stream,
+            mixer_rank: self.mixer_rank,
+            ff: self
+                .feed_forward
+                .iter()
+                .map(|f| match f {
+                    FeedForward::Dense { ff } => *ff,
+                    FeedForward::Experts => 0,
+                })
+                .collect(),
+            n_vocab: self.n_vocab,
+            n_ctx: self.n_ctx,
+            rms_eps: self.rms_eps,
+            n_nextn: self.n_nextn,
+            attention: shape::Attention {
+                n_head: a.n_head,
+                n_head_kv: a.n_head_kv,
+                head_dim: a.head_dim,
+                rope: shape::Rope {
+                    dim: a.rope.dim,
+                    sections: a.rope.sections,
+                    freq_base: a.rope.freq_base,
+                },
+            },
+            recurrent: shape::Recurrent {
+                conv_kernel: r.conv_kernel,
+                n_k_heads: r.n_k_heads,
+                n_v_heads: r.n_v_heads,
+                head_k_dim: r.head_dim,
+                head_v_dim: r.head_dim,
+                gate: ares_gpu::OutputGate::Sigmoid,
+            },
+        }
+    }
 }
