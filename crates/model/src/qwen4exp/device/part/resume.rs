@@ -28,7 +28,7 @@ impl Frame {
                 0 => Vec::new(),
                 n => vec![GroupDecl { formats: opts.kv, layers: vec![self.geo; n] }],
             },
-            arrays: n as u64 * self.ix.key_slot_bytes(opts.keys),
+            arrays: n as u64 * self.indexer.key_slot_bytes(),
         }
     }
 }
@@ -59,7 +59,7 @@ impl Part {
         pools: DevicePtr,
         lags: bool,
     ) -> Result<(Option<PageGroup<'_>>, Vec<PageArray>), ModelError> {
-        let bytes = self.f.ix.key_slot_bytes(self.opts.keys);
+        let bytes = self.f.indexer.key_slot_bytes();
         let arrays = self
             .f
             .attention

@@ -7,15 +7,16 @@ use std::ops::Range;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, CacheGeometry, DevicePtr, IndexerShape, Kernels, KeyFormat, ListHandOver,
-    MAX_BATCH, NgramShape, PlanConfig, Q4Kernels, RecurrentShape, SELECT_MAX_BLOCKS,
+    CacheFormat, CacheGeometry, DevicePtr, IndexerShape, Kernels, ListHandOver, MAX_BATCH,
+    NgramShape, PlanConfig, Q4Kernels, RecurrentShape,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
 
 use super::super::load::{LayerShare, Role};
-use super::{AttentionAt, MAX_PIECES, Options, RecurrentAt, SCORE_ROWS, wide};
+use super::{AttentionAt, MAX_PIECES, Options, RecurrentAt, wide};
+use crate::blocks::indexer::Indexer;
 use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 use crate::qwen4exp::Config;
@@ -186,7 +187,7 @@ impl Layers {
     fn of(c: &Config, opts: &Options, shape: &PartShape, streams: bool, exact_slots: u32) -> Self {
         let window = u64::from(opts.window_rows);
         let geo = geometry(c, opts.kv);
-        let ix = indexer_shape(c);
+        let indexer = Indexer { shape: indexer_shape(c), keys: opts.keys, rule: opts.rule };
         let ng = ngram_shape(c);
         let pages = u64::from(opts.pages());
         // The converted entries of K and V of the pages in VRAM; the indexer's
@@ -218,8 +219,8 @@ impl Layers {
                 any_attention = true;
                 let kv_pool = pool_bytes;
                 let key_pool = (kv_pool + near * geo.converted_entry_bytes()).next_multiple_of(64);
-                pool_bytes = (key_pool + pages * ix.key_slot_bytes(opts.keys)).next_multiple_of(64);
-                let carry = slot.take(ix.carry_len() * 4);
+                pool_bytes = (key_pool + pages * indexer.key_slot_bytes()).next_multiple_of(64);
+                let carry = slot.take(indexer.carry_bytes());
                 let exact = exact_at;
                 exact_at += u64::from(exact_slots) * geo.exact_entry_bytes();
                 let kept_raw = keep(id * 4);
@@ -413,8 +414,8 @@ pub(crate) struct Frame {
     pub(super) act_host_stride: u64,
     pub(super) geo: CacheGeometry,
     pub(super) ix: IndexerShape,
-    /// How the indexer's pooled keys are stored.
-    pub(super) keys: KeyFormat,
+    /// The indexer of the attention layers (`blocks/indexer.rs`).
+    pub(super) indexer: Indexer,
     pub(super) ng: Option<NgramShape>,
     pub(super) plan_config: PlanConfig,
     /// The flags of the exchange with a peer and the bytes of the exchange
@@ -478,19 +479,6 @@ pub(super) fn indexer_shape(c: &Config) -> IndexerShape {
         top_k: c.indexer.top_k as u32,
         rope_dim: c.attention.rope.dim as u32,
     }
-}
-
-/// Refuses sequences of `cells` cells in blocks of `block` that the indexer's selection cannot
-/// take: past [`SELECT_MAX_BLOCKS`] blocks its kernels' digit counts and lists would overflow
-/// (#236 was the same kind of bound, met at 262 144 cells and checked nowhere).
-fn selection_takes(cells: u32, block: u32) -> Result<(), ModelError> {
-    if cells.div_ceil(block) > SELECT_MAX_BLOCKS {
-        return Err(invalid(format!(
-            "sequences of {cells} cells: the indexer's selection takes at most {} cells",
-            u64::from(SELECT_MAX_BLOCKS) * u64::from(block)
-        )));
-    }
-    Ok(())
 }
 
 pub(in super::super) fn ngram_shape(c: &Config) -> Option<NgramShape> {
@@ -581,7 +569,8 @@ impl Frame {
         let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
         let geo = geometry(c, opts.kv);
         let ix = indexer_shape(c);
-        selection_takes(opts.cells, ix.block)?;
+        let indexer = Indexer { shape: ix, keys: opts.keys, rule: opts.rule };
+        indexer.check_cells(opts.cells)?;
         let ng = ngram_shape(c);
         let plan_config = plan_config(multiprocessors);
         let (pages, near) = (u64::from(opts.pages()), u64::from(opts.near_pages()));
@@ -671,9 +660,9 @@ impl Frame {
         s.raw = take!(rows * att * id * 4);
         // A row's block scores take 4 bytes per block of the longest sequence
         // (256 KiB a row at 262 144 cells): a step scores and selects its rows
-        // `SCORE_ROWS` at a time, so the scratch does not grow with the rows.
-        let max_blocks = u64::from(opts.cells.div_ceil(ix.block)).max(1);
-        s.scores = take!(whole.min(u64::from(SCORE_ROWS)) * att * max_blocks * 4);
+        // a few hundred at a time (`blocks/indexer.rs`), so the scratch does not
+        // grow with the rows.
+        s.scores = take!(indexer.scores_bytes(whole, att, opts.cells));
         s.counts = take!(whole * 16);
         // The most partial states a plan makes: the planner's bound for dense
         // rows (`PlanConfig::state_slots_bound`, as the 27B: a row that reads its
@@ -812,7 +801,7 @@ impl Frame {
                 .next_multiple_of(64),
             geo,
             ix,
-            keys: opts.keys,
+            indexer,
             ng,
             plan_config,
             x_flags,
@@ -890,7 +879,7 @@ impl Frame {
     /// and the indexer's keys, which are in VRAM for every page.
     pub(crate) fn page_parts(&self) -> (u64, u64) {
         let layers = self.attention.iter().flatten().count() as u64;
-        (layers * self.geo.converted_entry_bytes(), layers * self.ix.key_slot_bytes(self.keys))
+        (layers * self.geo.converted_entry_bytes(), layers * self.indexer.key_slot_bytes())
     }
 
     /// Bytes of everything a step needs besides weights, state and pools:
@@ -962,21 +951,29 @@ fn list_state_slots(config: PlanConfig, kv_heads: u32, rows: u64, alone: u32) ->
 
 #[cfg(test)]
 mod tests {
+    use ares_cuda::{KeyFormat, SELECT_MAX_BLOCKS, SelectionRule};
+
     use super::*;
 
     /// The load refuses a context per sequence past the selection's [`SELECT_MAX_BLOCKS`]
     /// blocks, and takes one up to it: the 35B's own 1 048 576 cells in blocks of 4 fit.
     #[test]
     fn a_sequence_past_the_selections_blocks_is_refused() {
+        let takes = |cells: u32, block: u32| {
+            let shape = IndexerShape { n_head: 1, key_dim: 4, block, top_k: 8, rope_dim: 4 };
+            let rule = SelectionRule::CellBudget;
+            let indexer = Indexer { shape, keys: KeyFormat::F32, rule };
+            indexer.check_cells(cells)
+        };
         for block in [1, 2, 4] {
             let most = SELECT_MAX_BLOCKS * block;
-            assert!(selection_takes(most, block).is_ok(), "{block}");
-            assert!(selection_takes(most - 1, block).is_ok(), "{block}");
-            let error = selection_takes(most + 1, block).unwrap_err().to_string();
+            assert!(takes(most, block).is_ok(), "{block}");
+            assert!(takes(most - 1, block).is_ok(), "{block}");
+            let error = takes(most + 1, block).unwrap_err().to_string();
             assert!(error.contains("the indexer's selection takes at most"), "{error}");
         }
-        assert!(selection_takes(1 << 20, 4).is_ok());
-        assert!(selection_takes(u32::MAX, 4).is_err());
+        assert!(takes(1 << 20, 4).is_ok());
+        assert!(takes(u32::MAX, 4).is_err());
     }
 
     /// Every step of device-made lists stays in [`list_state_slots`]: `prompt` rows of

@@ -397,6 +397,10 @@ parentheses where an agent runs now):
 - **Q6** (`blocks/indexer.rs`, `blocks/mixer.rs`, beside step 9): the indexer and the stream
   mixer out of `qwen4exp/device` into blocks over Q2's traits; the mixture calls them. Test: the
   `qwen4exp` GPU suites give the same bits; the 35B decode A B A B.
+  *The indexer: done* (`blocks::indexer::Indexer` over `ares_gpu::IndexerKernels`: its window,
+  commit and selection in `SCORE_ROWS` pieces with the hand-over, the sizes of its pooled keys,
+  carries and scores, the refusal past `SELECT_MAX_BLOCKS`, the key table's entries; the mixture's
+  part calls it with `Cuda`'s kernels, the same launches in the same order).
 - **Q7** (`qwen4exp`): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
   as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the

@@ -21,6 +21,8 @@
 //!   does not fit in VRAM ([`far`]).
 //! - [`recurrent`]: the layers of the gated delta rule, their state in a
 //!   sequence's slot and the inputs a draft window keeps.
+//! - [`indexer`]: the indexer of sparse attention, its pooled keys per page,
+//!   its carry per sequence, and the selection of the cells a row reads.
 //! - [`slots`]: the slot arena that holds every block's state per sequence,
 //!   its checkpoints in host memory, the copies and transfers of the prefix
 //!   cache over all K/V groups, and what the prefix cache is told.
@@ -39,6 +41,7 @@ pub mod far;
 pub(crate) mod forms;
 pub(crate) mod graphs;
 pub(crate) mod head;
+pub(crate) mod indexer;
 pub(crate) mod kv;
 pub(crate) mod mtp;
 pub(crate) mod recurrent;

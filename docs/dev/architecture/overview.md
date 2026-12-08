@@ -252,6 +252,16 @@ The blocks so far:
   726 MiB (about 515 slots with `q4`). With `q8` a decode row is planned as
   before (the same bits; the attention takes 0.51 ms of a step on the first
   card before and after).
+- **The indexer** (`blocks/indexer.rs`): the indexer of sparse attention
+  (QSA), with its pooled keys per page (in VRAM for every page, beside the
+  layer's K and V), its carry per sequence slot (the raw keys of the block
+  not complete yet), and the three things a step does with them: the window
+  (the queries normed and rotated, the blocks the rows complete pooled), the
+  commit of the raw keys of the rows that count (a draft window's at the next
+  step), and the selection of the cells a row past the dense limit reads
+  (block scores and lists a few hundred rows at a time, handed over to the
+  attention's plan). Over the backend's `IndexerKernels`; the mixture's
+  attention layers run on it, and the one Qwen4 builder will.
 - **The recurrent block** (`blocks/recurrent.rs`): the layers of the gated
   delta rule with their extents in a sequence's slot (a convolution window
   and the delta-rule matrices per layer) and the inputs a draft window keeps.

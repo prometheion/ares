@@ -79,6 +79,9 @@ use super::load::{
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
+use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
+use ares_gpu::Cuda;
+
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Inputs, Recurrent};
@@ -99,10 +102,6 @@ const MAX_PIECES: u32 = 16;
 /// ([`Part::measure_experts`]): they are read from the file once, 12 to 35 MB for
 /// Flash-Next's files.
 const SAMPLED_EXPERTS: usize = 8;
-
-/// The rows of a step whose block scores one launch holds: a step past the
-/// dense limit scores and selects its rows this many at a time.
-const SCORE_ROWS: u32 = 256;
 
 /// The choices of a device implementation.
 #[derive(Clone, Debug)]
@@ -975,7 +974,7 @@ impl Part {
 
     /// Of those, the bytes of pooled keys.
     pub fn key_page_bytes(&self) -> u64 {
-        self.f.attention.iter().flatten().count() as u64 * self.f.ix.key_slot_bytes(self.opts.keys)
+        self.f.attention.iter().flatten().count() as u64 * self.f.indexer.key_slot_bytes()
     }
 
     /// Bytes of the step scratch, the kept window inputs, the route records
@@ -1380,7 +1379,7 @@ impl Part {
             // The device names a page whose K and V are in host memory by its
             // slot there; the keys of every page are in VRAM.
             words[i] = self.kv.as_ref().map_or(entry, |kv| kv.device_entry(entry));
-            words[total + i] = entry & !PAGE_ENTRY;
+            words[total + i] = Indexer::key_entry(entry);
             count += 1;
         }
         if let Some(kv) = &mut self.kv {
@@ -2466,7 +2465,7 @@ impl Part {
         let (stream, dims) = (env.stream, env.record.dims());
         let rows = dims.n_rows;
         let s = self.f.s;
-        let (geo, ix) = (self.f.geo, self.f.ix);
+        let geo = self.f.geo;
         let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
         let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
         let hq = self.attn_shape.n_head * self.attn_shape.head_dim;
@@ -2482,10 +2481,12 @@ impl Part {
         let ib = self.f.inbox;
         let step = self.inbox_at(ib.record);
         let tables = self.tables.ptr();
-        let key_table = self.tables.ptr().offset(4 * u64::from(self.opts.table_entries()));
-        let key_pool = env.pools.offset(at.key_pool);
-        let carry = self.state.ptr().offset(at.carry);
-        let carry_stride = self.f.slot_bytes / 4;
+        let keys = Keys {
+            table: self.tables.ptr().offset(4 * u64::from(self.opts.table_entries())),
+            pool: env.pools.offset(at.key_pool),
+        };
+        let carry = Carry { at: self.state.ptr().offset(at.carry), stride: self.f.slot_bytes / 4 };
+        let indexer = self.f.indexer;
         // Taken out for the launches and put back: the marks need the part.
         let step_plan = self.plan.take().ok_or_else(|| invalid("the step has no plan"))?;
         let layout = step_plan.plan.layout();
@@ -2545,36 +2546,21 @@ impl Part {
                 0,
                 rows,
             )?;
-            self.q4.indexer_window(
-                stream,
-                step,
-                dims,
-                ix,
-                self.opts.keys,
-                self.eps,
-                plan_rows,
-                iq,
-                raw,
-                self.w.at(a.indexer_q_norm),
-                self.w.at(a.indexer_k_norm),
-                rope,
-                iq,
-                carry,
-                carry_stride,
-                key_table,
-                key_pool,
+            let norms = (self.w.at(a.indexer_q_norm), self.w.at(a.indexer_k_norm));
+            indexer.window::<Cuda>(
+                &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
+                keys,
             )?;
-            self.q4.indexer_commit(
+            indexer.commit::<Cuda>(
+                &self.q4,
                 stream,
                 step,
                 dims,
-                ix,
                 CommitSet::Direct,
                 plan_rows,
                 raw,
                 rope,
                 carry,
-                carry_stride,
             )?;
             if keys_only {
                 self.plan = Some(step_plan);
@@ -2593,47 +2579,22 @@ impl Part {
                 self.pass_stage(env, i, &layer)?
             };
             if step_plan.hands.is_some() {
-                let (ranges, items) = (base.offset(layout.ranges), base.offset(layout.items));
-                let (scores, counts) = (self.at(s.scores), self.at(s.counts));
-                // Without exact entries every entry is in the pool of stored
-                // formats: one list.
-                let kinds = self.group()?.has_exact().then_some(tables);
-                let cap = ix.max_ranges(0);
-                // The rows are scored and selected `SCORE_ROWS` at a time, into
-                // the one buffer of scores; the lists and counts are the rows'.
-                let mut row0 = 0;
-                while row0 < rows {
-                    let n = SCORE_ROWS.min(rows - row0);
-                    self.q4.block_scores(
-                        stream,
-                        ix,
-                        self.opts.keys,
-                        plan_rows,
-                        iq,
-                        key_table,
-                        key_pool,
-                        scores,
-                        row0,
-                        n,
-                        step_plan.max_blocks,
-                    )?;
-                    self.q4.select(
-                        stream,
-                        ix,
-                        self.opts.rule,
-                        plan_rows,
-                        scores,
-                        kinds,
-                        ranges.offset(u64::from(row0) * u64::from(cap) * 12),
-                        counts.offset(u64::from(row0) * 16),
-                        row0,
-                        n,
-                        step_plan.max_blocks,
-                        cap,
-                    )?;
-                    row0 += n;
-                }
-                self.q4.hand_over(stream, self.inbox_at(ib.hands), counts, ranges, items, rows)?;
+                let selection = Selection {
+                    plan_rows,
+                    u: iq,
+                    keys,
+                    scores: self.at(s.scores),
+                    // Without exact entries every entry is in the pool of stored
+                    // formats: one list.
+                    kinds: self.group()?.has_exact().then_some(tables),
+                    ranges: base.offset(layout.ranges),
+                    counts: self.at(s.counts),
+                    rows,
+                    max_blocks: step_plan.max_blocks,
+                    hands: self.inbox_at(ib.hands),
+                    items: base.offset(layout.items),
+                };
+                indexer.select::<Cuda>(&self.q4, stream, &selection)?;
             }
             self.group()?.attend(
                 &kernels,
@@ -3072,17 +3033,20 @@ impl Part {
                             .as_ref()
                             .ok_or_else(|| invalid("no draft windows were reserved"))?;
                         let plan_rows = self.inbox_at(ib.plan).offset(plan.plan.layout().rows);
-                        self.q4.indexer_commit(
+                        let carry = Carry {
+                            at: self.state.ptr().offset(at.carry),
+                            stride: self.f.slot_bytes / 4,
+                        };
+                        self.f.indexer.commit::<Cuda>(
+                            &self.q4,
                             stream,
                             step,
                             dims,
-                            self.f.ix,
                             CommitSet::Deferred,
                             plan_rows,
                             kept.ptr().offset(at.kept_raw),
                             self.at(s.rope),
-                            self.state.ptr().offset(at.carry),
-                            self.f.slot_bytes / 4,
+                            carry,
                         )?;
                     }
                     (CoreW::None, _, _) => {}
