@@ -440,6 +440,9 @@ struct StepPlan {
     hands: Option<Vec<ListHandOver>>,
     /// The blocks the longest row sees.
     max_blocks: u32,
+    /// The shadow rows of the tables that rows of draft windows read from a tile's leaving point
+    /// on (`kv::Shadow`, #75), to be written in front of the step.
+    shadows: Vec<kv::Shadow>,
 }
 
 /// One device's part of the model.
@@ -1544,9 +1547,13 @@ impl Part {
             kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
             let plan = planner.finish();
             self.check_states(&plan)?;
-            return Ok(StepPlan { plan, hands: None, max_blocks });
+            return Ok(StepPlan { plan, hands: None, max_blocks, shadows: Vec::new() });
         }
         let entries = kv.entries(&self.entries);
+        // A window's rows from a tile's leaving point on read a shadow row of the tables, behind
+        // the rows of the sequences and their keys' (`Frame::tables_bytes`).
+        let shadows = kv.shadows(env.segments, &self.entries, stride);
+        let shadow_base = 2 * self.opts.table_entries();
         let step_pieces = (config.target_blocks / (n_rows * geo.kv_heads)).clamp(1, MAX_PIECES);
         let alone_pieces = (config.target_blocks / geo.kv_heads).clamp(1, MAX_PIECES);
         let cap = ix.max_ranges(0);
@@ -1563,9 +1570,14 @@ impl Part {
         for s in env.segments {
             let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
             let table = s.slot * stride;
+            let shadow = shadows.iter().find(|sh| sh.slot == s.slot);
             for t in 0..s.n_rows {
                 let (row, pos) = (s.row0 + t, s.pos0 as u32 + t);
-                let tiles = &entries[table as usize..][..(pos / ENTRY_CELLS + 1) as usize];
+                let need = (pos / ENTRY_CELLS + 1) as usize;
+                let (table, tiles) = match shadow.filter(|sh| pos >= sh.from) {
+                    Some(sh) => (shadow_base + table, &sh.entries[..need]),
+                    None => (table, &entries[table as usize..][..need]),
+                };
                 let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
                 let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
                 plan.rows[row as usize] =
@@ -1613,7 +1625,52 @@ impl Part {
         }
         plan.state_slots = slots;
         self.check_states(&plan)?;
-        Ok(StepPlan { plan, hands: Some(hands), max_blocks })
+        Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
+    }
+
+    /// Writes the shadow rows of the step's tables (`kv::Shadow`) behind the rows of the
+    /// sequences and their keys: the entries of the shadow, and the keys of the sequence's row,
+    /// which name the same pages.
+    fn write_shadows(&mut self, stream: &Stream, shadows: &[kv::Shadow]) -> Result<(), ModelError> {
+        if shadows.is_empty() {
+            return Ok(());
+        }
+        let (total, stride) =
+            (self.opts.table_entries() as usize, self.opts.table_stride() as usize);
+        if self.tables_host.len() < 4 * 4 * total {
+            return Err(invalid("shadow rows of the tables of a group without exact entries"));
+        }
+        // SAFETY: the mirror holds four regions of `total` words where the group keeps exact
+        // entries (`Frame::tables_bytes`); the copies of the step before have run (its stream
+        // ran empty).
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.tables_host.as_mut_ptr().cast::<u32>(),
+                self.tables_host.len() / 4,
+            )
+        };
+        for shadow in shadows {
+            let row = shadow.slot as usize * stride;
+            let at = 2 * total + row;
+            words[at..at + stride].copy_from_slice(&shadow.entries);
+            for (key, entry) in words[at + total..at + total + stride]
+                .iter_mut()
+                .zip(&self.entries[row..row + stride])
+            {
+                *key = Indexer::key_entry(*entry);
+            }
+            for at in [at, at + total] {
+                // SAFETY: both ranges are inside the tables and the mirror.
+                unsafe {
+                    stream.copy_from_host(
+                        self.tables.ptr().offset(4 * at as u64),
+                        self.tables_host.as_ptr().add(4 * at),
+                        4 * stride,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The attention plan of a step whose rows only write keys and values: the
@@ -1634,7 +1691,7 @@ impl Part {
                 };
             }
         }
-        StepPlan { plan, hands: None, max_blocks: 1 }
+        StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new() }
     }
 
     /// The far slots that the sequences of the step reach: one more than the
@@ -1764,6 +1821,9 @@ impl Part {
             (true, false) => Some(self.build_plan(env)?),
             (true, true) => Some(self.keys_plan(env)),
         };
+        if let Some(step_plan) = &plan {
+            self.write_shadows(stream, &step_plan.shadows)?;
+        }
         let ib = self.f.inbox;
         // The record and the plan go from the inbox, or from the next buffer
         // of the ring once the device has read what it held.

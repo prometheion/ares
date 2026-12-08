@@ -67,6 +67,49 @@ pub(crate) fn has_exact(k: CacheFormat, v: CacheFormat) -> bool {
     k.has_mean() || v.has_mean()
 }
 
+/// A copy of a sequence's row of the group's table in which the tile that leaves the newest
+/// cells inside its draft window is named by its converted entry ([`Group::ahead`]): the row
+/// that the window's rows read from the tile's leaving point on, where their cells are listed
+/// on the device from the table (the rows past an indexer's dense limit). The planner's rows
+/// read the converted entry by a swap of their own (`Group::plan_rows`); without the shadow a
+/// row of a list plan read the tile exact where the same row alone reads it converted (GitHub
+/// issue #75).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shadow {
+    pub slot: u32,
+    /// The first position whose row reads the shadow.
+    pub from: u32,
+    /// The row: `stride` entries.
+    pub entries: Vec<u32>,
+}
+
+/// The shadow rows of the draft windows of `segments` ([`Shadow`]): for every window whose
+/// sequence has a tile that leaves the newest cells inside it (`ahead`), the sequence's row of
+/// `entries` (`stride` per slot) with that tile's entry made the converted one (`converted` of
+/// its page).
+pub(crate) fn shadows(
+    segments: &[Segment],
+    entries: &[u32],
+    stride: u32,
+    ahead: impl Fn(u32) -> Option<Ahead>,
+    converted: impl Fn(u32) -> u32,
+) -> Vec<Shadow> {
+    segments
+        .iter()
+        .filter(|s| !s.direct)
+        .filter_map(|s| {
+            let a = ahead(s.slot)?;
+            let (pos0, end) = (s.pos0 as u32, s.pos0 as u32 + s.n_rows);
+            (pos0 < a.from && a.from < end).then(|| {
+                let at = (s.slot * stride) as usize;
+                let mut row = entries[at..at + stride as usize].to_vec();
+                row[a.tile as usize] = converted(a.page);
+                Shadow { slot: s.slot, from: a.from, entries: row }
+            })
+        })
+        .collect()
+}
+
 /// The bytes of the exact pool for layers with these geometries: a slot is an
 /// entry in every layer.
 pub(crate) fn exact_pool_bytes(geos: &[CacheGeometry], slots: u32) -> u64 {
@@ -481,6 +524,23 @@ impl<B: Gpu> Group<B> {
     /// the group's table names its exact entry.
     pub(crate) fn ahead(&self, slot: u32) -> Option<Ahead> {
         self.forms.as_ref().and_then(|forms| forms.ahead(slot))
+    }
+
+    /// The shadow rows of the draft windows of `segments` in the step last prepared
+    /// ([`shadows`]): what the rows of a list plan read from a tile's leaving point on.
+    pub(crate) fn shadows(
+        &self,
+        segments: &[Segment],
+        conductor: &[u32],
+        stride: u32,
+    ) -> Vec<Shadow> {
+        shadows(
+            segments,
+            self.entries(conductor),
+            stride,
+            |slot| self.ahead(slot),
+            |page| self.converted_entry(page),
+        )
     }
 
     /// Prepares a step: converts what left its window, gives the pages the rows

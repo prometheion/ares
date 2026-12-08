@@ -238,7 +238,11 @@ The blocks so far:
   list of cells in converted entries, read on the direct kernel, and one of
   cells in exact entries, read on the tensor cores, each with its pieces. A
   generated row has the pieces it has as the only row of a step, the rows of
-  a prompt share the step's. The selection is Flash-Next's; the group owns
+  a prompt share the step's. A draft window's rows from the point where a tile
+  leaves the newest cells inside the window on read a shadow row of the table
+  that names the tile's converted entry (`kv::Shadow`, behind the sequences'
+  rows), as the same rows alone do; until 2026-12-08 they read the tile exact
+  (#75). The selection is Flash-Next's; the group owns
   which entries the lists name. The kernel keeps a row's picks as a list of
   block numbers (`top_k / block + 2` words of shared memory), as SGLang's
   top-k keeps its indices, so a row of any length up to `SELECT_MAX_BLOCKS`

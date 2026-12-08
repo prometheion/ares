@@ -923,8 +923,12 @@ impl Frame {
             + 16
     }
 
+    /// Bytes of the tables of a part: the sequences' rows of K/V entries and of the indexer's
+    /// keys, and where the group keeps exact entries (formats with a tile mean) the shadow rows
+    /// of both that rows of draft windows read from a tile's leaving point on (`kv::Shadow`).
     pub(super) fn tables_bytes(&self, opts: &Options) -> u64 {
-        (2 * 4 * u64::from(opts.table_entries())).next_multiple_of(64)
+        let regions = if kv::has_exact(opts.kv.0, opts.kv.1) { 4 } else { 2 };
+        (regions * 4 * u64::from(opts.table_entries())).next_multiple_of(64)
     }
 }
 

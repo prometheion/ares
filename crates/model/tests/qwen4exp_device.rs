@@ -2270,3 +2270,96 @@ impl Probe for PerLayer<'_, '_> {
         self.inner.after(layer, out);
     }
 }
+
+/// Keeps what every attention layer gave the rows of a step, and the residual every layer left;
+/// fed with `inputs`, it gives every layer those inputs (the residual after the layer before)
+/// in place of its own.
+#[derive(Default)]
+struct Rows75 {
+    inputs: Option<Vec<Vec<f32>>>,
+    residuals: Vec<Vec<f32>>,
+    cores: Vec<Vec<f32>>,
+}
+
+impl Probe for Rows75 {
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        let inputs = self.inputs.as_ref()?;
+        (layer > 0).then(|| inputs[layer - 1].clone())
+    }
+
+    fn after(&mut self, _layer: usize, out: LayerOut<'_>) {
+        self.residuals.push(out.residual.to_vec());
+        self.cores.push(out.core.to_vec());
+    }
+}
+
+/// A draft window's rows past the indexer's dense limit read a tile that leaves the newest cells
+/// inside the window as the same rows read it in steps of their own (#75): converted from its
+/// leaving point on. With K and V in `q5` (128 newest cells exact) tile 1 leaves at cell 384;
+/// the rows 380 to 387 run once one a step and once as a window of eight, every layer fed the
+/// same input, after the same prompt: the attention layers give the window's rows what they give
+/// the rows alone. Before the fix the window's rows from 384 on read the tile's exact entry.
+#[test]
+fn a_window_reads_a_tile_that_leaves_inside_it_as_its_rows_alone_do() {
+    let Some(devices) = devices() else { return };
+    let synthetic = model(19);
+    let gguf = open("leaving", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let text = synthetic.shape.tokens(388, 21);
+    let prompt = |session: &mut Session<'_>| {
+        for at in (0..380).step_by(8) {
+            let tokens = &text[at..(at + 8).min(380)];
+            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }]).unwrap();
+        }
+    };
+    let n = c.n_layer;
+    // One row a step: each layer's input (the residual of the layer before) and core output.
+    let mut alone = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    prompt(&mut alone);
+    let (mut inputs, mut cores) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    for at in 380..388 {
+        let mut probe = Rows75::default();
+        let tokens = &text[at..at + 1];
+        alone
+            .step_probed(
+                &[Rows { slot: 0, tokens, direct: true, wanted: Wanted::None }],
+                &mut probe,
+            )
+            .unwrap();
+        for layer in 0..n {
+            inputs[layer].extend_from_slice(&probe.residuals[layer]);
+            cores[layer].extend_from_slice(&probe.cores[layer]);
+        }
+    }
+    drop(alone);
+    // The same rows as a window, each layer fed the inputs of the rows alone.
+    let mut windowed = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    prompt(&mut windowed);
+    let mut probe = Rows75 { inputs: Some(inputs), ..Rows75::default() };
+    let tokens = &text[380..388];
+    windowed
+        .step_probed(&[Rows { slot: 0, tokens, direct: false, wanted: Wanted::None }], &mut probe)
+        .unwrap();
+    let width = c.n_embd;
+    let mut worst = [0.0f64; 2];
+    for layer in (0..n).filter(|l| c.is_attention(*l)) {
+        for row in 0..8 {
+            let got = &probe.cores[layer][row * width..(row + 1) * width];
+            let want = &cores[layer][row * width..(row + 1) * width];
+            let past = usize::from(380 + row >= 384);
+            worst[past] = worst[past].max(rel_rms(got, want));
+        }
+    }
+    eprintln!(
+        "  {} device(s): attention of a window's rows against the rows alone: before the leaving \
+         point {:.2e}, from it on {:.2e} (relative RMS)",
+        devices.len(),
+        worst[0],
+        worst[1]
+    );
+    // A row of a window reads the same cells in the same form as alone, with the same pieces:
+    // the same bits (0 on the RTX 4070 and 4.0e-2 from the leaving point on before the fix).
+    assert!(worst[0] < 1e-3, "before the leaving point {:.2e}", worst[0]);
+    assert!(worst[1] < 1e-3, "from the leaving point on {:.2e}", worst[1]);
+}
