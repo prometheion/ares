@@ -93,6 +93,38 @@ pub fn is_near_best(token: u32, want: &[f32], error: f64) -> bool {
     behind_the_best(want, token) <= 3.0 * error + 1e-2
 }
 
+/// The pairs of blocks at which a selection of a row past the dense limit was a near tie: two
+/// blocks next to each other in the order of their scores, where the cells the row reads change
+/// between them (the last block taken and the first left, and the last two taken when the last
+/// gives only part of its cells), whose scores lie within `bound` of each other (relative to the
+/// larger). `cells` are the cells the row read and `scores` its blocks' scores (the reference's
+/// `Observer::selection`); `block` is the indexer's cells per block. A device whose scores of
+/// such a pair come out the other way round reads other cells than the reference.
+pub fn selection_near_ties(
+    block: usize,
+    cells: &[u32],
+    scores: &[f32],
+    bound: f32,
+) -> Vec<(usize, usize)> {
+    let taken = |j: usize| cells.iter().filter(|c| **c as usize / block == j).count();
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    let picked = order.iter().take_while(|j| taken(**j) > 0).count();
+    let close = |a: usize, b: usize| {
+        let (a, b) = (scores[order[a]], scores[order[b]]);
+        (a - b).abs() <= bound * a.abs().max(b.abs()).max(1.0)
+    };
+    let partial = picked > 0 && taken(order[picked - 1]) < block;
+    let mut pairs = Vec::new();
+    if picked > 0 && picked < scores.len() && close(picked - 1, picked) {
+        pairs.push((order[picked - 1], order[picked]));
+    }
+    if partial && picked >= 2 && close(picked - 2, picked - 1) {
+        pairs.push((order[picked - 2], order[picked - 1]));
+    }
+    pairs
+}
+
 /// A xorshift generator: the same seed gives the same values.
 pub struct Rng(pub u64);
 

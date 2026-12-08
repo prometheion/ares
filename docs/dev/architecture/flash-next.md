@@ -165,7 +165,12 @@ writes with the block what it writes without, token for token: greedy, with
 drafts of the n-gram drafter that are accepted, with `"draft": false`, and sampled with
 a seed (`tests/qwen4exp_runtime.rs`); the block's chains are the CPU reference's
 from the same cells (first links 33 of 33, 18 of 18 and 32 of 34 in one run of
-the three placements). Two sequences that share their steps part from what each
+the three placements). The block starts from the device's residual after the last
+layer, which is not the reference's to the bit, and a row past the dense limit
+then reads another block where two blocks' scores lie within a few hundredths of
+each other: with a chain at every step two first links in 38 did so (1.6e-2 and
+2.9e-2 apart). Such a link is held to the reference's draft from the other block
+(`Reference::swap_blocks`), which it is (#171). Two sequences that share their steps part from what each
 writes alone at a near tie, with the block and without it (the reference has the
 two tokens 0.003 apart at a spread of 1.5): what a row's sums are depends on the
 shape of its step, drafts or not. On the real file the comparison is made with

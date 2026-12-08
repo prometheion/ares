@@ -284,6 +284,42 @@ fn the_selection_rules_differ_by_the_partial_block_only() {
     assert_eq!(budget_window.routing.len(), config.n_layer);
 }
 
+/// A reference with two blocks swapped in one layer ([`Reference::swap_blocks`]) selects there
+/// what the selection selects from the swapped scores, row by row, and the scores are the same:
+/// what the tests judge a device by whose scores of a near tie came out the other way round.
+#[test]
+fn two_swapped_blocks_select_what_their_swapped_scores_select() {
+    let model = Synthetic::small(4);
+    let gguf = open("swapped", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let toks = tokens(&model.shape, 41, 3);
+    let run = |reference: Reference<'_, '_>| {
+        let mut recorder = Recorder::default();
+        reference
+            .window_observed(&SequenceState::new(&config), &toks, LogitRows::Last, &mut recorder)
+            .expect("window");
+        recorder
+    };
+    let plain = run(Reference::new(&config, &weights));
+    let swapped = run(Reference::new(&config, &weights).swap_blocks(3, 1, 4));
+    let ix = &config.indexer;
+    let mut changed = 0;
+    for row in 0..toks.len() {
+        let (cells, scores) = &plain.selection[&(3, row)];
+        let (cells_swapped, scores_swapped) = &swapped.selection[&(3, row)];
+        assert_eq!(bits(scores), bits(scores_swapped), "row {row}: the scores are the same");
+        let mut other = scores.clone();
+        if other.len() > 4 {
+            other.swap(1, 4);
+        }
+        let want = pieces::select_cells(SelectionRule::CellBudget, ix, row + 1, &other);
+        assert_eq!(cells_swapped, &want, "row {row}");
+        changed += usize::from(cells_swapped != cells);
+    }
+    assert!(changed > 0, "the swap changed no row's cells");
+}
+
 #[test]
 fn the_router_picks_distinct_experts_in_rank_order() {
     let model = Synthetic::small(5);

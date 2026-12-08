@@ -331,10 +331,10 @@ Tests that fail:
       Files: `crates/sched/src/drafting.rs`, `crates/runtime/src/conductor/measure.rs`,
       `crates/sched/src/price.rs`.
 - [ ] GPU. `ares-model --test qwen4exp_runtime`
-      `the_mtp_block_drafts_what_the_reference_drafts_in_every_placement` failed once in the merge
-      check of 2026-11-22 (first links), passed three times alone. In one of those runs the policy
-      kept asking the made-up block for 21 chains (78 drafts, none accepted) where it otherwise
-      stops after one; then the allowance of one parting chain in five is at its edge. Why the
+      `the_mtp_block_drafts_what_the_reference_drafts_in_every_placement` failed in runs where the
+      policy kept asking the made-up block for 21 to 38 chains (none accepted) where it otherwise
+      stops after one. The first links that failed then had read another block than the reference
+      at a near tie of the indexer's scores, which the judge now checks (#266, 2026-12-08). Why the
       policy keeps asking a block that is never right is open (the policy only moved, into
       `ares_sched::Drafting`). Files: `crates/sched/src/drafting.rs`,
       `crates/sched/src/confidence.rs`, the test.
@@ -374,27 +374,8 @@ Wrong behaviour:
       those rows. Each share now waits for the mixer's read of the one before. The first links
       from cells 325 and 329 that part farther than a near tie (the same tokens, 0.62 and 0.77 of
       the RMS behind) do so in every placement and after steps as well, when a chain is made at
-      every step: not a matter of the pass (the next item).
-- [ ] GPU. The MTP block with a chain at every step: the made-up model's first links from a few
-      cells part from the reference's farther than a near tie, in every placement and whatever read
-      the prompt (#72's report of 2026-11-28 on one device; found on `server/clean-unload`,
-      2026-12-03). In `qwen4exp_runtime`, seed 1, `prompt(300, 3)` and 40 tokens with
-      `Runtime::measure_drafts(Some((DrafterKind::Mtp, 4)))` (37 or 38 chains): the first links
-      from cells 325 and 329 draft 81 and 4 where the reference drafts 45 and 78, 0.624 and 0.768
-      of the RMS behind (`MTP_LOGIT_ERROR` is 0.06); the same tokens and gaps on one device, split
-      by layers and with both devices on every layer, after a pass or steps of 16 rows; so do cells
-      323 and 332 (0.15 and 0.10). In 2 of 56 runs (2026-12-04) the chain from cell 300, the second
-      after the prompt, also drafted 7 where the reference drafts 22 (1.04 of the RMS behind), once
-      after a pass on one device and once after steps split by layers. A request
-      with `prompt(40, 7)` shows the same at cells 49, 51 (0.71), 54 and 71 (0.2 to 0.3), inside
-      the first tile, where K and V are f16. With the policy's own chains #72 saw it in 30 to 36
-      chains on one device. Not known yet: a defect (the provisional cells of the chain before, or
-      the indexer's carried keys saved and restored around chains) or the block's K/V format
-      against the reference's f32. Next: chains at every other step only; the block's K/V held
-      exact; the reference's block K/V quantized as the device's. The test
-      `the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step` fails on it and is
-      `#[ignore]`d until then (`--ignored` runs it). Files: `crates/model/src/qwen4exp/device/mtp.rs`,
-      `crates/model/src/blocks/mtp.rs`, `crates/model/tests/qwen4exp_runtime.rs`.
+      every step: not a matter of the pass. They read another block than the reference at a near
+      tie of the indexer's scores (#171, 2026-12-08).
 - [ ] GPU. Runs that should give the same bits do not (found while measuring pruning, IQ2_XS, two
       cards, the tool `qwen4exp_prune`, 1000 tokens teacher-forced after a prompt of 256): with the
       prompt in steps of eight rows the next texts in the same slot after `Session::restart`

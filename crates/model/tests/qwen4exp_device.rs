@@ -36,7 +36,7 @@ use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
 use ares_runtime::expert_store::{ExpertNeighbours, Near, ProfileKey, Serve, StoreStats};
 use common::gpu::devices;
-use common::helpers::is_near_best;
+use common::helpers::{is_near_best, selection_near_ties};
 
 mod common;
 
@@ -212,17 +212,7 @@ struct Expected {
 /// devices on every layer, 2026-11-27, at scores 20.2737 against 20.2728 and 28.2704 against
 /// 28.2694). That is the model's near tie, not the engine's error.
 fn selection_is_a_near_tie(block: usize, cells: &[u32], scores: &[f32]) -> bool {
-    let taken = |j: usize| cells.iter().filter(|c| **c as usize / block == j).count();
-    let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-    let picked = order.iter().take_while(|j| taken(**j) > 0).count();
-    let close = |a: usize, b: usize| {
-        let (a, b) = (scores[order[a]], scores[order[b]]);
-        (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0)
-    };
-    let partial = picked > 0 && taken(order[picked - 1]) < block;
-    (picked > 0 && picked < scores.len() && close(picked - 1, picked))
-        || (partial && picked >= 2 && close(picked - 2, picked - 1))
+    !selection_near_ties(block, cells, scores, 1e-3).is_empty()
 }
 
 /// Feeds every layer the reference's input and keeps the worst difference of
