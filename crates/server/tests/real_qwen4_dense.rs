@@ -2,8 +2,9 @@
 //! made-up `qwen4exp` file without experts (T1 at the kernels' sizes,
 //! `ares_model::qwen4exp::synthetic::Shape::small_dense_kernels`) goes to the dense pipeline's
 //! load, which says so in its log with its streams and its indexer's dense limit, and answers,
-//! also a prompt past that limit (its rows read the cells the indexer selects). How close its logits are to the CPU reference is judged in
-//! `ares-model` (`tests/qwen4_dense.rs`); its weights are made up, so its text is not.
+//! also a prompt past that limit (its rows read the cells the indexer selects). How close its
+//! logits are to the CPU reference is judged in `ares-model` (`tests/qwen4_dense.rs`); its
+//! weights are made up, so its text is not.
 //!
 //! Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE` names the device (default 0), `ARES_TEST_PORT`
 //! the first of the ports on 127.0.0.1 the tests listen on (default 18991).
@@ -22,7 +23,7 @@ use serde_json::json;
 mod common;
 
 #[test]
-fn a_dense_qwen4_loads_on_the_dense_pipeline_and_answers_within_its_dense_limit() {
+fn a_dense_qwen4_loads_on_the_dense_pipeline_and_answers_past_its_dense_limit() {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
         eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
         return;

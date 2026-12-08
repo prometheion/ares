@@ -1517,10 +1517,6 @@ mod tests {
         assert!(NgramShape { ty: GgmlType::Q6_K, row_dim: 256, heads: 10, ..s }.check().is_ok());
     }
 
-    /// The budget of a row is at most [`SELECT_MAX_PICKS`] blocks: the selection keeps its picks
-    /// in a list of `top_k / block + 2` words sized by that (#236). Past it the list would
-    /// overflow, so the shape is refused; this also narrows the cells of a budget in small
-    /// blocks (blocks of 1 take at most 4096 cells).
     /// The widths of `ares_cuda`'s check (#254): any key width up to 256 and up to 8192 query
     /// values a row.
     #[test]
@@ -1536,6 +1532,10 @@ mod tests {
         }
     }
 
+    /// The budget of a row is at most [`SELECT_MAX_PICKS`] blocks: the selection keeps its picks
+    /// in a list of `top_k / block + 2` words sized by that (#236). Past it the list would
+    /// overflow, so the shape is refused; this also narrows the cells of a budget in small
+    /// blocks (blocks of 1 take at most 4096 cells).
     #[test]
     fn the_indexer_budget_is_at_most_the_selections_picks() {
         let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };

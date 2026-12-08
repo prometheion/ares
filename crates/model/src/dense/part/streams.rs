@@ -9,12 +9,11 @@
 //! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers reads through the
 //! chain of separate kernels in place (`blocks/mixer.rs`), its products exact
 //! (`ares_gpu::Kernels::matvec_exact`), in pieces as well. A tensor split and the drafters are
-//! refused by name (not built for several streams yet). Split by
-//! layers, a device hands its rows over with the write of its last half taken in, and every
-//! group of a step's rows starts in `x`. A row past the
-//! indexer's dense limit is refused by name: the selection of the cells it reads is not on the
-//! dense pipeline yet, and within the limit every row reads all its cells, which is what the
-//! attention without the indexer computes.
+//! refused by name (not built for several streams yet). Split by layers, a device hands its
+//! rows over with the write of its last half taken in, and every group of a step's rows starts
+//! in `x`. Within the indexer's dense limit every row reads all its cells, which is what the
+//! attention without the indexer computes; a row past it reads the cells the indexer selects
+//! (`part/index.rs`).
 
 use ares_gpu::{DevicePtr, Gpu, Kernels as _, MixerKernels as _, MixerMatrix, ReadWrite};
 use ares_gpu::{LayerKernels as _, Stream as _};

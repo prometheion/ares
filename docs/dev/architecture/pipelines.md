@@ -76,6 +76,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | Drafting: DFlash | `part/dflash.rs` | `part/dflash.rs` | Twice (tap, inject, pass, no pass) |
 | The prompt cache: checkpoints, page copies, transfers | `part/resume.rs` | `resume.rs`, `part/resume.rs` | Shared block (`blocks/slots.rs`), two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` in `Part::enqueue_blocks` | none | Pipeline in a model. The mixture lacks it |
+| How far a long step has got (#86): the share the conductor reads about once a second (`StepContext::share`) | `part/progress.rs`: the part that holds the output head records an event behind each block of a prompt step that launches block by block (more than 16 rows; under a layer split behind each block of each group, under a tensor split on every part, the most of them counting), and its wait (`DeviceModel::wait_sharing`) goes through them | `runtime/pass.rs`: a pass raises the share as it goes through the micro-batches of its layers; a step on lent VRAM that is not a pass says nothing until it ends (#86's rest) | Twice, over the runtime's one share and `share_of` |
 | The backend | generic over `B: Gpu` | `ares-cuda` directly | The mixture has no Vulkan |
 | Sessions for tests and tools | `session.rs`, `harness.rs` | `session.rs` | Twice in part; a harness per pipeline is right |
 | Configuration and tensors from the file | `config.rs`, `weights.rs` | `config.rs`, `weights.rs` | Architecture |
@@ -436,8 +437,8 @@ parentheses where an agent runs now):
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
   (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
-  indexer's dense limit; a tensor split, an MTP block, DFlash and a row past the limit are
-  refused by name; a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  indexer's dense limit; a tensor split, an MTP block and DFlash are refused by name (a row
+  past the limit was until chunk C); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
   layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
@@ -464,7 +465,8 @@ parentheses where an agent runs now):
   Vulkan: the rows before the first near tie of a selection within 3e-3 to 7e-3 of the
   reference, every pick its best or within 0.02 of the RMS of it; through the executor on one
   card and split by layers (whole and in groups) every pick within 0.003. The server's cap at
-  the dense limit is gone. *Left*: the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  the dense limit is gone. A dense prompt step says how far it has got while the host waits
+  (#86, `dense/part/progress.rs`, the map's row). *Left*: the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual

@@ -15,9 +15,9 @@
 //! a peer where two devices share a layer.
 //!
 //! What is not on the dense pipeline yet is refused by name: a file with experts (the mixture
-//! pipeline's), the n-gram block, an MTP block, a tensor split (the split by layers runs), and
-//! rows past the indexer's dense limit (within it a row reads all its cells, which is the
-//! attention without the indexer).
+//! pipeline's), the n-gram block, an MTP block and a tensor split (the split by layers runs).
+//! Within the indexer's dense limit a row reads all its cells, which is the attention without
+//! the indexer; past it, the cells the indexer selects (`dense/part/index.rs`).
 
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
