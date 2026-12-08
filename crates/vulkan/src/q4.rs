@@ -530,10 +530,13 @@ impl Q4Kernels {
     /// 512), matrices of weight types, on a device with the shared memory of the second launch.
     ///
     /// Unlike `ares_cuda::Q4Kernels::reads_fused` this does not say a read should take them:
-    /// this first version decodes each weight from device memory where CUDA's stages the
-    /// matrices in shared memory, and it is two to five times slower than the separate kernels
-    /// on every device measured (`docs/dev/experiments/vulkan-mixture-kernels.md`), so
-    /// `ares_gpu`'s choice is the separate kernels.
+    /// the read is 1.5 to 4.5 times slower than the separate kernels on every device measured,
+    /// although it stages the F32, F16, BF16 and Q8_0 matrices in shared memory as CUDA's does
+    /// (`shaders/q4_stage.glsl`; other types are decoded from device memory). The slow half is
+    /// the first launch (`q4_read_down.comp`), for a reason not found yet: with no matrix
+    /// loads and no decode it still takes 125 us where the same launch without matrix rows
+    /// takes 24 (`docs/dev/experiments/vulkan-mixture-kernels.md`). So `ares_gpu`'s choice is
+    /// the separate kernels.
     pub fn fused_read_fits(&self, hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
         self.reads.is_some()
             && (1..=READ_MAX_STREAMS).contains(&hc)
