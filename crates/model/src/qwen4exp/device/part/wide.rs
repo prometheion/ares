@@ -502,6 +502,7 @@ impl Part {
                 n_in: w.shape.n_embd,
                 n_out: w.shape.n_experts,
                 at: router,
+                layout: ares_cuda::WeightLayout::File,
                 range: w.router_range,
             };
             self.wide_float(stream, &router, m, self.at(s.logits), rows)?;

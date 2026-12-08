@@ -27,8 +27,7 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Kernels, WeightRange};
+use ares_core::Ledger;
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
 };
@@ -38,34 +37,15 @@ use ares_runtime::ModelError;
 use super::choose::{Balance, Chooser, LayoutReport, Layouts, MatrixShape, Prep, Usage};
 use super::placement::{BlockSlice, DevicePlan, DraftPlan};
 pub(crate) use crate::blocks::arena::read_matrix;
-use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather, row_bytes};
+use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
 use crate::dense::tensors::{MixerTensors, Tensors};
 use crate::files::Matrix;
+use crate::pipeline::weights::{self, Arena, Item};
 
-/// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
-/// offset `at` of the arena, in `layout`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Mat {
-    pub ty: GgmlType,
-    pub n_in: u32,
-    pub n_out: u32,
-    pub at: u64,
-    pub layout: WeightLayout,
-    /// What the size of its weights leaves of the tile kernels (a float
-    /// matrix; any other takes them all).
-    pub range: WeightRange,
-}
-
-impl Mat {
-    /// The bytes of the matrix in the arena.
-    pub fn bytes(&self) -> u64 {
-        // The bytes of a layout are the same on every backend (`ares_quant::layout`).
-        Kernels::layout_bytes(self.ty, self.layout, self.n_out, self.n_in).unwrap_or(0)
-    }
-}
+pub(crate) use crate::pipeline::weights::Mat;
 
 /// A device's slice of a recurrent block.
 #[derive(Clone, Debug)]
@@ -145,57 +125,23 @@ pub(crate) struct MtpW {
     pub head: Mat,
 }
 
-/// One tensor of the arena.
-struct Item<'g> {
-    at: u64,
-    source: Source<'g>,
-    /// For a matrix in its device layout: its type, rows and columns. The
-    /// source is the matrix in the file's layout.
-    rearrange: Option<(GgmlType, u32, u32)>,
-}
-
-/// The arena being laid out.
+/// The arena being laid out (`pipeline/weights.rs`), with the chooser of the layouts.
 struct Layout<'g, 'c, B: Gpu> {
-    items: Vec<Item<'g>>,
-    len: u64,
+    arena: Arena<'g>,
     chooser: Chooser<'c, B>,
     /// What the matrices of the model's blocks are used for.
     model: Usage,
     /// How the norm in front of a half block is prepared for its products.
     normed: Prep,
-    ranges: Ranges,
 }
 
 impl<'g, B: Gpu> Layout<'g, '_, B> {
     fn push(&mut self, source: Source<'g>) -> u64 {
-        let at = self.len.next_multiple_of(ALIGN);
-        self.len = at + source.len();
-        self.items.push(Item { at, source, rearrange: None });
-        at
+        self.arena.push(source)
     }
 
     fn floats(&mut self, values: &[f32]) -> u64 {
-        self.push(Source::Floats(values.to_vec()))
-    }
-
-    /// A matrix of `n_out` rows of `n_in` values of `ty` whose bytes in the
-    /// file's layout are `source`, placed in `layout`.
-    fn matrix(
-        &mut self,
-        ty: GgmlType,
-        n_out: u32,
-        n_in: u32,
-        source: Source<'g>,
-        layout: WeightLayout,
-        range: WeightRange,
-    ) -> Mat {
-        self.chooser.placed(ty, layout, n_out, n_in);
-        let at = self.len.next_multiple_of(ALIGN);
-        let mat = Mat { ty, n_in, n_out, at, layout, range };
-        let rearrange = (layout == WeightLayout::Device).then_some((ty, n_out, n_in));
-        self.len = at + mat.bytes().max(source.len());
-        self.items.push(Item { at, source, rearrange });
-        mat
+        self.arena.floats(values)
     }
 
     /// The layouts for matrices of `shapes` that read the same input; `half`
@@ -220,15 +166,8 @@ impl<'g, B: Gpu> Layout<'g, '_, B> {
     /// Rows `rows` of `m` (range after range) as a matrix of its own.
     fn rows(&mut self, m: &Matrix<'g>, rows: Vec<Range<usize>>, layout: WeightLayout) -> Mat {
         let (ty, n_out, n_in) = rows_shape(m, &rows);
-        let source = match rows.as_slice() {
-            [one] => {
-                let size = row_bytes(m);
-                Source::Bytes(&m.bytes()[one.start * size..one.end * size])
-            }
-            _ => Source::Rows(*m, rows),
-        };
-        let range = self.ranges.of(m);
-        self.matrix(ty, n_out, n_in, source, layout, range)
+        self.chooser.placed(ty, layout, n_out, n_in);
+        self.arena.rows(m, rows, layout)
     }
 
     /// Columns `columns` of every row of `m` (range after range, whole blocks
@@ -236,12 +175,8 @@ impl<'g, B: Gpu> Layout<'g, '_, B> {
     /// own.
     fn columns(&mut self, m: &Matrix<'g>, columns: Vec<Range<usize>>, layout: WeightLayout) -> Mat {
         let n_in = columns.iter().map(|r| r.len()).sum::<usize>() as u32;
-        let source = match columns.as_slice() {
-            [one] if one.start == 0 && one.end == m.cols() => Source::Bytes(m.bytes()),
-            _ => Source::Columns(*m, columns),
-        };
-        let range = self.ranges.of(m);
-        self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range)
+        self.chooser.placed(m.ty(), layout, m.rows() as u32, n_in);
+        self.arena.columns(m, columns, layout)
     }
 }
 
@@ -257,7 +192,7 @@ fn one(range: Range<usize>) -> Vec<Range<usize>> {
 
 /// The shape of rows `rows` of `m` as a matrix of their own.
 fn rows_shape(m: &Matrix<'_>, rows: &[Range<usize>]) -> MatrixShape {
-    (m.ty(), rows.iter().map(|r| r.len()).sum::<usize>() as u32, m.cols() as u32)
+    weights::rows_shape(m, rows)
 }
 
 /// The shape of columns `columns` of `m` as a matrix of their own; they must
@@ -526,14 +461,15 @@ fn lay_out<'g, B: Gpu>(
     // The tensors are laid out twice: once for the chooser to see every
     // matrix and what the weights take in all, and, when it has probed
     // and decided, once more with the layouts it chose.
-    let ranges = Ranges::default();
-    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    let arena = Arena::with_ranges(Ranges::default());
+    let mut layout = Layout { arena, chooser, model, normed };
     tables(&mut layout, c, w, plan, draft, index)?;
-    let Layout { len, mut chooser, ranges, .. } = layout;
-    chooser.decide(len, balance.map(|b| (b, index)))?;
-    let mut layout = Layout { items: Vec::new(), len: 0, chooser, model, normed, ranges };
+    let Layout { arena, mut chooser, .. } = layout;
+    chooser.decide(arena.len, balance.map(|b| (b, index)))?;
+    let arena = Arena { items: Vec::new(), len: 0, ranges: arena.ranges };
+    let mut layout = Layout { arena, chooser, model, normed };
     let tables = tables(&mut layout, c, w, plan, draft, index)?;
-    let Layout { items, len, chooser, .. } = layout;
+    let Layout { arena: Arena { items, len, .. }, chooser, .. } = layout;
     Ok(Laid { items, len, tables, layouts: chooser.finish() })
 }
 
@@ -957,7 +893,9 @@ mod tests {
             Source::Bytes(bytes) => {
                 format!("bytes {} {}", bytes.as_ptr() as usize - base, bytes.len())
             }
-            Source::Rows(m, ranges) => format!("rows {} {} {ranges:?}", at(m), row_bytes(m)),
+            Source::Rows(m, ranges) => {
+                format!("rows {} {} {ranges:?}", at(m), crate::blocks::arena::row_bytes(m))
+            }
             Source::Columns(m, ranges) => {
                 format!("columns {} {} {} {:?} {ranges:?}", at(m), m.rows(), m.cols(), m.ty())
             }

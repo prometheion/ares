@@ -61,7 +61,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
 | Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or both devices on every layer, with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
-| Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `Mat`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `Mat`, `DeviceWeights`) | Twice (`Layout::{push, floats, rows, columns}`, `value_ranges`, `Mat`). Which tensor goes where is the architecture's |
+| Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `DeviceWeights`) | One arena and `Mat` since step 9 (`pipeline/weights.rs`: `Arena::{push, floats, matrix, whole, rows, columns}`); each pipeline's `Layout` wraps it (the dense one with its chooser). Which tensor goes where is the architecture's |
 | The layouts of the weights, measured at load | `choose.rs` (`Chooser`, `Layouts`, `Balance`) | none: every dense matrix in the file's layout | Pipeline in a model. The mixture lacks it |
 | Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime.rs`, `runtime/parts.rs` (`Meeting<T>`) | One since step 9: `pipeline/meeting.rs` (`Meeting<T>`, and `Tally<T>` on it, which `Balance` is) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
@@ -287,7 +287,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
    one rendezvous (done: `pipeline/meeting.rs`, the mixture's `Meeting<T>` with a limit of its
    own and arrivals that do not wait, and `Tally<T>` on it, where each device tells a value once
    a round, gives up for the default or goes on alone when one does not tell in time; the dense
-   `Balance` is a `Tally`); the weight arena's `Layout` and `Mat`; the halves of the `Model` and
+   `Balance` is a `Tally`); the weight arena's `Layout` and `Mat` (done: `pipeline/weights.rs`,
+   `Arena` and `Mat` with its layout, the mixture's always the file's; the dense arenas' digests
+   are those before); the halves of the `Model` and
    `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
 10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of

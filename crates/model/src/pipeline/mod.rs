@@ -4,6 +4,8 @@
 //!
 //! - [`profile`]: the device time of a step's kernels by a pipeline's phases.
 //! - `meeting`: the rendezvous of the parts of a model that open together.
+//! - `weights`: the arena of a device's weights and a matrix in it.
 
 pub(crate) mod meeting;
 pub mod profile;
+pub(crate) mod weights;

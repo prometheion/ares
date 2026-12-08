@@ -19,12 +19,15 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Device, DeviceBuffer, DevicePtr, ExpertShape, RecurrentShape, WeightRange};
+use ares_cuda::{
+    Device, DeviceBuffer, DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange,
+};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::invalid;
+use crate::pipeline::weights::Arena;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{
     Layer, Matrix, Mixer, MtpWeights, Projection, RecurrentWeights, StreamMixer, Weights,
@@ -65,19 +68,8 @@ impl LayerShare {
     }
 }
 
-/// A matrix on a device: `n_out` rows of `n_in` values of type `ty`, at
-/// offset `at` of the arena.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Mat {
-    pub ty: GgmlType,
-    pub n_in: u32,
-    pub n_out: u32,
-    pub at: u64,
-    /// What the size of a float matrix's weights leaves of the tile kernels, which hold
-    /// them as f16 (a wide step asks, `part/wide.rs`); [`WeightRange::Any`] for every other
-    /// type, and for every matrix of a layout that only measures sizes.
-    pub range: WeightRange,
-}
+/// A matrix on a device, in the file's layout (`pipeline/weights.rs`).
+pub(crate) use crate::pipeline::weights::Mat;
 
 /// A stream mixer: the offset of its norm weights (`f32`, a weight per value
 /// and stream) and its projections.
@@ -217,55 +209,35 @@ pub(crate) fn key_head_unit(c: &Config, r: &RecurrentWeights<'_>) -> usize {
     unit
 }
 
-/// An arena being laid out: what goes where.
+/// An arena being laid out: what goes where (`pipeline/weights.rs`), every matrix in the
+/// bytes the file stores.
 #[derive(Default)]
 struct Layout<'g> {
-    len: u64,
-    parts: Vec<(u64, Source<'g>)>,
-    /// The range of the weights of every float matrix, read for the layout that is
-    /// uploaded, not for the ones that only measure sizes (a pass over the bytes of every
-    /// float matrix).
-    ranges: Option<Ranges>,
+    arena: Arena<'g>,
 }
 
 impl<'g> Layout<'g> {
     fn push(&mut self, source: Source<'g>) -> u64 {
-        let at = self.len;
-        self.len = (at + source.len().max(1)).next_multiple_of(ALIGN);
-        self.parts.push((at, source));
-        at
+        self.arena.push(source)
     }
 
     fn floats(&mut self, values: &[f32]) -> u64 {
-        self.push(Source::Floats(values.to_vec()))
-    }
-
-    /// The range of the weights of `m`: of the whole matrix, also where a part holds some
-    /// of its rows or columns (no part of it is larger than the whole).
-    fn range(&mut self, m: &Matrix<'_>) -> WeightRange {
-        self.ranges.as_mut().map_or(WeightRange::Any, |ranges| ranges.of(m))
+        self.arena.floats(values)
     }
 
     fn matrix(&mut self, m: &Matrix<'g>) -> Mat {
-        let at = self.push(Source::Bytes(m.bytes()));
-        let range = self.range(m);
-        Mat { ty: m.ty(), n_in: m.cols() as u32, n_out: m.rows() as u32, at, range }
+        self.arena.whole(m)
     }
 
     /// Rows `rows` of `m`, range after range, as a matrix of their own.
     fn rows(&mut self, m: &Matrix<'g>, rows: Vec<Range<usize>>) -> Mat {
-        let n_out = rows.iter().map(Range::len).sum::<usize>() as u32;
-        let at = self.push(Source::Rows(*m, rows));
-        let range = self.range(m);
-        Mat { ty: m.ty(), n_in: m.cols() as u32, n_out, at, range }
+        self.arena.rows(m, rows, WeightLayout::File)
     }
 
     /// Columns `columns` of every row of `m` as a matrix of their own.
     fn columns(&mut self, m: &Matrix<'g>, columns: Vec<Range<usize>>) -> Result<Mat, ModelError> {
-        let n_in = columns_in(m, &columns)?;
-        let at = self.push(Source::Columns(*m, columns));
-        let range = self.range(m);
-        Ok(Mat { ty: m.ty(), n_in, n_out: m.rows() as u32, at, range })
+        columns_in(m, &columns)?;
+        Ok(self.arena.columns(m, columns, WeightLayout::File))
     }
 
     /// The key heads `heads` of a recurrent layer with their value heads: a
@@ -399,7 +371,8 @@ impl<'g> Layout<'g> {
             down_ty: moe.down.ty(),
         };
         shape.check()?;
-        let mut router_range = if streams { self.range(&moe.router) } else { WeightRange::Any };
+        let mut router_range =
+            if streams { self.arena.range(&moe.router) } else { WeightRange::Any };
         let router = match moe.router.ty() {
             _ if !streams => None,
             GgmlType::F32 => Some(self.push(Source::Bytes(moe.router.bytes()))),
@@ -412,7 +385,7 @@ impl<'g> Layout<'g> {
                 for (row, out) in values.chunks_exact_mut(cols).enumerate() {
                     moe.router.decode_row(row, out);
                 }
-                if self.ranges.is_some() {
+                if self.arena.ranges.is_some() {
                     let largest = values.iter().fold(0.0f32, |m, v| {
                         if v.is_nan() { f32::INFINITY } else { m.max(v.abs()) }
                     });
@@ -431,6 +404,7 @@ impl<'g> Layout<'g> {
                 n_in: c.n_embd as u32,
                 n_out: 1,
                 at: self.floats(&moe.shared_gate_inp),
+                layout: WeightLayout::File,
                 range: WeightRange::of_largest(largest),
             },
             gate: self.matrix(&moe.shared_gate),
@@ -490,14 +464,14 @@ pub(crate) fn layer_bytes(
 ) -> Result<u64, ModelError> {
     let mut layout = Layout::default();
     layout.layer(c, layer, &w.layers[layer], role, share)?;
-    Ok(layout.len)
+    Ok(layout.arena.len.next_multiple_of(ALIGN))
 }
 
 /// Bytes of the final mixer and the output head in an arena.
 pub(crate) fn head_bytes(w: &Weights<'_>) -> u64 {
     let mut layout = Layout::default();
     layout.head(w, None);
-    layout.len
+    layout.arena.len.next_multiple_of(ALIGN)
 }
 
 /// The dense weights of one device.
@@ -557,20 +531,20 @@ impl DeviceWeights {
         head: bool,
         order: Option<&[u32]>,
     ) -> Result<Self, ModelError> {
-        let mut layout = Layout { ranges: Some(Ranges::default()), ..Layout::default() };
+        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default()) };
         let on_device = shares
             .iter()
             .enumerate()
             .map(|(i, share)| layout.layer(c, first + i, &w.layers[first + i], role, share))
             .collect::<Result<Vec<_>, _>>()?;
         let head = head.then(|| layout.head(w, order));
-        let len = layout.len.max(ALIGN);
+        let len = layout.arena.bytes();
         ledger.reserve("qwen4exp dense weights", len)?;
         let arena = DeviceBuffer::new(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
-        for (at, source) in &layout.parts {
-            source.write(&arena, *at, &mut reader)?;
+        for item in &layout.arena.items {
+            item.source.write(&arena, item.at, &mut reader)?;
         }
         Ok(Self {
             arena,
@@ -593,17 +567,17 @@ impl DeviceWeights {
         w: &MtpWeights<'_>,
         output: (Mat, DevicePtr),
     ) -> Result<Self, ModelError> {
-        let mut layout = Layout { ranges: Some(Ranges::default()), ..Layout::default() };
+        let mut layout = Layout { arena: Arena::with_ranges(Ranges::default()) };
         let layer = layout.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
         let mixer = layout.mixer(&w.output_mixer);
         let mtp_in = layout.mtp_in(w)?;
-        let len = layout.len.max(ALIGN);
+        let len = layout.arena.bytes();
         ledger.reserve("qwen4exp MTP block weights", len)?;
         let arena = DeviceBuffer::new(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
-        for (at, source) in &layout.parts {
-            source.write(&arena, *at, &mut reader)?;
+        for item in &layout.arena.items {
+            item.source.write(&arena, item.at, &mut reader)?;
         }
         Ok(Self {
             arena,
