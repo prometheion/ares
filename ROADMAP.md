@@ -17,7 +17,6 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 - **K and V in RAM.** Qwen Sparse Attention reads a fixed amount a step, so K and V live in RAM and the VRAM goes to the expert tier.
 - **RAM in a fixed order.** K and V of running sequences come first, then the expert tier, then the prompt cache. The default context follows the RAM. A `--context` the RAM cannot hold, or one that leaves too little for the expert tier or the prompt cache, loads with a warning.
 - **Drafting on mixtures, MTP that never costs:**
-  - #171 the first links of a chain at every step;
   - #21 the drafted rows' experts read ahead (the trees themselves come in step 3);
   - #205 every drafter at once where VRAM allows (on a dense Qwen4 with K and V in RAM: MTP, DFlash and n-gram together), and each drafter's quantization chosen against its size (Q4_K_M, Q3, Q2);
   - #192 the MTP block's experts in the tiers, and what the block still costs;
@@ -35,7 +34,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
   - #245 the near pages of K and V for the running request, not idle conversations;
   - #246 a long conversation's next turn that loses its tail, and says nothing;
   - #248 a RAM tier that holds every expert the RAM allows, so prompts stop reading the drive.
-- **Correctness first:** #266 the MTP block's drafts leave the reference since 3f7d051d; #267 a cancel answered too late yet the read was cancelled; #237 the far pages of a history need room at the prompt cache's floor; #260 a checkpoint's parent deeper than itself.
+- **Correctness first:** #267 a cancel answered too late yet the read was cancelled; #237 the far pages of a history need room at the prompt cache's floor; #260 a checkpoint's parent deeper than itself.
 - **The decode step's host overhead:** #219 graphs made at load, with misses read by the device from page-locked RAM (after Strata).
 - **Speed:** #193 the stream mixers' bandwidth, #265 the dense part's small launches, #251 the delta rule in prompts in chunks on tensor cores, #196 two cards slower than one on long prompts.
 - **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
@@ -61,7 +60,7 @@ The dense Qwen4 (below, "Models" and step 2), DFlash and the prompt cache on mix
 - **Draft trees, in this order:**
   1. #14 few-row kernels: a step of 8 to 16 rows should cost little more than one. Trees and chains gain only when that holds, on dense and mixture models alike.
   2. #21 draft trees as a shared block: one verification for every drafter (DFlash, MTP, n-gram) and both pipelines, the tree filled from the DFlash lattice with MTP links mixed in, and on mixtures the tree's experts read ahead.
-  3. DFlash on mixtures: #230 the taps of a model with hyper-connections, #22 on a split by layers, #74 its rows on the device, #75 draft rows across a tile's edge.
+  3. DFlash on mixtures: #230 the taps of a model with hyper-connections, #22 on a split by layers, #74 its rows on the device.
 - **The prompt cache:**
   - #161 resume a prompt at its end: an agent turn asked again;
   - #29 a stop that does not wait for the drive;
@@ -96,7 +95,6 @@ Parity comes through the two pipelines. Once both work only through the GPU inte
 
 Other open issues:
 - **Wiring the mixture kernels in:** #214 how a step hands missing experts to the decode kernels.
-- **Bugs:** #182 a decode slowdown after a long sequence on RDNA4.
 - **Integrated GPUs and drivers:** #255 a step that outlasts the driver's timeout, #256 Intel's subgroup width, #257 buffers above maxBufferSize.
 - **Speed and smaller items:** #42 (with AMD, NVIDIA-through-Vulkan and quantizer speed folded in), #143, #155.
 
@@ -110,7 +108,7 @@ Other open issues:
 
 ## Tests
 
-Hardware checks run between the steps above, not as a step of their own. Test fixes: #155, #168, #221, #224, #225, #235, #259.
+Hardware checks run between the steps above, not as a step of their own. Test fixes: #155, #168, #224, #225, #235, #259.
 
 ## When Qwen4 is complete
 
@@ -121,5 +119,4 @@ When Qwen4-Flash and Qwen4-27B are released and run, **Qwen3.8-Flash-Next and Qw
 - #45 LoRA and adapters per task.
 - #46 audio, video and Gemma 4.
 - #85 batch-invariant answers.
-- #87 the toolchain update.
 - #185 the n-gram table from another file.
