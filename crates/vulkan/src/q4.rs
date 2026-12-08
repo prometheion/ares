@@ -53,9 +53,48 @@ const READ_MAX_ROWS: u32 = 8;
 const READ_LO_VALUES: u32 = 4096;
 /// Rows of `down` a workgroup of the first launch takes.
 const READ_TILE_ROWS: u32 = 8;
-/// The shared memory of the second launch: `lo`, the gated values and the means.
-const READ_UP_SHARED_BYTES: u32 =
-    4 * (READ_LO_VALUES + READ_MAX_ROWS * READ_MAX_STREAMS * 32 + READ_MAX_ROWS * 32);
+/// The bytes of a stage of a matrix in shared memory (`q4_stage.glsl`'s `STAGE_WORDS`).
+const READ_STAGE_BYTES: u32 = 16384;
+/// The shared memory of the second launch: `lo`, the stage, the gated values and the means.
+const READ_UP_SHARED_BYTES: u32 = 4
+    * (READ_LO_VALUES + READ_MAX_ROWS * READ_MAX_STREAMS * 32 + READ_MAX_ROWS * 32)
+    + READ_STAGE_BYTES;
+
+/// Whether a read stages a matrix of `ty` in shared memory: the types a mixer's matrices come in
+/// (`q4_stage.glsl`); any other is decoded from device memory.
+fn staged(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0)
+}
+
+/// The bytes a run of `len` bytes takes in a stage (`stage_pitch` of `q4_stage.glsl`).
+fn stage_pitch(len: u64) -> u64 {
+    (len + 3 + 4) & !3
+}
+
+/// How the first launch stages a matrix of `ty` with rows of `row_bytes` whose runs are `pitch`
+/// bytes apart in the stage: the rows of a stage, at most the eight a workgroup reduces at once;
+/// 0 to decode it from device memory (also where its rows do not start on whole words, as
+/// `stage_runs` takes them).
+fn stage_rows(ty: GgmlType, row_bytes: u64, pitch: u64) -> u32 {
+    if staged(ty) && row_bytes.is_multiple_of(4) {
+        (u64::from(READ_STAGE_BYTES) / pitch).min(u64::from(READ_TILE_ROWS)) as u32
+    } else {
+        0
+    }
+}
+
+/// The rows of `up` (rows of `row_bytes`) a stage of the second launch holds: a divisor of 32;
+/// 0 to decode it from device memory.
+fn unit_rows(ty: GgmlType, row_bytes: u64) -> u32 {
+    if !staged(ty) {
+        return 0;
+    }
+    let mut unit = 32u32;
+    while unit > 0 && stage_pitch(u64::from(unit) * row_bytes) > u64::from(READ_STAGE_BYTES) {
+        unit /= 2;
+    }
+    unit
+}
 
 /// A matrix of a stream mixer on the device, of any weight type: `ares_cuda::MixerMatrix`.
 #[derive(Clone, Copy, Debug)]
@@ -571,6 +610,20 @@ impl Q4Kernels {
             check_alignment("read", ptr, 16)?;
         }
         let tiles = if norm.is_some() { rank.div_ceil(READ_TILE_ROWS) } else { 0 };
+        // The stage: runs of n values of a row of `down` or `inject`, as many rows as it holds.
+        let (stage, pitch) = match norm {
+            Some((_, _, down, inject)) => {
+                let run = |m: MixerMatrix| m.ty.bytes_for(u64::from(n)).unwrap_or(u64::MAX / 2);
+                let pitch = stage_pitch(run(down).max(inject.map_or(0, run)));
+                let rows_of = |m: MixerMatrix| {
+                    let row = m.ty.bytes_for(u64::from(hc * n)).unwrap_or(1);
+                    stage_rows(m.ty, row, pitch)
+                };
+                let inject_rows = inject.map_or(0, rows_of);
+                (rows_of(down) | (inject_rows << 8), pitch.min(u64::from(u32::MAX)) as u32)
+            }
+            None => (0, 0),
+        };
         let groups = if norm.is_some() {
             hc * (tiles + u32::from(inject != null))
         } else {
@@ -593,7 +646,9 @@ impl Q4Kernels {
             .u32(rank)
             .f32(eps)
             .u32(rows)
-            .u32(READ_TILE_ROWS);
+            .u32(READ_TILE_ROWS)
+            .u32(stage)
+            .u32(pitch);
         // SAFETY: the argument list matches q4_read_down.comp; the ranges are the caller's.
         unsafe { down_fn.launch(stream, self.grid(groups), args) }
     }
@@ -647,7 +702,8 @@ impl Q4Kernels {
             .u32(hc)
             .u32(n)
             .u32(rank)
-            .u32(rows);
+            .u32(rows)
+            .u32(unit_rows(up.ty, up.ty.bytes_for(u64::from(rank)).unwrap_or(u64::MAX / 64)));
         // SAFETY: the argument list matches q4_read_up.comp; the ranges are the caller's.
         unsafe { up_fn.launch(stream, self.grid(n / 32), args) }
     }

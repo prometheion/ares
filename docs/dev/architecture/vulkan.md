@@ -586,10 +586,13 @@ queue may run while a gate holds it.
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
 (refused by name), for up to eight streams of up to 4096 values and a rank of up to 512, every
 weight type decoded by `weight_value.glsl`, held to CUDA's within 1.3e-6 of the largest value
-(`crates/gpu/tests/mixture_traits.rs`). It reads each matrix once for the rows of a step, but
-decodes from device memory where CUDA stages the matrices in shared memory, and runs two to five
-times slower than the separate kernels on every device measured, so `ares_gpu` does not choose it
-(`reads_fused` is false); the rework is in the experiments file.
+(`crates/gpu/tests/mixture_traits.rs`). It reads each matrix once for the rows of a step; the types
+mixers come in (F32, F16, BF16, Q8_0) are staged in shared memory as CUDA stages them
+(`shaders/q4_stage.glsl`), the others decoded from device memory. Its second launch alone beats
+the whole separate chain for Q8_0 (2.2 to 3.0 times on the RTX 4070), but its first launch is slow
+for reasons not found yet, and the pair is 1.5 to 4.5 times slower than the separate kernels on
+every device measured, so `ares_gpu` does not choose it (`reads_fused` is false); the measurements
+and what was ruled out are in the experiments file.
 
 **The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
 `shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host

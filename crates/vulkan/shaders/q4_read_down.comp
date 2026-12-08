@@ -27,6 +27,9 @@
 #define VALUES 16
 #define ROW_GROUP 4
 #define MATRIX_ROWS 8
+#define STAGE_WORDS 4096
+
+#include "q4_stage.glsl"
 
 layout(local_size_x = THREADS) in;
 
@@ -47,6 +50,10 @@ layout(push_constant, std430) uniform Push {
     float eps;
     uint rows;
     uint tile_rows;
+    // Rows of the matrix a stage holds, for `down` and for `inject` (at most MATRIX_ROWS; 0:
+    // not staged), and the bytes between two of them in the stage.
+    uint stage_rows;
+    uint pitch;
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
@@ -173,19 +180,32 @@ void main() {
                 }
             }
         }
-        // The block's rows of the matrix against the group's values, MATRIX_ROWS at a time.
-        for (uint jr = 0; jr < nj; jr += MATRIX_ROWS) {
+        // The block's rows of the matrix against the group's values, MATRIX_ROWS at a time, or a
+        // stage of them where the type is staged: each row's run of the values of stream c.
+        const uint stage_rows = is_inject ? (pc.stage_rows >> 8) : (pc.stage_rows & 0xFFu);
+        const uint step = stage_rows == 0 ? MATRIX_ROWS : stage_rows;
+        const uint run = uint(weight_row_bytes(ty, pc.n));
+        for (uint jr = 0; jr < nj; jr += step) {
+            uint lead = 0;
+            if (stage_rows != 0) {
+                barrier();
+                const uint64_t first = matrix + uint64_t(j0 + jr) * row_bytes + uint64_t(c) * run;
+                lead = stage_runs(first, row_bytes, run, min(step, nj - jr), pc.pitch);
+                barrier();
+            }
             float acc[MATRIX_ROWS * ROW_GROUP];
             [[unroll]] for (uint k = 0; k < MATRIX_ROWS * ROW_GROUP; k++) {
                 acc[k] = 0.0;
             }
             [[unroll]] for (uint m = 0; m < MATRIX_ROWS; m++) {
-                if (jr + m < nj) {
+                if (m < step && jr + m < nj) {
                     const uint64_t at = matrix + uint64_t(j0 + jr + m) * row_bytes;
                     [[unroll]] for (uint k = 0; k < VALUES; k++) {
                         const uint i = t + k * THREADS;
                         if (i < pc.n) {
-                            const float x = weight_value(at, ty, c * pc.n + i, pc.tables);
+                            const float x = stage_rows != 0
+                                ? staged_value(lead + m * pc.pitch, ty, i)
+                                : weight_value(at, ty, c * pc.n + i, pc.tables);
                             [[unroll]] for (uint r = 0; r < ROW_GROUP; r++) {
                                 acc[m * ROW_GROUP + r] += x * v[r][k];
                             }
@@ -197,7 +217,7 @@ void main() {
             if (t < MATRIX_ROWS * ROW_GROUP) {
                 const uint m = t / ROW_GROUP;
                 const uint row = g0 + t % ROW_GROUP;
-                if (jr + m < nj && row < pc.rows) {
+                if (m < step && jr + m < nj && row < pc.rows) {
                     const uint j = j0 + jr + m;
                     if (is_inject) {
                         stf(partials_inject, (uint64_t(row) * hc + c) * hc + j, total[t]);

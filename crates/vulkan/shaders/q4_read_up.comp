@@ -21,6 +21,9 @@
 #define MAX_ROWS 8
 #define MAX_STREAMS 8
 #define LO_VALUES 4096
+#define STAGE_WORDS 4096
+
+#include "q4_stage.glsl"
 
 layout(local_size_x = THREADS) in;
 
@@ -36,6 +39,8 @@ layout(push_constant, std430) uniform Push {
     uint n;
     uint rank;
     uint rows;
+    // Rows of `up` a stage holds (a divisor of 32); 0: `up` is not staged.
+    uint unit_rows;
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
@@ -82,30 +87,46 @@ void main() {
     }
     barrier();
 
-    // Invocations 8 r to 8 r + 7 share value r of the group (a row of `up`), stream by stream.
+    // Invocations 8 r to 8 r + 7 share value r of the group (a row of `up`), stream by stream:
+    // a stage of `unit_rows` rows at a time where `up` is staged (one run of bytes: the rows of
+    // a group are contiguous), else all 32 from device memory.
     const uint lane = t & 7u;
     const uint i = t >> 3;
-    const uint64_t row_bytes = weight_row_bytes(pc.up_ty, pc.rank);
+    const uint row_bytes = uint(weight_row_bytes(pc.up_ty, pc.rank));
+    const uint unit = pc.unit_rows == 0 ? 32u : pc.unit_rows;
     for (uint c = 0; c < hc; c++) {
-        const uint64_t at = pc.up + (uint64_t(c) * pc.n + 32 * g + i) * row_bytes;
-        float acc[MAX_ROWS];
-        [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
-            acc[r] = 0.0;
-        }
-        for (uint j = lane; j < pc.rank; j += 8) {
-            const float x = weight_value(at, pc.up_ty, j, pc.tables);
+        for (uint u0 = 0; u0 < 32; u0 += unit) {
+            const uint64_t first = pc.up + (uint64_t(c) * pc.n + 32 * g + u0) * row_bytes;
+            uint o = 0;
+            if (pc.unit_rows != 0) {
+                barrier();
+                o = stage_runs(first, 0, unit * row_bytes, 1, stage_pitch(unit * row_bytes));
+                barrier();
+            }
+            const bool mine = i >= u0 && i < u0 + unit;
+            float acc[MAX_ROWS];
             [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
-                if (r < pc.rows) {
-                    acc[r] += x * lo[r * pc.rank + j];
+                acc[r] = 0.0;
+            }
+            if (mine) {
+                for (uint j = lane; j < pc.rank; j += 8) {
+                    const float x = pc.unit_rows != 0
+                        ? staged_value(o + (i - u0) * row_bytes, pc.up_ty, j)
+                        : weight_value(first + uint64_t(i - u0) * row_bytes, pc.up_ty, j, pc.tables);
+                    [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+                        if (r < pc.rows) {
+                            acc[r] += x * lo[r * pc.rank + j];
+                        }
+                    }
                 }
             }
-        }
-        [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
-            const float gate = subgroupClusteredAdd(acc[r], 8);
-            if (lane == 0 && r < pc.rows) {
-                const uint64_t x_at = (uint64_t(r) * hc + c) * pc.n + 32 * g + i;
-                precise float y = ldf(pc.xn, x_at) * sigmoid(gate);
-                mixed[(r * hc + c) * 32 + i] = y;
+            [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+                const float gate = subgroupClusteredAdd(acc[r], 8);
+                if (mine && lane == 0 && r < pc.rows) {
+                    const uint64_t x_at = (uint64_t(r) * hc + c) * pc.n + 32 * g + i;
+                    precise float y = ldf(pc.xn, x_at) * sigmoid(gate);
+                    mixed[(r * hc + c) * 32 + i] = y;
+                }
             }
         }
     }

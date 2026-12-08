@@ -12,6 +12,8 @@
 //! ```sh
 //! cargo run --release -p ares-vulkan --example vk_mixer_read_bench [device]
 //! ```
+//!
+//! `ARES_BENCH_PART=down` or `up` times that launch of the fused read alone in its column.
 
 use ares_core::GgmlType;
 use ares_vulkan::{
@@ -127,27 +129,33 @@ fn main() -> Result<()> {
                     let lo = zeros(4 * u64::from(rows * rank))?;
                     let loq = zeros(ares_quant::act::Layout::of(u64::from(rows * rank)).bytes)?;
                     let gate = zeros(4 * values)?;
+                    let part = std::env::var("ARES_BENCH_PART").unwrap_or_default();
                     let fused = time(&stream, &device, &mixers, |m| {
                         // SAFETY: buffers of the sizes the calls take.
                         unsafe {
-                            q4.read_down(
-                                &stream,
-                                r.ptr(),
-                                r2.ptr(),
-                                Some(ReadWrite { own: Some(own.ptr()), inj: inj.ptr() }),
-                                Some((
-                                    norm.ptr(),
-                                    xn.ptr(),
-                                    MixerMatrix { ptr: m.down, ty },
-                                    Some(MixerMatrix { ptr: m.inject, ty }),
-                                )),
-                                partials.ptr(),
-                                rows,
-                                hc,
-                                n,
-                                rank,
-                                1e-6,
-                            )?;
+                            if part != "up" {
+                                q4.read_down(
+                                    &stream,
+                                    r.ptr(),
+                                    r2.ptr(),
+                                    Some(ReadWrite { own: Some(own.ptr()), inj: inj.ptr() }),
+                                    Some((
+                                        norm.ptr(),
+                                        xn.ptr(),
+                                        MixerMatrix { ptr: m.down, ty },
+                                        Some(MixerMatrix { ptr: m.inject, ty }),
+                                    )),
+                                    partials.ptr(),
+                                    rows,
+                                    hc,
+                                    n,
+                                    rank,
+                                    1e-6,
+                                )?;
+                            }
+                            if part == "down" {
+                                return Ok(());
+                            }
                             q4.read_up(
                                 &stream,
                                 xn.ptr(),

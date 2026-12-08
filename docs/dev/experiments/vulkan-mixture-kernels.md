@@ -86,6 +86,27 @@ workgroups.
 On the iGPU the separate kernels of Q8_0 run at 1 to 4 GB/s: the exact products at the required
 subgroup width of 32 (#256).
 
+**With the matrices staged in shared memory** (`shaders/q4_stage.glsl`: the runs of a stage loaded
+in 4-byte words, every load of an invocation issued before any store, then decoded from shared
+memory for F32, F16, BF16 and Q8_0; the same bits), on the local cards under `quiet.sh exclusive`
+(load 1.37 at the start, 1.04 at the end), microseconds a read and each launch alone
+(`ARES_BENCH_PART`):
+
+| device | shape, type | pair 1 / 8 rows | `read_down` alone 1 / 8 | `read_up` alone 1 / 8 | separate 1 / 8 |
+| --- | --- | --- | --- | --- | --- |
+| RTX 4070 | 4x2560x320 Q8_0 | 166 / 268 | 109 / 222 | 40 / 45 | 95 / 133 |
+| RTX 4070 | 4x2560x320 BF16 | 167 / 284 | 106 / 216 | 59 / 68 | 74 / 97 |
+| RTX 4070 | 4x2048x256 Q8_0 | 128 / 232 | 95 / 194 | 33 / 38 | 71 / 107 |
+| RTX 3060 | 4x2560x320 Q8_0 | 394 / 795 | 299 / 672 | 97 / 121 | 121 / 243 |
+| RTX 3060 | 4x2560x320 BF16 | 425 / 718 | 263 / 514 | 161 / 204 | 95 / 168 |
+
+The second launch alone now beats the whole separate chain for Q8_0 on both cards (2.2 to 3.0
+times on the RTX 4070); the first launch is the slow one, and not for its matrices: with no load of
+a matrix and no decode it still took 125 us on the RTX 4070, against 24 us with no matrix rows at
+all, so its cost is in how a workgroup's four rows of values, its sums and its reductions are
+laid out (a workgroup of 512 invocations with half the values each was slower). The fused pair
+stays slower than the separate kernels on every device measured and is not chosen.
+
 ## How a step hands the experts their misses (#214, 2026-12-08)
 
 `crates/vulkan/examples/vk_handoff_bench.rs`: a step of 40 layers, each a router (a fill of 1 MiB
