@@ -590,9 +590,19 @@ fn rms_normed(x: &[f64], weight: &[f32], eps: f32) -> Vec<f64> {
 #[test]
 fn the_indexer_pools_scores_and_carries_as_defined() {
     let Some(gpus) = gpus() else { return };
+    // The 35B's shape, and transformers' default for a dense Qwen4 (#254), whose scores read
+    // the queries from the buffer.
+    for (n_head, key_dim) in [(4, 128), (16, 256)] {
+        eprintln!("  {n_head} query heads of {key_dim}");
+        let shape = IndexerShape { n_head, key_dim, block: 4, top_k: 16, rope_dim: 64 };
+        indexer_pools_scores_and_carries(gpus, shape);
+    }
+}
+
+fn indexer_pools_scores_and_carries(gpus: &[Gpu], shape: IndexerShape) {
     let mut rng = Rng(13);
-    let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 16, rope_dim: 64 };
-    let (ih, id, b, half) = (4usize, 128usize, 4usize, 32usize);
+    let (ih, id, b) = (shape.n_head as usize, shape.key_dim as usize, shape.block as usize);
+    let half = shape.rope_dim as usize / 2;
     let eps = 1e-6f32;
     // Segment 0: slot 1, 6 rows from cell 130 (cells 128 and 129 carried), a window of drafts
     // with 3 accepted; segment 1: slot 0, 3 rows from cell 8, direct.

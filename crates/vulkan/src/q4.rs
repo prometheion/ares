@@ -232,6 +232,12 @@ impl KeyFormat {
     }
 }
 
+/// The widest key of the indexer. `ares_cuda::INDEXER_MAX_KEY_DIM`.
+pub const INDEXER_MAX_KEY_DIM: u32 = 256;
+/// The most values of a row's indexer queries. `ares_cuda::INDEXER_MAX_QUERY_VALUES`: the
+/// scores stage up to 4 heads of 128 in shared memory and read wider queries from the buffer.
+pub const INDEXER_MAX_QUERY_VALUES: u32 = 8192;
+
 /// The shapes of the indexer. `ares_cuda::IndexerShape`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexerShape {
@@ -286,11 +292,24 @@ impl IndexerShape {
 
     fn check(&self) -> Result<()> {
         let bad = |detail: String| Err(Error::invalid("indexer shape", detail));
-        if self.key_dim == 0 || !self.key_dim.is_multiple_of(32) || self.key_dim > 128 {
-            return bad(format!("key width {} (a multiple of 32, at most 128)", self.key_dim));
+        if self.key_dim == 0
+            || !self.key_dim.is_multiple_of(32)
+            || self.key_dim > INDEXER_MAX_KEY_DIM
+        {
+            return bad(format!(
+                "key width {} (a multiple of 32, at most {INDEXER_MAX_KEY_DIM})",
+                self.key_dim
+            ));
         }
-        if self.n_head == 0 || self.n_head > 4 {
-            return bad(format!("{} query heads (1 to 4)", self.n_head));
+        // The configuration word holds the heads in 8 bits.
+        if self.n_head == 0
+            || self.n_head > 255
+            || self.n_head * self.key_dim > INDEXER_MAX_QUERY_VALUES
+        {
+            return bad(format!(
+                "{} query heads of {} (at most {INDEXER_MAX_QUERY_VALUES} values together)",
+                self.n_head, self.key_dim
+            ));
         }
         if !matches!(self.block, 1 | 2 | 4) {
             return bad(format!("blocks of {} cells (1, 2 or 4)", self.block));
@@ -1502,6 +1521,21 @@ mod tests {
     /// in a list of `top_k / block + 2` words sized by that (#236). Past it the list would
     /// overflow, so the shape is refused; this also narrows the cells of a budget in small
     /// blocks (blocks of 1 take at most 4096 cells).
+    /// The widths of `ares_cuda`'s check (#254): any key width up to 256 and up to 8192 query
+    /// values a row.
+    #[test]
+    fn the_indexer_takes_any_width_up_to_its_staged_queries() {
+        let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };
+        for (n_head, key_dim) in [(4, 128), (16, 256), (1, 32), (32, 256), (255, 32), (64, 128)] {
+            let wide = IndexerShape { n_head, key_dim, rope_dim: key_dim.min(64), ..shape };
+            assert!(wide.check().is_ok(), "{n_head}x{key_dim}");
+        }
+        for (n_head, key_dim) in [(0, 128), (33, 256), (256, 32), (4, 288), (4, 0), (4, 100)] {
+            let error = IndexerShape { n_head, key_dim, ..shape }.check().unwrap_err().to_string();
+            assert!(error.contains("indexer shape"), "{n_head}x{key_dim}: {error}");
+        }
+    }
+
     #[test]
     fn the_indexer_budget_is_at_most_the_selections_picks() {
         let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 2048, rope_dim: 64 };

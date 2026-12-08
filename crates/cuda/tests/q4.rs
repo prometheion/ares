@@ -566,8 +566,17 @@ fn the_fused_read_takes_inject_in_another_type_than_down() {
 
 const ROPE: RopeParams = RopeParams { dim: 64, freq_base: 10_000_000.0, sections: [11, 11, 10, 0] };
 
+/// The 35B's indexer: 4 query heads of 128.
+const NARROW: (u32, u32) = (4, 128);
+/// transformers' default for a dense Qwen4: 16 query heads of 256 (#254).
+const WIDE: (u32, u32) = (16, 256);
+
 fn indexer_shape(top_k: u32) -> IndexerShape {
-    IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k, rope_dim: ROPE.dim }
+    indexer_shape_of(NARROW, top_k)
+}
+
+fn indexer_shape_of((n_head, key_dim): (u32, u32), top_k: u32) -> IndexerShape {
+    IndexerShape { n_head, key_dim, block: 4, top_k, rope_dim: ROPE.dim }
 }
 
 /// `(cos, sin)` of every rotated pair of a text cell.
@@ -635,8 +644,13 @@ struct HostSeq {
 /// Runs steps of three sequences, which begin at the positions `starts`, through the window
 /// and the commit and compares the pooled keys in the pool and the carried state with the
 /// oracle after every step.
-fn indexer_protocol(gpu: &Gpu, format: KeyFormat, starts: [usize; 3]) -> (f64, f64, f64) {
-    let shape = indexer_shape(2048);
+fn indexer_protocol(
+    gpu: &Gpu,
+    width: (u32, u32),
+    format: KeyFormat,
+    starts: [usize; 3],
+) -> (f64, f64, f64) {
+    let shape = indexer_shape_of(width, 2048);
     let (id, ih, block) = (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
     let half = ROPE.dim as usize / 2;
     let mut rng = Rng(0x0123_4567_89ab_cdef ^ format as u64);
@@ -856,9 +870,11 @@ fn the_indexer_window_and_commit_follow_the_sequences() {
         // window and the commit at positions past 2^20 and table entries past 8192, #236).
         let far = [8192 * 128 - 4, 2048 * 128 - 8, 4096 * 128 - 64];
         let runs = [KeyFormat::F32, KeyFormat::F16].map(|f| [(f, [0; 3]), (f, far)]);
-        for (format, starts) in runs.into_iter().flatten() {
-            let (u, pool, carry) = indexer_protocol(&gpu, format, starts);
-            eprintln!("  starts {starts:?}");
+        // The 35B's shape and transformers' default for a dense Qwen4 (#254).
+        let runs = [NARROW, WIDE].map(|w| runs.map(|r| r.map(|(f, s)| (w, f, s))));
+        for (width, format, starts) in runs.into_iter().flatten().flatten() {
+            let (u, pool, carry) = indexer_protocol(&gpu, width, format, starts);
+            eprintln!("  {} heads of {}, starts {starts:?}", width.0, width.1);
             report(&format!("indexer queries rel_max ({format:?} pool)"), u);
             report(&format!("pooled keys rel_max ({format:?} pool)"), pool);
             report("carried rotation rel_max", carry);
@@ -979,17 +995,22 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
         let gpu = Gpu::new(device);
         eprintln!("  {}", gpu.name());
         let mut rng = Rng(0x7e57_5e1e_c7ed_0001);
-        for (top_k, cells, format) in [
-            (8u32, 300usize, KeyFormat::F32),
-            (2048, 9000, KeyFormat::F32),
-            (2048, 9000, KeyFormat::F16),
-            (2048, 40_000, KeyFormat::F32),
-            (2048, 262_144, KeyFormat::F16),
+        for (width, top_k, cells, format) in [
+            (NARROW, 8u32, 300usize, KeyFormat::F32),
+            (NARROW, 2048, 9000, KeyFormat::F32),
+            (NARROW, 2048, 9000, KeyFormat::F16),
+            (NARROW, 2048, 40_000, KeyFormat::F32),
+            (NARROW, 2048, 262_144, KeyFormat::F16),
             // Past 2048 and 4096 pages of 128 cells: until 2026-12-07 the selection took 65 536
             // blocks at most, and a row past them wrote outside its shared memory (#236).
-            (2048, 600_000, KeyFormat::F16),
+            (NARROW, 2048, 600_000, KeyFormat::F16),
+            // Wider than 4 heads of 128: the queries staged in shared memory (#254).
+            (WIDE, 8, 300, KeyFormat::F32),
+            (WIDE, 2048, 9000, KeyFormat::F32),
+            (WIDE, 2048, 40_000, KeyFormat::F16),
         ] {
-            let shape = indexer_shape(top_k);
+            eprintln!("  {} heads of {}, {cells} cells, {format:?}", width.0, width.1);
+            let shape = indexer_shape_of(width, top_k);
             let (id, ih, block) =
                 (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
             let n_blocks = cells / block;

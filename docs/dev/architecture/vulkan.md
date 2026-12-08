@@ -666,10 +666,13 @@ within an ulp for the types whose value is a sum (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K).
 key pool and carried state, both key formats, and no key written for a replay. A workgroup of 64
 invocations takes an item (a query head or a completed block) with the sums of squares as trees
 in shared memory; the scores take an invocation per block with its dot products in the order of
-the values (CUDA spreads a block over a warp; a first version). Tested on both cards
-(`tests/q4.rs`): the queries and keys within 2e-6 of the definition (1e-3 for f16 keys), the
-scores within 1e-5 of the device's own queries and keys, the carried state after the commit
-exactly.
+the values (CUDA spreads a block over a warp; a first version). Any width a configuration may
+give, as on CUDA (#254: keys of up to 256 values, up to 8192 query values a row; the 35B has 4
+heads of 128, transformers' dense Qwen4 16 of 256): the scores stage a row's queries in shared
+memory up to 4 heads of 128 and read wider ones from the buffer, the same values in the same
+order. Tested on both cards (`tests/q4.rs`, at 4 heads of 128 and 16 of 256): the queries and
+keys within 2e-6 of the definition (1e-3 for f16 keys), the scores within 1e-5 of the device's
+own queries and keys, the carried state after the commit exactly.
 
 **The indexer's selection and its hand-over** (`Q4Kernels::select`, `hand_over`,
 `shaders/q4_select.comp`): CUDA's radix select of the K-th score with ties to the lowest block,

@@ -6,7 +6,9 @@ use ares_core::GgmlType;
 
 #[test]
 fn the_indexer_shapes_of_both_backends_agree() {
-    for (n_head, key_dim, block, top_k, rope_dim) in [(4, 128, 4, 2048, 64), (2, 64, 2, 64, 32)] {
+    for (n_head, key_dim, block, top_k, rope_dim) in
+        [(4, 128, 4, 2048, 64), (2, 64, 2, 64, 32), (16, 256, 4, 2048, 64)]
+    {
         let c = ares_cuda::IndexerShape { n_head, key_dim, block, top_k, rope_dim };
         let v = ares_vulkan::IndexerShape { n_head, key_dim, block, top_k, rope_dim };
         assert_eq!(c.dense_limit(), v.dense_limit());
@@ -23,6 +25,8 @@ fn the_indexer_shapes_of_both_backends_agree() {
     assert_eq!(ares_cuda::SELECT_MAX_BLOCKS, ares_vulkan::SELECT_MAX_BLOCKS);
     assert_eq!(ares_cuda::SELECT_MAX_PICKS, ares_vulkan::SELECT_MAX_PICKS);
     assert_eq!(ares_cuda::HAND_OVER_MAX_PIECES, ares_vulkan::HAND_OVER_MAX_PIECES);
+    assert_eq!(ares_cuda::INDEXER_MAX_KEY_DIM, ares_vulkan::INDEXER_MAX_KEY_DIM);
+    assert_eq!(ares_cuda::INDEXER_MAX_QUERY_VALUES, ares_vulkan::INDEXER_MAX_QUERY_VALUES);
     let hand = |r: u32| (r, 2 * r, 3, 4 * r, 5, 6);
     let c: Vec<ares_cuda::ListHandOver> = (0..3)
         .map(|r| {

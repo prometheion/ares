@@ -1027,8 +1027,23 @@ fn run_attention(
 #[test]
 fn a_chain_of_steps_matches_the_reference_layer_by_layer() {
     let Some(gpus) = gpus() else { return };
-    let synthetic = model();
-    let gguf = open("chain", &synthetic.bytes());
+    chain_of_steps(gpus, model(), "chain");
+}
+
+/// The chain of steps with transformers' default indexer of a dense Qwen4, 16 query heads of
+/// 256 (#254), which the block scores stage in shared memory on CUDA and read from the buffer
+/// on Vulkan.
+#[test]
+fn a_chain_of_steps_with_16_indexer_heads_of_256_matches_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    let mut synthetic = model();
+    synthetic.shape.indexer_heads = 16;
+    synthetic.shape.indexer_dim = 256;
+    chain_of_steps(gpus, synthetic, "chain-wide");
+}
+
+fn chain_of_steps(gpus: &[Device], synthetic: Synthetic, name: &str) {
+    let gguf = open(name, &synthetic.bytes());
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let reference = Reference::new(&c, &w);

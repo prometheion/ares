@@ -240,7 +240,9 @@ ARES_KERNEL ares_q4_indexer_commit(const AresStep* step, const Q4AttnRow* attn_r
 //
 // A warp computes one block at a time: lane l holds the values l, l + 32, ...
 // of the key and of the IH query heads, so a key is one coalesced read per 32
-// values. A thread block takes `span` consecutive blocks. IH <= 4, ID <= 128.
+// values. A thread block takes `span` consecutive blocks. IH <= 4, ID <= 128:
+// the queries of the row are in registers. Wider shapes take
+// ares_q4_block_scores_wide, which computes the same sums in the same order.
 #define Q4_SCORE_MAX_IH 4
 #define Q4_SCORE_LANE_VALUES 4
 
@@ -295,6 +297,68 @@ ARES_KERNEL ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u, con
                 }
                 score += fmaxf(ares_warp_sum(dot), 0.0f);
             }
+        }
+        if (lane == 0) {
+            out[j] = score;
+        }
+    }
+}
+
+// ares_q4_block_scores for wider shapes (more than 4 query heads, or keys of
+// more than 128 values; ID <= 256): the row's queries are staged in dynamic
+// shared memory (IH * ID f32, which the launch sizes), and a lane holds its
+// values of the key. Each head's dot product and the sum over the heads are
+// those of the register kernel, in the same order.
+#define Q4_WIDE_LANE_VALUES (Q4_MAX_ID / 32)
+
+ARES_KERNEL ares_q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u, const uint32_t* key_table,
+                                      const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0,
+                                      uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    extern __shared__ float uu[];
+    const Q4Geo g = q4_geo(cfg);
+    const uint32_t row = row0 + blockIdx.y;
+    const Q4AttnRow r = attn_rows[row];
+    const uint32_t n = r.pos + 1;
+    if (n <= dense_limit) {
+        return;
+    }
+    const uint32_t nb = n / g.block;
+    const uint32_t j0 = blockIdx.x * span;
+    if (j0 >= nb) {
+        return;
+    }
+    const uint32_t j1 = min(j0 + span, nb);
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
+    const uint32_t lane_values = g.id >> 5;
+
+    const float* ur = u + static_cast<size_t>(row) * g.ih * g.id;
+    for (uint32_t i = threadIdx.x; i < g.ih * g.id; i += blockDim.x) {
+        uu[i] = ur[i];
+    }
+    __syncthreads();
+    float* out = scores + static_cast<size_t>(blockIdx.y) * score_stride;
+    for (uint32_t j = j0 + warp; j < j1; j += warps) {
+        const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), r.table, j);
+        float p[Q4_WIDE_LANE_VALUES];
+#pragma unroll
+        for (int k = 0; k < Q4_WIDE_LANE_VALUES; k++) {
+            p[k] = 0.0f;
+            if (k < lane_values) {
+                p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
+                                           : reinterpret_cast<const float*>(key)[k * 32 + lane];
+            }
+        }
+        float score = 0.0f;
+        for (uint32_t e = 0; e < g.ih; e++) {
+            const float* ue = uu + static_cast<size_t>(e) * g.id + lane;
+            float dot = 0.0f;
+#pragma unroll
+            for (int k = 0; k < Q4_WIDE_LANE_VALUES; k++) {
+                if (k < lane_values) {
+                    dot = fmaf(ue[k * 32], p[k], dot);
+                }
+            }
+            score += fmaxf(ares_warp_sum(dot), 0.0f);
         }
         if (lane == 0) {
             out[j] = score;

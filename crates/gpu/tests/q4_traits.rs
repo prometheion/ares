@@ -126,8 +126,8 @@ impl<'a, B: Gpu> Step<'a, B> {
 /// carried, its rows certain (committed at once); the second from its start, a draft window
 /// (committed at the end of the step). The window, both commits, the block scores, the
 /// selection and the hand-over of its lists to items of an attention plan.
-fn indexer_step<B: Gpu>(device: &B::Device) -> Written {
-    let shape = IndexerShape { n_head: 3, key_dim: 64, block: 4, top_k: 16, rope_dim: 32 };
+fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Written {
+    let shape = IndexerShape { n_head, key_dim, block: 4, top_k: 16, rope_dim: 32 };
     let (heads, id) = (shape.n_head as usize, shape.key_dim as usize);
     let segments = [
         Segment { row0: 0, n_rows: 5, slot: 0, pos0: 37, direct: true },
@@ -427,10 +427,15 @@ fn the_indexer_and_the_ngram_block_give_the_same_on_both_backends_through_the_tr
         return;
     }
     let cuda = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
-    let (indexer_cuda, ngram_cuda) = (indexer_step::<Cuda>(&cuda), ngram_step::<Cuda>(&cuda));
+    // A narrow shape, and transformers' default for a dense Qwen4 (16 heads of 256, #254).
+    let widths = [(3, 64), (16, 256)];
+    let indexer_cuda = widths.map(|width| indexer_step::<Cuda>(&cuda, width));
+    let ngram_cuda = ngram_step::<Cuda>(&cuda);
     // The scores of the rows past the dense limit are there, and every one of those rows has
     // its picks.
-    assert!(indexer_cuda.floats[3].1.iter().any(|v| *v != 0.0), "scores");
+    for written in &indexer_cuda {
+        assert!(written.floats[3].1.iter().any(|v| *v != 0.0), "scores");
+    }
     let ordinals = ares_vulkan::test_devices().expect("the Vulkan loader");
     let Some(&ordinal) = ordinals.first() else {
         eprintln!("skipped on Vulkan: the switches leave no device (the reasons are above)");
@@ -438,9 +443,11 @@ fn the_indexer_and_the_ngram_block_give_the_same_on_both_backends_through_the_tr
     };
     leave_at_exit();
     let vulkan = ares_vulkan::Device::open(ordinal).unwrap();
-    let (indexer_vulkan, ngram_vulkan) =
-        (indexer_step::<Vulkan>(&vulkan), ngram_step::<Vulkan>(&vulkan));
-    agree("indexer", &indexer_cuda, &indexer_vulkan);
+    let indexer_vulkan = widths.map(|width| indexer_step::<Vulkan>(&vulkan, width));
+    let ngram_vulkan = ngram_step::<Vulkan>(&vulkan);
+    for (cuda, vulkan) in indexer_cuda.iter().zip(&indexer_vulkan) {
+        agree("indexer", cuda, vulkan);
+    }
     agree("n-gram", &ngram_cuda, &ngram_vulkan);
     // Keep the device to the end of the process (see `leave`).
     std::mem::forget(vulkan);
