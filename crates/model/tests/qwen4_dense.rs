@@ -579,7 +579,7 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
     for kv in [CacheFormat::F16, CacheFormat::Q8] {
         let opts = Options {
             kv: (kv, kv),
-            max_rows: 16,
+            max_rows: 24,
             logit_rows: 8,
             window_rows: 8,
             ..Options::default()
@@ -589,11 +589,19 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
         let tokens = model.shape.tokens(80, 9);
         let mut state = SequenceState::new(&config);
         let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
-        for n in [8usize, 1, 5, 12, 1, 1, 3, 9, 1, 7] {
+        for n in [8usize, 1, 5, 12, 1, 1, 3, 9, 1, 7, 17] {
             let step = &tokens[at..at + n];
             let segment =
                 [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
             let got = harness.step(&segment, step, &[n as u32 - 1]).unwrap();
+            // A step of a prompt launched block by block (past 16 rows) says how far it has
+            // got as the host waits, block by block, up to all of it (#86); a shorter one
+            // says nothing.
+            let (share, marks) = harness.progress();
+            match n > 16 {
+                true => assert_eq!((share, marks), (1_000_001, config.n_layer), "{n} rows"),
+                false => assert_eq!((share, marks), (0, 0), "{n} rows"),
+            }
             let window = reference.window(&state, step, LogitRows::Last).unwrap();
             let want = window.logits_of(n - 1).unwrap();
             worst = worst.max(rel_rms(&got, want));

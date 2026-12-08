@@ -12,6 +12,7 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use ares_core::Ledger;
 use ares_cuda::{PUSH_MAX_ROWS, PUSH_MAX_VALUES, Segment};
@@ -43,6 +44,7 @@ mod mtp;
 mod ops;
 mod products;
 mod profile;
+mod progress;
 mod resume;
 mod scratch;
 mod streams;
@@ -464,6 +466,9 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// The indexer of the attention blocks and what it keeps beside their pools, where they
     /// have one (`part/index.rs`).
     indexer: Option<index::Index<B>>,
+    /// The marks behind the blocks of a step of a prompt, which say how far it has got
+    /// (`part/progress.rs`), on the part that holds the output head.
+    progress: progress::Progress<B>,
     architecture: PhantomData<A>,
 }
 
@@ -797,6 +802,14 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
         });
+        // The marks of a step of a prompt: a block's of each group, where the part holds the
+        // output head.
+        let groups = match (placement.split, opts.pipeline_rows) {
+            (Split::Single, _) | (_, 0) => 1,
+            (_, per) => opts.max_rows.div_ceil(per) as usize,
+        };
+        let progress_marks = if w.head.is_some() { w.blocks.len() * groups } else { 0 };
+        let progress = progress::Progress::new(device, progress_marks)?;
         // The indexer's tables and kept keys, where a block of this part has an indexer.
         let indexer = match survey.indexer {
             Some(ix) if survey.attention_at.iter().flatten().any(|at| at.index.is_some()) => {
@@ -886,6 +899,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             streams,
             dense_limit,
             indexer,
+            progress,
             architecture: PhantomData,
         })
     }
@@ -1063,6 +1077,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             marks.begin();
         }
         self.generating = env.segments.iter().all(|s| !s.direct || s.n_rows == 1);
+        // A step of a prompt that launches block by block says how far it has got.
+        self.progress.arm(!self.generating && env.dims.n_rows > GRAPH_ROWS);
         self.prepare_kv(env)?;
         self.plan_groups(env)?;
         self.plans.clear();
@@ -1444,6 +1460,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         for i in 0..self.w.blocks.len() {
             self.enqueue_block(env, i)?;
+            self.progress.mark(env.stream)?;
         }
         // The next group's rows start from the residual alone: the write of this group's last
         // half goes into its rows now.
@@ -1719,7 +1736,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let Some(stream) = cuda.filter(|_| {
             self.use_graphs && !self.graphs.failed && self.marks.is_none() && rows <= GRAPH_ROWS
         }) else {
-            return (0..n_blocks).try_for_each(|i| block(self, i));
+            return (0..n_blocks).try_for_each(|i| {
+                block(self, i)?;
+                self.progress.mark(env.stream)
+            });
         };
         let mut step_graphs = std::mem::take(&mut self.graphs);
         let result = graphs::pieces(n_blocks).into_iter().try_for_each(|piece| {
@@ -1729,6 +1749,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         });
         self.graphs = step_graphs;
         result
+    }
+
+    /// Waits for `end`, behind everything of the step, saying how far a step of a prompt has
+    /// got in `share` as it goes (`part/progress.rs`).
+    pub fn wait_sharing(&self, end: &B::Event, share: &AtomicU32) -> Result<(), ModelError> {
+        self.progress.wait(end, share)
+    }
+
+    /// The marks the last step recorded behind its blocks, which its wait goes through.
+    pub fn progress_marks(&self) -> usize {
+        self.progress.used()
     }
 
     /// Whether steps of few rows run their blocks as CUDA graphs (`Part::enqueue_blocks`):

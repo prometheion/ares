@@ -1364,7 +1364,7 @@ impl<B: Backend> Worker<B> {
 
         // The one wait of the step.
         let wait_begun = Instant::now();
-        self.model.wait(end)?;
+        self.model.wait_sharing(end, &self.shared.share)?;
         times.readback_ns = wait_begun.elapsed().as_nanos() as u64;
 
         if let Some(profile) = &mut self.profile {

@@ -510,7 +510,10 @@ moves the count. A long step of one prompt is waited for in slices of a second
 whose one part is a prompt that still reports), and after each slice the
 conductor reports the share the model says it has done
 (`Executor::step_share`, from `StepContext::share`, which Flash-Next's pass
-raises after every micro-batch: the micro-batches of the model's layers done),
+raises after every micro-batch: the micro-batches of the model's layers done;
+and the dense pipeline's part that holds the output head as its wait goes
+through the events it recorded behind each block of a step of a prompt,
+`DeviceModel::wait_sharing` and `dense/part/progress.rs`, #86),
 and again at every pause of the pass. Steps of generation wait as before, and a
 model that says nothing of its steps costs one slice per long step. The bridge
 uses every event for the log and lets one go that finds the queue half full;
