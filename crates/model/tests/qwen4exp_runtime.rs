@@ -685,6 +685,46 @@ fn assert_near_the_reference(what: &str, path: &std::path::Path, prompt: &[u32],
     );
 }
 
+/// Asserts that `drafted`, an answer to `prompt` written with drafts, is `plain`, the one without,
+/// up to a near tie: where the two first part, both tokens are the reference's most likely one
+/// after the tokens they share or a near tie of it ([`is_near_best`] at [`LOGIT_ERROR`]). Two runs
+/// of a mixture give other bits where their arithmetic differs for reasons that are not the
+/// drafts: a miss the CPU computes in one run (8-bit rows) and the device in the other, as the
+/// measured choice of [`Serve::Measured`] goes by the times of the day, and the owners of the
+/// experts with both devices on every layer, which follow each load's free VRAM (GitHub issue
+/// #167). A draft that is accepted wrongly writes a token that is no near tie.
+fn assert_drafts_change_no_token(
+    what: &str,
+    path: &std::path::Path,
+    prompt: &[u32],
+    plain: &[u32],
+    drafted: &[u32],
+) {
+    assert_eq!(plain.len(), drafted.len(), "{what}: the answers' lengths");
+    let Some(parted) = plain.iter().zip(drafted).position(|(a, b)| a != b) else {
+        return;
+    };
+    let gguf = Gguf::open(path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let reference = Reference::new(&c, &w);
+    let shared: Vec<u32> = prompt.iter().chain(&plain[..parted]).copied().collect();
+    let window = reference.window(&SequenceState::new(&c), &shared, LogitRows::Last).unwrap();
+    let logits = window.logits_of(shared.len() - 1).unwrap();
+    let (a, b) = (plain[parted], drafted[parted]);
+    eprintln!(
+        "TIE {what}: the answers part at token {parted}: {a} without drafts, {b} with them, {:.3} \
+         and {:.3} of the RMS behind the reference's most likely token",
+        behind_the_best(logits, a),
+        behind_the_best(logits, b),
+    );
+    assert!(
+        is_near_best(a, logits, LOGIT_ERROR) && is_near_best(b, logits, LOGIT_ERROR),
+        "{what}: drafts changed token {parted} from {a} to {b}, which is no near tie \
+         ({plain:?} against {drafted:?})"
+    );
+}
+
 /// A prompt of `n` tokens of the vocabulary, from a seed.
 fn prompt(n: usize, seed: u64) -> Vec<u32> {
     Shape::small().tokens(n, seed).into_iter().map(|t| t % 80 + 10).collect()
@@ -2961,7 +3001,7 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
 /// A prompt read alone in a pass beside the MTP block, in a store with the CPU half: the pass's
 /// loan takes the block's slots before the model's, the block drafts nothing while the loan
 /// holds them, and once they are back its chains draft again; the reply is the one without the
-/// block, in every placement (#192).
+/// block up to a near tie ([`assert_drafts_change_no_token`]), in every placement (#192).
 #[test]
 fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
     if !enabled() {
@@ -3016,7 +3056,8 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
         assert!(stats.scratch_loans >= 1, "{placement:?}: no pass ran");
         assert!(stats.drafter_slots_lent > 0, "{placement:?}: the loan took none of the block's");
         assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
-        assert_eq!(drafted, plain, "{placement:?}: drafts changed the reply");
+        let what = format!("{placement:?}");
+        assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, &plain, &drafted);
     }
 }
 
@@ -3027,8 +3068,8 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
 /// the block's slots the model says its drafters are paused (`Flow::drafter_lent`,
 /// `Model::drafters_paused`), so no step that only drafts begins (`StoreStats::drafting_on_loan`:
 /// its links would find none of the block's experts and every draft would be rejected); once
-/// the loan is back the block drafts again, and the replies are those without it, in every
-/// placement (#192, review 1).
+/// the loan is back the block drafts again, and the replies are those without it up to a near tie
+/// ([`assert_drafts_change_no_token`]), in every placement (#192, review 1).
 #[test]
 fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_not_lent() {
     if !enabled() {
@@ -3103,7 +3144,10 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
             "{placement:?}: the block drafted while the loan held its slots"
         );
         assert!(first.is_some(), "{placement:?}: the block drafts nothing after the loan");
-        assert_eq!(drafted, plain, "{placement:?}: drafts changed the replies");
+        let what = format!("{placement:?}, the long prompt");
+        assert_drafts_change_no_token(&what, &gguf_path(1), &long, &plain.0, &drafted.0);
+        let what = format!("{placement:?}, the short one");
+        assert_drafts_change_no_token(&what, &gguf_path(1), &short, &plain.1, &drafted.1);
     }
 }
 
