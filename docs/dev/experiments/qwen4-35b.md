@@ -1128,3 +1128,24 @@ load) was 11,703 to 11,767 MiB on the 12,282 MiB cards with any drafter and 11,6
 11.52 GiB (11,796 MiB). The plan counts the block: with the new file as it is the room for expert slots is
 7.95 GiB against 8.12 without a drafter, and the step buffers 398.2 MiB against 371.2. The tester's RAM is a
 machine's (62.6 GiB, no container), so a container's limit, which `MemAvailable` would not show, is not his case.
+
+**Does the new block pay? A B A B on one card.** RTX 4070 alone, UD-Q4_K_XL, `--context 65536 --parallel 1
+--kv q8 --ram 14G`, A `--drafters none`, B `--drafters <the new file>` (kept as it is, from the first load
+above), the same expert profile for all, `quiet.sh exclusive`, loads 1.40 to 1.47 at the starts, 20:45 to
+20:55. A summary of a 1,129-token and of a 31,983-token text, 384 tokens, greedy, `cache_prompt: false`; each
+run its own load (the first B ran before the first A):
+
+| Run | 1k prompt tok/s | 1k decode tok/s | 1k drafts accepted | 32k prompt tok/s | 32k decode tok/s | 32k drafts accepted |
+| --- | --- | --- | --- | --- | --- | --- |
+| B0 | 923 | 84.4 | 183 of 280 (65 %) | 2068 | 91.7 | 207 of 331 (63 %) |
+| A1 | 1118 | 84.7 | | 2102 | 77.8 | |
+| B1 | 414 | 85.8 | 160 of 233 (69 %) | 1151 | 98.9 | 180 of 278 (65 %) |
+| A2 | 1021 | 86.3 | | 2114 | 77.0 | |
+| B2 | 981 | 104.8 | 202 of 306 (66 %) | 2063 | 90.7 | 205 of 332 (62 %) |
+
+B1's fill read from the drive (32.1 s against 14.0 to 14.4 for the others), so its prompts are the drive's.
+After a 32k text the block decodes 17 to 28 % faster (90.7 to 98.9 against 77.0 and 77.8); after 1k it is as
+fast in two runs and 22 % faster in one; prompts are 2 % slower at 32k and 4 to 17 % at 1k. 62 to 69 % of the
+drafts are accepted. The block of 2026-12-06 decoded stories 6 to 17 % faster on this card ("The MTP block's
+fixed costs" above), and its cost to short answers on one card (15 to 45 %) is what kept `mtp_by_default` off;
+short answers were not measured again here.
