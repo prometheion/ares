@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use ares_core::GgmlType;
 use ares_vulkan::{
     Args, DEFAULT_BATCH, Device, DeviceBuffer, DevicePtr, DeviceType, Error, Event, FIRST_BATCH,
-    HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module, PinnedBuffer,
-    Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
+    HostGate, HostRegistration, Kernels, LARGE_ALLOCATION, LargeAllocation, MAX_BATCH, Module,
+    PinnedBuffer, Result, StagingBuffer, Stream, Wait, device_count, devices, test_devices,
 };
 
 struct Gpu {
@@ -621,6 +621,49 @@ fn a_stream_holds_its_batches_to_a_budget_of_device_time() {
         assert!(submits >= 40, "{name}: {submits} batches");
         assert!(usual_submits <= 8, "{name}: {usual_submits} batches");
         device.profile_streams(false).unwrap();
+    }
+}
+
+/// Work behind a [`HostGate`] waits in the queue until the host opens the gate (#214): the
+/// work before the gate has run, the work after it has not, and opening the gate lets it run.
+/// A gate dropped while work waits for it opens first, so nothing waits for good.
+#[test]
+fn work_behind_a_host_gate_waits_for_the_host() {
+    if gpus().is_none() {
+        return;
+    }
+    for Gpu { device, .. } in &isolated() {
+        let name = &device.info().name;
+        let stream = Stream::new(device).unwrap();
+        let gate = HostGate::new(device).unwrap();
+        let a = DeviceBuffer::new(device, 4096).unwrap();
+        let before = Event::new(device).unwrap();
+        let after = Event::new(device).unwrap();
+        // SAFETY: the whole buffer, alive until the synchronisation below.
+        unsafe { stream.fill(a.ptr(), 1, 4096).unwrap() };
+        before.record(&stream).unwrap();
+        gate.wait(&stream, 1).unwrap();
+        // SAFETY: as above.
+        unsafe { stream.fill(a.ptr(), 2, 4096).unwrap() };
+        after.record(&stream).unwrap();
+        // Nothing else may use the queue while the gate is closed: a synchronous read would
+        // queue behind the waiting batch. The events tell.
+        before.synchronize().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!after.is_done().unwrap(), "{name}: the work behind the gate ran");
+        gate.open(1).unwrap();
+        stream.synchronize().unwrap();
+        let mut bytes = [0u8; 16];
+        a.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [2; 16], "{name}");
+        assert_eq!(gate.value().unwrap(), 1, "{name}");
+        // A gate dropped while work waits for it opens first.
+        gate.wait(&stream, 5).unwrap();
+        // SAFETY: as above.
+        unsafe { stream.fill(a.ptr(), 3, 4096).unwrap() };
+        stream.flush().unwrap();
+        drop(gate);
+        stream.synchronize().unwrap();
     }
 }
 

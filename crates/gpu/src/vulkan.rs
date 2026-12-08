@@ -109,6 +109,13 @@ impl crate::Device<Vulkan> for ares_vulkan::Device {
     fn unified_memory(&self) -> bool {
         ares_vulkan::Device::unified_memory(self)
     }
+
+    fn expert_handoff(&self) -> crate::ExpertHandoff {
+        match ares_vulkan::Device::handoff(self) {
+            ares_vulkan::Handoff::Split => crate::ExpertHandoff::Split,
+            ares_vulkan::Handoff::Gate => crate::ExpertHandoff::Gate,
+        }
+    }
 }
 
 impl crate::Stream<Vulkan> for ares_vulkan::Stream {

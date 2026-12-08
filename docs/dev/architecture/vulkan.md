@@ -571,7 +571,16 @@ bound. CUDA's bound (`EXPERT_MAX_POLLS`, about 4e9 polls) would hold the device 
 resets it (a TDR after 2 s on Windows, a job timeout and a lost device on amdgpu); a longer wait
 (`with_max_polls`) is for a route that can deliver during a launch, once one is measured to work.
 What reaches the kernels in time is the wiring's question (step 11): a step on Vulkan hands the
-experts' launch a record whose missing experts were uploaded or claimed before it was submitted.
+experts' launch a record whose missing experts were uploaded or claimed before it ran. How, by
+device (#214, `ares_vulkan::Handoff`, `ares_gpu::Device::expert_handoff`, measured with
+`examples/vk_handoff_bench.rs`, [`../experiments/vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md)):
+on a discrete card the step is split at a layer whose record may miss (the host waits for the
+record, enqueues the uploads and then the experts: 21 to 36 us a layer more on the RTX 4070, 3060
+and 5060 Ti); on unified memory the whole step is enqueued ahead and the layer's experts wait behind
+a `HostGate`, a timeline semaphore the host signals once it has written the misses where the device
+reads them (213 to 226 us a layer on the Arc iGPU against 246 to 334 split; on one queue an upload
+cannot run behind a closed gate, so a discrete card cannot take it). Nothing that waits for the
+queue may run while a gate holds it.
 
 **The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
 `shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host

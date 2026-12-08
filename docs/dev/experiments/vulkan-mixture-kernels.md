@@ -52,3 +52,31 @@ time), and the experts of 8 rows (1.6 to 1.8 times CUDA's, whose 8-row kernels a
 | selection, one row of 8192 cells | 16.1 | 16.9 | 0.95 |
 | block scores, one row of 262144 cells | 804.8 | 113.3 | 7.10 |
 | selection, one row of 262144 cells | 350.3 | 207.2 | 1.69 |
+
+## How a step hands the experts their misses (#214, 2026-12-08)
+
+`crates/vulkan/examples/vk_handoff_bench.rs`: a step of 40 layers, each a router (a fill of 1 MiB
+and its record copied to host memory) and experts (a copy of 8 MiB); per layer, the time it takes
+more than the same work with no host in it (`inline`) when the step is split at each layer (the
+host waits for the record, reads it, enqueues an upload of 1 KiB and the experts) and when the
+whole step is enqueued ahead with each layer's experts behind a gate the host opens
+(`HostGate`, a timeline semaphore it signals) once it has read the record. Fastest of 7 rounds,
+microseconds a layer; the local cards in the run above (load 1.39), the LLM host's in two runs
+(load 5.06 and 9.39):
+
+| device | inline | split | gate |
+| --- | ---: | ---: | ---: |
+| RTX 4070 | 28.6 | 49.9 (+21.3) | 45.7 (+17.1) |
+| RTX 3060 | 69.9 | 106.0 (+36.1) | 95.3 (+25.4) |
+| RTX 5060 Ti | 34.0 / 34.3 | 64.3 / 61.5 (+30.3 / +27.2) | 60.6 / 60.4 (+26.6 / +26.1) |
+| Arc iGPU | 437.4 / 440.6 | 683.2 / 774.5 (+245.8 / +333.8) | 663.2 / 653.3 (+225.8 / +212.7) |
+
+The gate saves 1 to 11 us a layer on the NVIDIA cards and 20 to 120 on the iGPU (i915's
+submissions and fences are slow), but whatever the device must do before the gate opens has to be
+written by the host itself: on one queue a copy cannot run behind a closed gate. So the choice
+(`ares_vulkan::Handoff::of`, `ares_gpu::Device::expert_handoff`): the gate on unified memory,
+where the host writes a missing expert where the device reads it, the split on a discrete card.
+Either costs only for layers whose record may miss. A kernel that polls host memory for the
+host's write (CUDA's way, and the third option of #214) is not measured: on this machine's NVIDIA
+driver it never sees the write (`src/mesh.rs`), and it holds the queue. Not measured on AMD (no
+card here).

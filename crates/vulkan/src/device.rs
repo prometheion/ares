@@ -527,6 +527,12 @@ impl Device {
         self.physical().unified_memory
     }
 
+    /// How a step on this device hands the experts' decode kernels a record whose misses the
+    /// host has seen to (#214): [`crate::Handoff::of`] its memory.
+    pub fn handoff(&self) -> crate::Handoff {
+        crate::Handoff::of(self.unified_memory())
+    }
+
     /// Free and total video memory as the driver sees it now. With
     /// `VK_EXT_memory_budget` (every current desktop driver) `free` is the
     /// heap's budget minus its usage, and other processes count against it;
