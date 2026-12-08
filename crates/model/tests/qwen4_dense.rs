@@ -627,12 +627,182 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
         );
         assert!(worst < 5e-2, "{kv:?}: logits {worst:.2e} from the reference");
         assert!(behind_most < 0.13, "{kv:?}: a pick {behind_most:.3} behind the reference's best");
-        // A row past the dense limit is refused by name.
-        let past = vec![tokens[0]; 8];
-        let segment =
-            [Segment { row0: 0, n_rows: 8, slot: 0, pos0: limit as i32 - 4, direct: true }];
-        let error = harness.step(&segment, &past, &[7]).unwrap_err().to_string();
-        assert!(error.contains("dense limit"), "{error}");
+        assert!(at < limit, "the text stays within the dense limit of {limit} cells");
+    }
+}
+
+/// Past the indexer's dense limit (Q7): T1 at the kernels' sizes (a budget of 128 cells, so
+/// rows select from cell 131 on) on the dense pipeline against the reference, its rows reading
+/// the cells the indexer selects: a prompt in steps of 16 rows to past twice the limit, rows
+/// of one, draft windows past the limit with some drafts accepted, and the rows after them; in
+/// K/V formats without and with a tile mean (exact entries, and the shadow rows of a window
+/// across a tile's leaving point). Every logit within a few hundredths of the reference's
+/// (relative RMS) and every pick its best or a near tie.
+#[test]
+fn the_dense_pipeline_selects_past_its_dense_limit_as_the_reference() {
+    if let Some(device) = common::gpu::gpu() {
+        past_the_limit_on(device);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        past_the_limit_on(device);
+    }
+}
+
+/// A choice of blocks whose last block taken and first left score within this of each other
+/// (relative) is a near tie: the device's scores, from inputs a few thousandths off the
+/// reference's, may order them the other way round.
+const SELECTION_TIE: f32 = 3e-2;
+
+/// The narrowest margin of a row's choice of blocks over the attention layers: the relative
+/// gap between the scores of the last block taken and the first left (the reference's
+/// `Observer::selection`).
+#[derive(Default)]
+struct Gaps(Vec<f32>);
+
+impl Gaps {
+    fn gap(&self, row: usize) -> f32 {
+        self.0.get(row).copied().unwrap_or(f32::MAX)
+    }
+}
+
+impl ares_model::qwen4exp::Observer for Gaps {
+    fn selection(&mut self, _layer: usize, row: usize, cells: &[u32], scores: &[f32]) {
+        if self.0.len() <= row {
+            self.0.resize(row + 1, f32::MAX);
+        }
+        let taken = |j: usize| cells.iter().any(|c| *c as usize / 4 == j);
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        let picked = order.iter().take_while(|j| taken(**j)).count();
+        if picked > 0 && picked < scores.len() {
+            let (a, b) = (scores[order[picked - 1]], scores[order[picked]]);
+            let gap = (a - b).abs() / a.abs().max(b.abs()).max(1e-6);
+            self.0[row] = self.0[row].min(gap);
+        }
+    }
+}
+
+fn past_the_limit_on<D: ares_gpu::GpuDevice>(device: &D) {
+    use ares_cuda::{CacheFormat, Segment};
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::Architecture;
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let model = dense_at_kernel_sizes(7);
+    let gguf = open("dense-past-limit", &model.bytes());
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    let limit = config.indexer.dense_limit();
+    let n_vocab = config.n_vocab;
+    for kv in [CacheFormat::F16, CacheFormat::Q8, CacheFormat::Q4] {
+        let opts = Options {
+            kv: (kv, kv),
+            max_rows: 16,
+            logit_rows: 16,
+            window_rows: 8,
+            ..Options::default()
+        };
+        let mut harness =
+            Harness::<D::Gpu, Architecture>::open(device, &dense, &tensors, &opts, 1, 640).unwrap();
+        let tokens = model.shape.tokens(560, 21);
+        let mut state = SequenceState::new(&config);
+        let (mut at, mut worst, mut behind_most, mut rows) = (0usize, 0.0f64, 0.0f64, 0usize);
+        // Until a row's choice of blocks is a near tie, the device reads the reference's cells
+        // and its logits are held as within the limit; after it, the cells it reads (and so
+        // the keys and values later rows read) may part from the reference's at that tie.
+        let (mut tight, mut tight_rows, mut tight_worst) = (true, 0usize, 0.0f64);
+        let mut judge = |got: &[f32], want: &[f32], gap: f32| {
+            let e = rel_rms(got, want);
+            tight &= gap >= SELECTION_TIE;
+            if tight {
+                tight_rows += 1;
+                tight_worst = tight_worst.max(e);
+            }
+            worst = worst.max(e);
+            behind_most = behind_most.max(behind(want, arg_max(got)));
+            rows += 1;
+        };
+        // (rows, drafts accepted): a direct step, or a window of the text's next token and
+        // drafts that are not the text's.
+        // Steps of 13 rows, so that blocks of 4 cells begin in one step and end in the next
+        // (the carry); draft windows across cells 384 and 512, where a tile leaves the newest
+        // cells a K/V format with a tile mean keeps exact (`q4`: 256), so that their rows from
+        // there on read it converted (the shadow rows of the tables).
+        let mut plan: Vec<(usize, Option<u32>)> = vec![(13, None); 22];
+        plan.extend([(1, None), (1, None), (5, None), (4, Some(2)), (1, None), (6, Some(0))]);
+        plan.extend([(1, None), (16, None), (15, None), (3, Some(3)), (1, None), (8, Some(1))]);
+        plan.extend([(16, None), (16, None), (14, None), (2, None), (6, Some(4))]);
+        plan.extend(vec![(16, None); 7]);
+        plan.extend(vec![(1, None); 10]);
+        plan.extend([(8, Some(5)), (1, None), (1, None)]);
+        for (n, window) in plan {
+            match window {
+                None => {
+                    let step = &tokens[at..at + n];
+                    let segment = [Segment {
+                        row0: 0,
+                        n_rows: n as u32,
+                        slot: 0,
+                        pos0: at as i32,
+                        direct: true,
+                    }];
+                    let wanted: Vec<u32> = (0..n as u32).collect();
+                    let got = harness.step(&segment, step, &wanted).unwrap();
+                    let mut gaps = Gaps::default();
+                    let want =
+                        reference.window_observed(&state, step, LogitRows::All, &mut gaps).unwrap();
+                    for row in 0..n {
+                        let got = &got[row * n_vocab..(row + 1) * n_vocab];
+                        judge(got, want.logits_of(row).unwrap(), gaps.gap(row));
+                    }
+                    reference.commit(&mut state, &want, n).unwrap();
+                    at += n;
+                }
+                Some(accepted) => {
+                    let mut drafts = vec![tokens[at]];
+                    drafts.extend(
+                        tokens[at + 1..at + n].iter().map(|t| (t + 7) % config.n_vocab as u32),
+                    );
+                    let segment = [Segment {
+                        row0: 0,
+                        n_rows: n as u32,
+                        slot: 0,
+                        pos0: at as i32,
+                        direct: false,
+                    }];
+                    let wanted: Vec<u32> = (0..n as u32).collect();
+                    let got = harness.step(&segment, &drafts, &wanted).unwrap();
+                    let mut gaps = Gaps::default();
+                    let want = reference
+                        .window_observed(&state, &drafts, LogitRows::All, &mut gaps)
+                        .unwrap();
+                    for row in 0..n {
+                        let got = &got[row * n_vocab..(row + 1) * n_vocab];
+                        judge(got, want.logits_of(row).unwrap(), gaps.gap(row));
+                    }
+                    let counted = accepted.max(1);
+                    harness.commit(&[counted]).unwrap();
+                    reference.commit(&mut state, &want, counted as usize).unwrap();
+                    at += counted as usize;
+                }
+            }
+        }
+        eprintln!(
+            "RES {backend} dense Qwen4 past the dense limit of {limit}, K/V {kv:?}: {at} cells; \
+             the {tight_rows} rows before the first near tie of a selection within \
+             {tight_worst:.2e} of the reference (relative RMS), all {rows} within {worst:.2e}; \
+             the picks at most {behind_most:.3} of the RMS behind its best"
+        );
+        assert_eq!(at, 515, "the text reaches past the dense limit");
+        assert!(tight_rows > limit, "rows past the limit before the first near tie");
+        assert!(tight_worst < 5e-2, "{kv:?}: logits {tight_worst:.2e} from the reference");
+        // Past a near tie the rows read other cells than the reference's now and then, and
+        // later rows other keys and values: their logits part by a few hundredths of their
+        // RMS, and the picks stay the reference's best or a near tie.
+        assert!(worst < 0.15, "{kv:?}: logits {worst:.2e} from the reference");
+        assert!(behind_most < 0.13, "{kv:?}: a pick {behind_most:.3} behind the reference's best");
     }
 }
 
@@ -700,7 +870,9 @@ fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
 /// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device and split by
 /// layers over two, whole and with the prompt handed over in groups of eight rows: every
 /// placement picks the reference's most likely token or a near tie of it, at every row of a
-/// prompt of 48 and of 30 tokens written after it.
+/// prompt of 160 and of 30 tokens written after it, past the indexer's dense limit of 131
+/// cells (the rows from there on read the cells the indexer selects, a group of a prompt
+/// handed over in groups each with its own lists).
 #[test]
 fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers() {
     use ares_cuda::{Device, Wait};
@@ -717,7 +889,7 @@ fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let prompt = model.shape.tokens(48, 13);
+    let prompt = model.shape.tokens(160, 13);
     let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
     if ares_cuda::device_count().unwrap_or(0) >= 2 {
         placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
@@ -739,13 +911,13 @@ fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers
                 "d",
                 &spread,
                 options,
-                128,
+                256,
             )
             .unwrap(),
         );
         let devices: Vec<Device> =
             ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
-        let mut session = Session::start(dense, devices, 1, 128, 256 << 20).unwrap();
+        let mut session = Session::start(dense, devices, 1, 256, 256 << 20).unwrap();
         let mut picks = Vec::new();
         for (i, chunk) in prompt.chunks(16).enumerate() {
             let rows = Rows {

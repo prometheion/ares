@@ -9,9 +9,11 @@
 //! carry (the final hidden state of the sequence's last row, which the
 //! block's keys and values of the next row are computed from).
 //!
-//! **A page** is copied whole, for every attention block and for the draft
-//! block's own array, because the cells of an entry lie in planes per head;
-//! cells past those the sequence has are not read before it writes them.
+//! **A page** is copied whole, for every attention block (its K and V, and its
+//! indexer's pooled keys where it has one) and for the draft block's own array,
+//! because the cells of an entry lie in planes per head; cells past those the
+//! sequence has are not read before it writes them. A sequence's indexer carry
+//! is in its slot of the arena, so in its checkpoints.
 //!
 //! **A replay** appends nothing: its rows read the cells that are cached
 //! already and only advance the recurrent state.
@@ -22,7 +24,7 @@ use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
 use super::{MTP_KV, Options, Part, geometry, invalid};
 use crate::blocks::recurrent;
 use crate::blocks::slots::{
-    self, CopyCounts, Declared, GroupDecl, PageGroup, Pages, Places, SlotLayout,
+    self, CopyCounts, Declared, GroupDecl, PageArray, PageGroup, Pages, Places, SlotLayout,
 };
 use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
@@ -92,7 +94,19 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
         };
         groups.push(GroupDecl { formats: MTP_KV, layers });
     }
-    Declared { checkpoint: checkpoint_bytes(c, placement, index, opts.state), groups, arrays: 0 }
+    // The pooled keys of the attention blocks with an indexer: an array per block, a slot per
+    // page.
+    let arrays = placement.devices[index]
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(layer, slice)| {
+            slice.as_ref().is_some_and(|s| c.is_attention(*layer) && !s.heads.is_empty())
+        })
+        .filter_map(|(layer, _)| c.indexer(layer))
+        .map(|ix| ix.page_bytes())
+        .sum();
+    Declared { checkpoint: checkpoint_bytes(c, placement, index, opts.state), groups, arrays }
 }
 
 impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
@@ -131,8 +145,21 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// Everything the part keeps per page: the K/V group of the attention
-    /// blocks and the MTP block's, both in the engine's pool of pages.
+    /// blocks and the MTP block's, both in the engine's pool of pages, and the
+    /// pooled keys of the blocks with an indexer, an array per block.
     fn pages(&mut self, pages: DevicePtr) -> Result<Pages<'_, B>, ModelError> {
+        let arrays = match &self.indexer {
+            Some(ix) => {
+                let bytes = ix.indexer.key_slot_bytes();
+                self.attention_at
+                    .iter()
+                    .flatten()
+                    .filter_map(|at| at.index)
+                    .map(|at| PageArray { base: pages.offset(at.key_pool), bytes })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         let kernels = self.attention.as_ref().ok_or_else(|| invalid("attention kernels"))?;
         let status = self.scratch.ptr().offset(self.s.status);
         let mut groups =
@@ -140,7 +167,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if let Some(m) = &mut self.mtp {
             groups.push(PageGroup { group: &mut m.layer.kv, pages, kernels, status, lags: false });
         }
-        Ok(Pages { groups, arrays: Vec::new(), count: self.n_pages })
+        Ok(Pages { groups, arrays, count: self.n_pages })
     }
 
     /// Carries out this part's share of a transfer of the prefix cache's level

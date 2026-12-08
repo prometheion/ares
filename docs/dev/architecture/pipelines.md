@@ -447,11 +447,24 @@ parentheses where an agent runs now):
   `q4synth`) runs against the reference on CUDA (`tests/qwen4_dense.rs`,
   `ARES_TEST_QWEN4_T2`: on the RTX 4070 within 3.9e-5, every pick the reference's; its made-up
   layers move its logits little, so T1 at the kernels' sizes stays the test that tells errors
-  apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens). *Left*: the indexer's selection past the dense limit (its window and
-  commit of the pooled keys in the dense part, the kept keys of a draft window and their
-  commit, and the step's plan of device-made lists, whose constructor is `ares-gpu`'s now,
-  `Plan::listed`, one body for both backends' plans, which the mixture builds its plans past
-  the limit with; the dense pipeline caps a sequence at the limit until then); the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens).
+  Since chunk C the dense pipeline selects past the dense limit (`dense/part/index.rs`): the
+  dense load lays out the indexer's weights (its two products read the normed input with the
+  attention's), the part keeps the pooled keys in the engine's pages behind each block's K and
+  V (so they go wherever the page goes: the prefix cache copies them as arrays of the page),
+  the carry in the sequence's slot (so in its checkpoints) and a draft window's raw keys in a
+  kept buffer until the window's commit; a group of a step with a row past the limit reads
+  device-made lists (`ares_gpu::Plan::listed` over `blocks::indexer::listed_rows`, the same
+  rows the mixture builds, with the shadow rows of a window across a tile's leaving point),
+  its tables from the indexer's copy, and each attention block's selection writes the lists
+  into the plan and hands them over. The indexer's kernels take any width a configuration
+  gives (#254: 16 heads of 256 is transformers' dense default). T1 past the limit
+  (`the_dense_pipeline_selects_past_its_dense_limit_as_the_reference`, 515 cells, K/V `f16`,
+  `q8`, `q4`, prompts in steps of 13, draft windows across a tile's leaving point) on CUDA and
+  Vulkan: the rows before the first near tie of a selection within 3e-3 to 7e-3 of the
+  reference, every pick its best or within 0.02 of the RMS of it; through the executor on one
+  card and split by layers (whole and in groups) every pick within 0.003. The server's cap at
+  the dense limit is gone. *Left*: the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
@@ -470,14 +483,15 @@ parentheses where an agent runs now):
   `DenseArchitecture`, planned with `dense::Shape`; what a builder does not run is its `Kind`'s
   and refused by name: a dense Qwen4's MTP block and image tower); the dispatch sends a
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
-  its indexer in the log, a sequence capped at the indexer's dense limit; `ares setup`'s rule
+  its indexer in the log (its whole context since chunk C, Q7); `ares setup`'s rule
   plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
   no single device holds a model whose architecture does not run under a tensor split
   (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
   outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
   by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
-  the cap, the split by layers and the refusals on the host; T1 served
-  by the `ares` binary on CUDA (`server/tests/real_qwen4_dense.rs`).
+  the whole context, the split by layers and the refusals on the host; T1 served
+  by the `ares` binary on CUDA, a prompt past the dense limit too
+  (`server/tests/real_qwen4_dense.rs`).
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`
   capability, the `before_step` and `make_room` hooks in the shared frame (step 9), the dense
   prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense
