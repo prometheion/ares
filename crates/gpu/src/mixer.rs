@@ -1,0 +1,164 @@
+//! The stream mixer (the hyper-connections of the `qwen4exp` architecture: a residual of several
+//! streams, read into a half block and written back from it) and the shared expert's gate
+//! ([`MixerKernels`]), and the exchange of two devices that both run every layer
+//! ([`ExchangeKernels`]), with `ares_cuda::Q4Kernels`'s methods (read `ares_cuda::q4` for what
+//! they compute).
+//!
+//! A read is either fused, two launches that stage the mixer's matrices in shared memory
+//! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them), or
+//! the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`). Both
+//! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
+//! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
+//! by name there.
+
+use ares_core::GgmlType;
+
+use crate::{Arrival, Departure, DevicePtr, Gpu, MixerMatrix, ReadWrite, Result};
+
+/// The stream mixer's kernels on a device, with `ares_cuda::Q4Kernels`'s methods of these
+/// names.
+///
+/// # Safety
+///
+/// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc, clippy::type_complexity)]
+pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
+    fn load(device: &B::Device) -> Result<Self>;
+    /// Whether [`MixerKernels::read_down`] and [`MixerKernels::read_up`] run a mixer of these
+    /// sizes and types on this device (`ares_cuda::Q4Kernels::reads_fused`, which depends on
+    /// the sizes alone; on Vulkan also on the device's shared memory).
+    fn reads_fused(&self, hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool;
+    /// The f32 values of the scratch between the two launches of a fused read.
+    fn read_partials(rows: u32, hc: u32, rank: u32) -> u64;
+    /// The flags [`MixerKernels::read_up`] sets in a peer's memory for `rows` rows of `n`
+    /// values.
+    fn read_flags(rows: u32, n: u32) -> u32;
+    unsafe fn stream_norm(
+        &self,
+        stream: &B::Stream,
+        r: DevicePtr,
+        norm: DevicePtr,
+        xn: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<()>;
+    unsafe fn stream_write(
+        &self,
+        stream: &B::Stream,
+        r: DevicePtr,
+        block_out: DevicePtr,
+        inj: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()>;
+    unsafe fn stream_write_norm(
+        &self,
+        stream: &B::Stream,
+        r: DevicePtr,
+        block_out: DevicePtr,
+        inj: DevicePtr,
+        norm: DevicePtr,
+        xn: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<()>;
+    unsafe fn squash(
+        &self,
+        stream: &B::Stream,
+        down: DevicePtr,
+        lo: DevicePtr,
+        n_values: u32,
+        hc: u32,
+    ) -> Result<()>;
+    unsafe fn gate_scale(
+        &self,
+        stream: &B::Stream,
+        y: DevicePtr,
+        s: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        n: u32,
+    ) -> Result<()>;
+    unsafe fn mix_quant(
+        &self,
+        stream: &B::Stream,
+        xn: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()>;
+    unsafe fn read_down(
+        &self,
+        stream: &B::Stream,
+        r_src: DevicePtr,
+        r_dst: DevicePtr,
+        write: Option<ReadWrite>,
+        norm: Option<(DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>)>,
+        partials: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+        eps: f32,
+    ) -> Result<()>;
+    unsafe fn read_up(
+        &self,
+        stream: &B::Stream,
+        xn: DevicePtr,
+        partials: DevicePtr,
+        up: MixerMatrix,
+        act: DevicePtr,
+        inj: Option<DevicePtr>,
+        peer: Option<Departure>,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+    ) -> Result<()>;
+}
+
+/// The exchange of two devices that both run every layer (the mixture's roles on two devices):
+/// partial outputs and route records written into the peer's memory with flags, with
+/// `ares_cuda::Q4Kernels`'s methods of these names.
+///
+/// # Safety
+///
+/// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc, clippy::type_complexity)]
+pub trait ExchangeKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
+    fn load(device: &B::Device) -> Result<Self>;
+    unsafe fn swap(
+        &self,
+        stream: &B::Stream,
+        push: Option<(Option<DevicePtr>, Option<DevicePtr>, Option<DevicePtr>, Departure)>,
+        wait: Option<(DevicePtr, u32, u32)>,
+        gate: Option<(DevicePtr, DevicePtr, DevicePtr)>,
+        zero: Option<DevicePtr>,
+        rows: u32,
+        n: u32,
+    ) -> Result<()>;
+    unsafe fn route_split(
+        &self,
+        stream: &B::Stream,
+        record: DevicePtr,
+        owner: DevicePtr,
+        own: DevicePtr,
+        peer: Departure,
+        zero: Option<(DevicePtr, u32)>,
+        cap: u32,
+    ) -> Result<()>;
+    unsafe fn route_recv(
+        &self,
+        stream: &B::Stream,
+        arrival: Arrival,
+        slot_table: DevicePtr,
+        cap: u32,
+    ) -> Result<()>;
+}

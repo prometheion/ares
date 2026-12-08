@@ -17,5 +17,9 @@ ares-vulkan = { path = "../vulkan" }
 ares-sampler.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# The layout of quantized activations, for the tests that read the f32 values of one.
+ares-quant = { path = "../quant" }
+
 [lints]
 workspace = true

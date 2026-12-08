@@ -8,7 +8,9 @@
 //!   record**: the picks and weights per row and the list of distinct experts with the rows that
 //!   picked each ([`RouteRecord`] reads a copy of it on the host). [`ExpertKernels::route_pruned`]
 //!   prunes the picks only the file holds, [`ExpertKernels::predict`] predicts the picks of later
-//!   layers, [`ExpertKernels::pick_rows`] picks for any number of rows.
+//!   layers, [`ExpertKernels::pick_rows`] picks for any number of rows, and
+//!   [`ExpertKernels::present`] and [`ExpertKernels::count_picks`] serve a drafter's layers
+//!   (`shaders/expert_drafter.comp`).
 //! - [`ExpertKernels::experts`] computes the picked experts through the layer's slot table, each
 //!   one's weights read once for all its rows, in every weight type, and adds the weighted sum to
 //!   the rows' outputs.
@@ -47,6 +49,7 @@ use crate::stream::Stream;
 use crate::weights::{self, Quantized, check_alignment};
 
 static EXPERT_ROUTE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_route.spv"));
+static EXPERT_DRAFTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_drafter.spv"));
 
 /// The most experts a layer may have: the router's selection takes one invocation per expert.
 pub const EXPERT_MAX_EXPERTS: u32 = 1024;
@@ -536,6 +539,8 @@ pub struct ExpertKernels {
     /// The decode kernels of the weight types: the router's logits are the F32 kernel's.
     quantized: Quantized,
     route: Function,
+    /// The drafter's two small kernels (`present`, `count_picks`).
+    drafter: Function,
     typed: Vec<Typed>,
     max_polls: u32,
     /// What [`ExpertKernels::measure`] and [`ExpertKernels::keep_choice`] chose, per shape.
@@ -601,6 +606,7 @@ impl ExpertKernels {
             device: device.clone(),
             quantized: Quantized::load(device)?,
             route: Module::load(device, EXPERT_ROUTE)?.function("main")?,
+            drafter: Module::load(device, EXPERT_DRAFTER)?.function("main")?,
             typed,
             max_polls: EXPERT_DEFAULT_POLLS,
             choices: Arc::new(Mutex::new(Vec::new())),
@@ -1003,6 +1009,56 @@ impl ExpertKernels {
         };
         // SAFETY: the caller's guarantees.
         unsafe { self.launch_route(stream, shape, args, None, routers.len() as u32) }
+    }
+
+    /// Writes a byte per expert of a layer into `present`: 1 where `slot_table` names a slot,
+    /// 0 where it has none. A drafter's layer routes with it as the pruning's bytes
+    /// ([`ExpertKernels::route_pruned`] with [`PruneRule::Skip`]), as on CUDA.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `slot_table` the layer's
+    /// `n_experts` entries (4-byte aligned), `present` `n_experts` bytes.
+    pub unsafe fn present(
+        &self,
+        stream: &Stream,
+        slot_table: DevicePtr,
+        present: DevicePtr,
+        n_experts: u32,
+    ) -> Result<()> {
+        check_alignment("slot table", slot_table, 4)?;
+        if n_experts == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(slot_table).ptr(present).u32(0).u32(n_experts).u32(n_experts);
+        // SAFETY: the argument list matches expert_drafter.comp; the ranges are the caller's.
+        unsafe { self.drafter.launch(stream, self.grid(n_experts.div_ceil(256)), args) }
+    }
+
+    /// Adds the router's picks of the record at `record` (for `n_rows` rows) to `counts`, a u32
+    /// per expert: whether pruning left them out or not, as the router made them.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `record` a route record of
+    /// `n_rows` rows of `shape` (4-byte aligned) that the router has written before on the
+    /// stream, `counts` `shape.n_experts` u32 (4-byte aligned).
+    pub unsafe fn count_picks(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        record: DevicePtr,
+        counts: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        shape.check()?;
+        check_rows(n_rows)?;
+        check_alignment("route record", record, 4)?;
+        check_alignment("pick counts", counts, 4)?;
+        let cap = shape.top_k * n_rows;
+        let args = Args::new().ptr(record).ptr(counts).u32(1).u32(cap).u32(shape.n_experts);
+        // SAFETY: the argument list matches expert_drafter.comp; the ranges are the caller's.
+        unsafe { self.drafter.launch(stream, self.grid(cap.div_ceil(256)), args) }
     }
 
     /// The router's logits for any number of rows, from activations in the layout of
