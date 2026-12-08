@@ -71,9 +71,13 @@ pub fn upload_f32(device: &Device, values: &[f32]) -> DeviceBuffer {
     upload(device, &f32_bytes(values))
 }
 
-/// Largest absolute difference, relative to the largest value of `reference`.
+/// Largest absolute difference, relative to the largest value of `reference`; infinite when a
+/// value of `got` is not finite (`f64::max` would pass over a NaN).
 pub fn rel_max(got: &[f32], reference: &[f64]) -> f64 {
     assert_eq!(got.len(), reference.len());
+    if got.iter().any(|g| !g.is_finite()) {
+        return f64::INFINITY;
+    }
     let scale = reference.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
     got.iter().zip(reference).fold(0.0f64, |m, (g, r)| m.max((f64::from(*g) - r).abs())) / scale
 }
