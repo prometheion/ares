@@ -1098,6 +1098,11 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
         unsafe { ares_cuda::Plan::on_device(self, base) }
     }
 
+    fn list_arrays(&self) -> (u64, u64) {
+        let layout = self.layout();
+        (layout.items, layout.ranges)
+    }
+
     crate::attention::listed_plan!(ares_cuda);
 }
 

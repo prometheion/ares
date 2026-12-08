@@ -78,9 +78,9 @@ use super::load::{
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
-use crate::blocks::indexer::{Carry, Indexer};
+use crate::blocks::indexer::{self, Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
-use ares_gpu::{Cuda, ListedRow};
+use ares_gpu::Cuda;
 
 use crate::blocks::invalid;
 use crate::blocks::kv;
@@ -95,9 +95,6 @@ use crate::qwen4exp::weights::{Moe, Weights};
 pub use crate::blocks::PAGE_ENTRY;
 
 pub use crate::blocks::mtp::MTP_KV;
-
-/// The most pieces a row's device-made list is cut into.
-const MAX_PIECES: u32 = 16;
 
 /// How many of a layer's experts in the file the measurement of the expert kernels times
 /// ([`Part::measure_experts`]): they are read from the file once, 12 to 35 MB for
@@ -1554,27 +1551,18 @@ impl Part {
         // the rows of the sequences and their keys' (`Frame::tables_bytes`).
         let shadows = kv.shadows(env.segments, &self.entries, stride);
         let shadow_base = 2 * self.opts.table_entries();
-        let step_pieces = (config.target_blocks / (n_rows * geo.kv_heads)).clamp(1, MAX_PIECES);
-        let alone_pieces = (config.target_blocks / geo.kv_heads).clamp(1, MAX_PIECES);
         let cap = ix.max_ranges(0);
         // Per row: its pieces of the converted list and of the exact list.
-        let mut rows = Vec::with_capacity(n_rows as usize);
-        for s in env.segments {
-            let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
-            let table = s.slot * stride;
-            let shadow = shadows.iter().find(|sh| sh.slot == s.slot);
-            for t in 0..s.n_rows {
-                let (row, pos) = (s.row0 + t, s.pos0 as u32 + t);
-                let need = (pos / ENTRY_CELLS + 1) as usize;
-                let (table, tiles) = match shadow.filter(|sh| pos >= sh.from) {
-                    Some(sh) => (shadow_base + table, &sh.entries[..need]),
-                    None => (table, &entries[table as usize..][..need]),
-                };
-                let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
-                let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
-                rows.push(ListedRow { row, table, pos, converted, exact });
-            }
-        }
+        let rows = indexer::listed_rows(
+            env.segments,
+            n_rows,
+            entries,
+            stride,
+            &shadows,
+            shadow_base,
+            config.target_blocks,
+            geo.kv_heads,
+        );
         let (plan, hands) =
             <Plan as ares_gpu::Plan<Cuda>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
         self.check_states(&plan)?;

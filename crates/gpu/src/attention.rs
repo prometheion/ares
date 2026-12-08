@@ -121,6 +121,10 @@ pub trait Plan<B: Gpu>: Clone + Send + std::fmt::Debug {
     fn bytes(&self) -> u64;
     /// Writes the arrays into `dst` (at least [`Plan::bytes`]).
     fn write(&self, dst: &mut [u8]);
+    /// Where [`Plan::write`] puts the items and the ranges of cells: what a plan of
+    /// device-made lists ([`Plan::listed`]) has the selection write its lists into and hand
+    /// them over to, as offsets from where the arrays are.
+    fn list_arrays(&self) -> (u64, u64);
     /// The arrays in a buffer of their own on `device`.
     fn upload(&self, device: &B::Device) -> Result<B::PlanBuffers>;
     /// The plan's buffers for arrays the caller wrote at `base` with [`Plan::write`].

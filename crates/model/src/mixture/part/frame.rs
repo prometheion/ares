@@ -15,8 +15,8 @@ use ares_runtime::ModelError;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
 
 use super::super::load::{LayerShare, Role};
-use super::{AttentionAt, MAX_PIECES, Options, RecurrentAt, wide};
-use crate::blocks::indexer::Indexer;
+use super::{AttentionAt, Options, RecurrentAt, wide};
+use crate::blocks::indexer::{self, Indexer, MAX_PIECES};
 use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 use crate::qwen4exp::Config;
@@ -942,15 +942,10 @@ fn plan_config(multiprocessors: u32) -> PlanConfig {
     PlanConfig { prompt_waves: 0, ..PlanConfig::for_multiprocessors(multiprocessors) }
 }
 
-/// The most partial states a plan of device-made lists takes (`Part::build_plan`, a
-/// step with a row past the dense limit): a row of a prompt has the step's pieces of
-/// converted entries (the plan's blocks over the rows, at least one) and one of exact
-/// entries, a row alone (a generated row, a row of a draft window; at most `alone` in a
-/// step) the pieces it has alone and one of exact entries.
+/// The most partial states a plan of device-made lists takes (`Part::build_plan`, a step with
+/// a row past the dense limit): [`indexer::list_state_slots`] for this device's plans.
 fn list_state_slots(config: PlanConfig, kv_heads: u32, rows: u64, alone: u32) -> u64 {
-    let budget = u64::from(config.target_blocks / kv_heads.max(1));
-    let alone_pieces = budget.clamp(1, u64::from(MAX_PIECES));
-    budget.max(rows) + rows + u64::from(alone) * (alone_pieces + 1)
+    indexer::list_state_slots(config.target_blocks, kv_heads, rows, alone)
 }
 
 #[cfg(test)]

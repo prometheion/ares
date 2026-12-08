@@ -26,18 +26,72 @@
 //! read are the model's and its pipeline's; the formats, the shapes and the order of the
 //! launches are the block's.
 
+use ares_cuda::Segment;
 use ares_gpu::{
-    CommitSet, DevicePtr, Gpu, IndexerKernels, IndexerShape, KeyFormat, SELECT_MAX_BLOCKS,
-    SelectionRule, StepDims,
+    CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels, IndexerShape, KeyFormat, ListedRow,
+    SELECT_MAX_BLOCKS, SelectionRule, StepDims,
 };
 use ares_runtime::ModelError;
 
-use super::invalid;
+use super::{PAGE_ENTRY, invalid, kv};
 
 /// Rows past the dense limit score and select this many at a time, into one buffer of scores: a
 /// row's scores take 4 bytes per block of the longest sequence (256 KiB a row at 262 144
 /// cells), so the buffer does not grow with the rows of a step.
 pub(crate) const SCORE_ROWS: u32 = 256;
+
+/// The most pieces a row of a step of device-made lists reads its converted entries in
+/// ([`listed_rows`]).
+pub(crate) const MAX_PIECES: u32 = 16;
+
+/// The rows of a step whose rows read device-made lists (`ares_gpu::Plan::listed`, a step with
+/// a row past the dense limit), for a K/V group whose table holds `entries` (`stride` a slot)
+/// and the step's `shadows` (`kv::Group::shadows`, at `shadow_base` of the tables): a row of a
+/// prompt reads its converted entries in the step's pieces (the plan's blocks over its rows), a
+/// row alone (generated, or of a draft window) in the pieces it has alone; each reads one
+/// piece of exact entries where its table names one. `target_blocks` is the device's
+/// (`ares_gpu::PlanConfig::target_blocks`), `kv_heads` the group's.
+pub(crate) fn listed_rows(
+    segments: &[Segment],
+    n_rows: u32,
+    entries: &[u32],
+    stride: u32,
+    shadows: &[kv::Shadow],
+    shadow_base: u32,
+    target_blocks: u32,
+    kv_heads: u32,
+) -> Vec<ListedRow> {
+    let step_pieces = (target_blocks / (n_rows * kv_heads).max(1)).clamp(1, MAX_PIECES);
+    let alone_pieces = (target_blocks / kv_heads.max(1)).clamp(1, MAX_PIECES);
+    let mut rows = Vec::with_capacity(n_rows as usize);
+    for s in segments {
+        let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
+        let table = s.slot * stride;
+        let shadow = shadows.iter().find(|sh| sh.slot == s.slot);
+        for t in 0..s.n_rows {
+            let (row, pos) = (s.row0 + t, s.pos0 as u32 + t);
+            let need = (pos / ENTRY_CELLS + 1) as usize;
+            let (table, tiles) = match shadow.filter(|sh| pos >= sh.from) {
+                Some(sh) => (shadow_base + table, &sh.entries[..need]),
+                None => (table, &entries[table as usize..][..need]),
+            };
+            let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
+            let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
+            rows.push(ListedRow { row, table, pos, converted, exact });
+        }
+    }
+    rows
+}
+
+/// The most partial states a plan of device-made lists takes ([`listed_rows`]): a row of a
+/// prompt has the step's pieces of converted entries (the plan's blocks over the rows, at least
+/// one) and one of exact entries, a row alone (a generated row, a row of a draft window; at
+/// most `alone` in a step) the pieces it has alone and one of exact entries.
+pub(crate) fn list_state_slots(target_blocks: u32, kv_heads: u32, rows: u64, alone: u32) -> u64 {
+    let budget = u64::from(target_blocks / kv_heads.max(1));
+    let alone_pieces = budget.clamp(1, u64::from(MAX_PIECES));
+    budget.max(rows) + rows + u64::from(alone) * (alone_pieces + 1)
+}
 
 /// The indexer of a model's attention layers: its shape and how it keeps and selects.
 #[derive(Clone, Copy, Debug, PartialEq)]
