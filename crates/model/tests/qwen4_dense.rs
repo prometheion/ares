@@ -549,8 +549,9 @@ fn arg_max(logits: &[f32]) -> u32 {
 /// The dense pipeline runs a dense Qwen4 (`qwen4exp::Architecture`, Q7): a made-up dense file of
 /// three streams (T1 at sizes the kernels take, with a budget of 128 cells, so that the rows stay
 /// within the indexer's dense limit) gives the reference's logits on
-/// one CUDA device, in steps of one to twelve rows and through a draft window and its commit;
-/// a row past the dense limit is refused by name.
+/// one CUDA device, in steps of one to twelve rows and through a draft window and its commit.
+/// Rows past the dense limit are
+/// `the_dense_pipeline_selects_past_its_dense_limit_as_the_reference`'s.
 #[test]
 fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit() {
     // On Vulkan the stream mixers are read through the chain of separate kernels, which has
@@ -645,7 +646,9 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
 /// of one, draft windows past the limit with some drafts accepted, and the rows after them; in
 /// K/V formats without and with a tile mean (exact entries, and the shadow rows of a window
 /// across a tile's leaving point). Every logit within a few hundredths of the reference's
-/// (relative RMS) and every pick its best or a near tie.
+/// (relative RMS) and every pick its best or a near tie. Again in K/V `f16` with an indexer of
+/// 16 heads of 256 (transformers' dense default, #254), whose queries, raw keys, pooled keys in
+/// the pages and kept keys are the widest the dense part sizes.
 #[test]
 fn the_dense_pipeline_selects_past_its_dense_limit_as_the_reference() {
     if let Some(device) = common::gpu::gpu() {
@@ -691,12 +694,25 @@ impl ares_model::qwen4exp::Observer for Gaps {
 }
 
 fn past_the_limit_on<D: ares_gpu::GpuDevice>(device: &D) {
-    use ares_cuda::{CacheFormat, Segment};
+    use ares_cuda::CacheFormat;
+    let kvs = [CacheFormat::F16, CacheFormat::Q8, CacheFormat::Q4];
+    past_the_limit_of(device, "3x128", dense_at_kernel_sizes(7), &kvs);
+    let shape = Shape { indexer_heads: 16, indexer_dim: 256, ..Shape::small_dense_kernels() };
+    let wide = Synthetic { shape, ..Synthetic::small(7) };
+    past_the_limit_of(device, "16x256", wide, &[CacheFormat::F16]);
+}
+
+fn past_the_limit_of<D: ares_gpu::GpuDevice>(
+    device: &D,
+    indexer: &str,
+    model: Synthetic,
+    kvs: &[ares_cuda::CacheFormat],
+) {
+    use ares_cuda::Segment;
     use ares_model::dense::{DenseArchitecture, Harness, Options};
     use ares_model::qwen4exp::Architecture;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
-    let model = dense_at_kernel_sizes(7);
-    let gguf = open("dense-past-limit", &model.bytes());
+    let gguf = open(&format!("dense-past-limit-{indexer}"), &model.bytes());
     let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
@@ -704,7 +720,7 @@ fn past_the_limit_on<D: ares_gpu::GpuDevice>(device: &D) {
     let dense = Architecture::shape(&config);
     let limit = config.indexer.dense_limit();
     let n_vocab = config.n_vocab;
-    for kv in [CacheFormat::F16, CacheFormat::Q8, CacheFormat::Q4] {
+    for &kv in kvs {
         let opts = Options {
             kv: (kv, kv),
             max_rows: 16,
@@ -798,7 +814,8 @@ fn past_the_limit_on<D: ares_gpu::GpuDevice>(device: &D) {
             }
         }
         eprintln!(
-            "RES {backend} dense Qwen4 past the dense limit of {limit}, K/V {kv:?}: {at} cells; \
+            "RES {backend} dense Qwen4 (indexer {indexer}) past the dense limit of {limit}, \
+             K/V {kv:?}: {at} cells; \
              the {tight_rows} rows before the first near tie of a selection within \
              {tight_worst:.2e} of the reference (relative RMS), all {rows} within {worst:.2e}; \
              the picks at most {behind_most:.3} of the RMS behind its best"
