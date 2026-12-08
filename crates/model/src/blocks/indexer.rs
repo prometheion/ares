@@ -51,6 +51,7 @@ pub(crate) const MAX_PIECES: u32 = 16;
 /// row alone (generated, or of a draft window) in the pieces it has alone; each reads one
 /// piece of exact entries where its table names one. `target_blocks` is the device's
 /// (`ares_gpu::PlanConfig::target_blocks`), `kv_heads` the group's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn listed_rows(
     segments: &[Segment],
     n_rows: u32,

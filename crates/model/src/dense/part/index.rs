@@ -130,8 +130,10 @@ impl<B: Gpu> Index<B> {
         if at + n > 4 * self.entries as usize {
             return Err(invalid("a row past the indexer's tables"));
         }
-        for (dst, word) in self.stage[4 * at..4 * (at + n)].chunks_exact_mut(4).zip(words) {
-            dst.copy_from_slice(&word.to_le_bytes());
+        for (dst, word) in
+            self.stage[4 * at..4 * (at + n)].as_chunks_mut::<4>().0.iter_mut().zip(words)
+        {
+            *dst = word.to_le_bytes();
         }
         // SAFETY: both ranges are inside the tables and the stage (checked above); the stage is
         // not written again before the copy has run (a step ends before the next one begins).
