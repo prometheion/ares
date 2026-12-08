@@ -4,11 +4,12 @@
 //! [`Gpu`] names a backend by its types ([`Cuda`], [`Vulkan`]); code that runs on either is
 //! generic over `B: Gpu` and calls the methods of the traits here, which have the names and
 //! the arguments of `ares-cuda`'s own (the CUDA side forwards to them, so a generic caller on
-//! CUDA runs exactly what a caller of `ares-cuda` runs). Code that exists for CUDA only (the
-//! expert kernels and the stream mixer of `qwen4exp`) keeps using `ares-cuda` directly; of
-//! `qwen4exp`'s own kernels the indexer ([`IndexerKernels`]) and the n-gram block
-//! ([`NgramKernels`]) are here, for both pipelines (`docs/dev/architecture/pipelines.md`,
-//! "Qwen4 dense", step Q2).
+//! CUDA runs exactly what a caller of `ares-cuda` runs). The mixture pipeline's kernels are
+//! here too (`docs/dev/architecture/pipelines.md`, step 11, and "Qwen4 dense", step Q2): the
+//! experts ([`ExpertKernels`], [`ExpertRowKernels`]), the stream mixer ([`MixerKernels`]), the
+//! exchange of two devices on every layer ([`ExchangeKernels`]), the indexer
+//! ([`IndexerKernels`]) and the n-gram block ([`NgramKernels`]). What a backend does not have
+//! it refuses by name at the call or at `load`.
 //!
 //! The plain data of the calls (addresses, shapes, formats, the step record) are
 //! `ares-cuda`'s types; the Vulkan side converts them into its twins, which hold the same
@@ -17,30 +18,37 @@
 //!
 //! Errors of either layer come back as one [`Error`].
 
+mod arena;
 mod attention;
 mod cuda;
 mod dflash;
+mod experts;
 mod host;
 mod indexer;
 mod kernels;
 mod layers;
 mod mesh;
+mod mixer;
 mod ngram;
 mod sampler;
 mod vulkan;
 
+pub use arena::Arena;
+pub use ares_vulkan::HostGate;
 pub use attention::{AttentionKernels, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
+pub use experts::{ExpertKernels, ExpertRowKernels};
 pub use host::{HostDevice, HostLock, HostPinned};
 pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
 pub use layers::LayerKernels;
 pub use mesh::{Lane, Mesh};
+pub use mixer::{ExchangeKernels, MixerKernels};
 pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
 
 pub use cuda::Cuda;
-pub use vulkan::{NoDflash, Vulkan};
+pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
@@ -48,9 +56,15 @@ pub use ares_cuda::{
     PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
     StepDims, WeightLayout, Wire,
 };
+pub use ares_cuda::{Arrival, Departure, MixerMatrix, ReadWrite};
 pub use ares_cuda::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     Ring, Selector,
+};
+pub use ares_cuda::{
+    EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertSample, ExpertShape, FarExpert,
+    HostShare, InRamPrice, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
+    ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
 };
 pub use ares_cuda::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
@@ -180,6 +194,10 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     type DflashKernels: DflashKernels<Self>;
     type IndexerKernels: IndexerKernels<Self>;
     type NgramKernels: NgramKernels<Self>;
+    type ExpertKernels: ExpertKernels<Self>;
+    type ExpertRowKernels: ExpertRowKernels<Self>;
+    type MixerKernels: MixerKernels<Self>;
+    type ExchangeKernels: ExchangeKernels<Self>;
 
     /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs, the image
     /// tower): the CUDA stream a stream of this backend is, or `None` on another backend. The
@@ -269,6 +287,38 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// The bytes of the device's last-level cache as the driver reports it; 0 where it does
     /// not (Vulkan).
     fn l2_cache_bytes(&self) -> u32;
+    /// The most bytes of one buffer the device makes: `u64::MAX` on CUDA, Vulkan's
+    /// `maxBufferSize` (`ares_vulkan::Device::max_buffer_size`). An [`Arena`] is cut into
+    /// buffers under it (#257).
+    fn max_buffer_bytes(&self) -> u64 {
+        u64::MAX
+    }
+    /// Whether the device's memory is the system's (an integrated GPU): VRAM and RAM are one
+    /// pool (#207). False on CUDA's tested classes, which are all discrete.
+    fn unified_memory(&self) -> bool {
+        false
+    }
+    /// How a step hands the decode kernels of the experts a route record with missing experts
+    /// (#214, [`ExpertHandoff`]).
+    fn expert_handoff(&self) -> ExpertHandoff {
+        ExpertHandoff::Device
+    }
+}
+
+/// How a step hands the decode kernels of the experts a route record whose missing experts the
+/// host has yet to upload or claim (#214).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertHandoff {
+    /// The kernels wait on the device for a slot's entry or the host's claim, written from
+    /// another stream (CUDA's).
+    Device,
+    /// The step is split at the layer: the host reads the record, enqueues the uploads, then
+    /// the experts (`ares_vulkan::Handoff::Split`).
+    Split,
+    /// The step is enqueued ahead; a layer's experts wait behind a gate the host opens once it
+    /// has written the misses where the device reads them (`ares_vulkan::Handoff::Gate`,
+    /// `ares_vulkan::HostGate`).
+    Gate,
 }
 
 /// Ordered work on a device.

@@ -166,3 +166,171 @@ fn import(device: &Device, semaphore: vk::Semaphore, fd: OwnedFd) -> Result<()> 
     let _ = fd.into_raw_fd();
     Ok(())
 }
+
+/// A timeline counter of one device that the host sets (`vkSignalSemaphore`) and a stream's work
+/// waits for: work enqueued after [`HostGate::wait`] starts only once the host has opened the
+/// gate to that value. This is how a step can hand the decode kernels of the experts a route
+/// record whose missing experts the host has seen to, with no kernel waiting on the device
+/// (#214, `docs/dev/architecture/vulkan.md`, "The mixture models' kernels"): the batch of the
+/// experts is submitted ahead and waits in the queue, not in a kernel, so no driver timeout runs
+/// while it waits. One queue runs its batches in order, so whatever the host needs the device
+/// to do before the gate opens (an upload into a slot) cannot be a later batch of that queue:
+/// the host writes it itself, into memory the device reads (unified memory, or memory the host
+/// maps), or the step is split there instead. For the same reason nothing that uses the queue
+/// and waits for it (a synchronous read or write of a buffer, a synchronisation of the device)
+/// may run while a gate the host has yet to open holds it: it would wait for good.
+pub struct HostGate {
+    device: Device,
+    semaphore: vk::Semaphore,
+    /// The highest value work was made to wait for.
+    awaited: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for HostGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGate").field("device", &self.device.ordinal()).finish()
+    }
+}
+
+impl HostGate {
+    /// A gate at 0 on `device`.
+    pub fn new(device: &Device) -> Result<Self> {
+        Ok(Self {
+            device: device.clone(),
+            semaphore: create(device, false)?,
+            awaited: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Enqueues on `stream` (of the gate's device): work enqueued after this call starts only
+    /// when the gate is open to `value`. The batch recorded so far is submitted first.
+    pub fn wait(&self, stream: &Stream, value: u64) -> Result<()> {
+        if !stream.device().same_device(&self.device) {
+            return Err(Error::invalid("host gate", "the stream is on another device"));
+        }
+        self.awaited.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        stream.wait_shared(self.semaphore, value)
+    }
+
+    /// Opens the gate to `value` from the host: the work that waits for it, or for less, may
+    /// start. `value` must be greater than every value it was opened to before.
+    pub fn open(&self, value: u64) -> Result<()> {
+        let info = vk::SemaphoreSignalInfo::default().semaphore(self.semaphore).value(value);
+        // SAFETY: a timeline semaphore of this device; the value only grows (the caller's).
+        unsafe { self.device.raw().signal_semaphore(&info) }.check("vkSignalSemaphore")
+    }
+
+    /// The value the gate is open to.
+    pub fn value(&self) -> Result<u64> {
+        // SAFETY: a timeline semaphore of this device.
+        unsafe { self.device.raw().get_semaphore_counter_value(self.semaphore) }
+            .check("vkGetSemaphoreCounterValue")
+    }
+}
+
+impl Drop for HostGate {
+    fn drop(&mut self) {
+        // Work that still waits for the gate would wait for good: open it to the highest value
+        // waited for, then let the device finish before the semaphore goes.
+        let awaited = *self.awaited.get_mut();
+        if self.value().is_ok_and(|value| value < awaited) {
+            let _ = self.open(awaited);
+        }
+        self.device.flush_streams();
+        let _ = self.device.synchronize();
+        // SAFETY: nothing on the device uses the semaphore any more.
+        unsafe { self.device.raw().destroy_semaphore(self.semaphore, None) };
+    }
+}
+
+/// How a step on a device hands the decode kernels of the experts a route record whose missing
+/// experts the host has seen to (#214). Vulkan has no kernel that waits for the host (a device
+/// has one queue, and this machine's NVIDIA driver never shows a polling kernel the CPU's write),
+/// so the device must not reach a layer's experts before the host is done with its record:
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// The step is split at the layer: the host waits for the router's record, enqueues what
+    /// the misses need (an upload into a slot is a copy of this queue) and then the experts.
+    /// Every device can; the device idles while the host reacts.
+    Split,
+    /// The whole step is enqueued ahead and the experts of a layer wait behind a [`HostGate`]
+    /// the host opens once it has written what the misses need itself, into memory the device
+    /// reads: a device whose memory is the system's.
+    Gate,
+}
+
+impl Handoff {
+    /// The handoff of a device: [`Handoff::Gate`] on unified memory, where the host writes a
+    /// missing expert where the device reads it and the gate cost a layer less than the split
+    /// (the Arc iGPU of Arrow Lake, the host writing 1 KiB a layer into imported host memory as
+    /// the split uploads it: 207 to 211 us more than the same work with no host in it, against
+    /// 306 to 327 for the split), else [`Handoff::Split`]: on a discrete card an upload is a
+    /// copy of the one queue, which cannot run behind a closed gate, and the gate saves 0 to 6
+    /// us a layer there (RTX 4070 17 to 18 against 20, RTX 3060 27 to 30 against 33, RTX 5060
+    /// Ti 24 to 27 against 23 to 27; `examples/vk_handoff_bench.rs`,
+    /// `docs/dev/experiments/vulkan-mixture-kernels.md`). Measured on these classes only
+    /// ([`Handoff::measured_on`]).
+    pub fn of(unified_memory: bool) -> Self {
+        if unified_memory { Self::Gate } else { Self::Split }
+    }
+
+    /// Whether the rule of [`Handoff::of`] was measured on devices of this class (PCI vendor
+    /// `vendor_id`, unified memory or not): Intel's integrated GPUs (the Arc iGPU of Arrow
+    /// Lake) and NVIDIA's discrete cards (RTX 4070, 3060, 5060 Ti). Every other class takes the
+    /// rule of its memory unmeasured: AMD's discrete cards and APUs, NVIDIA's and other
+    /// vendors' integrated GPUs, Intel's discrete cards. Where the host's write into memory the
+    /// device reads is slower than a copy of the queue (an APU whose pool lies in a carve-out,
+    /// uncached host writes), the gate can lose there; `examples/vk_handoff_bench.rs` decides.
+    pub fn measured_on(vendor_id: u32, unified_memory: bool) -> bool {
+        matches!((vendor_id, unified_memory), (0x8086, true) | (0x10de, false))
+    }
+
+    /// The handoff of a device and why, for the log at load.
+    pub fn note(vendor_id: u32, unified_memory: bool) -> String {
+        let handoff = Self::of(unified_memory);
+        let (how, memory) = match handoff {
+            Self::Gate => ("a host gate", "unified memory"),
+            Self::Split => ("a split at the layer", "memory of its own"),
+        };
+        let measured = if Self::measured_on(vendor_id, unified_memory) {
+            "measured on devices of its class".to_owned()
+        } else {
+            format!(
+                "not measured on devices of its class (vendor {vendor_id:#06x}, {memory}): \
+                 vk_handoff_bench decides (#214)"
+            )
+        };
+        format!("the experts' misses are handed over by {how}, by its {memory}; {measured}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Handoff;
+
+    /// The gate on unified memory, where the host writes a miss where the device reads it; the
+    /// split on a discrete card, where an upload is a copy of the one queue (#214).
+    #[test]
+    fn the_handoff_follows_the_memory_of_the_device() {
+        assert_eq!(Handoff::of(true), Handoff::Gate);
+        assert_eq!(Handoff::of(false), Handoff::Split);
+    }
+
+    /// Review 1 of #214: the classes the rule was not measured on are named, and the log at
+    /// load says so for them.
+    #[test]
+    fn the_log_names_a_class_the_rule_was_not_measured_on() {
+        let (intel, nvidia, amd) = (0x8086, 0x10de, 0x1002);
+        assert!(Handoff::measured_on(intel, true) && Handoff::measured_on(nvidia, false));
+        for (vendor, unified) in [(amd, true), (amd, false), (intel, false), (nvidia, true)] {
+            assert!(!Handoff::measured_on(vendor, unified), "{vendor:#x} {unified}");
+        }
+        assert_eq!(
+            Handoff::note(amd, true),
+            "the experts' misses are handed over by a host gate, by its unified memory; not \
+             measured on devices of its class (vendor 0x1002, unified memory): \
+             vk_handoff_bench decides (#214)"
+        );
+        assert!(Handoff::note(nvidia, false).ends_with("; measured on devices of its class"));
+    }
+}

@@ -37,6 +37,10 @@ impl Gpu for Cuda {
     type DflashKernels = ares_cuda::DflashKernels;
     type IndexerKernels = ares_cuda::Q4Kernels;
     type NgramKernels = ares_cuda::Q4Kernels;
+    type ExpertKernels = ares_cuda::ExpertKernels;
+    type ExpertRowKernels = ares_cuda::ExpertRowKernels;
+    type MixerKernels = ares_cuda::Q4Kernels;
+    type ExchangeKernels = ares_cuda::Q4Kernels;
 
     fn cuda_stream(stream: &ares_cuda::Stream) -> Option<&ares_cuda::Stream> {
         Some(stream)
@@ -274,6 +278,23 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::matvec(self, stream, ty, w, q, y, n_in, n_out, n_batch) }?)
     }
 
+    unsafe fn matvec_exact(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matvec_exact(self, stream, ty, w, q, y, n_in, n_out, n_batch)
+        }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_cuda::Kernels::tensor_cores_full_rate(self)
     }
@@ -430,6 +451,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
     ) -> Result<()> {
         ares_cuda::Kernels::tune_layout_over(self, ty, n_out, n_in, region)?;
         Ok(())
+    }
+
+    fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::prefill_choice(self, ty)?)
     }
 
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
@@ -1752,5 +1777,532 @@ impl crate::NgramKernels<Cuda> for ares_cuda::Q4Kernels {
                 slot_stride,
             )
         }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::ExpertKernels::load(device)?)
+    }
+
+    fn choice(&self, shape: &crate::ExpertShape) -> crate::ExpertChoice {
+        ares_cuda::ExpertKernels::choice(self, shape)
+    }
+
+    fn keep_choice(&self, shape: &crate::ExpertShape, choice: crate::ExpertChoice) {
+        ares_cuda::ExpertKernels::keep_choice(self, shape, choice)
+    }
+
+    fn measure(
+        &self,
+        shape: &crate::ExpertShape,
+        samples: &[crate::ExpertSample<'_>],
+    ) -> Result<crate::ExpertChoice> {
+        Ok(ares_cuda::ExpertKernels::measure(self, shape, samples)?)
+    }
+
+    fn hidden_order(&self, shape: &crate::ExpertShape) -> u32 {
+        ares_cuda::ExpertKernels::hidden_order(self, shape)
+    }
+
+    fn price_in_ram_bytes(shape: &crate::ExpertShape) -> u64 {
+        ares_cuda::ExpertKernels::price_in_ram_bytes(shape)
+    }
+
+    fn price_in_ram(&self, shape: &crate::ExpertShape) -> Result<crate::InRamPrice> {
+        Ok(ares_cuda::ExpertKernels::price_in_ram(self, shape)?)
+    }
+
+    unsafe fn route(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::route`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::route(
+                self, stream, shape, router, act, logits, slot_table, record, n_rows, token,
+            )
+        }?)
+    }
+
+    unsafe fn route_pruned(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+        prune: &crate::Prune,
+        layer: &crate::PruneLayer,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::route_pruned`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::route_pruned(
+                self, stream, shape, router, act, logits, slot_table, record, n_rows, token, prune,
+                layer,
+            )
+        }?)
+    }
+
+    unsafe fn logits(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::logits`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::logits(self, stream, shape, router, act, logits, n_rows)
+        }?)
+    }
+
+    unsafe fn select(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        logits: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::select`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::select(
+                self, stream, shape, logits, slot_table, record, n_rows, token,
+            )
+        }?)
+    }
+
+    unsafe fn predict(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        routers: &[DevicePtr],
+        act: DevicePtr,
+        logits: DevicePtr,
+        lists: DevicePtr,
+        list_bytes: u64,
+        n_rows: u32,
+        token: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::predict`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::predict(
+                self, stream, shape, routers, act, logits, lists, list_bytes, n_rows, token,
+            )
+        }?)
+    }
+
+    unsafe fn present(
+        &self,
+        stream: &Stream,
+        slot_table: DevicePtr,
+        present: DevicePtr,
+        n_experts: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::present`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::present(self, stream, slot_table, present, n_experts)
+        }?)
+    }
+
+    unsafe fn count_picks(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        record: DevicePtr,
+        counts: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::count_picks`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::count_picks(self, stream, shape, record, counts, n_rows)
+        }?)
+    }
+
+    unsafe fn logits_rows(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::logits_rows`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::logits_rows(self, stream, shape, router, act, logits, n_rows)
+        }?)
+    }
+
+    unsafe fn pick_rows(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        logits: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::pick_rows`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::pick_rows(self, stream, shape, logits, record, n_rows)
+        }?)
+    }
+
+    unsafe fn pick_rows_into(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        logits: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        row0: u32,
+        record_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::pick_rows_into`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::pick_rows_into(
+                self,
+                stream,
+                shape,
+                logits,
+                record,
+                n_rows,
+                row0,
+                record_rows,
+            )
+        }?)
+    }
+
+    unsafe fn experts(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        pool: DevicePtr,
+        slot_table: DevicePtr,
+        far: Option<DevicePtr>,
+        record: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        host: Option<DevicePtr>,
+        n_rows: u32,
+        groups: Option<u32>,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::experts`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::experts(
+                self, stream, shape, pool, slot_table, far, record, act, hidden, out, host, n_rows,
+                groups,
+            )
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::ExpertRowKernels::load(device)?)
+    }
+
+    fn tile_for(shape: &crate::ExpertShape, n_rows: u32) -> u32 {
+        ares_cuda::ExpertRowKernels::tile_for(shape, n_rows)
+    }
+
+    unsafe fn plan_rows(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        record: DevicePtr,
+        plan: DevicePtr,
+        token: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::plan_rows`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::plan_rows(
+                self, stream, shape, n_rows, tile, record, plan, token,
+            )
+        }?)
+    }
+
+    unsafe fn rows_gate_up(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_gate_up`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_gate_up(
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden,
+            )
+        }?)
+    }
+
+    unsafe fn rows_down(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_down`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_down(
+                self, stream, shape, n_rows, tile, addresses, plan, hidden, out,
+            )
+        }?)
+    }
+
+    unsafe fn rows_experts(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_experts`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_experts(
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, out,
+            )
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Q4Kernels::load(device)?)
+    }
+
+    fn reads_fused(&self, hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
+        ares_cuda::Q4Kernels::reads_fused(hc, n, rank, matrices)
+    }
+
+    fn read_partials(rows: u32, hc: u32, rank: u32) -> u64 {
+        ares_cuda::Q4Kernels::read_partials(rows, hc, rank)
+    }
+
+    fn read_flags(rows: u32, n: u32) -> u32 {
+        ares_cuda::Q4Kernels::read_flags(rows, n)
+    }
+
+    unsafe fn stream_norm(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        norm: DevicePtr,
+        xn: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::stream_norm`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::stream_norm(self, stream, r, norm, xn, rows, hc, n, eps)
+        }?)
+    }
+
+    unsafe fn stream_write(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        block_out: DevicePtr,
+        inj: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::stream_write`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::stream_write(self, stream, r, block_out, inj, rows, hc, n)
+        }?)
+    }
+
+    unsafe fn stream_write_norm(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        block_out: DevicePtr,
+        inj: DevicePtr,
+        norm: DevicePtr,
+        xn: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::stream_write_norm`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::stream_write_norm(
+                self, stream, r, block_out, inj, norm, xn, rows, hc, n, eps,
+            )
+        }?)
+    }
+
+    unsafe fn squash(
+        &self,
+        stream: &Stream,
+        down: DevicePtr,
+        lo: DevicePtr,
+        n_values: u32,
+        hc: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::squash`.
+        Ok(unsafe { ares_cuda::Q4Kernels::squash(self, stream, down, lo, n_values, hc) }?)
+    }
+
+    unsafe fn gate_scale(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        s: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::gate_scale`.
+        Ok(unsafe { ares_cuda::Q4Kernels::gate_scale(self, stream, y, s, out, rows, n) }?)
+    }
+
+    unsafe fn mix_quant(
+        &self,
+        stream: &Stream,
+        xn: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::mix_quant`.
+        Ok(unsafe { ares_cuda::Q4Kernels::mix_quant(self, stream, xn, gate, act, rows, hc, n) }?)
+    }
+
+    unsafe fn read_down(
+        &self,
+        stream: &Stream,
+        r_src: DevicePtr,
+        r_dst: DevicePtr,
+        write: Option<crate::ReadWrite>,
+        norm: Option<(DevicePtr, DevicePtr, crate::MixerMatrix, Option<crate::MixerMatrix>)>,
+        partials: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read_down`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::read_down(
+                self, stream, r_src, r_dst, write, norm, partials, rows, hc, n, rank, eps,
+            )
+        }?)
+    }
+
+    unsafe fn read_up(
+        &self,
+        stream: &Stream,
+        xn: DevicePtr,
+        partials: DevicePtr,
+        up: crate::MixerMatrix,
+        act: DevicePtr,
+        inj: Option<DevicePtr>,
+        peer: Option<crate::Departure>,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read_up`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::read_up(
+                self, stream, xn, partials, up, act, inj, peer, rows, hc, n, rank,
+            )
+        }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+impl crate::ExchangeKernels<Cuda> for ares_cuda::Q4Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::Q4Kernels::load(device)?)
+    }
+
+    unsafe fn swap(
+        &self,
+        stream: &Stream,
+        push: Option<(Option<DevicePtr>, Option<DevicePtr>, Option<DevicePtr>, crate::Departure)>,
+        wait: Option<(DevicePtr, u32, u32)>,
+        gate: Option<(DevicePtr, DevicePtr, DevicePtr)>,
+        zero: Option<DevicePtr>,
+        rows: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::swap`.
+        Ok(unsafe { ares_cuda::Q4Kernels::swap(self, stream, push, wait, gate, zero, rows, n) }?)
+    }
+
+    unsafe fn route_split(
+        &self,
+        stream: &Stream,
+        record: DevicePtr,
+        owner: DevicePtr,
+        own: DevicePtr,
+        peer: crate::Departure,
+        zero: Option<(DevicePtr, u32)>,
+        cap: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::route_split`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::route_split(self, stream, record, owner, own, peer, zero, cap)
+        }?)
+    }
+
+    unsafe fn route_recv(
+        &self,
+        stream: &Stream,
+        arrival: crate::Arrival,
+        slot_table: DevicePtr,
+        cap: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::route_recv`.
+        Ok(unsafe { ares_cuda::Q4Kernels::route_recv(self, stream, arrival, slot_table, cap) }?)
     }
 }

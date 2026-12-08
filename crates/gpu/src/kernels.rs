@@ -92,6 +92,28 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_batch: u32,
     ) -> Result<()>;
 
+    /// `y[b] = W x[b]` as [`Kernels::matvec`] with the activations as they are: the f32
+    /// section of the prepared rows at `q` ([`Kernels::quantize_activations`]' layout), each
+    /// weight decoded as ggml does and summed in f32. For the matrices the engine multiplies
+    /// exactly whatever type the file stores: the stream mixers' separate read and the n-gram
+    /// block (both backends have it).
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matvec_exact`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn matvec_exact(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()>;
+
     /// Whether the tensor cores run f16 products with f32 accumulation at full rate.
     fn tensor_cores_full_rate(&self) -> bool;
 
@@ -245,4 +267,9 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// the backend measures it (CUDA); a backend that chooses its path from the device's
     /// properties at load gives that path, not measured.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice>;
+
+    /// The path of the tile kernels for `ty` as chosen so far, without measuring: what
+    /// [`Kernels::measure_prefill_path`] kept, else the kept rule (`measured` false). For the
+    /// log of a wide step's paths (`ares_cuda::Kernels::prefill_choice`).
+    fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice>;
 }

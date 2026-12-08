@@ -50,6 +50,15 @@ impl Opened {
         })
     }
 
+    /// The most bytes of one buffer it makes (`ares_gpu::Device::max_buffer_bytes`): no limit on
+    /// CUDA, `maxBufferSize` on Vulkan (#257).
+    pub(crate) fn largest_buffer(&self) -> u64 {
+        match self {
+            Opened::Cuda(device) => ares_gpu::Device::max_buffer_bytes(device),
+            Opened::Vulkan(device, _) => ares_gpu::Device::max_buffer_bytes(device),
+        }
+    }
+
     /// What a plan may take of it now (`ares_gpu::Device::room`).
     pub(crate) fn room(&self) -> Result<u64, ares_gpu::Error> {
         match self {
@@ -636,6 +645,7 @@ pub(crate) fn describe(held: &Held) {
         );
         if let Opened::Vulkan(device, _) = &held.device {
             super::placement::describe_memory(device);
+            tracing::info!("device {}: {}", info.ordinal, device.handoff_note());
         }
         return;
     }
@@ -713,6 +723,9 @@ pub(crate) struct DeviceFacts {
     pub(crate) total: u64,
     /// What other programs and this process held of it, where the driver says ([`Held::others`]).
     pub(crate) others: Option<Elsewhere>,
+    /// The most bytes of one buffer it makes ([`Opened::largest_buffer`]); `u64::MAX` where
+    /// that is not known (a device the plan did not open).
+    pub(crate) largest_buffer: u64,
 }
 
 /// The facts of each of `held`, in their order.
@@ -726,6 +739,7 @@ pub(crate) fn facts(held: &[Held]) -> Vec<DeviceFacts> {
             bandwidth: bandwidth(info),
             total: info.total_memory,
             others: h.others,
+            largest_buffer: h.device.largest_buffer(),
         }
     };
     held.iter().map(of).collect()

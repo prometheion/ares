@@ -1,0 +1,178 @@
+#version 450
+// The second launch of a fused read of the stream mixer, CUDA's `ares_q4_read_up`
+// (kernels/q4_fused.cuh), with its arguments (no peer: Vulkan has no route into another
+// device's memory that a kernel writes):
+//
+//   lo[row][j]      = silu(sum_c downp[row][c][j] / hc)
+//   gate[row][c][i] = sum_j up[c * n + i][j] * lo[row][j]
+//   m[row][i]       = (1 / hc) * sum_c xn[row][c][i] * sigmoid(gate[row][c][i])
+//   act             the activations of all rows in the layout of quantize_act.comp over
+//                   rows * n values, with q4_mix_quant.comp's arithmetic
+//   inj[row][k]     = sum_c injp[row][c][k]        when inj != 0
+//
+// Workgroup g computes the values [32 g, 32 g + 32) of every row and quantizes them as one group
+// per row. `lo` of every row is in shared memory (rows * rank at most LO_VALUES); eight
+// invocations share a row of `up`, each the values j, j + 8, ... of it, decoded as ggml decodes
+// them (weight_value.glsl). 256 invocations; rows at most 8, hc at most 8.
+#include "mmvq_common.glsl"
+#include "weight_value.glsl"
+
+#define THREADS 256
+#define MAX_ROWS 8
+#define MAX_STREAMS 8
+#define LO_VALUES 4096
+#define STAGE_WORDS 4096
+
+#include "q4_stage.glsl"
+
+layout(local_size_x = THREADS) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t xn;
+    uint64_t partials;
+    uint64_t up;
+    uint64_t act;
+    uint64_t inj;
+    uint64_t tables;
+    uint up_ty;
+    uint hc;
+    uint n;
+    uint rank;
+    uint rows;
+    // Rows of `up` a stage holds (a divisor of 32); 0: `up` is not staged.
+    uint unit_rows;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+// Value `i` of the f32 array at `base`, and a store there.
+float ldf(uint64_t base, uint64_t i) { return F32(base + 4 * i).v[0]; }
+void stf(uint64_t base, uint64_t i, float x) { F32(base + 4 * i).v[0] = x; }
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WordOut { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
+
+shared float lo[LO_VALUES];
+shared float mixed[MAX_ROWS * MAX_STREAMS * 32];
+shared float means[MAX_ROWS * 32];
+
+float sigmoid(float x) {
+    precise float d = 1.0 + exp(-x);
+    return 1.0 / d;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint g = uint(ares_group());
+    const uint hc = pc.hc;
+    const float count = float(hc);
+    for (uint at = t; at < pc.rows * pc.rank; at += THREADS) {
+        const uint row = at / pc.rank;
+        const uint j = at % pc.rank;
+        precise float d = 0.0;
+        for (uint c = 0; c < hc; c++) {
+            d += ldf(pc.partials, (uint64_t(row) * hc + c) * pc.rank + j);
+        }
+        const float x = d / count;
+        lo[at] = x * sigmoid(x);
+    }
+    if (g == 0 && pc.inj != 0 && t < pc.rows * hc) {
+        const uint64_t injp = pc.partials + 4 * uint64_t(pc.rows) * hc * pc.rank;
+        const uint row = t / hc;
+        const uint k = t % hc;
+        precise float s = 0.0;
+        for (uint c = 0; c < hc; c++) {
+            s += ldf(injp, (uint64_t(row) * hc + c) * hc + k);
+        }
+        stf(pc.inj, t, s);
+    }
+    barrier();
+
+    // Invocations 8 r to 8 r + 7 share value r of the group (a row of `up`), stream by stream:
+    // a stage of `unit_rows` rows at a time where `up` is staged (one run of bytes: the rows of
+    // a group are contiguous), else all 32 from device memory.
+    const uint lane = t & 7u;
+    const uint i = t >> 3;
+    const uint row_bytes = uint(weight_row_bytes(pc.up_ty, pc.rank));
+    const uint unit = pc.unit_rows == 0 ? 32u : pc.unit_rows;
+    for (uint c = 0; c < hc; c++) {
+        for (uint u0 = 0; u0 < 32; u0 += unit) {
+            const uint64_t first = pc.up + (uint64_t(c) * pc.n + 32 * g + u0) * row_bytes;
+            uint o = 0;
+            if (pc.unit_rows != 0) {
+                barrier();
+                o = stage_runs(first, 0, unit * row_bytes, 1, stage_pitch(unit * row_bytes));
+                barrier();
+            }
+            const bool mine = i >= u0 && i < u0 + unit;
+            float acc[MAX_ROWS];
+            [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+                acc[r] = 0.0;
+            }
+            if (mine) {
+                for (uint j = lane; j < pc.rank; j += 8) {
+                    const float x = pc.unit_rows != 0
+                        ? staged_value(o + (i - u0) * row_bytes, pc.up_ty, j)
+                        : weight_value(first + uint64_t(i - u0) * row_bytes, pc.up_ty, j, pc.tables);
+                    [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+                        if (r < pc.rows) {
+                            acc[r] += x * lo[r * pc.rank + j];
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0; r < MAX_ROWS; r++) {
+                const float gate = subgroupClusteredAdd(acc[r], 8);
+                if (mine && lane == 0 && r < pc.rows) {
+                    const uint64_t x_at = (uint64_t(r) * hc + c) * pc.n + 32 * g + i;
+                    precise float y = ldf(pc.xn, x_at) * sigmoid(gate);
+                    mixed[(r * hc + c) * 32 + i] = y;
+                }
+            }
+        }
+    }
+    barrier();
+
+    // The gated mean of each row's group, then its quantization as quantize_act.comp's.
+    if (t < pc.rows * 32) {
+        const uint r = t / 32;
+        const uint v = t % 32;
+        precise float m = 0.0;
+        for (uint c = 0; c < hc; c++) {
+            m += mixed[(r * hc + c) * 32 + v];
+        }
+        means[t] = div_rn(m, count);
+    }
+    barrier();
+    if (t < pc.rows * 8) {
+        // Four values a invocation, eight a group of 32.
+        const uint r = t / 8;
+        const uint q = t % 8;
+        float amax = 0.0;
+        for (uint v = 0; v < 32; v++) {
+            amax = max(amax, abs(means[r * 32 + v]));
+        }
+        const float d = div_rn(amax, 127.0);
+        const uint64_t n_values = uint64_t(pc.rows) * pc.n;
+        const uint64_t index = uint64_t(r) * pc.n + 32 * g + 4 * q;
+        uint packed = 0;
+        float sum_codes = 0.0;
+        for (uint v = 0; v < 32; v++) {
+            const float code = amax != 0.0 ? round_away(div_rn(means[r * 32 + v], d)) : 0.0;
+            // The codes are integers of at most 127 in magnitude: this sum is exact.
+            sum_codes += code;
+            if (v / 4 == q) {
+                packed |= (uint(int(code)) & 0xFFu) << (8 * (v % 4));
+            }
+        }
+        WordOut(pc.act + index).v[0] = packed;
+        const uint64_t ds = act_ds_offset(n_values);
+        if (q == 0) {
+            precise float s = d * sum_codes;
+            PairOut(pc.act + ds + 8 * (index / 32)).v[0] = vec2(d, s);
+        }
+        const uint64_t values = (ds + (n_values / 32) * 8 + 15) & ~uint64_t(15);
+        [[unroll]] for (uint v = 0; v < 4; v++) {
+            stf(pc.act + values, index + v, means[r * 32 + 4 * q + v]);
+        }
+    }
+}

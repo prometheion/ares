@@ -6,12 +6,13 @@
 //! (`q4_ngram_decode.comp`, `q4_ngram_gate.comp`, `q4_ngram_conv.comp`) and the indexer
 //! (`indexer_window`, `indexer_commit`, `block_scores` in `q4_indexer.comp`, `select` and
 //! `hand_over` in `q4_select.comp`). The mixers' matrices are multiplied by
-//! `Kernels::matvec_exact`.
+//! `Kernels::matvec_exact` in a read of separate kernels, or by the fused read
+//! (`read_down`, `read_up`: `q4_read_down.comp`, `q4_read_up.comp`), which reads each matrix once
+//! for the rows of a step and decodes every weight type as ggml does.
 //!
-//! Not built yet (`docs/dev/architecture/vulkan.md`, "The mixture models' kernels"): the fused
-//! read of a mixer (`read_down`, `read_up`; a read runs unfused, `stream_norm`, `matvec_exact`,
-//! `squash`, `matvec_exact`, `mix_quant`) and the exchange between two devices on every layer
-//! (`swap`, `route_split`, `route_recv`).
+//! Not built (`docs/dev/architecture/vulkan.md`, "The mixture models' kernels"): the exchange
+//! between two devices on every layer (`swap`, `route_split`, `route_recv`), which needs a route
+//! into the peer's memory.
 
 use std::sync::Arc;
 
@@ -40,6 +41,94 @@ static NGRAM_GATE: &[u8] = spv!("q4_ngram_gate");
 static NGRAM_CONV: &[u8] = spv!("q4_ngram_conv");
 static INDEXER: &[u8] = spv!("q4_indexer");
 static SELECT: &[u8] = spv!("q4_select");
+static READ_DOWN: &[u8] = spv!("q4_read_down");
+static READ_UP: &[u8] = spv!("q4_read_up");
+
+/// The most residual streams, values of a stream and rows of a fused read, and the most values of
+/// `lo` (rows times the rank) its second launch keeps in shared memory (`q4_read_down.comp`,
+/// `q4_read_up.comp`).
+const READ_MAX_STREAMS: u32 = 8;
+const READ_MAX_VALUES: u32 = 4096;
+const READ_MAX_ROWS: u32 = 8;
+const READ_LO_VALUES: u32 = 4096;
+/// Rows of `down` a workgroup of the first launch takes.
+const READ_TILE_ROWS: u32 = 8;
+/// The bytes of a stage of a matrix in shared memory (`q4_stage.glsl`'s `STAGE_WORDS`).
+const READ_STAGE_BYTES: u32 = 16384;
+/// The shared memory of the second launch: `lo`, the stage, the gated values and the means.
+const READ_UP_SHARED_BYTES: u32 = 4
+    * (READ_LO_VALUES + READ_MAX_ROWS * READ_MAX_STREAMS * 32 + READ_MAX_ROWS * 32)
+    + READ_STAGE_BYTES;
+
+/// Whether a read stages a matrix of `ty` in shared memory: the types a mixer's matrices come in
+/// (`q4_stage.glsl`); any other is decoded from device memory.
+fn staged(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0)
+}
+
+/// The bytes a run of `len` bytes takes in a stage (`stage_pitch` of `q4_stage.glsl`).
+fn stage_pitch(len: u64) -> u64 {
+    (len + 3 + 4) & !3
+}
+
+/// How the first launch stages a matrix of `ty` with rows of `row_bytes` whose runs are `pitch`
+/// bytes apart in the stage: the rows of a stage, at most the eight a workgroup reduces at once;
+/// 0 to decode it from device memory (also where its rows do not start on whole words, as
+/// `stage_runs` takes them).
+fn stage_rows(ty: GgmlType, row_bytes: u64, pitch: u64) -> u32 {
+    if staged(ty) && row_bytes.is_multiple_of(4) {
+        (u64::from(READ_STAGE_BYTES) / pitch).min(u64::from(READ_TILE_ROWS)) as u32
+    } else {
+        0
+    }
+}
+
+/// The rows of `up` (rows of `row_bytes`) a stage of the second launch holds: a divisor of 32;
+/// 0 to decode it from device memory.
+fn unit_rows(ty: GgmlType, row_bytes: u64) -> u32 {
+    if !staged(ty) {
+        return 0;
+    }
+    let mut unit = 32u32;
+    while unit > 0 && stage_pitch(u64::from(unit) * row_bytes) > u64::from(READ_STAGE_BYTES) {
+        unit /= 2;
+    }
+    unit
+}
+
+/// A matrix of a stream mixer on the device, of any weight type: `ares_cuda::MixerMatrix`.
+#[derive(Clone, Copy, Debug)]
+pub struct MixerMatrix {
+    /// Where the matrix is, rows contiguous, as the file stores them.
+    pub ptr: DevicePtr,
+    /// Its type.
+    pub ty: GgmlType,
+}
+
+impl MixerMatrix {
+    /// Checks that the type holds weights and that rows of `values` values are whole blocks of
+    /// it, and gives its ggml id.
+    fn code(&self, values: u32) -> Result<u32> {
+        let ty = self.ty;
+        if !ty.is_weight() || !values.is_multiple_of(ty.block_values()) {
+            return Err(Error::invalid(
+                "read",
+                format!("a mixer matrix of {ty} in rows of {values} values (whole blocks)"),
+            ));
+        }
+        Ok(ty.id())
+    }
+}
+
+/// What the write in front of a read adds to the streams ([`Q4Kernels::read_down`]):
+/// `ares_cuda::ReadWrite` without the peer's part, which Vulkan does not exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadWrite {
+    /// This device's output of the last half block, `rows * n` f32 (`None`: nothing to add).
+    pub own: Option<DevicePtr>,
+    /// The inject values of the read before, `rows * hc` f32.
+    pub inj: DevicePtr,
+}
 
 /// The most blocks of a sequence the selection handles (8 388 608 cells of 4), `ares-cuda`'s:
 /// nothing of the selection grows with the length. Until 2026-12-07 it was 65 536 blocks (262 144
@@ -394,6 +483,8 @@ pub struct Q4Kernels {
     indexer: Function,
     /// The selection and its hand-over, on a device with the shared memory they need.
     select: Option<Function>,
+    /// The two launches of the fused read, on a device with the shared memory they need.
+    reads: Option<(Function, Function)>,
     /// The codebooks of the i-quants, for the n-gram rows.
     tables: Arc<DeviceBuffer>,
 }
@@ -424,8 +515,210 @@ impl Q4Kernels {
             } else {
                 None
             },
+            reads: if device.physical().max_shared_memory >= READ_UP_SHARED_BYTES {
+                Some((main(READ_DOWN)?, main(READ_UP)?))
+            } else {
+                None
+            },
             tables: upload_tables(device)?,
         })
+    }
+
+    /// Whether [`Q4Kernels::read_down`] and [`Q4Kernels::read_up`] can run a mixer of these
+    /// sizes and types here: up to eight streams of a multiple of 32 values, at most 4096, a
+    /// rank that is a multiple of 4 with at most 4096 values of `lo` for eight rows (a rank of
+    /// 512), matrices of weight types, on a device with the shared memory of the second launch.
+    ///
+    /// Unlike `ares_cuda::Q4Kernels::reads_fused` this does not say a read should take them:
+    /// the read is 1.5 to 4.5 times slower than the separate kernels on every device measured,
+    /// although it stages the F32, F16, BF16 and Q8_0 matrices in shared memory as CUDA's does
+    /// (`shaders/q4_stage.glsl`; other types are decoded from device memory). The slow half is
+    /// the first launch (`q4_read_down.comp`), for a reason not found yet: with no matrix
+    /// loads and no decode it still takes 125 us where the same launch without matrix rows
+    /// takes 24 (`docs/dev/experiments/vulkan-mixture-kernels.md`). So `ares_gpu`'s choice is
+    /// the separate kernels.
+    pub fn fused_read_fits(&self, hc: u32, n: u32, rank: u32, matrices: &[GgmlType]) -> bool {
+        self.reads.is_some()
+            && (1..=READ_MAX_STREAMS).contains(&hc)
+            && n > 0
+            && n.is_multiple_of(32)
+            && n <= READ_MAX_VALUES
+            && rank > 0
+            && rank.is_multiple_of(4)
+            && rank * READ_MAX_ROWS <= READ_LO_VALUES
+            && matrices.iter().all(|ty| ty.is_weight())
+    }
+
+    /// The first launch of a fused read, with the write of the last half block's output in
+    /// front of it when there is one (`ares_cuda::Q4Kernels::read_down`, without a peer):
+    ///
+    /// - `write`: `r_dst[row][c] = r_src[row][c] + own[row] * 2 sigmoid(inj[row][c] / hc)`;
+    ///   without a write `r_dst` is not written.
+    /// - `norm` (`(weights, xn, down, inject)`): `xn[row][c]` is `rms(r[row][c])` times
+    ///   `weights[c]`, and per stream the partial sums of `down @ xn` and of `inject @ xn` into
+    ///   `partials` (`read_partials` f32), which [`Q4Kernels::read_up`] adds up, for at most
+    ///   eight rows. Without `norm` the launch is the write alone, of any number of rows.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Q4Kernels::read_down`: on the stream's device and alive until the launch
+    /// has run, `r_src` and `r_dst` `rows * hc * n` f32 (the same buffer only without a norm or
+    /// without a write), `xn` the same, the weights `hc * n` f32, `down` `rank` rows and
+    /// `inject` `hc` rows of `hc * n` values of their types, everything 16-byte aligned.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub unsafe fn read_down(
+        &self,
+        stream: &Stream,
+        r_src: DevicePtr,
+        r_dst: DevicePtr,
+        write: Option<ReadWrite>,
+        norm: Option<(DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>)>,
+        partials: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let Some((down_fn, _)) = &self.reads else {
+            return Err(self.no_reads());
+        };
+        let max_rows = if norm.is_some() { READ_MAX_ROWS } else { u32::MAX };
+        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 || rows > max_rows {
+            return Err(Error::invalid("read", format!("{rows} rows of {hc} streams")));
+        }
+        if n == 0 || !n.is_multiple_of(32) || n > READ_MAX_VALUES {
+            return Err(Error::invalid(
+                "read",
+                format!("streams of {n} values (a multiple of 32, at most {READ_MAX_VALUES})"),
+            ));
+        }
+        let null = DevicePtr::NULL;
+        let (own, inj) = match write {
+            Some(w) => (w.own.unwrap_or(null), w.inj),
+            None => (null, null),
+        };
+        let (weights, xn, down, inject, down_ty, inject_ty) = match norm {
+            Some((weights, xn, down, inject)) => {
+                if !self.fused_read_fits(hc, n, rank, &[]) {
+                    return Err(Error::invalid("read", format!("a mixer of rank {rank}")));
+                }
+                let down_ty = down.code(hc * n)?;
+                let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?.unwrap_or(0);
+                (weights, xn, down.ptr, inject.map_or(null, |m| m.ptr), down_ty, inject_ty)
+            }
+            None => (null, null, null, null, 0, 0),
+        };
+        for ptr in [r_src, r_dst, own, weights, xn, down, inject] {
+            check_alignment("read", ptr, 16)?;
+        }
+        let tiles = if norm.is_some() { rank.div_ceil(READ_TILE_ROWS) } else { 0 };
+        // The stage: runs of n values of a row of `down` or `inject`, as many rows as it holds.
+        let (stage, pitch) = match norm {
+            Some((_, _, down, inject)) => {
+                let run = |m: MixerMatrix| m.ty.bytes_for(u64::from(n)).unwrap_or(u64::MAX / 2);
+                let pitch = stage_pitch(run(down).max(inject.map_or(0, run)));
+                let rows_of = |m: MixerMatrix| {
+                    let row = m.ty.bytes_for(u64::from(hc * n)).unwrap_or(1);
+                    stage_rows(m.ty, row, pitch)
+                };
+                let inject_rows = inject.map_or(0, rows_of);
+                (rows_of(down) | (inject_rows << 8), pitch.min(u64::from(u32::MAX)) as u32)
+            }
+            None => (0, 0),
+        };
+        let groups = if norm.is_some() {
+            hc * (tiles + u32::from(inject != null))
+        } else {
+            rows.checked_mul(hc)
+                .ok_or_else(|| Error::invalid("read", format!("{rows} rows of {hc} streams")))?
+        };
+        let args = Args::new()
+            .ptr(r_src)
+            .ptr(r_dst)
+            .ptr(own)
+            .ptr(inj)
+            .ptr(weights)
+            .ptr(xn)
+            .ptr(down)
+            .ptr(inject)
+            .ptr(partials)
+            .ptr(self.tables.ptr())
+            .u32(down_ty | (inject_ty << 8) | (hc << 16) | (tiles << 24))
+            .u32(n)
+            .u32(rank)
+            .f32(eps)
+            .u32(rows)
+            .u32(READ_TILE_ROWS)
+            .u32(stage)
+            .u32(pitch);
+        // SAFETY: the argument list matches q4_read_down.comp; the ranges are the caller's.
+        unsafe { down_fn.launch(stream, self.grid(groups), args) }
+    }
+
+    /// The second launch of a fused read (`ares_cuda::Q4Kernels::read_up`, without a peer):
+    /// `lo = silu(down / hc)`, `gate = up @ lo`, the gated mean of the streams, written as
+    /// quantized activations over `rows * n` values into `act` (the layout of
+    /// `Kernels::quantize_activations`), and the inject values of the read into `inj`
+    /// (`rows * hc` f32) when it is given.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Q4Kernels::read_up`: on the stream's device and alive until the launch
+    /// has run, `xn` and `partials` as [`Q4Kernels::read_down`] wrote them, `up` `hc * n` rows
+    /// of `rank` values, `act` the bytes of the layout, 16-byte aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn read_up(
+        &self,
+        stream: &Stream,
+        xn: DevicePtr,
+        partials: DevicePtr,
+        up: MixerMatrix,
+        act: DevicePtr,
+        inj: Option<DevicePtr>,
+        rows: u32,
+        hc: u32,
+        n: u32,
+        rank: u32,
+    ) -> Result<()> {
+        let Some((_, up_fn)) = &self.reads else {
+            return Err(self.no_reads());
+        };
+        let up_ty = up.code(rank)?;
+        if !self.fused_read_fits(hc, n, rank, &[]) || rows == 0 || rows > READ_MAX_ROWS {
+            return Err(Error::invalid(
+                "read",
+                format!("{rows} rows, {hc} streams of {n}, rank {rank}"),
+            ));
+        }
+        for ptr in [xn, up.ptr, act] {
+            check_alignment("read", ptr, 16)?;
+        }
+        let args = Args::new()
+            .ptr(xn)
+            .ptr(partials)
+            .ptr(up.ptr)
+            .ptr(act)
+            .ptr(inj.unwrap_or(DevicePtr::NULL))
+            .ptr(self.tables.ptr())
+            .u32(up_ty)
+            .u32(hc)
+            .u32(n)
+            .u32(rank)
+            .u32(rows)
+            .u32(unit_rows(up.ty, up.ty.bytes_for(u64::from(rank)).unwrap_or(u64::MAX / 64)));
+        // SAFETY: the argument list matches q4_read_up.comp; the ranges are the caller's.
+        unsafe { up_fn.launch(stream, self.grid(n / 32), args) }
+    }
+
+    fn no_reads(&self) -> Error {
+        Error::Unsupported {
+            device: self.device.info().name.clone(),
+            reason: format!(
+                "the fused read of a stream mixer needs {READ_UP_SHARED_BYTES} bytes of shared \
+                 memory a workgroup; a read runs the separate kernels"
+            ),
+        }
     }
 
     /// The device the kernels are loaded on.

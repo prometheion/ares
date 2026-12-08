@@ -107,6 +107,7 @@ version = "0.0.1"
 dependencies = [
  "ares-core",
  "ares-cuda",
+ "ares-quant",
  "ares-sampler",
  "ares-vulkan",
  "thiserror",

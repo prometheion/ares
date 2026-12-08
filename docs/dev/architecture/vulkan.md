@@ -21,6 +21,25 @@ GPU that CUDA 13 does not run on.
   step of the 27B fell from 0.35 to 0.15 ms, measured with the profile on and
   an earlier rule that restarted at 16 whenever the device had caught up,
   `docs/dev/experiments/vulkan-step.md`).
+- **A batch is bounded in device time** (#255). Each batch takes its device time with two
+  timestamps (its start, written once all earlier work has finished, and its end); the next
+  holds no more commands than run in `SUBMISSION_BUDGET` (0.5 s, a quarter of Windows' TDR) at
+  the cost per command measured last, which rises at once and falls a quarter of the way per
+  batch. A driver ends a submission that runs too long and loses its work: on the Arrow Lake
+  iGPU (i915, 20 s) every prompt step of 16 rows or more of the 27B ran past it in batches of
+  256 commands and answered garbage. The cost measured last is that of earlier work, and the
+  host records a run of work far ahead of the device, so until a batch of the run under way
+  (from the batch that starts small) has been measured, its batches hold at most 16 commands:
+  a prompt step after light decode steps would otherwise go out in batches of 256 at the
+  decode's cost (review 1 of #255; `tests/gpu.rs`, 128 copies of 64 MiB after light fills: 8
+  batches on the RTX 4070 and 3060, 4 without the rule). That costs a few submissions a run
+  (2000 small launches: 13 and 16 batches where the growth alone gives 11). A fast device's
+  batches keep their sizes otherwise (`tests/gpu.rs`:
+  48 copies of 256 MiB in 2 batches as usual, one a batch under a budget of 1 ms, on the RTX
+  4070, the RTX 3060 and the Arrow Lake iGPU). What this cannot split is one command that alone
+  outlasts the timeout; the rows of a prompt step bounded by the measured price of a step, and
+  the step-price measurement at load stopping at the first step of seconds, are the pipelines'
+  (#255's other two points).
 - **Barriers.** Kernels take addresses, so a stream cannot see which commands
   depend on which: it puts a barrier before every command. Its source is the
   stages and writes of the commands since the last barrier (kernels, copies or
@@ -200,6 +219,27 @@ GPU that CUDA 13 does not run on.
   memory allocated for the device lives elsewhere. `VK_EXT_memory_priority` would not help on
   RADV: it reaches the kernel only through the lists of a submission, which RADV's per-process
   buffers are not on.
+- **Unified memory** (#207). A device is taken to share the system's memory when it is an
+  integrated GPU (`VkPhysicalDeviceType`; Intel's iGPUs, AMD's APUs): `Device::unified_memory`,
+  `ares_gpu::Device::unified_memory`. Its device-local heap is system memory, so a large
+  allocation there neither waits for memory given back nor is made twice, and nothing of it is
+  counted as displaced: the kernel's resident count on such a device is only what was touched
+  yet (on the Arrow Lake iGPU every allocation of 32 MiB or more waited 0.5 s, was made twice
+  and was warned about). The plan's one pool of memory for such a device is the pipelines'.
+- **The largest buffer** (#257). `maxBufferSize` (VK_KHR_maintenance4), at most
+  `maxMemoryAllocationSize`, is read at open (`Device::max_buffer_size`; Mesa's ANV reports
+  4 GiB on an iGPU of 46 GiB, NVIDIA's driver 1 TiB). A larger buffer is refused by name before
+  the driver is asked. An arena that is larger is held by `ares_gpu::Arena`: one range of
+  offsets in buffers cut where a tensor begins, each under the limit, so that no tensor lies
+  across two (the addresses of two buffers are not contiguous); a tensor alone larger than the
+  limit is refused by name. On CUDA and under the limit it is one buffer. The pages of K and V
+  are one buffer a device: the dense pipeline's plan holds the pool under the device's largest
+  buffer (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold,
+  and a named context past it is refused by that limit. The weight arenas pass it until they
+  take `Arena` (the 27B's 6.4 GiB is refused on ANV until then); the DFlash drafter's weights
+  (about 1 to 2 GiB) and the recurrent state of the slots (its size per sequence times
+  `--parallel`, about 150 MiB a sequence for the 27B) are single buffers that stay under it
+  unless `--parallel` is in the twenties.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row
@@ -497,7 +537,10 @@ GPU that CUDA 13 does not run on.
 ## The mixture models' kernels (#42)
 
 The plan of 2026-12-06 ([pipelines.md](pipelines.md), steps 10 and 11): both pipelines call the
-devices only through `ares-gpu`, so the host logic of the mixture (the tiers, K and V in RAM,
+devices only through `ares-gpu` (the traits are there: `ExpertKernels`, `ExpertRowKernels`,
+`MixerKernels`, `ExchangeKernels`, `IndexerKernels`, `NgramKernels`; the Vulkan side forwards
+to the kernels below and refuses by name what is missing, `crates/gpu/src/vulkan/mixture.rs`,
+held to CUDA through the traits by `crates/gpu/tests/mixture_traits.rs`), so the host logic of the mixture (the tiers, K and V in RAM,
 drafting, the prompt cache) comes to Vulkan with them, and what Vulkan itself lacks is the
 kernels `qwen4exp` launches (Qwen3.8-Flash-Next, Qwen4-35B-A3B). They are written in
 `ares-vulkan` beside the pipeline work, each with the arguments of its CUDA entry point, so
@@ -509,16 +552,18 @@ same references.
 | Family (CUDA) | Entry points | What | Vulkan |
 | --- | --- | --- | --- |
 | Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | the attention, recurrent and shared-expert matrices | has (the dense model's) |
-| Float decode by decoder (`Kernels`) | `matvec_exact` | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | has, for every weight type (the decoder of one value, `weight_value.glsl`, which the embedding gather and the n-gram rows share) |
+| Float decode by decoder (`Kernels`) | `matvec_exact`, and `prefill_choice` for the log of a wide step's paths | the stream mixers' down, up and inject and the n-gram block's key and value, f32 activations, a decoder per weight type | has, for every weight type (the decoder of one value, `weight_value.glsl`, which the embedding gather and the n-gram rows share); both through `ares_gpu::Kernels` (Vulkan's path is chosen at load, never measured) |
 | Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32` | the wide part's residual adds (`part/wide.rs`) and the MTP block's norm (`part/mtp.rs`) | has (the dense model's) |
 | Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant`, `gated_norm_f16`, `swiglu_f16` | the recurrent layers (the delta rule in every variant) and what lies between products | has (the dense model's) |
 | Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | the rows of a step by sequence; a replay segment writes no cells (the indexer reads the bit) | has |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | the sparse attention over the indexer's picks (the picks arrive as lists of ranges) | has, without the far pool (`FAR_ENTRY`, K and V in RAM): missing |
 | Router and top-k (`ExpertKernels`) | `logits`, `select` (`ares_expert_select`, `_pick`, `_group`), `route`, `route_pruned`, `predict`, `logits_rows`, `pick_rows`, `pick_rows_into` | the router's f32 logits, softmax, top-k with renormalised weights, the route record with its groups, pruning of picks only the file holds, the prediction of later layers' picks | has (`ExpertKernels`, below) |
+| A drafter's expert layers (`ExpertKernels`) | `present`, `count_picks` | the bytes of the experts in VRAM, which a drafter's layer prunes by, and the router's picks counted for the host | has (`shaders/expert_drafter.comp`) |
+| Experts in RAM (`ExpertKernels`) | `experts` with `far`, `price_in_ram` | an expert read where it lies in page-locked RAM, and what that costs a step | missing: refused by name (#214) |
 | Choice of the expert kernels (`ExpertKernels`) | `choice`, `keep_choice`, `measure` with `ExpertChoice` and `ExpertSample` | which of CUDA's forms of the decode kernels (same bits) runs a shape, measured at load | has: one form, so `measure` probes nothing and chooses the default |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
-| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below): a read runs unfused (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`); `read_down`, `read_up` missing |
+| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all; the fused read (`q4_read_down.comp`, `q4_read_up.comp`, without a peer) is 1.5 to 4.5 times slower than the separate kernels (its first launch is the slow half), so a read runs those (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`; `reads_fused` is false, below) |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | has (below) |
 | N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has, the rows in every weight type |
@@ -540,7 +585,31 @@ bound. CUDA's bound (`EXPERT_MAX_POLLS`, about 4e9 polls) would hold the device 
 resets it (a TDR after 2 s on Windows, a job timeout and a lost device on amdgpu); a longer wait
 (`with_max_polls`) is for a route that can deliver during a launch, once one is measured to work.
 What reaches the kernels in time is the wiring's question (step 11): a step on Vulkan hands the
-experts' launch a record whose missing experts were uploaded or claimed before it was submitted.
+experts' launch a record whose missing experts were uploaded or claimed before it ran. How, by
+device (#214, `ares_vulkan::Handoff`, `ares_gpu::Device::expert_handoff`, measured with
+`examples/vk_handoff_bench.rs`, [`../experiments/vulkan-mixture-kernels.md`](../experiments/vulkan-mixture-kernels.md)):
+on a discrete card the step is split at a layer whose record may miss (the host waits for the
+record, enqueues the uploads and then the experts: 21 to 36 us a layer more on the RTX 4070, 3060
+and 5060 Ti); on unified memory the whole step is enqueued ahead and the layer's experts wait behind
+a `HostGate`, a timeline semaphore the host signals once it has written the misses where the device
+reads them (207 to 211 us a layer on the Arc iGPU with the host's write into imported host memory,
+against 306 to 327 split; on one queue an upload cannot run behind a closed gate, so a discrete
+card cannot take it). Nothing that waits for the queue may run while a gate holds it. The rule is
+measured on Intel's integrated and NVIDIA's discrete GPUs only; the server logs each Vulkan
+device's handoff at load and names a class it was not measured on (`Handoff::measured_on`: AMD's
+cards and APUs, other integrated GPUs).
+
+**The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
+`q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
+(refused by name), for up to eight streams of up to 4096 values and a rank of up to 512, every
+weight type decoded by `weight_value.glsl`, held to CUDA's within 1.3e-6 of the largest value
+(`crates/gpu/tests/mixture_traits.rs`). It reads each matrix once for the rows of a step; the types
+mixers come in (F32, F16, BF16, Q8_0) are staged in shared memory as CUDA stages them
+(`shaders/q4_stage.glsl`), the others decoded from device memory. Its second launch alone beats
+the whole separate chain for Q8_0 (2.2 to 3.0 times on the RTX 4070), but its first launch is slow
+for reasons not found yet, and the pair is 1.5 to 4.5 times slower than the separate kernels on
+every device measured, so `ares_gpu` does not choose it (`reads_fused` is false); the measurements
+and what was ruled out are in the experiments file.
 
 **The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
 `shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host
