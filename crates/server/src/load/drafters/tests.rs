@@ -62,6 +62,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         quants: Box::leak(Box::new([Quant { name: "Q", files }])),
         mtp: single("MTP/mtp.gguf", &block),
         mtp_by_default,
+        older_mtp: &[],
         dflash: Some(single("dflash.gguf", b"no drafter at all")),
         family: &[],
         shape: "",
@@ -912,4 +913,71 @@ fn a_model_that_does_not_load_with_its_drafters_is_loaded_without_them() {
     };
     let error = load(&options, Mode::UseKept, &STOP, &mut broken).unwrap_err();
     assert!(error.to_string().contains("a broken file"), "{error}");
+}
+
+/// A model by path with its block, named as unsloth's table names Qwen4 35B-A3B: `older_mtp` holds
+/// the norm of the block in the file when `older`, of another block else.
+fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
+    use sha2::{Digest, Sha256};
+    let root = scratch(name);
+    let carried = synthetic().bytes_with_mtp(EXPERTS.unwrap());
+    let mut options = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
+    let gguf = Gguf::open(&options.model).unwrap();
+    // A norm of the block, under the names unsloth's files or the model's makers give it.
+    let of_block = |name: &str| name.ends_with("nextn.enorm.weight") || name.contains("pre_fc_norm");
+    let norm = gguf.tensors().iter().find(|t| of_block(&t.name)).unwrap();
+    let data = if older { gguf.data(norm) } else { b"the norm of another block".as_slice() };
+    let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let older_mtp = vec![ares_hub::table::Norm { tensor: norm.name.clone().leak(), sha256: sha.leak() }];
+    let file = File { path: "MTP/mtp-new.gguf", bytes: 1 << 21, sha256: "0" };
+    options.named = Some(Box::leak(Box::new(Named {
+        name: "tiny",
+        title: "Tiny",
+        architecture: "qwen4exp",
+        licence: Licence { name: "none", link: "nowhere" },
+        source: SOURCE,
+        quants: &[],
+        mtp: Single { source: SOURCE, file },
+        mtp_by_default: true,
+        older_mtp: older_mtp.leak(),
+        dflash: None,
+        family: &[],
+        shape: "",
+        types: "",
+    })));
+    (root, options)
+}
+
+/// A block the model's makers have since replaced (`Named::older_mtp`) is said in the log with the
+/// remedies, and drafts as it is: nothing is swapped for the table's newer block. Another block,
+/// and the table's own, are said nothing of.
+#[test]
+fn an_older_block_is_said_and_drafts_as_it_is() {
+    let (_root, options) = by_path_with_a_block("drafters-older", true);
+    let gguf = Gguf::open(&options.model).unwrap();
+    let in_model = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
+    let said = older_block(&options, &gguf, &in_model).expect("the older block is said");
+    for words in [
+        "the model file's MTP block is an older MTP block of Tiny",
+        "it drafts as it is",
+        "someone/Model-GGUF's MTP/graft_mtp.py",
+        "fetch the model file again",
+        "(MTP/mtp-new.gguf) with --drafters",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    // Named as a file, it is said too; the table's own block is newer.
+    let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
+    assert!(older_block(&options, &gguf, &named).is_some());
+    let official = Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
+    assert_eq!(older_block(&options, &gguf, &official), None);
+    // The model drafts with the block in its file, as without the line.
+    let plan = plan_of(&options, Mode::Decide);
+    let in_file = plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel);
+    assert!(in_file || plan.settled == [Drafter::Mtp], "{plan:?}");
+    assert!(!plan.settled.iter().any(|d| matches!(d, Drafter::File(p) if p.ends_with("mtp-new.gguf"))));
+
+    let (_root, other) = by_path_with_a_block("drafters-newer", false);
+    let gguf = Gguf::open(&other.model).unwrap();
+    assert_eq!(older_block(&other, &gguf, &in_model), None);
 }

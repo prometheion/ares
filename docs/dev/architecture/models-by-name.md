@@ -158,6 +158,14 @@ the field is false and no `drafters` key where it is true, so that the preset lo
 name does (Flash-Next's first load with a setup weighs its block, which a named `drafters = mtp`
 would skip).
 
+**An older block.** `Named::mtp` may be at a newer revision than the quants (`Named::source`): the
+35B's table keeps its quants at 85a51187, whose files carry the older block, so that a file fetched
+before still loads, and names unsloth's block of 252c8a4e. `Named::older_mtp` holds a norm of each
+older block (`blk.40.nextn.enorm.weight`, read by `tools/hub-table.py` at each older revision), and
+`older_block` in `load/drafters.rs` says once in a load's plan that the block which drafts (the model
+file's or a named file) is an older one, with the remedies. Nothing else changes: the block drafts as
+it is, and a file named always wins.
+
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:
 

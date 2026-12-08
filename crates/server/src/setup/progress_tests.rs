@@ -125,6 +125,7 @@ fn fetch_the_drafter(
         quants: Box::leak(Box::new([Quant { name: "Q", files }])),
         mtp: single("MTP/mtp.gguf", &block),
         mtp_by_default: true,
+        older_mtp: &[],
         dflash: None,
         family: &[],
         shape: "",

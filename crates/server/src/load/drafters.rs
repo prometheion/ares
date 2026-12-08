@@ -127,6 +127,40 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
     ares_hub::table::family(gguf.architecture()?, &data)
 }
 
+/// What the log says where the MTP block that drafts (`wanted`, the model file's own or a file
+/// named) is one the model's makers have since replaced (`Named::older_mtp`): files of Qwen4
+/// 35B-A3B fetched before unsloth's block of 2026-12-07 carry the older one. Nothing is swapped:
+/// the block drafts as it is, and the line names the remedies.
+fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<String> {
+    if wanted.kind != Kind::Mtp || gguf.is_hollow() {
+        return None;
+    }
+    let named = options.named.or_else(|| family(gguf))?;
+    let named_file;
+    let file = match &wanted.origin {
+        Origin::InModel => gguf,
+        Origin::File(path) => {
+            named_file = Gguf::open(path).ok()?;
+            &named_file
+        }
+        Origin::Official(_) => return None,
+    };
+    let data = |name: &str| file.tensor(name).map(|tensor| file.data(tensor));
+    if !named.carries_older_block(&data) {
+        return None;
+    }
+    let new = &named.mtp;
+    let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
+    Some(format!(
+        "drafter mtp: {} is an older MTP block of {} than the one {} has published since (revision          {revision}), which gets more drafts right; it drafts as it is. To draft with the new block,          update the model file with {}'s MTP/graft_mtp.py, fetch the model file again at that          revision or later, or name the new block's file ({}) with --drafters",
+        wanted.title(),
+        named.title,
+        new.source.repository,
+        new.source.repository,
+        new.file.path,
+    ))
+}
+
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
 /// is no drafter at all is left to the load, which says what it is: it is in the second list.
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
@@ -863,6 +897,9 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
                 None if mode == Mode::Decide => plan.weigh = files.ok().map(|files| (files, setup)),
                 None => {}
             }
+        }
+        if let Some(said) = older_block(options, &gguf, &wanted) {
+            tracing::warn!("{said}");
         }
         match state(options, &gguf, &wanted, mode, stop)? {
             State::Settled(drafter) => plan.settled.push(drafter),

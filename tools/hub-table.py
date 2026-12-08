@@ -67,8 +67,14 @@ MODELS = [
         "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
         "prefix": "Qwen4-35B-A3B-",
         "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE"),
-        # Every quant carries the block too (blk.40.*); this is the block alone, in Q8_0.
+        # Every quant carries the block too (blk.40.*); this is the block alone, in Q8_0, as
+        # unsloth published it again on 2026-12-07 with other weights (its quants of that revision
+        # carry the new block too).
         "mtp": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "mtp_revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+        # The block of the quants before that revision: a load that drafts with it says it is the
+        # older one. Its norm is read from the family's quant at each revision named.
+        "older_mtp": ("blk.40.nextn.enorm.weight", ["85a51187d937d87d799be9a10fa30732ee31432c"]),
         # Measured slower with the block than without on one 12 GiB card (its experts take
         # slots): docs/dev/experiments/qwen4-35b.md.
         "mtp_by_default": False,
@@ -255,6 +261,19 @@ def rust_file(indent, path, size, sha):
             f"{pad}    sha256: \"{sha}\",\n{pad}}}")
 
 
+def norm(url, found, name):
+    """The sha256 of the F32 tensor `name` of the file at `url` whose header is `found`; None where it
+    has no such tensor."""
+    for tensor, dims, kind, offset in found["tensors"]:
+        if tensor == name:
+            if kind != "F32":
+                raise SystemExit(f"{url}: {name} is {kind}")
+            align = found["meta"].get("general.alignment", 32)
+            start = (found["header_bytes"] + align - 1) // align * align + offset
+            return hashlib.sha256(get(url, start, start + tensor_bytes(dims, kind) - 1)).hexdigest()
+    return None
+
+
 def model(entry, keep, written):
     repository, revision = entry["repository"], entry["revision"]
     listed = files(repository, revision)
@@ -301,16 +320,28 @@ def model(entry, keep, written):
     family = []
     for name in entry["family"]:
         for path, found in parts_of[entry["family_quant"]]:
-            for tensor, dims, kind, offset in found["tensors"]:
-                if tensor == name:
-                    if kind != "F32":
-                        raise SystemExit(f"{path}: {name} is {kind}")
-                    align = found["meta"].get("general.alignment", 32)
-                    start = (found["header_bytes"] + align - 1) // align * align + offset
-                    data = get(url(path), start, start + tensor_bytes(dims, kind) - 1)
-                    family.append((name, hashlib.sha256(data).hexdigest()))
+            sha = norm(url(path), found, name)
+            if sha is not None:
+                family.append((name, sha))
     if len(family) != len(entry["family"]):
         raise SystemExit(f"{entry['name']}: not every tensor of the family was found")
+
+    mtp_revision = entry.get("mtp_revision", revision)
+    mtp_listed = listed if mtp_revision == revision else files(repository, mtp_revision)
+    # The older blocks' norms, from the family's quant at each older revision; none of them may be
+    # the norm of the block the table names.
+    older = []
+    if entry.get("older_mtp"):
+        name, revisions = entry["older_mtp"]
+        mtp_url = f"{BASE}/{repository}/resolve/{mtp_revision}/{entry['mtp']}"
+        current = norm(mtp_url, header(mtp_url, entry["mtp"], None), name)
+        for old in revisions:
+            old_url = lambda path: f"{BASE}/{repository}/resolve/{old}/{path}"
+            first = quants[entry["family_quant"]][0]
+            sha = norm(old_url(first), header(old_url(first), first, None), name)
+            if sha is None or current is None or sha == current:
+                raise SystemExit(f"{entry['name']}: {name} at {old} is no older block ({sha})")
+            older.append((name, sha))
 
     licence, link = entry["licence"]
     out = ["    Named {"]
@@ -331,8 +362,8 @@ def model(entry, keep, written):
     out.append("        ],")
     out.append("        mtp: Single {")
     out.append(f"            source: Source {{\n                repository: \"{repository}\",\n"
-               f"                revision: \"{revision}\",\n            }},")
-    out.append("            file: " + rust_file(12, entry["mtp"], *listed[entry["mtp"]]).lstrip()
+               f"                revision: \"{mtp_revision}\",\n            }},")
+    out.append("            file: " + rust_file(12, entry["mtp"], *mtp_listed[entry["mtp"]]).lstrip()
                + ",\n        },")
     out.append(f"        mtp_by_default: {str(entry['mtp_by_default']).lower()},")
     if entry["dflash"] is None:
@@ -346,11 +377,15 @@ def model(entry, keep, written):
                    f"\n            }},")
         out.append("            file: " + rust_file(12, dflash, *dflash_files[dflash]).lstrip()
                    + ",\n        }),")
-    out.append("        family: &[")
-    for name, sha in family:
-        out.append(f"            Norm {{\n                tensor: \"{name}\",\n"
-                   f"                sha256: \"{sha}\",\n            }},")
-    out.append("        ],")
+    for field, norms in (("family", family), ("older_mtp", older)):
+        if not norms:
+            out.append(f"        {field}: &[],")
+            continue
+        out.append(f"        {field}: &[")
+        for name, sha in norms:
+            out.append(f"            Norm {{\n                tensor: \"{name}\",\n"
+                       f"                sha256: \"{sha}\",\n            }},")
+        out.append("        ],")
     out.append(f"        shape: include_str!(\"../../data/{entry['name']}.shape\"),")
     out.append(f"        types: include_str!(\"../../data/{entry['name']}.types\"),")
     out.append("    },")

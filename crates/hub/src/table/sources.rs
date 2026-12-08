@@ -321,6 +321,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "6fa020e5e381129d391bccf078e2926e67203bd70d765ad1cb590ddad40b9c07",
             },
         ],
+        older_mtp: &[],
         shape: include_str!("../../data/qwen3.8-27b.shape"),
         types: include_str!("../../data/qwen3.8-27b.types"),
     },
@@ -730,6 +731,7 @@ pub(super) static MODELS: &[Named] = &[
                 sha256: "6e38a1018f33d34678019e53974ad84738381bd8ac092f65596d4cf800ded59d",
             },
         ],
+        older_mtp: &[],
         shape: include_str!("../../data/qwen3.8-flash-next.shape"),
         types: include_str!("../../data/qwen3.8-flash-next.types"),
     },
@@ -1100,12 +1102,12 @@ pub(super) static MODELS: &[Named] = &[
         mtp: Single {
             source: Source {
                 repository: "unsloth/Qwen4-35B-A3B-GGUF",
-                revision: "85a51187d937d87d799be9a10fa30732ee31432c",
+                revision: "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
             },
             file: File {
                 path: "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
                 bytes: 2006805984,
-                sha256: "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",
+                sha256: "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
             },
         },
         mtp_by_default: false,
@@ -1122,6 +1124,12 @@ pub(super) static MODELS: &[Named] = &[
             Norm {
                 tensor: "blk.0.ssm_a",
                 sha256: "094579a070c826b86620235aa13fc130515ba693d2bbe5ab6e191947f2e25457",
+            },
+        ],
+        older_mtp: &[
+            Norm {
+                tensor: "blk.40.nextn.enorm.weight",
+                sha256: "20a4b76667e3abac34f974d4411b0fc0e7d6445a00e6c79c1f764e55b9071066",
             },
         ],
         shape: include_str!("../../data/qwen4-35b-a3b.shape"),
