@@ -806,6 +806,38 @@ fn past_the_limit_on<D: ares_gpu::GpuDevice>(device: &D) {
     }
 }
 
+/// The dense estimate counts every matrix a dense Qwen4 puts on its device: the stream mixers
+/// of each half and of the head, and the indexer's two products, beside the layers' own (until
+/// 2026-12-08 it left the mixers out, and with the cap at the dense limit gone T2's context
+/// took the room of 0.67 GiB of them: the load failed to reserve its weights). The file's
+/// matrices but the embedding table (in host memory), the MTP block (not built here yet) and
+/// the convolutions' taps.
+#[test]
+fn the_dense_estimate_counts_the_stream_mixers_and_the_indexer() {
+    use ares_model::dense::{Estimate, Options, Spread};
+    use ares_model::qwen4exp::Architecture;
+    let model = dense_at_kernel_sizes(5);
+    let gguf = open("dense-estimate", &model.bytes_merged(None, true));
+    let estimate = Estimate::<Architecture>::new(&gguf).unwrap();
+    let options = Options::default();
+    let footprint = estimate.footprint_of(&Spread::Single, &options, 1, &[46]).unwrap();
+    let n_layer = model.shape.n_layer;
+    let on_device: u64 = gguf
+        .tensors()
+        .iter()
+        .filter(|t| t.dims.as_slice().len() == 2 && t.name != "token_embd.weight")
+        .filter(|t| !t.name.starts_with(&format!("blk.{n_layer}.")))
+        // The convolutions' taps are a few floats a channel, in the estimate's margin.
+        .filter(|t| !t.name.ends_with("ssm_conv1d.weight"))
+        .map(|t| gguf.data(t).len() as u64)
+        .sum();
+    assert!(
+        footprint[0].weights >= on_device,
+        "the estimate counts {} bytes of weights, the file's matrices on the device are {on_device}",
+        footprint[0].weights
+    );
+}
+
 /// T2, Qwen4-35B-A3B's widths with a dense feed-forward part (`Shape::dense_35b`, four
 /// streams of rank 256, an indexer of four heads, the vocabulary of 248 320), written by
 /// `q4synth` in a quantized type, on the dense pipeline against the reference on CUDA: a prompt
