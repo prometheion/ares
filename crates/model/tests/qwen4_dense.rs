@@ -7,6 +7,7 @@
 //! built against such a build (`crates/model/tools/q4capture/README.md`); it runs on the CPU.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
@@ -17,6 +18,8 @@ use ares_model::qwen4exp::{
     Config, Error, FeedForward, LogitRows, MtpState, MtpWeights, Reference, SelectionRule,
     SequenceState, Weights,
 };
+
+mod common;
 
 /// Writes `bytes` as a model file of its own and opens it.
 fn open(name: &str, bytes: &[u8]) -> Gguf {
@@ -556,27 +559,7 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
         eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
         return;
     }
-    // Sizes the dense pipeline's kernels take (rows of whole groups of 32), as the mixture's
-    // runtime tests have them.
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        indexer_heads: 3,
-        indexer_dim: 128,
-        dense_ff: Some(512),
-        top_k: 128,
-        ngram: None,
-        ..Shape::small_dense()
-    };
-    let model = Synthetic { shape, ..Synthetic::small(7) };
+    let model = dense_at_kernel_sizes(7);
     let gguf = open("dense-pipeline", &model.bytes());
     let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
@@ -643,5 +626,119 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
             [Segment { row0: 0, n_rows: 8, slot: 0, pos0: limit as i32 - 4, direct: true }];
         let error = harness.step(&segment, &past, &[7]).unwrap_err().to_string();
         assert!(error.contains("dense limit"), "{error}");
+    }
+}
+
+/// The made-up dense Qwen4 the dense pipeline's tests run: T1 at sizes the kernels take (rows of
+/// whole groups of 32, a mixer of rank 32 that the fused read takes), with a budget of 128 cells,
+/// so that the rows stay within the indexer's dense limit.
+fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
+    let shape = Shape {
+        n_embd: 256,
+        mixer_rank: 32,
+        n_head: 8,
+        n_head_kv: 2,
+        head_dim: 128,
+        rope_dim: 64,
+        rope_sections: [11, 11, 10, 0],
+        indexer_heads: 3,
+        indexer_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+        state_size: 128,
+        dense_ff: Some(512),
+        top_k: 128,
+        ngram: None,
+        ..Shape::small_dense()
+    };
+    Synthetic { shape, ..Synthetic::small(seed) }
+}
+
+/// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device and split by
+/// layers over two, whole and with the prompt handed over in groups of eight rows: every
+/// placement picks the reference's most likely token or a near tie of it, at every row of a
+/// prompt of 48 and of 30 tokens written after it.
+#[test]
+fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers() {
+    use ares_cuda::{Device, Wait};
+    use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
+    use ares_model::qwen4exp::Architecture;
+    if std::env::var_os("ARES_TEST_CUDA").is_none() {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+        return;
+    }
+    let model = dense_at_kernel_sizes(11);
+    let path = dir().join("q4d-dense-session.gguf");
+    std::fs::write(&path, model.bytes()).unwrap();
+    let gguf = Gguf::open(&path).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let prompt = model.shape.tokens(48, 13);
+    let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
+    if ares_cuda::device_count().unwrap_or(0) >= 2 {
+        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
+        placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+    }
+    for (name, spread, ordinals, pipeline_rows) in placements {
+        let options = Options {
+            max_rows: 16,
+            logit_rows: 16,
+            window_rows: 8,
+            pipeline_rows,
+            ..Options::default()
+        };
+        let tokenizer = common::model::byte_tokenizer(None);
+        let dense = Arc::new(
+            Dense::<Architecture>::new(
+                Gguf::open(&path).unwrap(),
+                tokenizer,
+                "d",
+                &spread,
+                options,
+                128,
+            )
+            .unwrap(),
+        );
+        let devices: Vec<Device> =
+            ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+        let mut session = Session::start(dense, devices, 1, 128, 256 << 20).unwrap();
+        let mut picks = Vec::new();
+        for (i, chunk) in prompt.chunks(16).enumerate() {
+            let rows = Rows {
+                slot: 0,
+                position: (i * 16) as u32,
+                tokens: chunk,
+                direct: true,
+                wanted: Wanted::All,
+            };
+            picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
+        }
+        let mut text = prompt.clone();
+        text.push(*picks.last().unwrap());
+        while text.len() < prompt.len() + 30 {
+            let rows = Rows {
+                slot: 0,
+                position: (text.len() - 1) as u32,
+                tokens: &text[text.len() - 1..],
+                direct: true,
+                wanted: Wanted::Last,
+            };
+            let pick = session.step(&[rows]).unwrap()[0].token;
+            picks.push(pick);
+            text.push(pick);
+        }
+        // Every pick against the reference's logits of its row, along the text written.
+        let window =
+            reference.window(&SequenceState::new(&config), &text[..text.len() - 1], LogitRows::All);
+        let window = window.unwrap();
+        let worst = (0..picks.len())
+            .map(|row| behind(window.logits_of(row).unwrap(), picks[row]))
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "RES dense Qwen4 {name}: {} picks, the furthest {worst:.3} of the RMS behind",
+            picks.len()
+        );
+        assert!(worst < 0.13, "{name}: a pick {worst:.3} of the RMS behind the reference's best");
     }
 }

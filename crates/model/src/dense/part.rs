@@ -1285,11 +1285,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// One group of a step under a layer split: its rows from the device
     /// before, this device's blocks, its rows to the device after.
     fn enqueue_group(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        // Every group's rows start in `x`: the first device embedded the whole step there, the
+        // others receive each group there.
+        self.streams_begin();
         if self.index > 0 {
             self.enqueue_receive(env)?;
         }
         for i in 0..self.w.blocks.len() {
             self.enqueue_block(env, i)?;
+        }
+        // The next group's rows start from the residual alone: the write of this group's last
+        // half goes into its rows now.
+        if self.streams.is_some() {
+            self.streams_hand_over(env)?;
         }
         self.enqueue_handover(env)
     }
@@ -1298,12 +1306,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     fn enqueue_receive(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let exchange =
             env.exchange.ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
-        let bytes = env.dims.n_rows as usize * self.d as usize * 4;
+        // A residual of several streams arrives whole, with the write of the device before's
+        // last half taken in.
+        let width = self.residual_width();
+        let bytes = env.dims.n_rows as usize * width as usize * 4;
         let received = exchange.receive()?;
         // SAFETY: the parcel holds the rows and `x` has room for them; the
         // copy is ordered after the parcel's arrival by the stream.
-        unsafe { env.stream.copy(self.rows(self.s.x, self.d), received, bytes)? };
+        unsafe { env.stream.copy(self.rows(self.s.x, width), received, bytes)? };
         exchange.release()?;
+        self.streams_received();
         self.mark(env.stream, Phase::Exchange)
     }
 
@@ -1314,7 +1326,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let exchange = env
                 .exchange
                 .ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
-            exchange.send(self.rows(self.s.x, self.d), env.dims.n_rows * self.d)?;
+            let (residual, width) = match self.streams.is_some() {
+                true => (self.streams_hand_over(env)?, self.residual_width()),
+                false => (self.rows(self.s.x, self.d), self.d),
+            };
+            exchange.send(residual, env.dims.n_rows * width)?;
             self.mark(env.stream, Phase::Exchange)?;
         }
         Ok(())
@@ -1680,9 +1696,10 @@ fn streams_of<B: Gpu>(
     if c.n_stream <= 1 {
         return Ok(None);
     }
-    if placement.n_devices() != 1 {
+    if placement.split == Split::Tensor {
         return Err(invalid(format!(
-            "a model of {} residual streams runs on one device in the dense pipeline yet",
+            "a model of {} residual streams runs on one device or split by layers in the dense \
+             pipeline",
             c.n_stream
         )));
     }

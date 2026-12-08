@@ -7,7 +7,9 @@
 //!
 //! The reads are fused (two launches that stage the mixer's matrices), in pieces of
 //! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers is refused at open
-//! by name, as are a split and the drafters (not built for several streams yet). A row past the
+//! by name, as are a tensor split and the drafters (not built for several streams yet). Split by
+//! layers, a device hands its rows over with the write of its last half taken in, and every
+//! group of a step's rows starts in `x`. A row past the
 //! indexer's dense limit is refused by name: the selection of the cells it reads is not on the
 //! dense pipeline yet, and within the limit every row reads all its cells, which is what the
 //! attention without the indexer computes.
@@ -65,13 +67,66 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
     }
 
-    /// The residual as the reads so far left it.
+    /// The values of a row of the residual: every stream's.
+    pub(super) fn residual_width(&self) -> u32 {
+        self.streams.as_ref().map_or(self.d, |st| st.mixer.hc * self.d)
+    }
+
+    /// The rows being enqueued of the residual, where the reads so far left them, and of the
+    /// other buffer.
     fn residual(&self) -> (DevicePtr, DevicePtr) {
-        let (x, x2) = (self.at(self.s.x), self.at(self.s.x2));
+        let width = self.residual_width();
+        let (x, x2) = (self.rows(self.s.x, width), self.rows(self.s.x2, width));
         match self.streams.as_ref().is_some_and(|s| s.flipped) {
             true => (x2, x),
             false => (x, x2),
         }
+    }
+
+    /// The residual of the rows being enqueued, with the pending write taken in, for the device
+    /// after under a layer split: the write alone, in place, behind the last half of this
+    /// device's layers.
+    pub(super) fn streams_hand_over(
+        &mut self,
+        env: &StepEnv<'_, B>,
+    ) -> Result<DevicePtr, ModelError> {
+        let (r, _) = self.residual();
+        let st = self.streams()?;
+        if let Some((own, inj)) = st.pending {
+            let (mix, n) = (st.mixer, env.dims.n_rows);
+            let write = ReadWrite {
+                own: Some(self.rows(own, self.d)),
+                inj: self.rows(inj, mix.hc),
+                peer: None,
+            };
+            let partials = self.at(self.s.partials);
+            // SAFETY: the residual holds the rows being enqueued of every stream, the output
+            // and the inject theirs.
+            unsafe {
+                st.kernels.read_down(
+                    env.stream,
+                    r,
+                    r,
+                    Some(write),
+                    None,
+                    partials,
+                    n,
+                    mix.hc,
+                    mix.n,
+                    mix.rank,
+                    mix.eps,
+                )?;
+            }
+        }
+        if let Some(st) = &mut self.streams {
+            st.pending = None;
+        }
+        Ok(r)
+    }
+
+    /// The residual of the device before arrived in `x`: nothing is pending.
+    pub(super) fn streams_received(&mut self) {
+        self.streams_begin();
     }
 
     /// Starts a step: the embedding is written into `x`.
@@ -125,7 +180,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let readers =
             self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
         let (stream, n) = (env.stream, env.dims.n_rows);
-        let xn = self.at(self.s.xn);
+        let xn = self.rows(self.s.xn, self.d);
         // SAFETY: `xn` holds the step's rows of `d` values; the scratch the prepared forms of the
         // widest input.
         unsafe { self.prepare(stream, xn, self.d, n, readers.mats(), Prepared::default()) }
@@ -178,11 +233,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let weights = self.mixer_weights(mixer, inj.is_some());
         let st = self.streams()?;
         let (mix, hc, d) = (st.mixer, u64::from(st.mixer.hc), u64::from(self.d));
-        let write = st.pending.map(|(own, inj)| (self.at(own), self.at(inj)));
+        let write = st.pending.map(|(own, inj)| (self.rows(own, self.d), self.rows(inj, mix.hc)));
         let (src, other) = self.residual();
         let dst = if write.is_some() { other } else { src };
-        let (sxn, partials, sm, xn) =
-            (self.at(self.s.sxn), self.at(self.s.partials), self.at(self.s.sm), self.at(self.s.xn));
+        let (sxn, partials, sm) =
+            (self.at(self.s.sxn), self.at(self.s.partials), self.at(self.s.sm));
+        let xn = self.rows(self.s.xn, self.d);
         let mut row0 = 0u32;
         while row0 < n {
             let rows = READ_ROWS.min(n - row0);
@@ -196,7 +252,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 xn: sxn,
                 partials,
                 m: sm,
-                inj: inj.map(|inj| self.at(inj).offset(at * hc * 4)),
+                inj: inj.map(|inj| self.rows(inj, mix.hc).offset(at * hc * 4)),
                 rows,
             };
             let width = hc * d * 4;

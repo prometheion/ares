@@ -419,13 +419,15 @@ parentheses where an agent runs now):
   dense pipeline's builder of a dense Qwen4, its halves read and written through
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
-  (`dense/halves.rs`), on one device within the indexer's dense limit; a split, an MTP block,
-  DFlash and a row past the limit are refused by name; a made-up T1 at the kernels' sizes gives
-  the reference's logits within 1.0e-3 (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and
-  through a draft window. *Left*: the indexer's selection past the dense limit, whose plan of
+  (`dense/halves.rs`), on one device or split by layers (whole steps and groups) within the
+  indexer's dense limit; a tensor split, an MTP block, DFlash and a row past the limit are
+  refused by name; a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
+  executor every pick within 0.003 of the RMS of the reference's best on one card and split by
+  layers. *Left*: the indexer's selection past the dense limit, whose plan of
   device-made lists needs a constructor in `ares-gpu`, and the chain read for devices without
-  the fused read, which needs an exact product there (both asked of `vkwire`); the layer split;
-  the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  the fused read, which needs an exact product there (both asked of `vkwire`); the MTP adapter;
+  the server's dispatch (Q8). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
