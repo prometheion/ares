@@ -73,7 +73,8 @@ pub use experts::{
 pub use graph::{Graph, GraphExec};
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, Kernels, LayoutKernel, LayoutRows, LayoutTable,
-    MAX_BATCH, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout, WeightRange,
+    MAX_BATCH, MatvecPart, MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape,
+    WeightLayout, WeightRange,
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, OutputGate,
