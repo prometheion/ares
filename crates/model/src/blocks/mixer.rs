@@ -15,8 +15,9 @@
 //! inj  = inject xn                        (what the half's write adds back to every stream)
 //! ```
 //!
-//! It runs one of two ways: **fused** ([`Mixer::fused_read`]), two launches that stage the
-//! mixer's matrices in shared memory, for steps of a few rows where the device runs them
+//! It runs one of two ways: **fused** ([`Mixer::fused_read`]), one launch (two where the
+//! backend has no one launch for the matrices' types) that stages the mixer's matrices in
+//! shared memory, for steps of a few rows where the device runs them
 //! ([`ares_gpu::MixerKernels::reads_fused`]); or as the **chain** of separate kernels
 //! ([`Mixer::chain_read`]), whose three products are the pipeline's (the exact products of its
 //! matrices, a wide step's tile kernels). The residual's buffers, the scratch, which way a step
@@ -90,7 +91,7 @@ impl Mixer {
     ///
     /// # Safety
     ///
-    /// The contracts of `ares_cuda::Q4Kernels::{read_down, read_up}`.
+    /// The contract of `ares_cuda::Q4Kernels::read`.
     pub unsafe fn fused_read<B: Gpu>(
         &self,
         kernels: &B::MixerKernels,
@@ -103,23 +104,21 @@ impl Mixer {
         let inject = w.inject.filter(|_| r.inj.is_some());
         let writes = r.write.is_some_and(|w| w.own.is_some() || w.peer.is_some());
         let (hc, n, rank) = (self.hc, self.n, self.rank);
+        let inj = r.inj.filter(|_| inject.is_some());
         // SAFETY: the caller's.
         unsafe {
-            kernels.read_down(
+            kernels.read(
                 stream,
-                src,
-                dst,
+                (src, dst),
                 r.write,
-                Some((w.norm, r.xn, w.down, inject)),
+                (w.norm, r.xn, w.down, inject),
                 r.partials,
+                (w.up, r.m, inj),
+                push,
                 r.rows,
-                hc,
-                n,
-                rank,
+                (hc, n, rank),
                 self.eps,
             )?;
-            let inj = r.inj.filter(|_| inject.is_some());
-            kernels.read_up(stream, r.xn, r.partials, w.up, r.m, inj, push, r.rows, hc, n, rank)?;
         }
         Ok(writes)
     }

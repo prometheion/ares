@@ -2264,6 +2264,27 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
             )
         }?)
     }
+
+    unsafe fn read(
+        &self,
+        stream: &Stream,
+        src_dst: (DevicePtr, DevicePtr),
+        write: Option<crate::ReadWrite>,
+        norm: (DevicePtr, DevicePtr, crate::MixerMatrix, Option<crate::MixerMatrix>),
+        partials: DevicePtr,
+        up: (crate::MixerMatrix, DevicePtr, Option<DevicePtr>),
+        peer: Option<crate::Departure>,
+        rows: u32,
+        shape: (u32, u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::read(
+                self, stream, src_dst, write, norm, partials, up, peer, rows, shape, eps,
+            )
+        }?)
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
