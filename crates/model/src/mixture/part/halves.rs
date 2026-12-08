@@ -1,0 +1,428 @@
+//! The mixture's side of the halves of a layer both pipelines share (`pipeline/halves.rs`): what
+//! a part does for each operation, with the mixture's kernels. The products of a decode step
+//! read int8 rows (the mixed input the read left at `m`, the core's output quantized into
+//! `act`); a wide step's read the forms its types ask for (`part/wide.rs`). The recurrent
+//! block's output gate is the sigmoid (`qwen4exp`'s); an attention layer reads its indexer's
+//! window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
+//! V beyond VRAM from a stage.
+
+use ares_cuda::{ActivationForm, AttentionShape, CommitSet, DevicePtr, OutputGate, RecurrentShape};
+use ares_gpu::Cuda;
+use ares_runtime::ModelError;
+
+use super::{AttentionAt, Part, Phase, RecurrentAt, StepEnv, kv_layer};
+use crate::blocks::indexer::{Carry, Keys, Selection};
+use crate::blocks::invalid;
+use crate::blocks::recurrent::Inputs;
+use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
+use crate::pipeline::weights::{AttentionW, IndexerW, Mat, RecurrentW};
+
+impl Part {
+    /// Where the indexer of layer `at` keeps its pooled keys.
+    fn index_key_table(&self, env: &StepEnv<'_>, at: &AttentionAt) -> Keys {
+        Keys {
+            table: self.tables.ptr().offset(4 * u64::from(self.opts.table_entries())),
+            pool: env.pools.offset(at.key_pool),
+        }
+    }
+
+    /// Where the rows of the step's plan are in the inbox.
+    fn plan_rows(&self) -> Result<DevicePtr, ModelError> {
+        let step_plan = self.plan.as_ref().ok_or_else(|| invalid("the step has no plan"))?;
+        Ok(self.inbox_at(self.f.inbox.plan).offset(step_plan.plan.layout().rows))
+    }
+}
+
+impl Ops for Part {
+    type Env<'e> = StepEnv<'e>;
+    type RecurrentAt = RecurrentAt;
+    /// The layer's index in the part, and where its pools and state are.
+    type AttentionAt = (usize, AttentionAt);
+
+    fn buffer(&self, b: Buffer, _width: u32) -> Result<DevicePtr, ModelError> {
+        let s = self.f.s;
+        Ok(self.at(match b {
+            Buffer::Z | Buffer::KeyRaw => s.w2,
+            Buffer::Query => s.q,
+            Buffer::Out => s.o,
+            Buffer::QueryGate => s.w1,
+            Buffer::Value => s.v,
+            Buffer::Key => s.k,
+            Buffer::Gate => s.agate,
+            Buffer::IndexQuery => s.iq,
+        }))
+    }
+
+    fn partial(&self) -> DevicePtr {
+        self.at(self.f.s.p)
+    }
+
+    fn independent(&self, _env: &StepEnv<'_>) {
+        // A CUDA stream runs its launches in order.
+    }
+
+    fn mark(&mut self, env: &StepEnv<'_>, mark: Mark) -> Result<(), ModelError> {
+        let phase = match mark {
+            Mark::Products => Phase::Dense,
+            Mark::Recurrent => Phase::Recurrent,
+            Mark::Attention => Phase::Attention,
+        };
+        Part::mark(self, env.stream, phase)
+    }
+
+    unsafe fn prepare_input(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+        // SAFETY: the rows were written by the read of the half.
+        unsafe { self.prepare_mixed(env.stream, env.record.dims().n_rows) }
+    }
+
+    unsafe fn product(
+        &self,
+        env: &StepEnv<'_>,
+        m: &Mat,
+        x: Input,
+        y: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let s = self.f.s;
+        let act = match x {
+            Input::Half => self.at(s.m),
+            Input::Core => self.at(s.act),
+        };
+        // SAFETY: the caller's.
+        unsafe { Part::product(self, env.stream, m, act, y, env.record.dims().n_rows) }
+    }
+
+    unsafe fn prepare_for(
+        &self,
+        env: &StepEnv<'_>,
+        x: DevicePtr,
+        n_in: u32,
+        _mats: &[&Mat],
+    ) -> Result<(), ModelError> {
+        let (stream, rows, s) = (env.stream, env.record.dims().n_rows, self.f.s);
+        // SAFETY: `x` holds the step's rows of `n_in` values (the caller's); the forms go to
+        // scratch of this part sized for the widest.
+        unsafe {
+            if !Self::is_wide(rows) {
+                return Ok(self.kernels.quantize_activations(
+                    stream,
+                    x,
+                    self.at(s.act),
+                    n_in,
+                    rows,
+                )?);
+            }
+            // The forms the products read: both where the types differ.
+            if self.wide_f16(rows) {
+                let to = self.at(s.out_f16);
+                self.kernels.prepare_activations(stream, ActivationForm::F16, x, to, n_in, rows)?;
+            }
+            if self.wide_int8(rows) {
+                let to = self.at(s.act);
+                self.kernels.prepare_activations(
+                    stream,
+                    ActivationForm::Int8,
+                    x,
+                    to,
+                    n_in,
+                    rows,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recurrent_inputs(
+        &self,
+        env: &StepEnv<'_>,
+        at: &RecurrentAt,
+        _shape: RecurrentShape,
+    ) -> Result<Inputs, ModelError> {
+        let s = self.f.s;
+        let deferred = env.segments.iter().any(|s| !s.direct);
+        // A step that verifies drafts keeps the inputs of this layer until its commit; any
+        // other step uses the scratch every layer shares.
+        let scratch = Inputs {
+            qkv: self.at(s.w1),
+            kv: self.at(s.kv),
+            alpha: self.at(s.alpha),
+            beta: self.at(s.beta),
+        };
+        self.rec.inputs(at, deferred, scratch)
+    }
+
+    unsafe fn recurrent_window(
+        &self,
+        env: &StepEnv<'_>,
+        at: &RecurrentAt,
+        io: &Inputs,
+        q: DevicePtr,
+        out: DevicePtr,
+        r: &RecurrentW,
+    ) -> Result<(), ModelError> {
+        let step = self.inbox_at(self.f.inbox.record);
+        // SAFETY: the caller's; the state arena has a slot per sequence (segments checked in
+        // `check`), the kept buffers hold `window_rows` rows, which bounds a deferred step.
+        unsafe {
+            self.rec.window(
+                &self.layers,
+                env.stream,
+                step,
+                env.record.dims(),
+                at,
+                self.eps,
+                io,
+                q,
+                out,
+                self.w.at(r.taps),
+                self.w.at(r.dt_bias),
+                self.w.at(r.ssm_a),
+                self.state.ptr(),
+                self.f.slot_bytes,
+            )
+        }
+    }
+
+    unsafe fn gated_norm(
+        &self,
+        env: &StepEnv<'_>,
+        r: &RecurrentW,
+        o: DevicePtr,
+        z: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let (stream, rows, s, shape) = (env.stream, env.record.dims().n_rows, self.f.s, r.shape);
+        let norm = self.w.at(r.ssm_norm);
+        // SAFETY: the caller's; the forms go to scratch of this part sized for the widest.
+        unsafe {
+            // The forms the products of a wide step read: both where the types differ.
+            if self.wide_f16(rows) {
+                self.layers.gated_norm_f16(
+                    stream,
+                    OutputGate::Sigmoid,
+                    o,
+                    z,
+                    norm,
+                    self.at(s.out_f16),
+                    rows,
+                    shape.n_v_heads,
+                    shape.head_dim,
+                    self.eps,
+                )?;
+            }
+            if self.wide_int8(rows) {
+                self.layers.gated_norm_quant(
+                    stream,
+                    OutputGate::Sigmoid,
+                    o,
+                    z,
+                    norm,
+                    self.at(s.act),
+                    rows * shape.n_v_heads,
+                    shape.head_dim,
+                    self.eps,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn head_dim(&self, _at: &(usize, AttentionAt)) -> u32 {
+        self.attn_shape.head_dim
+    }
+
+    fn index_keys(
+        &self,
+        env: &StepEnv<'_>,
+        (_, at): &(usize, AttentionAt),
+    ) -> Result<DevicePtr, ModelError> {
+        let deferred = env.segments.iter().any(|s| !s.direct);
+        match (&self.kept_raw, deferred) {
+            (Some(kept), true) => Ok(kept.ptr().offset(at.kept_raw)),
+            (None, true) => Err(invalid("no draft windows were reserved")),
+            _ => Ok(self.at(self.f.s.raw)),
+        }
+    }
+
+    unsafe fn attention_prep(
+        &self,
+        env: &StepEnv<'_>,
+        shape: AttentionShape,
+        qg: DevicePtr,
+        k_raw: DevicePtr,
+        a: &AttentionW,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        k: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let step = self.inbox_at(self.f.inbox.record);
+        // SAFETY: the caller's.
+        unsafe {
+            Ok(self.layers.attn_prep(
+                env.stream,
+                step,
+                env.record.dims(),
+                shape,
+                self.rope.dim,
+                self.eps,
+                qg,
+                k_raw,
+                self.w.at(a.q_norm),
+                self.w.at(a.k_norm),
+                self.at(self.f.s.rope),
+                q,
+                gate,
+                k,
+            )?)
+        }
+    }
+
+    unsafe fn append(
+        &self,
+        env: &StepEnv<'_>,
+        (_, at): &(usize, AttentionAt),
+        _n_kv: u32,
+        k: DevicePtr,
+        v: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
+        let layer = kv_layer(&self.f, at);
+        let rows = env.record.dims().n_rows;
+        // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
+        unsafe {
+            self.group()?.append(
+                &kernels,
+                env.stream,
+                &layer,
+                self.plan_rows()?,
+                k,
+                v,
+                self.tables.ptr(),
+                env.pools,
+                self.at(self.f.s.status),
+                env.replay,
+                0,
+                rows,
+            )
+        }
+    }
+
+    unsafe fn index(
+        &self,
+        env: &StepEnv<'_>,
+        (_, at): &(usize, AttentionAt),
+        ix: &IndexerW,
+        iq: DevicePtr,
+        raw: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let (stream, dims) = (env.stream, env.record.dims());
+        let step = self.inbox_at(self.f.inbox.record);
+        let rope = self.at(self.f.s.rope);
+        let keys = self.index_key_table(env, at);
+        let carry = Carry { at: self.state.ptr().offset(at.carry), stride: self.f.slot_bytes / 4 };
+        let plan_rows = self.plan_rows()?;
+        let norms = (self.w.at(ix.q_norm), self.w.at(ix.k_norm));
+        let indexer = self.f.indexer;
+        // SAFETY: the caller's; the key table and pool hold the entries the plan names.
+        unsafe {
+            indexer.window::<Cuda>(
+                &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
+                keys,
+            )?;
+            indexer.commit::<Cuda>(
+                &self.q4,
+                stream,
+                step,
+                dims,
+                CommitSet::Direct,
+                plan_rows,
+                raw,
+                rope,
+                carry,
+            )
+        }
+    }
+
+    fn far_stage(
+        &mut self,
+        env: &StepEnv<'_>,
+        (i, at): &(usize, AttentionAt),
+    ) -> Result<Option<DevicePtr>, ModelError> {
+        let (s, geo) = (self.f.s, self.f.geo);
+        let layer = kv_layer(&self.f, at);
+        // A step on lent VRAM reads the layer's K and V beyond VRAM from a copy, made behind
+        // the append that wrote this step's cells there; a micro-batch of a pass reads the copy
+        // in the pass's loan, which it brings up to date behind its own append (`part/pass.rs`).
+        if self.on_loan && s.far_stage_len > 0 && self.far_reach > 0 {
+            let to = self.at(s.far_stage);
+            let slots = (s.far_stage_len / geo.converted_entry_bytes()) as u32;
+            self.group()?.copy_far(env.stream, &layer, 0..self.far_reach.min(slots), to)?;
+            return Ok(Some(to));
+        }
+        self.pass_stage(env, *i, &layer)
+    }
+
+    unsafe fn select(
+        &self,
+        env: &StepEnv<'_>,
+        (_, at): &(usize, AttentionAt),
+        iq: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let step_plan = self.plan.as_ref().ok_or_else(|| invalid("the step has no plan"))?;
+        if step_plan.hands.is_none() {
+            return Ok(());
+        }
+        let (s, ib) = (self.f.s, self.f.inbox);
+        let layout = step_plan.plan.layout();
+        let base = self.inbox_at(ib.plan);
+        let tables = self.tables.ptr();
+        let selection = Selection {
+            plan_rows: base.offset(layout.rows),
+            u: iq,
+            keys: self.index_key_table(env, at),
+            scores: self.at(s.scores),
+            // Without exact entries every entry is in the pool of stored formats: one list.
+            kinds: self.group()?.has_exact().then_some(tables),
+            ranges: base.offset(layout.ranges),
+            counts: self.at(s.counts),
+            rows: env.record.dims().n_rows,
+            max_blocks: step_plan.max_blocks,
+            hands: self.inbox_at(ib.hands),
+            items: base.offset(layout.items),
+        };
+        // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
+        unsafe { self.f.indexer.select::<Cuda>(&self.q4, env.stream, &selection) }
+    }
+
+    unsafe fn attend(
+        &self,
+        env: &StepEnv<'_>,
+        (_, at): &(usize, AttentionAt),
+        _n_kv: u32,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        o: DevicePtr,
+        stage: Option<DevicePtr>,
+    ) -> Result<(), ModelError> {
+        let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
+        let step_plan = self.plan.as_ref().ok_or_else(|| invalid("the step has no plan"))?;
+        let layer = kv_layer(&self.f, at);
+        let geo = self.f.geo;
+        // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
+        unsafe {
+            let buffers = step_plan.plan.on_device(self.inbox_at(self.f.inbox.plan));
+            self.group()?.attend(
+                &kernels,
+                env.stream,
+                &layer,
+                &buffers,
+                self.tables.ptr(),
+                env.pools,
+                q,
+                gate,
+                o,
+                self.at(self.f.s.attn_state),
+                1.0 / (geo.head_dim as f32).sqrt(),
+                stage,
+            )
+        }
+    }
+}

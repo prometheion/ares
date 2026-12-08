@@ -183,7 +183,7 @@ pub(crate) trait Ops {
     ) -> Result<(), ModelError>;
     /// Where the layer's K and V beyond VRAM are staged for the attention, if they are.
     fn far_stage(
-        &self,
+        &mut self,
         env: &Self::Env<'_>,
         at: &Self::AttentionAt,
     ) -> Result<Option<DevicePtr>, ModelError>;

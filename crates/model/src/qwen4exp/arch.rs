@@ -1,10 +1,18 @@
-//! The `qwen4exp` builder of the dense pipeline ([`DenseArchitecture`], Q7 of
-//! `docs/dev/architecture/pipelines.md`): how a dense Qwen4 file is read (its configuration,
-//! shape and tensors by role), and its layer graph. A layer's halves read their input from the
-//! residual's streams through their stream mixer and write their output back through it
-//! (`blocks/mixer.rs`, the part's `part/streams.rs`); what they compute in between is the dense
-//! pipeline's recurrent block (gated by the sigmoid, as the shape says), gated attention and
-//! SwiGLU (`dense/halves.rs`), and the head reads the streams through the head's mixer.
+//! The `qwen4exp` builder, one layer graph for both pipelines (Q7 and step 10 of
+//! `docs/dev/architecture/pipelines.md`). A layer's halves read their input from the residual's
+//! streams through their stream mixer and write their output back through it
+//! (`blocks/mixer.rs`); what the recurrent and attention half computes in between is [`core`]
+//! (the gated delta rule gated by the sigmoid, as the shape says, or attention with the
+//! indexer of sparse attention, both of `pipeline/halves.rs`), the same in both pipelines over
+//! their parts' operations; the feed-forward half is the pipeline's: SwiGLU in the dense
+//! pipeline (`dense/halves.rs`), the routed and shared experts in the mixture's. The head reads
+//! the streams through the head's mixer.
+//!
+//! [`Architecture`] is the builder in the dense pipeline ([`DenseArchitecture`]): how a dense
+//! Qwen4 file is read (its configuration, shape and tensors by role), its reads and writes
+//! through the part's `part/streams.rs`. The mixture's part calls [`core`] and [`follow`] from
+//! its layers (`mixture/part.rs`), between its reads and writes, which exchange the streams with
+//! a peer where two devices share a layer.
 //!
 //! What is not on the dense pipeline yet is refused by name: a file with experts (the mixture
 //! pipeline's), the n-gram block, an MTP block, a tensor split (the split by layers runs), and
@@ -17,7 +25,40 @@ use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
 use crate::dense::{DenseArchitecture, MtpTensors, Part, Shape, StepEnv, Tensors, halves};
+use crate::pipeline::halves::{self as shared, Ops};
+use crate::pipeline::weights::{AttentionW, RecurrentW};
 use crate::qwen4exp::{Config, Error, Weights};
+
+/// The recurrent or attention half of a layer on a part of either pipeline, with where its
+/// state lies there.
+pub(crate) enum Core<'w, P: Ops> {
+    Recurrent(&'w RecurrentW, P::RecurrentAt),
+    Attention(&'w AttentionW, P::AttentionAt),
+}
+
+/// The recurrent or attention half of a layer into the part's partial rows, from the input
+/// its read prepared.
+pub(crate) fn core<P: Ops>(
+    part: &mut P,
+    env: &P::Env<'_>,
+    core: Core<'_, P>,
+) -> Result<(), ModelError> {
+    match core {
+        Core::Recurrent(w, at) => shared::recurrent(part, env, w, &at),
+        Core::Attention(w, at) => shared::attend(part, env, w, &at, false),
+    }
+}
+
+/// The keys of an attention layer alone, its values and its indexer's keys, for rows that
+/// read nothing: what a draft block does to follow the model.
+pub(crate) fn follow<P: Ops>(
+    part: &mut P,
+    env: &P::Env<'_>,
+    a: &AttentionW,
+    at: P::AttentionAt,
+) -> Result<(), ModelError> {
+    shared::attend(part, env, a, &at, true)
+}
 
 /// The `qwen4exp` architecture in the dense pipeline: the dense Qwen4.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,10 +110,10 @@ impl DenseArchitecture for Architecture {
     ) -> Result<(), ModelError> {
         match half.kind {
             HalfKind::Recurrent { weights, state, .. } => {
-                halves::recurrent(part, env, weights, &state)
+                core(part, env, Core::Recurrent(weights, state))
             }
             HalfKind::Attention { weights, state, .. } => {
-                halves::attend(part, env, weights, &state, false)
+                core(part, env, Core::Attention(weights, state))
             }
             HalfKind::Ffn { weights, .. } => halves::ffn(part, env, weights),
         }

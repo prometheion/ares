@@ -53,6 +53,7 @@ use super::{
 use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
 use crate::qwen4exp::Config;
+use crate::qwen4exp::arch;
 use crate::qwen4exp::weights::MtpWeights;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
@@ -343,7 +344,8 @@ impl Part {
         let s = self.f.s;
         let write = self.take_write();
         self.read(env.stream, &mixer, write, Some(self.at(s.inj_a)), self.at(s.m), None, rows)?;
-        self.attend_rows(env, i, a, true)
+        let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
+        arch::follow(self, env, a, (i, at))
     }
 
     /// Ends a step whose rows only wrote keys ([`Part::enqueue_keys`]): no

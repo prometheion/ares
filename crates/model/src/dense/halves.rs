@@ -167,7 +167,7 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
     }
 
     fn far_stage(
-        &self,
+        &mut self,
         _env: &StepEnv<'_, B>,
         _at: &AttentionAt,
     ) -> Result<Option<DevicePtr>, ModelError> {
