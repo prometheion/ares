@@ -442,13 +442,9 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       `block - 1`, the newest token's row gathered from the table's staged rows (`rows::source`,
       `embed_gather`) into a row of its own and copied to row 0; the drafter's device test against
       the reference (`crates/model/tests/dflash.rs`, the 27B's drafter file) checks it.
-- [ ] Flash-Next past the dense limit: a draft window's row that reaches across the point where
-      a tile leaves the newest cells reads that tile exact, the row alone reads it converted
-      (`Group::ahead` is planned for rows within the limit only; the lists are made on the
-      device from the table, which still names the exact entry). A shadow row of the table for
-      such rows would close it. Files: `crates/model/src/blocks/kv.rs`, `blocks/forms.rs`,
-      `crates/model/src/mixture/part.rs` (`build_plan`). *Not done on `fix/model-sweep`
-      (2026-11-25).*
+- [x] Flash-Next past the dense limit: a draft window's row that reaches across the point where
+      a tile leaves the newest cells read that tile exact, the row alone reads it converted.
+      Closed 2026-12-08 (#75): a shadow row of the table (`kv::Shadow`) for such rows.
 - [ ] Transit adoption (`transit_adopt`, the prompt chunks' experts taking VRAM slots after a
       wide step) asks only "hotter than the coldest member" (with the swap margin when the member
       has to be copied down), not the rule of a promotion (`promote_hot`); it was left for the work
