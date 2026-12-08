@@ -290,7 +290,14 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `Balance` is a `Tally`); the weight arena's `Layout` and `Mat` (done: `pipeline/weights.rs`,
    `Arena` and `Mat` with its layout, the mixture's always the file's; the dense arenas' digests
    are those before); the halves of the `Model` and
-   `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
+   `DeviceModel` impls both write (the `Model` half done: `pipeline/model.rs`, the text half
+   written once by `text_half!` over the impl's `ModelText`, the page entries, what the prefix
+   cache and the SSD tier are told, the files' part of the state fingerprint; the
+   `DeviceModel` halves enqueue the commits, the MTP block's following, the tables and the
+   copies in another order in each pipeline, so they wait for step 10, where the mixture's
+   order can be the dense one's without moving launches between two moves); DFlash's hooks
+   (with step 11: the mixture's `Part` is CUDA's until then). Each its own pull request
+   (#50).
 10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.

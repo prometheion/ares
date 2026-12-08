@@ -26,13 +26,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ares_api::{ChatFormat, EngineError, ExpertStats, ModelCard, Prompt};
-use ares_cuda::{Device, ENTRY_CELLS, MAX_BATCH};
+use ares_api::ExpertStats;
+use ares_cuda::{Device, MAX_BATCH};
 use ares_gguf::Gguf;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages,
-    LinkSpec, Model, ModelError, PrefixCache, RecordView, Split, Vision,
+    DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec, Model,
+    ModelError, PrefixCache, RecordView, Split,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -44,15 +44,16 @@ use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
 use super::open::PartReport;
 use super::options::ModelOptions;
-use super::part::{Frame, MTP_KV, PAGE_ENTRY, PartShape, Pieces};
+use super::part::{Frame, MTP_KV, PartShape, Pieces};
 use super::placement::{PartPlan, Placement};
 use super::prune::PruneMask;
 use super::usage::{Log, ProfileReport, Usage, UsageStats};
 use crate::blocks::head::HeadView;
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
-use crate::blocks::slots::{self, Declared, TAILS_PER_SLOT};
+use crate::blocks::slots::Declared;
 use crate::blocks::step;
 use crate::chat::ModelText;
+use crate::pipeline::model::{self, text_half};
 use crate::qwen3vl::Projector;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
@@ -716,16 +717,7 @@ impl Qwen4Exp {
     /// How a missed expert is served is not in it: the CPU's sums of a miss
     /// differ from a device's by rounding, as two runs differ in their misses.
     fn state_fingerprint(&self) -> Vec<u8> {
-        let mut out = b"qwen4exp state 1\0".to_vec();
-        for part in 0..self.gguf.n_parts() {
-            crate::files::identity(self.gguf.path(part as u16), &mut out);
-        }
-        if let Some(draft) = &self.mtp {
-            out.extend_from_slice(b"mtp block\0");
-            for part in 0..draft.n_parts() {
-                crate::files::identity(draft.path(part as u16), &mut out);
-            }
-        }
+        let mut out = model::fingerprint_files("qwen4exp", &self.gguf, self.mtp.as_deref());
         let o = &self.opts.part;
         let settings = format!(
             "kv {:?} keys {:?} state {:?} precision {:?} mtp {:?}",
@@ -751,43 +743,10 @@ impl Qwen4Exp {
 }
 
 impl Model for Qwen4Exp {
-    fn card(&self) -> ModelCard {
-        self.text.card()
-    }
+    text_half!();
 
     fn vocab(&self) -> u32 {
         self.config.n_vocab as u32
-    }
-
-    fn ends(&self, token: u32) -> bool {
-        self.text.ends(token)
-    }
-
-    fn encode(&self, prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
-        self.text.encode(prompt)
-    }
-
-    fn encode_with_boundaries(
-        &self,
-        prompt: &Prompt,
-    ) -> Result<ares_runtime::EncodedPrompt, EngineError> {
-        self.text.encode_with_boundaries(prompt)
-    }
-
-    fn vision(&self) -> Option<Vision> {
-        self.text.vision()
-    }
-
-    fn chat_format(&self) -> Option<ChatFormat> {
-        Some(self.text.format.clone())
-    }
-
-    fn piece(&self, token: u32, text: &mut Vec<u8>) {
-        self.text.piece(token, text);
-    }
-
-    fn context(&self) -> ContextSpec {
-        ContextSpec::NONE
     }
 
     fn split(&self) -> Split {
@@ -896,16 +855,11 @@ impl Model for Qwen4Exp {
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
-        Some(slots::prefix_cache(&self.declared, Some(TAILS_PER_SLOT)))
+        Some(model::prefix_cache(&self.declared))
     }
 
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {
-        (cells_per_page == ENTRY_CELLS)
-            .then(|| slots::durable(&self.declared, self.state_fingerprint()))
-    }
-
-    fn page_entry(&self, page: u32) -> u32 {
-        page | PAGE_ENTRY
+        model::durable(&self.declared, cells_per_page, || self.state_fingerprint())
     }
 
     fn far_pages(&self) -> Option<FarPages> {
