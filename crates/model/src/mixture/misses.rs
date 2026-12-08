@@ -270,9 +270,10 @@ pub(super) struct Misses {
 /// the many-row kernels cannot hold: they hold a float expert's weights as f16, and a weight
 /// beyond 65504 would be an infinity there (#76). The store finds such an expert when it reads
 /// it ([`ares_runtime::expert_store::ExpertStore::check_values`]); steps of up to eight rows
-/// (the decode kernels) and the CPU compute it as stored. The runtime takes a step's error for
-/// a failure of the devices and stops serving (`docs/dev/architecture/flash-next.md`, "Experts
-/// in a float type"): a wide path for such an expert is a follow-up.
+/// (the decode kernels) and the CPU compute it as stored, and a wide step gives it to the CPU's
+/// share where the store has a CPU half and the expert lies in the RAM tier (#166). What is
+/// left is refused: the runtime takes a step's error for a failure of the devices
+/// (`docs/dev/architecture/flash-next.md`, "Experts in a float type").
 fn refuse_beyond(
     feed: &Feed,
     at: usize,
@@ -287,7 +288,8 @@ fn refuse_beyond(
     Err(Error::invalid(format!(
         "expert {expert} of layer {layer} has a weight of magnitude {largest:e}, beyond the \
          range of f16 (65504) in which the many-row kernels of a step of more than {} rows hold \
-         a float expert's weights; steps of up to {} rows compute it as stored",
+         a float expert's weights; steps of up to {} rows compute it as stored, and so does the \
+         CPU where the expert is in the RAM tier",
         ares_cuda::MAX_BATCH,
         ares_cuda::MAX_BATCH,
     )))
@@ -432,8 +434,9 @@ impl Misses {
                     feed.store.record_counts(self.at, &heat, 1.0);
                     let picked = |e: &u32| counts[*e as usize] > 0 && owned(*e);
                     let all = 0..counts.len() as u32;
-                    let model_layer = part.layer_range().start + self.layer;
-                    refuse_beyond(feed, self.at, model_layer, all.clone().filter(picked))?;
+                    // An expert beyond f16 is in no round of the device: the CPU's share takes
+                    // it where it can (`ExpertStore::wide_split`), the rounds that would bring it
+                    // refuse it.
                     self.stats.layers = 1;
                     self.stats.picked = all.clone().filter(picked).count() as u64;
                     self.missing =

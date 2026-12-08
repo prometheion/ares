@@ -1601,7 +1601,8 @@ fn check_expert_types(
 /// float expert's weights as f16, where it would be an infinity. The store finds such an
 /// expert when it reads it, steps of up to eight rows compute it as stored (the decode kernels
 /// multiply the weights in f32: the most likely tokens are the reference's, up to near ties),
-/// and a wide step that picks it is refused with an error that names it, where it computed
+/// a wide step gives it to the CPU's share, which computes it as stored (#166), and without that
+/// share a wide step that picks it is refused with an error that names it, where it computed
 /// infinities before. Every expert of layer 0 has a down weight of 70144 (BF16 0x4789).
 #[test]
 fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
@@ -1656,19 +1657,38 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
         worst = worst.max(error);
         reference.commit(&mut state, &window, tokens.len()).unwrap();
     }
+    // A wide step gives the expert to the CPU's share, which computes it as stored (#166).
     session.restart(0).unwrap();
-    let refused = session.step(&[Rows {
-        slot: 0,
-        tokens: &prompt[..20],
-        direct: true,
-        wanted: Wanted::Last,
-    }]);
-    let error = refused.expect_err("a wide step that picks the expert is refused").to_string();
+    let wide = &prompt[..20];
+    let picks = session
+        .step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }])
+        .expect("a wide step with the CPU's share")
+        .to_vec();
+    let window = reference.window(&SequenceState::new(&c), wide, LogitRows::Last).unwrap();
+    let want = window.logits_of(wide.len() - 1).unwrap();
+    let got = session.logits(0).unwrap();
+    let wide_error = rel_rms(got, want);
+    assert!(got.iter().all(|v| v.is_finite()), "a wide step's logits {wide_error:.2e}");
+    assert!(is_near_best(picks[0], want, wide_error), "a wide step's token ({wide_error:.2e})");
+    let cpu = session.take_store_stats().cpu_experts;
+    drop(session);
+    // Without the CPU's share (every miss streamed) nothing computes it as stored in a wide
+    // step: refused by name.
+    let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
+    opts.model.part.max_rows = 64;
+    opts.model.serve = Serve::Stream;
+    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
+    session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+    let refused =
+        session.step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }]);
+    let error = refused.expect_err("a wide step without the CPU's share is refused").to_string();
     eprintln!(
         "  BEYOND {} device(s): the logits of steps of up to eight rows differ from the \
-         reference's by at most {worst:.2e} (relative RMS); a wide step: {error}",
+         reference's by at most {worst:.2e} (relative RMS), of a wide step with the CPU's share \
+         by {wide_error:.2e} ({cpu} experts on the CPU); without the share: {error}",
         devices.len()
     );
+    assert!(cpu > 0, "the CPU computed none of the wide step's experts");
     assert!(error.contains("of layer 0") && error.contains("beyond the range of f16"), "{error}");
 }
 

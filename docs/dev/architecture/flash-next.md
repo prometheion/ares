@@ -549,15 +549,19 @@ product with them decodes each weight as ggml does and sums in f32
   weight beyond 65504 would be an infinity. A file's experts are not read at load (a
   streamed model's would all have to be), so the store looks at the bytes of such an expert
   when it reads one (`ExpertStore::check_values`, one pass over a read's bytes, set up in
-  `feed.rs`), and a wide step whose rows pick an expert found beyond f16 fails with an error
+  `feed.rs`). A wide step gives such an expert to the CPU's share, which computes it as
+  stored, where the store has a CPU half and the expert lies in the RAM tier (the store's
+  `wide_split` keeps it there, #166: a step of 20 rows with every expert of layer 0 beyond f16
+  gave the reference's logits within 5.2e-4). Where it cannot (every miss streamed, or the
+  expert only on the drive), a wide step whose rows pick it fails with an error
   that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
   where it computed infinities before (#76). The refusal takes the engine down, not only the
   request: the picks are known only on the device in the middle of the step, and the runtime
   treats every error of a step as a failure of the devices (`Conductor::fail`: every running
   and waiting request ends with the error, and every later request is refused with it until
   the server is restarted). Before, the rows of that request got infinite or NaN logits and
-  the server served on. A path that computes such an expert in a wide step (the decode
-  kernels eight rows at a time, or the CPU) is not built; no file in use has float experts.
+  the server served on. A path for the rest (the decode kernels eight rows at a time) is not
+  built; no file in use has float experts.
 - *The router* stays F32 as the files store it; a router in another type is decoded to F32
   once at load (the draft block's file has BF16), four bytes a weight.
 - *The n-gram table* may be of any type whose block divides its rows of 160 values (the
