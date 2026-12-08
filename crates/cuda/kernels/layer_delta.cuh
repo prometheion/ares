@@ -21,7 +21,9 @@
 // Window: reads the committed state of the segment's slot, writes the outputs,
 // and writes the state only for direct segments (all rows certain to be
 // accepted). Commit: replays the first `accepted` rows into the state without
-// outputs, for the segments that are not direct.
+// outputs, for the segments that are not direct. A direct segment of at least
+// `chunk_min` rows ran its whole chunks of 16 rows on the tensor cores before
+// (layer_delta_chunk.cuh): the window walks only the rows behind them.
 //
 // The state is f32 or f16 in memory (ST); the arithmetic is f32 either way.
 // With f16 in memory the matrix is rounded to f16 after every row, in the
@@ -33,6 +35,7 @@
 #include "common.cuh"
 #include "layer_math.cuh"
 #include "layer_step.cuh"
+#include "layer_delta_chunk.cuh"
 
 static __device__ __forceinline__ float4 ares_delta_load4(const float* p) {
     return *reinterpret_cast<const float4*>(p);
@@ -75,7 +78,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                        const float* alpha, const float* beta_in,
                                                        const float* dt_bias, const float* ssm_a, ST* state,
                                                        uint64_t slot_stride, float* out, uint32_t n_k_heads,
-                                                       uint32_t n_v_heads) {
+                                                       uint32_t n_v_heads, uint32_t chunk_min) {
     constexpr int THREADS = RB * LPR;
     constexpr int CHUNKS = DK / 4;          // float4 chunks per row of S
     constexpr int PER_LANE = CHUNKS / LPR;  // chunks held by one lane
@@ -103,6 +106,16 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
         return;
     }
     const bool write_state = !WINDOW || direct;
+    // A direct segment of at least `chunk_min` rows ran its whole chunks in
+    // layer_delta_chunk.cuh, which left the state after them: the walk takes
+    // the rows behind them.
+    uint32_t first = 0;
+    if (WINDOW && direct && n_rows >= chunk_min && n_rows >= ARES_DELTA_CHUNK_ROWS) {
+        first = n_rows / ARES_DELTA_CHUNK_ROWS * ARES_DELTA_CHUNK_ROWS;
+        if (first == n_rows) {
+            return;
+        }
+    }
 
     const uint32_t slices = DK / RB;
     const uint32_t h = blockIdx.x / slices;
@@ -126,7 +139,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
     const float scale = rsqrtf(static_cast<float>(DK));
     const float dt = dt_bias[h], a = ssm_a[h];
 
-    for (uint32_t t0 = 0; t0 < n_rows; t0 += TC) {
+    for (uint32_t t0 = first; t0 < n_rows; t0 += TC) {
         const uint32_t tc = min(static_cast<uint32_t>(TC), n_rows - t0);
         // Stage the inputs of rows t0 .. t0 + tc - 1.
         for (uint32_t idx = tid; idx < tc * CHUNKS; idx += THREADS) {
@@ -232,28 +245,32 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
     ARES_KERNEL ares_delta_window_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
-                                               float* out, uint32_t n_k_heads, uint32_t n_v_heads) {          \
+                                               float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                               uint32_t chunk_min) {                                          \
         ares_delta_body<DK, LPR, RB, TC, float, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,   \
-                                                      slot_stride, out, n_k_heads, n_v_heads);               \
+                                                      slot_stride, out, n_k_heads, n_v_heads, chunk_min);    \
     }                                                                                                        \
     ARES_KERNEL ares_delta_window_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
-                                               float* out, uint32_t n_k_heads, uint32_t n_v_heads) {          \
+                                               float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
+                                               uint32_t chunk_min) {                                          \
         ares_delta_body<DK, LPR, RB, TC, __half, true>(step, q, kv, alpha, beta_in, dt_bias, ssm_a, state,  \
-                                                       slot_stride, out, n_k_heads, n_v_heads);              \
+                                                       slot_stride, out, n_k_heads, n_v_heads, chunk_min);   \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f32_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
         ares_delta_body<DK, LPR, RB, TC, float, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,   \
-                                                       state, slot_stride, nullptr, n_k_heads, n_v_heads);   \
+                                                       state, slot_stride, nullptr, n_k_heads, n_v_heads,     \
+                                                       0xffffffffu);                                         \
     }                                                                                                        \
     ARES_KERNEL ares_delta_commit_f16_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
         ares_delta_body<DK, LPR, RB, TC, __half, false>(step, nullptr, kv, alpha, beta_in, dt_bias, ssm_a,  \
-                                                        state, slot_stride, nullptr, n_k_heads, n_v_heads);  \
+                                                        state, slot_stride, nullptr, n_k_heads, n_v_heads,    \
+                                                        0xffffffffu);                                        \
     }

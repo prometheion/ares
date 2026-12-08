@@ -179,6 +179,63 @@ Licensed under the Apache License, Version 2.0 (the same text as Ares's
 LICENSE). Copyright 2023-2024 SGLang Team. SGLang's repository holds no NOTICE
 file.
 
+Basalt
+------
+https://github.com/jesdga95/basalt (commit d2a53006a478aa7a7ba381614dcca81b746db464)
+
+Used in: crates/cuda/kernels/layer_delta_chunk.cuh (the gated delta rule of
+prompts in chunks of 16 rows on the tensor cores: the preparation of a chunk's
+q and k, its solve (I + L)^-1 diag(beta) and decayed products, and the
+recurrence with the state in mma accumulators, a producer warp and a ring of
+stages; src/kernels/cuda/gdn_prompt.cu).
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Infernix
+--------
+https://github.com/Wallawalla47/Infernix
+
+Used in: crates/cuda/kernels/layer_delta_chunk.cuh, through Basalt's port: the
+chunked formulation of the gated delta rule
+(src/ops/linear_attention/gated_delta_net/chunked/). By Ian Ranson and the
+Infernix contributors.
+
+Licensed under the Apache License, Version 2.0 (the same text as Ares's
+LICENSE).
+
+ninfer
+------
+https://github.com/Neroued/ninfer
+
+Used in: crates/cuda/kernels/layer_delta_chunk.cuh, through Basalt's port: the
+pipeline of the chunked recurrence, its warp-local state and the fragment order
+of its 16 x 16 controls
+(src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh).
+By Neroued and the ninfer contributors.
+
+Licensed under the Apache License, Version 2.0 (the same text as Ares's
+LICENSE).
+
 Crates of the download
 ----------------------
 crates/hub fetches models over HTTPS with ureq and rustls (crates.io, not copied). They bring,

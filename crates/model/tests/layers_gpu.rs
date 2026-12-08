@@ -69,6 +69,13 @@ const ROUNDED_EVERY_ROW: bool = true;
 /// of 128 values).
 const F16_OUTPUT_LIMIT: f64 = 5e-4;
 
+/// The direct segments of at least this many rows run the delta rule in chunks on the tensor
+/// cores (`layer_delta_chunk.cuh`), and the limits of a sequence whose state went through them
+/// are [`CHUNK_LIMIT`]: q, k, the state and Delta go to the tensor cores as f16, the solve as
+/// TF32 (the bounds of `ares-cuda`'s `the_chunked_delta_rule_holds_to_the_row_walk`).
+const CHUNKED_FROM: u32 = backend::DELTA_CHUNK_MIN_ROWS;
+const CHUNK_LIMIT: f64 = 1e-2;
+
 /// The layer kernels with each shape of the delta rule the tests run in `format`: CUDA has one.
 fn delta_shapes(gpu: &Gpu, _format: StateFormat) -> Vec<(&'static str, LayerKernels)> {
     vec![("d128", gpu.layers.clone())]

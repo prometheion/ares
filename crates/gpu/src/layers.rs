@@ -91,6 +91,8 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         q_out: DevicePtr,
         kv_out: DevicePtr,
     ) -> Result<()>;
+    /// What `q` and the keys of `kv` hold afterwards is the backend's: CUDA's chunks of a
+    /// prompt keep their products there (`ares_cuda::LayerKernels::delta_window`).
     unsafe fn delta_window(
         &self,
         stream: &B::Stream,

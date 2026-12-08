@@ -20,6 +20,13 @@
 // for decode rows. src/layers.rs launches it with these numbers.
 ARES_DELTA_KERNELS(d128, 128, 2, 64, 16)
 
+// The chunked delta rule of prompts (layer_delta_chunk.cuh) for stripes of 16,
+// 32 and 64 value columns a block; src/layers.rs picks the width from the
+// device's multiprocessors and how many blocks of each it holds.
+ARES_DELTA_CHUNK_KERNELS(16)
+ARES_DELTA_CHUNK_KERNELS(32)
+ARES_DELTA_CHUNK_KERNELS(64)
+
 // Rows of a result that was computed as some columns of a wider one, put in
 // their place: dst[r][at + i] = src[r][i] for r < n_rows, i < width, with
 // rows of `dst_width` values in `dst`. One thread per value. (A matrix that

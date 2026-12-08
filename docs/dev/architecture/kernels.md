@@ -1054,8 +1054,31 @@ block (2.44 ms on the RTX 3060), which is 2.3 times as fast as the thread
 mapping of the llama.cpp fork's kernel in the same harness. The shape (two lanes
 a row of the matrix, 64 rows a block, 16 rows of the segment staged at a time) was
 the best of ten measured for prompt rows on both cards; the others and the port of
-the fork's design were removed on 2026-11-24 (`kernels/layers.cu`). The rule is
-sequential in the rows; a chunked form on the tensor cores is not built.
+the fork's design were removed on 2026-11-24 (`kernels/layers.cu`). The walk is
+sequential in the rows.
+
+The direct segments of a prompt of at least 64 rows (`DELTA_CHUNK_MIN_ROWS`) run the
+delta rule in chunks of 16 rows on the tensor cores instead (`kernels/layer_delta_chunk.cuh`,
+a port of Basalt's `gdn_prompt.cu`, which follows Infernix's chunked formulation and ninfer's
+recurrence; #251). A preparation kernel per chunk and key head computes the chunk's solve
+(I + L)^-1 diag(beta), its decayed q.k products and the sums of the decays, and leaves them
+with q and k as f16 in place of the q and k it read: the commit of a window replays only
+segments that were not direct, so nothing reads them after the window, and the chunks take
+no memory of their own. The recurrence then carries each stripe of value columns of a head
+in the mma accumulators of its warps over the chunks of the segment (K S, Q S and the update
+K^T Delta on f16 operands summed in f32, the solve and the q.k products on TF32), and the
+row walk takes the rows past the last whole chunk from the state the chunks left. Of the
+stripe widths of 16, 32 and 64 columns, `delta_path` takes the one whose blocks the
+device's multiprocessors finish first, from their number and how many blocks of each width
+one holds (`chunk_stripe`). Decode rows, windows of drafts and commits keep the walk.
+
+Against the walk, over segments of up to 1000 rows of made-up inputs, the outputs are
+within 7.5e-4 of the largest (5.6e-4 as a root mean square) and the state after the segment
+within 1.03e-3 (5.6e-4), in f32 and f16 state alike, the same on the RTX 4070 and 3060 and
+every stripe width (`crates/cuda/tests/layers.rs`, which holds them to 3e-3 and 2e-3). With
+an f16 state the chunks carry the matrix in f32 over the segment and round it once at the
+end; the walk rounds it after every row. A prompt's rows therefore depend on where its
+steps begin, which the walk's rows do not; windows and decode rows are unchanged.
 
 A row of a draft window has the bits of the row alone in these kernels: the
 convolution takes its window from the raw inputs of the rows before it, the
