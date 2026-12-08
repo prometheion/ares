@@ -406,7 +406,12 @@ parentheses where an agent runs now):
   *The indexer: done* (`blocks::indexer::Indexer` over `ares_gpu::IndexerKernels`: its window,
   commit and selection in `SCORE_ROWS` pieces with the hand-over, the sizes of its pooled keys,
   carries and scores, the refusal past `SELECT_MAX_BLOCKS`, the key table's entries; the mixture's
-  part calls it with `Cuda`'s kernels, the same launches in the same order).
+  part calls it with `Cuda`'s kernels, the same launches in the same order). *The stream mixer's
+  read: done* (`blocks::mixer::Mixer` over `ares_gpu::MixerKernels`, the traits of `vkwire`'s
+  52c60a9d: the fused read, and the chain of separate kernels around the pipeline's three exact
+  products; the mixture's `Part::read` calls it with `Cuda`'s kernels; the pending write (its
+  `Pending` and `take_write`, numbered by the exchanges with a peer) and the peer's push stay the
+  mixture's).
 - **Q7** (`qwen4exp`): the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
   as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the

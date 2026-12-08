@@ -80,6 +80,7 @@ use super::load::{
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
 use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
+use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
 
 use crate::blocks::invalid;
@@ -467,6 +468,8 @@ pub struct Part {
     wide: u32,
     rank: u32,
     eps: f32,
+    /// The stream mixers (`blocks/mixer.rs`).
+    mixer: Mixer,
     n_vocab: u32,
     rope: RopeParams,
     attn_shape: AttentionShape,
@@ -851,6 +854,12 @@ impl Part {
             wide: c.wide() as u32,
             rank: c.mixer_rank as u32,
             eps: c.rms_eps,
+            mixer: Mixer {
+                hc: c.n_stream as u32,
+                n: c.n_embd as u32,
+                rank: c.mixer_rank as u32,
+                eps: c.rms_eps,
+            },
             n_vocab: c.n_vocab as u32,
             rope: RopeParams {
                 dim: a.rope.dim as u32,
@@ -1949,51 +1958,38 @@ impl Part {
         rows: u32,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        let (hc, n, wide, rank) = (self.hc, self.n, self.wide, self.rank);
+        let (n, wide, rank) = (self.n, self.wide, self.rank);
         let xn = self.act_values(s.xn, wide, rows);
-        let norm = self.w.at(mixer.norm);
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        let weights = MixerWeights {
+            norm: self.w.at(mixer.norm),
+            down: matrix(&mixer.down),
+            up: matrix(&mixer.up),
+            inject: mixer.inject.as_ref().map(matrix),
+        };
+        let read = Read { write, xn, partials: self.at(s.partials), m, inj, rows };
         // The fused read is made for a few rows: each block multiplies its rows by the
         // mixer's matrices out of the cache. A wide step takes the separate kernels instead,
         // whose products multiply eight rows at a time over several streams.
         let wide_step = Self::is_wide(rows);
         if self.fused && !wide_step {
-            let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
-            let inject = mixer.inject.as_ref().filter(|_| inj.is_some()).map(matrix);
             // A read that writes goes from one residual buffer to the other:
             // every block of the launch reads the streams.
             let writes = write.is_some_and(|w| w.own.is_some() || w.peer.is_some());
             let (src, dst) = (self.r(), if writes { self.r_other() } else { self.r() });
             // SAFETY: scratch of this part sized for the most rows; weights
             // in the arena; a peer's memory as `set_peer` was told.
-            unsafe {
-                self.q4.read_down(
+            let wrote = unsafe {
+                self.mixer.fused_read::<Cuda>(
+                    &self.q4,
                     stream,
-                    src,
-                    dst,
-                    write,
-                    Some((norm, xn, matrix(&mixer.down), inject)),
-                    self.at(s.partials),
-                    rows,
-                    hc,
-                    n,
-                    rank,
-                    self.eps,
-                )?;
-                self.q4.read_up(
-                    stream,
-                    xn,
-                    self.at(s.partials),
-                    matrix(&mixer.up),
-                    m,
-                    inj.filter(|_| inject.is_some()),
+                    &weights,
+                    (src, dst),
+                    &read,
                     push,
-                    rows,
-                    hc,
-                    n,
-                    rank,
-                )?;
-            }
-            self.flipped ^= writes;
+                )?
+            };
+            self.flipped ^= wrote;
             return self.mark(stream, Phase::Mixers);
         }
         if !wide_step
@@ -2001,45 +1997,28 @@ impl Part {
         {
             return Err(invalid("an exchange with a peer needs the fused read"));
         }
-        let r = self.r();
-        let lo = self.act_values(s.lo, rank, rows);
+        let chain = Chain {
+            xn_in: self.at(s.xn),
+            down: self.at(s.down),
+            lo: self.act_values(s.lo, rank, rows),
+            lo_in: self.at(s.lo),
+            gate: self.at(s.gate),
+        };
+        let product = |which: Product, input: DevicePtr, output: DevicePtr| {
+            let m = match which {
+                Product::Down => &mixer.down,
+                Product::Up => &mixer.up,
+                Product::Inject => mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?,
+            };
+            // SAFETY: as the read's.
+            unsafe { self.exact_product(stream, m, input, output, rows) }
+        };
         // SAFETY: scratch of this part sized for the most rows; weights in
         // the arena; a peer's memory as `set_peer` was told.
         unsafe {
-            let write = match write {
-                // The peer's share of the block before is written to the streams in a
-                // launch of its own, which waits for it.
-                Some(w) if w.peer.is_some() => {
-                    self.q4.read_down(
-                        stream,
-                        r,
-                        r,
-                        Some(w),
-                        None,
-                        self.at(s.partials),
-                        rows,
-                        hc,
-                        n,
-                        rank,
-                        self.eps,
-                    )?;
-                    None
-                }
-                other => other,
-            };
-            match write.and_then(|w| w.own.map(|out| (out, w.inj))) {
-                Some((out, inj)) => {
-                    self.q4.stream_write_norm(stream, r, out, inj, norm, xn, rows, hc, n, self.eps)
-                }
-                None => self.q4.stream_norm(stream, r, norm, xn, rows, hc, n, self.eps),
-            }?;
-            self.exact_product(stream, &mixer.down, self.at(s.xn), self.at(s.down), rows)?;
-            self.q4.squash(stream, self.at(s.down), lo, rows * rank, hc)?;
-            self.exact_product(stream, &mixer.up, self.at(s.lo), self.at(s.gate), rows)?;
-            if let (Some(inject), Some(inj)) = (&mixer.inject, inj) {
-                self.exact_product(stream, inject, self.at(s.xn), inj, rows)?;
-            }
-            self.q4.mix_quant(stream, xn, self.at(s.gate), m, rows, hc, n)?;
+            let r = self.r();
+            self.mixer
+                .chain_read::<Cuda>(&self.q4, stream, &weights, r, &read, &chain, &product)?;
             if let Some(to) = push {
                 // The peer gets the mixed values and prepares them itself.
                 let values = self.act_values(s.m, n, rows);

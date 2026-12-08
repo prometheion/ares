@@ -262,6 +262,13 @@ The blocks so far:
   (block scores and lists a few hundred rows at a time, handed over to the
   attention's plan). Over the backend's `IndexerKernels`; the mixture's
   attention layers run on it, and the one Qwen4 builder will.
+- **The stream mixer** (`blocks/mixer.rs`): the read of a residual of several
+  streams into a half block: the pending write of the half before, the norm,
+  the mixer's low-rank gate and the mix into the half's input with its inject,
+  either fused (two launches that stage the mixer's matrices, for a few rows)
+  or as the chain of separate kernels around the pipeline's exact products.
+  Over the backend's `MixerKernels`; the mixture's parts read every half and
+  the head through it.
 - **The recurrent block** (`blocks/recurrent.rs`): the layers of the gated
   delta rule with their extents in a sequence's slot (a convolution window
   and the delta-rule matrices per layer) and the inputs a draft window keeps.
