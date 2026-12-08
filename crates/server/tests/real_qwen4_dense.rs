@@ -1,8 +1,8 @@
 //! The `ares` binary serving a dense Qwen4 (Q8 of `docs/dev/architecture/pipelines.md`): a
 //! made-up `qwen4exp` file without experts (T1 at the kernels' sizes,
 //! `ares_model::qwen4exp::synthetic::Shape::small_dense_kernels`) goes to the dense pipeline's
-//! load, which says so in its log with its streams and its indexer's dense limit, caps a
-//! sequence there, and answers. How close its logits are to the CPU reference is judged in
+//! load, which says so in its log with its streams and its indexer's dense limit, and answers,
+//! also a prompt past that limit (its rows read the cells the indexer selects). How close its logits are to the CPU reference is judged in
 //! `ares-model` (`tests/qwen4_dense.rs`); its weights are made up, so its text is not.
 //!
 //! Needs `ARES_TEST_CUDA=1`; `ARES_TEST_DEVICE` names the device (default 0), `ARES_TEST_PORT`
@@ -94,10 +94,14 @@ fn a_dense_qwen4_loads_on_the_dense_pipeline_and_answers_within_its_dense_limit(
     // The same prompt again: the same tokens (greedy).
     let again = ask("a b c d e f g h", 24);
     assert_eq!(again.json()["choices"][0]["text"], reply.json()["choices"][0]["text"]);
-    // A prompt past the dense limit is no sequence this load takes.
+    // A prompt past the dense limit is read through the indexer's selection, and answered the
+    // same way twice.
     let long = vec!["a"; 400].join(" ");
     let reply = ask(&long, 8);
     eprintln!("RES past the limit: {} {}", reply.status, reply.body);
-    assert_eq!(reply.status, 400, "{}", reply.body);
-    assert!(reply.body.contains("context_length_exceeded"), "{}", reply.body);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let prompt_tokens = reply.json()["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(prompt_tokens > 131, "{prompt_tokens} tokens");
+    let again = ask(&long, 8);
+    assert_eq!(again.json()["choices"][0]["text"], reply.json()["choices"][0]["text"]);
 }

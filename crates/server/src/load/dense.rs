@@ -76,16 +76,10 @@ pub(super) const QWEN4_DENSE: Kind = Kind {
     images: false,
 };
 
-/// The shape of the model of `gguf` as the load plans with it: a sequence of an attention with an
-/// indexer reads all its cells within the indexer's dense limit and is refused past it, until
-/// the dense pipeline has the indexer's selection (Q7), so the context it is trained for is
-/// capped there.
+/// The shape of the model of `gguf` as the load plans with it: its whole context (an attention
+/// with an indexer reads the cells the indexer selects past its dense limit, Q7).
 fn planned<A: DenseArchitecture>(gguf: &Gguf) -> Result<Shape, LoadError> {
-    let mut shape = Estimate::<A>::new(gguf).map_err(model_error)?.shape().clone();
-    if let Some(limit) = dense_limit(&shape) {
-        shape.n_ctx = shape.n_ctx.min(limit);
-    }
-    Ok(shape)
+    Ok(Estimate::<A>::new(gguf).map_err(model_error)?.shape().clone())
 }
 
 /// The dense limit of the model's indexer, where its attention has one.
@@ -101,9 +95,8 @@ fn streams_note(shape: &Shape) -> String {
     }
     if let Some(limit) = dense_limit(shape) {
         note += &format!(
-            ", attention with an indexer read whole within its dense limit of {limit} cells (a \
-             sequence is capped there: the indexer's selection past it is not on the dense \
-             pipeline yet)"
+            ", attention with an indexer: a row past its dense limit of {limit} cells reads the \
+             cells the indexer selects"
         );
     }
     note
@@ -336,8 +329,8 @@ impl Asked {
         // Where K and V lie is the attention kind's, read from the metadata as for every
         // pipeline (`plan::AttentionKind`): this one keeps all of them in VRAM. An indexed
         // attention would take its K and V in RAM by the shared plan (`plan::KvRam::new` with no
-        // tier), which this pipeline has no far pools for: a sequence reads its cells whole
-        // within the indexer's dense limit, where the context is capped ([`planned`]).
+        // tier), which this pipeline has no far pools for yet (Q9): its rows read the cells the
+        // indexer selects from VRAM.
         if plan::AttentionKind::of(gguf).kv_in_ram() && dense_limit(config).is_none() {
             return Err(refuse(
                 "this model's attention names an indexer (attention.indexer.top_k), whose K and V \
@@ -1128,10 +1121,11 @@ mod tests {
     }
 
     /// Q8: a `qwen4exp` file without experts is the dense pipeline's by the file, and its plan
-    /// caps a sequence at the indexer's dense limit; one with experts is the mixture's. The
-    /// outlook (`ares setup`'s rule) takes the same way.
+    /// takes its whole context (past the indexer's dense limit its rows read the cells the
+    /// indexer selects, Q7); one with experts is the mixture's. The outlook (`ares setup`'s
+    /// rule) takes the same way.
     #[test]
-    fn a_dense_qwen4_is_planned_by_the_dense_load_within_its_indexers_dense_limit() {
+    fn a_dense_qwen4_is_planned_by_the_dense_load_with_its_whole_context() {
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let dense =
             Synthetic { shape: Made { ngram: None, ..Made::small_dense() }, ..Synthetic::small(3) };
@@ -1144,11 +1138,12 @@ mod tests {
         assert!(super::super::dense_qwen4(&gguf).unwrap());
         let shape = planned::<ares_model::qwen4exp::Architecture>(&gguf).unwrap();
         let limit = dense_limit(&shape).expect("the indexer's dense limit");
-        assert_eq!(shape.n_ctx, limit.min(dense.shape.n_ctx));
+        assert_eq!(shape.n_ctx, dense.shape.n_ctx);
+        assert!(dense.shape.n_ctx > limit, "the made-up model's context passes the limit");
         assert!(streams_note(&shape).contains(&format!("dense limit of {limit} cells")));
         let options = LoadOptions::new("dense.gguf");
         let found = super::super::outlook::dense(&gguf, &options, &[device(None)]).unwrap();
-        assert!(found.context as usize <= limit, "{} past {limit}", found.context);
+        assert!(found.context as usize > limit, "{} within {limit}", found.context);
         assert!(found.needs > 0);
         let mixture = Synthetic::small(3);
         assert!(
