@@ -1083,3 +1083,48 @@ and from the drive, and until they do its links leave out the experts they miss.
 % on the branch). That cost follows every loan, not the pause, so lending the block's slots only
 while no sequence generates would not remove it; filling the block's slots first when a loan comes
 back might (issue text in the hand-back of #192).
+
+## The first load with a drafter, and unsloth's MTP file of 2026-12-07 (2026-12-08, branch `model/mtp-file-oom`, #231)
+
+The report: on the RTX 4080 16 GB, the 35B with unsloth's new MTP file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+sha256 09ee7bbe..., the same 32 tensors, types and shapes as the file of 2026-12-06, other weights) failed to
+load at 262,144 tokens every time and at 131,072 now and then, and a load that worked took about 126 s against
+17 s without a drafter. UD-Q4_K_XL here, `--parallel 1 --kv q8 --ram 10G`, a fresh `--models-dir` and a fresh
+expert profile (`XDG_CACHE_HOME`) for each first load, loads 1.4 to 19 (a correctness run; other agents built).
+
+**What fails.** Not memory: the load ends in the measurement of a step's price after the fill of the tiers
+(`measuring the price of a step: ... no outcome for the window of slot 0`). The fill is a request (the warm-up
+text, 32 tokens written after it) when there is no expert profile yet; when its last step verified drafts, the
+windows wait for the next record to commit them, and the first probe of the measurement carried only its own
+commit. Every device refuses such a record, the engine fails, and so did the load of the drafter as it is; the
+first load then went on with Q4 and decided nothing, so every later load measured again (the 126 s). Loads that
+fill from a profile run no warm-up and never failed. Before the fix (e36045ef), first loads with the warm-up on
+the RTX 4070 alone:
+
+| Drafter | Context | The drafter as it is |
+| --- | --- | --- |
+| the new file | 262,144 | failed 3 of 3: loaded with Q4, nothing decided |
+| the new file | 131,072 | failed 1 of 1 |
+| the model file's block | 262,144 | failed 1 of 1 |
+
+After it (b1fb095d, 54c5dc1b) every first load measured all three forms and kept one:
+
+| Drafter | Cards | Context | Drafts of three right: as it is, Q2, Q4 | Kept | First load |
+| --- | --- | --- | --- | --- | --- |
+| the new file | RTX 4070 | 262,144 | 1.44, 1.41, 1.40 / 1.53, 1.39, 1.53 / 1.48, 1.38, 1.47 | as it is (3 of 3) | 143-179 s |
+| the new file | RTX 4070 | 131,072 | 1.37, 1.37, 1.38 | as it is | 185 s |
+| the new file | RTX 4070 | 131,072, from a profile | 1.29, 1.45, not measured | Q2 | 328 s |
+| the file of 2026-12-06 | RTX 4070 | 262,144 | 1.09, 0.97, 1.12 / 1.14, 0.98, 1.05 | as it is | 175 and 369 s |
+| the model file's block | RTX 4070 | 262,144 | 1.13, 1.06, 1.07 / 1.14, 0.98, 1.06 | as it is | 147 and 361 s |
+| the new file | both cards | 262,144 | 1.71, 1.51, 1.59 / 1.62, 1.51, 1.59 | as it is | 154-196 s |
+| the new file | both cards | 131,072 | 1.59, 1.57, 1.65 | as it is | 139 s |
+
+The second load with the kept file took 44 s, 25 s of it the fill from the profile (the first load's four
+loads and three measurements are by design). The new file gets about a third more drafts of three right than
+the old one and the model file's block, on one card and on two.
+
+**Memory.** Nothing ran short on these cards: the peak VRAM (nvidia-smi every 0.5 s through the whole first
+load) was 11,703 to 11,767 MiB on the 12,282 MiB cards with any drafter and 11,659 without, under the plan's
+11.52 GiB (11,796 MiB). The plan counts the block: with the new file as it is the room for expert slots is
+7.95 GiB against 8.12 without a drafter, and the step buffers 398.2 MiB against 371.2. The tester's RAM is a
+machine's (62.6 GiB, no container), so a container's limit, which `MemAvailable` would not show, is not his case.
