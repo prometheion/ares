@@ -29,6 +29,7 @@
 
 pub(crate) mod arch;
 mod choose;
+pub(crate) mod halves;
 mod harness;
 mod load;
 mod part;
