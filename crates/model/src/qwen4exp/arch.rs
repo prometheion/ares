@@ -69,9 +69,11 @@ impl DenseArchitecture for Architecture {
     ) -> Result<(), ModelError> {
         match half.kind {
             HalfKind::Recurrent { weights, state, .. } => {
-                halves::recurrent(part, env, weights, state)
+                halves::recurrent(part, env, weights, &state)
             }
-            HalfKind::Attention { weights, state, .. } => halves::attend(part, env, weights, state),
+            HalfKind::Attention { weights, state, .. } => {
+                halves::attend(part, env, weights, &state, false)
+            }
             HalfKind::Ffn { weights, .. } => halves::ffn(part, env, weights),
         }
     }

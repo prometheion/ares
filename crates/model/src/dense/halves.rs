@@ -1,92 +1,202 @@
-//! The halves of a layer that more than one dense architecture computes the same, from the
-//! operations of the part (`part/ops.rs`, `part/products.rs`): the recurrent block (the gated
-//! delta rule with its gated norm, gated as the shape says), attention with a gated output, and
-//! SwiGLU. An architecture's builder calls them from its `enqueue_half` (`qwen35/arch.rs`,
+//! The dense pipeline's side of the halves of a layer: what its part does for each operation of
+//! the halves both pipelines share (`pipeline/halves.rs`, [`Ops`]), from the operations of the
+//! part (`part/ops.rs`, `part/products.rs`), and its feed-forward half, SwiGLU. An
+//! architecture's builder calls them from its `enqueue_half` (`qwen35/arch.rs`,
 //! `qwen4exp/arch.rs`), between its own read and write of the half.
-//!
-//! - A recurrent layer: the projections of the input to the queries, keys and values (one
-//!   matrix), the output gate `z`, beta and the decay's input; the convolution and the gated
-//!   delta rule over the block's state; the gated norm with `z`; the output projection.
-//! - An attention layer: the query with its output gate per head, the keys and the values; the
-//!   norms of the query and key heads and the rotation; the append to the K/V pool and the
-//!   attention gated by the sigmoid of the gate; the output projection.
-//! - The feed-forward part: SwiGLU.
 
-use ares_gpu::{AttentionShape, Gpu, Stream as _};
+use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape, Stream as _};
 use ares_runtime::ModelError;
 
+use crate::blocks::invalid;
+use crate::blocks::recurrent::Inputs;
 use crate::dense::{
     AttentionAt, AttentionW, DenseArchitecture, FfnW, Part, Phase, RecurrentAt, RecurrentW, StepEnv,
 };
+use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
+use crate::pipeline::weights::{IndexerW, Mat};
 
-pub(crate) fn recurrent<B: Gpu, A: DenseArchitecture>(
-    part: &mut Part<B, A>,
-    env: &StepEnv<'_, B>,
-    r: &RecurrentW,
-    at: RecurrentAt,
-) -> Result<(), ModelError> {
-    let (stream, n) = (env.stream, env.dims.n_rows);
-    let s = part.buffers();
-    let shape = r.shape;
-    let io = part.recurrent_inputs(env, &at, shape)?;
-    let (z, o) = (part.rows(s.w2, shape.value_dim()), part.rows(s.o, shape.value_dim()));
-    let q = part.rows(s.q, shape.key_dim());
-    // SAFETY: every buffer is scratch of this part sized for the most rows and the widest
-    // block, weights in the arena, or the state arena with a slot per sequence (segments
-    // checked in `check`); the kept buffers hold `window_rows` rows, which bounds a deferred
-    // step.
-    unsafe {
-        // The products of one input into separate outputs run side by side where the
-        // backend can (Vulkan: no barrier between them, `Stream::next_independent`).
-        part.product(stream, &r.qkv, n, io.qkv)?;
-        stream.next_independent();
-        part.product(stream, &r.z, n, z)?;
-        stream.next_independent();
-        part.product(stream, &r.beta, n, io.beta)?;
-        stream.next_independent();
-        part.product(stream, &r.alpha, n, io.alpha)?;
-        part.mark(stream, Phase::Weights)?;
-        part.recurrent_window(env, &at, &io, q, o, r)?;
-        part.gated_norm(stream, r, o, z, n)?;
-        part.mark(stream, Phase::Layers)?;
-        part.product(stream, &r.out, n, part.partial())?;
-    }
-    part.mark(stream, Phase::Weights)
-}
+pub(crate) use crate::pipeline::halves::{attend, recurrent};
 
-pub(crate) fn attend<B: Gpu, A: DenseArchitecture>(
-    part: &mut Part<B, A>,
-    env: &StepEnv<'_, B>,
-    a: &AttentionW,
-    at: AttentionAt,
-) -> Result<(), ModelError> {
-    let (stream, n) = (env.stream, env.dims.n_rows);
-    let s = part.buffers();
-    let hd = at.geo.head_dim;
-    let (hq, hkv) = (a.n_head * hd, a.n_kv * hd);
-    let (qg, k_raw, v) = (part.rows(s.w1, 2 * hq), part.rows(s.w2, hkv), part.rows(s.v, hkv));
-    let (q, gate) = (part.rows(s.q, hq), part.rows(s.kv, hq));
-    let (k, o) = (part.rows(s.k, hkv), part.rows(s.o, hq));
-    let shape = AttentionShape { n_head: a.n_head, n_kv_head: a.n_kv, head_dim: hd };
-    // SAFETY: scratch and weights as in `recurrent`; the tables hold the entries the plan
-    // names (the plan was built from their host copy) and the pool the pages those entries
-    // name.
-    unsafe {
-        part.product(stream, &a.q, n, qg)?;
-        stream.next_independent();
-        part.product(stream, &a.k, n, k_raw)?;
-        stream.next_independent();
-        part.product(stream, &a.v, n, v)?;
-        part.mark(stream, Phase::Weights)?;
-        part.attention_prep(env, shape, qg, k_raw, a, q, Some(gate), k)?;
-        // The rows of a replay read cells that are cached already and append none.
-        let scale = part.attention_scale();
-        part.append_and_attend(env, &at, a.n_kv, k, v, q, Some(gate), o, scale)?;
-        part.mark(stream, Phase::Attention)?;
-        part.prepare_for(stream, o, a.out.n_in, n, &[&a.out])?;
-        part.product(stream, &a.out, n, part.partial())?;
+impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
+    type Env<'e> = StepEnv<'e, B>;
+    type RecurrentAt = RecurrentAt;
+    type AttentionAt = AttentionAt;
+
+    fn buffer(&self, b: Buffer, width: u32) -> Result<DevicePtr, ModelError> {
+        let s = self.buffers();
+        let at = match b {
+            Buffer::Z | Buffer::KeyRaw => s.w2,
+            Buffer::Query => s.q,
+            Buffer::Out => s.o,
+            Buffer::QueryGate => s.w1,
+            Buffer::Value => s.v,
+            Buffer::Key => s.k,
+            Buffer::Gate => s.kv,
+            Buffer::IndexQuery => {
+                return Err(invalid("the indexer's queries on the dense pipeline"));
+            }
+        };
+        Ok(self.rows(at, width))
     }
-    part.mark(stream, Phase::Weights)
+
+    fn partial(&self) -> DevicePtr {
+        Part::partial(self)
+    }
+
+    fn independent(&self, env: &StepEnv<'_, B>) {
+        env.stream.next_independent();
+    }
+
+    fn mark(&mut self, env: &StepEnv<'_, B>, mark: Mark) -> Result<(), ModelError> {
+        let phase = match mark {
+            Mark::Products => Phase::Weights,
+            Mark::Recurrent => Phase::Layers,
+            Mark::Attention => Phase::Attention,
+        };
+        Part::mark(self, env.stream, phase)
+    }
+
+    unsafe fn prepare_input(&self, _env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        // The read of the half prepared it (`read_half`).
+        Ok(())
+    }
+
+    unsafe fn product(
+        &self,
+        env: &StepEnv<'_, B>,
+        m: &Mat,
+        _x: Input,
+        y: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's; the input is the one the last preparation left.
+        unsafe { Part::product(self, env.stream, m, env.dims.n_rows, y) }
+    }
+
+    unsafe fn prepare_for(
+        &self,
+        env: &StepEnv<'_, B>,
+        x: DevicePtr,
+        n_in: u32,
+        mats: &[&Mat],
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::prepare_for(self, env.stream, x, n_in, env.dims.n_rows, mats) }
+    }
+
+    fn recurrent_inputs(
+        &self,
+        env: &StepEnv<'_, B>,
+        at: &RecurrentAt,
+        shape: RecurrentShape,
+    ) -> Result<Inputs, ModelError> {
+        Part::recurrent_inputs(self, env, at, shape)
+    }
+
+    unsafe fn recurrent_window(
+        &self,
+        env: &StepEnv<'_, B>,
+        at: &RecurrentAt,
+        io: &Inputs,
+        q: DevicePtr,
+        out: DevicePtr,
+        r: &RecurrentW,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::recurrent_window(self, env, at, io, q, out, r) }
+    }
+
+    unsafe fn gated_norm(
+        &self,
+        env: &StepEnv<'_, B>,
+        r: &RecurrentW,
+        o: DevicePtr,
+        z: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::gated_norm(self, env.stream, r, o, z, env.dims.n_rows) }
+    }
+
+    fn head_dim(&self, at: &AttentionAt) -> u32 {
+        at.geo.head_dim
+    }
+
+    fn index_keys(
+        &self,
+        _env: &StepEnv<'_, B>,
+        _at: &AttentionAt,
+    ) -> Result<DevicePtr, ModelError> {
+        Err(invalid("the indexer's keys on the dense pipeline"))
+    }
+
+    unsafe fn attention_prep(
+        &self,
+        env: &StepEnv<'_, B>,
+        shape: AttentionShape,
+        qg: DevicePtr,
+        k_raw: DevicePtr,
+        a: &AttentionW,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        k: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::attention_prep(self, env, shape, qg, k_raw, a, q, gate, k) }
+    }
+
+    unsafe fn append(
+        &self,
+        env: &StepEnv<'_, B>,
+        at: &AttentionAt,
+        n_kv: u32,
+        k: DevicePtr,
+        v: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::append(self, env, at, n_kv, k, v) }
+    }
+
+    unsafe fn index(
+        &self,
+        _env: &StepEnv<'_, B>,
+        _at: &AttentionAt,
+        _ix: &IndexerW,
+        _iq: DevicePtr,
+        _raw: DevicePtr,
+    ) -> Result<(), ModelError> {
+        Err(invalid("the indexer on the dense pipeline"))
+    }
+
+    fn far_stage(
+        &self,
+        _env: &StepEnv<'_, B>,
+        _at: &AttentionAt,
+    ) -> Result<Option<DevicePtr>, ModelError> {
+        Ok(None)
+    }
+
+    unsafe fn select(
+        &self,
+        _env: &StepEnv<'_, B>,
+        _at: &AttentionAt,
+        _iq: DevicePtr,
+    ) -> Result<(), ModelError> {
+        Err(invalid("the indexer's selection on the dense pipeline"))
+    }
+
+    unsafe fn attend(
+        &self,
+        env: &StepEnv<'_, B>,
+        at: &AttentionAt,
+        n_kv: u32,
+        q: DevicePtr,
+        gate: Option<DevicePtr>,
+        o: DevicePtr,
+        stage: Option<DevicePtr>,
+    ) -> Result<(), ModelError> {
+        let scale = self.attention_scale();
+        // SAFETY: the caller's.
+        unsafe { Part::attend(self, env, at, n_kv, q, gate, o, scale, stage) }
+    }
 }
 
 pub(crate) fn ffn<B: Gpu, A: DenseArchitecture>(

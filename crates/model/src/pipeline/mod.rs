@@ -7,6 +7,7 @@
 //! - `weights`: the arena of a device's weights and a matrix in it.
 //! - `model`: the half of a `Model` impl both pipelines write the same.
 
+pub(crate) mod halves;
 pub(crate) mod meeting;
 pub(crate) mod model;
 pub mod profile;
