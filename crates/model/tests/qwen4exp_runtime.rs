@@ -21,7 +21,8 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
-    ModelOptions, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted, WorkerLag,
+    ModelOptions, MtpDrafted, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted,
+    WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
@@ -685,33 +686,58 @@ fn assert_near_the_reference(what: &str, path: &std::path::Path, prompt: &[u32],
     );
 }
 
-/// Asserts that `drafted`, an answer to `prompt` written with drafts, is `plain`, the one without,
-/// up to a near tie: where the two first part, both tokens are the reference's most likely one
-/// after the tokens they share or a near tie of it ([`is_near_best`] at [`LOGIT_ERROR`]), within
-/// the first [`WIDE_JUDGED`] tokens. Beside or after a prompt read in wide steps (a pass), two
-/// runs give other bits for reasons that are not the drafts: the pass's rounds of experts add
-/// into the rows in the order they arrive, the steps beside it run on the VRAM it lends, and a
-/// miss the CPU computes in one run (8-bit rows of its own) the device computes in the other, as
-/// the measured choice of [`Serve::Measured`] goes by the times of the day. Later tokens part
-/// beyond a near tie then with drafts and without alike (#158; 2026-12-08: an answer after a
-/// pass at its 26th token 0.289 of the RMS behind, one beside a pass at its 33rd 0.432 behind
-/// in the run without drafts). A draft that is accepted wrongly writes a token that is no near
-/// tie.
+/// How many chains of `chains` drafted along the first `judged` tokens of `answer`, written after
+/// `prompt` with the MTP block. A chain's first link guesses the token at the cell `position`, the
+/// answer's token `position - prompt.len()`, and follows the chain's `token`, the token before
+/// it (which tells the chains of another sequence apart).
+fn chains_along(prompt: &[u32], answer: &[u32], judged: usize, chains: &[MtpDrafted]) -> usize {
+    let along = |chain: &MtpDrafted| {
+        let Some(first) = (chain.position as usize).checked_sub(prompt.len()) else {
+            return false;
+        };
+        let before = if first == 0 { prompt.last() } else { answer.get(first - 1) };
+        first < judged && before == Some(&chain.token)
+    };
+    chains.iter().filter(|chain| along(chain)).count()
+}
+
+/// Asserts that drafts change no token of `drafted`, an answer to `prompt` written with the MTP
+/// block (whose chains are `chains`), against `plain`, the one without it, whose rows' own
+/// log-probabilities are `probs` (the 8 most likely tokens of each), and gives how many chains
+/// drafted within the tokens it judged. The answers are the same up to where they first part,
+/// wherever that is. There, the token with drafts must be a near tie of the most likely one
+/// after the tokens the answers share: of the reference's ([`is_near_best`] at
+/// [`LOGIT_ERROR`]), or of the device's own in the run without drafts, as far behind relative
+/// to the RMS of the reference's logits. A draft accepted wrongly puts a token that is not the
+/// model's into the sequence, and the answer parts at a token that is neither (2026-12-08: with
+/// every first draft accepted, at the 6th token, 1.40 of the RMS behind the reference's and not
+/// among the device's 8 most likely). Beside or after a prompt read in wide steps (a pass) two
+/// runs flip near ties of the device's logits for reasons that are not the drafts: the pass's
+/// rounds of experts add into the rows in the order they arrive, and the steps beside it run on
+/// the VRAM it lends, where an expert is a miss in one run and in a slot in the other. Those are
+/// not always the reference's near ties (#158; 2026-12-08, both devices on every layer, the 26th
+/// token after a pass of `prompt(300, 3)`: 2 with the block, 52 without, 0.289 of the RMS behind
+/// the reference's 52 and 0.000 behind the device's; the run without the block gives 2 there as
+/// often).
 fn assert_drafts_change_no_token(
     what: &str,
     path: &std::path::Path,
     prompt: &[u32],
     (plain, drafted): (&[u32], &[u32]),
-) {
-    let judged = WIDE_JUDGED;
+    probs: &[TokenProbs],
+    chains: &[MtpDrafted],
+) -> usize {
     assert_eq!(plain.len(), drafted.len(), "{what}: the answers' lengths");
-    let Some(parted) = plain.iter().zip(drafted).position(|(a, b)| a != b) else {
-        return;
+    let parted = plain.iter().zip(drafted).position(|(a, b)| a != b);
+    let judged = parted.map_or(drafted.len(), |at| at + 1);
+    let within = chains_along(prompt, drafted, judged, chains);
+    let Some(parted) = parted else {
+        eprintln!(
+            "TIE {what}: the answers are the same over their {judged} tokens, {within} chains \
+             drafted along them"
+        );
+        return within;
     };
-    if parted >= judged {
-        eprintln!("TIE {what}: the answers part at token {parted}, past the {judged} judged");
-        return;
-    }
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -720,17 +746,25 @@ fn assert_drafts_change_no_token(
     let window = reference.window(&SequenceState::new(&c), &shared, LogitRows::Last).unwrap();
     let logits = window.logits_of(shared.len() - 1).unwrap();
     let (a, b) = (plain[parted], drafted[parted]);
+    let rms =
+        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
+    let row = &probs[parted];
+    let best = row.alternatives.iter().map(|t| t.logprob).fold(row.logprob, f32::max);
+    let device = logprob_of(row, b).map(|lp| f64::from(best - lp) / rms.max(1e-30));
     eprintln!(
-        "TIE {what}: the answers part at token {parted}: {a} without drafts, {b} with them, {:.3} \
-         and {:.3} of the RMS behind the reference's most likely token",
-        behind_the_best(logits, a),
+        "TIE {what}: the answers part at token {parted}, {within} chains drafted up to it: {a} \
+         without drafts, {b} with them; {b} is {:.3} of the RMS behind the reference's most \
+         likely token ({a} {:.3}), {device:.3?} behind the device's own without drafts",
         behind_the_best(logits, b),
+        behind_the_best(logits, a),
     );
+    let near = 3.0 * LOGIT_ERROR + 1e-2;
     assert!(
-        is_near_best(a, logits, LOGIT_ERROR) && is_near_best(b, logits, LOGIT_ERROR),
-        "{what}: drafts changed token {parted} from {a} to {b}, which is no near tie \
-         ({plain:?} against {drafted:?})"
+        is_near_best(b, logits, LOGIT_ERROR) || device.is_some_and(|d| d <= near),
+        "{what}: drafts changed token {parted} from {a} to {b}, which is no near tie of the \
+         reference's or the device's most likely token ({plain:?} against {drafted:?})"
     );
+    within
 }
 
 /// A prompt of `n` tokens of the vocabulary, from a seed.
@@ -3008,8 +3042,8 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
 
 /// A prompt read alone in a pass beside the MTP block, in a store with the CPU half: the pass's
 /// loan takes the block's slots before the model's, the block drafts nothing while the loan
-/// holds them, and once they are back its chains draft again; the reply is the one without the
-/// block as far as it is judged ([`assert_drafts_change_no_token`]), in every placement (#192).
+/// holds them, and once they are back its chains draft again; the drafts change no token of the
+/// reply ([`assert_drafts_change_no_token`]), in every placement (#192).
 #[test]
 fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
     if !enabled() {
@@ -3023,7 +3057,9 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
             let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
             let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
             opts.pass_rows = 512;
-            opts.serve = Serve::Measured;
+            // Every miss on the CPU: the measured choice goes by the times of the day and parts
+            // the answers sooner, for reasons that are not the drafts.
+            opts.serve = Serve::Cpu;
             let mut inner =
                 Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
             if draft {
@@ -3047,14 +3083,15 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
                 runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
             }
             model.take_mtp_chains();
-            let answer = ask(&runtime, 1, &prompt, 40);
+            let sampling = if draft { Sampling::default() } else { probed() };
+            let answer = ask_sampled(&runtime, 1, &prompt, 40, sampling, true);
             let chains = model.take_mtp_chains();
             let stats = model.take_store_stats().expect("the parts are open");
             runtime.shutdown();
             (answer, chains, stats)
         };
-        let (plain, _, _) = run(false);
-        let (drafted, chains, stats) = run(true);
+        let ((plain, probs), _, _) = run(false);
+        let ((drafted, _), chains, stats) = run(true);
         eprintln!(
             "RES {placement:?}: {} loans, {} of the block's slots lent, {} chains",
             stats.scratch_loans,
@@ -3065,7 +3102,10 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
         assert!(stats.drafter_slots_lent > 0, "{placement:?}: the loan took none of the block's");
         assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
         let what = format!("{placement:?}");
-        assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, (&plain, &drafted));
+        let answers = (&plain[..], &drafted[..]);
+        let judged =
+            assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, answers, &probs, &chains);
+        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
     }
 }
 
@@ -3076,8 +3116,8 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
 /// the block's slots the model says its drafters are paused (`Flow::drafter_lent`,
 /// `Model::drafters_paused`), so no step that only drafts begins (`StoreStats::drafting_on_loan`:
 /// its links would find none of the block's experts and every draft would be rejected); once
-/// the loan is back the block drafts again, and the replies are those without it as far as they
-/// are judged ([`assert_drafts_change_no_token`]), in every placement (#192, review 1).
+/// the loan is back the block drafts again, and the drafts change no token of the replies
+/// ([`assert_drafts_change_no_token`]), in every placement (#192, review 1).
 #[test]
 fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_not_lent() {
     if !enabled() {
@@ -3092,7 +3132,9 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
             let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
             let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
             opts.pass_rows = 512;
-            opts.serve = Serve::Measured;
+            // Every miss on the CPU: the measured choice goes by the times of the day and parts
+            // the answers sooner, for reasons that are not the drafts.
+            opts.serve = Serve::Cpu;
             let mut inner =
                 Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
             if draft {
@@ -3116,10 +3158,11 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
             if draft {
                 runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
             }
-            let read = submit(&runtime, 1, &long, 8);
+            let sampling = || if draft { Sampling::default() } else { probed() };
+            let read = submit_sampled(&runtime, 1, &long, 8, sampling(), true);
             std::thread::sleep(Duration::from_millis(5));
-            let generating = submit(&runtime, 2, &short, 120);
-            let wait = |rx: mpsc::Receiver<Result<Vec<u32>, String>>| {
+            let generating = submit_sampled(&runtime, 2, &short, 120, sampling(), true);
+            let wait = |rx: mpsc::Receiver<Result<Said, String>>| {
                 rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
             };
             let answers = (wait(read), wait(generating));
@@ -3153,9 +3196,19 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
         );
         assert!(first.is_some(), "{placement:?}: the block drafts nothing after the loan");
         let what = format!("{placement:?}, the long prompt");
-        assert_drafts_change_no_token(&what, &gguf_path(1), &long, (&plain.0, &drafted.0));
+        let answers = (&plain.0.0[..], &drafted.0.0[..]);
+        assert_drafts_change_no_token(&what, &gguf_path(1), &long, answers, &plain.0.1, &chains);
         let what = format!("{placement:?}, the short one");
-        assert_drafts_change_no_token(&what, &gguf_path(1), &short, (&plain.1, &drafted.1));
+        let answers = (&plain.1.0[..], &drafted.1.0[..]);
+        let judged = assert_drafts_change_no_token(
+            &what,
+            &gguf_path(1),
+            &short,
+            answers,
+            &plain.1.1,
+            &chains,
+        );
+        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
     }
 }
 
@@ -3529,6 +3582,15 @@ fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token() {
 }
 
 /// The log-probability `probs` reports for `token`: its own or an alternative's.
+/// Greedy sampling that reports the 8 most likely tokens of every row with the device's own
+/// log-probabilities.
+fn probed() -> Sampling {
+    Sampling {
+        logprobs: Some(LogprobRequest { top: 8, after_chain: false }),
+        ..Sampling::default()
+    }
+}
+
 fn logprob_of(probs: &TokenProbs, token: u32) -> Option<f32> {
     if probs.token == token {
         return Some(probs.logprob);
