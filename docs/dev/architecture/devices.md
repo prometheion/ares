@@ -97,7 +97,11 @@ that waits: it waits for the mailbox's flags, copies the data to the port and se
 flags as it found them. The same values cross, so the bits are the peer route's; a host
 that lets go of waiting kernels (`Flow`'s exit) writes the mailbox's flags too. A worker
 sends before its relay waits, since the mixer needs what it sent before it sends what the
-worker waits for.
+worker waits for. Measured on the two local cards (Flash-Next IQ2_XS, both on every layer,
+`--ram 8`, A B A B under the exclusive lock, loads 6 to 12): decode at 1000 cells 19.1 and
+19.9 ms a step with peer access, 20.6 and 21.0 ms through host memory; a prompt of 512 tokens
+in steps of 8 rows the same within 0.5 % (its time is the experts read from the file)
+([experiments/pipelines.md](../experiments/pipelines.md)).
 
 Peer transfers are not a CUDA matter alone. The Vulkan backend, which is
 what AMD and Intel cards run on, has no mesh yet; it gets the same two
