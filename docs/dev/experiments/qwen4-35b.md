@@ -1149,3 +1149,17 @@ fast in two runs and 22 % faster in one; prompts are 2 % slower at 32k and 4 to 
 drafts are accepted. The block of 2026-12-06 decoded stories 6 to 17 % faster on this card ("The MTP block's
 fixed costs" above), and its cost to short answers on one card (15 to 45 %) is what kept `mtp_by_default` off;
 short answers were not measured again here.
+
+Short answers in the same setup (three questions of 33 to 35 tokens, at most 64 tokens, A B A B from 20:55,
+loads 1.17 to 1.47; wall time of each request in ms, first and second run):
+
+| Question | Tokens written (A; B) | A none | B new block |
+| --- | --- | --- | --- |
+| the capital of France | 8; 8 | 416, 360 | 291, 439 |
+| three primes above 10 | 23 and 64; 64 and 56 | 558, 1013 | 1061, 930 |
+| days of a leap year (German) | 11; 11 | 349, 267 | 358, 265 |
+
+The short answers are as fast with the block as without, within the spread of two runs; the old block's 15 to
+45 % on this card does not show. What the server drafts with by default for the 35B is the block of the model
+file, though, and every quant carries the old one (1.13 of three above, against 1.37 to 1.53 for the new file);
+Ares's table pins the file of 2026-12-06 too (sha256 397b01d2...).
