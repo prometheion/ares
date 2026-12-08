@@ -19,6 +19,7 @@ pub mod dense;
 pub mod dflash;
 pub mod drafters;
 pub mod files;
+pub mod pipeline;
 pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen4exp;

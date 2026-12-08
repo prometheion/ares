@@ -43,8 +43,7 @@
 //! step.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
@@ -301,58 +300,14 @@ pub const PHASES: [Phase; 8] = [
     Phase::Rows,
 ];
 
-/// Device time per phase and device, added up over steps.
-#[derive(Debug, Default)]
-pub struct Profile {
-    inner: Mutex<Vec<(u64, [f64; 8])>>,
-    /// Steps are not timed while this is set: the timed events cost a part
-    /// of a step themselves.
-    paused: AtomicBool,
-}
+/// The phases that are an exchange with the other devices.
+const BETWEEN: [bool; 8] = [false, false, false, false, false, true, false, false];
 
-impl Profile {
-    /// An empty profile.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Device time per phase and device, added up over steps (the pipelines' profile with the
+/// mixture's phases).
+pub type Profile = crate::pipeline::profile::Profile<8>;
 
-    fn add(&self, device: usize, ms: &[f64; 8]) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.len() <= device {
-            inner.resize(device + 1, (0, [0.0; 8]));
-        }
-        inner[device].0 += 1;
-        for (total, ms) in inner[device].1.iter_mut().zip(ms) {
-            *total += ms;
-        }
-    }
-
-    /// Per device: the steps counted and the milliseconds per phase, in the
-    /// order of [`PHASES`].
-    pub fn totals(&self) -> Vec<(u64, [f64; 8])> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Forgets everything counted so far.
-    pub fn reset(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-
-    /// Stops (`true`) or resumes the timing of steps, from the next step on.
-    pub fn pause(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
-    }
-}
-
-struct Marks {
-    profile: Arc<Profile>,
-    /// Whether the step being enqueued is timed.
-    on: bool,
-    events: Vec<Event>,
-    /// The phase that ends at each event recorded in this step (the first
-    /// event starts the step).
-    phases: Vec<Phase>,
-}
+type Marks = crate::pipeline::profile::Marks<ares_gpu::Cuda, 8>;
 
 /// One step, as a part needs it.
 #[derive(Clone, Copy)]
@@ -868,12 +823,7 @@ impl Part {
                 group.written(0, &entries);
                 group
             });
-        let marks = opts.profile.as_ref().map(|profile| Marks {
-            profile: profile.clone(),
-            on: false,
-            events: Vec::new(),
-            phases: Vec::new(),
-        });
+        let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         let kernels = Kernels::load(device)?;
         let wide_state = (opts.max_rows > MAX_BATCH)
             .then(|| wide::State::open(device, &kernels, &w, opts, &f))
@@ -1511,30 +1461,19 @@ impl Part {
     // --- profile -------------------------------------------------------------
 
     fn mark(&mut self, stream: &Stream, phase: Phase) -> Result<(), ModelError> {
-        let Some(marks) = self.marks.as_mut().filter(|m| m.on) else { return Ok(()) };
-        let used = marks.phases.len();
-        if marks.events.len() <= used {
-            marks.events.push(Event::timed(&self.device)?);
+        match &mut self.marks {
+            Some(marks) => marks.mark(&self.device, stream, phase as usize),
+            None => Ok(()),
         }
-        marks.events[used].record(stream)?;
-        marks.phases.push(phase);
-        Ok(())
     }
 
     /// Adds the device time of the step that ran last to the profile. Waits
     /// for the device; call it when the step has ended.
     pub fn flush_profile(&mut self) -> Result<(), ModelError> {
-        let Some(marks) = &mut self.marks else { return Ok(()) };
-        let mut ms = [0.0f64; 8];
-        for i in 1..marks.phases.len() {
-            let elapsed = marks.events[i].elapsed_ms_since(&marks.events[i - 1])?;
-            ms[marks.phases[i] as usize] += f64::from(elapsed);
+        match &mut self.marks {
+            Some(marks) => marks.flush(self.index),
+            None => Ok(()),
         }
-        if marks.phases.len() > 1 {
-            marks.profile.add(self.index, &ms);
-        }
-        marks.phases.clear();
-        Ok(())
     }
 
     // --- the step ------------------------------------------------------------
@@ -1768,8 +1707,7 @@ impl Part {
         self.lay_out(stream, n)?;
         self.far_reach = self.far_reach(env);
         if let Some(marks) = &mut self.marks {
-            marks.phases.clear();
-            marks.on = !marks.profile.paused.load(Ordering::Relaxed);
+            marks.begin();
         }
         self.mark(stream, Phase::Other)?;
         if let Some(prune) = self.prune.as_ref().filter(|_| n <= MAX_BATCH) {

@@ -67,7 +67,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
 | Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
-| Profile of a step's kernels | `part.rs` (`Marks`, `Profile`, 6 phases) | `part.rs` (`Marks`, `Profile`, 8 phases) | Twice (issue #50) |
+| Profile of a step's kernels | `part/profile.rs` (6 phases) | `part.rs` (8 phases) | One since step 9: `pipeline/profile.rs` (`Profile<N>`, `Marks<B, N>`); the phases are each pipeline's table |
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
 | Drafting: MTP | `mtp.rs` (`Mtp`, `PartLayer` for `blocks/mtp.rs`) | `mtp.rs` (`MtpBlock`, `BlockLayer` for `blocks/mtp.rs`), `part/mtp.rs` | Shared driver, two adapters. The adapter is the architecture's layer; where the block lives and what it costs is the pipeline's |
@@ -280,7 +280,10 @@ green; a step that moves code changes no arithmetic and no order of launches.
 
 ### After `speed35`
 
-9. **The shared frame** (`pipeline/`): one `Profile` and `Marks`; `Meeting` and `Balance` on
+9. **The shared frame** (`pipeline/`): one `Profile` and `Marks` (done: `pipeline/profile.rs`,
+   `Profile<N>` over a pipeline's `N` phases, with the merges of a tensor split, the copies of
+   the prefix cache and the pause of the mixture's for both; `dense::Profile` and
+   `qwen4exp::device::Profile` name it with their phases); `Meeting` and `Balance` on
    one rendezvous; the weight arena's `Layout` and `Mat`; the halves of the `Model` and
    `DeviceModel` impls both write; DFlash's hooks. Each its own pull request (#50).
 10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then

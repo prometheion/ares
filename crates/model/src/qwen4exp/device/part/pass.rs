@@ -421,8 +421,7 @@ impl Part {
             kv.prepare(kernels, stream, &reaches, &self.entries, tables, pools, status, true)?;
         }
         if let Some(marks) = &mut self.marks {
-            marks.phases.clear();
-            marks.on = !marks.profile.paused.load(std::sync::atomic::Ordering::Relaxed);
+            marks.begin();
         }
         self.mark(stream, Phase::Other)?;
         self.predictions_done(stream)?;
@@ -542,8 +541,7 @@ impl Part {
         }
         self.lay_out(stream, self.opts.own_rows())?;
         if let Some(marks) = &mut self.marks {
-            marks.phases.clear();
-            marks.on = !marks.profile.paused.load(std::sync::atomic::Ordering::Relaxed);
+            marks.begin();
         }
         self.mark(stream, Phase::Other)?;
         self.predictions_done(stream)?;

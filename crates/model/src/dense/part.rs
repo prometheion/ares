@@ -46,7 +46,7 @@ mod scratch;
 mod tensor;
 
 use products::{Normed, Prepared};
-use profile::Marks;
+use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
 use scratch::{Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
@@ -714,12 +714,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
-        let marks = opts.profile.as_ref().map(|profile| Marks {
-            profile: profile.clone(),
-            events: Vec::new(),
-            merges: Vec::new(),
-            phases: Vec::new(),
-        });
+        let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         // What the step's buffers grew by for the MTP block, at most: K and
         // V of all its heads, queries as wide, partial states.
         let mtp_growth =
@@ -983,6 +978,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.flush_profile()?;
+        if let Some(marks) = &mut self.marks {
+            marks.begin();
+        }
         self.generating = env.segments.iter().all(|s| !s.direct || s.n_rows == 1);
         self.prepare_kv(env)?;
         self.plan_groups(env)?;
