@@ -206,6 +206,24 @@ pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
     (mixer, ffn)
 }
 
+/// The stored bytes of block `layer` that every device holding a share of a half holds whole: the
+/// stream mixer of each half (a residual of several streams), and the indexer of an attention
+/// mixer. Part of [`block_parts`]'s.
+pub(super) fn block_whole_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
+    let l = &w.layers[layer];
+    let (mixer_streams, ffn_streams) = l
+        .streams
+        .as_ref()
+        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let indexer = match &l.mixer {
+        MixerTensors::Attention(a) => {
+            a.indexer.as_ref().map_or(0, |ix| matrix_bytes(&ix.q) + matrix_bytes(&ix.k))
+        }
+        MixerTensors::Recurrent(_) => 0,
+    };
+    (mixer_streams + indexer, ffn_streams)
+}
+
 /// The stored bytes of a stream mixer's matrices.
 pub(super) fn stream_mixer_bytes(m: &crate::dense::tensors::StreamMixerTensors<'_>) -> u64 {
     matrix_bytes(&m.down) + matrix_bytes(&m.up) + m.inject.as_ref().map_or(0, matrix_bytes)
@@ -314,9 +332,11 @@ impl Placement {
                 r.n_k_heads, r.head_v_dim
             )));
         }
-        if !a.head_dim.is_multiple_of(256) {
+        // A device's share of the output projection's columns is its KV heads' query heads.
+        let per_kv = a.n_head / a.n_head_kv.max(1);
+        if !(per_kv * a.head_dim).is_multiple_of(256) {
             return Err(PlacementError(format!(
-                "attention heads of {} values are not whole blocks of 256",
+                "attention heads of {} values, {per_kv} to a KV head, are not whole blocks of 256",
                 a.head_dim
             )));
         }

@@ -20,7 +20,9 @@ use ares_gguf::Gguf;
 use ares_runtime::Split;
 
 use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
-use super::placement::{Placement, PlacementError, block_parts, matrix_bytes, stream_mixer_bytes};
+use super::placement::{
+    Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes, stream_mixer_bytes,
+};
 use super::runtime::Spread;
 use crate::blocks::indexer::SCORE_ROWS;
 use crate::dense::arch::check_split;
@@ -211,9 +213,14 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                 let mut per_sequence = 0u64;
                 for (layer, slice) in plan.blocks.iter().enumerate() {
                     let Some(slice) = slice else { continue };
-                    let (mixer, ffn) = block_parts(w, layer);
+                    // What a tensor split cuts, by the slice; the stream mixers and the indexer
+                    // whole on every device that holds a share of the block (`load.rs`).
+                    let ((mixer, ffn), (mixer_whole, ffn_whole)) =
+                        (block_parts(w, layer), block_whole_parts(w, layer));
+                    let (mixer, ffn) = (mixer - mixer_whole, ffn - ffn_whole);
                     let heads = slice.heads.len();
                     weights += part_of(ffn, slice.ffn.len(), c.n_ff(layer));
+                    weights += mixer_whole + ffn_whole;
                     if c.is_attention(layer) {
                         weights += part_of(mixer, heads, a.n_head_kv);
                         // The indexer's carry of an unfinished block.

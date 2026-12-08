@@ -852,16 +852,11 @@ fn block<'g, B: Gpu>(
             )?;
             let out_shape = columns_shape(&a.out, &out_columns)?;
             let out = layout.choose(&[out_shape], usage, Prep::Launch, mixer_half)?;
-            // The indexer's two projections read the norm of the residual stream too; the layer
-            // is whole on its device (an architecture with an indexer has no tensor split).
+            // The indexer's two projections read the norm of the residual stream too. Every
+            // device that holds heads of the layer holds the whole indexer and selects the
+            // same cells for its heads (a tensor split runs it on every device).
             let indexer = match &a.indexer {
                 None => None,
-                Some(_) if heads.len() != ac.n_head_kv => {
-                    return Err(ModelError::Invalid(format!(
-                        "the indexer of layer {layer} cut by heads: a layer with an indexer is \
-                         whole on its device"
-                    )));
-                }
                 Some(ix) => {
                     let (q_rows, k_rows) = (one(0..ix.q.rows()), one(0..ix.k.rows()));
                     let read = layout.choose(

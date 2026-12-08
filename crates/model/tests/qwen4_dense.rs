@@ -924,17 +924,16 @@ fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
     Synthetic { shape: Shape::small_dense_kernels(), ..Synthetic::small(seed) }
 }
 
-/// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device and split by
-/// layers over two, whole and with the prompt handed over in groups of eight rows: every
-/// placement picks the reference's most likely token or a near tie of it, at every row of a
-/// prompt of 160 and of 30 tokens written after it, past the indexer's dense limit of 131
-/// cells (the rows from there on read the cells the indexer selects, a group of a prompt
-/// handed over in groups each with its own lists).
+/// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device, split by
+/// layers over two and by tensors over two (Q10: every device with every stream mixer whole
+/// and the whole indexer, a share of the heads and of the feed-forward units), whole and with
+/// the prompt handed over in groups of eight rows: every placement picks the reference's most
+/// likely token or a near tie of it, at every row of a prompt of 160 and of 30 tokens written
+/// after it, past the indexer's dense limit of 131 cells (the rows from there on read the cells
+/// the indexer selects, a group of a prompt handed over in groups each with its own lists). The
+/// two cards exchange with peer access or through host memory, as the driver has it.
 #[test]
-fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers() {
-    use ares_cuda::{Device, Wait};
-    use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
-    use ares_model::qwen4exp::Architecture;
+fn the_dense_qwen4_picks_the_references_tokens_on_every_placement() {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
         eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
         return;
@@ -942,28 +941,69 @@ fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers
     let model = dense_at_kernel_sizes(11);
     let path = dir().join("q4d-dense-session.gguf");
     std::fs::write(&path, model.bytes()).unwrap();
-    let gguf = Gguf::open(&path).unwrap();
+    picks_on_every_placement("T1", &path, &model.shape.tokens(160, 13), 30, 16, 8);
+}
+
+/// T2 (`ARES_TEST_QWEN4_T2`, as above) through the executor on every placement, split by
+/// tensors over two devices among them (Q10): a prompt of 40 tokens in steps of 16 and 12
+/// written after it, every pick the reference's best or a near tie.
+#[test]
+fn t2_picks_the_references_tokens_on_every_placement() {
+    if std::env::var_os("ARES_TEST_CUDA").is_none() || ares_cuda::device_count().unwrap_or(0) < 2 {
+        eprintln!("skipped: set ARES_TEST_CUDA=1 and have two CUDA devices to run this test");
+        return;
+    }
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2").map(PathBuf::from) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_T2 to T2's file (q4synth OUT dense-35b q4_k)");
+        return;
+    };
+    // T2 has no MTP block: no draft windows. Steps of 16 rows, in two groups where cut.
+    picks_on_every_placement("T2", &path, &Shape::dense_35b().tokens(40, 7), 12, 16, 0);
+}
+
+/// Every placement of the model at `path` (one device; two by layers, whole and in groups;
+/// two by tensors, whole and in groups) picks the reference's best or a near tie at every row
+/// of `prompt` in steps of `step` rows and of `written` tokens written after it, with room for
+/// draft windows of `window_rows` rows.
+fn picks_on_every_placement(
+    label: &str,
+    path: &Path,
+    prompt: &[u32],
+    written: usize,
+    step: u32,
+    window_rows: u32,
+) {
+    use ares_cuda::{Device, Wait};
+    use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
+    use ares_model::qwen4exp::Architecture;
+    let gguf = Gguf::open(path).unwrap();
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let prompt = model.shape.tokens(160, 13);
     let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
     if ares_cuda::device_count().unwrap_or(0) >= 2 {
         placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
         placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+        placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 0));
+        placements.push(("by tensors in groups", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 8));
+        let route = ares_cuda::Route::between(&[
+            Device::open(0, Wait::Block).unwrap(),
+            Device::open(1, Wait::Block).unwrap(),
+        ]);
+        eprintln!("RES {label}: the two devices exchange by the route {route:?}");
     }
     for (name, spread, ordinals, pipeline_rows) in placements {
         let options = Options {
             max_rows: 16,
             logit_rows: 16,
-            window_rows: 8,
+            window_rows,
             pipeline_rows,
             ..Options::default()
         };
         let tokenizer = common::model::byte_tokenizer(None);
         let dense = Arc::new(
             Dense::<Architecture>::new(
-                Gguf::open(&path).unwrap(),
+                Gguf::open(path).unwrap(),
                 tokenizer,
                 "d",
                 &spread,
@@ -976,19 +1016,20 @@ fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers
             ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
         let mut session = Session::start(dense, devices, 1, 256, 256 << 20).unwrap();
         let mut picks = Vec::new();
-        for (i, chunk) in prompt.chunks(16).enumerate() {
+        let step = step as usize;
+        for (i, chunk) in prompt.chunks(step).enumerate() {
             let rows = Rows {
                 slot: 0,
-                position: (i * 16) as u32,
+                position: (i * step) as u32,
                 tokens: chunk,
                 direct: true,
                 wanted: Wanted::All,
             };
             picks.extend(session.step(&[rows]).unwrap().iter().map(|p| p.token));
         }
-        let mut text = prompt.clone();
+        let mut text = prompt.to_vec();
         text.push(*picks.last().unwrap());
-        while text.len() < prompt.len() + 30 {
+        while text.len() < prompt.len() + written {
             let rows = Rows {
                 slot: 0,
                 position: (text.len() - 1) as u32,
@@ -1004,13 +1045,16 @@ fn the_dense_qwen4_picks_the_references_tokens_on_one_device_and_split_by_layers
         let window =
             reference.window(&SequenceState::new(&config), &text[..text.len() - 1], LogitRows::All);
         let window = window.unwrap();
-        let worst = (0..picks.len())
+        let behinds: Vec<f64> = (0..picks.len())
             .map(|row| behind(window.logits_of(row).unwrap(), picks[row]))
-            .fold(0.0f64, f64::max);
+            .collect();
+        let worst = behinds.iter().copied().fold(0.0f64, f64::max);
+        let first = behinds.iter().position(|b| *b >= 0.13);
         eprintln!(
-            "RES dense Qwen4 {name}: {} picks, the furthest {worst:.3} of the RMS behind",
+            "RES dense Qwen4 {label} {name}: {} picks, the furthest {worst:.3} of the RMS behind \
+             (the first past 0.13 at row {first:?})",
             picks.len()
         );
-        assert!(worst < 0.13, "{name}: a pick {worst:.3} of the RMS behind the reference's best");
+        assert!(worst < 0.13, "{label} {name}: a pick {worst:.3} of the RMS behind the best");
     }
 }

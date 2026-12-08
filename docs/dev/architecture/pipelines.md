@@ -478,8 +478,8 @@ parentheses where an agent runs now):
   of several streams (`LayerTensors::streams`, `Tensors::head_mixer`) and of the indexer
   (`AttentionTensors::indexer`); a layer with experts or the n-gram block is refused by name):
   the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
-  as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
-  through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
+  as the dense pipeline's `DenseArchitecture` (one card, the layer split and since Q10 the
+  tensor split; `ple.*` refused by name), and the MTP adapter for the
   shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
   replays, checkpoints, the layer split); MTP drafts change no token.
 - **Q8** (`ares-server`; *the self-check's roles: done*, a dense `qwen4exp` file is no mixture's
@@ -492,10 +492,10 @@ parentheses where an agent runs now):
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
   its indexer in the log (its whole context since chunk C, Q7); `ares setup`'s rule
   plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
-  no single device holds a model whose architecture does not run under a tensor split
-  (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
-  outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
-  by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
+  no single device holds a model whose architecture does not take a tensor split by default
+  (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`, false for a dense Qwen4 since Q10), the load
+  and the outlook split it by layers; `--split tensor` puts it under a tensor split (Q10). K and
+  V stay in VRAM until Q9. Tests: the dispatch,
   the whole context, the split by layers and the refusals on the host; T1 served
   by the `ares` binary on CUDA, a prompt past the dense limit too
   (`server/tests/real_qwen4_dense.rs`).
@@ -504,9 +504,26 @@ parentheses where an agent runs now):
   prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense
   pipeline's input; the context from RAM. Test: far pages forced give the bits of all near;
   the measurements of a 27B-shaped file at 1 k, 32 k and 128 k on the three links.
-- **Q10** (later): the tensor split for Qwen4 dense (the mixers whole or cut by rank, the
-  indexer on both cards or once), chosen by measurement; the n-gram block in the dense pipeline
-  only when a dense file has one.
+- **Q10** (*the first choice done*): the tensor split for Qwen4 dense. Built: **the mixers
+  whole and the indexer on both cards**. A merge of the split sums the devices' partial results
+  of a half alone (into `merged`, from zero), every device writes the sum into its streams in
+  place with the inject of that half's read (`Part::streams_from_merged`), and the next half
+  reads its input from them through its stream mixer, which every device holds whole; a device
+  that holds none of a half's heads or units still reads it, for the inject (`no_share`), so
+  the streams of every device take the same writes. Every device that holds heads of an
+  attention layer holds its whole indexer and selects the same cells for its heads. The head of
+  a KV group's output columns must be whole blocks of 256 (`per_kv * head_dim`, was
+  `head_dim`). VRAM of each choice, per device, on the 35B's shape (T2): the mixers whole 0.67
+  GiB on every device (cut by rank: about half of it each, and an exchange of the partial
+  low-rank sums in every read), the indexer on both 7 MiB of weights and its pooled keys (16
+  KiB a page and attention layer) on every device (once: none of it on the other, and an
+  exchange of the selected lists in every attention layer). Not built: the mixers cut by rank
+  and the indexer once, and the measurement that chooses among the four; and the measurement
+  of the tensor split against the split by layers, so a load takes the tensor split only when
+  asked (`TENSOR_SPLIT_BY_DEFAULT = false`; testing-owed). Tests: T1 at kernel sizes (past the
+  dense limit, whole and in groups) and T2 through `dense::Session` on every placement against
+  the reference on the two local cards, with and without peer access. The n-gram block in the
+  dense pipeline only when a dense file has one.
 
 The shortest path to a 27B that answers on CUDA (one card or the layer split, its whole
 context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `memplan` and `mtpmix`.

@@ -91,6 +91,9 @@ pub(crate) struct Scratch {
     pub(super) inj_a: u64,
     pub(super) inj_f: u64,
     pub(super) zeros: u64,
+    /// For a residual of several streams under a tensor split: the sum of the devices' partial
+    /// results of a half, which is written into the streams (`d` values a row, all rows).
+    pub(super) merged: u64,
     /// The indexer's queries (normed in place) and raw keys of the step's rows, the scores of
     /// the rows it scores at a time, and the counts of their lists.
     pub(crate) iq: u64,
@@ -331,6 +334,7 @@ impl Scratch {
             s.inj_a = take(rows * u64::from(hc) * 4);
             s.inj_f = take(rows * u64::from(hc) * 4);
             s.zeros = take(rows * u64::from(hc) * 4);
+            s.merged = take(rows * d * 4);
         }
         if let Some(ix) = &survey.indexer {
             let (heads, key) = (u64::from(ix.shape.n_head), u64::from(ix.shape.key_dim));

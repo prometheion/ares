@@ -43,10 +43,17 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// Whether a model of it may run under a tensor split. The merge in front of each half of
     /// a tensor split stands in for the default [`DenseArchitecture::read_half`] (it norms the
     /// summed residual with the half's weight for the half's readers) and for the default
-    /// [`DenseArchitecture::write_half`] (it sums the partial results into the residual). An
-    /// architecture that overrides either one sets this to false, and the pipeline refuses a
-    /// tensor split for it by name (`check_split`).
+    /// [`DenseArchitecture::write_half`] (it sums the partial results into the residual). A
+    /// residual of several streams is the pipeline's too: there the merge sums the partial
+    /// results alone, the sum is written into the streams, and the architecture's own read
+    /// (`Part::stream_read`) reads the next half's input from them on every device. An
+    /// architecture that reads or writes a half another way sets this to false, and the
+    /// pipeline refuses a tensor split for it by name (`check_split`).
     const TENSOR_SPLIT: bool = true;
+    /// Whether a load that has to split the model and is not told how takes a tensor split
+    /// (otherwise a split by layers): an architecture whose tensor split's speed against the
+    /// split by layers is not measured yet keeps it off the default.
+    const TENSOR_SPLIT_BY_DEFAULT: bool = Self::TENSOR_SPLIT;
     /// Its configuration as the file states it.
     type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
     /// Why a file is refused.
