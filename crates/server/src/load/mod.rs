@@ -9,7 +9,7 @@
 //! left open comes from numbers the devices and the model give (`plan`, and
 //! the model's own estimate in `ares-model`).
 //!
-//! - `qwen35.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
+//! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
 //!   file. Each is cut into its phases: what can be refused before a device
@@ -32,6 +32,7 @@
 //!   what the engine found when it started.
 
 mod acceptance;
+mod dense;
 mod devices;
 mod drafters;
 mod fetch;
@@ -39,7 +40,6 @@ pub(crate) mod files;
 mod host;
 mod placement;
 mod products;
-mod qwen35;
 mod qwen4exp;
 mod ram;
 mod start;
@@ -475,10 +475,10 @@ impl Loader for DeviceLoader {
 pub(crate) mod outlook {
     use ares_gguf::Gguf;
 
-    use super::{DeviceFacts, LoadError, LoadOptions, qwen4exp, qwen35};
+    use super::{DeviceFacts, LoadError, LoadOptions, dense, qwen4exp};
 
+    pub(crate) use super::dense::Outlook as Dense;
     pub(crate) use super::qwen4exp::Outlook as Experts;
-    pub(crate) use super::qwen35::Outlook as Dense;
 
     /// A dense model.
     pub(crate) fn dense(
@@ -486,7 +486,20 @@ pub(crate) mod outlook {
         options: &LoadOptions,
         devices: &[DeviceFacts],
     ) -> Result<Dense, LoadError> {
-        qwen35::outlook(gguf, options, devices)
+        match super::dense_qwen4(gguf)? {
+            true => dense::outlook::<ares_model::qwen4exp::Architecture>(
+                gguf,
+                options,
+                devices,
+                &dense::QWEN4_DENSE,
+            ),
+            false => dense::outlook::<ares_model::qwen35::Architecture>(
+                gguf,
+                options,
+                devices,
+                &dense::QWEN35,
+            ),
+        }
     }
 
     /// A mixture of experts.
@@ -514,7 +527,20 @@ pub(crate) mod outlook {
     ) -> Result<(), LoadError> {
         match gguf.architecture() {
             Some(ares_model::qwen35::config::ARCHITECTURE) => {
-                qwen35::check(gguf, options, promised)
+                dense::check::<ares_model::qwen35::Architecture>(
+                    gguf,
+                    options,
+                    promised,
+                    &dense::QWEN35,
+                )
+            }
+            Some(ares_model::qwen4exp::config::ARCHITECTURE) if super::dense_qwen4(gguf)? => {
+                dense::check::<ares_model::qwen4exp::Architecture>(
+                    gguf,
+                    options,
+                    promised,
+                    &dense::QWEN4_DENSE,
+                )
             }
             Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
                 qwen4exp::check(gguf, options, promised)
@@ -590,13 +616,41 @@ fn load_until(
     );
     let architecture = architecture.ok_or(LoadError::NoArchitecture)?;
     match architecture.as_str() {
-        ares_model::qwen35::config::ARCHITECTURE => qwen35::load(gguf, options, site, begun),
+        ares_model::qwen35::config::ARCHITECTURE => {
+            dense::load::<ares_model::qwen35::Architecture>(
+                gguf,
+                options,
+                site,
+                begun,
+                &dense::QWEN35,
+            )
+        }
+        // A file whose layers have no experts goes to the dense pipeline, by the file.
+        ares_model::qwen4exp::config::ARCHITECTURE if dense_qwen4(&gguf)? => {
+            tracing::info!("load: a qwen4exp file without experts, on the dense pipeline");
+            dense::load::<ares_model::qwen4exp::Architecture>(
+                gguf,
+                options,
+                site,
+                begun,
+                &dense::QWEN4_DENSE,
+            )
+        }
         ares_model::qwen4exp::config::ARCHITECTURE => {
             qwen4exp::load(gguf, options, site, stop, begun)
         }
         host::ARCHITECTURE => host::load(options, begun),
         _ => Err(LoadError::Architecture(architecture)),
     }
+}
+
+/// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
+/// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
+pub(crate) fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
+    if gguf.architecture() != Some(ares_model::qwen4exp::config::ARCHITECTURE) {
+        return Ok(false);
+    }
+    Ok(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?.is_dense())
 }
 
 /// Opens the model file of `options`; one that is not there may have been meant as a model by name.

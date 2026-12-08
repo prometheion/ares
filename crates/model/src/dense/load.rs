@@ -943,7 +943,10 @@ mod tests {
             hash.update(format!("\n{} {} {:?} ", item.at, item.source.len(), item.rearrange));
             hash_source(&mut hash, &item.source, base);
         }
-        hash.update(format!("{} {:?}", laid.len, laid.tables));
+        // The tables as they printed before an attention's weights named their indexer (step
+        // 10): the dense pipeline reads none yet.
+        let tables = format!("{:?}", laid.tables).replace(", indexer: None", "");
+        hash.update(format!("{} {tables}", laid.len));
         format!("{:x}", hash.finalize())
     }
 
