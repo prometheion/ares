@@ -21,16 +21,22 @@
 //!   [`FIRST_BATCH`] commands, and each batch after it after twice as many as
 //!   the one before, up to the stream's size, whether or not the device keeps
 //!   up. At the start of a step the device then waits for the host to record
-//!   16 commands, not 256 (#134), for at most four submissions more a step
-//!   (16, 32, 64 and 128 commands where one batch of 256 was);
+//!   16 commands, not 256 (#134), for four submissions more a step (16, 32, 64
+//!   and 128 commands where one batch of 256 was) on a device without timestamps, and
+//!   a few more where the clock below holds a run's first batches small;
 //! - sooner where the device is slow: each batch takes the device's time of its commands with
 //!   two timestamps (its start, once all earlier work has finished, and its end), and the next
 //!   batch holds no more commands than run in [`SUBMISSION_BUDGET`] at the cost per command
-//!   measured last (which rises at once and falls slowly). A driver ends a submission that runs
+//!   measured last (which rises at once and falls slowly), and while no batch of the run of
+//!   work under way has been measured (its cost may be anything: a prompt step after decode
+//!   steps), a batch holds at most [`FIRST_BATCH`] commands. A driver ends a submission that runs
 //!   too long and loses its work (i915 after 20 s, Windows' TDR after 2 s, amdgpu's job
 //!   timeout): on the Arrow Lake iGPU every prompt step of 16 rows or more of the 27B ran
 //!   past i915's 20 s in batches of 256 commands and gave garbage (#255). A fast device's
-//!   batches stay as above; a single command that alone outlasts the timeout is not split;
+//!   batches grow as above once the first of a run is measured; a single command that alone
+//!   outlasts the timeout is not split, and a run that never leaves the device idle and turns
+//!   heavy halfway is held to the new cost only from the batches opened after its first heavy
+//!   batch was measured;
 //! - when [`flush`](Stream::flush), [`synchronize`](Stream::synchronize),
 //!   [`is_idle`](Stream::is_idle), [`Event::record`] or
 //!   [`wait_event`](Stream::wait_event) is called, or the stream is dropped.
@@ -162,6 +168,43 @@ struct Clock {
     pending: VecDeque<(u64, vk::CommandBuffer, u32)>,
     /// Nanoseconds a command of the stream took, as measured last ([`next_cost`]).
     command_ns: f64,
+    /// The rule for the run of work under way ([`Run`]).
+    run: Run,
+}
+
+/// What a stream knows of the cost of the run of work under way. The cost per command it
+/// measured is that of earlier work, and the host records a run far ahead of the device, so
+/// every batch of a run would be sized before the first of them has been measured: a prompt
+/// step after a reply's light decode steps went out in batches of 256 at the decode's cost and
+/// ran past i915's timeout (review 1 of #255). So until a batch of the run has been measured,
+/// its batches hold at most [`FIRST_BATCH`] commands; then the measured cost holds them to the
+/// budget ([`time_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    /// The timeline value of the last batch before the run: a batch after it is of the run.
+    after: u64,
+    /// Whether a batch of the run has been measured.
+    measured: bool,
+}
+
+impl Run {
+    /// A run that starts after the batch of timeline value `after`: nothing of it measured.
+    fn after(after: u64) -> Self {
+        Self { after, measured: false }
+    }
+
+    /// The batch of timeline value `value` has been measured.
+    fn measured(&mut self, value: u64) {
+        self.measured |= value > self.after;
+    }
+
+    /// The most commands of the next batch, whose limit by its growth is `limit`, at the cost
+    /// per command `command_ns`: at most [`FIRST_BATCH`] while nothing of the run is measured,
+    /// and at most what runs within `budget_ns` ([`time_limit`]).
+    fn limit(self, limit: u32, command_ns: f64, budget_ns: u64, batch: u32) -> u32 {
+        let limit = if self.measured { limit } else { limit.min(FIRST_BATCH) };
+        limit.min(time_limit(command_ns, budget_ns, batch))
+    }
 }
 
 /// The levers of a step that [`turn_off_step_levers`] has turned off, for the streams made
@@ -171,7 +214,8 @@ static LEVERS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// Barriers whose source is the work since the last one; off: every barrier names every source.
 const NARROW_BARRIERS: u8 = 1;
 /// Batches of [`FIRST_BATCH`] and growing at the start of a run; off: every batch is the
-/// stream's size.
+/// stream's size, once the device's time of a batch of the run is measured ([`Run`], which
+/// holds either way).
 const GROWING_BATCHES: u8 = 2;
 /// [`Stream::next_independent`]; off: it does nothing.
 const INDEPENDENT: u8 = 4;
@@ -426,6 +470,7 @@ impl StreamInner {
                     pools: HashMap::new(),
                     pending: VecDeque::new(),
                     command_ns: 0.0,
+                    run: Run::after(0),
                 }),
                 since: Since::default(),
                 independent: false,
@@ -449,10 +494,16 @@ impl StreamInner {
         self.read_timestamps(state, done);
         self.read_clock(state, done);
         let growing = self.off & GROWING_BATCHES == 0;
-        state.limit =
-            next_limit(state.limit, self.batch, state.filled, done >= state.submitted, growing);
-        if let Some(clock) = &state.clock {
-            state.limit = state.limit.min(time_limit(clock.command_ns, self.budget_ns, self.batch));
+        let idle = done >= state.submitted;
+        state.limit = next_limit(state.limit, self.batch, state.filled, idle, growing);
+        if let Some(clock) = &mut state.clock {
+            // A run of work starts where a batch starts small ([`next_limit`]); its cost is
+            // not known until one of its batches has been measured ([`Run`]).
+            if !state.filled && idle {
+                clock.run = Run::after(state.submitted);
+            }
+            state.limit =
+                clock.run.limit(state.limit, clock.command_ns, self.budget_ns, self.batch);
         }
         while let Some((cb, value)) = state.in_flight.front().copied() {
             if value > done {
@@ -752,6 +803,7 @@ impl StreamInner {
                 let ns = (ticks[1].wrapping_sub(ticks[0]) & mask) as f64
                     * f64::from(physical.timestamp_period);
                 clock.command_ns = next_cost(clock.command_ns, ns / f64::from(commands));
+                clock.run.measured(value);
             }
         }
     }
@@ -1529,6 +1581,42 @@ mod tests {
         assert_eq!(next_cost(10.0, 100.0), 100.0);
         assert_eq!(next_cost(100.0, 20.0), 80.0);
         assert_eq!(next_cost(0.0, 5.0), 5.0);
+    }
+
+    /// Review 1 of #255: a reply's decode steps measured about 1 ms a command on the Arc
+    /// iGPU; the next prompt step costs about 78 ms a command. Its batches are recorded before
+    /// any of them has finished, so the decode's cost alone sized them at 256 commands (20 s
+    /// each, past i915's timeout). Until a batch of the new run is measured they hold 16
+    /// commands; after that, the budget's 6.
+    #[test]
+    fn a_run_of_work_keeps_its_batches_small_until_one_of_them_is_measured() {
+        let budget = SUBMISSION_BUDGET.as_nanos() as u64;
+        let decode = 1e6;
+        let prompt = 78e6;
+        // The decode's batches, measured: the budget allows the stream's size.
+        let mut run = Run::after(0);
+        run.measured(3);
+        assert_eq!(run.limit(DEFAULT_BATCH, decode, budget, DEFAULT_BATCH), DEFAULT_BATCH);
+        // The prompt step starts on an idle device after batch 40: its batches grow 16, 32, 64,
+        // 128 and 256 by [`next_limit`], and none of them is measured yet.
+        let mut run = Run::after(40);
+        let mut command_ns = decode;
+        let limits: Vec<u32> = [16, 32, 64, 128, 256]
+            .into_iter()
+            .map(|grown| run.limit(grown, command_ns, budget, DEFAULT_BATCH))
+            .collect();
+        assert_eq!(limits, [FIRST_BATCH; 5]);
+        // A batch of before the run does not count as one of it.
+        run.measured(40);
+        assert_eq!(run.limit(256, command_ns, budget, DEFAULT_BATCH), FIRST_BATCH);
+        // Batch 41 is measured: the cost of the prompt holds the batches to the budget.
+        command_ns = next_cost(command_ns, prompt);
+        run.measured(41);
+        assert_eq!(run.limit(32, command_ns, budget, DEFAULT_BATCH), 6);
+        // A fast device's batches grow as before once one of the run is measured.
+        assert_eq!(run.limit(32, 10e3, budget, DEFAULT_BATCH), 32);
+        // A stream smaller than the first batch.
+        assert_eq!(Run::after(0).limit(7, 0.0, budget, 7), 7);
     }
 
     #[test]

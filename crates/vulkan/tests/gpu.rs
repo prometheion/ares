@@ -631,6 +631,56 @@ fn a_stream_holds_its_batches_to_a_budget_of_device_time() {
     }
 }
 
+/// Whether the device's queue writes timestamps (a stream's clock, #255).
+fn timestamps(device: &Device) -> bool {
+    let on = device.profile_streams(true).is_ok();
+    device.profile_streams(false).unwrap();
+    on
+}
+
+/// Review 1 of #255: a heavy run of work after light ones, with no warm-up of the heavy work,
+/// is held before its cost is measured. Light runs measure microseconds a command, so their
+/// cost alone would size the heavy run's batches 16, 32, 64 and 16 copies of 64 MiB (four
+/// batches, each but the first past a budget of 4 ms); the host records all 128 copies before
+/// the first batch has finished, so the batches hold 16 copies at most until one is measured
+/// and fewer after: at least eight batches.
+#[test]
+fn a_heavy_run_after_light_ones_is_held_before_its_cost_is_measured() {
+    if gpus().is_none() {
+        return;
+    }
+    for Gpu { device, .. } in &isolated() {
+        if !timestamps(device) {
+            eprintln!("{}: no timestamps, skipped", device.info().name);
+            continue;
+        }
+        let stream =
+            Stream::with_batch_and_budget(device, DEFAULT_BATCH, Duration::from_millis(4)).unwrap();
+        let len = 64usize << 20;
+        let a = DeviceBuffer::new(device, len as u64).unwrap();
+        let b = DeviceBuffer::new(device, len as u64).unwrap();
+        // Light runs: fills of 4 KiB.
+        for _ in 0..3 {
+            for _ in 0..512 {
+                // SAFETY: 4 KiB of a buffer of `len` bytes, alive until the synchronisation.
+                unsafe { stream.fill(a.ptr(), 1, 4096).unwrap() };
+            }
+            stream.synchronize().unwrap();
+        }
+        let light = stream.submissions();
+        let heavy = 128u32;
+        for _ in 0..heavy {
+            // SAFETY: two whole buffers of `len` bytes, alive until the synchronisation.
+            unsafe { stream.copy(b.ptr(), a.ptr(), len).unwrap() };
+        }
+        stream.synchronize().unwrap();
+        let submits = stream.submissions() - light;
+        let name = &device.info().name;
+        eprintln!("{name}: 3 x 512 fills in {light} batches, {heavy} copies in {submits}");
+        assert!(submits >= u64::from(heavy / FIRST_BATCH), "{name}: {submits} batches");
+    }
+}
+
 /// Work behind a [`HostGate`] waits in the queue until the host opens the gate (#214): the
 /// work before the gate has run, the work after it has not, and opening the gate lets it run.
 /// A gate dropped while work waits for it opens first, so nothing waits for good.
@@ -1226,14 +1276,22 @@ fn thousands_of_launches_in_a_row_batch_and_reuse_their_resources() {
             );
             // A new stream's batches are `FIRST_BATCH` commands, then twice as many each, up
             // to `batch`, however fast the device keeps up; one more on `synchronize` for the
-            // remainder.
+            // remainder. Where the queue writes timestamps, the batches stay at `FIRST_BATCH`
+            // until the device has finished one of them (#255), which the host may outrun by
+            // any number of batches.
             let (mut expected, mut limit, mut left) = (0u64, FIRST_BATCH.min(batch), LAUNCHES);
             while left > 0 {
                 left -= limit.min(left);
                 expected += 1;
                 limit = limit.saturating_mul(2).min(batch);
             }
-            assert_eq!(stream.submissions(), expected, "batch {batch}");
+            let submissions = stream.submissions();
+            if !timestamps(device) {
+                assert_eq!(submissions, expected, "batch {batch}");
+            } else {
+                let most = u64::from(LAUNCHES.div_ceil(FIRST_BATCH.min(batch)));
+                assert!((expected..=most).contains(&submissions), "batch {batch}: {submissions}");
+            }
             // After the host waited, the device is idle: the next batch is `FIRST_BATCH`
             // commands again and goes out without a flush.
             let before = stream.submissions();

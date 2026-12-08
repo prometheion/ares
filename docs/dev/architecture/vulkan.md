@@ -27,7 +27,14 @@ GPU that CUDA 13 does not run on.
   the cost per command measured last, which rises at once and falls a quarter of the way per
   batch. A driver ends a submission that runs too long and loses its work: on the Arrow Lake
   iGPU (i915, 20 s) every prompt step of 16 rows or more of the 27B ran past it in batches of
-  256 commands and answered garbage. A fast device's batches keep their sizes (`tests/gpu.rs`:
+  256 commands and answered garbage. The cost measured last is that of earlier work, and the
+  host records a run of work far ahead of the device, so until a batch of the run under way
+  (from the batch that starts small) has been measured, its batches hold at most 16 commands:
+  a prompt step after light decode steps would otherwise go out in batches of 256 at the
+  decode's cost (review 1 of #255; `tests/gpu.rs`, 128 copies of 64 MiB after light fills: 8
+  batches on the RTX 4070 and 3060, 4 without the rule). That costs a few submissions a run
+  (2000 small launches: 13 and 16 batches where the growth alone gives 11). A fast device's
+  batches keep their sizes otherwise (`tests/gpu.rs`:
   48 copies of 256 MiB in 2 batches as usual, one a batch under a budget of 1 ms, on the RTX
   4070, the RTX 3060 and the Arrow Lake iGPU). What this cannot split is one command that alone
   outlasts the timeout; the rows of a prompt step bounded by the measured price of a step, and
