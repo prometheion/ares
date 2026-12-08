@@ -535,4 +535,11 @@ context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `mempl
 - Where `Shape` and the tensors by role live once they are one table for both pipelines
   ("Qwen4 dense": yes, with the feed-forward dense or experts): they stay in `dense/` until the
   mixture's step 10 moves them to `pipeline/`.
-- How the tensor split cuts Qwen4's stream mixers and its indexer (Q10 measures).
+- How the tensor split cuts Qwen4's stream mixers and its indexer: Q10 built the mixers whole
+  and the indexer on every device; cut by rank and once are not built, and nothing measured
+  chooses among them yet.
+- How the mixture's tensor split takes N devices (the owner, 2026-12-08: every split on as many
+  cards as a machine has). Today it is one mixer and one worker; the plan (roles of one mixer and
+  N-1 workers, the exchange's kernels over arrays of arrivals and departures, a route per pair)
+  is in chunk D's hand-back. The dense pipeline's splits and the mixture's split by layers take
+  N devices already.
