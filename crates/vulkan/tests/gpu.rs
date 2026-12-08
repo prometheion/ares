@@ -529,7 +529,14 @@ fn page_locked_host_memory_is_copied_on_every_device() {
 #[test]
 fn an_allocation_that_cannot_fit_is_reported_as_out_of_memory() {
     let Some(gpus) = gpus() else { return };
-    let error = DeviceBuffer::new(&gpus[0].device, 1 << 40).unwrap_err();
+    let device = &gpus[0].device;
+    // A device whose largest buffer is below the request refuses it by that name first (#257:
+    // Mesa's ANV, 4 GiB); the request must be one the driver could make.
+    if device.max_buffer_size() < 1 << 40 {
+        eprintln!("{}: largest buffer below 1 TiB, skipped", device.info().name);
+        return;
+    }
+    let error = DeviceBuffer::new(device, 1 << 40).unwrap_err();
     assert!(error.is_out_of_memory(), "{error}");
 }
 
