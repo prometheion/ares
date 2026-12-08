@@ -130,7 +130,11 @@ usage profile (#70): its warm-up runs only the first steps
 (`RuntimeConfig::warm_up_prices`), and `Runtime::measure_prices` runs the
 measurement once the fill is done, on pages of the pool that nobody holds
 (`the_steps_that_measure_the_prices_leave_what_the_cache_holds`), while the heat
-of the experts learns nothing from its steps (`Model::measuring`). Measured
+of the experts learns nothing from its steps (`Model::measuring`). The fill is a
+request, and one whose last step verified drafts leaves its windows for the next
+record to commit: the first step of the measurement commits them (#231; without
+that, every device refused it with "no outcome for the window of slot 0", and the
+load failed whenever the fill's last step drafted). Measured
 before the fill, every step of a few rows waited for the drive: one row 22.9 ms,
 two rows 118.7, three 166.4 and eight 80.9 on the two local cards (2026-11-25),
 which priced every window out; the server then made every price old after the
