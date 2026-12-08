@@ -594,8 +594,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         // The probes of every group, on weights as large as the device's.
         let free = self.device.room()?;
         let l2 = u64::from(self.device.l2_cache_bytes());
-        let least = PROBE_WEIGHT_BYTES.max(2 * l2);
-        let room = weight_bytes.min(free.saturating_sub(PROBE_HEADROOM_BYTES)).max(least);
+        let room = probe_room(weight_bytes, free, l2, self.device.max_buffer_bytes());
         let groups = self.groups.clone();
         let mut costed = Vec::with_capacity(groups.len());
         let mut outcome = Ok(());
@@ -1219,9 +1218,32 @@ fn relative_cost(ms: [f64; 2], reference: [f64; 2], prompt_slack: f64, prompt_we
     fraction(0, 0.0) + prompt_weight * fraction(1, prompt_slack)
 }
 
+/// The bytes of weights the probes cycle through: the device's weights, within its free memory
+/// less [`PROBE_HEADROOM_BYTES`] and within its largest buffer (#257: the probe's weights are one
+/// buffer, and the 27B's 6.4 GiB passed the 4 GiB of Mesa's ANV), and at least
+/// [`PROBE_WEIGHT_BYTES`] and twice the L2 cache, so a product finds its weights in no cache.
+fn probe_room(weight_bytes: u64, free: u64, l2: u64, largest_buffer: u64) -> u64 {
+    let least = PROBE_WEIGHT_BYTES.max(2 * l2);
+    weight_bytes.min(free.saturating_sub(PROBE_HEADROOM_BYTES)).min(largest_buffer).max(least)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probes_weights_stay_within_the_devices_largest_buffer() {
+        const GIB: u64 = 1 << 30;
+        // The 27B's 6.4 GiB on the Arc iGPU: 46 GiB free, buffers of at most 4 GiB.
+        let weights = 6867265536;
+        assert_eq!(probe_room(weights, 46 * GIB, 0, 4 * GIB), 4 * GIB);
+        // On CUDA (no limit below the memory) the weights, or the free memory less the headroom.
+        assert_eq!(probe_room(weights, 46 * GIB, 0, u64::MAX), weights);
+        assert_eq!(probe_room(weights, 4 * GIB, 0, u64::MAX), 4 * GIB - PROBE_HEADROOM_BYTES);
+        // Never below twice the L2 cache nor the least the probes take.
+        assert_eq!(probe_room(1 << 20, 46 * GIB, 0, 4 * GIB), PROBE_WEIGHT_BYTES);
+        assert_eq!(probe_room(1 << 20, 46 * GIB, 48 << 20, 4 * GIB), 96 << 20);
+    }
 
     #[test]
     fn prompts_count_as_far_as_they_wait_for_the_device() {
