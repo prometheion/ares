@@ -84,6 +84,21 @@ routes:
   development machine has: NVLink and unpatched peer-to-peer are untested.
 - **Host**: through a page-locked buffer.
 
+The route is one rule for every exchange between devices (`ares_cuda::Route::between`): the
+peer route when every pair has peer access both ways, else the host route. The mixture's
+exchange of two devices on every layer follows it too. Its kernels write straight into the
+other device's memory and set flags there (the mixer's fused read pushes the mixed input,
+`swap` sends a worker's partial output, `route_split` a route record), and the other
+device's kernels wait for the flags. Without peer access each part that receives has a
+*mailbox* (`mixture/part/mailbox.rs`): page-locked host memory mapped for both devices, laid
+out like the part's ports. The sending kernels write there, unchanged but for the address,
+and the receiving part enqueues a relay (`Q4Kernels::relay`) right in front of every kernel
+that waits: it waits for the mailbox's flags, copies the data to the port and sets the port's
+flags as it found them. The same values cross, so the bits are the peer route's; a host
+that lets go of waiting kernels (`Flow`'s exit) writes the mailbox's flags too. A worker
+sends before its relay waits, since the mixer needs what it sent before it sends what the
+worker waits for.
+
 Peer transfers are not a CUDA matter alone. The Vulkan backend, which is
 what AMD and Intel cards run on, has no mesh yet; it gets the same two
 things with the routes Vulkan offers (memory of one device imported by

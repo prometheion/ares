@@ -68,7 +68,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | Parts that open together and wait for each other | `choose.rs` (`Balance`) | `runtime.rs`, `runtime/parts.rs` (`Meeting<T>`) | One since step 9: `pipeline/meeting.rs` (`Meeting<T>`, and `Tally<T>` on it, which `Balance` is) |
 | The part: scratch, step loop, head | `part.rs` (2 744 lines) | `part.rs` (3 080 lines), `part/frame.rs` | Pipeline in a model, with the layer graph inside |
 | The layer graph | `qwen35/arch.rs` (`qwen35::Architecture`: `recurrent`, `attend`, `ffn`) over `dense/arch.rs` (`DenseArchitecture`) and `dense/part/ops.rs`; the halves, `readers` and `enqueue_block` in `part/graph.rs` | `part.rs`: `enqueue_layer`, `recurrent`, `attend_rows`, `moe`, `ngram`; the stream mixer | Architecture |
-| Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline |
+| Splits across devices | `part/tensor.rs` (merges, wire, push or post), the layer split's groups and hand-overs in `part.rs` | the exchange of partials over `Ports` in `part.rs`, `roles.rs` (who computes what), `runtime/parts.rs` | Pipeline in a model, different per pipeline. One route rule since step 9 (`ares_cuda::Route::between`): peer writes with peer access, page-locked host memory without, in both (the mixture's mailbox and relay, `mixture/part/mailbox.rs`) |
 | Profile of a step's kernels | `part/profile.rs` (6 phases) | `part.rs` (8 phases) | One since step 9: `pipeline/profile.rs` (`Profile<N>`, `Marks<B, N>`); the phases are each pipeline's table |
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
@@ -300,7 +300,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `DeviceModel` halves enqueue the commits, the MTP block's following, the tables and the
    copies in another order in each pipeline, so they wait for step 10, where the mixture's
    order can be the dense one's without moving launches between two moves); DFlash's hooks
-   (with step 11: the mixture's `Part` is CUDA's until then). Each its own pull request
+   (with step 11: the mixture's `Part` is CUDA's until then); one exchange between devices
+   (done: one route rule, `ares_cuda::Route::between`, for the dense mesh and the mixture's
+   exchange of two devices on every layer; without peer access the mixture's kernels write
+   into a mailbox in page-locked host memory and the receiving part relays it in front of the
+   kernel that waits, so `--split tensor` runs without peer access, same bits as with it; the
+   default without peer access stays the split by layers). Each its own pull request
    (#50).
 10. **The mixture pipeline's module** (`mixture/`, done: `qwen4exp/device` moved there whole,
    with `qwen4exp::device` re-exporting it, nothing changed but paths), as steps 2 and 3 did for

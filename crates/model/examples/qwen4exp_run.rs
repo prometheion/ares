@@ -728,6 +728,7 @@ fn run() -> Result<(), AnyError> {
                     core_share: core_share.unwrap_or(0.5),
                     shared_on_mixer: shared_on_mixer.unwrap_or(false),
                 },
+                ares_cuda::Route::between(&devices)?,
             )?,
             (_, Some(bounds)) => Placement::at(&c, &w, &opts.model.part, &memory, bounds)?,
             _ => Placement::plan(&c, &w, &opts.model.part, &memory)?,

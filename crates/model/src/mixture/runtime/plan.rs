@@ -352,22 +352,23 @@ pub fn page_parts_for(
 }
 
 /// Where the model of `gguf` would go on devices that are not open, by what
-/// is known of them: their `memory`, whether each of two can write the
-/// other's (`peers`), and which is the faster. A plan by numbers: two devices
-/// that share every layer are given a nominal choice, the faster one the
+/// is known of them: their `memory`, whether two of them share every layer and
+/// how they reach each other (`shared`: the load's choice, by default where each
+/// can write the other's memory), and which is the faster. A plan by numbers: two
+/// devices that share every layer are given a nominal choice, the faster one the
 /// mixer with half the recurrent heads, where a load measures it.
 pub fn place_for(
     gguf: &Gguf,
     config: &Config,
     opts: &Options,
     memory: &[DeviceMemory],
-    peers: bool,
+    shared: Option<ares_cuda::Route>,
     faster: usize,
 ) -> Result<Placement, OpenError> {
     let weights = Weights::load(gguf, config)?;
-    Ok(if memory.len() == 2 && peers && reads_fused(config, &weights) {
+    Ok(if let Some(route) = shared.filter(|_| memory.len() == 2 && reads_fused(config, &weights)) {
         let choice = TensorChoice { mixer: faster.min(1), core_share: 0.5, shared_on_mixer: false };
-        Placement::tensor(config, &weights, opts, memory, &choice)?
+        Placement::tensor(config, &weights, opts, memory, &choice, route)?
     } else {
         Placement::plan(config, &weights, opts, memory)?
     })

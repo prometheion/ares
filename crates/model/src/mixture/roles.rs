@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, MAX_BATCH, Segment, StepRecord, Stream};
+use ares_cuda::{Device, DeviceBuffer, MAX_BATCH, Route, Segment, StepRecord, Stream};
 use ares_gguf::Gguf;
 
 use super::Error;
@@ -141,7 +141,7 @@ pub(super) fn remembered_or_trial(
     let Some(dir) = dir else { return trial(gguf, c, w, devices, part, memory, choices) };
     let path = dir.join(memory_name(gguf, devices, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
-        && Placement::tensor(c, w, part, memory, &kept.kept).is_ok()
+        && Placement::tensor(c, w, part, memory, &kept.kept, Route::between(devices)?).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
         return Ok(kept);
@@ -316,6 +316,7 @@ pub(super) fn trial(
         prune: None,
         ..part.clone()
     };
+    let route = Route::between(devices)?;
     let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::Invalid(e.to_string()))?;
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
@@ -323,7 +324,7 @@ pub(super) fn trial(
     for choice in choices {
         // The placement as the load will make it, with the model's options:
         // a choice that does not fit is no choice.
-        let placement = match Placement::tensor(c, w, part, memory, choice) {
+        let placement = match Placement::tensor(c, w, part, memory, choice, route) {
             Ok(placement) => placement,
             Err(e) => {
                 refused.push((*choice, e.to_string()));

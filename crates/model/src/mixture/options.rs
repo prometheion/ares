@@ -12,7 +12,8 @@ use super::part::Options;
 pub enum Spread {
     /// Both devices on every layer when they can (two devices, each able to
     /// write the other's memory, mixers the fused read takes) and no layer
-    /// bounds are given; otherwise by layers.
+    /// bounds are given; otherwise by layers. ([`Spread::Tensor`] puts two
+    /// devices without peer access on every layer too, through host memory.)
     Auto,
     /// A range of layers per device: one sequence uses one device at a time.
     Layers,
