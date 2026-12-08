@@ -142,10 +142,11 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    /// What `part` tells its peer, before any loan.
+    /// What `part` tells its peer, before any loan: where the peer writes to it on the route
+    /// the part took ([`Part::take_route`]).
     pub(super) fn of(part: &Part) -> Self {
         Self {
-            ports: part.ports(),
+            ports: part.inbound(),
             cores: (0..part.n_layers()).map(|i| part.has_core(i)).collect(),
             lent: None,
         }
@@ -177,8 +178,9 @@ pub(super) fn connect_all(
     placement: &Placement,
     c: &Config,
 ) -> Result<(), ModelError> {
-    if placement.tensor.is_none() {
-        return Ok(());
+    let Some(tensor) = &placement.tensor else { return Ok(()) };
+    for part in parts.iter_mut() {
+        part.take_route(tensor.route)?;
     }
     let peers: Vec<Peer> = parts.iter().map(Peer::of).collect();
     for (index, part) in parts.iter_mut().enumerate() {

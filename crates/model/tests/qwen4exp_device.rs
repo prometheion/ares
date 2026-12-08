@@ -25,7 +25,7 @@ use std::sync::Arc;
 use ares_core::GgmlType;
 use ares_cuda::{
     CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, Precision, Prune, PruneRule,
-    PruneWeights, peer_access,
+    PruneWeights, Route,
 };
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::device::{
@@ -353,6 +353,11 @@ fn every_layer_matches_the_reference() {
     // lists of the rows past the dense limit.
     for kv in [CacheFormat::F16, CacheFormat::Q8, CacheFormat::Q5, CacheFormat::Q4] {
         let mut session = session(&gguf, &c, &w, devices.clone(), kv);
+        if let Some(tensor) = &session.placement().tensor {
+            // Into each other's memory with peer access, through host memory without.
+            assert_eq!(tensor.route, Route::between(&devices).unwrap());
+            eprintln!("  both devices on every layer, by the route {:?}", tensor.route);
+        }
         let mut state = SequenceState::new(&c);
         let mut worst = [[0.0f64; 3]; 2];
         let (mut rows, mut same_picks, mut attention_rows, mut flipped) = (0, 0, 0, 0);
@@ -557,13 +562,13 @@ fn the_forward_pass_and_greedy_tokens_match_the_reference() {
 #[test]
 fn the_second_devices_role_is_timed_at_load() {
     let Some(devices) = devices() else { return };
-    let peers = devices.len() == 2
-        && peer_access(devices[0].ordinal(), devices[1].ordinal()).unwrap().0
-        && peer_access(devices[1].ordinal(), devices[0].ordinal()).unwrap().0;
-    if !peers {
-        eprintln!("skipped: two devices that can write each other's memory");
+    if devices.len() != 2 {
+        eprintln!("skipped: two devices");
         return;
     }
+    // With peer access or without: then through page-locked host memory.
+    let route = Route::between(&devices).unwrap();
+    eprintln!("  the devices exchange by the route {route:?}");
     let synthetic = model(5);
     let gguf = open("roles", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
@@ -575,6 +580,7 @@ fn the_second_devices_role_is_timed_at_load() {
     opts.model.part.max_rows = 64;
     let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the model opens");
     let tensor = session.placement().tensor.clone().expect("both devices on every layer");
+    assert_eq!(tensor.route, route);
     let trial = tensor.trial.clone().expect("the roles were timed");
     for time in &trial.times {
         eprintln!(
@@ -628,13 +634,13 @@ fn the_second_devices_role_is_timed_at_load() {
 #[test]
 fn the_second_devices_role_is_remembered_between_loads() {
     let Some(devices) = devices() else { return };
-    let peers = devices.len() == 2
-        && peer_access(devices[0].ordinal(), devices[1].ordinal()).unwrap().0
-        && peer_access(devices[1].ordinal(), devices[0].ordinal()).unwrap().0;
-    if !peers {
-        eprintln!("skipped: two devices that can write each other's memory");
+    if devices.len() != 2 {
+        eprintln!("skipped: two devices");
         return;
     }
+    // With peer access or without: then through page-locked host memory.
+    let route = Route::between(&devices).unwrap();
+    eprintln!("  the devices exchange by the route {route:?}");
     let synthetic = model(5);
     let gguf = open("roles-kept", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();

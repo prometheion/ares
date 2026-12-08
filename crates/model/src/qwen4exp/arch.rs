@@ -67,8 +67,10 @@ pub struct Architecture;
 impl DenseArchitecture for Architecture {
     const NAME: &'static str = "qwen4exp";
     const MTP_LABEL: &'static str = "qwen4exp MTP block";
-    // The halves read and write the streams their own way.
-    const TENSOR_SPLIT: bool = false;
+    // A tensor split reads the streams on every device, each with every stream mixer whole and
+    // the indexer of every attention layer (`dense/part/tensor.rs`); its speed against the split
+    // by layers is not measured yet, so a load takes it only when asked.
+    const TENSOR_SPLIT_BY_DEFAULT: bool = false;
     type Config = Config;
     type Error = Error;
 

@@ -1149,8 +1149,15 @@ pub(super) fn outlook(
     };
     let base = Options { max_rows: rows, own_rows: rows, ..base };
     let place = |opts: &Options| {
-        let peers = peers && options.split != Some(SplitKind::Layer);
-        place_for(gguf, &config, opts, &memory, peers, faster).map_err(failed)
+        // Two devices share every layer by default where they reach each other's memory, and
+        // through host memory where `--split tensor` asks for it.
+        let route = if peers { ares_cuda::Route::Peer } else { ares_cuda::Route::Host };
+        let shared = match options.split {
+            Some(SplitKind::Layer) => None,
+            Some(SplitKind::Tensor) => Some(route),
+            _ => peers.then_some(route),
+        };
+        place_for(gguf, &config, opts, &memory, shared, faster).map_err(failed)
     };
 
     let trial_tokens = TRIAL_CONTEXT.min(model_context);

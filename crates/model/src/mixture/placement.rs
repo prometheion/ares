@@ -34,7 +34,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
-use ares_cuda::{Device, DeviceBuffer, Kernels, MixerMatrix, Q4Kernels, Stream, peer_access};
+use ares_cuda::{Device, DeviceBuffer, Kernels, MixerMatrix, Q4Kernels, Route, Stream};
 use ares_gguf::Gguf;
 use ares_runtime::ModelError;
 
@@ -114,6 +114,9 @@ pub struct TensorPlan {
     /// What the trial at load measured of the worker's role, when it chose
     /// `choice` (`roles.rs`); `None` when the choice was given.
     pub trial: Option<RoleTrial>,
+    /// How the two devices exchange on every layer: into each other's memory with peer
+    /// access, otherwise through page-locked host memory ([`Route::between`]).
+    pub route: Route,
 }
 
 /// The choices of a placement in which two devices work on every layer.
@@ -304,6 +307,7 @@ impl Placement {
         opts: &Options,
         devices: &[DeviceMemory],
         choice: &TensorChoice,
+        route: Route,
     ) -> Result<Self, ModelError> {
         if devices.len() != 2 || choice.mixer > 1 || !(0.0..=1.0).contains(&choice.core_share) {
             return Err(invalid(format!(
@@ -402,6 +406,7 @@ impl Placement {
                 owners: None,
                 choice: *choice,
                 trial: None,
+                route,
             }),
         })
     }
@@ -683,22 +688,21 @@ pub(super) fn choose(
             multiprocessors: device.info().multiprocessors,
         });
     }
-    // Both devices on every layer when each can write the other's memory
-    // and the mixers run as fused reads.
-    let peers = devices.len() == 2
-        && peer_access(devices[0].ordinal(), devices[1].ordinal())?.0
-        && peer_access(devices[1].ordinal(), devices[0].ordinal())?.0;
+    // Both devices on every layer by default when each can write the other's memory and the
+    // mixers run as fused reads; asked for, also through page-locked host memory, which is
+    // slower (docs/dev/experiments/pipelines.md).
+    let route = Route::between(devices)?;
     let fused = reads_fused(c, w);
     let shared = match opts.spread {
         Spread::Layers => None,
-        Spread::Auto if bounds.is_some() || !peers || !fused => None,
+        Spread::Auto if bounds.is_some() || route != Route::Peer || !fused => None,
         Spread::Auto => Some((None, None, None)),
-        Spread::Tensor { .. } if !peers => {
-            return Err(Error::Invalid(
-                "two devices share every layer only when each can write the other's memory \
-                 (peer access between exactly two devices)"
-                    .into(),
-            ));
+        Spread::Tensor { .. } if devices.len() != 2 => {
+            return Err(Error::Invalid(format!(
+                "two devices share every layer, not {} (with more, the layers are split \
+                 between them)",
+                devices.len()
+            )));
         }
         Spread::Tensor { mixer, core_share, shared_on_mixer } => {
             Some((mixer, core_share, shared_on_mixer))
@@ -709,8 +713,10 @@ pub(super) fn choose(
     let mut speeds: Option<([f64; 2], usize)> = None;
     let placement = match (shared, bounds) {
         (Some((mixer, core_share, shared_on_mixer)), _) => {
-            devices[0].enable_peer_access(&devices[1])?;
-            devices[1].enable_peer_access(&devices[0])?;
+            if route == Route::Peer {
+                devices[0].enable_peer_access(&devices[1])?;
+                devices[1].enable_peer_access(&devices[0])?;
+            }
             let times = [
                 read_time(&devices[0], c, w)?.as_secs_f64(),
                 read_time(&devices[1], c, w)?.as_secs_f64(),
@@ -740,7 +746,7 @@ pub(super) fn choose(
                 _ => None,
             };
             let choice = trial.as_ref().map_or(share, |t| t.kept);
-            let mut placement = Placement::tensor(c, w, part, &memory, &choice)?;
+            let mut placement = Placement::tensor(c, w, part, &memory, &choice, route)?;
             if let Some(tensor) = &mut placement.tensor {
                 tensor.trial = trial;
             }
@@ -784,7 +790,7 @@ mod tests {
         let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
         let place = |budgets: [u64; 2]| {
             let memory = budgets.map(|budget| DeviceMemory { budget, multiprocessors: 46 });
-            Placement::tensor(&c, &w, &opts, &memory, &choice).unwrap()
+            Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap()
         };
         let mib = 1u64 << 20;
         let a = place([11_000 * mib, 9_000 * mib]);

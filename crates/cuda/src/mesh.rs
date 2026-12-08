@@ -87,6 +87,24 @@ pub enum Route {
     Host,
 }
 
+impl Route {
+    /// The route of `devices`, the one rule of every exchange between devices (the mesh's sums,
+    /// the mixture's exchange of two devices on every layer): directly when every pair has peer
+    /// access both ways, otherwise through page-locked host memory. One device has no route to
+    /// take; it is given the host's.
+    pub fn between(devices: &[Device]) -> Result<Self> {
+        let mut all_peers = devices.len() > 1;
+        for a in devices {
+            for b in devices {
+                if a.ordinal() != b.ordinal() && !peer_access(a.ordinal(), b.ordinal())?.0 {
+                    all_peers = false;
+                }
+            }
+        }
+        Ok(if all_peers { Route::Peer } else { Route::Host })
+    }
+}
+
 /// A page-locked buffer that only the driver reads and writes.
 struct Staging {
     _buffer: PinnedBuffer,
@@ -190,15 +208,7 @@ impl Mesh {
     /// A mesh over `devices` for sums of up to `max_values` f32 values, on the
     /// fastest route all of them support.
     pub fn new(devices: &[Device], max_values: u32) -> Result<Self> {
-        let mut all_peers = devices.len() > 1;
-        for a in devices {
-            for b in devices {
-                if a.ordinal() != b.ordinal() && !peer_access(a.ordinal(), b.ordinal())?.0 {
-                    all_peers = false;
-                }
-            }
-        }
-        Self::with_route(devices, max_values, if all_peers { Route::Peer } else { Route::Host })
+        Self::with_route(devices, max_values, Route::between(devices)?)
     }
 
     /// A mesh on a given route. [`Route::Peer`] fails when a pair of devices

@@ -755,4 +755,15 @@ impl crate::ExchangeKernels<Vulkan> for ares_vulkan::Q4Kernels {
     ) -> Result<()> {
         Err(no_exchange(self))
     }
+
+    unsafe fn relay(
+        &self,
+        _stream: &Stream,
+        _from: Arrival,
+        _to: Departure,
+        _n_flags: u32,
+        _bytes: u64,
+    ) -> Result<()> {
+        Err(no_exchange(self))
+    }
 }

@@ -527,8 +527,8 @@ impl<A: DenseArchitecture> Planning<'_, A> {
 
     /// The split, as asked, or one device if one holds the model with a
     /// useful context, else a tensor split, or a split by layers for an
-    /// architecture that does not run under a tensor split
-    /// (`DenseArchitecture::TENSOR_SPLIT`); with why, for the log.
+    /// architecture that does not take a tensor split by default
+    /// (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); with why, for the log.
     fn split(
         &self,
         options: &LoadOptions,
@@ -557,7 +557,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                 for candidate in devices {
                     alone |= self.holds(std::slice::from_ref(candidate), &Spread::Single)?;
                 }
-                match (alone, A::TENSOR_SPLIT) {
+                match (alone, A::TENSOR_SPLIT_BY_DEFAULT) {
                     (true, _) => SplitKind::Single,
                     (false, true) => SplitKind::Tensor,
                     (false, false) => SplitKind::Layer,
@@ -1151,12 +1151,12 @@ mod tests {
         );
     }
 
-    /// Review B of the mixture pipeline's part 2, finding 1: a dense Qwen4 runs on one device or
-    /// split by layers (`DenseArchitecture::TENSOR_SPLIT` is false), so where no single device
-    /// holds it the load chooses a split by layers, and `--split tensor` or shares of the
-    /// attention heads are refused by its name before a device is touched.
+    /// Review B of the mixture pipeline's part 2, finding 1, and Q10: where no single device holds
+    /// a dense Qwen4 the load chooses a split by layers (its tensor split's speed is not measured
+    /// against it yet: `DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); `--split tensor` and shares
+    /// of the attention heads put it under a tensor split.
     #[test]
-    fn a_dense_qwen4_no_single_device_holds_is_split_by_layers() {
+    fn a_dense_qwen4_no_single_device_holds_is_split_by_layers_unless_asked() {
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(3) };
         let path = std::env::temp_dir().join("ares-server-dense-qwen4-split.gguf");
@@ -1182,15 +1182,10 @@ mod tests {
         assert!(found.context > 0, "no context split by layers: {found:?}");
 
         let tensor = LoadOptions { split: Some(SplitKind::Tensor), ..options.clone() };
-        let shares =
-            LoadOptions { attention: AttentionShares::Given(vec![0.5, 0.5]), ..options.clone() };
-        for (asked, says) in [(&tensor, "--split tensor: a qwen4exp model"), (&shares, "qwen4exp")]
-        {
-            let refused =
-                super::super::outlook::check(&gguf, asked, false).unwrap_err().to_string();
-            assert!(refused.contains(says) && refused.contains("tensor split"), "{refused}");
-            assert!(super::super::outlook::dense(&gguf, asked, &two).is_err());
-        }
+        // The split as asked; this small model's heads of 128 values are no whole blocks of its
+        // weights' 256, so no context is found for it (the GPU tests cut T1 and T2).
+        super::super::outlook::check(&gguf, &tensor, false).unwrap();
+        assert_eq!(outlook(&two, &tensor).split, SplitKind::Tensor);
     }
 
     /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused

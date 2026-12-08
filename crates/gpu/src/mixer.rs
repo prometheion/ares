@@ -161,4 +161,14 @@ pub trait ExchangeKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized
         slot_table: DevicePtr,
         cap: u32,
     ) -> Result<()>;
+    /// The host route of an exchange between devices without peer access: carries what the
+    /// peer wrote into page-locked host memory to where this device's kernels wait for it.
+    unsafe fn relay(
+        &self,
+        stream: &B::Stream,
+        from: Arrival,
+        to: Departure,
+        n_flags: u32,
+        bytes: u64,
+    ) -> Result<()>;
 }

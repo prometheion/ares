@@ -30,7 +30,7 @@ use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
 use super::options::WorkerLag;
-use super::part::{Part, PassSizes, Pieces, StepEnv};
+use super::part::{HostFlags, Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{PassKey, PassLoan};
 use super::yielding::Yielding;
@@ -199,6 +199,8 @@ pub(super) struct Flow {
 pub(super) struct Exit {
     escape: Escape,
     flags: DevicePtr,
+    /// On the host route, the flags of the part's mailbox, which its relays wait for.
+    mailbox: Option<HostFlags>,
     per_step: u32,
 }
 
@@ -214,16 +216,24 @@ impl Exit {
         device: &Device,
         flags: DevicePtr,
         n: u32,
+        mailbox: Option<HostFlags>,
         per_step: u32,
     ) -> Result<Self, ModelError> {
-        Ok(Self { escape: Escape::new(device, n as usize)?, flags, per_step })
+        Ok(Self { escape: Escape::new(device, n as usize)?, flags, mailbox, per_step })
     }
 
-    /// Writes the flags ahead of every exchange of step `step` and of any step near it.
+    /// Writes the flags ahead of every exchange of step `step` and of any step near it: the
+    /// mailbox's first, so a relay that goes on sets the part's flags as far ahead.
     fn release(&mut self, step: u64) -> Result<(), ModelError> {
         let ahead = (step as u32).wrapping_mul(self.per_step).wrapping_add(1 << 30);
-        // SAFETY: the flags are the escape's, and live as long as it (`Exit::new`).
-        unsafe { self.escape.write(self.flags, ahead)? };
+        // SAFETY: the flags are the escape's and the mailbox's, and live as long as the exit
+        // (`Exit::new`).
+        unsafe {
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.write(ahead);
+            }
+            self.escape.write(self.flags, ahead)?;
+        }
         Ok(())
     }
 }

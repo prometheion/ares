@@ -154,9 +154,10 @@ impl Qwen4ExpDevice {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &Device) -> Result<(), ModelError> {
-        if let Some((flags, n)) = self.part.exchange_flags() {
-            // SAFETY: the flags are the part's, which lives until `drop` has closed the exit.
-            let exit = unsafe { Exit::new(device, flags, n, self.per_step)? };
+        if let Some((flags, n, mailbox)) = self.part.exchange_flags()? {
+            // SAFETY: the flags (and the mailbox's) are the part's, which lives until `drop`
+            // has closed the exit.
+            let exit = unsafe { Exit::new(device, flags, n, mailbox, self.per_step)? };
             self.flow.open_exit(self.index, exit);
         }
         Ok(())

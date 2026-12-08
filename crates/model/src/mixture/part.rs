@@ -51,7 +51,8 @@ use ares_cuda::{
     Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event, ExpertChoice, ExpertKernels,
     ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels, KeyFormat, LayerKernels,
     ListHandOver, MAX_BATCH, MixerMatrix, PinnedBuffer, Plan, Planner, Precision, Q4Kernels,
-    ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord, Stream, WeightLayout,
+    ReadWrite, RopeParams, Route, Segment, SelectionRule, StateFormat, StepRecord, Stream,
+    WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -60,6 +61,7 @@ use ares_runtime::{ModelError, PinnedRam};
 mod dflash;
 mod frame;
 mod halves;
+mod mailbox;
 mod mtp;
 mod pass;
 mod predict;
@@ -69,7 +71,9 @@ mod wide;
 pub use frame::Pieces;
 pub(super) use frame::ngram_shape;
 pub(crate) use frame::{Frame, PartShape, geometry};
-use frame::{Scratch, kv_layer};
+use frame::{Scratch, act_bytes, kv_layer};
+pub(super) use mailbox::HostFlags;
+use mailbox::Mailbox;
 pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at};
 
 use super::board::Board;
@@ -417,6 +421,14 @@ const X_MOE_INPUT: u32 = 2;
 const X_RECORD: u32 = 3;
 const X_MOE_PARTIAL: u32 = 4;
 
+/// The mixed input a worker waits for: of the recurrent half, or of layer `i`'s mixture of
+/// experts (in the layer's buffer of expert inputs).
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Core,
+    Moe(usize),
+}
+
 /// The output of a half block that is not yet in the residual (mixer, whole
 /// part) or not yet sent (worker).
 #[derive(Clone, Copy, Debug)]
@@ -533,6 +545,9 @@ pub struct Part {
     keys_step: bool,
     /// The flags and the partial output a peer writes here.
     exchange: Option<DeviceBuffer>,
+    /// Where the peer writes on the host route (devices without peer access), which the
+    /// part relays to its ports ([`mailbox`]); `None` on the peer route.
+    mailbox: Option<Mailbox>,
     /// Per layer and expert, whether the peer owns the expert (a mixer's).
     owner: Option<DeviceBuffer>,
     /// The peer's ports, and per layer whether the peer computes a share of
@@ -914,6 +929,7 @@ impl Part {
             pending: None,
             keys_step: false,
             exchange,
+            mailbox: None,
             owner,
             peer: None,
             deferred: None,
@@ -1106,9 +1122,64 @@ impl Part {
     }
 
     /// The flags this part's kernels wait for (those a peer's kernels write, the record's
-    /// among them) and how many they are; `None` for a part that holds whole layers.
-    pub(super) fn exchange_flags(&self) -> Option<(DevicePtr, u32)> {
-        self.exchange.as_ref().map(|exchange| (exchange.ptr(), self.f.x_flags))
+    /// among them) and how many they are, and on the host route the mailbox's, which its relays
+    /// wait for; `None` for a part that holds whole layers.
+    pub(super) fn exchange_flags(
+        &self,
+    ) -> Result<Option<(DevicePtr, u32, Option<HostFlags>)>, ModelError> {
+        let Some(exchange) = &self.exchange else { return Ok(None) };
+        let host = self.mailbox.as_ref().map(|m| m.host_flags(self.f.x_flags)).transpose()?;
+        Ok(Some((exchange.ptr(), self.f.x_flags, host)))
+    }
+
+    /// Takes the route to the peer: on [`Route::Host`] the part opens its mailbox, where the
+    /// peer's kernels write instead of into its ports ([`Part::inbound`]), and relays what
+    /// arrives there in front of every kernel that waits for it. Before [`Part::set_peer`] on
+    /// both parts.
+    pub fn take_route(&mut self, route: Route) -> Result<(), ModelError> {
+        if route == Route::Host && self.role != Role::Whole && self.mailbox.is_none() {
+            self.mailbox = Some(Mailbox::new(&self.device, &self.f)?);
+        }
+        Ok(())
+    }
+
+    /// The bytes of page-locked memory of the mailbox of a part of `f`'s layout on the host
+    /// route.
+    pub(super) fn mailbox_bytes(f: &Frame) -> u64 {
+        Mailbox::bytes(f)
+    }
+
+    /// Where the peer's kernels write what they send to this part: its ports, or on the host
+    /// route its mailbox; `None` for a part that holds whole layers.
+    pub fn inbound(&self) -> Option<Ports> {
+        match &self.mailbox {
+            Some(mailbox) => self.ports().map(|_| mailbox.ports()),
+            None => self.ports(),
+        }
+    }
+
+    /// On the host route, enqueues the relay of exchange `token` in front of the kernel that
+    /// waits for it: `at` names the data and the flags in a part's ports (the mailbox's and this
+    /// part's are laid out alike), `to` where the data goes when it is not this part's port
+    /// (a wide step's rows on lent VRAM). Nothing on the peer route.
+    fn relay(
+        &self,
+        stream: &Stream,
+        token: u32,
+        at: impl Fn(&Ports) -> (DevicePtr, DevicePtr),
+        to: Option<DevicePtr>,
+        n_flags: u32,
+        bytes: u64,
+    ) -> Result<(), ModelError> {
+        let (Some(mailbox), Some(own)) = (&self.mailbox, self.ports()) else { return Ok(()) };
+        let ((from, from_flags), (port, flags)) = (at(&mailbox.ports()), at(&own));
+        let from = Arrival { data: from, flags: from_flags, token };
+        let to = Departure { data: to.unwrap_or(port), flags, token };
+        // SAFETY: the mailbox is page-locked memory mapped for every device, laid out like the
+        // ports (`Mailbox::new`); the ports are this part's memory; `bytes` fit both, rounded
+        // within the 64-byte places of both.
+        unsafe { self.q4.relay(stream, from, to, n_flags, bytes.next_multiple_of(16))? };
+        Ok(())
     }
 
     /// Tells a mixer or a worker about its peer: the peer's ports (memory of
@@ -1134,7 +1205,9 @@ impl Part {
     /// Where a wide step sends the peer the mixed input of a half block: its
     /// `raw`, on its lent VRAM when the step runs on a loan.
     fn peer_raw(&self, ports: &Ports) -> Result<DevicePtr, ModelError> {
-        if !self.on_loan {
+        // On the host route the rows go to the peer's mailbox, and the peer's relay carries
+        // them to its lent VRAM.
+        if !self.on_loan || self.mailbox.is_some() {
             return Ok(ports.raw);
         }
         self.peer_lent_raw.ok_or_else(|| invalid("the peer's lent VRAM is not known"))
@@ -1960,6 +2033,7 @@ impl Part {
     ) -> Result<(), ModelError> {
         let s = self.f.s;
         let (n, wide, rank) = (self.n, self.wide, self.rank);
+        self.relay_partial(stream, write, rows)?;
         let xn = self.act_values(s.xn, wide, rows);
         let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
         let weights = MixerWeights {
@@ -2037,6 +2111,19 @@ impl Part {
         self.mark(stream, Phase::Mixers)
     }
 
+    /// On the host route, the relay of the peer's partial output that `write` waits for: a
+    /// row of `n` values and a flag per row.
+    fn relay_partial(
+        &self,
+        stream: &Stream,
+        write: Option<ReadWrite>,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some(arrival) = write.and_then(|w| w.peer) else { return Ok(()) };
+        let bytes = u64::from(rows) * u64::from(self.n) * 4;
+        self.relay(stream, arrival.token, |p| (p.partial, p.flags), None, rows, bytes)
+    }
+
     /// The pending output as the write in front of a read takes it.
     fn take_write(&mut self) -> Option<ReadWrite> {
         let s = self.f.s;
@@ -2061,7 +2148,7 @@ impl Part {
     fn swap(
         &mut self,
         env: &StepEnv<'_>,
-        wait: Option<u32>,
+        wait: Option<(u32, Input)>,
         gate: Option<(DevicePtr, DevicePtr, DevicePtr)>,
         zero: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
@@ -2084,12 +2171,33 @@ impl Part {
             _ => None,
         };
         // A wide step's input arrives with a flag per row, not per block of the read.
-        let flags = if Self::is_wide(rows) { rows } else { Q4Kernels::read_flags(rows, self.n) };
-        let wait = wait.map(|no| (own.flags, flags, no));
+        let wide = Self::is_wide(rows);
+        let flags = if wide { rows } else { Q4Kernels::read_flags(rows, self.n) };
+        let input = wait.map(|(_, input)| input);
+        let wait = wait.map(|(no, _)| (own.flags, flags, no));
         // SAFETY: scratch of this part; the peer's ports are memory of a
-        // device this one has peer access to (`set_peer`).
+        // device this one has peer access to (`set_peer`), or its mailbox.
         unsafe {
-            if Self::is_wide(rows) && push.is_some() && wait.is_some() {
+            if let (Some(_), Some((_, _, no)), Some(input)) = (&self.mailbox, wait, input) {
+                // The host route: what this part sends goes first, then the relay of what
+                // it waits for, which comes only after the mixer has what was sent.
+                if push.is_some() {
+                    self.q4.swap(env.stream, push, None, None, None, rows, self.n)?;
+                }
+                let n = u64::from(self.n);
+                if wide {
+                    let (to, bytes) = (self.at(s.m_raw), u64::from(rows) * n * 4);
+                    self.relay(env.stream, no, |p| (p.raw, p.flags), Some(to), flags, bytes)?;
+                } else {
+                    let bytes = act_bytes(n, u64::from(rows));
+                    let at = |p: &Ports| match input {
+                        Input::Core => (p.m, p.flags),
+                        Input::Moe(i) => (p.acts.offset(i as u64 * p.act_stride), p.flags),
+                    };
+                    self.relay(env.stream, no, at, None, flags, bytes)?;
+                }
+                self.q4.swap(env.stream, None, wait, gate, zero, rows, self.n)?;
+            } else if wide && push.is_some() && wait.is_some() {
                 // A block of the kernel per row, and the blocks that wait must not keep
                 // the ones that push from running: the mixer needs every row pushed before
                 // it sends what the waits are for, and a wide step has more rows than
@@ -2113,6 +2221,7 @@ impl Part {
         let Some(write) = self.take_write() else { return Ok(()) };
         let s = self.f.s;
         let rows = env.record.dims().n_rows;
+        self.relay_partial(env.stream, Some(write), rows)?;
         let r = self.r();
         // SAFETY: scratch of this part; the write names the last half
         // block's results, a peer's share arrives in the exchange buffer.
@@ -2243,7 +2352,8 @@ impl Part {
         let s = self.f.s;
         match &layer.core {
             MixerW::Recurrent(r) => {
-                self.swap(env, Some(self.exchange_no(env, i, X_CORE_INPUT)), None, None)?;
+                let wait = (self.exchange_no(env, i, X_CORE_INPUT), Input::Core);
+                self.swap(env, Some(wait), None, None)?;
                 self.prepare_arrival(env.stream, rows)?;
                 let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
                 arch::core(self, env, Core::Recurrent(r, at))?;
@@ -2266,7 +2376,7 @@ impl Part {
             m.offset(act::Layout::of(u64::from(rows) * u64::from(self.n)).values_at)
         };
         let gate = layer.moe.shared.map(|sh| (self.w.mat(&sh.inp), m_values, self.at(s.s)));
-        let wait = self.exchange_no(env, i, X_MOE_INPUT);
+        let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
         self.prepare_arrival(env.stream, rows)?;
         self.moe(env, i, &layer.moe)?;
@@ -2387,11 +2497,11 @@ impl Part {
                     self.mark(stream, Phase::Dense)?;
                 }
                 let flag = self.ports().ok_or_else(|| invalid("a worker without ports"))?;
-                let arrival = Arrival {
-                    data: record,
-                    flags: flag.record_flag,
-                    token: self.exchange_no(env, i, X_RECORD),
-                };
+                let token = self.exchange_no(env, i, X_RECORD);
+                let arrival = Arrival { data: record, flags: flag.record_flag, token };
+                let place =
+                    |p: &Ports| (p.records.offset(i as u64 * p.record_stride), p.record_flag);
+                self.relay(stream, token, place, None, 1, self.f.record_stride)?;
                 self.q4.route_recv(stream, arrival, at.table, cap)?;
             } else {
                 // The router first: the host learns of a missing expert
