@@ -314,7 +314,8 @@ green; a step that moves code changes no arithmetic and no order of launches.
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
-13. **#49**: the transit sizing into the expert store, the store's running means (measured),
+13. **#49**: the transit sizing into the expert store (done: `StoreConfig::plan_transit`, which
+    the mixture calls with its layout of the experts), the store's running means (measured),
     the conductor's large functions.
 14. **The server's load**: one load per pipeline, the phases written once
     (`server/src/load/`).

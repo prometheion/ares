@@ -20,7 +20,7 @@ use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
     CudaSlots, ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, StoreConfig,
-    StorePlan,
+    StorePlan, TransitSizing,
 };
 use ares_weights::{Lookahead, LookaheadRule};
 
@@ -228,24 +228,10 @@ impl Layout {
 }
 
 /// Gives `config` the transit slots of every device and the staging slots in host memory
-/// for the experts that wide steps miss (`ares_runtime::expert_store`'s transit), from what
-/// the budgets of the tiers leave outside them. `slots` sets the transit slots of every
-/// device instead (0: none, and the misses go into the tier's slots).
-///
-/// Transit comes out of a device's budget for slots, which is cut to the bytes of the
-/// experts the device owns and a 64th where it has more room. Where `room[d]` (all that
-/// device `d` can give the store) is above the budget, the budget grows by the transit's
-/// bytes as far as the room goes: a device with room for a slot for every expert keeps it
-/// beside transit (with transit taken from such a budget, a split by layers held a slot
-/// fewer than its experts in every layer).
-///
-/// - A device's transit holds half of the experts of a layer that the device computes and
-///   that have no slot in VRAM, so that two rounds bring a layer's misses: one batch is
-///   computed while the next is uploaded. At least two rows' picks, at most an eighth of
-///   the device's bytes for slots.
-/// - Staging holds twice the experts of a layer that are in no tier (the reads of a layer,
-///   and those read ahead for the next), at least twice what the drives take at once, at
-///   most an eighth of the bytes of the RAM tier.
+/// for the experts that wide steps miss, from what the budgets of the tiers leave outside
+/// them (the store's sizing, `StoreConfig::plan_transit`, from this layout). `slots` sets the
+/// transit slots of every device instead (0: none, and the misses go into the tier's slots);
+/// `room[d]` is all that device `d` can give the store.
 pub(super) fn plan_transit(
     config: &mut StoreConfig,
     layout: &Layout,
@@ -255,67 +241,15 @@ pub(super) fn plan_transit(
 ) {
     // The MTP block's experts are a layer of the tiers beside the model's.
     let mtp = layout.mtp.map_or(0, |(_, bytes)| bytes);
-    let all = (layout.expert_bytes + mtp).max(1) as f64;
-    let vram = config.vram_bytes.iter().sum::<u64>();
-    let outside_vram = (1.0 - vram as f64 / all).clamp(0.0, 1.0);
-    let in_no_tier = (1.0 - (vram as f64 + config.ram_bytes as f64) / all).clamp(0.0, 1.0);
-    let n_experts = f64::from(layout.shapes[0].n_experts);
-    // A slot of transit or staging takes an expert of a layer that can miss: the MTP block's
-    // links leave out what they lack (and its experts are larger in Unsloth's Q8_0 file, 5 MiB
-    // against 1.4), so they size neither.
-    let stride_of = |device: Option<usize>| {
-        layout
-            .specs
-            .iter()
-            .filter(|spec| !spec.drafter && device.is_none_or(|d| spec.device == d))
-            .map(|spec| spec.slot_bytes)
-            .max()
-            .unwrap_or(0)
-    };
-    let stride = stride_of(None).max(1);
-    let floor = 2 * config.top_k;
-    // What the tiers must keep: the slots a decode step needs in every layer, or where the
-    // CPU computes what VRAM cannot take, a row's.
-    let tier_floor = config.vram_floor() as u64;
-    config.transit_slots = config
-        .vram_bytes
-        .iter()
-        .enumerate()
-        .map(|(device, bytes)| {
-            let kept: u64 = layout
-                .specs
-                .iter()
-                .filter(|spec| spec.device == device)
-                .map(|spec| spec.slot_bytes * tier_floor)
-                .sum();
-            let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(Some(device)).max(1);
-            let most = most.min(u64::from(u32::MAX)) as u32;
-            let wanted = (n_experts / layout.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
-            let slots = slots.unwrap_or(wanted.max(floor)).min(most);
-            if slots < 2 { 0 } else { slots }
-        })
-        .collect();
-    // A slot of staging is an expert and a few blocks of the file.
-    let stage = stride + (stride >> 4);
-    let kept = 2 * layout.specs.len() as u64 * stage;
-    let most = (config.ram_bytes / 8).min(config.ram_bytes.saturating_sub(kept)) / stage;
-    let most = most.min(u64::from(u32::MAX)) as u32;
-    let at_once =
-        (ares_io::Config::default().queue_depth * reader.drives().len().max(1)).div_ceil(3) as u32;
-    let wanted = (2.0 * n_experts * in_no_tier).ceil() as u32;
-    let staging = wanted.max(2 * at_once).min(most);
-    config.staging_slots = if staging < 2 { 0 } else { staging };
-    if config.staging_slots == 0 || slots == Some(0) {
-        config.transit_slots.clear();
-        config.staging_slots = 0;
-    }
-    for (device, budget) in config.vram_bytes.iter_mut().enumerate() {
-        let transit = u64::from(config.transit_slots.get(device).copied().unwrap_or(0));
-        let room = room.get(device).copied().unwrap_or(0);
-        if transit > 0 && room > *budget {
-            *budget = (*budget + transit * stride_of(Some(device))).min(room);
-        }
-    }
+    config.plan_transit(&TransitSizing {
+        layers: &layout.specs,
+        expert_bytes: layout.expert_bytes + mtp,
+        n_experts: layout.shapes[0].n_experts,
+        per_layer: layout.per_layer,
+        drives: reader.drives().len(),
+        slots,
+        room,
+    });
 }
 
 /// The slots of one device: its pools and tables, and the host shares that

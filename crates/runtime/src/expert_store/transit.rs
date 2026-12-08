@@ -52,7 +52,9 @@ use ares_weights::{Start, Swap, SwapRule, Want};
 
 use super::ahead::Tally;
 use super::hybrid::pow2_class;
-use super::{ExpertStore, Phase, SlotDevice, Source, StoreError, ram_source, read_of};
+use super::{
+    ExpertStore, LayerSpec, Phase, SlotDevice, Source, StoreConfig, StoreError, ram_source, read_of,
+};
 
 /// The transit and staging slots of a store: what [`super::StorePlan`] works
 /// out.
@@ -1016,5 +1018,156 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.transit.upload_guesses.pop_front();
         }
         Ok(())
+    }
+}
+
+/// What the transit and staging slots of a store are sized from ([`StoreConfig::plan_transit`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TransitSizing<'a> {
+    /// The store's layers, in its order.
+    pub layers: &'a [LayerSpec],
+    /// The bytes of all the experts the tiers hold (a drafter's with them): what the tiers
+    /// would take to hold every one.
+    pub expert_bytes: u64,
+    /// The routed experts of a layer.
+    pub n_experts: u32,
+    /// The store's layers per layer of the model: 1, or the number of devices when they share
+    /// every layer.
+    pub per_layer: usize,
+    /// The drives the experts are read from.
+    pub drives: usize,
+    /// The transit slots of every device where they are given instead (0: none, and the misses
+    /// go into the tier's slots).
+    pub slots: Option<u32>,
+    /// What each device can give the store in all.
+    pub room: &'a [u64],
+}
+
+impl StoreConfig {
+    /// Gives this configuration the transit slots of every device and the staging slots in
+    /// host memory for the experts that wide steps miss, from what the budgets of the tiers
+    /// leave outside them.
+    ///
+    /// Transit comes out of a device's budget for slots, which is cut to the bytes of the
+    /// experts the device owns and a 64th where it has more room. Where the device's room is
+    /// above the budget, the budget grows by the transit's bytes as far as the room goes: a
+    /// device with room for a slot for every expert keeps it beside transit (with transit taken
+    /// from such a budget, a split by layers held a slot fewer than its experts in every
+    /// layer).
+    ///
+    /// - A device's transit holds half of the experts of a layer that the device computes and
+    ///   that have no slot in VRAM, so that two rounds bring a layer's misses: one batch is
+    ///   computed while the next is uploaded. At least two rows' picks, at most an eighth of
+    ///   the device's bytes for slots.
+    /// - Staging holds twice the experts of a layer that are in no tier (the reads of a layer,
+    ///   and those read ahead for the next), at least twice what the drives take at once, at
+    ///   most an eighth of the bytes of the RAM tier.
+    pub fn plan_transit(&mut self, plan: &TransitSizing<'_>) {
+        let all = plan.expert_bytes.max(1) as f64;
+        let vram = self.vram_bytes.iter().sum::<u64>();
+        let outside_vram = (1.0 - vram as f64 / all).clamp(0.0, 1.0);
+        let in_no_tier = (1.0 - (vram as f64 + self.ram_bytes as f64) / all).clamp(0.0, 1.0);
+        let n_experts = f64::from(plan.n_experts);
+        // A slot of transit or staging takes an expert of a layer that can miss: a drafter's
+        // links leave out what they lack (and the MTP block's experts are larger in Unsloth's
+        // Q8_0 file, 5 MiB against 1.4), so they size neither.
+        let stride_of = |device: Option<usize>| {
+            plan.layers
+                .iter()
+                .filter(|spec| !spec.drafter && device.is_none_or(|d| spec.device == d))
+                .map(|spec| spec.slot_bytes)
+                .max()
+                .unwrap_or(0)
+        };
+        let stride = stride_of(None).max(1);
+        let floor = 2 * self.top_k;
+        // What the tiers must keep: the slots a decode step needs in every layer, or where the
+        // CPU computes what VRAM cannot take, a row's.
+        let tier_floor = self.vram_floor() as u64;
+        self.transit_slots = self
+            .vram_bytes
+            .iter()
+            .enumerate()
+            .map(|(device, bytes)| {
+                let kept: u64 = plan
+                    .layers
+                    .iter()
+                    .filter(|spec| spec.device == device)
+                    .map(|spec| spec.slot_bytes * tier_floor)
+                    .sum();
+                let most =
+                    (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(Some(device)).max(1);
+                let most = most.min(u64::from(u32::MAX)) as u32;
+                let wanted = (n_experts / plan.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
+                let slots = plan.slots.unwrap_or(wanted.max(floor)).min(most);
+                if slots < 2 { 0 } else { slots }
+            })
+            .collect();
+        // A slot of staging is an expert and a few blocks of the file.
+        let stage = stride + (stride >> 4);
+        let kept = 2 * plan.layers.len() as u64 * stage;
+        let most = (self.ram_bytes / 8).min(self.ram_bytes.saturating_sub(kept)) / stage;
+        let most = most.min(u64::from(u32::MAX)) as u32;
+        let at_once =
+            (ares_io::Config::default().queue_depth * plan.drives.max(1)).div_ceil(3) as u32;
+        let wanted = (2.0 * n_experts * in_no_tier).ceil() as u32;
+        let staging = wanted.max(2 * at_once).min(most);
+        self.staging_slots = if staging < 2 { 0 } else { staging };
+        if self.staging_slots == 0 || plan.slots == Some(0) {
+            self.transit_slots.clear();
+            self.staging_slots = 0;
+        }
+        for (device, budget) in self.vram_bytes.iter_mut().enumerate() {
+            let transit = u64::from(self.transit_slots.get(device).copied().unwrap_or(0));
+            let room = plan.room.get(device).copied().unwrap_or(0);
+            if transit > 0 && room > *budget {
+                *budget = (*budget + transit * stride_of(Some(device))).min(room);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(device: usize, slot_bytes: u64, drafter: bool) -> LayerSpec {
+        LayerSpec { device, offsets: [0, 0, 0], slot_bytes, drafter }
+    }
+
+    /// Transit takes half of a layer's misses on each device (two rounds bring them), within an
+    /// eighth of the device's budget; staging twice the experts that are in no tier, within an
+    /// eighth of the RAM tier; a budget below the device's room grows by its transit; no
+    /// staging, or transit asked to be none, leaves neither.
+    #[test]
+    fn transit_and_staging_are_sized_from_what_the_tiers_leave_outside() {
+        let mib = 1u64 << 20;
+        // 40 layers of 256 experts of 2 MiB on one device, a drafter's layer of larger ones.
+        let mut layers: Vec<LayerSpec> = (0..40).map(|_| layer(0, 2 * mib, false)).collect();
+        layers.push(layer(0, 5 * mib, true));
+        let all = 40 * 256 * 2 * mib + 256 * 5 * mib;
+        let sizing = |slots, room: &'static [u64]| TransitSizing {
+            layers: &[],
+            expert_bytes: all,
+            n_experts: 256,
+            per_layer: 1,
+            drives: 1,
+            slots,
+            room,
+        };
+        let mut config = StoreConfig::new(8, 8, vec![8 << 30], 16 << 30);
+        config.plan_transit(&TransitSizing { layers: &layers, ..sizing(None, &[10 << 30]) });
+        // The VRAM tier holds 8 of 21.25 GiB: 62 % of a layer's experts are outside, and two
+        // rounds take half of them: 80 slots.
+        assert_eq!(config.transit_slots, [80]);
+        // 24 of 21.25 GiB are in a tier: staging is twice what the drives take at once.
+        let at_once = (ares_io::Config::default().queue_depth as u32).div_ceil(3);
+        assert_eq!(config.staging_slots, 2 * at_once);
+        // The budget grew by the transit's 160 MiB, below the room.
+        assert_eq!(config.vram_bytes, [(8 << 30) + 80 * 2 * mib]);
+        let mut none = StoreConfig::new(8, 8, vec![8 << 30], 16 << 30);
+        none.plan_transit(&TransitSizing { layers: &layers, ..sizing(Some(0), &[8 << 30]) });
+        assert!(none.transit_slots.is_empty() && none.staging_slots == 0);
+        assert_eq!(none.vram_bytes, [8 << 30]);
     }
 }

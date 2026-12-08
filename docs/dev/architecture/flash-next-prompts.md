@@ -91,7 +91,8 @@ width (`device/part/wide.rs`, `device/misses.rs`):
   that came from the file and that is hotter than what the RAM tier would give up for it is
   copied there from staging; the others are forgotten. What the adopted experts evict goes down to RAM like every
   evicted expert.
-- *The sizes* come from the budgets at load (`plan_transit`): a device's transit holds half
+- *The sizes* come from the budgets at load (the store's `StoreConfig::plan_transit`, from the
+  mixture's layout of the experts): a device's transit holds half
   of the experts of a layer that the device computes and that have no slot in VRAM (56 to 58
   slots per device on this machine with both cards on every layer, 1.44 MiB each, taken
   from the bytes for slots: a slot less for every layer), staging twice the experts of a layer that no tier holds (165 to 250

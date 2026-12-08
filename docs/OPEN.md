@@ -795,10 +795,11 @@ The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what wa
       names `_n1` for 8 rows); the splits of `experts.rs` (1937 lines), `kernels.rs` (1196),
       `mm.cuh` (1100) and `mmr_codes.cuh` (1006).
 - [ ] Runtime: the running means of the store (their weights differ: one would change what the
-      store decides early on); the transit sizing that lives in the model (`plan_transit`);
-      `write_record` (290 lines) and `step` (335) of the conductor in smaller parts.
-- [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the profile
-      marks of both parts, `Balance` beside `Meeting`, the record's token offset read by hand (an
+      store decides early on); `write_record` (290 lines) and `step` (335) of the conductor in
+      smaller parts. (The transit sizing is the store's since 2026-12-08:
+      `StoreConfig::plan_transit`.)
+- [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the
+      record's token offset read by hand (an
       `ares-cuda` accessor), the large functions left (`enqueue_pass` 233 lines, Flash-Next's
       `Part::assemble` 233, `Config::from_gguf` 193, `Drafter::pass_layers` 203; `Frame::widest`
       and the 27B's `open_balanced` went down to 277 and 222 lines in stages) and the names of the

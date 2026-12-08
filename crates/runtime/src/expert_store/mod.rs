@@ -109,7 +109,7 @@ pub use region::{HostRegion, Locker, PIECE, Released};
 pub use scratch::ScratchLoan;
 pub use tier::Pool;
 use tier::Tier;
-pub use transit::Named;
+pub use transit::{Named, TransitSizing};
 use transit::{Transit, TransitPlan};
 pub use vram::VramShrink;
 
