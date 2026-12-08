@@ -224,7 +224,11 @@ tokens in steps of eight rows and 150 tokens one a step, the logits of every ste
   processes; an expert that changed owner was summed into the other device's partial, and the
   merge added the partials in another grouping. The share is now taken in 64ths
   (`SHARE_STEPS`, about 190 MiB of a 12 GiB card), which the free VRAM of two loads does not
-  move unless it lies at the edge of a step. Split by layers there is no such division.
+  move unless it lies at the edge of a step: on the two local cards two loads give every step
+  the same bits (`qwen4exp_bits --spread pinned --hashes`), but a process that holds a CUDA
+  context and 64 MiB on one of them moves the share by a step or two and the bits from the first
+  step on. Owners that hold across such loads would be kept with the split the server keeps
+  under `--cache` (#167 is open for that). Split by layers there is no such division.
 
 **A step that has to wait for experts.** The experts a layer needs are known
 when its router has run, so a step cannot be enqueued whole and left alone:
