@@ -1,6 +1,6 @@
 //! The profile of a step's kernels: device time by kind of work, added up over steps per device
 //! ([`Profile`]), from events a part records between its kernels when its options ask for a
-//! profile ([`Marks`]). The kinds of work are a pipeline's table of `N` phases: the dense
+//! profile (`Marks`). The kinds of work are a pipeline's table of `N` phases: the dense
 //! pipeline's (`dense::Phase`) and the mixture's (`qwen4exp::device::Phase`) name what their
 //! parts enqueue; the marks, the sums, the merges of a tensor split and the copies of the prefix
 //! cache are the same code for both.
