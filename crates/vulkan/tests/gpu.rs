@@ -562,6 +562,19 @@ fn large_allocations_take_device_memory_and_are_described() {
         assert!(a.waited < std::time::Duration::from_millis(100), "{name}: {a:?}");
         assert_eq!(a.displaced.unwrap_or(0), 0, "{name}: {a:?}");
         assert!(!a.retried, "{name}: {a:?}");
+        // On unified memory nothing is counted as displaced: the heap is system memory (#207).
+        if device.unified_memory() {
+            assert_eq!(a.displaced, None, "{name}: {a:?}");
+        }
+        // A buffer beyond the device's largest is refused by name before the driver is asked
+        // (#257).
+        let limit = device.max_buffer_size();
+        assert!(limit >= 1 << 30, "{name}: the largest buffer is {limit} bytes");
+        if limit < u64::MAX {
+            let error = DeviceBuffer::new(device, limit + 1).unwrap_err().to_string();
+            assert!(error.contains("maxBufferSize"), "{name}: {error}");
+        }
+        eprintln!("{name}: unified memory {}, largest buffer {limit}", device.unified_memory());
         let kernel = device.kernel_memory();
         eprintln!("{name}: {a:?}; the kernel's count {kernel:?}");
         assert!(kernel.and_then(|k| k.displaced()).unwrap_or(0) < bytes, "{name}");

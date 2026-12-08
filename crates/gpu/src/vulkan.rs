@@ -101,6 +101,14 @@ impl crate::Device<Vulkan> for ares_vulkan::Device {
     fn l2_cache_bytes(&self) -> u32 {
         0
     }
+
+    fn max_buffer_bytes(&self) -> u64 {
+        ares_vulkan::Device::max_buffer_size(self)
+    }
+
+    fn unified_memory(&self) -> bool {
+        ares_vulkan::Device::unified_memory(self)
+    }
 }
 
 impl crate::Stream<Vulkan> for ares_vulkan::Stream {

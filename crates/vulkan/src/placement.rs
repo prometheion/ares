@@ -29,6 +29,12 @@
 //!   256 MiB more than there is, as it rounds the size of video memory up), the second one lands
 //!   elsewhere too, and is kept and reported;
 //! - is handed to the observer of [`on_large_allocation`], where the server logs it.
+//!
+//! On a device with unified memory (an integrated GPU, `Device::unified_memory`) the heap is
+//! system memory: the allocation neither waits nor is made twice, and nothing of it is counted
+//! as displaced (`displaced` is `None`), since the kernel's resident count there is only what
+//! was touched yet (#207: every allocation of 32 MiB or more on the Arrow Lake iGPU waited
+//! 500 ms, was made twice and was warned about).
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -451,10 +457,15 @@ impl<'a> Watch<'a> {
     pub(crate) fn begin(device: &'a Device, memory_type: u32, bytes: u64) -> Self {
         let turn = crate::device::lock(&device.0.large);
         let heap = device.physical().memory.memory_types[memory_type as usize].heap_index;
-        let kernel_before = device.kernel_memory();
+        // On unified memory the device's heap is system memory: nothing lives "elsewhere", the
+        // kernel's count of what is resident is only what was touched yet, and no video memory
+        // is on its way back. So such an allocation neither waits nor is made twice (#207).
+        let unified = device.unified_memory();
+        let kernel_before = if unified { None } else { device.kernel_memory() };
         let begun = Instant::now();
         let (free_before, free_at_allocation, waited) = match device.heap_free(heap) {
             None => (None, None, Duration::ZERO),
+            Some(free) if unified => (Some(free), Some(free), Duration::ZERO),
             Some(_) => {
                 let waited = wait_for_free(
                     bytes,

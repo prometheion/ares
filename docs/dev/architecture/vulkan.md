@@ -200,6 +200,20 @@ GPU that CUDA 13 does not run on.
   memory allocated for the device lives elsewhere. `VK_EXT_memory_priority` would not help on
   RADV: it reaches the kernel only through the lists of a submission, which RADV's per-process
   buffers are not on.
+- **Unified memory** (#207). A device is taken to share the system's memory when it is an
+  integrated GPU (`VkPhysicalDeviceType`; Intel's iGPUs, AMD's APUs): `Device::unified_memory`,
+  `ares_gpu::Device::unified_memory`. Its device-local heap is system memory, so a large
+  allocation there neither waits for memory given back nor is made twice, and nothing of it is
+  counted as displaced: the kernel's resident count on such a device is only what was touched
+  yet (on the Arrow Lake iGPU every allocation of 32 MiB or more waited 0.5 s, was made twice
+  and was warned about). The plan's one pool of memory for such a device is the pipelines'.
+- **The largest buffer** (#257). `maxBufferSize` (VK_KHR_maintenance4), at most
+  `maxMemoryAllocationSize`, is read at open (`Device::max_buffer_size`; Mesa's ANV reports
+  4 GiB on an iGPU of 46 GiB, NVIDIA's driver 1 TiB). A larger buffer is refused by name before
+  the driver is asked. An arena that is larger is held by `ares_gpu::Arena`: one range of
+  offsets in buffers cut where a tensor begins, each under the limit, so that no tensor lies
+  across two (the addresses of two buffers are not contiguous); a tensor alone larger than the
+  limit is refused by name. On CUDA and under the limit it is one buffer.
 - Its Q4_K kernel is not a port of the CUDA baseline but already restructured
   (a warp reads one block with consecutive weight and activation loads, a
   workgroup computes four output rows): 17408 x 5120 with one activation row

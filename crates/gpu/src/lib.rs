@@ -18,6 +18,7 @@
 //!
 //! Errors of either layer come back as one [`Error`].
 
+mod arena;
 mod attention;
 mod cuda;
 mod dflash;
@@ -32,6 +33,7 @@ mod ngram;
 mod sampler;
 mod vulkan;
 
+pub use arena::Arena;
 pub use attention::{AttentionKernels, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
@@ -284,6 +286,17 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// The bytes of the device's last-level cache as the driver reports it; 0 where it does
     /// not (Vulkan).
     fn l2_cache_bytes(&self) -> u32;
+    /// The most bytes of one buffer the device makes: `u64::MAX` on CUDA, Vulkan's
+    /// `maxBufferSize` (`ares_vulkan::Device::max_buffer_size`). An [`Arena`] is cut into
+    /// buffers under it (#257).
+    fn max_buffer_bytes(&self) -> u64 {
+        u64::MAX
+    }
+    /// Whether the device's memory is the system's (an integrated GPU): VRAM and RAM are one
+    /// pool (#207). False on CUDA's tested classes, which are all discrete.
+    fn unified_memory(&self) -> bool {
+        false
+    }
 }
 
 /// Ordered work on a device.

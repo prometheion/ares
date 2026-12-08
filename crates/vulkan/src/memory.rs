@@ -49,6 +49,22 @@ impl DevicePtr {
     }
 }
 
+/// Refuses a buffer of more than `limit` bytes ([`Device::max_buffer_size`]) by name: the
+/// driver does not promise to make one (Mesa's ANV reports 4 GiB, #257), and one that it makes
+/// anyway is outside the specification.
+pub(crate) fn check_buffer_size(len: u64, limit: u64) -> Result<()> {
+    if len > limit {
+        return Err(Error::invalid(
+            "device allocation",
+            format!(
+                "a buffer of {len} bytes is larger than the device's largest buffer \
+                 (maxBufferSize) of {limit} bytes; cut it into buffers under that"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The index of the first memory type allowed by `type_bits` (the bit mask
 /// Vulkan gives for a buffer) that satisfies the earliest rule of `rules`.
 /// A rule is the flags a type must have and the flags it must not have. Vulkan
@@ -418,6 +434,7 @@ impl DeviceBuffer {
         if len == 0 {
             return Err(Error::invalid("device allocation", "a buffer of 0 bytes was requested"));
         }
+        check_buffer_size(len, device.max_buffer_size())?;
         let raw = device.raw();
         // Storage and the address are for kernels; both transfer bits for the
         // copy commands of streams and of `write` and `read`.
@@ -898,6 +915,23 @@ mod tests {
             (1, coherent | F::HOST_CACHED),
             (0, F::DEVICE_LOCAL | coherent),
         ])
+    }
+
+    /// A buffer larger than the device's largest buffer is refused by name, before the driver is
+    /// asked (#257: Mesa's ANV reports 4 GiB, and the 27B's weights were one buffer of 6.4 GiB).
+    #[test]
+    fn a_buffer_larger_than_the_device_makes_is_refused_by_name() {
+        const GIB: u64 = 1 << 30;
+        let anv = crate::instance::max_buffer_size(Some(4 * GIB), 46 * GIB);
+        assert_eq!(anv, 4 * GIB);
+        assert!(check_buffer_size(4 * GIB, anv).is_ok());
+        let error = check_buffer_size(6 * GIB + (400 << 20), anv).unwrap_err().to_string();
+        assert!(error.contains("maxBufferSize") && error.contains("4294967296"), "{error}");
+        // Without maintenance4 the largest allocation bounds it; a driver that reports 0 for
+        // either bounds nothing by it.
+        assert_eq!(crate::instance::max_buffer_size(None, 8 * GIB), 8 * GIB);
+        assert_eq!(crate::instance::max_buffer_size(Some(0), 0), u64::MAX);
+        assert_eq!(crate::instance::max_buffer_size(Some(16 * GIB), 2 * GIB), 2 * GIB);
     }
 
     #[test]

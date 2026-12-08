@@ -284,6 +284,13 @@ pub(crate) struct Physical {
     pub(crate) denorm_preserve_f16: bool,
     /// Bytes of shared memory a workgroup may use (`maxComputeSharedMemorySize`).
     pub(crate) max_shared_memory: u32,
+    /// The most bytes of one buffer the driver promises to make ([`max_buffer_size`]).
+    pub(crate) max_buffer_size: u64,
+    /// Whether the device's memory is the system's (an integrated GPU: Intel's iGPUs, AMD's
+    /// APUs): its device-local heap is system RAM, so nothing allocated there is "displaced"
+    /// into system memory and no allocation waits for video memory the driver gives back
+    /// (`placement`, #207).
+    pub(crate) unified_memory: bool,
     /// Invocations in the largest workgroup of one dimension the device runs
     /// (`maxComputeWorkGroupInvocations` and `maxComputeWorkGroupSize[0]`), and, where the
     /// pipelines require a subgroup width, no more than that many subgroups of it make
@@ -461,9 +468,19 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     let has_host_memory = has_extension(ash::ext::external_memory_host::NAME);
     let mut host_properties = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
     let mut v12_properties = vk::PhysicalDeviceVulkan12Properties::default();
+    // The largest buffer (`maxBufferSize`, VK_KHR_maintenance4 or 1.3) and the largest
+    // allocation (`maxMemoryAllocationSize`, 1.1) the driver promises (#257).
+    let has_maintenance4 = has_extension(ash::khr::maintenance4::NAME);
+    let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+    let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
     {
-        let mut props2 =
-            vk::PhysicalDeviceProperties2::default().push_next(&mut id).push_next(&mut subgroup);
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut id)
+            .push_next(&mut subgroup)
+            .push_next(&mut maintenance3);
+        if has_maintenance4 {
+            props2 = props2.push_next(&mut maintenance4);
+        }
         if props.api_version >= REQUIRED_API {
             props2 = props2.push_next(&mut v12_properties);
         }
@@ -753,6 +770,11 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         shader_float16,
         denorm_preserve_f16: v12_properties.shader_denorm_preserve_float16 == vk::TRUE,
         max_shared_memory: props.limits.max_compute_shared_memory_size,
+        max_buffer_size: max_buffer_size(
+            has_maintenance4.then_some(maintenance4.max_buffer_size),
+            maintenance3.max_memory_allocation_size,
+        ),
+        unified_memory: device_type == DeviceType::Integrated,
         max_workgroup_size,
         quantized_unsupported,
         extensions: extensions
@@ -766,6 +788,16 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         runs_32,
         full_subgroups,
     })
+}
+
+/// The most bytes of one buffer the engine makes on a device: `maxBufferSize` where the driver
+/// reports it (VK_KHR_maintenance4), and never more than `maxMemoryAllocationSize`, since every
+/// buffer is an allocation of its own. Mesa's ANV reports 4 GiB of buffer on an iGPU of 46 GiB
+/// (#257); a buffer beyond it is outside what the driver promises, so it is refused by name and
+/// an arena that is larger is cut into buffers (`ares_gpu::Arena`).
+pub(crate) fn max_buffer_size(max_buffer: Option<u64>, max_allocation: u64) -> u64 {
+    let allocation = if max_allocation == 0 { u64::MAX } else { max_allocation };
+    max_buffer.filter(|b| *b > 0).unwrap_or(u64::MAX).min(allocation)
 }
 
 /// What the device can export and import, read from the loader's capability
