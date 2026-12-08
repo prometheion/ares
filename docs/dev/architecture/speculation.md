@@ -134,7 +134,8 @@ of the experts learns nothing from its steps (`Model::measuring`). The fill is a
 request, and one whose last step verified drafts leaves its windows for the next
 record to commit: the first step of the measurement commits them (#231; without
 that, every device refused it with "no outcome for the window of slot 0", and the
-load failed whenever the fill's last step drafted). Measured
+load failed whenever the fill's last step drafted: a fill by the warm-up, which runs
+where there is no expert profile, so the first load of a model with a drafter). Measured
 before the fill, every step of a few rows waited for the drive: one row 22.9 ms,
 two rows 118.7, three 166.4 and eight 80.9 on the two local cards (2026-11-25),
 which priced every window out; the server then made every price old after the
