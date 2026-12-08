@@ -1724,12 +1724,8 @@ fn streams_of<B: Gpu>(
         .flat_map(|m| [Some(m.down.ty), Some(m.up.ty), m.inject.map(|i| i.ty)])
         .flatten()
         .collect();
-    if !kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types) {
-        return Err(invalid(format!(
-            "this device has no fused read of stream mixers of {} streams of {} values and rank \
-             {}, which the dense pipeline reads a residual of several streams with",
-            mixer.hc, mixer.n, mixer.rank
-        )));
-    }
-    Ok(Some(streams::Streams::new(mixer, kernels)))
+    // A device without the fused read for these mixers reads through the chain of separate
+    // kernels (`part/streams.rs`).
+    let fused = kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
+    Ok(Some(streams::Streams::new(mixer, kernels, fused)))
 }

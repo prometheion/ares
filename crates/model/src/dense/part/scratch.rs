@@ -76,11 +76,16 @@ pub(crate) struct Scratch {
     /// which a read that writes goes to; a read's normed streams and the partials between its
     /// two launches, for [`READ_ROWS`] rows; the half's input of those rows as activations; the
     /// injects of the two halves of a layer, for all rows; and zeros, the inject of the
-    /// embedding's write. All 0 for one stream.
+    /// embedding's write; for the chain of separate kernels where a device has no fused read,
+    /// its low-rank values, the down projection's output and the mixer's gate, for
+    /// [`READ_ROWS`] rows. All 0 for one stream.
     pub(super) x2: u64,
     pub(super) sxn: u64,
     pub(super) partials: u64,
     pub(super) sm: u64,
+    pub(super) lo: u64,
+    pub(super) down: u64,
+    pub(super) mgate: u64,
     pub(super) inj_a: u64,
     pub(super) inj_f: u64,
     pub(super) zeros: u64,
@@ -263,9 +268,14 @@ impl Scratch {
             let (hc, rank) = (c.n_stream as u32, c.mixer_rank as u32);
             let piece = u64::from(READ_ROWS.min(opts.max_rows));
             s.x2 = take(rows * wide * 4);
-            s.sxn = take(piece * wide * 4);
+            let act = |n: u64| ares_quant::act::Layout::of(n).bytes;
+            // As activations, whose values the chain's products read.
+            s.sxn = take(act(piece * wide));
             s.partials = take(B::MixerKernels::read_partials(piece as u32, hc, rank) * 4);
-            s.sm = take(ares_quant::act::Layout::of(d * piece).bytes);
+            s.sm = take(act(d * piece));
+            s.lo = take(act(piece * u64::from(rank)));
+            s.down = take(piece * u64::from(rank) * 4);
+            s.mgate = take(piece * wide * 4);
             s.inj_a = take(rows * u64::from(hc) * 4);
             s.inj_f = take(rows * u64::from(hc) * 4);
             s.zeros = take(rows * u64::from(hc) * 4);

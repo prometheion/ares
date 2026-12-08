@@ -177,6 +177,30 @@ impl Shape {
         }
     }
 
+    /// T1 at sizes the kernels take (rows of whole groups of 32, a mixer of rank 32 that the
+    /// fused read takes), with a budget of 128 cells: the dense Qwen4 the dense pipeline's tests
+    /// and the server's run, whose rows stay within the indexer's dense limit.
+    pub fn small_dense_kernels() -> Self {
+        Self {
+            n_embd: 256,
+            mixer_rank: 32,
+            n_head: 8,
+            n_head_kv: 2,
+            head_dim: 128,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10, 0],
+            indexer_heads: 3,
+            indexer_dim: 128,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            state_size: 128,
+            dense_ff: Some(512),
+            top_k: 128,
+            ngram: None,
+            ..Self::small_dense()
+        }
+    }
+
     /// Qwen4-35B-A3B's widths with a dense feed-forward part of 6144 in place of its experts
     /// (T2): 40 layers of 2048, four streams of rank 256, 16 query and 2 key/value heads of
     /// 256 (64 values rotated), an indexer of 4 heads of 128 with blocks of 4 and a budget of
