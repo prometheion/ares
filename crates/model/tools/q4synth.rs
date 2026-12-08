@@ -5,7 +5,7 @@
 //! ```sh
 //! cargo run --release -p ares-model --example q4synth -- OUT_DIR [f32|shipped|quantized] [SEED] [TOKENS]
 //! cargo run --release -p ares-model --example q4synth -- OUT_DIR dense-[f32|shipped|quantized] [SEED] [TOKENS]
-//! cargo run --release -p ares-model --example q4synth -- OUT_DIR [dense-35b|dense-h] TYPE [SEED]
+//! cargo run --release -p ares-model --example q4synth -- OUT_DIR [dense-35b|dense-h] TYPE [SEED] [bytes]
 //! ```
 //!
 //! writes `OUT_DIR/synthetic-<types>.gguf` and `OUT_DIR/prompt.tokens` (ids
@@ -15,7 +15,9 @@
 //! llama.cpp's converter lays a file out. `dense-35b` and `dense-h` write the large
 //! dense shapes (`Shape::dense_35b`, `Shape::dense_h`) a piece at a time, every
 //! matrix in the weight type `TYPE` (a ggml type name, as `q4_k`), with the MTP
-//! block, as `OUT_DIR/<shape>-<type>.gguf`.
+//! block, as `OUT_DIR/<shape>-<type>.gguf`; with `bytes`, with a byte-level vocabulary
+//! (`Shape::byte_vocab`), which the server's tokenizer reads, as
+//! `OUT_DIR/<shape>-<type>-bytes.gguf`, so that `ares` serves it.
 
 use std::path::PathBuf;
 
@@ -41,8 +43,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .find(|ty| ty.is_weight() && ty.name().eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("no weight type '{name}'"))?;
         let seed: u64 = args.get(3).map_or(Ok(1), |s| s.parse())?;
+        let byte_vocab = match args.get(4).map(String::as_str) {
+            None => false,
+            Some("bytes") => true,
+            Some(other) => return Err(format!("unknown switch '{other}' (bytes)").into()),
+        };
+        let shape = Shape { byte_vocab, ..shape };
         let model = Synthetic { shape, ..Synthetic::small(seed) }.types(Types::Weights(ty));
-        let path = out.join(format!("{kind}-{name}.gguf"));
+        let suffix = if byte_vocab { "-bytes" } else { "" };
+        let path = out.join(format!("{kind}-{name}{suffix}.gguf"));
         model.write_streamed(&path, Layout::Merged { block: true })?;
         println!("{}", path.display());
         return Ok(());
