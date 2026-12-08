@@ -263,7 +263,8 @@ async fn collect_one(mut reply: Generation, prompt_only: bool) -> Result<Collect
             Step::Progress(_) => {}
             Step::Pieces(pieces) => take(pieces),
             Step::Probs(more) => probs.extend(more),
-            Step::End(End { rest, finish, stop, usage, timings }) => {
+            Step::End(end) => {
+                let End { rest, finish, stop, usage, timings } = *end;
                 take(rest);
                 if prompt_only {
                     // The token the engine ran for is not part of the answer.
@@ -514,7 +515,8 @@ impl Chunks {
                     self.phase = Phase::Pull;
                     return Some(self.head.progress_chunk(&progress));
                 }
-                Phase::Ready(Step::End(End { rest, finish, stop, usage, timings })) => {
+                Phase::Ready(Step::End(end)) => {
+                    let End { rest, finish, stop, usage, timings } = *end;
                     self.enqueue(rest);
                     let finish = finish_reason(finish, self.calls);
                     self.phase = Phase::Finish { finish, stop, usage, timings };
