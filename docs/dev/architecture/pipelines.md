@@ -425,7 +425,8 @@ parentheses where an agent runs now):
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
   shared driver; step 10 points the mixture at the same builder. Test: Q3's models against the reference on CUDA (steps, drafts,
   replays, checkpoints, the layer split); MTP drafts change no token.
-- **Q8** (`ares-server`): a `qwen4exp` file without experts goes to the dense load; the
+- **Q8** (`ares-server`; *the self-check's roles: done*, a dense `qwen4exp` file is no mixture's
+  role in `selfcheck/found.rs`): a `qwen4exp` file without experts goes to the dense load; the
   self-check's roles and `ares setup`'s rule count the indexer's keys in VRAM and K and V in
   `--ram`. Test: the dispatch and the refusals on the host.
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`

@@ -833,8 +833,9 @@ the VRAM cap as for a server, sends the log beside the report and runs
   and why the engine cannot use it).
 - `found.rs` tells the models apart by their metadata (`qwen35` with 24 or 64
   blocks, `qwen4exp`, and Flash-Next's MTP block alone: `qwen4exp-mtp`, or
-  `qwen4exp` that `MtpWeights::is_block_file` takes); the files the user
-  documentation names are tried first.
+  `qwen4exp` that `MtpWeights::is_block_file` takes); a dense `qwen4exp` file
+  (a feed-forward width and no experts) is no mixture's role, whatever its layers
+  and width; the files the user documentation names are tried first.
 - `correct.rs` serves the 0.8B on each device and in both splits, asks
   `/v1/completions` for a greedy continuation with `n_probs`, and reads the
   prompt and that continuation through `ares_model::qwen35::Reference` in one
