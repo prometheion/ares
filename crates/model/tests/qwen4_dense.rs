@@ -308,6 +308,56 @@ fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
     assert_eq!(shape.attention.rope.sections, config.attention.rope.sections);
 }
 
+/// The tensors by role the dense pipeline reads of a dense Qwen4 are the file's: the stream
+/// mixers of every layer and of the head, the indexer of every attention layer, the dense
+/// feed-forward parts; a file with the n-gram block or with experts is refused by name.
+#[test]
+fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
+    use ares_model::dense::MixerTensors;
+    use ares_model::qwen4exp::weights::Mixer;
+    let model = dense(4, false);
+    let gguf = open("tensors", &model.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let same = |a: &ares_model::files::Matrix<'_>, b: &ares_model::files::Matrix<'_>| {
+        a.bytes().as_ptr() == b.bytes().as_ptr() && a.bytes().len() == b.bytes().len()
+    };
+    let tensors = weights.clone().dense_tensors().expect("a dense model");
+    assert!(tensors.output_norm.is_empty() && tensors.mtp.is_none());
+    assert!(same(tensors.output.as_ref().unwrap(), &weights.output));
+    let head = tensors.head_mixer.as_ref().expect("the head's mixer");
+    assert!(same(&head.down, &weights.output_mixer.down) && head.inject.is_none());
+    for (layer, (t, w)) in tensors.layers.iter().zip(&weights.layers).enumerate() {
+        let streams = t.streams.as_ref().expect("the stream mixers");
+        assert!(same(&streams.mixer.up, &w.attn_mixer.up), "layer {layer}");
+        assert!(same(&streams.ffn.down, &w.ffn_mixer.down), "layer {layer}");
+        assert_eq!(streams.mixer.norm, w.attn_mixer.norm, "layer {layer}");
+        match (&t.mixer, &w.mixer) {
+            (MixerTensors::Attention(a), Mixer::Attention(b)) => {
+                let ix = a.indexer.as_ref().expect("the indexer");
+                assert!(same(&ix.q, &b.indexer_q) && same(&ix.k, &b.indexer_k), "layer {layer}");
+                assert_eq!(ix.k_norm, b.indexer_k_norm, "layer {layer}");
+                assert!(same(&a.q, &b.q) && same(&a.out, &b.out), "layer {layer}");
+            }
+            (MixerTensors::Recurrent(a), Mixer::Recurrent(b)) => {
+                assert!(same(&a.qkv, &b.qkv) && same(&a.out, &b.out), "layer {layer}");
+                assert_eq!(a.a, b.a, "layer {layer}");
+            }
+            _ => panic!("layer {layer}: another kind"),
+        }
+    }
+    let with_ngram = dense(4, true);
+    let gguf = open("tensors-ngram", &with_ngram.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
+    assert!(err.to_string().contains("n-gram"), "{err}");
+    let mixture = Synthetic::small(4);
+    let gguf = open("tensors-experts", &mixture.bytes());
+    let config = Config::from_gguf(&gguf).expect("config");
+    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
+    assert!(err.to_string().contains("experts") || err.to_string().contains("n-gram"), "{err}");
+}
+
 /// `gguf`'s file again, without the keys in `drop` and with what `add` adds: a file the made-up
 /// writer does not write.
 fn rewritten(gguf: &Gguf, drop: &[&str], add: impl FnOnce(GgufBuilder) -> GgufBuilder) -> Vec<u8> {

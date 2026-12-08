@@ -31,6 +31,12 @@ pub enum Error {
          runs the models with experts"
     )]
     Dense,
+    /// What the dense pipeline does not run of a `qwen4exp` file: experts, or the n-gram block.
+    #[error("the dense pipeline runs dense qwen4exp models without {what}")]
+    NotDense {
+        /// What the file has.
+        what: &'static str,
+    },
     /// A token id that is not in the vocabulary.
     #[error("token {token} is outside the vocabulary of {n_vocab}")]
     Token {

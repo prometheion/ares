@@ -970,3 +970,102 @@ fn ngram_weights<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Ngra
         conv: t.floats(&name("ple_conv1d.weight"), &[kernel as u64, wide as u64])?,
     })
 }
+
+// What the dense pipeline reads of a dense `qwen4exp` model is its tensors by role
+// (`crate::dense::tensors`, Q7 of `docs/dev/architecture/pipelines.md`): the names of the file
+// stay here.
+
+impl<'g> Weights<'g> {
+    /// The tensors by role of a dense model, which the dense pipeline reads: every layer's
+    /// stream mixers, its recurrent or attention part with the indexer, and its dense
+    /// feed-forward part, and the mixer in front of the head. A layer with experts, or the
+    /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them
+    /// yet: its adapter for the dense pipeline is still to come (pipelines.md, Q7).
+    pub fn dense_tensors(self) -> Result<crate::dense::Tensors<'g>> {
+        use crate::dense::{
+            AttentionTensors, FfnTensors, IndexerTensors, LayerStreams, LayerTensors, MixerTensors,
+            RecurrentTensors, Tensors,
+        };
+        if self.ngram_table.is_some() || self.layers.iter().any(|l| l.ngram.is_some()) {
+            return Err(Error::NotDense { what: "the n-gram block (ple.*)" });
+        }
+        let layers = self
+            .layers
+            .into_iter()
+            .map(|l| {
+                let ffn = match l.ffn {
+                    FeedForwardWeights::Dense(d) => {
+                        FfnTensors { gate: d.gate, up: d.up, down: d.down }
+                    }
+                    FeedForwardWeights::Experts(_) => {
+                        return Err(Error::NotDense { what: "experts" });
+                    }
+                };
+                let mixer = match l.mixer {
+                    Mixer::Recurrent(r) => {
+                        let RecurrentWeights {
+                            qkv,
+                            gate,
+                            conv,
+                            dt_bias,
+                            a,
+                            beta,
+                            alpha,
+                            norm,
+                            out,
+                        } = r;
+                        MixerTensors::Recurrent(RecurrentTensors {
+                            qkv,
+                            gate,
+                            conv,
+                            dt_bias,
+                            a,
+                            beta,
+                            alpha,
+                            norm,
+                            out,
+                        })
+                    }
+                    Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
+                        q: a.q,
+                        k: a.k,
+                        v: a.v,
+                        out: a.out,
+                        q_norm: a.q_norm,
+                        k_norm: a.k_norm,
+                        indexer: Some(IndexerTensors {
+                            q: a.indexer_q,
+                            k: a.indexer_k,
+                            q_norm: a.indexer_q_norm,
+                            k_norm: a.indexer_k_norm,
+                        }),
+                    }),
+                };
+                Ok(LayerTensors {
+                    mixer_norm: Vec::new(),
+                    ffn_norm: Vec::new(),
+                    mixer,
+                    ffn,
+                    streams: Some(LayerStreams {
+                        mixer: l.attn_mixer.into(),
+                        ffn: l.ffn_mixer.into(),
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensors {
+            embedding: self.token_embd,
+            output_norm: Vec::new(),
+            output: Some(self.output),
+            layers,
+            mtp: None,
+            head_mixer: Some(self.output_mixer.into()),
+        })
+    }
+}
+
+impl<'g> From<StreamMixer<'g>> for crate::dense::StreamMixerTensors<'g> {
+    fn from(m: StreamMixer<'g>) -> Self {
+        Self { norm: m.norm, down: m.down, up: m.up, inject: m.inject }
+    }
+}

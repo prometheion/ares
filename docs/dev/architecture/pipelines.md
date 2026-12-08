@@ -416,7 +416,10 @@ parentheses where an agent runs now):
   mixture's).
 - **Q7** (`qwen4exp`; *begun*: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
-  of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4):
+  of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
+  and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
+  of several streams (`LayerTensors::streams`, `Tensors::head_mixer`) and of the indexer
+  (`AttentionTensors::indexer`); a layer with experts or the n-gram block is refused by name):
   the one Qwen4 builder of its non-feed-forward halves over Q6's blocks,
   as the dense pipeline's `DenseArchitecture` (one card and the layer split; the tensor split,
   through `TENSOR_SPLIT = false`, and `ple.*` refused by name), and the MTP adapter for the
