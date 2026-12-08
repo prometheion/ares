@@ -471,8 +471,12 @@ parentheses where an agent runs now):
   and refused by name: a dense Qwen4's MTP block and image tower); the dispatch sends a
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
   its indexer in the log, a sequence capped at the indexer's dense limit; `ares setup`'s rule
-  plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). K and
-  V stay in VRAM until Q9. Tests: the dispatch, the cap and the refusals on the host; T1 served
+  plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
+  no single device holds a model whose architecture does not run under a tensor split
+  (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
+  outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
+  by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
+  the cap, the split by layers and the refusals on the host; T1 served
   by the `ares` binary on CUDA (`server/tests/real_qwen4_dense.rs`).
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`
   capability, the `before_step` and `make_room` hooks in the shared frame (step 9), the dense

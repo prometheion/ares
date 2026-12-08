@@ -313,6 +313,26 @@ impl Asked {
                 "--expert-prune does nothing for this model: it has no mixture of experts",
             ));
         }
+        // An architecture whose layers read or write the residual stream their own way runs on
+        // one device or split by layers (`DenseArchitecture::TENSOR_SPLIT`); a tensor split
+        // and its shares of the attention heads are refused by its name before a device is
+        // touched, as the plan and the part would refuse them after.
+        if !A::TENSOR_SPLIT {
+            if options.split == Some(SplitKind::Tensor) {
+                return Err(refuse(format!(
+                    "--split tensor: a {} model does not run under a tensor split yet; split it \
+                     by layers (--split layer)",
+                    A::NAME
+                )));
+            }
+            if options.attention != AttentionShares::ByContext {
+                return Err(refuse(format!(
+                    "shares of the attention heads are for a tensor split, which a {} model does \
+                     not run yet",
+                    A::NAME
+                )));
+            }
+        }
         // Where K and V lie is the attention kind's, read from the metadata as for every
         // pipeline (`plan::AttentionKind`): this one keeps all of them in VRAM. An indexed
         // attention would take its K and V in RAM by the shared plan (`plan::KvRam::new` with no
@@ -513,7 +533,9 @@ impl<A: DenseArchitecture> Planning<'_, A> {
     }
 
     /// The split, as asked, or one device if one holds the model with a
-    /// useful context, else a tensor split; with why, for the log.
+    /// useful context, else a tensor split, or a split by layers for an
+    /// architecture that does not run under a tensor split
+    /// (`DenseArchitecture::TENSOR_SPLIT`); with why, for the log.
     fn split(
         &self,
         options: &LoadOptions,
@@ -542,7 +564,11 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                 for candidate in devices {
                     alone |= self.holds(std::slice::from_ref(candidate), &Spread::Single)?;
                 }
-                if alone { SplitKind::Single } else { SplitKind::Tensor }
+                match (alone, A::TENSOR_SPLIT) {
+                    (true, _) => SplitKind::Single,
+                    (false, true) => SplitKind::Tensor,
+                    (false, false) => SplitKind::Layer,
+                }
             }
         };
         let why = match (options.split, split) {
@@ -1128,6 +1154,48 @@ mod tests {
         assert!(
             !super::super::dense_qwen4(&open("mixture", mixture.bytes_merged(None, true))).unwrap()
         );
+    }
+
+    /// Review B of the mixture pipeline's part 2, finding 1: a dense Qwen4 runs on one device or
+    /// split by layers (`DenseArchitecture::TENSOR_SPLIT` is false), so where no single device
+    /// holds it the load chooses a split by layers, and `--split tensor` or shares of the
+    /// attention heads are refused by its name before a device is touched.
+    #[test]
+    fn a_dense_qwen4_no_single_device_holds_is_split_by_layers() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(3) };
+        let path = std::env::temp_dir().join("ares-server-dense-qwen4-split.gguf");
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let options = LoadOptions { parallel: Some(64), ..LoadOptions::new("dense.gguf") };
+        let outlook = |devices: &[DeviceFacts], options: &LoadOptions| {
+            super::super::outlook::dense(&gguf, options, devices).unwrap()
+        };
+        let big = DeviceFacts { room: 64 << 30, ..device(None) };
+        let alone = outlook(std::slice::from_ref(&big), &options);
+        assert_eq!(alone.split, SplitKind::Single);
+        assert!(alone.context > 0 && alone.needs > 0);
+        // Two devices, each with the headroom and 85 % of what the model needs on one.
+        let room = VRAM_HEADROOM + alone.needs * 85 / 100;
+        let two = [
+            DeviceFacts { room, ..device(None) },
+            DeviceFacts { ordinal: 1, room, ..device(None) },
+        ];
+        let found = outlook(&two, &options);
+        assert_eq!(found.split, SplitKind::Layer);
+        assert_eq!(found.devices, [0, 1]);
+        assert!(found.context > 0, "no context split by layers: {found:?}");
+
+        let tensor = LoadOptions { split: Some(SplitKind::Tensor), ..options.clone() };
+        let shares =
+            LoadOptions { attention: AttentionShares::Given(vec![0.5, 0.5]), ..options.clone() };
+        for (asked, says) in [(&tensor, "--split tensor: a qwen4exp model"), (&shares, "qwen4exp")]
+        {
+            let refused =
+                super::super::outlook::check(&gguf, asked, false).unwrap_err().to_string();
+            assert!(refused.contains(says) && refused.contains("tensor split"), "{refused}");
+            assert!(super::super::outlook::dense(&gguf, asked, &two).is_err());
+        }
     }
 
     /// Review 1 of #257: a named context whose pages pass a device's largest buffer is refused
