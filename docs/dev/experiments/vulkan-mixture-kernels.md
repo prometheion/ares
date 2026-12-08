@@ -53,6 +53,39 @@ time), and the experts of 8 rows (1.6 to 1.8 times CUDA's, whose 8-row kernels a
 | block scores, one row of 262144 cells | 804.8 | 113.3 | 7.10 |
 | selection, one row of 262144 cells | 350.3 | 207.2 | 1.69 |
 
+## The fused read of a stream mixer, first version (2026-12-08)
+
+`crates/vulkan/examples/vk_mixer_read_bench.rs` (branch `gpu/mixture-traits`): a read of a mixer
+fused (`Q4Kernels::read_down`, `read_up`) against the separate kernels a read runs otherwise
+(`stream_write_norm`, `matvec_exact` of `down`, `squash`, `matvec_exact` of `up` and `inject`,
+`mix_quant`), at the shapes of `ares-cuda`'s `mixer_read_bench`, the matrices walked from a pool
+of 512 MiB, bursts of 16 reads timed by events, the fastest of 10. Local cards under
+`quiet.sh exclusive` and the GPU lock, load 1.39 at the start and 1.33 at the end; the LLM host
+under its exclusive lock, load 9.39 at the start (the one-minute mean after a build; 1.64 over
+15 minutes) and 4.27 at the end. Microseconds a read, and the separate kernels' time over the
+fused read's:
+
+| device | Flash-Next 4x2560x320 Q8_0, 1 / 8 rows | BF16, 1 / 8 rows | 35B 4x2048x256 Q8_0, 1 / 8 rows | BF16, 1 / 8 rows |
+| --- | --- | --- | --- | --- |
+| RTX 4070 | 201 vs 89 (0.44x) / 283 vs 133 (0.47x) | 172 vs 74 (0.43x) / 271 vs 96 (0.36x) | 144 vs 70 (0.49x) / 232 vs 107 (0.46x) | 143 vs 59 (0.42x) / 231 vs 75 (0.33x) |
+| RTX 3060 | 385 vs 121 (0.31x) / 714 vs 243 (0.34x) | 375 vs 96 (0.25x) / 715 vs 168 (0.24x) | 300 vs 96 (0.32x) / 570 vs 191 (0.33x) | 300 vs 77 (0.26x) / 569 vs 129 (0.23x) |
+| RTX 5060 Ti | 239 vs 91 (0.38x) / 402 vs 164 (0.41x) | 228 vs 100 (0.44x) / 386 vs 149 (0.39x) | 146 vs 70 (0.48x) / 240 vs 130 (0.54x) | 139 vs 80 (0.57x) / 233 vs 115 (0.49x) |
+| Arc iGPU (Arrow Lake) | 10448 vs 1935 (0.19x) / 21347 vs 6242 (0.29x) | 10162 vs 428 (0.04x) / 21059 vs 3536 (0.17x) | 7551 vs 1381 (0.18x) / 15398 vs 4439 (0.29x) | 7404 vs 326 (0.04x) / 15248 vs 2359 (0.15x) |
+
+The first version is two to five times slower than the separate kernels on every device, so it is
+not chosen (`ares_gpu::MixerKernels::reads_fused` is false on Vulkan; its kernels are held to
+CUDA's by `crates/gpu/tests/mixture_traits.rs`). Why: it decodes every weight from device memory
+by the type at run time (`weight_value.glsl`, a switch and a few dependent loads per value), where
+CUDA's stages each block's share of the matrices in shared memory with wide asynchronous copies
+and decodes there with a decoder inlined per type; and its second launch has one workgroup per 32
+values of a stream (80 for Flash-Next), each decoding `hc * 32` rows of `up` one value after the
+other, which leaves the device mostly waiting on loads. The rework: stage the matrices in shared
+memory with 16-byte loads all issued at once, a decoder per type, and the second launch over more
+workgroups.
+
+On the iGPU the separate kernels of Q8_0 run at 1 to 4 GB/s: the exact products at the required
+subgroup width of 32 (#256).
+
 ## How a step hands the experts their misses (#214, 2026-12-08)
 
 `crates/vulkan/examples/vk_handoff_bench.rs`: a step of 40 layers, each a router (a fill of 1 MiB

@@ -351,6 +351,92 @@ fn mixer_step<B: Gpu>(device: &B::Device) -> Written {
     }
 }
 
+/// A matrix of `rows` rows of `values` values in `ty` (Q8_0, BF16 or F32), small values.
+fn matrix(rng: &mut Rng, ty: GgmlType, rows: usize, values: usize) -> Vec<u8> {
+    match ty {
+        GgmlType::Q8_0 => rng.q8_0(rows * values),
+        GgmlType::BF16 => rng
+            .floats(rows * values)
+            .iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect(),
+        _ => floats(&rng.floats(rows * values).iter().map(|x| x / 16.0).collect::<Vec<_>>()),
+    }
+}
+
+/// A fused read of a mixer of four streams of 512 values and a rank of 64 for `rows` rows: the
+/// write of the last half block, the norm, `down` and `inject` (`read_down`), then the squash,
+/// `up`, the gated mean as quantized activations and the inject values (`read_up`). Vulkan's
+/// fused read is not its choice (`reads_fused` is false: it is slower than the separate
+/// kernels), but its kernels run through the trait all the same.
+fn fused_step<B: Gpu>(device: &B::Device, rows: u32, types: [GgmlType; 3]) -> Written {
+    let (hc, n, rank) = (4u32, 512u32, 64u32);
+    let mixer = <B::MixerKernels as MixerKernels<B>>::load(device).unwrap();
+    let wide = (rows * hc * n) as usize;
+    let mut rng = Rng(41 + u64::from(rows));
+    let mut s = Step::<B>::new(device);
+    let r_src = s.put(&floats(&rng.floats(wide)));
+    let r_dst = s.zeros(4 * wide as u64);
+    let own = s.put(&floats(&rng.floats((rows * n) as usize)));
+    let inj = s.put(&floats(&rng.floats((rows * hc) as usize)));
+    let norm = s.put(&floats(&rng.floats((hc * n) as usize)));
+    let xn = s.zeros(4 * wide as u64);
+    let [down_ty, inject_ty, up_ty] = types;
+    let down = s.put(&matrix(&mut rng, down_ty, rank as usize, (hc * n) as usize));
+    let inject = s.put(&matrix(&mut rng, inject_ty, hc as usize, (hc * n) as usize));
+    let up = s.put(&matrix(&mut rng, up_ty, (hc * n) as usize, rank as usize));
+    let partials = s.zeros(4 * <B::MixerKernels as MixerKernels<B>>::read_partials(rows, hc, rank));
+    let layout = ares_quant::act::Layout::of(u64::from(rows * n));
+    let act = s.zeros(layout.bytes);
+    let inj_out = s.zeros(u64::from(4 * rows * hc));
+    unsafe {
+        mixer
+            .read_down(
+                &s.stream,
+                s.at(r_src),
+                s.at(r_dst),
+                Some(ares_gpu::ReadWrite { own: Some(s.at(own)), inj: s.at(inj), peer: None }),
+                Some((
+                    s.at(norm),
+                    s.at(xn),
+                    MixerMatrix { ptr: s.at(down), ty: down_ty },
+                    Some(MixerMatrix { ptr: s.at(inject), ty: inject_ty }),
+                )),
+                s.at(partials),
+                rows,
+                hc,
+                n,
+                rank,
+                1e-6,
+            )
+            .unwrap();
+        mixer
+            .read_up(
+                &s.stream,
+                s.at(xn),
+                s.at(partials),
+                MixerMatrix { ptr: s.at(up), ty: up_ty },
+                s.at(act),
+                Some(s.at(inj_out)),
+                None,
+                rows,
+                hc,
+                n,
+                rank,
+            )
+            .unwrap();
+    }
+    Written {
+        floats: vec![
+            ("r", s.read_floats(r_dst, wide)),
+            ("xn", s.read_floats(xn, wide)),
+            ("mean", s.read_floats_at(act, layout.values_at as usize, (rows * n) as usize)),
+            ("inject", s.read_floats(inj_out, (rows * hc) as usize)),
+        ],
+        words: Vec::new(),
+    }
+}
+
 /// The two backends' results agree: values within `1e-4` of the largest of their buffer,
 /// words exactly.
 fn agree(what: &str, cuda: &Written, vulkan: &Written) {
@@ -368,7 +454,7 @@ fn agree(what: &str, cuda: &Written, vulkan: &Written) {
 }
 
 /// What Vulkan does not have, it refuses by name: the many-row experts, the experts and their
-/// price in RAM, the fused read and the exchange of two devices.
+/// price in RAM, and the exchange with a peer device (alone or in a fused read).
 fn vulkan_refusals(device: &ares_vulkan::Device) {
     let rows = <<Vulkan as Gpu>::ExpertRowKernels as ExpertRowKernels<Vulkan>>::load(device);
     let error = rows.unwrap_err().to_string();
@@ -380,15 +466,26 @@ fn vulkan_refusals(device: &ares_vulkan::Device) {
     let stream = ares_vulkan::Stream::new(device).unwrap();
     let null = ares_gpu::DevicePtr::NULL;
     let matrix = MixerMatrix { ptr: null, ty: GgmlType::F32 };
+    // A read that exchanges with a peer is refused before anything is launched.
+    let peer = ares_gpu::Departure { data: null, flags: null, token: 1 };
     let error = unsafe {
         MixerKernels::<Vulkan>::read_up(
-            &q4, &stream, null, null, matrix, null, None, None, 1, 4, 256, 32,
+            &q4,
+            &stream,
+            null,
+            null,
+            matrix,
+            null,
+            None,
+            Some(peer),
+            1,
+            4,
+            256,
+            32,
         )
     };
-    if !MixerKernels::<Vulkan>::reads_fused(&q4, 4, 256, 32, &[GgmlType::F32]) {
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("fused read"), "{error}");
-    }
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("peer"), "{error}");
     let error = unsafe {
         ExchangeKernels::<Vulkan>::route_recv(
             &q4,
@@ -426,6 +523,17 @@ fn the_experts_and_the_mixer_give_the_same_on_both_backends_through_the_traits()
         agree(&format!("experts of {rows} rows"), cuda, &expert_step::<Vulkan>(&vulkan, rows));
     }
     agree("mixer", &mixer_cuda, &mixer_step::<Vulkan>(&vulkan));
+    let q8 = GgmlType::Q8_0;
+    for types in [[q8, q8, q8], [GgmlType::BF16, GgmlType::F32, q8]] {
+        for rows in [1, 3, 8] {
+            let what = format!("fused read of {rows} rows, {types:?}");
+            agree(
+                &what,
+                &fused_step::<Cuda>(&cuda, rows, types),
+                &fused_step::<Vulkan>(&vulkan, rows, types),
+            );
+        }
+    }
     vulkan_refusals(&vulkan);
     // Keep the device to the end of the process (see `leave`).
     std::mem::forget(vulkan);

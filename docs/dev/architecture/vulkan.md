@@ -549,7 +549,7 @@ same references.
 | Choice of the expert kernels (`ExpertKernels`) | `choice`, `keep_choice`, `measure` with `ExpertChoice` and `ExpertSample` | which of CUDA's forms of the decode kernels (same bits) runs a shape, measured at load | has: one form, so `measure` probes nothing and chooses the default |
 | Experts, decode (`ExpertKernels::experts`) | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4 and 8 rows, every weight type; the speed forms `_w4_`, `_whole_`, `_rows_`, `down_fields_q2_0` (same bits) | the picked experts of up to 8 rows through the slot table, the wait for a missing expert, the host share | has, in one form per type (below) |
 | Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows: the picks sorted by expert on the device, tile kernels on the tensor cores | missing |
-| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all but the fused read (`Q4Kernels`, below): a read runs unfused (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`); `read_down`, `read_up` missing |
+| Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` (the fused read of every type) | the hyper-connections (hc) of every half block, the head's mixer, the MTP block's input | has all; the fused read (`q4_read_down.comp`, `q4_read_up.comp`, without a peer) is a first version two to five times slower than the separate kernels, so a read runs those (`stream_norm`, `matvec_exact`, `squash`, `matvec_exact`, `mix_quant`; `reads_fused` is false, below) |
 | Shared expert's gate (`Q4Kernels`) | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer (`Q4Kernels`) | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA: the pooled keys, the block scores, the picks as lists of cell ranges handed to the attention plan | has (below) |
 | N-gram rows (`Q4Kernels`) | `ngram_decode`, `ngram_gate`, `ngram_window`, `ngram_commit` | the hashed n-gram embedding's rows the host fetched, its gate, its convolution and history | has, the rows in every weight type |
@@ -581,6 +581,15 @@ a `HostGate`, a timeline semaphore the host signals once it has written the miss
 reads them (213 to 226 us a layer on the Arc iGPU against 246 to 334 split; on one queue an upload
 cannot run behind a closed gate, so a discrete card cannot take it). Nothing that waits for the
 queue may run while a gate holds it.
+
+**The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
+`q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
+(refused by name), for up to eight streams of up to 4096 values and a rank of up to 512, every
+weight type decoded by `weight_value.glsl`, held to CUDA's within 1.3e-6 of the largest value
+(`crates/gpu/tests/mixture_traits.rs`). It reads each matrix once for the rows of a step, but
+decodes from device memory where CUDA stages the matrices in shared memory, and runs two to five
+times slower than the separate kernels on every device measured, so `ares_gpu` does not choose it
+(`reads_fused` is false); the rework is in the experiments file.
 
 **The router and the experts' decode kernels** (`src/experts.rs`, `shaders/expert_route.comp`,
 `shaders/expert_ffn.glsl`) have CUDA's entry points and arguments, record, slots and host
