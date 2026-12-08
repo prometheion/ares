@@ -1011,7 +1011,7 @@ mod tests {
     /// the follow's uploads and key inputs, 18 MiB more: `mtp::KEY_LAUNCHES`).
     #[test]
     fn the_mtp_blocks_steps_that_only_write_keys_keep_buffers_for_keys_alone() {
-        use crate::qwen4exp::device::mtp::block_options;
+        use crate::mixture::mtp::block_options;
         let path = std::env::temp_dir().join(format!("frame-mtp-{}.gguf", std::process::id()));
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
         let config = Config::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();

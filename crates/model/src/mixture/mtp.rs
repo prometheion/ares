@@ -69,8 +69,8 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{Extent, PageArray, PageGroup};
+use crate::mixture::load::Mat;
 use crate::qwen4exp::Config;
-use crate::qwen4exp::device::load::Mat;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::MtpWeights;
 

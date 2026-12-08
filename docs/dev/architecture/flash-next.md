@@ -583,7 +583,7 @@ those go to the CPU whatever the cost model said, and the VRAM tier never evicts
 The refusals name the limit: the card, the slots its bytes hold per layer and what a
 layer needs, or the RAM the floors need (then `--ram`).
 
-**The prefix cache** (`crates/model/src/qwen4exp/device/resume.rs`, on the
+**The prefix cache** (`crates/model/src/mixture/resume.rs`, on the
 shared slot block). Flash-Next takes part as the 27B does, with the levels in
 RAM and on SSD; what differs is what a checkpoint and a page hold:
 

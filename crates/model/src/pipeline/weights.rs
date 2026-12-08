@@ -2,7 +2,7 @@
 //! allocation (the driver rounds every allocation up, and a model has hundreds of tensors), each
 //! tensor at a multiple of [`ALIGN`] bytes ([`Arena`]), and a matrix there as the kernels read it
 //! ([`Mat`]). What a pipeline puts where (which rows of which tensor a device of a split holds,
-//! and in which layout) is its own (`dense/load.rs`, `qwen4exp/device/load.rs`); where the bytes
+//! and in which layout) is its own (`dense/load.rs`, `mixture/load.rs`); where the bytes
 //! come from and how they are uploaded is `blocks/arena.rs`.
 
 use std::ops::Range;

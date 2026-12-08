@@ -218,9 +218,9 @@ marks a line that only a GPU run can settle or check.
       reporter's timeline (SIGTERM shortly after an engine failure and its reload). It did not abort
       here; the orderly `_exit` now ends the process without those handlers. Open: what keeps
       Flash-Next's memory after its runtime is dropped when the stop meets a fill of the tiers
-      (`qwen4exp/device/runtime/parts.rs`, the expert store's threads), and why that stop takes
+      (`mixture/runtime/parts.rs`, the expert store's threads), and why that stop takes
       35 s. Still unexplained: what aborts on the reporter's machine. The suspects the code leaves: the
-      watch of the machine's memory upgrades Flash-Next's flow (`qwen4exp/device/runtime/parts.rs`,
+      watch of the machine's memory upgrades Flash-Next's flow (`mixture/runtime/parts.rs`,
       `on_experts`) and can hold, and then free, the tier of experts on its own thread after the
       engine's ordered stop; a device thread that did not stop in time (`GpuExecutor::shutdown`); a
       panic in the drain of a large prompt cache. A logged "panicked" line in the reporter's log, or
@@ -386,7 +386,7 @@ Wrong behaviour:
       `dev/architecture/flash-next.md` which paths are reproducible. The CPU computing misses
       (two runs differ by KL 0.0063, top-1 96.8 %) and a wide step's `red.add` in arrival order
       (KL 0.0065) are accepted by the owner's rule (2026-11-23). Files:
-      `crates/model/src/qwen4exp/device/session.rs`, `crates/model/examples/qwen4exp_prune/`.
+      `crates/model/src/mixture/session.rs`, `crates/model/examples/qwen4exp_prune/`.
 - [ ] GPU. The 27B, seen 2026-11-17 (main 6bcc626 as well): with `max_tokens` 40 the first greedy
       reply to `real_drafts.rs`' German question after a start (IQ2_XXS, one card, fast kernels) and
       the same request again, its prefix from the cache, are different tokens (hashes
@@ -434,7 +434,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
 - [ ] Left of step 5 of the shared layer, the token rows: DFlash's newest token and mask rows are
       still decoded on the host for every pass (both models). Files:
       `crates/model/src/dflash/device.rs` (`pass_layers`), `dense/part/dflash.rs`,
-      `qwen4exp/device/part/dflash.rs`, `crates/model/src/blocks/rows.rs`.
+      `mixture/part/dflash.rs`, `crates/model/src/blocks/rows.rs`.
       *Not done on `fix/model-sweep` (2026-11-25):* what it takes: `pass_layers` writes a pass's
       `block` rows per sequence on the host (the newest token's row decoded through the `embed`
       callback, then the mask row) and uploads them, 16 rows of `n_embd` f32 a sequence (320 KiB
@@ -447,7 +447,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       (`Group::ahead` is planned for rows within the limit only; the lists are made on the
       device from the table, which still names the exact entry). A shadow row of the table for
       such rows would close it. Files: `crates/model/src/blocks/kv.rs`, `blocks/forms.rs`,
-      `crates/model/src/qwen4exp/device/part.rs` (`build_plan`). *Not done on `fix/model-sweep`
+      `crates/model/src/mixture/part.rs` (`build_plan`). *Not done on `fix/model-sweep`
       (2026-11-25).*
 - [ ] Transit adoption (`transit_adopt`, the prompt chunks' experts taking VRAM slots after a
       wide step) asks only "hotter than the coldest member" (with the swap margin when the member
@@ -464,8 +464,8 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       in VRAM for nothing. Open only as a measurement (adoptions per prompt and the decode after it
       with the margin on both), if someone doubts it.
 - [ ] The MTP block's experts are not in the usage profile (they are filled in the order of their
-      numbers at the start). Files: `crates/model/src/qwen4exp/device/usage.rs`,
-      `qwen4exp/device/feed.rs` (`fill_mtp`), `crates/runtime/src/expert_store/profile.rs`.
+      numbers at the start). Files: `crates/model/src/mixture/usage.rs`,
+      `mixture/feed.rs` (`fill_mtp`), `crates/runtime/src/expert_store/profile.rs`.
       *Looked at on `fix/model-sweep` (2026-11-25), not a gap:* the MTP block's layer is resident
       (`feed.rs`, `spec_of(.., true)`; its bytes, every expert, come out of the device's budget
       before the tiers), and `fill_mtp` brings all of its experts when the parts open, before the
@@ -474,7 +474,7 @@ Gaps a few hours close: a missing option, a limit, a test, a doc, a leftover of 
       resident (a block larger than VRAM), which nothing plans.
 - [ ] Float experts beyond the f16 range are not caught in the many-row kernels (`WeightRange` is
       applied to the dense matrices and the router only). Files:
-      `crates/model/src/qwen4exp/device/load.rs`, `qwen4exp/device/part/wide.rs`,
+      `crates/model/src/mixture/load.rs`, `mixture/part/wide.rs`,
       `crates/cuda/src/experts.rs`.
       *Looked at on `fix/model-sweep` (2026-11-25), not done:* the many-row kernels turn a float
       expert's weights into f16 (`EngMmFloat`, `mm_types_more.cuh`; beyond 65504 an infinity). The
@@ -538,7 +538,7 @@ Runs on a GPU with no code to write; the place each result goes is the experimen
 ### Flash-Next, other
 - [ ] Flash-Next with several sequences: a generated row is planned alone (no prefix read
       together with other sequences, `alone_pieces`); its cost with three sequences was not
-      measured. Then, if it pays: `crates/model/src/qwen4exp/device/part.rs` (`build_plan`),
+      measured. Then, if it pays: `crates/model/src/mixture/part.rs` (`build_plan`),
       `blocks/kv.rs` (`plan_rows`).
 - [ ] Left of K and V in `q7` to `q4` (done 2026-11-16): the share of drafts accepted with the
       MTP block's `q4` K and V was not measured on Flash-Next (`blocks/mtp.rs`, `MTP_KV`).
@@ -659,7 +659,7 @@ Pieces of real work, days each, in the order of work where the owner placed them
       the decode kernels take (the pass's `MAX_BATCH`). And the last request's end state is not on
       the drive after an engine ends: its save waits for a record that does not come, so a next turn
       after a restart resumes at its prompt's anchor and computes the reply's rows once; a record of
-      copies alone at the drain would write it. Files: `crates/model/src/qwen4exp/device/runtime.rs`
+      copies alone at the drain would write it. Files: `crates/model/src/mixture/runtime.rs`
       (`saves_inside_steps`), `crates/runtime/src/cache/ssd/pump.rs` (`drain`).
 - [ ] Reuse of K/V blocks away from the prefix, as CacheBlend does, opt-in like pruning (the owner,
       2026-11-18; approximate: the output diverges, measured and bounded by a dial, off by
@@ -869,7 +869,7 @@ TokenWing): [`dev/studies/engines-survey.md`](dev/studies/engines-survey.md).
       row of VRAM (the step's staged and decoded rows, plans, predictions) and 28 KiB of page-locked
       RAM; the parcels of a split by layers (80 KiB a row of VRAM on the receiving card and as much
       page-locked RAM); the step's inputs in page-locked RAM (about 20 KiB a row a part). Files:
-      `qwen4exp/device/runtime.rs`, `runtime/plan.rs`, `part.rs` (`inbox_host`).
+      `mixture/runtime.rs`, `runtime/plan.rs`, `part.rs` (`inbox_host`).
 - [ ] Decode waits for the drive: 2-7 % of the picks come from the file (17-25 reads a token
       at 3.3-4.6 ms each, 27-90 MB a token), and the layers waited 64 ms a token of 77 on
       German prose. The read-ahead of predictions was used 50-63 % where it read, but few

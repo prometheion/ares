@@ -227,7 +227,7 @@ slots of its expert cache that it lends for the chunk and refills after (Strata
   (`ExpertStore::scratch_floor`; test
   `a_streaming_step_of_many_rows_beside_a_loan_of_all_it_can_give_ends`), so it lends
   `(max_rows - 1) * top_k` slots per layer fewer than a store with the CPU half. The width
-  of a prompt's step (`batch_rows`, `qwen4exp/device/runtime/plan.rs`) still counts a row's
+  of a prompt's step (`batch_rows`, `mixture/runtime/plan.rs`) still counts a row's
   picks as the floor in every mode: under `Serve::Stream` (a measurement mode, not the
   server's) it plans with more lendable VRAM than the store gives.
 - *The way back.* The slots go back, empty, at the end of the first step that does not run

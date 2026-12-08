@@ -50,9 +50,9 @@ use super::{
     ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
     wide,
 };
+use crate::mixture::load::{CoreW, DeviceWeights, Mat};
+use crate::mixture::prune::PartPrune;
 use crate::qwen4exp::Config;
-use crate::qwen4exp::device::load::{CoreW, DeviceWeights, Mat};
-use crate::qwen4exp::device::prune::PartPrune;
 use crate::qwen4exp::weights::MtpWeights;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and

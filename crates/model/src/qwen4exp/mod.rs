@@ -8,7 +8,6 @@
 //! the mixture pipeline refuses by name ([`Config::mixture_only`]).
 
 pub mod config;
-pub mod device;
 mod error;
 pub mod reference;
 pub mod synthetic;
@@ -21,3 +20,9 @@ pub use reference::{
     Window,
 };
 pub use weights::{MtpWeights, Weights};
+
+/// The mixture pipeline ([`crate::mixture`]) under the name its callers know: a `qwen4exp` file
+/// with experts runs there (`docs/dev/architecture/pipelines.md`, step 10).
+pub mod device {
+    pub use crate::mixture::*;
+}

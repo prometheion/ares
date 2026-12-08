@@ -28,7 +28,7 @@ changes the same files.
 
 - `qwen35/device/` (about 9 500 lines; `dense/` since step 2 below): the dense models, Qwen3.5-0.8B and Qwen3.8-27B. Generic
   over the backend (`B: ares_gpu::Gpu`), so it runs on CUDA and on one Vulkan device.
-- `qwen4exp/device/` (about 19 500 lines): the mixtures, Qwen3.8-Flash-Next and
+- `qwen4exp/device/` (about 19 500 lines; `mixture/` since step 10 below): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. CUDA only: it calls `ares-cuda` directly (the expert kernels, the
   indexer's kernels, `Q4Kernels`).
 
@@ -46,7 +46,7 @@ Beside them, what both already share:
   attention, sampler, mesh and DFlash kernels, and since step 11's kernel half the mixture's:
   the experts (`ExpertKernels`, `ExpertRowKernels`), the stream mixer (`MixerKernels`), the
   exchange of two devices on every layer (`ExchangeKernels`), the indexer and the n-gram block.
-  `qwen4exp/device` still calls `ares-cuda` directly until the wiring (step 11's other half).
+  `mixture/` still calls `ares-cuda` directly until the wiring (step 11's other half).
 - `ares-runtime`: the `Model` and `DeviceModel` traits, the conductor, the expert store and
   the RAM books (`PinnedRam`).
 
@@ -56,7 +56,7 @@ What each concern is today. **Twice**: the same logic written in both models. **
 model**: logic of a pipeline that lives inside one model and is named after it.
 **Architecture**: what is truly the model's own.
 
-| Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`) | Kind |
+| Concern | Dense (`qwen35/device`, now `dense/`) | Mixture (`qwen4exp/device`, now `mixture/`) | Kind |
 | --- | --- | --- | --- |
 | The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Dense<A>`; `qwen35::device::Qwen35` names `Dense<qwen35::Architecture>`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
@@ -300,7 +300,9 @@ green; a step that moves code changes no arithmetic and no order of launches.
    order can be the dense one's without moving launches between two moves); DFlash's hooks
    (with step 11: the mixture's `Part` is CUDA's until then). Each its own pull request
    (#50).
-10. **The mixture pipeline's module** (`mixture/`), as steps 2 and 3 did for the dense; then
+10. **The mixture pipeline's module** (`mixture/`, done: `qwen4exp/device` moved there whole,
+   with `qwen4exp::device` re-exporting it, nothing changed but paths), as steps 2 and 3 did for
+   the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.
 11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
@@ -308,7 +310,7 @@ green; a step that moves code changes no arithmetic and no order of launches.
     `MixerKernels`, `ExchangeKernels` beside `IndexerKernels` and `NgramKernels`; `Vulkan`
     forwards to `ares-vulkan` where it has the kernel and refuses by name where it does not:
     [vulkan.md](vulkan.md), "The mixture models' kernels"; `tests/mixture_traits.rs` holds the
-    backends to each other). The wiring of `qwen4exp/device` onto them is the other half.
+    backends to each other). The wiring of `mixture/` onto them is the other half.
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.

@@ -279,7 +279,7 @@ one array per part, indexed by page number.
     row that reads a wrong one picks another token.
 - On the devices (the shared slot block `crates/model/src/blocks/slots.rs`;
   `qwen35` in `crates/model/src/dense/part/resume.rs`, `qwen4exp` in
-  `crates/model/src/qwen4exp/device/resume.rs`, see "Qwen3.8-Flash-Next
+  `crates/model/src/mixture/resume.rs`, see "Qwen3.8-Flash-Next
   through the runtime"), in the order the record's documentation gives (the
   commit of the step before, the saves, the page copies, the restores, the
   rows):
