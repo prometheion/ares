@@ -67,52 +67,11 @@ impl LayerShare {
     }
 }
 
-/// A matrix on a device, in the file's layout (`pipeline/weights.rs`).
-pub(crate) use crate::pipeline::weights::Mat;
-
-/// A stream mixer: the offset of its norm weights (`f32`, a weight per value
-/// and stream) and its projections.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MixerW {
-    pub norm: u64,
-    pub down: Mat,
-    pub up: Mat,
-    /// `None` for the mixer in front of the output head.
-    pub inject: Option<Mat>,
-}
-
-/// A recurrent layer's inner part.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RecurrentW {
-    pub shape: RecurrentShape,
-    pub qkv: Mat,
-    pub z: Mat,
-    pub alpha: Mat,
-    pub beta: Mat,
-    pub out: Mat,
-    /// Offsets of `f32` vectors: the taps of the convolution, the decay bias
-    /// and factor per value head, the weight of the gated norm.
-    pub taps: u64,
-    pub dt_bias: u64,
-    pub ssm_a: u64,
-    pub ssm_norm: u64,
-}
-
-/// An attention layer's inner part with its indexer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AttentionW {
-    pub q: Mat,
-    pub k: Mat,
-    pub v: Mat,
-    pub out: Mat,
-    pub indexer_q: Mat,
-    pub indexer_k: Mat,
-    /// Offsets of the `f32` norm weights.
-    pub q_norm: u64,
-    pub k_norm: u64,
-    pub indexer_q_norm: u64,
-    pub indexer_k_norm: u64,
-}
+/// A matrix on a device, in the file's layout, and the weights of a layer's halves by role
+/// (`pipeline/weights.rs`).
+pub(crate) use crate::pipeline::weights::{
+    AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+};
 
 /// The device part of the n-gram block.
 #[derive(Clone, Copy, Debug)]
@@ -149,22 +108,14 @@ pub(crate) struct MoeW {
     pub shared: Option<SharedW>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CoreW {
-    Recurrent(RecurrentW),
-    Attention(AttentionW),
-    /// The part has no head of the layer.
-    None,
-}
-
 /// One layer of the model on a device.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LayerW {
     /// The layer's number in the model.
     pub layer: usize,
     /// The mixers in front of the two halves: not on a worker.
-    pub mixers: Option<(MixerW, MixerW)>,
-    pub core: CoreW,
+    pub mixers: Option<(StreamMixerW, StreamMixerW)>,
+    pub core: MixerW,
     pub moe: MoeW,
     pub ngram: Option<NgramW>,
 }
@@ -172,7 +123,7 @@ pub(crate) struct LayerW {
 /// The mixer in front of the output head and the head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadW {
-    pub mixer: MixerW,
+    pub mixer: StreamMixerW,
     pub output: Mat,
 }
 
@@ -290,8 +241,8 @@ impl<'g> Layout<'g> {
         self.matrix(m)
     }
 
-    fn mixer(&mut self, m: &StreamMixer<'g>) -> MixerW {
-        MixerW {
+    fn mixer(&mut self, m: &StreamMixer<'g>) -> StreamMixerW {
+        StreamMixerW {
             norm: self.floats(&m.norm),
             down: self.exact_matrix(&m.down),
             up: self.exact_matrix(&m.up),
@@ -316,7 +267,7 @@ impl<'g> Layout<'g> {
         };
         let heads = share.heads.start as usize..share.heads.end as usize;
         let core = match &w.mixer {
-            _ if heads.is_empty() => CoreW::None,
+            _ if heads.is_empty() => MixerW::Empty,
             Mixer::Recurrent(r) => {
                 let unit = key_head_unit(c, r);
                 if heads.end > c.recurrent.n_k_heads
@@ -329,7 +280,7 @@ impl<'g> Layout<'g> {
                         c.recurrent.n_k_heads
                     )));
                 }
-                CoreW::Recurrent(self.recurrent(c, r, heads)?)
+                MixerW::Recurrent(self.recurrent(c, r, heads)?)
             }
             Mixer::Attention(_) if heads != (0..c.attention.n_head_kv) => {
                 return Err(invalid(format!(
@@ -339,18 +290,31 @@ impl<'g> Layout<'g> {
                     c.attention.n_head_kv
                 )));
             }
-            Mixer::Attention(a) => CoreW::Attention(AttentionW {
-                q: self.matrix(&a.q),
-                k: self.matrix(&a.k),
-                v: self.matrix(&a.v),
-                out: self.matrix(&a.out),
-                indexer_q: self.matrix(&a.indexer_q),
-                indexer_k: self.matrix(&a.indexer_k),
-                q_norm: self.floats(&a.q_norm),
-                k_norm: self.floats(&a.k_norm),
-                indexer_q_norm: self.floats(&a.indexer_q_norm),
-                indexer_k_norm: self.floats(&a.indexer_k_norm),
-            }),
+            Mixer::Attention(a) => {
+                // In this order: the arena lays the norms out as they come.
+                let (q, k, v, out) =
+                    (self.matrix(&a.q), self.matrix(&a.k), self.matrix(&a.v), self.matrix(&a.out));
+                let (iq, ik) = (self.matrix(&a.indexer_q), self.matrix(&a.indexer_k));
+                let (q_norm, k_norm) = (self.floats(&a.q_norm), self.floats(&a.k_norm));
+                let indexer = IndexerW {
+                    q: iq,
+                    k: ik,
+                    q_norm: self.floats(&a.indexer_q_norm),
+                    k_norm: self.floats(&a.indexer_k_norm),
+                };
+                let ac = &c.attention;
+                MixerW::Attention(AttentionW {
+                    n_head: ac.n_head as u32,
+                    n_kv: ac.n_head_kv as u32,
+                    q,
+                    k,
+                    v,
+                    out,
+                    q_norm,
+                    k_norm,
+                    indexer: Some(indexer),
+                })
+            }
         };
         let moe = w.moe();
         if moe.gate.ty() != moe.up.ty() {

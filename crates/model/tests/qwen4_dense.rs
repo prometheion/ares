@@ -5,6 +5,8 @@
 //!
 //! The comparison with llama.cpp runs only when `ARES_TEST_Q4CAPTURE` names a `q4capture`
 //! built against such a build (`crates/model/tools/q4capture/README.md`); it runs on the CPU.
+//! T2 on the dense pipeline against the reference runs on CUDA when `ARES_TEST_QWEN4_T2` names
+//! its file (`q4synth OUT dense-35b q4_k`); its reference takes minutes.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -551,14 +553,21 @@ fn arg_max(logits: &[f32]) -> u32 {
 /// a row past the dense limit is refused by name.
 #[test]
 fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit() {
-    use ares_cuda::{CacheFormat, Device, Segment, Wait};
-    use ares_gpu::Cuda;
+    // On Vulkan the stream mixers are read through the chain of separate kernels, which has
+    // the exact products (a device without the fused read).
+    if let Some(device) = common::gpu::gpu() {
+        dense_pipeline_on(device);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        dense_pipeline_on(device);
+    }
+}
+
+fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
+    use ares_cuda::{CacheFormat, Segment};
     use ares_model::dense::{DenseArchitecture, Harness, Options};
     use ares_model::qwen4exp::Architecture;
-    if std::env::var_os("ARES_TEST_CUDA").is_none() {
-        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
-        return;
-    }
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
     let model = dense_at_kernel_sizes(7);
     let gguf = open("dense-pipeline", &model.bytes());
     let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
@@ -567,8 +576,6 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
     let tensors = Architecture::tensors(&gguf, &config).unwrap();
     let dense = Architecture::shape(&config);
     let limit = config.indexer.dense_limit();
-    let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let device = Device::open(ordinal, Wait::Block).expect("open device");
     for kv in [CacheFormat::F16, CacheFormat::Q8] {
         let opts = Options {
             kv: (kv, kv),
@@ -578,7 +585,7 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
             ..Options::default()
         };
         let mut harness =
-            Harness::<Cuda, Architecture>::open(&device, &dense, &tensors, &opts, 1, 256).unwrap();
+            Harness::<D::Gpu, Architecture>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
         let tokens = model.shape.tokens(80, 9);
         let mut state = SequenceState::new(&config);
         let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
@@ -615,7 +622,7 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
         let window = reference.window(&state, &next, LogitRows::Last).unwrap();
         worst = worst.max(rel_rms(&got, window.logits_of(0).unwrap()));
         eprintln!(
-            "RES dense Qwen4, K/V {kv:?}: {at} cells, logits within {worst:.2e} of the reference \
+            "RES {backend} dense Qwen4, K/V {kv:?}: {at} cells, logits within {worst:.2e} of the reference \
              (relative RMS); the picks at most {behind_most:.3} of the RMS behind its best"
         );
         assert!(worst < 5e-2, "{kv:?}: logits {worst:.2e} from the reference");
@@ -629,29 +636,65 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
     }
 }
 
-/// The made-up dense Qwen4 the dense pipeline's tests run: T1 at sizes the kernels take (rows of
-/// whole groups of 32, a mixer of rank 32 that the fused read takes), with a budget of 128 cells,
-/// so that the rows stay within the indexer's dense limit.
-fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        dense_ff: Some(512),
-        top_k: 128,
-        ngram: None,
-        ..Shape::small_dense()
+/// T2, Qwen4-35B-A3B's widths with a dense feed-forward part (`Shape::dense_35b`, four
+/// streams of rank 256, an indexer of four heads, the vocabulary of 248 320), written by
+/// `q4synth` in a quantized type, on the dense pipeline against the reference on CUDA: a prompt
+/// step and steps of one row, every logit within a few thousandths of the reference's and
+/// every pick its best or a near tie.
+#[test]
+fn t2_runs_on_the_dense_pipeline_as_the_reference() {
+    use ares_cuda::{CacheFormat, Segment};
+    use ares_gpu::Cuda;
+    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::qwen4exp::Architecture;
+    let Some(device) = common::gpu::gpu() else { return };
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2").map(PathBuf::from) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_T2 to T2's file (q4synth OUT dense-35b q4_k)");
+        return;
     };
-    Synthetic { shape, ..Synthetic::small(seed) }
+    let gguf = Gguf::open(&path).unwrap();
+    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights);
+    let tensors = Architecture::tensors(&gguf, &config).unwrap();
+    let dense = Architecture::shape(&config);
+    let opts = Options {
+        kv: (CacheFormat::F16, CacheFormat::F16),
+        max_rows: 8,
+        logit_rows: 1,
+        ..Options::default()
+    };
+    let mut harness =
+        Harness::<Cuda, Architecture>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
+    let tokens = Shape::dense_35b().tokens(12, 5);
+    let mut state = SequenceState::new(&config);
+    let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
+    for n in [6usize, 1, 3, 1, 1] {
+        let step = &tokens[at..at + n];
+        let segment =
+            [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
+        let got = harness.step(&segment, step, &[n as u32 - 1]).unwrap();
+        let window = reference.window(&state, step, LogitRows::Last).unwrap();
+        let want = window.logits_of(n - 1).unwrap();
+        let (error, behind_by) = (rel_rms(&got, want), behind(want, arg_max(&got)));
+        eprintln!(
+            "RES T2, {n} rows at {at}: logits within {error:.2e}, pick {behind_by:.3} behind"
+        );
+        worst = worst.max(error);
+        behind_most = behind_most.max(behind_by);
+        reference.commit(&mut state, &window, n).unwrap();
+        at += n;
+    }
+    eprintln!(
+        "RES T2 on the dense pipeline: logits within {worst:.2e}, picks {behind_most:.3} behind"
+    );
+    assert!(worst < 5e-2, "logits {worst:.2e} from the reference");
+    assert!(behind_most < 0.13, "a pick {behind_most:.3} behind the reference's best");
+}
+
+/// The made-up dense Qwen4 the dense pipeline's tests run: T1 at sizes the kernels take.
+fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
+    Synthetic { shape: Shape::small_dense_kernels(), ..Synthetic::small(seed) }
 }
 
 /// The dense Qwen4 through the runtime's executor (`dense::Session`) on one device and split by

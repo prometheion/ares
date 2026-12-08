@@ -47,12 +47,11 @@ use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
-    ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnItem, AttnRow, AttnShape,
-    CacheFormat, CommitSet, Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event,
-    ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MAX_BATCH, MixerMatrix, OutputGate, PinnedBuffer, Plan,
-    Planner, Precision, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule, StateFormat,
-    StepRecord, Stream, WeightLayout,
+    ActivationForm, Arrival, AttentionKernels, AttentionShape, AttnRow, CacheFormat, CommitSet,
+    Departure, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event, ExpertChoice, ExpertKernels,
+    ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels, KeyFormat, LayerKernels,
+    ListHandOver, MAX_BATCH, MixerMatrix, PinnedBuffer, Plan, Planner, Precision, Q4Kernels,
+    ReadWrite, RopeParams, Segment, SelectionRule, StateFormat, StepRecord, Stream, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -60,6 +59,7 @@ use ares_runtime::{ModelError, PinnedRam};
 
 mod dflash;
 mod frame;
+mod halves;
 mod mtp;
 mod pass;
 mod predict;
@@ -74,22 +74,22 @@ pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, 
 
 use super::board::Board;
 use super::load::{
-    AttentionW, CoreW, DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, RecurrentW,
-    Role, SharedW,
+    DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use crate::blocks::far::FarPool;
-use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
+use crate::blocks::indexer::{Carry, Indexer};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
-use ares_gpu::Cuda;
+use ares_gpu::{Cuda, ListedRow};
 
 use crate::blocks::invalid;
 use crate::blocks::kv;
-use crate::blocks::recurrent::{self, Inputs, Recurrent};
+use crate::blocks::recurrent::{self, Recurrent};
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
 use crate::qwen4exp::Config;
+use crate::qwen4exp::arch::{self, Core};
 use crate::qwen4exp::weights::{Moe, Weights};
 
 pub use crate::blocks::PAGE_ENTRY;
@@ -374,7 +374,7 @@ type RecurrentAt = recurrent::Layer;
 
 /// Where an attention layer has its pools and state.
 #[derive(Clone, Copy, Debug)]
-struct AttentionAt {
+pub(crate) struct AttentionAt {
     /// Offsets in the pool arena.
     kv_pool: u64,
     key_pool: u64,
@@ -1155,7 +1155,7 @@ impl Part {
     /// Whether the part computes a share of the recurrent or attention half
     /// of its layer `i`.
     pub fn has_core(&self, i: usize) -> bool {
-        self.w.layers.get(i).is_some_and(|l| !matches!(l.core, CoreW::None))
+        self.w.layers.get(i).is_some_and(|l| !matches!(l.core, MixerW::Empty))
     }
 
     fn at(&self, offset: u64) -> DevicePtr {
@@ -1557,16 +1557,8 @@ impl Part {
         let step_pieces = (config.target_blocks / (n_rows * geo.kv_heads)).clamp(1, MAX_PIECES);
         let alone_pieces = (config.target_blocks / geo.kv_heads).clamp(1, MAX_PIECES);
         let cap = ix.max_ranges(0);
-        let mut plan = Plan {
-            rows: vec![AttnRow::default(); n_rows as usize],
-            row_ids: (0..n_rows).collect(),
-            ranges: vec![0; (n_rows * cap * 3) as usize],
-            needs_merge: true,
-            ..Plan::default()
-        };
         // Per row: its pieces of the converted list and of the exact list.
-        let mut lists = Vec::with_capacity(n_rows as usize);
-        let mut slots = 0;
+        let mut rows = Vec::with_capacity(n_rows as usize);
         for s in env.segments {
             let pieces = if s.direct && s.n_rows > 1 { step_pieces } else { alone_pieces };
             let table = s.slot * stride;
@@ -1580,50 +1572,11 @@ impl Part {
                 };
                 let converted = if tiles.iter().any(|e| e & PAGE_ENTRY != 0) { pieces } else { 0 };
                 let exact = u32::from(tiles.iter().any(|e| e & PAGE_ENTRY == 0));
-                plan.rows[row as usize] =
-                    AttnRow { table, pos, slot_base: slots, n_slots: converted + exact };
-                slots += converted + exact;
-                lists.push((row, converted, exact));
+                rows.push(ListedRow { row, table, pos, converted, exact });
             }
         }
-        // The items of the converted lists, then those of the exact lists: the
-        // two kinds run on different kernels, a launch each.
-        let mut hands = vec![ListHandOver::default(); n_rows as usize];
-        for exact_list in [false, true] {
-            let start = plan.items.len();
-            for &(row, converted, exact) in &lists {
-                let hand = &mut hands[row as usize];
-                let (pieces, first) = if exact_list {
-                    (hand.item_exact, hand.pieces_exact) = (plan.items.len() as u32, exact);
-                    (exact, converted)
-                } else {
-                    (hand.item_conv, hand.pieces_conv) = (plan.items.len() as u32, converted);
-                    (converted, 0)
-                };
-                for piece in 0..pieces {
-                    for kv_head in 0..geo.kv_heads {
-                        // Flag 1: the item reads converted entries.
-                        plan.items.push(AttnItem {
-                            table: plan.rows[row as usize].table,
-                            row0: row,
-                            n_rows: 1,
-                            kv_head,
-                            flags: u32::from(!exact_list),
-                            slot: first + piece,
-                            ..AttnItem::default()
-                        });
-                    }
-                }
-            }
-            if plan.items.len() > start {
-                let shape = AttnShape::for_vecs(geo.q_per_kv);
-                plan.groups.push((shape, start..plan.items.len()));
-            }
-        }
-        for (row, hand) in hands.iter_mut().enumerate() {
-            (hand.ranges_off, hand.kv_heads) = (row as u32 * cap * 3, geo.kv_heads);
-        }
-        plan.state_slots = slots;
+        let (plan, hands) =
+            <Plan as ares_gpu::Plan<Cuda>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
     }
@@ -2010,7 +1963,7 @@ impl Part {
     fn read(
         &mut self,
         stream: &Stream,
-        mixer: &MixerW,
+        mixer: &StreamMixerW,
         write: Option<ReadWrite>,
         inj: Option<DevicePtr>,
         m: DevicePtr,
@@ -2236,16 +2189,12 @@ impl Part {
         self.read(stream, &attn_mixer, write, Some(self.at(s.inj_a)), self.at(s.m), push, rows)?;
         // The residual streams before this layer are in place now.
         self.dflash_tap(env, layer.layer)?;
-        let own = match &layer.core {
-            CoreW::Recurrent(r) => {
-                self.recurrent(env, i, r)?;
+        let own = match self.core(i, &layer.core)? {
+            Some(core) => {
+                arch::core(self, env, core)?;
                 true
             }
-            CoreW::Attention(a) => {
-                self.attend(env, i, a)?;
-                true
-            }
-            CoreW::None => false,
+            None => false,
         };
         self.pending = Some(Pending::Core {
             own,
@@ -2278,6 +2227,22 @@ impl Part {
         Ok(())
     }
 
+    /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
+    /// builder (`qwen4exp/arch.rs`); `None` where the part holds no head of the layer.
+    fn core<'w>(&self, i: usize, w: &'w MixerW) -> Result<Option<Core<'w, Part>>, ModelError> {
+        Ok(match w {
+            MixerW::Recurrent(r) => {
+                let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
+                Some(Core::Recurrent(r, at))
+            }
+            MixerW::Attention(a) => {
+                let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
+                Some(Core::Attention(a, (i, at)))
+            }
+            MixerW::Empty => None,
+        })
+    }
+
     /// A layer on a worker: its share of the two halves, each between two
     /// exchanges with the mixer.
     fn worker_layer(
@@ -2289,17 +2254,18 @@ impl Part {
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
         match &layer.core {
-            CoreW::Recurrent(r) => {
+            MixerW::Recurrent(r) => {
                 self.swap(env, Some(self.exchange_no(env, i, X_CORE_INPUT)), None, None)?;
                 self.prepare_arrival(env.stream, rows)?;
-                self.recurrent(env, i, r)?;
+                let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
+                arch::core(self, env, Core::Recurrent(r, at))?;
                 self.pending = Some(Pending::Core {
                     own: true,
                     exchange: Some(self.exchange_no(env, i, X_CORE_PARTIAL)),
                 });
             }
-            CoreW::Attention(_) => return Err(invalid("an attention layer on a worker")),
-            CoreW::None => {}
+            MixerW::Attention(_) => return Err(invalid("an attention layer on a worker")),
+            MixerW::Empty => {}
         }
         // The mixer writes the input of the mixture of experts straight into
         // this layer's buffer. The shared expert's scalar gate is computed
@@ -2405,282 +2371,6 @@ impl Part {
         // The `nrm` of a draft window stays in its own buffer, which no other
         // layer writes, until the commit.
         self.mark(stream, Phase::Other)
-    }
-
-    fn recurrent(&mut self, env: &StepEnv<'_>, i: usize, r: &RecurrentW) -> Result<(), ModelError> {
-        let (stream, dims) = (env.stream, env.record.dims());
-        let rows = dims.n_rows;
-        let s = self.f.s;
-        let shape = r.shape;
-        let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
-        let deferred = env.segments.iter().any(|s| !s.direct);
-        // A step that verifies drafts keeps the inputs of this layer until
-        // its commit; any other step uses the scratch every layer shares.
-        let scratch = Inputs {
-            qkv: self.at(s.w1),
-            kv: self.at(s.kv),
-            alpha: self.at(s.alpha),
-            beta: self.at(s.beta),
-        };
-        let io = self.rec.inputs(&at, deferred, scratch)?;
-        let (z, o, q) = (self.at(s.w2), self.at(s.o), self.at(s.q));
-        let m = self.at(s.m);
-        let step = self.inbox_at(self.f.inbox.record);
-        // SAFETY: every buffer is scratch of this part sized for the most
-        // rows, weights in the arena, or the state arena with a slot per
-        // sequence (segments checked in `check`); the kept buffers hold
-        // `window_rows` rows, which bounds a deferred step.
-        unsafe {
-            self.prepare_mixed(stream, rows)?;
-            self.product(stream, &r.qkv, m, io.qkv, rows)?;
-            self.product(stream, &r.z, m, z, rows)?;
-            self.product(stream, &r.beta, m, io.beta, rows)?;
-            self.product(stream, &r.alpha, m, io.alpha, rows)?;
-            self.mark(stream, Phase::Dense)?;
-            self.rec.window(
-                &self.layers,
-                stream,
-                step,
-                dims,
-                &at,
-                self.eps,
-                &io,
-                q,
-                o,
-                self.w.at(r.taps),
-                self.w.at(r.dt_bias),
-                self.w.at(r.ssm_a),
-                self.state.ptr(),
-                self.f.slot_bytes,
-            )?;
-            // The forms the products of a wide step read: both where the types differ.
-            if self.wide_f16(rows) {
-                self.layers.gated_norm_f16(
-                    stream,
-                    OutputGate::Sigmoid,
-                    o,
-                    z,
-                    self.w.at(r.ssm_norm),
-                    self.at(s.out_f16),
-                    rows,
-                    shape.n_v_heads,
-                    shape.head_dim,
-                    self.eps,
-                )?;
-            }
-            if self.wide_int8(rows) {
-                self.layers.gated_norm_quant(
-                    stream,
-                    OutputGate::Sigmoid,
-                    o,
-                    z,
-                    self.w.at(r.ssm_norm),
-                    self.at(s.act),
-                    rows * shape.n_v_heads,
-                    shape.head_dim,
-                    self.eps,
-                )?;
-            }
-            self.mark(stream, Phase::Recurrent)?;
-            self.product(stream, &r.out, self.at(s.act), self.at(s.p), rows)?;
-        }
-        self.mark(stream, Phase::Dense)
-    }
-
-    fn attend(&mut self, env: &StepEnv<'_>, i: usize, a: &AttentionW) -> Result<(), ModelError> {
-        self.attend_rows(env, i, a, false)
-    }
-
-    /// The attention half of layer `i`. With `keys_only` the rows write their
-    /// keys and values and the indexer's keys and read nothing: what a draft
-    /// block does to follow the model (`part/mtp.rs`).
-    fn attend_rows(
-        &mut self,
-        env: &StepEnv<'_>,
-        i: usize,
-        a: &AttentionW,
-        keys_only: bool,
-    ) -> Result<(), ModelError> {
-        let (stream, dims) = (env.stream, env.record.dims());
-        let rows = dims.n_rows;
-        let s = self.f.s;
-        let geo = self.f.geo;
-        let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
-        let kernels = self.attention.clone().ok_or_else(|| invalid("no attention kernels"))?;
-        let hq = self.attn_shape.n_head * self.attn_shape.head_dim;
-        let deferred = env.segments.iter().any(|s| !s.direct);
-        let raw = match (&self.kept_raw, deferred) {
-            (Some(kept), true) => kept.ptr().offset(at.kept_raw),
-            (None, true) => return Err(invalid("no draft windows were reserved")),
-            _ => self.at(s.raw),
-        };
-        let (qg, k_raw, v) = (self.at(s.w1), self.at(s.w2), self.at(s.v));
-        let (q, gate, k, o) = (self.at(s.q), self.at(s.agate), self.at(s.k), self.at(s.o));
-        let (iq, rope, m) = (self.at(s.iq), self.at(s.rope), self.at(s.m));
-        let ib = self.f.inbox;
-        let step = self.inbox_at(ib.record);
-        let tables = self.tables.ptr();
-        let keys = Keys {
-            table: self.tables.ptr().offset(4 * u64::from(self.opts.table_entries())),
-            pool: env.pools.offset(at.key_pool),
-        };
-        let carry = Carry { at: self.state.ptr().offset(at.carry), stride: self.f.slot_bytes / 4 };
-        let indexer = self.f.indexer;
-        // Taken out for the launches and put back: the marks need the part.
-        let step_plan = self.plan.take().ok_or_else(|| invalid("the step has no plan"))?;
-        let layout = step_plan.plan.layout();
-        let base = self.inbox_at(ib.plan);
-        let plan_rows = base.offset(layout.rows);
-        // SAFETY: scratch and weights as in `recurrent`; the tables hold
-        // the entries the plan names (the plan was built from their host
-        // copy), the pools the pages those entries name, and the plan's
-        // bytes are in the inbox for the whole step.
-        unsafe {
-            let buffers = step_plan.plan.on_device(base);
-            self.prepare_mixed(stream, rows)?;
-            // Rows that only write keys read nothing: their queries are whatever
-            // the buffers hold, and nothing below looks at what comes of them.
-            if !keys_only {
-                self.product(stream, &a.q, m, qg, rows)?;
-                self.product(stream, &a.indexer_q, m, iq, rows)?;
-            }
-            self.product(stream, &a.k, m, k_raw, rows)?;
-            self.product(stream, &a.v, m, v, rows)?;
-            self.product(stream, &a.indexer_k, m, raw, rows)?;
-            self.mark(stream, Phase::Dense)?;
-            // Rows that only write keys prepare the keys alone: their buffers of queries
-            // may hold fewer rows (`Options::whole_rows`).
-            let shape = match keys_only {
-                true => AttentionShape { n_head: 0, ..self.attn_shape },
-                false => self.attn_shape,
-            };
-            self.layers.attn_prep(
-                stream,
-                step,
-                dims,
-                shape,
-                self.rope.dim,
-                self.eps,
-                qg,
-                k_raw,
-                self.w.at(a.q_norm),
-                self.w.at(a.k_norm),
-                rope,
-                q,
-                Some(gate),
-                k,
-            )?;
-            let layer = kv_layer(&self.f, &at);
-            self.group()?.append(
-                &kernels,
-                stream,
-                &layer,
-                plan_rows,
-                k,
-                v,
-                tables,
-                env.pools,
-                self.at(s.status),
-                env.replay,
-                0,
-                rows,
-            )?;
-            let norms = (self.w.at(a.indexer_q_norm), self.w.at(a.indexer_k_norm));
-            indexer.window::<Cuda>(
-                &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
-                keys,
-            )?;
-            indexer.commit::<Cuda>(
-                &self.q4,
-                stream,
-                step,
-                dims,
-                CommitSet::Direct,
-                plan_rows,
-                raw,
-                rope,
-                carry,
-            )?;
-            if keys_only {
-                self.plan = Some(step_plan);
-                return self.mark(stream, Phase::Attention);
-            }
-            // A step on lent VRAM reads the layer's K and V beyond VRAM from a
-            // copy, made behind the append that wrote this step's cells there; a
-            // micro-batch of a pass reads the copy in the pass's loan, which it
-            // brings up to date behind its own append (`part/pass.rs`).
-            let stage = if self.on_loan && s.far_stage_len > 0 && self.far_reach > 0 {
-                let to = self.at(s.far_stage);
-                let slots = (s.far_stage_len / geo.converted_entry_bytes()) as u32;
-                self.group()?.copy_far(stream, &layer, 0..self.far_reach.min(slots), to)?;
-                Some(to)
-            } else {
-                self.pass_stage(env, i, &layer)?
-            };
-            if step_plan.hands.is_some() {
-                let selection = Selection {
-                    plan_rows,
-                    u: iq,
-                    keys,
-                    scores: self.at(s.scores),
-                    // Without exact entries every entry is in the pool of stored
-                    // formats: one list.
-                    kinds: self.group()?.has_exact().then_some(tables),
-                    ranges: base.offset(layout.ranges),
-                    counts: self.at(s.counts),
-                    rows,
-                    max_blocks: step_plan.max_blocks,
-                    hands: self.inbox_at(ib.hands),
-                    items: base.offset(layout.items),
-                };
-                indexer.select::<Cuda>(&self.q4, stream, &selection)?;
-            }
-            self.group()?.attend(
-                &kernels,
-                stream,
-                &layer,
-                &buffers,
-                tables,
-                env.pools,
-                q,
-                Some(gate),
-                o,
-                self.at(s.attn_state),
-                1.0 / (geo.head_dim as f32).sqrt(),
-                stage,
-            )?;
-            self.mark(stream, Phase::Attention)?;
-            if Self::is_wide(rows) {
-                // The forms the products read: both where the types differ.
-                if self.wide_f16(rows) {
-                    let to = self.at(s.out_f16);
-                    self.kernels.prepare_activations(
-                        stream,
-                        ActivationForm::F16,
-                        o,
-                        to,
-                        hq,
-                        rows,
-                    )?;
-                }
-                if self.wide_int8(rows) {
-                    let to = self.at(s.act);
-                    self.kernels.prepare_activations(
-                        stream,
-                        ActivationForm::Int8,
-                        o,
-                        to,
-                        hq,
-                        rows,
-                    )?;
-                }
-            } else {
-                self.kernels.quantize_activations(stream, o, self.at(s.act), hq, rows)?;
-            }
-            self.product(stream, &a.out, self.at(s.act), self.at(s.p), rows)?;
-        }
-        self.plan = Some(step_plan);
-        self.mark(stream, Phase::Dense)
     }
 
     fn moe(&mut self, env: &StepEnv<'_>, i: usize, w: &MoeW) -> Result<(), ModelError> {
@@ -2976,7 +2666,7 @@ impl Part {
     /// that holds experts only has none; its windows need nothing kept, and their
     /// commit nothing done.
     fn holds_state(&self) -> bool {
-        self.w.layers.iter().any(|l| l.ngram.is_some() || !matches!(l.core, CoreW::None))
+        self.w.layers.iter().any(|l| l.ngram.is_some() || !matches!(l.core, MixerW::Empty))
     }
 
     /// Whether the last step left draft windows that wait for their commit.
@@ -3051,7 +2741,7 @@ impl Part {
                     )?;
                 }
                 match (&layer.core, self.f.recurrent[i], self.f.attention[i]) {
-                    (CoreW::Recurrent(r), Some(at), _) => {
+                    (MixerW::Recurrent(r), Some(at), _) => {
                         self.rec.commit(
                             &self.layers,
                             stream,
@@ -3064,7 +2754,7 @@ impl Part {
                             self.f.slot_bytes,
                         )?;
                     }
-                    (CoreW::Attention(_), _, Some(at)) => {
+                    (MixerW::Attention(_), _, Some(at)) => {
                         let plan =
                             self.plan.as_ref().ok_or_else(|| invalid("the step had no plan"))?;
                         let kept = self
@@ -3088,7 +2778,7 @@ impl Part {
                             carry,
                         )?;
                     }
-                    (CoreW::None, _, _) => {}
+                    (MixerW::Empty, _, _) => {}
                     _ => return Err(invalid("a layer without its state")),
                 }
             }

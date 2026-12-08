@@ -6,15 +6,17 @@
 //! of a half is pending until the next read (or the head's) takes it in.
 //!
 //! The reads are fused (two launches that stage the mixer's matrices), in pieces of
-//! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers is refused at open
-//! by name, as are a tensor split and the drafters (not built for several streams yet). Split by
+//! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers reads through the
+//! chain of separate kernels in place (`blocks/mixer.rs`), its products exact
+//! (`ares_gpu::Kernels::matvec_exact`), in pieces as well. A tensor split and the drafters are
+//! refused by name (not built for several streams yet). Split by
 //! layers, a device hands its rows over with the write of its last half taken in, and every
 //! group of a step's rows starts in `x`. A row past the
 //! indexer's dense limit is refused by name: the selection of the cells it reads is not on the
 //! dense pipeline yet, and within the limit every row reads all its cells, which is what the
 //! attention without the indexer computes.
 
-use ares_gpu::{DevicePtr, Gpu, MixerKernels as _, MixerMatrix, ReadWrite};
+use ares_gpu::{DevicePtr, Gpu, Kernels as _, MixerKernels as _, MixerMatrix, ReadWrite};
 use ares_gpu::{LayerKernels as _, Stream as _};
 use ares_runtime::ModelError;
 
@@ -24,7 +26,7 @@ use super::profile::Phase;
 use super::scratch::READ_ROWS;
 use super::{Part, Prepared, StepEnv};
 use crate::blocks::invalid;
-use crate::blocks::mixer::{Mixer, MixerWeights, Read};
+use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use crate::dense::DenseArchitecture;
 use crate::dense::arch::{HalfKind, LayerHalf};
 
@@ -32,6 +34,8 @@ use crate::dense::arch::{HalfKind, LayerHalf};
 pub(super) struct Streams<B: Gpu> {
     pub(super) mixer: Mixer,
     pub(super) kernels: B::MixerKernels,
+    /// Whether the device reads through the fused read; otherwise through the chain.
+    fused: bool,
     /// Whether the residual is in `x2`.
     flipped: bool,
     /// The write of the half before: its output and its inject (offsets of the scratch).
@@ -41,8 +45,8 @@ pub(super) struct Streams<B: Gpu> {
 }
 
 impl<B: Gpu> Streams<B> {
-    pub(super) fn new(mixer: Mixer, kernels: B::MixerKernels) -> Self {
-        Self { mixer, kernels, flipped: false, pending: None, last_inj: 0 }
+    pub(super) fn new(mixer: Mixer, kernels: B::MixerKernels, fused: bool) -> Self {
+        Self { mixer, kernels, fused, flipped: false, pending: None, last_inj: 0 }
     }
 }
 
@@ -103,19 +107,24 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // SAFETY: the residual holds the rows being enqueued of every stream, the output
             // and the inject theirs.
             unsafe {
-                st.kernels.read_down(
-                    env.stream,
-                    r,
-                    r,
-                    Some(write),
-                    None,
-                    partials,
-                    n,
-                    mix.hc,
-                    mix.n,
-                    mix.rank,
-                    mix.eps,
-                )?;
+                if !st.fused {
+                    let own = self.rows(own, self.d);
+                    st.kernels.stream_write(env.stream, r, own, write.inj, n, mix.hc, mix.n)?;
+                } else {
+                    st.kernels.read_down(
+                        env.stream,
+                        r,
+                        r,
+                        Some(write),
+                        None,
+                        partials,
+                        n,
+                        mix.hc,
+                        mix.n,
+                        mix.rank,
+                        mix.eps,
+                    )?;
+                }
             }
         }
         if let Some(st) = &mut self.streams {
@@ -235,7 +244,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let (mix, hc, d) = (st.mixer, u64::from(st.mixer.hc), u64::from(self.d));
         let write = st.pending.map(|(own, inj)| (self.rows(own, self.d), self.rows(inj, mix.hc)));
         let (src, other) = self.residual();
-        let dst = if write.is_some() { other } else { src };
+        let fused = st.fused;
+        // The chain reads and writes in place; the fused read goes to the other buffer.
+        let dst = if write.is_some() && fused { other } else { src };
         let (sxn, partials, sm) =
             (self.at(self.s.sxn), self.at(self.s.partials), self.at(self.s.sm));
         let xn = self.rows(self.s.xn, self.d);
@@ -261,14 +272,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // buffers `READ_ROWS` rows, `xn` the step's rows of one stream; the weights are in
             // the arena.
             unsafe {
-                mix.fused_read::<B>(
-                    &st.kernels,
-                    stream,
-                    &weights,
-                    (src.offset(at * width), dst.offset(at * width)),
-                    &read,
-                    None,
-                )?;
+                if fused {
+                    mix.fused_read::<B>(
+                        &st.kernels,
+                        stream,
+                        &weights,
+                        (src.offset(at * width), dst.offset(at * width)),
+                        &read,
+                        None,
+                    )?;
+                } else {
+                    self.chain_read(env, mixer, &weights, src.offset(at * width), read)?;
+                }
                 // The mixed input's values, which the read leaves behind its activations.
                 let values = sm.offset(ares_quant::act::Layout::of(d * u64::from(rows)).values_at);
                 stream.copy(xn.offset(at * d * 4), values, (u64::from(rows) * d * 4) as usize)?;
@@ -276,11 +291,66 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             row0 += rows;
         }
         let st = self.streams.as_mut().ok_or_else(|| invalid("no streams"))?;
-        st.flipped ^= write.is_some();
+        st.flipped ^= write.is_some() && fused;
         st.pending = None;
         if let Some(inj) = inj {
             st.last_inj = inj;
         }
         self.mark(stream, Phase::Layers)
+    }
+
+    /// The read of `rd.rows` rows at `residual` through the chain of separate kernels, in place:
+    /// the normed streams as activations in `sxn`, whose values the exact products read.
+    ///
+    /// # Safety
+    ///
+    /// `residual` holds the rows of every stream, the read's buffers [`READ_ROWS`] rows; the
+    /// weights are in the arena.
+    unsafe fn chain_read(
+        &self,
+        env: &StepEnv<'_, B>,
+        mixer: &StreamMixerW,
+        weights: &MixerWeights,
+        residual: DevicePtr,
+        mut rd: Read,
+    ) -> Result<(), ModelError> {
+        let st = self.streams()?;
+        let (mix, stream, rows) = (st.mixer, env.stream, rd.rows);
+        let values = |at: u64, n: u32| {
+            let layout = ares_quant::act::Layout::of(u64::from(n) * u64::from(rows));
+            self.at(at).offset(layout.values_at)
+        };
+        rd.xn = values(self.s.sxn, mix.hc * self.d);
+        let chain = Chain {
+            xn_in: self.at(self.s.sxn),
+            down: self.at(self.s.down),
+            lo: values(self.s.lo, mix.rank),
+            lo_in: self.at(self.s.lo),
+            gate: self.at(self.s.mgate),
+        };
+        let product = |which: Product, input: DevicePtr, output: DevicePtr| {
+            let m = match which {
+                Product::Down => &mixer.down,
+                Product::Up => &mixer.up,
+                Product::Inject => mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?,
+            };
+            // SAFETY: the read's; the matrix is in the arena as the file stores it.
+            unsafe {
+                Ok(self.kernels.matvec_exact(
+                    stream,
+                    m.ty,
+                    self.w.mat(m),
+                    input,
+                    output,
+                    m.n_in,
+                    m.n_out,
+                    rows,
+                )?)
+            }
+        };
+        // SAFETY: the caller's.
+        unsafe {
+            mix.chain_read::<B>(&st.kernels, stream, weights, residual, &rd, &chain, &product)
+        }
     }
 }

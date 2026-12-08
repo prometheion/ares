@@ -80,7 +80,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | Sessions for tests and tools | `session.rs`, `harness.rs` | `session.rs` | Twice in part; a harness per pipeline is right |
 | Configuration and tensors from the file | `config.rs`, `weights.rs` | `config.rs`, `weights.rs` | Architecture |
 | The CPU reference | `reference/` | `reference/` | Architecture (shared pieces in `crate::reference`) |
-| The server's load | `server/src/load/qwen35.rs` | `server/src/load/qwen4exp.rs` | Twice in its phases (refusals, devices, split, context, log, build, start); the decisions are the pipeline's |
+| The server's load | `server/src/load/dense.rs` | `server/src/load/qwen4exp.rs` | Twice in its phases (refusals, devices, split, context, log, build, start); the decisions are the pipeline's |
 
 What the table says:
 
@@ -306,6 +306,21 @@ green; a step that moves code changes no arithmetic and no order of launches.
    the dense; then
    its shape and tensors by role (steps 4 and 5), and its builder (step 6): the layer graph of
    `qwen4exp` (stream mixer, indexer, n-gram, routed experts) apart from the tiers.
+   *The tensors by role and the builder: done.* The weights of a layer's halves are one table
+   for both pipelines (`pipeline/weights.rs`: `RecurrentW`, `AttentionW` with its `IndexerW`,
+   the half `MixerW`, the stream mixer's `StreamMixerW`), which the mixture's load fills with
+   the arena laid out as before. The recurrent and attention halves are written once
+   (`pipeline/halves.rs`, over a part's operations, `halves::Ops`: the dense part's in
+   `dense/halves.rs`, the mixture's in `mixture/part/halves.rs`, each with the launches it
+   made before), and `qwen4exp/arch.rs` (`core`, `follow`) is the one Qwen4 layer graph both
+   pipelines call: the mixture's layers, a worker's share and its MTP block's following, and the
+   dense pipeline's `qwen4exp::Architecture`. The feed-forward half is each pipeline's (the
+   experts and their tiers, SwiGLU); the reads and writes through the stream mixer are
+   `blocks/mixer.rs`'s, with the mixture's exchanges with a peer around them. Same bits: the
+   `qwen4exp` and dense suites, Flash-Next's logits on one card and split by layers. *Left*: the
+   mixture's own shape table (it reads its `Config`; `Config::shape` fills `dense::Shape` for
+   both, with a feed-forward width of 0 where a layer has experts) and the `DeviceModel` halves
+   of step 9.
 11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
     `Cuda` forwarding. *The kernel half: done* (`ExpertKernels`, `ExpertRowKernels`,
     `MixerKernels`, `ExchangeKernels` beside `IndexerKernels` and `NgramKernels`; `Vulkan`
@@ -400,7 +415,7 @@ parentheses where an agent runs now):
   scores of the longest sequence and the recurrent output gate come with Q7.)
 - **Q5** (`qwen4exp`, done): the configuration with a feed-forward kind
   per layer (`feed_forward_length`), the tensors and the MTP block with either, the reference's
-  dense feed-forward. The mixture refuses a dense file by name, the server too until Q8. Test:
+  dense feed-forward. The mixture refuses a dense file by name; the server sends it to the dense load (Q8). Test:
   the reference against llama.cpp's on Q3's files; every mixture test unchanged.
   (`Config::feed_forward`, `FeedForward`, `Config::experts()` where only a mixture can be,
   `Config::mixture_only`; `weights::FeedForwardWeights`, `Layer::moe()`.)
@@ -420,15 +435,23 @@ parentheses where an agent runs now):
   dense pipeline's builder of a dense Qwen4, its halves read and written through
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
-  (`dense/halves.rs`), on one device or split by layers (whole steps and groups) within the
+  (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
   indexer's dense limit; a tensor split, an MTP block, DFlash and a row past the limit are
   refused by name; a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
-  layers. *Left*: the indexer's selection past the dense limit, whose plan of
-  device-made lists needs a constructor in `ares-gpu`, and the chain read for devices without
-  the fused read, which needs an exact product there (both asked of `vkwire`); the MTP adapter;
-  the server's dispatch (Q8). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
+  device without the fused read (Vulkan) reads the streams through the chain of separate
+  kernels with exact products (`ares_gpu::Kernels::matvec_exact`; T1 on the RTX 4070's Vulkan
+  within 1.8e-3 and 5.0e-3 of the reference), and T2 (`Shape::dense_35b`, written in Q4_K by
+  `q4synth`) runs against the reference on CUDA (`tests/qwen4_dense.rs`,
+  `ARES_TEST_QWEN4_T2`: on the RTX 4070 within 3.9e-5, every pick the reference's; its made-up
+  layers move its logits little, so T1 at the kernels' sizes stays the test that tells errors
+  apart, and T2 the one of its sizes: four streams of rank 256, 2048 wide, 248 320 tokens). *Left*: the indexer's selection past the dense limit (its window and
+  commit of the pooled keys in the dense part, the kept keys of a draft window and their
+  commit, and the step's plan of device-made lists, whose constructor is `ares-gpu`'s now,
+  `Plan::listed`, one body for both backends' plans, which the mixture builds its plans past
+  the limit with; the dense pipeline caps a sequence at the limit until then); the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
@@ -442,7 +465,19 @@ parentheses where an agent runs now):
 - **Q8** (`ares-server`; *the self-check's roles: done*, a dense `qwen4exp` file is no mixture's
   role in `selfcheck/found.rs`): a `qwen4exp` file without experts goes to the dense load; the
   self-check's roles and `ares setup`'s rule count the indexer's keys in VRAM and K and V in
-  `--ram`. Test: the dispatch and the refusals on the host.
+  `--ram`. Test: the dispatch and the refusals on the host. *Done but K and V in `--ram`*: the
+  server's dense load is one for every dense architecture (`load/dense.rs`, generic over
+  `DenseArchitecture`, planned with `dense::Shape`; what a builder does not run is its `Kind`'s
+  and refused by name: a dense Qwen4's MTP block and image tower); the dispatch sends a
+  `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
+  its indexer in the log, a sequence capped at the indexer's dense limit; `ares setup`'s rule
+  plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where
+  no single device holds a model whose architecture does not run under a tensor split
+  (`DenseArchitecture::TENSOR_SPLIT`, false for a dense Qwen4 until Q10), the load and the
+  outlook split it by layers, and `--split tensor` or shares of the attention heads are refused
+  by its name before a device is touched. K and V stay in VRAM until Q9. Tests: the dispatch,
+  the cap, the split by layers and the refusals on the host; T1 served
+  by the `ares` binary on CUDA (`server/tests/real_qwen4_dense.rs`).
 - **Q9** (K and V in RAM for the dense pipeline, step 12's part): the far pool as an `ares-gpu`
   capability, the `before_step` and `make_room` hooks in the shared frame (step 9), the dense
   prompt cache's far copies, a far stage for prompts; memplan's placement rule with the dense

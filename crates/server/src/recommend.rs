@@ -224,7 +224,11 @@ pub(crate) fn view(
     };
     let said = |e: LoadError| e.to_string();
     let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
-    if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
+    // A dense model goes to the dense pipeline's plan: a `qwen35` model, and a `qwen4exp` one
+    // whose layers have no experts (decided by its header, as the load decides by the file).
+    let dense = named.architecture == ares_model::qwen35::config::ARCHITECTURE
+        || crate::load::dense_qwen4(&hollow(false)?).map_err(said)?;
+    if dense {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(drafts)?;
         let found = outlook::dense(&gguf, options, &machine.devices).map_err(said)?;
