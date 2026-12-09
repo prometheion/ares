@@ -7,14 +7,15 @@
 //! live on the layer's device. What a device has left after that is its
 //! budget for expert slots. One sequence then uses one device at a time.
 //!
-//! **Both devices on every layer** ([`Placement::tensor`]): one device, the
+//! **Every device on every layer** ([`Placement::tensor`]): one device, the
 //! mixer, holds the residual streams, every stream mixer, the router and the
-//! attention layers; the other, the worker, gets the mixed input of every
-//! half block and returns its share of the output. They share the key heads
-//! of the recurrent layers by a share that is a parameter, one of them
-//! computes the shared expert, and every routed expert has an owner
-//! ([`Placement::owner`]): the device that computes it and holds it in a slot
-//! when it is in VRAM. No weight is on both devices.
+//! attention layers; the others, the workers, get the mixed input of every
+//! half block and return their shares of the output. They share the key heads
+//! of the recurrent layers (the mixer by a share that is a parameter, the
+//! workers the rest in even shares), one of them computes the shared expert,
+//! and every routed expert has an owner ([`Placement::owner`]): the device
+//! that computes it and holds it in a slot when it is in VRAM. No weight is on
+//! two devices.
 //!
 //! Who owns an expert follows the memory first: each device's slots are to
 //! be full of experts it owns, because an expert outside its slot costs more
@@ -34,8 +35,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
-use ares_cuda::{Device, DeviceBuffer, Kernels, MixerMatrix, Q4Kernels, Route, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::{MixerMatrix, Route};
 use ares_runtime::ModelError;
 
 use super::Error;
@@ -44,18 +45,31 @@ use super::options::{ModelOptions, Spread};
 use super::part::{Frame, Options, PartShape};
 use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Mixer, Weights};
 
-/// What a device offers.
+/// What a device offers, with `C` its backend's planner configuration (CUDA's by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceMemory {
+pub struct DeviceMemory<C = ares_cuda::PlanConfig> {
     /// Bytes the model may take: what the device reports free, less what is
     /// to stay free.
     pub budget: u64,
-    /// The device's multiprocessors: the attention plans, and with them the
-    /// scratch, are cut by it.
+    /// The device's multiprocessors (0 on Vulkan), of which CUDA's planner configuration is
+    /// made.
     pub multiprocessors: u32,
+    /// How the device's attention planner cuts a step (`MixtureGpu::frame_plan`): it bounds
+    /// the partial states, and with them the scratch, of a part's frame there.
+    pub plan: C,
+}
+
+impl DeviceMemory {
+    /// A CUDA device of `multiprocessors` multiprocessors on which the model may take
+    /// `budget` bytes.
+    pub fn cuda(budget: u64, multiprocessors: u32) -> Self {
+        let plan = super::part::frame_plan_config(multiprocessors);
+        Self { budget, multiprocessors, plan }
+    }
 }
 
 /// The steps an expert share of two devices on every layer is taken in: a 64th, about 190 MiB
@@ -94,7 +108,7 @@ impl DevicePlan {
     }
 }
 
-/// How two devices share every layer.
+/// How devices share every layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TensorPlan {
     /// The device that holds the residual streams and runs the mixers.
@@ -114,12 +128,12 @@ pub struct TensorPlan {
     /// What the trial at load measured of the worker's role, when it chose
     /// `choice` (`roles.rs`); `None` when the choice was given.
     pub trial: Option<RoleTrial>,
-    /// How the two devices exchange on every layer: into each other's memory with peer
+    /// How the devices exchange on every layer: into each other's memory with peer
     /// access, otherwise through page-locked host memory ([`Route::between`]).
     pub route: Route,
 }
 
-/// The choices of a placement in which two devices work on every layer.
+/// The choices of a placement in which devices work on every layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TensorChoice {
     /// The device that holds the residual streams and runs every mixer: the
@@ -144,6 +158,9 @@ pub struct PartPlan {
     pub shares: Vec<LayerShare>,
     /// Whether it holds the final mixer and the output head.
     pub head: bool,
+    /// How many devices it exchanges with on every layer: the mixer's workers, a worker's
+    /// mixer (one), none for whole layers.
+    pub peers: usize,
 }
 
 /// The split of a model over devices.
@@ -191,11 +208,11 @@ impl Placement {
     ///
     /// When the dense parts do not fit: the model needs more devices or a
     /// smaller context.
-    pub fn plan(
+    pub fn plan<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
     ) -> Result<Self, ModelError> {
         let (n_layer, n_dev) = (c.n_layer, devices.len());
         if n_dev == 0 || n_dev > n_layer {
@@ -258,11 +275,11 @@ impl Placement {
     /// # Errors
     ///
     /// Bounds that are not such a list, or a device whose share does not fit.
-    pub fn at(
+    pub fn at<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
         bounds: &[usize],
     ) -> Result<Self, ModelError> {
         let ordered = bounds.windows(2).all(|p| p[0] < p[1]);
@@ -295,53 +312,32 @@ impl Placement {
         Ok(Self { devices, tensor: None })
     }
 
-    /// Both devices on every layer, as `choice` says.
+    /// Every device on every layer, as `choice` says: the mixer and the others, its workers.
     ///
     /// # Errors
     ///
-    /// Other than two devices, a share outside 0 to 1, or a device whose
-    /// share does not fit.
-    pub fn tensor(
+    /// Fewer than two devices, a mixer that is none of them, a share outside 0 to 1, or a
+    /// device whose share does not fit.
+    pub fn tensor<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
         choice: &TensorChoice,
         route: Route,
     ) -> Result<Self, ModelError> {
-        if devices.len() != 2 || choice.mixer > 1 || !(0.0..=1.0).contains(&choice.core_share) {
+        let n = devices.len();
+        if n < 2 || choice.mixer >= n || !(0.0..=1.0).contains(&choice.core_share) {
             return Err(invalid(format!(
-                "{} devices and {choice:?}: two devices share the layers, one of them the mixer",
-                devices.len()
+                "{n} devices and {choice:?}: two or more devices share the layers, one of them \
+                 the mixer"
             )));
         }
-        // The mixer takes the first key heads of a recurrent layer, in units
-        // that keep the columns of the output projection whole blocks; what
-        // the rounding of one layer leaves is carried into the next. An
-        // attention layer is the mixer's.
-        let mut shares = vec![Vec::with_capacity(c.n_layer), Vec::with_capacity(c.n_layer)];
-        let mut carry = 0.0;
-        for (layer, weights) in w.layers.iter().enumerate() {
-            let (all, cut) = match &weights.mixer {
-                Mixer::Attention(_) => (c.attention.n_head_kv as u32, c.attention.n_head_kv as u32),
-                Mixer::Recurrent(r) => {
-                    let unit = key_head_unit(c, r) as u32;
-                    let units = c.recurrent.n_k_heads as u32 / unit;
-                    let ideal = choice.core_share * f64::from(units);
-                    let cut = ((ideal + carry).round().max(0.0) as u32).min(units);
-                    carry += ideal - f64::from(cut);
-                    (c.recurrent.n_k_heads as u32, cut * unit)
-                }
-            };
-            shares[choice.mixer].push(LayerShare { heads: 0..cut, shared: choice.shared_on_mixer });
-            shares[1 - choice.mixer]
-                .push(LayerShare { heads: cut..all, shared: !choice.shared_on_mixer });
-            debug_assert_eq!(shares[0].len(), layer + 1);
-        }
+        let shares = core_shares(c, w, choice, n);
         let head = head_bytes(w);
         let all_experts: u64 =
             (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
-        let mut plans = Vec::with_capacity(2);
+        let mut plans = Vec::with_capacity(n);
         for (device, memory) in devices.iter().enumerate() {
             let role = if device == choice.mixer { Role::Mixer } else { Role::Worker };
             let shape = PartShape {
@@ -349,8 +345,9 @@ impl Placement {
                 first: 0,
                 shares: shares[device].clone(),
                 head: role == Role::Mixer,
+                peers: if role == Role::Mixer { n - 1 } else { 1 },
             };
-            let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
+            let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
             let mut dense = if shape.head { head } else { 0 };
             for (layer, share) in shape.shares.iter().enumerate() {
                 dense += layer_bytes(c, w, layer, role, share)?;
@@ -386,11 +383,18 @@ impl Placement {
         // expert whose point lay at the edge of the shares changed owner and was
         // summed into the other partial (GitHub issue #167).
         let room: u64 = plans.iter().map(|p| p.slots).sum();
-        let first = if room == 0 { 0.5 } else { plans[0].slots as f64 / room as f64 };
-        let first = (first * SHARE_STEPS).round() / SHARE_STEPS;
-        let mut expert_share = Vec::with_capacity(2);
+        let mut expert_share = Vec::with_capacity(n);
+        let mut given = 0.0;
         for (device, plan) in plans.iter_mut().enumerate() {
-            let share = if device == 0 { first } else { 1.0 - first };
+            // Every device but the last its room's share in steps, the last what is left.
+            let share = if device + 1 == n {
+                1.0 - given
+            } else {
+                let share =
+                    if room == 0 { 1.0 / n as f64 } else { plan.slots as f64 / room as f64 };
+                ((share * SHARE_STEPS).round() / SHARE_STEPS).min(1.0 - given)
+            };
+            given += share;
             plan.experts = (share * all_experts as f64) as u64;
             // A layer's owners are not cut exactly by the share, so a device
             // with room may hold more of a layer than its share of it.
@@ -412,18 +416,18 @@ impl Placement {
     }
 
     /// The share of one device, or `None` when it does not fit there.
-    fn device(
+    fn device<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        memory: &DeviceMemory,
+        memory: &DeviceMemory<C>,
         weights: &[u64],
         head_bytes: u64,
         layers: Range<usize>,
     ) -> Result<Option<DevicePlan>, ModelError> {
         let head = layers.end == c.n_layer;
         let shape = PartShape::whole(c, layers.clone(), head);
-        let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
+        let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
         // The drafters' bytes are the head's device's, beside its share of the model; a
         // device after the first receives the residual in an inbox of its own.
@@ -448,52 +452,59 @@ impl Placement {
         }))
     }
 
-    /// Gives every expert its owner from a recorded routing, for two devices
-    /// that share the layers: `counts[layer][expert]` says how often the
-    /// expert was picked, `slots[device][layer]` how many experts of the
-    /// layer the device can hold, `picks[device]` is the share of the picks
-    /// the device's experts are to get (its speed's share of both), and
-    /// `tail` is the device on which an expert outside its slot costs less.
+    /// Gives every expert its owner from a recorded routing, for devices that share the
+    /// layers: `counts[layer][expert]` says how often the expert was picked,
+    /// `slots[device][layer]` how many experts of the layer the device can hold,
+    /// `picks[device]` is the share of the picks the device's experts are to get (its speed's
+    /// share of all), and `tail` is the device on which an expert outside its slot costs
+    /// least.
     ///
-    /// The experts that fit the two devices' slots, the most used, are dealt
-    /// out hottest first, each to the device that is further behind its
-    /// share of the picks, while that device has slots. So the faster device
-    /// gets more of the hot experts and both fill their slots. Everything
-    /// else, which is what a step can miss, is the `tail` device's: the other
-    /// device owns no more than it holds and never waits for an expert.
+    /// The experts that fit the devices' slots, the most used, are dealt out hottest first,
+    /// each to the device that is furthest behind its share of the picks among those that
+    /// have slots left (on a tie the earlier device, the tail last). So the faster devices
+    /// get more of the hot experts and all fill their slots. Everything else, which is what a
+    /// step can miss, is the `tail` device's: the others own no more than they hold and never
+    /// wait for an expert.
     ///
     /// The owners are fixed from then on. A routing that drifts away from
-    /// the recorded one leaves the device without the tail with experts that
+    /// the recorded one leaves the devices without the tail with experts that
     /// are no longer the hot ones; owners that follow the heat are not built.
     pub fn assign(
         &mut self,
         counts: &[Vec<u32>],
         slots: &[Vec<usize>],
-        picks: [f64; 2],
+        picks: &[f64],
         tail: usize,
     ) {
         let Some(tensor) = &mut self.tensor else { return };
-        let (tail, held) = (tail.min(1), 1 - tail.min(1));
+        let n = picks.len().max(1);
+        let tail = tail.min(n - 1);
+        // The devices in the order a tie goes: the tail last.
+        let order_of_ties: Vec<usize> = (0..n).filter(|d| *d != tail).chain([tail]).collect();
         let mut owners = Vec::with_capacity(counts.len());
         for (layer, counts) in counts.iter().enumerate() {
             let mut order: Vec<usize> = (0..counts.len()).collect();
             order.sort_by_key(|e| (std::cmp::Reverse(counts[*e]), *e));
-            let room = |device: usize| slots.get(device).and_then(|s| s.get(layer)).copied();
-            let (room_held, room_tail) = (room(held).unwrap_or(0), room(tail).unwrap_or(0));
+            let room: Vec<usize> = (0..n)
+                .map(|device| slots.get(device).and_then(|s| s.get(layer)).copied().unwrap_or(0))
+                .collect();
             let mut owner = vec![tail as u8; counts.len()];
-            let (mut heat_held, mut heat_tail) = (0.0f64, 0.0f64);
-            let (mut n_held, mut n_tail) = (0usize, 0usize);
-            for expert in order.into_iter().take(room_held + room_tail) {
-                let heat = f64::from(counts[expert]);
-                let behind = heat_held * picks[tail] <= heat_tail * picks[held];
-                if n_held < room_held && (n_tail >= room_tail || behind) {
-                    owner[expert] = held as u8;
-                    heat_held += heat;
-                    n_held += 1;
-                } else {
-                    heat_tail += heat;
-                    n_tail += 1;
+            let mut heat = vec![0.0f64; n];
+            let mut held = vec![0usize; n];
+            for expert in order.into_iter().take(room.iter().sum()) {
+                // Furthest behind its share: the least heat for its share of the picks,
+                // compared crosswise (`heat[d] / picks[d]` without dividing by a zero).
+                let mut best: Option<usize> = None;
+                for &d in order_of_ties.iter().filter(|d| held[**d] < room[**d]) {
+                    best = match best {
+                        Some(b) if heat[d] * picks[b] >= heat[b] * picks[d] => Some(b),
+                        _ => Some(d),
+                    };
                 }
+                let Some(d) = best else { break };
+                owner[expert] = d as u8;
+                heat[d] += f64::from(counts[expert]);
+                held[d] += 1;
             }
             owners.push(owner);
         }
@@ -510,12 +521,14 @@ impl Placement {
                 first: plan.layers.start,
                 shares: tensor.shares[index].clone(),
                 head: plan.head,
+                peers: if index == tensor.mixer { self.devices.len() - 1 } else { 1 },
             },
             None => PartPlan {
                 role: Role::Whole,
                 first: plan.layers.start,
                 shares: plan.layers.clone().map(|layer| LayerShare::whole(c, layer)).collect(),
                 head: plan.head,
+                peers: 0,
             },
         }
     }
@@ -568,35 +581,106 @@ impl Placement {
             .collect()
     }
 
-    /// Per layer and expert, 1 where a device other than `index` owns the
-    /// expert: what the mixer of two devices on every layer leaves to the
-    /// worker.
-    pub fn others(&self, c: &Config, index: usize) -> Vec<u8> {
-        self.owners(c).into_iter().map(|owner| u8::from(usize::from(owner) != index)).collect()
+    /// The workers of devices that share every layer, in the order of the devices: every
+    /// device but the mixer (none without a tensor split).
+    pub fn workers(&self) -> Vec<usize> {
+        let Some(tensor) = &self.tensor else { return Vec::new() };
+        (0..self.devices.len()).filter(|d| *d != tensor.mixer).collect()
     }
+
+    /// Per layer and expert, which device the mixer leaves the expert to: 0 for its own,
+    /// `k + 1` for its worker `k` ([`Placement::workers`]), as the mixer's route split reads
+    /// it.
+    pub fn peer_owners(&self, c: &Config) -> Vec<u8> {
+        let workers = self.workers();
+        self.owners(c)
+            .into_iter()
+            .map(|owner| {
+                let owner = usize::from(owner);
+                workers.iter().position(|w| *w == owner).map_or(0, |k| k as u8 + 1)
+            })
+            .collect()
+    }
+}
+
+/// What each of `n` devices that share every layer computes of each layer, as `choice`
+/// says. The mixer takes the first key heads of a recurrent layer, in units that keep the
+/// columns of the output projection whole blocks, and the workers the rest in even shares,
+/// in the order of the devices; what the rounding of one layer leaves of a device's share is
+/// carried into the next. An attention layer is the mixer's. The shared expert is the
+/// mixer's, or else the first worker's.
+fn core_shares(
+    c: &Config,
+    w: &Weights<'_>,
+    choice: &TensorChoice,
+    n: usize,
+) -> Vec<Vec<LayerShare>> {
+    let workers: Vec<usize> = (0..n).filter(|d| *d != choice.mixer).collect();
+    let mut shares = vec![Vec::with_capacity(c.n_layer); n];
+    let mut carry = 0.0;
+    let mut carry_workers = vec![0.0; workers.len()];
+    for weights in &w.layers {
+        let (all, unit, cut) = match &weights.mixer {
+            Mixer::Attention(_) => {
+                let all = c.attention.n_head_kv as u32;
+                (all, 1, all)
+            }
+            Mixer::Recurrent(r) => {
+                let unit = key_head_unit(c, r) as u32;
+                let units = c.recurrent.n_k_heads as u32 / unit;
+                let ideal = choice.core_share * f64::from(units);
+                let cut = ((ideal + carry).round().max(0.0) as u32).min(units);
+                carry += ideal - f64::from(cut);
+                (c.recurrent.n_k_heads as u32, unit, cut * unit)
+            }
+        };
+        shares[choice.mixer].push(LayerShare { heads: 0..cut, shared: choice.shared_on_mixer });
+        // The workers' units, cut in even shares; the last takes what is left.
+        let left = (all - cut) / unit;
+        let mut at = cut;
+        for (j, &device) in workers.iter().enumerate() {
+            let end = if j + 1 == workers.len() {
+                all
+            } else {
+                let ideal = f64::from(left) / workers.len() as f64;
+                let room = (all - at) / unit;
+                let take = ((ideal + carry_workers[j]).round().max(0.0) as u32).min(room);
+                carry_workers[j] += ideal - f64::from(take);
+                at + take * unit
+            };
+            let shared = j == 0 && !choice.shared_on_mixer;
+            shares[device].push(LayerShare { heads: at..end, shared });
+            at = end;
+        }
+    }
+    shares
 }
 
 /// How long a read of a stream mixer of the model's sizes takes on `device`:
 /// the two fused launches over weights of the first layer's types, which are
 /// bound by the device's memory as the model's dense products are.
-pub fn read_time(device: &Device, c: &Config, w: &Weights<'_>) -> Result<Duration, Error> {
+pub fn read_time<B: MixtureGpu>(
+    device: &B::Device,
+    c: &Config,
+    w: &Weights<'_>,
+) -> Result<Duration, Error> {
     let (hc, n, rank) = (c.n_stream as u32, c.n_embd as u32, c.mixer_rank as u32);
     let mixer = &w.layers[0].attn_mixer;
     let wide = u64::from(hc) * u64::from(n);
     // The bytes of a matrix of `values` values of the type it has in the file (whole blocks).
     let bytes = |ty: GgmlType, values: u64| ty.bytes_for(values).unwrap_or(4 * values);
-    let zeroed = |bytes: u64| -> Result<DeviceBuffer, Error> {
-        let buffer = DeviceBuffer::new(device, bytes.max(64))?;
+    let zeroed = |bytes: u64| -> Result<B::DeviceBuffer, Error> {
+        let buffer = B::DeviceBuffer::new(device, bytes.max(64))?;
         buffer.write(0, &vec![0u8; bytes.max(64) as usize])?;
         Ok(buffer)
     };
-    let kernels = Q4Kernels::load(device)?;
-    let stream = Stream::new(device, 0)?;
+    let kernels = B::q4(device)?.mixer;
+    let stream = B::Stream::new(device)?;
     let (r, norm, xn) = (zeroed(wide * 4)?, zeroed(wide * 4)?, zeroed(wide * 4)?);
     let down = zeroed(bytes(mixer.down.ty(), u64::from(rank) * wide))?;
     let up = zeroed(bytes(mixer.up.ty(), wide * u64::from(rank)))?;
-    let partials = zeroed(Q4Kernels::read_partials(1, hc, rank) * 4)?;
-    let act = zeroed(Kernels::quantized_activation_bytes(n, 1))?;
+    let partials = zeroed(B::MixerKernels::read_partials(1, hc, rank) * 4)?;
+    let act = zeroed(B::Kernels::quantized_activation_bytes(n, 1))?;
     let run = |count: u32| -> Result<(), Error> {
         for _ in 0..count {
             // SAFETY: every buffer is of this device and of the sizes the
@@ -648,7 +732,8 @@ pub fn read_time(device: &Device, c: &Config, w: &Weights<'_>) -> Result<Duratio
 /// layer need.
 pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
     let mixer = &w.layers[0].attn_mixer;
-    Q4Kernels::reads_fused(
+    // The rule of CUDA's kernels, which alone have the exchange between devices.
+    ares_cuda::Q4Kernels::reads_fused(
         c.n_stream as u32,
         c.n_embd as u32,
         c.mixer_rank as u32,
@@ -657,13 +742,13 @@ pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
 }
 
 /// What [`choose`] decided and measured.
-pub(super) struct Chosen {
+pub(super) struct Chosen<C> {
     pub placement: Placement,
-    /// For two devices that share every layer: the time of a read of a stream
-    /// mixer on each, and the mixer among them.
-    pub speeds: Option<([f64; 2], usize)>,
+    /// For devices that share every layer: the time of a read of a stream mixer on each, and
+    /// the mixer among them.
+    pub speeds: Option<(Vec<f64>, usize)>,
     /// What each device had to give the model when it was looked at.
-    pub memory: Vec<DeviceMemory>,
+    pub memory: Vec<DeviceMemory<C>>,
 }
 
 /// Where the layers of the model go on `devices`: a range each, or both
@@ -671,13 +756,13 @@ pub(super) struct Chosen {
 /// mixers run as fused reads. Measures a read of a stream mixer on each of
 /// two devices that share the layers, and, unless `spread` gives the
 /// worker's role, times both roles on them (`roles.rs`, a few seconds).
-pub(super) fn choose(
+pub(super) fn choose<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
-) -> Result<Chosen, Error> {
+) -> Result<Chosen<B::PlanConfig>, Error> {
     let (part, bounds) = (&opts.part, opts.bounds.as_deref());
     let mut memory = Vec::with_capacity(devices.len());
     for device in devices {
@@ -685,54 +770,59 @@ pub(super) fn choose(
         let free = device.room()?;
         memory.push(DeviceMemory {
             budget: free.saturating_sub(opts.headroom),
-            multiprocessors: device.info().multiprocessors,
+            multiprocessors: B::multiprocessors(device),
+            plan: B::frame_plan(device)?,
         });
     }
-    // Both devices on every layer by default when each can write the other's memory and the
-    // mixers run as fused reads; asked for, also through page-locked host memory, which is
-    // slower (docs/dev/experiments/pipelines.md).
-    let route = Route::between(devices)?;
-    let fused = reads_fused(c, w);
-    let shared = match opts.spread {
-        Spread::Layers => None,
-        Spread::Auto if bounds.is_some() || route != Route::Peer || !fused => None,
-        Spread::Auto => Some((None, None, None)),
-        Spread::Tensor { .. } if devices.len() != 2 => {
-            return Err(Error::Invalid(format!(
-                "two devices share every layer, not {} (with more, the layers are split \
-                 between them)",
-                devices.len()
-            )));
-        }
-        Spread::Tensor { mixer, core_share, shared_on_mixer } => {
-            Some((mixer, core_share, shared_on_mixer))
-        }
-    };
-    // What is measured of two devices that share the layers: the time
-    // of a read of a stream mixer on each, and the mixer among them.
-    let mut speeds: Option<([f64; 2], usize)> = None;
+    let fused = || reads_fused(c, w);
+    let route = || B::route_between(devices).map_err(Error::from);
+    let shared = sharing(&opts.spread, B::EXCHANGE, bounds.is_some(), devices.len(), fused, route)?;
+    if shared.is_none() {
+        B::split_by_layers(devices.len())?;
+    }
+    // What is measured of devices that share the layers: the time of a read of a stream
+    // mixer on each, and the mixer among them.
+    let mut speeds: Option<(Vec<f64>, usize)> = None;
     let placement = match (shared, bounds) {
-        (Some((mixer, core_share, shared_on_mixer)), _) => {
+        (Some((route, mixer, core_share, shared_on_mixer)), _) => {
             if route == Route::Peer {
-                devices[0].enable_peer_access(&devices[1])?;
-                devices[1].enable_peer_access(&devices[0])?;
+                for (i, a) in devices.iter().enumerate() {
+                    for b in devices.iter().skip(i + 1) {
+                        B::enable_peer_access(a, b)?;
+                        B::enable_peer_access(b, a)?;
+                    }
+                }
             }
-            let times = [
-                read_time(&devices[0], c, w)?.as_secs_f64(),
-                read_time(&devices[1], c, w)?.as_secs_f64(),
-            ];
-            let mixer = mixer.unwrap_or(usize::from(times[1] < times[0])).min(1);
-            speeds = Some((times, mixer));
-            let (fast, slow) = (times[mixer], times[1 - mixer]);
+            let times = devices
+                .iter()
+                .map(|d| Ok(read_time::<B>(d, c, w)?.as_secs_f64()))
+                .collect::<Result<Vec<f64>, Error>>()?;
+            // The device whose reads are fastest mixes (the first of equals).
+            let fastest = (0..times.len()).fold(0, |b, d| if times[d] < times[b] { d } else { b });
+            let mixer = mixer.unwrap_or(fastest).min(devices.len() - 1);
+            speeds = Some((times.clone(), mixer));
+            // The mixer's share of the heads is its speed's share of all devices' (for two
+            // written as it always was, so that their placements stay the same to the bit).
+            let speed = |t: f64| 1.0 / t.max(1e-12);
+            let all: f64 = times.iter().map(|t| speed(*t)).sum();
+            let default = match times.as_slice() {
+                [a, b] => {
+                    let (fast, slow) = if mixer == 0 { (*a, *b) } else { (*b, *a) };
+                    slow / (fast + slow).max(1e-9)
+                }
+                _ => speed(times[mixer]) / all,
+            };
             let share = TensorChoice {
                 mixer,
-                core_share: core_share.unwrap_or(slow / (fast + slow).max(1e-9)),
+                core_share: core_share.unwrap_or(default),
                 shared_on_mixer: shared_on_mixer.unwrap_or(false),
             };
             let trial = match (core_share, shared_on_mixer) {
-                (None, None) => {
+                // The trial of the roles times two devices' steps; more are placed as
+                // measured (testing-owed: the trial over three).
+                (None, None) if devices.len() == 2 => {
                     let alone = TensorChoice { mixer, core_share: 1.0, shared_on_mixer: true };
-                    Some(roles::remembered_or_trial(
+                    Some(roles::remembered_or_trial::<B>(
                         gguf,
                         c,
                         w,
@@ -756,6 +846,47 @@ pub(super) fn choose(
         (None, None) => Placement::plan(c, w, part, &memory)?,
     };
     Ok(Chosen { placement, speeds, memory })
+}
+
+/// The route of devices that share every layer, and the choices of `Spread::Tensor` (the mixer,
+/// its share of the recurrent heads, the shared expert on the mixer).
+type Shared = (Route, Option<usize>, Option<f64>, Option<bool>);
+
+/// Whether `n` devices share every layer under `spread` (`bounds` says the layers were given
+/// to them by range), and if so their route and the choices of `Spread::Tensor` (none for
+/// `Spread::Auto`). Both devices on every layer by default when each can write the other's
+/// memory and the mixers run as fused reads (`fused`); asked for, also through page-locked
+/// host memory, which is slower (docs/dev/experiments/pipelines.md). The `route` between the
+/// devices is asked for only where they may share every layer: on a backend without the
+/// exchange (`exchange`, [`MixtureGpu::EXCHANGE`]: Vulkan) they split by layers (where the
+/// backend holds that to the reference, [`MixtureGpu::split_by_layers`]), and a tensor split
+/// is refused by name by the route ([`MixtureGpu::route_between`]).
+fn sharing(
+    spread: &Spread,
+    exchange: bool,
+    bounds: bool,
+    n: usize,
+    fused: impl FnOnce() -> bool,
+    route: impl FnOnce() -> Result<Route, Error>,
+) -> Result<Option<Shared>, Error> {
+    Ok(match *spread {
+        Spread::Layers => None,
+        // More than two devices share every layer only when asked: their speed against the
+        // split by layers is not measured yet.
+        Spread::Auto if !exchange || bounds || n != 2 || !fused() => None,
+        Spread::Auto => match route()? {
+            Route::Peer => Some((Route::Peer, None, None, None)),
+            Route::Host => None,
+        },
+        Spread::Tensor { .. } if n < 2 => {
+            return Err(Error::Invalid(format!(
+                "{n} device(s) cannot share every layer: two or more do"
+            )));
+        }
+        Spread::Tensor { mixer, core_share, shared_on_mixer } => {
+            Some((route()?, mixer, core_share, shared_on_mixer))
+        }
+    })
 }
 
 /// The bytes of page-locked RAM for the experts' tier in host memory: `want`
@@ -789,7 +920,7 @@ mod tests {
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
         let place = |budgets: [u64; 2]| {
-            let memory = budgets.map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+            let memory = budgets.map(|budget| DeviceMemory::cuda(budget, 46));
             Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap()
         };
         let mib = 1u64 << 20;
@@ -803,5 +934,326 @@ mod tests {
         let share = &a.tensor.as_ref().unwrap().expert_share;
         assert!((share[0] + share[1] - 1.0).abs() < 1e-12, "{share:?}");
         assert!(share[0] > 0.5, "the device with more room owns more: {share:?}");
+    }
+
+    fn small(name: &str) -> (Gguf, Config) {
+        let path = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
+        std::fs::write(&path, synthetic.bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let c = Config::from_gguf(&gguf).unwrap();
+        (gguf, c)
+    }
+
+    /// Three devices share every layer: the mixer (here the second) takes the first key heads
+    /// of a recurrent layer and every head of an attention layer, the workers the rest in
+    /// even shares in their order; one device computes the shared expert; the experts' shares
+    /// sum to one and every device owns some; the mixer's table names each worker's experts
+    /// by the worker's place among the workers; the mixer exchanges with both, each worker
+    /// with the mixer, and the mixer's exchange buffer has a region per worker.
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn three_devices_share_every_layer_one_of_them_the_mixer() {
+        let (gguf, c) = small("three-devices");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let gib = 1u64 << 30;
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
+        let choice = TensorChoice { mixer: 1, core_share: 0.25, shared_on_mixer: false };
+        let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Host).unwrap();
+        let tensor = placement.tensor.as_ref().unwrap();
+        assert_eq!(placement.workers(), vec![0, 2]);
+        let mut worker_heads = [0u32; 3];
+        for layer in 0..c.n_layer {
+            let shares: Vec<&LayerShare> = (0..3).map(|d| &tensor.shares[d][layer]).collect();
+            // The mixer's heads first, then the workers' in their order, together all.
+            let all = LayerShare::whole(&c, layer).heads.end;
+            assert_eq!(shares[1].heads.start, 0, "layer {layer}: {shares:?}");
+            assert_eq!(shares[0].heads.start, shares[1].heads.end, "layer {layer}: {shares:?}");
+            assert_eq!(shares[2].heads.start, shares[0].heads.end, "layer {layer}: {shares:?}");
+            assert_eq!(shares[2].heads.end, all, "layer {layer}: {shares:?}");
+            if c.is_attention(layer) {
+                assert_eq!(shares[1].heads, 0..all, "an attention layer is the mixer's");
+            }
+            for d in [0, 2] {
+                worker_heads[d] += shares[d].heads.len() as u32;
+            }
+            let shared: Vec<bool> = shares.iter().map(|s| s.shared).collect();
+            assert_eq!(shared, [true, false, false], "the first worker's shared expert");
+        }
+        assert!(worker_heads[0].abs_diff(worker_heads[2]) <= 2, "even shares: {worker_heads:?}");
+        assert!(worker_heads[0] > 0 && worker_heads[2] > 0, "{worker_heads:?}");
+        let share = &tensor.expert_share;
+        assert_eq!(share.len(), 3);
+        assert!((share.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{share:?}");
+        let owners = placement.owners(&c);
+        let peer_owners = placement.peer_owners(&c);
+        for d in 0..3u8 {
+            assert!(owners.contains(&d), "device {d} owns no expert");
+        }
+        for (owner, by_peer) in owners.iter().zip(&peer_owners) {
+            assert_eq!(*by_peer, [1, 0, 2][usize::from(*owner)]);
+        }
+        let plans: Vec<PartPlan> = (0..3).map(|d| placement.part(&c, d)).collect();
+        let roles: Vec<Role> = plans.iter().map(|p| p.role).collect();
+        assert_eq!(roles, [Role::Worker, Role::Mixer, Role::Worker]);
+        let peers: Vec<usize> = plans.iter().map(|p| p.peers).collect();
+        assert_eq!(peers, [1, 2, 1]);
+        let frames: Vec<Frame> = plans
+            .iter()
+            .map(|p| {
+                let PartPlan { role, first, shares, head, peers } = p.clone();
+                let shape = PartShape { role, first, shares, head, peers };
+                Frame::new(&c, &opts, &shape, 46).unwrap()
+            })
+            .collect();
+        assert_eq!(frames[1].x_bytes, 2 * frames[1].x_region);
+        assert_eq!(frames[0].x_bytes, frames[0].x_region);
+        assert_eq!(frames[0].x_region, frames[1].x_region, "regions alike on every part");
+        assert!(frames[1].departure_bytes > 0 && frames[0].departure_bytes == 0);
+    }
+
+    /// Three devices share every layer, and on some recurrent layer the first worker computes
+    /// no share of the first half while the second does: on every layer each of the mixer's lists
+    /// of departures goes to its workers in their order (the first half's input to those that
+    /// compute a share of it), and every worker writes back into the region of the mixer's
+    /// exchange buffer at its place in the list, so the regions the mixer waits for (as many
+    /// as the list has entries) are the ones its workers write. The table fits the mixer's
+    /// frame.
+    #[test]
+    fn the_mixer_waits_for_the_regions_its_workers_write() {
+        use super::super::part::Ports;
+        use super::super::part::regions::{self, LIST_CORE, LIST_MOE, LIST_RECORD};
+        use ares_gpu::DevicePtr;
+        let (gguf, c) = small("regions");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let gib = 1u64 << 30;
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
+        let mut lacking = 0;
+        for (mixer, core_share) in [(1, 0.25), (0, 0.6), (2, 0.8), (1, 0.9)] {
+            let choice = TensorChoice { mixer, core_share, shared_on_mixer: true };
+            let placement =
+                Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Host).unwrap();
+            let tensor = placement.tensor.as_ref().unwrap();
+            let workers = placement.workers();
+            let n = workers.len();
+            // A part computes a share of a layer's first half where it holds heads of it.
+            let core = |k: usize, i: usize| !tensor.shares[workers[k]][i].heads.is_empty();
+            // Every worker's ports apart from the others'.
+            let ports: Vec<Ports> = (0..n as u64)
+                .map(|k| {
+                    let at = |field: u64| DevicePtr::NULL.offset(((k + 1) << 32) | (field << 24));
+                    Ports {
+                        flags: at(1),
+                        record_flag: at(2),
+                        partial: at(3),
+                        m: at(4),
+                        raw: at(5),
+                        acts: at(6),
+                        act_stride: 4096,
+                        records: at(7),
+                        record_stride: 64,
+                    }
+                })
+                .collect();
+            let len = regions::departure_at(c.n_layer, 0, n, 0);
+            let PartPlan { role, first, shares, head, peers } = placement.part(&c, mixer);
+            let shape = PartShape { role, first, shares, head, peers };
+            assert_eq!(Frame::new(&c, &opts, &shape, 46).unwrap().departure_bytes, len);
+            let table = regions::departure_table(&ports, c.n_layer, len as usize, core);
+            let written: Vec<(Vec<u32>, u32)> =
+                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer, core)).collect();
+            for i in 0..c.n_layer {
+                let cores: Vec<bool> = (0..n).map(|k| core(k, i)).collect();
+                // A worker that computes a share behind one that computes none: its place in
+                // the first half's list is not its place among all workers.
+                lacking += usize::from((1..n).any(|k| cores[k] && cores[..k].contains(&false)));
+                for list in [LIST_CORE, LIST_MOE, LIST_RECORD] {
+                    let to: Vec<usize> = regions::receivers(n, list, |k| cores[k]).collect();
+                    let all: Vec<usize> =
+                        (0..n).filter(|k| list != LIST_CORE || cores[*k]).collect();
+                    assert_eq!(to, all, "mixer {mixer}, layer {i}, list {list}");
+                    for (at, &k) in to.iter().enumerate() {
+                        let p = &ports[k];
+                        let (data, flags) = match list {
+                            LIST_CORE => (p.m, p.flags),
+                            LIST_MOE => (p.acts.offset(i as u64 * 4096), p.flags),
+                            _ => (p.records.offset(i as u64 * 64), p.record_flag),
+                        };
+                        let from = regions::departure_at(i, list, n, at) as usize;
+                        let entry = &table[from..from + 16];
+                        assert_eq!(entry[..8], data.as_raw().to_le_bytes(), "layer {i}");
+                        assert_eq!(entry[8..], flags.as_raw().to_le_bytes(), "layer {i}");
+                        let region = match list {
+                            LIST_CORE => written[k].0[i],
+                            LIST_MOE => written[k].1,
+                            _ => continue,
+                        };
+                        assert_eq!(region as usize, at, "mixer {mixer}, layer {i}, worker {k}");
+                    }
+                }
+            }
+        }
+        assert!(lacking > 0, "no layer where a worker's two places differ");
+    }
+
+    /// The share of the heads as two devices had it before more could share the layers: the
+    /// mixer the first, with what the rounding leaves carried, the worker the rest.
+    #[test]
+    fn two_devices_share_the_heads_as_before() {
+        let (gguf, c) = small("two-devices");
+        let w = Weights::load(&gguf, &c).unwrap();
+        for (mixer, core_share, shared_on_mixer) in
+            [(0, 0.5, false), (1, 0.37, true), (0, 0.0, false), (1, 1.0, true)]
+        {
+            let choice = TensorChoice { mixer, core_share, shared_on_mixer };
+            let shares = core_shares(&c, &w, &choice, 2);
+            let mut carry = 0.0;
+            for (layer, weights) in w.layers.iter().enumerate() {
+                let (all, cut) = match &weights.mixer {
+                    Mixer::Attention(_) => {
+                        (c.attention.n_head_kv as u32, c.attention.n_head_kv as u32)
+                    }
+                    Mixer::Recurrent(r) => {
+                        let unit = key_head_unit(&c, r) as u32;
+                        let units = c.recurrent.n_k_heads as u32 / unit;
+                        let ideal = core_share * f64::from(units);
+                        let cut = ((ideal + carry).round().max(0.0) as u32).min(units);
+                        carry += ideal - f64::from(cut);
+                        (c.recurrent.n_k_heads as u32, cut * unit)
+                    }
+                };
+                let mixer_share = LayerShare { heads: 0..cut, shared: shared_on_mixer };
+                let worker_share = LayerShare { heads: cut..all, shared: !shared_on_mixer };
+                assert_eq!(shares[mixer][layer], mixer_share, "{choice:?} layer {layer}");
+                assert_eq!(shares[1 - mixer][layer], worker_share, "{choice:?} layer {layer}");
+            }
+        }
+    }
+
+    /// The experts of a recorded routing are dealt out over three devices: the hottest to
+    /// the device furthest behind its share of the picks while it has slots, everything past
+    /// the slots to the tail; over two devices as the rule of two devices dealt them.
+    #[test]
+    fn a_recorded_routing_is_dealt_out_over_any_number_of_devices() {
+        let (gguf, c) = small("dealt-out");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let gib = 1u64 << 30;
+        let n_experts = c.experts().count;
+        let counts: Vec<Vec<u32>> = (0..c.n_layer)
+            .map(|l| (0..n_experts).map(|e| ((e * 7 + l * 3) % 11) as u32 * 10 + 1).collect())
+            .collect();
+        // Two devices: the rule as it was.
+        let memory = [12 * gib, 10 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
+        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let mut two = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let slots: Vec<Vec<usize>> = vec![vec![3; c.n_layer], vec![2; c.n_layer]];
+        for (picks, tail) in [([0.6, 0.4], 1), ([0.3, 0.7], 0), ([0.5, 0.5], 1)] {
+            two.assign(&counts, &slots, &picks, tail);
+            let owners = two.tensor.as_ref().unwrap().owners.clone().unwrap();
+            for (layer, counts) in counts.iter().enumerate() {
+                let held = 1 - tail;
+                let mut order: Vec<usize> = (0..counts.len()).collect();
+                order.sort_by_key(|e| (std::cmp::Reverse(counts[*e]), *e));
+                let (room_held, room_tail) = (slots[held][layer], slots[tail][layer]);
+                let mut owner = vec![tail as u8; counts.len()];
+                let (mut heat_held, mut heat_tail) = (0.0f64, 0.0f64);
+                let (mut n_held, mut n_tail) = (0usize, 0usize);
+                for expert in order.into_iter().take(room_held + room_tail) {
+                    let heat = f64::from(counts[expert]);
+                    let behind = heat_held * picks[tail] <= heat_tail * picks[held];
+                    if n_held < room_held && (n_tail >= room_tail || behind) {
+                        owner[expert] = held as u8;
+                        heat_held += heat;
+                        n_held += 1;
+                    } else {
+                        heat_tail += heat;
+                        n_tail += 1;
+                    }
+                }
+                assert_eq!(owners[layer], owner, "{picks:?} tail {tail} layer {layer}");
+            }
+        }
+        // Three devices: each holds no more than its slots but the tail, which owns the rest.
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
+        let mut three = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let slots: Vec<Vec<usize>> =
+            vec![vec![2; c.n_layer], vec![1; c.n_layer], vec![2; c.n_layer]];
+        three.assign(&counts, &slots, &[0.5, 0.2, 0.3], 2);
+        let owners = three.tensor.as_ref().unwrap().owners.clone().unwrap();
+        for (layer, counts) in counts.iter().enumerate() {
+            let held = |d: u8| owners[layer].iter().filter(|o| **o == d).count();
+            assert_eq!(held(0), 2.min(n_experts), "layer {layer}: {:?}", owners[layer]);
+            assert_eq!(held(1), 1.min(n_experts), "layer {layer}: {:?}", owners[layer]);
+            assert_eq!(held(0) + held(1) + held(2), n_experts);
+            // The hottest expert goes to the device furthest behind: the first, of equals.
+            let hottest =
+                (0..n_experts).max_by_key(|e| (counts[*e], std::cmp::Reverse(*e))).unwrap();
+            assert_eq!(owners[layer][hottest], 0, "layer {layer}");
+        }
+    }
+
+    /// A backend without the exchange (Vulkan) splits two devices by layers, asked for or by
+    /// default, and refuses a tensor split by its route's reason: the route was asked for
+    /// before the spread, so every placement of two Vulkan devices was refused.
+    #[test]
+    fn a_backend_without_the_exchange_splits_by_layers_and_refuses_a_tensor_split() {
+        let no_route = || -> Result<Route, Error> { Err(Error::Invalid("no route".into())) };
+        let unasked = || -> Result<Route, Error> { panic!("the route is not asked for") };
+        let tensor = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+        for bounds in [false, true] {
+            assert!(
+                sharing(&Spread::Layers, false, bounds, 2, || true, unasked).unwrap().is_none()
+            );
+            assert!(sharing(&Spread::Auto, false, bounds, 2, || true, unasked).unwrap().is_none());
+            let refused = sharing(&tensor, false, bounds, 2, || true, no_route).unwrap_err();
+            assert!(refused.to_string().contains("no route"), "{refused}");
+        }
+        // With the exchange: both devices on every layer by default where each writes the
+        // other's memory, by layers through host memory, by bounds or with three devices.
+        let peer = || Ok(Route::Peer);
+        let host = || Ok(Route::Host);
+        let auto = |bounds, n, route: fn() -> Result<Route, Error>| {
+            sharing(&Spread::Auto, true, bounds, n, || true, route).unwrap().map(|s| s.0)
+        };
+        assert_eq!(auto(false, 2, peer), Some(Route::Peer));
+        assert_eq!(auto(false, 2, host), None);
+        assert_eq!(auto(true, 2, unasked), None);
+        assert_eq!(auto(false, 3, unasked), None);
+        assert!(sharing(&Spread::Auto, true, false, 2, || false, unasked).unwrap().is_none());
+        assert_eq!(
+            sharing(&tensor, true, false, 3, || false, host).unwrap().map(|s| s.0),
+            Some(Route::Host)
+        );
+        assert!(sharing(&tensor, true, false, 1, || true, unasked).is_err());
+    }
+
+    /// The placement sizes a part's frame by its device's planner (`DeviceMemory::plan`), as
+    /// the part does: a Vulkan device's partial states were sized by CUDA's configuration of
+    /// its 0 multiprocessors (a budget of one piece a head), so the part took more than the
+    /// placement counted.
+    #[test]
+    fn the_placement_sizes_a_frame_by_the_devices_planner() {
+        let (gguf, c) = small("planner");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, max_rows: 8, cells: 4096, ..Options::default() };
+        let budget = 8u64 << 30;
+        let vulkan = ares_vulkan::PlanConfig::new(3 * 184, 16);
+        let memory = [DeviceMemory { budget, multiprocessors: 0, plan: vulkan }];
+        let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
+        let shape = PartShape::whole(&c, 0..c.n_layer, true);
+        let part = Frame::new_for(&c, &opts, &shape, 0, &[], vulkan).unwrap();
+        assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
+        let cuda = Frame::new(&c, &opts, &shape, 0).unwrap();
+        assert!(part.step_bytes(&opts) > cuda.step_bytes(&opts), "the planners differ here");
+        // On CUDA the same frame as before.
+        let memory = [DeviceMemory::cuda(budget, 46)];
+        let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
+        let part = Frame::new(&c, &opts, &shape, 46).unwrap();
+        assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
     }
 }

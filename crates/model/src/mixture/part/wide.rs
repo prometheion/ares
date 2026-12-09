@@ -28,14 +28,15 @@
 //!   brings the experts that were missing and gives a table of just those for the next
 //!   round, which adds to the same output. The plan is made once per layer.
 
-use ares_cuda::{ExpertShape, PrefillChoice, PrefillPath};
+use ares_gpu::{ExpertShape, PrefillChoice, PrefillPath};
 use ares_quant::act;
 
 use super::{
-    ActivationForm, Device, DevicePtr, DeviceWeights, Event, ExpertRowKernels, Frame, GgmlType,
-    Kernels, MAX_BATCH, Mat, MixerW, ModelError, MoeW, Options, Part, Phase, PinnedBuffer,
-    Precision, Role, StepEnv, Stream, WeightLayout, invalid,
+    ActivationForm, DevicePtr, DeviceWeights, Frame, GgmlType, MAX_BATCH, Mat, MixerW, ModelError,
+    MoeW, Options, Part, Phase, Precision, Role, StepEnv, WeightLayout, invalid,
 };
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// Address tables alive at once: the round being computed and the one prepared next.
 pub(super) const ROUNDS: u64 = 2;
@@ -60,7 +61,7 @@ pub(super) fn record_bytes(shape: &ExpertShape, rows: u32) -> u64 {
 
 /// Bytes of the plan of the widest step: the smallest tile has the most items.
 pub(super) fn plan_bytes(shape: &ExpertShape, rows: u32) -> u64 {
-    shape.rows_plan_bytes(rows, ares_cuda::ROWS_TILES[0])
+    shape.rows_plan_bytes(rows, ares_gpu::ROWS_TILES[0])
 }
 
 /// Bytes of the scratch that holds the f16 form of the input of a float product
@@ -68,7 +69,11 @@ pub(super) fn plan_bytes(shape: &ExpertShape, rows: u32) -> u64 {
 /// matrix reads, which is the normalized streams (`wide` values) on a part that has them and
 /// the mixed input (`n` values) on a worker.
 pub(super) fn float_f16_bytes(streams: bool, wide: u64, n: u64, max_rows: u32) -> u64 {
-    Kernels::prefill_activation_bytes(PrefillPath::F16, float_width(streams, wide, n), max_rows)
+    ares_cuda::Kernels::prefill_activation_bytes(
+        PrefillPath::F16,
+        float_width(streams, wide, n),
+        max_rows,
+    )
 }
 
 /// The widest input the scratch of [`float_f16_bytes`] holds.
@@ -85,8 +90,8 @@ struct Layer {
 }
 
 /// What a part needs for wide steps.
-pub(super) struct State {
-    pub(super) kernels: ExpertRowKernels,
+pub(super) struct State<B: MixtureGpu = Cuda> {
+    pub(super) kernels: B::ExpertRowKernels,
     precision: Precision,
     /// The form of the activations each quantized dense type reads, and whether any reads
     /// f16 and any int8.
@@ -97,26 +102,26 @@ pub(super) struct State {
     float_width: u32,
     /// The address tables of a layer as the host wrote them: per layer
     /// [`ROUNDS`] of them, in page-locked memory the copies read.
-    staging: PinnedBuffer,
+    staging: B::PinnedBuffer,
     /// Recorded behind the latest round of experts.
-    done: Event,
+    done: B::Event,
     layer: Option<Layer>,
     /// Streams that run the chunks of eight rows of a float product side by side: such a
     /// kernel has a few dozen blocks, so one after the other they leave the device idle.
-    helpers: Vec<Stream>,
+    helpers: Vec<B::Stream>,
     /// Recorded on the step's stream before the helpers start, and on each helper behind
     /// its chunks.
-    fork: Event,
-    joins: Vec<Event>,
+    fork: B::Event,
+    joins: Vec<B::Event>,
     /// The CPU's part of wide steps of up to `cpu_rows` rows (0: none): the mixed input of
     /// a layer's rows as the CPU reads it, copied when the layer is enqueued, and the sums
     /// the host gives back, in page-locked memory; the events behind the copies.
     cpu_rows: u32,
-    host_act: PinnedBuffer,
-    host_sums: PinnedBuffer,
-    act_ready: Event,
-    act_copied: Event,
-    sums_copied: Event,
+    host_act: B::PinnedBuffer,
+    host_sums: B::PinnedBuffer,
+    act_ready: B::Event,
+    act_copied: B::Event,
+    sums_copied: B::Event,
     /// A copy of the mixed input was enqueued for the layer being computed, and sums were
     /// copied since the host last wrote them.
     act_pending: bool,
@@ -129,7 +134,7 @@ const HELPERS: usize = 4;
 /// The ggml types of the quantized dense matrices that read prepared rows in wide steps: one
 /// form of the rows serves all of them, so every one of them has a say in it (the recurrent
 /// gates and the indexer's projections included, which most files store as floats).
-fn dense_types(w: &DeviceWeights) -> Vec<GgmlType> {
+fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
     let mut types = Vec::new();
     for layer in &w.layers {
         match &layer.core {
@@ -156,16 +161,16 @@ pub(super) fn is_float(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
 }
 
-impl State {
+impl<B: MixtureGpu> State<B> {
     /// The state for wide steps of a part.
     pub(super) fn open(
-        device: &Device,
-        kernels: &Kernels,
-        w: &DeviceWeights,
+        device: &B::Device,
+        kernels: &B::Kernels,
+        w: &DeviceWeights<B>,
         opts: &Options,
         frame: &Frame,
     ) -> Result<Self, ModelError> {
-        let rows = ExpertRowKernels::load(device).map_err(|e| {
+        let rows = B::ExpertRowKernels::load(device).map_err(|e| {
             invalid(format!("steps of {} rows need the many-row kernels: {e}", opts.max_rows))
         })?;
         for layer in &w.layers {
@@ -221,28 +226,28 @@ impl State {
             f16,
             int8,
             cpu_rows,
-            host_act: PinnedBuffer::new(device, act_bytes.max(16))?,
-            host_sums: PinnedBuffer::new(device, (cpu_rows as usize * n as usize * 4).max(16))?,
-            act_ready: Event::new(device)?,
-            act_copied: Event::new(device)?,
-            sums_copied: Event::new(device)?,
+            host_act: B::PinnedBuffer::new(device, act_bytes.max(16))?,
+            host_sums: B::PinnedBuffer::new(device, (cpu_rows as usize * n as usize * 4).max(16))?,
+            act_ready: B::Event::new(device)?,
+            act_copied: B::Event::new(device)?,
+            sums_copied: B::Event::new(device)?,
             act_pending: false,
             sums_pending: false,
             kernels: rows,
             float_width,
-            staging: PinnedBuffer::new(device, (frame.addr_stage as usize * layers).max(16))?,
-            done: Event::new(device)?,
+            staging: B::PinnedBuffer::new(device, (frame.addr_stage as usize * layers).max(16))?,
+            done: B::Event::new(device)?,
             layer: None,
-            helpers: (0..HELPERS).map(|_| Stream::new(device, 0)).collect::<Result<_, _>>()?,
-            fork: Event::new(device)?,
-            joins: (0..HELPERS).map(|_| Event::new(device)).collect::<Result<_, _>>()?,
+            helpers: (0..HELPERS).map(|_| B::Stream::new(device)).collect::<Result<_, _>>()?,
+            fork: B::Event::new(device)?,
+            joins: (0..HELPERS).map(|_| B::Event::new(device)).collect::<Result<_, _>>()?,
         })
     }
 
     /// The path of the tile kernels each quantized dense type of the part takes in wide
     /// steps, as measured when the state was opened (or the kept rule, where the probe
     /// found no room).
-    pub(super) fn paths(&self, kernels: &Kernels) -> Vec<PrefillChoice> {
+    pub(super) fn paths(&self, kernels: &B::Kernels) -> Vec<PrefillChoice> {
         self.forms
             .iter()
             .filter(|(ty, _)| !is_float(*ty) && kernels.has_prefill_path(*ty, PrefillPath::F16))
@@ -251,7 +256,7 @@ impl State {
     }
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Whether the dense products of a step of `rows` rows run on the tile kernels.
     pub(super) fn is_wide(rows: u32) -> bool {
         rows > MAX_BATCH
@@ -280,7 +285,7 @@ impl Part {
     /// As [`Part::product`].
     pub(super) unsafe fn wide_product(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
         y: DevicePtr,
@@ -339,7 +344,7 @@ impl Part {
     /// As [`Part::product`].
     pub(super) unsafe fn wide_float(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
         y: DevicePtr,
@@ -396,7 +401,7 @@ impl Part {
 
     /// Prepares the mixed input a mixer pushed (f32 rows) in the int8 layout the products
     /// and the router read; a worker does it after its wait, which is the launch before.
-    pub(super) fn prepare_arrival(&self, stream: &Stream, rows: u32) -> Result<(), ModelError> {
+    pub(super) fn prepare_arrival(&self, stream: &B::Stream, rows: u32) -> Result<(), ModelError> {
         if !Self::is_wide(rows) {
             return Ok(());
         }
@@ -406,7 +411,7 @@ impl Part {
         unsafe {
             self.kernels.prepare_prefill_activations(
                 stream,
-                ares_cuda::PrefillPath::Int8,
+                ares_gpu::PrefillPath::Int8,
                 self.at(s.m_raw),
                 self.at(s.m),
                 self.n,
@@ -423,7 +428,7 @@ impl Part {
     /// The mixed input must be at `m` in scratch.
     pub(super) unsafe fn prepare_mixed(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         rows: u32,
     ) -> Result<(), ModelError> {
         if !self.wide_f16(rows) {
@@ -449,7 +454,7 @@ impl Part {
     /// shared expert computes it. The experts themselves run in [`Part::experts_round`].
     pub(super) fn moe_wide(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         w: &MoeW,
     ) -> Result<(), ModelError> {
@@ -457,7 +462,7 @@ impl Part {
         let rows = env.record.dims().n_rows;
         let s = self.f.s;
         let m = self.at(s.m);
-        let tile = ExpertRowKernels::tile_for(&w.shape, rows);
+        let tile = B::ExpertRowKernels::tile_for(&w.shape, rows);
         let wide =
             self.wide_state.as_mut().ok_or_else(|| invalid("a wide step without wide state"))?;
         wide.layer = Some(Layer { index: i, tile, rounds: 0 });
@@ -476,14 +481,14 @@ impl Part {
                     self.shared(stream, shared, m, rows)?;
                     if in_pass {
                         let (ysh, gate, out) = (self.at(s.ysh), self.at(s.s), self.at(s.out));
-                        self.q4.gate_scale(stream, ysh, gate, out, rows, self.n)?;
+                        self.q4.mixer.gate_scale(stream, ysh, gate, out, rows, self.n)?;
                     }
                     self.mark(stream, Phase::Dense)?;
                 }
                 if in_pass {
                     self.kernels.prepare_prefill_activations(
                         stream,
-                        ares_cuda::PrefillPath::F16,
+                        ares_gpu::PrefillPath::F16,
                         self.act_values(s.m, self.n, rows),
                         self.at(s.experts_f16),
                         self.n,
@@ -503,7 +508,7 @@ impl Part {
                 n_in: w.shape.n_embd,
                 n_out: w.shape.n_experts,
                 at: router,
-                layout: ares_cuda::WeightLayout::File,
+                layout: ares_gpu::WeightLayout::File,
                 range: w.router_range,
             };
             self.wide_float(stream, &router, m, self.at(s.logits), rows)?;
@@ -516,7 +521,7 @@ impl Part {
                 self.routed[i].record(stream)?;
                 self.kernels.prepare_prefill_activations(
                     stream,
-                    ares_cuda::PrefillPath::F16,
+                    ares_gpu::PrefillPath::F16,
                     self.act_values(s.m, self.n, rows),
                     self.at(s.experts_f16),
                     self.n,
@@ -535,7 +540,7 @@ impl Part {
             if let Some(shared) = &w.shared {
                 self.product(stream, &shared.inp, m, self.at(s.s), rows)?;
                 self.shared(stream, shared, m, rows)?;
-                self.q4.gate_scale(
+                self.q4.mixer.gate_scale(
                     stream,
                     self.at(s.ysh),
                     self.at(s.s),
@@ -563,7 +568,7 @@ impl Part {
     ///
     /// The mixed input of the step's rows must be at `m` in scratch, written by what is
     /// enqueued on `stream` so far.
-    unsafe fn copy_cpu_act(&mut self, stream: &Stream, rows: u32) -> Result<(), ModelError> {
+    unsafe fn copy_cpu_act(&mut self, stream: &B::Stream, rows: u32) -> Result<(), ModelError> {
         let m = self.at(self.f.s.m);
         let n = self.n as usize;
         // A micro-batch of a pass copies its rows where they are among the pass's, whose
@@ -626,7 +631,7 @@ impl Part {
     /// from page-locked memory; ask again.
     pub fn add_cpu_sums(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         first: u32,
         sums: &[f32],
     ) -> Result<bool, ModelError> {
@@ -694,7 +699,7 @@ impl Part {
     /// the host gives each round the experts the earlier rounds did not have.
     pub fn experts_round(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         addresses: &[u64],
         record: Option<&[u8]>,
@@ -749,7 +754,7 @@ impl Part {
                 }
                 self.kernels.prepare_prefill_activations(
                     stream,
-                    ares_cuda::PrefillPath::F16,
+                    ares_gpu::PrefillPath::F16,
                     self.act_values(s.m, self.n, rows),
                     self.at(s.experts_f16),
                     self.n,

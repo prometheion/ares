@@ -204,8 +204,12 @@ impl Conductor {
                 writer.runs(&[(rows - 1, 1)]).expect("room for a run");
                 writer.samplers([SampleParams::GREEDY.row(rows - 1)]).expect("room for a sampler");
             }
-            // The window of the step before is committed by this one.
-            let previous: Vec<Commit> = self.pending_probe.take().into_iter().collect();
+            // The window of the step before is committed by this one: a probe's, or the
+            // windows the last request's step left (a request that ended with drafts in
+            // its last step leaves them for the next record, which is the first probe when
+            // the owner measures after it, #231).
+            let mut previous: Vec<Commit> = std::mem::take(&mut self.commits);
+            previous.extend(self.pending_probe.take());
             writer.commits(&previous).expect("room for a commit");
             writer
                 .updates(

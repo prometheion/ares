@@ -13,7 +13,7 @@
 
 use ares_core::GgmlType;
 
-use crate::{Arrival, Departure, DevicePtr, Gpu, MixerMatrix, ReadWrite, Result};
+use crate::{Arrival, Departure, Departures, DevicePtr, Gpu, MixerMatrix, ReadWrite, Result};
 
 /// The stream mixer's kernels on a device, with `ares_cuda::Q4Kernels`'s methods of these
 /// names.
@@ -116,7 +116,7 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         up: MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<Departure>,
+        peers: Option<Departures>,
         rows: u32,
         hc: u32,
         n: u32,
@@ -150,7 +150,7 @@ pub trait ExchangeKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized
         record: DevicePtr,
         owner: DevicePtr,
         own: DevicePtr,
-        peer: Departure,
+        peers: Departures,
         zero: Option<(DevicePtr, u32)>,
         cap: u32,
     ) -> Result<()>;

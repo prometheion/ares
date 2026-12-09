@@ -3,8 +3,9 @@
 //! [`Flow`] the device threads share.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use ares_cuda::{Device, DevicePtr, Event, MAX_BATCH, StepRecord, Stream};
+use ares_gpu::{DevicePtr, MAX_BATCH, StepRecord};
 use ares_runtime::{
     DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, Pick, StepContext, TowerJob,
     TransferContext,
@@ -21,10 +22,12 @@ use super::pass::PassRun;
 use crate::blocks::mtp::MtpStep;
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::step::{self, DrafterIds, Drafters, StepInputs};
+use crate::mixture::backend::prelude::*;
 use crate::qwen3vl::TowerAt;
+use ares_gpu::Cuda;
 
 /// A part behind the runtime's interface.
-pub(super) struct Qwen4ExpDevice {
+pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// The image tower, on the part that runs it.
     pub(super) tower: Option<TowerAt>,
     pub(super) index: usize,
@@ -42,8 +45,8 @@ pub(super) struct Qwen4ExpDevice {
     /// Whether this part keeps the sequences the n-gram table is read for.
     pub(super) drives_ngram: bool,
     pub(super) routing: Routing,
-    pub(super) part: Part,
-    pub(super) flow: Arc<Flow>,
+    pub(super) part: Part<B>,
+    pub(super) flow: Arc<Flow<B>>,
     /// The step being enqueued as the record says it, kept to reuse the
     /// memory, and the ids the record names the model's drafters by.
     pub(super) inputs: StepInputs,
@@ -57,7 +60,7 @@ pub(super) struct Qwen4ExpDevice {
     /// row), and its wanted rows.
     pub(super) shape: Vec<(u32, bool, u32, u32)>,
     /// The model's MTP block, on the part that holds the output head.
-    pub(super) mtp: Option<MtpBlock>,
+    pub(super) mtp: Option<MtpBlock<B>>,
     /// The embedding rows, for the DFlash drafter's newest tokens, on the part
     /// that holds it.
     pub(super) dflash_embedding: Option<Arc<HostTable>>,
@@ -65,32 +68,32 @@ pub(super) struct Qwen4ExpDevice {
     pub(super) residual: Option<DevicePtr>,
     /// The host's copy of the picks of a pass's layer, for the part that routes: taken
     /// when the part is opened, for the widest pass.
-    pub(super) picks: Option<Arc<SpanPicks>>,
+    pub(super) picks: Option<Arc<SpanPicks<B>>>,
     /// The pass this part paused, and whether the step that ended last was paused.
-    pub(super) pass_run: Option<PassRun>,
+    pub(super) pass_run: Option<PassRun<B>>,
     pub(super) paused: bool,
     /// The step being run only drafts.
     pub(super) only_drafts: bool,
     /// The record being run has no rows: the commit and the copies alone.
     pub(super) copies_only: bool,
     /// The checkpoints of the prefix cache on this device.
-    pub(super) resume: Resume,
+    pub(super) resume: Resume<B>,
 }
 
-impl Qwen4ExpDevice {
+impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// The part of device `index` of `model`, opened: its routing, the flow the
     /// device threads share, its checkpoints, and what of the image tower and
     /// the drafters it holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        model: &Qwen4Exp,
+        model: &Qwen4Exp<B>,
         index: usize,
-        part: Part,
-        flow: Arc<Flow>,
+        part: Part<B>,
+        flow: Arc<Flow<B>>,
         routing: Routing,
-        resume: Resume,
+        resume: Resume<B>,
         tower: Option<TowerAt>,
-        mtp: Option<MtpBlock>,
+        mtp: Option<MtpBlock<B>>,
         dflash_embedding: Option<Arc<HostTable>>,
     ) -> Self {
         let (c, o) = (&model.config, &model.opts.part);
@@ -132,38 +135,38 @@ impl Qwen4ExpDevice {
     /// The drafters of this part: the step's one list is the MTP block's when
     /// the device has it (the DFlash drafter writes its drafts into it), else
     /// the DFlash drafter's.
-    fn drafters(&self) -> Drafters<'_> {
+    fn drafters(&self) -> Drafters<'_, B> {
         Drafters { mtp: self.mtp.as_ref().map(MtpBlock::driver), dflash: self.part.dflash() }
     }
 }
 
-impl std::fmt::Debug for Qwen4ExpDevice {
+impl<B: MixtureGpu> std::fmt::Debug for Qwen4ExpDevice<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen4ExpDevice").field("index", &self.index).finish_non_exhaustive()
     }
 }
 
-impl Drop for Qwen4ExpDevice {
+impl<B: MixtureGpu> Drop for Qwen4ExpDevice<B> {
     fn drop(&mut self) {
         // The flags go with the part: no thread writes them from here on.
         self.flow.close_exit(self.index);
     }
 }
 
-impl Qwen4ExpDevice {
+impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
-    pub(super) fn open_exit(&self, device: &Device) -> Result<(), ModelError> {
-        if let Some((flags, n, mailbox)) = self.part.exchange_flags()? {
+    pub(super) fn open_exit(&self, device: &B::Device) -> Result<(), ModelError> {
+        if let Some((flags, n)) = self.part.exchange_flags()? {
             // SAFETY: the flags (and the mailbox's) are the part's, which lives until `drop`
             // has closed the exit.
-            let exit = unsafe { Exit::new(device, flags, n, mailbox, self.per_step)? };
+            let exit = unsafe { Exit::new(device, flags, n, self.per_step)? };
             self.flow.open_exit(self.index, exit);
         }
         Ok(())
     }
 
-    fn enqueue_step(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+    fn enqueue_step(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let record = &step.record;
         let stream = step.stream;
         let rows = record.rows();
@@ -416,6 +419,13 @@ impl Qwen4ExpDevice {
                 let (index, routing) = (self.index, &self.routing);
                 let turn = Turn { part, index, env: &env, routing, pass: false };
                 wide_layer(&self.flow, i, &mut [turn])?;
+                // A wide step that is not a pass says how far it has got (#86): the host is
+                // through a layer once the device has routed it and the layer's experts are
+                // brought, so the model's layers before and this part's so far are done. Under
+                // a split the most of the devices' counts is the step's.
+                let done = (self.part.layer_range().start + i + 1) as u64;
+                let share = ares_runtime::share_of(done, self.model_layers as u64);
+                step.share.fetch_max(share, Ordering::Relaxed);
             }
             self.flow.pump()?;
         }
@@ -441,7 +451,7 @@ impl Qwen4ExpDevice {
     /// store.
     fn enqueue_copies_alone(
         &mut self,
-        step: &StepContext<'_>,
+        step: &StepContext<'_, B>,
     ) -> Result<Option<Logits>, ModelError> {
         let (record, stream) = (&step.record, step.stream);
         self.paused = false;
@@ -487,7 +497,7 @@ impl Qwen4ExpDevice {
         Ok(None)
     }
 
-    fn wait_step(&mut self, end: &Event) -> Result<(), ModelError> {
+    fn wait_step(&mut self, end: &B::Event) -> Result<(), ModelError> {
         let flow = &self.flow;
         flow.wait_for(end, "a device ran the step")?;
         if self.copies_only {
@@ -512,7 +522,7 @@ impl Qwen4ExpDevice {
     }
 }
 
-impl DeviceModel for Qwen4ExpDevice {
+impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     fn logit_tokens(&self) -> DevicePtr {
         self.part.head_tokens()
     }
@@ -521,14 +531,17 @@ impl DeviceModel for Qwen4ExpDevice {
         if self.part.has_head() { self.n_vocab } else { 0 }
     }
 
-    fn tower(&mut self, stream: &Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+    fn tower(&mut self, stream: &B::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
         match &mut self.tower {
-            Some(tower) => tower.run(stream, job),
+            Some(tower) => match B::cuda_stream(stream) {
+                Some(stream) => tower.run(stream, job),
+                None => Err(invalid("the image tower runs on CUDA only")),
+            },
             None => Err(invalid("this part has no image tower")),
         }
     }
 
-    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+    fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let result = self.enqueue_step(step);
         if result.is_err() {
             self.flow.fail();
@@ -536,7 +549,7 @@ impl DeviceModel for Qwen4ExpDevice {
         result
     }
 
-    fn wait(&mut self, end: &Event) -> Result<(), ModelError> {
+    fn wait(&mut self, end: &B::Event) -> Result<(), ModelError> {
         let result = self.wait_step(end);
         if result.is_err() {
             self.flow.fail();
@@ -571,7 +584,7 @@ impl DeviceModel for Qwen4ExpDevice {
 
     fn transfer(
         &mut self,
-        cx: &TransferContext<'_>,
+        cx: &TransferContext<'_, B>,
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
         // A page that comes in is in use from now on, before a step's tables
@@ -598,7 +611,7 @@ impl DeviceModel for Qwen4ExpDevice {
     /// part did not see it (a panic in it) leaves the flow not knowing, and the other parts
     /// waited until their step stood still for its limit. Nothing of the step waits on this
     /// device any more, for the host or for the other device, when this returns.
-    fn step_failed(&mut self, stream: &Stream) {
+    fn step_failed(&mut self, stream: &B::Stream) {
         self.flow.fail();
         self.flow.drain(|| stream.is_idle().unwrap_or(true));
     }

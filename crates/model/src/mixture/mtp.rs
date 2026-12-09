@@ -56,10 +56,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, KeptRows, LayerKernels, MAX_BATCH, PinnedBuffer, Segment,
-    Stream,
-};
+use ares_gpu::{DevicePtr, KeptRows, MAX_BATCH, Segment};
 use ares_runtime::ModelError;
 
 use super::part::{ExpertAt, Options, Part, StepEnv};
@@ -69,10 +66,12 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{Extent, PageArray, PageGroup};
+use crate::mixture::backend::prelude::*;
 use crate::mixture::load::Mat;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::MtpWeights;
+use ares_gpu::Cuda;
 
 /// The launches in which the block follows a step of the parts' own rows (a piece of a
 /// prompt): the rows of a launch that only writes keys are an eighth of those
@@ -166,17 +165,17 @@ struct Asked {
     links: u32,
 }
 
-pub(super) struct MtpBlock {
-    part: Part,
-    driver: Driver,
-    layers: LayerKernels,
+pub(super) struct MtpBlock<B: MixtureGpu = Cuda> {
+    part: Part<B>,
+    driver: Driver<B>,
+    layers: B::LayerKernels,
     /// Keys, values and indexer keys of the block's cells, for every page.
-    pools: DeviceBuffer,
+    pools: B::DeviceBuffer,
     /// The rows of the embedding table of the tokens a link can pick, in
     /// page-locked RAM the device reads over the bus, and their tokens when
     /// they are not the first ones: the driver reads them.
-    _kept: PinnedBuffer,
-    _kept_tokens: Option<DeviceBuffer>,
+    _kept: B::PinnedBuffer,
+    _kept_tokens: Option<B::DeviceBuffer>,
     serial: u32,
     wide: u64,
     head_rows: u32,
@@ -187,25 +186,25 @@ pub(super) struct MtpBlock {
     report: MtpReport,
 }
 
-impl std::fmt::Debug for MtpBlock {
+impl<B: MixtureGpu> std::fmt::Debug for MtpBlock<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MtpBlock").field("report", &self.report).finish_non_exhaustive()
     }
 }
 
 /// The block's part as the driver drives it.
-struct BlockLayer<'a> {
-    part: &'a mut Part,
+struct BlockLayer<'a, B: MixtureGpu = Cuda> {
+    part: &'a mut Part<B>,
     serial: &'a mut u32,
     pools: DevicePtr,
     wide: u64,
     head_rows: u32,
 }
 
-impl BlockLayer<'_> {
+impl<B: MixtureGpu> BlockLayer<'_, B> {
     /// The step of the block for `rows`, whose input starts from the rows'
     /// hidden states and embeddings.
-    fn env<'b>(&mut self, rows: &'b Rows<'b>, input: DevicePtr) -> StepEnv<'b> {
+    fn env<'b>(&mut self, rows: &'b Rows<'b, B>, input: DevicePtr) -> StepEnv<'b, B> {
         // The token marks the block's route records: never 0, and never the
         // same for two steps that follow each other.
         *self.serial = self.serial.wrapping_add(1).max(1);
@@ -224,7 +223,7 @@ impl BlockLayer<'_> {
     }
 }
 
-impl MtpLayer for BlockLayer<'_> {
+impl<B: MixtureGpu> MtpLayer<B> for BlockLayer<'_, B> {
     fn lag(&self) -> u32 {
         1
     }
@@ -238,7 +237,7 @@ impl MtpLayer for BlockLayer<'_> {
         Ok(0)
     }
 
-    fn keys(&mut self, rows: &Rows<'_>) -> Result<(), ModelError> {
+    fn keys(&mut self, rows: &Rows<'_, B>) -> Result<(), ModelError> {
         let n = rows.record.dims().n_rows;
         // SAFETY: the driver's rows hold `n` hidden states and embeddings.
         let input = unsafe { self.part.mtp_input(rows.stream, rows.h, rows.e, n)? };
@@ -250,7 +249,7 @@ impl MtpLayer for BlockLayer<'_> {
 
     fn link(
         &mut self,
-        rows: &Rows<'_>,
+        rows: &Rows<'_, B>,
         out: DevicePtr,
         _logits: DevicePtr,
     ) -> Result<LinkLogits, ModelError> {
@@ -275,11 +274,11 @@ impl MtpLayer for BlockLayer<'_> {
         // Nothing is kept: the part plans a link when it runs it.
     }
 
-    fn save(&mut self, stream: &Stream, slots: &[u32]) -> Result<(), ModelError> {
+    fn save(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError> {
         slots.iter().try_for_each(|&slot| self.part.save_slot(stream, slot))
     }
 
-    fn restore(&mut self, stream: &Stream, slots: &[u32]) -> Result<(), ModelError> {
+    fn restore(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError> {
         slots.iter().try_for_each(|&slot| self.part.restore_slot(stream, slot))
     }
 
@@ -292,7 +291,7 @@ impl MtpLayer for BlockLayer<'_> {
     }
 }
 
-impl MtpBlock {
+impl<B: MixtureGpu> MtpBlock<B> {
     /// Builds the block on `device`, next to the model part `index` that
     /// holds the output head `output` (in the order of `view`, whose tokens
     /// `head_tokens` names on the device). `opts` are the model part's: the
@@ -309,7 +308,7 @@ impl MtpBlock {
         view: &HeadView,
         table: Arc<HostTable>,
         watch: Arc<std::sync::Mutex<Watch>>,
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
     ) -> Result<Self, ModelError> {
         let block = mtp_config(c);
@@ -333,27 +332,27 @@ impl MtpBlock {
         let weights = part.weight_bytes();
         let pool_bytes = part.pool_bytes();
         ledger.reserve("qwen4exp MTP block K, V and keys", pool_bytes)?;
-        let pools = DeviceBuffer::new(device, pool_bytes.max(64))?;
+        let pools = B::DeviceBuffer::new(device, pool_bytes.max(64))?;
         // The rows of the embedding table of the tokens a link can pick, in
         // page-locked RAM (the model counts them in what it needs of `--ram`):
         // a link reads one row of them over the bus.
         let shape = table.shape();
         let tokens = view.draft_tokens();
         let kept_bytes = u64::from(view.rows) * shape.row_bytes();
-        let (mut kept, kept_at) = PinnedBuffer::mapped(device, kept_bytes.max(64) as usize)?;
+        let (mut kept, kept_at) = B::mapped_pinned(device, kept_bytes.max(64) as usize)?;
         table.stage(&tokens, &mut kept[..kept_bytes as usize])?;
         let kept_tokens = if view.order.is_none() {
             None
         } else {
             let list: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-            let buffer = DeviceBuffer::new(device, list.len() as u64)?;
+            let buffer = B::DeviceBuffer::new(device, list.len() as u64)?;
             buffer.write(0, &list)?;
             Some(buffer)
         };
         let wide = c.wide() as u64;
         let kept_rows = KeptRows {
             rows: kept_at,
-            tokens: kept_tokens.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr),
+            tokens: kept_tokens.as_ref().map_or(DevicePtr::NULL, B::DeviceBuffer::ptr),
             count: view.rows,
         };
         let driver = Driver::open(
@@ -424,7 +423,7 @@ impl MtpBlock {
     /// block reads the tables the model reads.
     pub(super) fn update_table(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         slot: u32,
         first: u32,
         entries: impl IntoIterator<Item = u32>,
@@ -447,7 +446,7 @@ impl MtpBlock {
     /// last has none of the block's cells yet.
     pub(super) fn page_parts(
         &mut self,
-    ) -> Result<(Option<PageGroup<'_>>, Vec<PageArray>), ModelError> {
+    ) -> Result<(Option<PageGroup<'_, B>>, Vec<PageArray>), ModelError> {
         self.part.page_parts(self.pools.ptr(), true)
     }
 
@@ -459,7 +458,11 @@ impl MtpBlock {
     /// Runs `f` with the driver and the block's part as its layer.
     fn with_layer<T>(
         &mut self,
-        f: impl FnOnce(&mut Driver, &mut BlockLayer<'_>, &LayerKernels) -> Result<T, ModelError>,
+        f: impl FnOnce(
+            &mut Driver<B>,
+            &mut BlockLayer<'_, B>,
+            &B::LayerKernels,
+        ) -> Result<T, ModelError>,
     ) -> Result<T, ModelError> {
         let mut layer = BlockLayer {
             part: &mut self.part,
@@ -478,7 +481,7 @@ impl MtpBlock {
     /// left the residual of that step's rows (`D` f32 a row).
     pub(super) fn follow(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         accepted: &dyn Fn(u32, u32) -> Option<u32>,
         residual: DevicePtr,
     ) -> Result<(), ModelError> {
@@ -504,7 +507,7 @@ impl MtpBlock {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         segments: &[Segment],
         tokens: &[u32],
         replay: &[Range<u32>],
@@ -567,11 +570,11 @@ impl MtpBlock {
 
     /// The shared driver, whose drafts of a step the part hands out
     /// (`blocks/step.rs`).
-    pub(super) fn driver(&self) -> &Driver {
+    pub(super) fn driver(&self) -> &Driver<B> {
         &self.driver
     }
 
-    pub(super) fn driver_mut(&mut self) -> &mut Driver {
+    pub(super) fn driver_mut(&mut self) -> &mut Driver<B> {
         &mut self.driver
     }
 

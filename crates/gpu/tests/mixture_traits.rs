@@ -477,7 +477,7 @@ fn fused_step<B: Gpu>(
                 &s.stream,
                 s.at(r_src),
                 s.at(r_dst),
-                Some(ares_gpu::ReadWrite { own: Some(s.at(own)), inj: s.at(inj), peer: None }),
+                Some(ares_gpu::ReadWrite { own: Some(s.at(own)), inj: s.at(inj), peers: None }),
                 Some((
                     s.at(norm),
                     s.at(xn),
@@ -585,7 +585,7 @@ fn vulkan_refusals(device: &ares_vulkan::Device) {
     let null = ares_gpu::DevicePtr::NULL;
     let matrix = MixerMatrix { ptr: null, ty: GgmlType::F32 };
     // A read that exchanges with a peer is refused before anything is launched.
-    let peer = ares_gpu::Departure { data: null, flags: null, token: 1 };
+    let peer = ares_gpu::Departures { list: null, count: 1, token: 1 };
     let error = unsafe {
         MixerKernels::<Vulkan>::read_up(
             &q4,

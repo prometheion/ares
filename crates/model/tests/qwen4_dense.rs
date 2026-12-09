@@ -418,7 +418,13 @@ fn the_mixtures_session_refuses_a_dense_model_by_name() {
     let gguf = open("session", &dense(6, false).bytes());
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
-    let opened = Session::open(&gguf, &config, &weights, Vec::new(), SessionOptions::default());
+    let opened = Session::open(
+        &gguf,
+        &config,
+        &weights,
+        Vec::<ares_cuda::Device>::new(),
+        SessionOptions::default(),
+    );
     let err = opened.expect_err("a dense model on the mixture's session");
     assert_eq!(err.to_string(), Error::Dense.to_string());
 }

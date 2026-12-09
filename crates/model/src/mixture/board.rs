@@ -15,23 +15,25 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use ares_cuda::{Device, Event, PinnedBuffer, Stream};
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
+
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::cpu::act_bytes;
 
 /// The route records of a part's layers, as the host has them.
-pub struct Board {
-    records: PinnedBuffer,
-    acts: PinnedBuffer,
+pub struct Board<B: MixtureGpu = Cuda> {
+    records: B::PinnedBuffer,
+    acts: B::PinnedBuffer,
     /// Per layer, recorded behind the copies of its record and its rows.
-    copied: Vec<Event>,
+    copied: Vec<B::Event>,
     record_stride: usize,
     act_stride: usize,
     n_embd: usize,
     /// The predicted picks of the layers after each layer, `ahead` lists of
     /// `list_bytes` per layer, and per layer the event behind their copy.
-    predicted: PinnedBuffer,
-    predicted_copied: Vec<Event>,
+    predicted: B::PinnedBuffer,
+    predicted_copied: Vec<B::Event>,
     ahead: usize,
     /// How many of the `ahead` layers the step being begun predicts: the feed's word.
     ahead_depth: AtomicU32,
@@ -40,27 +42,27 @@ pub struct Board {
     /// (`wide_bytes` per layer), the event behind their copy, the rows of the
     /// prediction enqueued and not yet taken (0 for none), and whether the feed
     /// wants one.
-    wide: PinnedBuffer,
-    wide_copied: Vec<Event>,
+    wide: B::PinnedBuffer,
+    wide_copied: Vec<B::Event>,
     wide_bytes: usize,
     wide_rows: Vec<AtomicU32>,
     wide_wanted: Vec<AtomicBool>,
 }
 
-impl std::fmt::Debug for Board {
+impl<B: MixtureGpu> std::fmt::Debug for Board<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Board").field("layers", &self.copied.len()).finish_non_exhaustive()
     }
 }
 
-impl Board {
+impl<B: MixtureGpu> Board<B> {
     /// A board for `layers` layers whose records are `record_stride` bytes
     /// apart and whose rows are `act_stride` bytes apart, with `ahead` lists of
     /// predicted picks of `list_bytes` each per layer (`ahead` is 0 for a part
     /// that predicts nothing) and `wide_bytes` per layer for the predicted picks
     /// of a wide step (0 for none).
     pub(super) fn new(
-        device: &Device,
+        device: &B::Device,
         layers: usize,
         record_stride: usize,
         act_stride: usize,
@@ -70,21 +72,23 @@ impl Board {
         let predicted_layers = if ahead > 0 { layers } else { 0 };
         let wide_layers = if wide_bytes > 0 { layers } else { 0 };
         Ok(Self {
-            records: PinnedBuffer::new(device, (record_stride * layers).max(64))?,
-            acts: PinnedBuffer::new(device, (act_stride * layers).max(64))?,
-            copied: (0..layers).map(|_| Event::new(device)).collect::<Result<_, _>>()?,
+            records: B::PinnedBuffer::new(device, (record_stride * layers).max(64))?,
+            acts: B::PinnedBuffer::new(device, (act_stride * layers).max(64))?,
+            copied: (0..layers).map(|_| B::Event::new(device)).collect::<Result<_, _>>()?,
             record_stride,
             act_stride,
             n_embd,
-            predicted: PinnedBuffer::new(device, (ahead * list_bytes * layers).max(64))?,
+            predicted: B::PinnedBuffer::new(device, (ahead * list_bytes * layers).max(64))?,
             predicted_copied: (0..predicted_layers)
-                .map(|_| Event::new(device))
+                .map(|_| B::Event::new(device))
                 .collect::<Result<_, _>>()?,
             ahead,
             ahead_depth: AtomicU32::new(ahead as u32),
             list_bytes,
-            wide: PinnedBuffer::new(device, (wide_bytes * layers).max(64))?,
-            wide_copied: (0..wide_layers).map(|_| Event::new(device)).collect::<Result<_, _>>()?,
+            wide: B::PinnedBuffer::new(device, (wide_bytes * layers).max(64))?,
+            wide_copied: (0..wide_layers)
+                .map(|_| B::Event::new(device))
+                .collect::<Result<_, _>>()?,
             wide_bytes,
             wide_rows: (0..wide_layers).map(|_| AtomicU32::new(0)).collect(),
             wide_wanted: (0..wide_layers).map(|_| AtomicBool::new(true)).collect(),
@@ -122,7 +126,7 @@ impl Board {
         &self,
         i: usize,
         rows: u32,
-        stream: &Stream,
+        stream: &B::Stream,
     ) -> Result<(), ModelError> {
         self.wide_copied[i].record(stream)?;
         self.wide_rows[i].store(rows, Ordering::Release);
@@ -177,7 +181,7 @@ impl Board {
 
     /// Records, on the stream that did the copy, that the predictions of layer
     /// `i` are copied.
-    pub(super) fn ahead_enqueued(&self, i: usize, stream: &Stream) -> Result<(), ModelError> {
+    pub(super) fn ahead_enqueued(&self, i: usize, stream: &B::Stream) -> Result<(), ModelError> {
         Ok(self.predicted_copied[i].record(stream)?)
     }
 
@@ -222,7 +226,7 @@ impl Board {
 
     /// Records, on the stream that did the copies, that those of layer `i`
     /// are done.
-    pub(super) fn copies_enqueued(&self, i: usize, stream: &Stream) -> Result<(), ModelError> {
+    pub(super) fn copies_enqueued(&self, i: usize, stream: &B::Stream) -> Result<(), ModelError> {
         Ok(self.copied[i].record(stream)?)
     }
 
