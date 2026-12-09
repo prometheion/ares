@@ -436,7 +436,7 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
     let n = config.n_layer;
-    let memory = |budget: u64| DeviceMemory { budget, multiprocessors: 46 };
+    let memory = |budget: u64| DeviceMemory::cuda(budget, 46);
     let (plain, drafters) = (Options::default(), 4096u64);
     let with = Options { drafter_bytes: drafters, ..Options::default() };
     // The least budget on which all layers and the head fit one device, by halving.

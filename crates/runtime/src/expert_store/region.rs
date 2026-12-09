@@ -54,19 +54,13 @@ impl Locker for NoLock {
 }
 
 /// Locks for a device, with the bytes reserved elsewhere.
-struct DeviceLock(ares_cuda::Device);
+struct DeviceLock(ares_gpu::HostDevice);
 
 impl Locker for DeviceLock {
     unsafe fn lock(&mut self, ptr: *mut u8, len: usize) -> Result<Box<dyn Any + Send>, StoreError> {
         // Mapped for the devices, as the engine's tier is (`PinnedRam::expert_pieces`).
         // SAFETY: the caller's contract is that of the registration.
-        let (registration, at) = unsafe { ares_cuda::HostRegistration::mapped(&self.0, ptr, len)? };
-        if at.as_raw() != ptr as u64 {
-            return Err(StoreError::Plan(format!(
-                "the device maps the RAM tier at {:#x}, not at its host address {ptr:p}",
-                at.as_raw()
-            )));
-        }
+        let registration = unsafe { crate::ram::lock_for_device(&self.0, ptr, len, "RAM tier")? };
         Ok(Box::new(registration))
     }
 }
@@ -245,13 +239,13 @@ impl HostRegion {
     /// (`cuMemHostAlloc`): direct I/O cannot read into the driver's mapping,
     /// and the reads of the tier would fall back to the page cache.
     pub fn pinned(
-        device: &ares_cuda::Device,
+        device: impl Into<ares_gpu::HostDevice>,
         ledger: &mut Ledger,
         len: usize,
     ) -> Result<Self, StoreError> {
         let len = len.max(1).next_multiple_of(4096);
         ledger.reserve("expert RAM tier", len as u64)?;
-        Self::elastic(len, len, Box::new(DeviceLock(device.clone())))
+        Self::elastic(len, len, Box::new(DeviceLock(device.into())))
     }
 
     /// `len` bytes of ordinary memory aligned to `align` (at most 2 MiB):
@@ -420,7 +414,7 @@ mod tests {
         };
         let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).expect("device 0");
         for piece in [16 * MIB, 64 * MIB, 256 * MIB] {
-            let locker = Box::new(DeviceLock(device.clone()));
+            let locker = Box::new(DeviceLock((&device).into()));
             let mut region = HostRegion::elastic(1024 * MIB, 0, locker).unwrap();
             let pieces = 1024 * MIB / piece;
             region.cut(&(0..pieces).map(|i| (i * piece, piece)).collect::<Vec<_>>());

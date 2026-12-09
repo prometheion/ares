@@ -34,13 +34,13 @@
 
 use std::ops::Range;
 
-use ares_cuda::{
-    DevicePtr, Event, ExpertRowKernels, ExpertShape, Kernels, PinnedBuffer, PrefillPath,
-};
+use ares_gpu::{DevicePtr, ExpertShape, PrefillPath};
 use ares_runtime::ModelError;
 
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::config::Config;
+use ares_gpu::Cuda;
 
 /// The most rows of a chunk: what the hidden values of the experts of one chunk are sized
 /// for (12.6 KiB a row on Flash-Next), and how many times a round reads its experts' weights
@@ -61,7 +61,7 @@ const RING: usize = 4;
 
 /// The fewest rows of a micro-batch: more than the decode kernels take, so that every
 /// micro-batch runs on the many-row kernels.
-const MIN_MICRO: u32 = 2 * ares_cuda::MAX_BATCH;
+const MIN_MICRO: u32 = 2 * ares_gpu::MAX_BATCH;
 
 /// The micro-batches of a pass over `rows` rows on parts whose own scratch holds `own` rows:
 /// the first row and the rows of each, `own` rows each but for the last two, which share
@@ -327,16 +327,16 @@ pub struct PassAt {
 }
 
 /// The attention plan of a micro-batch, made when the pass starts.
-pub struct MicroPlan(Option<StepPlan>);
+pub struct MicroPlan<B: MixtureGpu = Cuda>(Option<StepPlan<B>>);
 
-impl std::fmt::Debug for MicroPlan {
+impl<B: MixtureGpu> std::fmt::Debug for MicroPlan<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MicroPlan").field("attention", &self.0.is_some()).finish()
     }
 }
 
 /// A pass on a part, between its first micro-batch and its end.
-pub(super) struct State {
+pub(super) struct State<B: MixtureGpu = Cuda> {
     at: PassAt,
     /// Per micro-batch: its chunk, its first row in the chunk and its rows.
     micro: Vec<(usize, u32, u32)>,
@@ -348,7 +348,7 @@ pub(super) struct State {
     /// The micro-batch that runs, while one does.
     running: Option<usize>,
     /// Page-locked buffers the inbox is sent from, each with the event behind its copy.
-    ring: Vec<(PinnedBuffer, Event)>,
+    ring: Vec<(B::PinnedBuffer, B::Event)>,
     ring_at: usize,
     /// The buffer of the ring the running micro-batch was sent from.
     pub(super) host: Option<usize>,
@@ -363,7 +363,7 @@ pub(super) struct State {
     staged: Option<(usize, u32)>,
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Whether the part can read prompts layer by layer: its own scratch takes steps wider
     /// than the decode kernels, so a micro-batch runs on the many-row kernels.
     pub fn takes_passes(&self) -> bool {
@@ -372,7 +372,7 @@ impl Part {
 
     /// Takes the page-locked buffers a pass sends its inbox from, when the part is opened:
     /// a pass runs inside a step, where page-locked memory does not change
-    /// (`ares_cuda::gate`).
+    /// (`ares_gpu::gate`).
     pub fn prepare_passes(&mut self) -> Result<(), ModelError> {
         if self.pass.is_some() || !self.pass_ring.is_empty() {
             return Ok(());
@@ -380,8 +380,8 @@ impl Part {
         self.pass_ring = (0..RING)
             .map(|_| {
                 Ok((
-                    PinnedBuffer::new(&self.device, self.f.inbox.host_len as usize)?,
-                    Event::new(&self.device)?,
+                    B::PinnedBuffer::new(&self.device, self.f.inbox.host_len as usize)?,
+                    B::Event::new(&self.device)?,
                 ))
             })
             .collect::<Result<_, ModelError>>()?;
@@ -390,7 +390,7 @@ impl Part {
 
     /// The attention plan of a micro-batch of a pass (`env` is the micro-batch as a step of
     /// its own), on a part with attention layers.
-    pub fn pass_plan(&self, env: &StepEnv<'_>) -> Result<MicroPlan, ModelError> {
+    pub fn pass_plan(&self, env: &StepEnv<'_, B>) -> Result<MicroPlan<B>, ModelError> {
         self.check(env)?;
         Ok(MicroPlan(self.attention.is_some().then(|| self.build_plan(env)).transpose()?))
     }
@@ -403,8 +403,8 @@ impl Part {
     /// and what the step before predicted from the scratch is done with it.
     pub fn pass_open(
         &mut self,
-        stream: &ares_cuda::Stream,
-        segments: &[ares_cuda::Segment],
+        stream: &B::Stream,
+        segments: &[ares_gpu::Segment],
         replay: &[Range<u32>],
         pools: DevicePtr,
         at: PassAt,
@@ -433,7 +433,7 @@ impl Part {
                 .iter()
                 .position(|c| c.first <= first && first + rows <= c.first + c.rows)
                 .ok_or_else(|| invalid(format!("no chunk holds rows {first}..+{rows}")))?;
-            if rows > self.opts.own_rows() || rows <= ares_cuda::MAX_BATCH {
+            if rows > self.opts.own_rows() || rows <= ares_gpu::MAX_BATCH {
                 return Err(invalid(format!("a micro-batch of {rows} rows")));
             }
             placed.push((chunk, first - at.chunks[chunk].first, rows));
@@ -485,7 +485,7 @@ impl Part {
     /// pass's loan, which may go back before.
     pub fn keep_residual(
         &mut self,
-        stream: &ares_cuda::Stream,
+        stream: &B::Stream,
         from: DevicePtr,
         rows: u32,
     ) -> Result<DevicePtr, ModelError> {
@@ -535,7 +535,7 @@ impl Part {
     /// The paused pass goes on: after [`Part::pass_pause`] and the steps between, the scratch
     /// is the own one again (what a pass's micro-batches run in), and what the steps between
     /// predicted from it is done with it.
-    pub fn pass_resume(&mut self, stream: &ares_cuda::Stream) -> Result<(), ModelError> {
+    pub fn pass_resume(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
         if !self.pass.as_ref().is_some_and(|p| !p.micro.is_empty()) {
             return Err(invalid("no pass is open to go on with"));
         }
@@ -563,7 +563,7 @@ impl Part {
     /// its sequence, so the copy holds what the far pool holds for the pass's cells.
     pub(super) fn pass_stage(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         layer: &crate::blocks::kv::Layer,
     ) -> Result<Option<DevicePtr>, ModelError> {
@@ -611,10 +611,10 @@ impl Part {
     /// for the scratch's residual, MoE output and inject values.
     pub fn pass_layer(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         m: usize,
-        plan: &mut MicroPlan,
+        plan: &mut MicroPlan<B>,
     ) -> Result<(), ModelError> {
         self.pass_enter(env, m, plan, self.first && i == 0)?;
         if self.attention.is_some() && self.f.attention.get(i).is_some_and(Option::is_some) {
@@ -641,7 +641,7 @@ impl Part {
     /// once the kernels before it have run. The caller waits for it where a wait gives up when
     /// another part failed (`Flow::wait_for`): those kernels may wait for the other device,
     /// which then never comes.
-    pub fn pass_inbox_read(&self) -> Option<&Event> {
+    pub fn pass_inbox_read(&self) -> Option<&B::Event> {
         let state = self.pass.as_ref()?;
         state.ring.get(state.ring_at).map(|(_, event)| event)
     }
@@ -651,9 +651,9 @@ impl Part {
     /// wanted (`env` says which); returns how many.
     pub fn pass_end(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         m: usize,
-        plan: &mut MicroPlan,
+        plan: &mut MicroPlan<B>,
     ) -> Result<u32, ModelError> {
         self.pass_enter(env, m, plan, false)?;
         let result = self.end(env);
@@ -665,9 +665,9 @@ impl Part {
     /// tokens when `embed`) and points the scratch's kept ranges at its rows.
     fn pass_enter(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         m: usize,
-        plan: &mut MicroPlan,
+        plan: &mut MicroPlan<B>,
         embed: bool,
     ) -> Result<(), ModelError> {
         self.check(env)?;
@@ -717,18 +717,18 @@ impl Part {
         }
         let mut sent = ib.record + record.len() as u64;
         if let Some(step_plan) = &self.plan {
-            let layout = step_plan.plan.layout();
-            if layout.bytes > ib.plan_cap {
-                return Err(invalid(format!("an attention plan of {} bytes", layout.bytes)));
+            let plan_bytes = step_plan.plan.bytes();
+            if plan_bytes > ib.plan_cap {
+                return Err(invalid(format!("an attention plan of {plan_bytes} bytes")));
             }
             // SAFETY: as above; the plan section holds `plan_cap` bytes.
             let bytes = unsafe {
-                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), layout.bytes as usize)
+                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), plan_bytes as usize)
             };
             step_plan.plan.write(bytes);
-            sent = ib.plan + layout.bytes;
+            sent = ib.plan + plan_bytes;
             if let Some(hands) = &step_plan.hands {
-                let bytes = ares_cuda::ListHandOver::to_bytes(hands);
+                let bytes = ares_gpu::ListHandOver::to_bytes(hands);
                 // SAFETY: as above.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -758,7 +758,7 @@ impl Part {
     /// The rows of the running micro-batch start from the embeddings of their tokens, staged
     /// in the ring's buffer at `host`, and the rows another source computed for it
     /// ([`Part::splice_rows`]: an image's), in every stream (as [`Part::begin`] starts a step).
-    fn pass_embed(&mut self, env: &StepEnv<'_>, host: *mut u8) -> Result<(), ModelError> {
+    fn pass_embed(&mut self, env: &StepEnv<'_, B>, host: *mut u8) -> Result<(), ModelError> {
         let stream = env.stream;
         let dims = env.record.dims();
         let n = dims.n_rows;
@@ -784,12 +784,20 @@ impl Part {
         unsafe {
             let (at, x) = (self.inbox_at(ib.rows), self.inbox_at(ib.x));
             stream.copy_from_host(at, host.add(ib.rows as usize).cast_const(), bytes)?;
-            let source = crate::blocks::rows::source(&table.shape(), ares_cuda::KeptRows::NONE, at);
+            let source = crate::blocks::rows::source(&table.shape(), ares_gpu::KeptRows::NONE, at);
             self.layers.embed_gather(stream, self.inbox_at(ib.record), dims, &source, x)?;
             // Rows another source computed (an image's) go over theirs.
             crate::blocks::rows::splice(stream, x, self.n, &std::mem::take(&mut self.spliced))?;
             stream.fill(r, 0, (n * self.wide * 4) as usize)?;
-            self.q4.stream_write(stream, r, x, self.at(self.f.s.zeros), n, self.hc, self.n)?;
+            self.q4.mixer.stream_write(
+                stream,
+                r,
+                x,
+                self.at(self.f.s.zeros),
+                n,
+                self.hc,
+                self.n,
+            )?;
         }
         self.mark(stream, Phase::Exchange)
     }
@@ -799,9 +807,9 @@ impl Part {
     /// so far (the n-gram rows of its layer among them) have run.
     fn pass_leave(
         &mut self,
-        stream: &ares_cuda::Stream,
+        stream: &B::Stream,
         m: usize,
-        plan: &mut MicroPlan,
+        plan: &mut MicroPlan<B>,
     ) -> Result<(), ModelError> {
         std::mem::swap(&mut self.plan, &mut plan.0);
         if let Some(state) = &mut self.pass {
@@ -858,7 +866,7 @@ impl Part {
     /// is enqueued on `stream`.
     pub(super) unsafe fn pass_keep_input(
         &self,
-        stream: &ares_cuda::Stream,
+        stream: &B::Stream,
         prepared: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
@@ -888,7 +896,7 @@ impl Part {
     /// leaves them), which it copies there first.
     pub(super) fn pass_round(
         &mut self,
-        stream: &ares_cuda::Stream,
+        stream: &B::Stream,
         i: usize,
         table: DevicePtr,
         first: bool,
@@ -920,7 +928,7 @@ impl Part {
         }
         for (k, c) in state.at.chunks.iter().enumerate() {
             if first {
-                state.tiles[k] = ExpertRowKernels::tile_for(&shape, c.rows);
+                state.tiles[k] = B::ExpertRowKernels::tile_for(&shape, c.rows);
             }
             let tile = state.tiles[k];
             // SAFETY: the chunk's buffers hold its rows: the record its picks (every
@@ -970,7 +978,7 @@ impl Part {
         &self,
         i: usize,
         host: *mut u8,
-        copied: &Event,
+        copied: &B::Event,
     ) -> Result<(), ModelError> {
         let state = self.pass.as_ref().ok_or_else(|| invalid("no pass is open"))?;
         let k = self.w.layers[i].moe.shape.top_k as u64;
@@ -1000,11 +1008,7 @@ impl Part {
 
     /// Records that layer `i`'s routers have run for every micro-batch enqueued so far (the
     /// event the copy of its picks waits for).
-    pub(crate) fn pass_routed(
-        &self,
-        stream: &ares_cuda::Stream,
-        i: usize,
-    ) -> Result<(), ModelError> {
+    pub(crate) fn pass_routed(&self, stream: &B::Stream, i: usize) -> Result<(), ModelError> {
         Ok(self.routed[i].record(stream)?)
     }
 }
@@ -1012,9 +1016,9 @@ impl Part {
 /// The bytes of the values of the f16 form of `rows` rows of `n` values, and where the
 /// scales of the rows start (`Kernels::prefill_activation_bytes`).
 fn f16_sections(n: u32, rows: u32) -> (u64, u64) {
-    let all = Kernels::prefill_activation_bytes(PrefillPath::F16, n, rows);
+    let all = ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::F16, n, rows);
     let scales = all - 4 * u64::from(rows);
-    let line = Kernels::ACTIVATION_LINE;
+    let line = ares_cuda::Kernels::ACTIVATION_LINE;
     let pitch = ((u64::from(n) * 2).div_ceil(line) + 1) | 1;
     (pitch * line * u64::from(rows), scales)
 }
@@ -1030,7 +1034,7 @@ mod tests {
             let mut at = 0;
             for &(first, n) in &micro {
                 assert_eq!(first, at);
-                assert!(n > ares_cuda::MAX_BATCH && n <= own, "{rows}/{own}: {micro:?}");
+                assert!(n > ares_gpu::MAX_BATCH && n <= own, "{rows}/{own}: {micro:?}");
                 at += n;
             }
             assert_eq!(at, rows);

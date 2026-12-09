@@ -16,13 +16,14 @@
 //! second; it is not built.
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DevicePtr, Stream};
+use ares_gpu::DevicePtr;
 use ares_runtime::ModelError;
 
 use super::{Part, Role, StepEnv, invalid};
 use crate::dflash::{Drafter, DrafterSetup, File, PassSeq};
+use crate::mixture::backend::prelude::*;
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Opens the drafter of `file` on this part, which must hold the streams
     /// of every layer the drafter reads and the head. `mask_row` is the
     /// model's embedding of the mask token.
@@ -30,7 +31,7 @@ impl Part {
     pub fn open_dflash(
         &mut self,
         file: &File,
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
         max_slots: u32,
         n_layer: usize,
@@ -65,11 +66,11 @@ impl Part {
     }
 
     /// The drafter of this part, for its report and its tests.
-    pub fn dflash(&self) -> Option<&Drafter> {
+    pub fn dflash(&self) -> Option<&Drafter<B>> {
         self.dflash.as_ref()
     }
 
-    pub(crate) fn dflash_mut(&mut self) -> Option<&mut Drafter> {
+    pub(crate) fn dflash_mut(&mut self) -> Option<&mut Drafter<B>> {
         self.dflash.as_mut()
     }
 
@@ -81,14 +82,18 @@ impl Part {
     }
 
     /// The start of a step: the drafter is told its rows.
-    pub fn dflash_begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let Some(d) = &mut self.dflash else { return Ok(()) };
         d.begin_segments(env.stream, env.segments)
     }
 
     /// After the read of the first mixer of model layer `layer`: its tap, when
     /// the drafter reads it.
-    pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_>, layer: usize) -> Result<(), ModelError> {
+    pub(super) fn dflash_tap(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        layer: usize,
+    ) -> Result<(), ModelError> {
         let r = self.r();
         let Some(d) = &mut self.dflash else { return Ok(()) };
         let Some(tap) = d.config().target_layers.iter().position(|l| *l as usize == layer) else {
@@ -99,7 +104,7 @@ impl Part {
     }
 
     /// After the model's layers: the step's rows into the drafter's ring.
-    pub fn dflash_inject(&mut self, stream: &Stream) -> Result<(), ModelError> {
+    pub fn dflash_inject(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
         let Some(d) = &mut self.dflash else { return Ok(()) };
         d.inject(&self.kernels, stream)
     }
@@ -111,7 +116,7 @@ impl Part {
     /// MTP block's when it drafts on this device too), or the drafter's own.
     pub fn dflash_pass(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         record_tokens: DevicePtr,
         seqs: &[PassSeq],
         embed: &dyn Fn(u32) -> Vec<f32>,

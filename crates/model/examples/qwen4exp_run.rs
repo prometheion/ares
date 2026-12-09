@@ -693,7 +693,7 @@ fn run() -> Result<(), AnyError> {
         // What the session measures at load to choose the mixer.
         for device in &devices {
             let mut us: Vec<f64> = (0..5)
-                .map(|_| read_time(device, &c, &w).map(|t| t.as_secs_f64() * 1e6))
+                .map(|_| read_time::<ares_gpu::Cuda>(device, &c, &w).map(|t| t.as_secs_f64() * 1e6))
                 .collect::<Result<_, _>>()?;
             us.sort_by(f64::total_cmp);
             println!(
@@ -709,10 +709,8 @@ fn run() -> Result<(), AnyError> {
         let memory: Vec<DeviceMemory> = devices
             .iter()
             .map(|d| {
-                Ok(DeviceMemory {
-                    budget: d.mem_info()?.free.saturating_sub(opts.model.headroom),
-                    multiprocessors: d.info().multiprocessors,
-                })
+                let budget = d.mem_info()?.free.saturating_sub(opts.model.headroom);
+                Ok(DeviceMemory::cuda(budget, d.info().multiprocessors))
             })
             .collect::<Result<_, ares_cuda::Error>>()?;
         let placement = match (&opts.model.spread, &opts.model.bounds) {

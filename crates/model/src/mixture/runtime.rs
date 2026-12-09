@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ares_api::ExpertStats;
-use ares_cuda::{Device, MAX_BATCH};
 use ares_gguf::Gguf;
+use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
 use ares_runtime::{
     DeviceContext, DeviceModel, Drafter, DropLatch, DropWatch, Durable, FarPages, LinkSpec, Model,
@@ -65,7 +65,10 @@ mod parts;
 mod pass;
 mod plan;
 
+use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
+use ares_gpu::GpuDevice;
+use ares_gpu::{Cuda, Vulkan};
 pub use near::{NearPrice, near_price};
 use parts::Build;
 pub(super) use pass::{PassKey, PassLoan};
@@ -114,7 +117,7 @@ impl OpenError {
 }
 
 /// A `qwen4exp` model file, placed.
-pub struct Qwen4Exp {
+pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     gguf: Arc<Gguf>,
     config: Config,
     opts: ModelOptions,
@@ -123,8 +126,8 @@ pub struct Qwen4Exp {
     /// The model's name, tokenizer and chat, and the projector images are
     /// read through.
     text: ModelText,
-    meeting: Meeting<Build>,
-    flow: OnceLock<Arc<Flow>>,
+    meeting: Meeting<Build<B>>,
+    flow: OnceLock<Arc<Flow<B>>>,
     reports: Mutex<Vec<PartReport>>,
     /// The page-locked memory of the parts, besides the tier of experts.
     pinned: u64,
@@ -142,7 +145,7 @@ pub struct Qwen4Exp {
     mtp_report: Mutex<Option<MtpReport>>,
     mtp_watch: Arc<Mutex<Watch>>,
     /// The usage profile of the experts, for a model that keeps one.
-    usage: Usage,
+    usage: Usage<B>,
     /// Set by the model's owner when it does not want the model any more:
     /// the fills of the tiers read nothing more ([`Qwen4Exp::with_stop`]).
     stop: Arc<AtomicBool>,
@@ -164,7 +167,7 @@ pub struct Qwen4Exp {
     gone: DropLatch,
 }
 
-impl std::fmt::Debug for Qwen4Exp {
+impl<B: MixtureGpu> std::fmt::Debug for Qwen4Exp<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen4Exp")
             .field("name", &self.text.name)
@@ -174,20 +177,23 @@ impl std::fmt::Debug for Qwen4Exp {
     }
 }
 
-impl Qwen4Exp {
+impl<B: MixtureGpu> Qwen4Exp<B> {
     /// Reads the configuration of `gguf` and decides the placement on
     /// `devices`. `tokenizer` is the model's (`Tokenizer::from_gguf`);
     /// `context` is the longest sequence the model is served with
     /// (`opts.part.cells`); the pools hold `opts.part.pool_pages` pages in
     /// all. Nothing is uploaded until the runtime opens the parts.
-    pub fn new(
+    pub fn new<D: GpuDevice<Gpu = B>>(
         gguf: Gguf,
         tokenizer: Tokenizer,
         name: impl Into<String>,
-        devices: &[Device],
+        devices: &[D],
         mut opts: ModelOptions,
         context: u32,
     ) -> Result<Self, OpenError> {
+        let devices: Vec<B::Device> =
+            devices.iter().map(|d| ares_gpu::device_of(d).clone()).collect();
+        let devices = devices.as_slice();
         let choice = |why: &str| Err(OpenError::Choice(why.to_owned()));
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
@@ -202,7 +208,7 @@ impl Qwen4Exp {
         // The parts read prompts layer by layer up to this many rows.
         opts.part.pass_rows = opts.pass_rows;
         let weights = Weights::load(&gguf, &config)?;
-        let (placement, page_bytes) = place_in(&gguf, &config, &weights, devices, &opts)?;
+        let (placement, page_bytes) = place_in::<B>(&gguf, &config, &weights, devices, &opts)?;
         let (layout, _map) = Layout::new(&gguf, &config, &weights, &placement, None)?;
         let mut pinned = 0;
         let mut far_bytes = 0;
@@ -218,7 +224,8 @@ impl Qwen4Exp {
                     .as_ref()
                     .is_some_and(|g| (first..first + layers).contains(&g.layer));
             let shape = PartShape { role, first, shares, head, peers };
-            let frame = Frame::new(&config, &opts.part, &shape, device.info().multiprocessors)?;
+            let (mp, plan) = (B::multiprocessors(device), B::frame_plan(device)?);
+            let frame = Frame::new_for(&config, &opts.part, &shape, mp, &[], plan)?;
             far_bytes += frame.page_parts().0;
             let mut part = frame.declared(&opts.part);
             if feeds {
@@ -234,12 +241,12 @@ impl Qwen4Exp {
             // The entries the store copies through are a ring of 256 KiB.
             pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
             // Without peer access the peer writes to the part through host memory.
-            if placement.tensor.as_ref().is_some_and(|t| t.route == ares_cuda::Route::Host) {
-                pinned += super::part::Part::mailbox_bytes(&frame);
+            if placement.tensor.as_ref().is_some_and(|t| t.route == ares_gpu::Route::Host) {
+                pinned += super::part::Part::<B>::mailbox_bytes(&frame);
             }
         }
         if opts.part.prune.is_some() {
-            pinned += PruneMask::bytes(config.n_layer, config.experts().count);
+            pinned += PruneMask::<B>::bytes(config.n_layer, config.experts().count);
         }
         // The n-gram table is read from the file row by row as tokens need them, never held
         // whole; the cache of its rows is the engine's memory to run, counted in `--ram`.
@@ -261,7 +268,7 @@ impl Qwen4Exp {
             placement,
             layout,
             text,
-            meeting: parts::meeting(n),
+            meeting: parts::meeting::<B>(n),
             flow: OnceLock::new(),
             reports: Mutex::new(Vec::new()),
             pinned,
@@ -696,7 +703,7 @@ impl Qwen4Exp {
     }
 }
 
-impl Qwen4Exp {
+impl<B: MixtureGpu> Qwen4Exp<B> {
     /// Whether the model on `devices` devices reads a prompt wider than the parts' own
     /// scratch layer by layer: asked for, with micro-batches the many-row kernels take, K and
     /// V without an exact pool (whose tiles convert per step for every layer at once), no
@@ -747,7 +754,7 @@ impl Qwen4Exp {
     }
 }
 
-impl Model for Qwen4Exp {
+impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     text_half!();
 
     fn vocab(&self) -> u32 {
@@ -909,6 +916,23 @@ impl Model for Qwen4Exp {
     }
 
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError> {
+        B::open_cuda(self, cx)
+    }
+
+    fn open_vulkan(
+        &self,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        B::open_vulkan(self, cx)
+    }
+}
+
+impl<B: MixtureGpu> Qwen4Exp<B> {
+    /// [`Model::open`] on a device of the model's backend.
+    pub(crate) fn open_here(
+        &self,
+        cx: DeviceContext<'_, B>,
+    ) -> Result<Box<dyn DeviceModel<B>>, ModelError> {
         self.open_part(cx).inspect_err(|error| self.meeting.fail(error.to_string()))
     }
 }

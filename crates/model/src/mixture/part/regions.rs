@@ -4,7 +4,7 @@
 //! first regions of its buffer, as many as a list has entries, so a worker's region has to
 //! be its place in the list (the placement's tests check it for three devices).
 
-use ares_cuda::{Departure, Departures};
+use ares_gpu::{Departure, Departures};
 
 use super::Ports;
 use super::frame::DEPARTURE_LISTS;

@@ -24,31 +24,33 @@
 //! computed them had the same tokens): the block follows a replay only with
 //! its carry.
 
-use ares_cuda::{Device, DevicePtr, Stream};
+use ares_gpu::DevicePtr;
 use ares_runtime::{DeviceTransfer, ModelError, PinnedRam, RecordView, TransferKind};
 
 use super::flow::Flow;
 use super::mtp::MtpBlock;
 use super::part::Part;
 use crate::blocks::slots::{self, Checkpoint, Copies, Pages, Places};
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// A device's checkpoints: what one keeps, and the places for them.
-pub(super) struct Resume {
-    places: Places,
+pub(super) struct Resume<B: MixtureGpu = Cuda> {
+    places: Places<B>,
     checkpoint: Checkpoint,
 }
 
-impl Resume {
+impl<B: MixtureGpu> Resume<B> {
     /// The checkpoints of the device of `part`: `checkpoints` places in
     /// `ram`. `block` is the MTP block where it is on this device;
     /// `ngram` the bytes the n-gram feed keeps of a sequence on the device
     /// that drives it (0 on any other).
     pub(super) fn open(
-        device: &Device,
+        device: &B::Device,
         ram: &PinnedRam,
         checkpoints: u32,
-        part: &Part,
-        block: Option<&MtpBlock>,
+        part: &Part<B>,
+        block: Option<&MtpBlock<B>>,
         ngram: u64,
     ) -> Result<Self, ModelError> {
         let mut checkpoint = Checkpoint { extents: vec![part.arena_extent()], host: ngram };
@@ -75,8 +77,8 @@ impl Resume {
     /// as the pass goes past the save's position in that layer.
     pub(super) fn save_layer(
         &mut self,
-        stream: &Stream,
-        part: &Part,
+        stream: &B::Stream,
+        part: &Part<B>,
         i: usize,
         slot: u32,
         place: u32,
@@ -88,7 +90,7 @@ impl Resume {
     /// extents follow the part's), once the block has followed the rows up to the position.
     pub(super) fn save_block(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         slot: u32,
         place: u32,
     ) -> Result<(), ModelError> {
@@ -109,12 +111,12 @@ impl Resume {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn copies(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pools: DevicePtr,
         record: &RecordView<'_>,
-        part: &mut Part,
-        block: Option<&mut MtpBlock>,
-        flow: &Flow,
+        part: &mut Part<B>,
+        block: Option<&mut MtpBlock<B>>,
+        flow: &Flow<B>,
     ) -> Result<(), ModelError> {
         let mut holder = Holder { resume: self, part, block, flow };
         slots::enqueue_copies(&mut holder, stream, pools, record)
@@ -125,11 +127,11 @@ impl Resume {
     /// or a checkpoint place. Between steps; the caller waits for the stream.
     pub(super) fn transfer(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pools: DevicePtr,
         item: &mut DeviceTransfer,
-        part: &mut Part,
-        block: Option<&mut MtpBlock>,
+        part: &mut Part<B>,
+        block: Option<&mut MtpBlock<B>>,
     ) -> Result<(), ModelError> {
         match item.kind {
             TransferKind::PageOut | TransferKind::PageIn => {
@@ -142,11 +144,11 @@ impl Resume {
 
 /// Everything a page holds on the device: the part's K/V group and pooled
 /// keys in the pools at `pools`, then the MTP block's in its own.
-fn pages<'a>(
-    part: &'a mut Part,
-    block: Option<&'a mut MtpBlock>,
+fn pages<'a, B: MixtureGpu>(
+    part: &'a mut Part<B>,
+    block: Option<&'a mut MtpBlock<B>>,
     pools: DevicePtr,
-) -> Result<Pages<'a>, ModelError> {
+) -> Result<Pages<'a, B>, ModelError> {
     let count = part.pages();
     let (group, mut arrays) = part.page_parts(pools, false)?;
     let mut groups: Vec<_> = group.into_iter().collect();
@@ -159,19 +161,19 @@ fn pages<'a>(
 }
 
 /// What one record's copies borrow of the device.
-struct Holder<'a> {
-    resume: &'a mut Resume,
-    part: &'a mut Part,
-    block: Option<&'a mut MtpBlock>,
-    flow: &'a Flow,
+struct Holder<'a, B: MixtureGpu = Cuda> {
+    resume: &'a mut Resume<B>,
+    part: &'a mut Part<B>,
+    block: Option<&'a mut MtpBlock<B>>,
+    flow: &'a Flow<B>,
 }
 
-impl Copies for Holder<'_> {
-    fn places(&mut self) -> &mut Places {
+impl<B: MixtureGpu> Copies<B> for Holder<'_, B> {
+    fn places(&mut self) -> &mut Places<B> {
         &mut self.resume.places
     }
 
-    fn save(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError> {
+    fn save(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError> {
         self.part.check_slot(slot)?;
         let host = match self.resume.checkpoint.host {
             0 => Vec::new(),
@@ -180,7 +182,7 @@ impl Copies for Holder<'_> {
         self.resume.places.save(stream, &self.resume.checkpoint, slot, place, &host)
     }
 
-    fn restore(&mut self, stream: &Stream, slot: u32, place: u32) -> Result<(), ModelError> {
+    fn restore(&mut self, stream: &B::Stream, slot: u32, place: u32) -> Result<(), ModelError> {
         self.part.check_slot(slot)?;
         let mut host = vec![0u8; self.resume.checkpoint.host as usize];
         self.resume.places.restore(stream, &self.resume.checkpoint, slot, place, &mut host)?;
@@ -192,7 +194,7 @@ impl Copies for Holder<'_> {
 
     fn copy(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         pools: DevicePtr,
         from: u32,
         to: u32,

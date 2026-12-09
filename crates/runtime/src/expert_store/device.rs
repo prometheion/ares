@@ -9,9 +9,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, FarExpert, HostShare, PinnedBuffer,
-    Stream,
+use ares_cuda::DeviceRegion;
+use ares_gpu::{
+    Cuda, Device as _, DeviceBuffer as _, DevicePtr, Event as _, FarExpert, Gpu, HostShare,
+    PinnedBuffer as _, Stream as _, Vulkan,
 };
 
 use super::StoreError;
@@ -160,7 +161,94 @@ pub const VRAM_PIECE: u64 = 64 << 20;
 /// reused only after the stream has been waited for.
 const ENTRY_RING: usize = 1 << 16;
 
+/// The memory of a pool of slots on a backend: one range of device memory, which on CUDA is
+/// in pieces of [`VRAM_PIECE`] that the store gives back and takes again
+/// (`ares_cuda::DeviceRegion`), and on Vulkan one buffer that stays.
+pub trait SlotMemory: Gpu {
+    /// A pool's memory.
+    type Pool: Send + Sync + std::fmt::Debug;
+
+    /// A pool of `bytes` on `device`, which the devices of `peers` (the model's others) may
+    /// write into where the backend lets them.
+    fn pool(
+        device: &Self::Device,
+        bytes: u64,
+        peers: &[Self::Device],
+    ) -> Result<Self::Pool, StoreError>;
+
+    /// Where the pool begins.
+    fn pool_ptr(pool: &Self::Pool) -> DevicePtr;
+
+    /// The bytes of a piece and how many ([`SlotDevice::pieces`]); `(0, 0)` for a pool that
+    /// cannot give memory back.
+    fn pool_pieces(_pool: &Self::Pool) -> (u64, usize) {
+        (0, 0)
+    }
+
+    /// Gives piece `piece` back to the device.
+    fn give_pool_piece(_pool: &mut Self::Pool, _piece: usize) {}
+
+    /// Takes piece `piece` again; false when the device has no room for it.
+    fn take_pool_piece(_pool: &mut Self::Pool, _piece: usize) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+}
+
+impl SlotMemory for Cuda {
+    type Pool = DeviceRegion;
+
+    fn pool(
+        device: &ares_cuda::Device,
+        bytes: u64,
+        peers: &[ares_cuda::Device],
+    ) -> Result<DeviceRegion, StoreError> {
+        // A peer writes into a pool's memory only over peer access.
+        let mut writers = Vec::new();
+        for peer in peers.iter().filter(|p| p.ordinal() != device.ordinal()) {
+            if ares_cuda::peer_access(peer.ordinal(), device.ordinal())?.0 {
+                writers.push(peer.clone());
+            }
+        }
+        Ok(DeviceRegion::new(device, bytes, VRAM_PIECE, &writers)?)
+    }
+
+    fn pool_ptr(pool: &DeviceRegion) -> DevicePtr {
+        pool.ptr()
+    }
+
+    fn pool_pieces(pool: &DeviceRegion) -> (u64, usize) {
+        (pool.piece_bytes(), pool.n_pieces())
+    }
+
+    fn give_pool_piece(pool: &mut DeviceRegion, piece: usize) {
+        pool.unmap(piece);
+    }
+
+    fn take_pool_piece(pool: &mut DeviceRegion, piece: usize) -> Result<bool, StoreError> {
+        Ok(pool.map(piece)?)
+    }
+}
+
+impl SlotMemory for Vulkan {
+    type Pool = <Vulkan as Gpu>::DeviceBuffer;
+
+    fn pool(
+        device: &<Vulkan as Gpu>::Device,
+        bytes: u64,
+        _peers: &[<Vulkan as Gpu>::Device],
+    ) -> Result<Self::Pool, StoreError> {
+        Ok(<Self::Pool as ares_gpu::DeviceBuffer<Vulkan>>::new(device, bytes)?)
+    }
+
+    fn pool_ptr(pool: &Self::Pool) -> DevicePtr {
+        ares_gpu::DeviceBuffer::<Vulkan>::ptr(pool)
+    }
+}
+
 /// The expert slots of one CUDA device.
+pub type CudaSlots = Slots<Cuda>;
+
+/// The expert slots of one device.
 ///
 /// It owns the pools (one buffer per slot size), the slot tables of all
 /// layers (`n_experts` i32 per layer, -1 where an expert has no slot) and
@@ -171,47 +259,47 @@ const ENTRY_RING: usize = 1 << 16;
 /// a slot whose old content is still on its way down waits for that copy,
 /// on the device.
 #[derive(Debug)]
-pub struct CudaSlots {
-    stream: Stream,
-    down: Stream,
+pub struct Slots<B: SlotMemory = Cuda> {
+    stream: B::Stream,
+    down: B::Stream,
     /// Slots (pool, slot) with a copy down enqueued and no upload since, and
     /// the event behind that copy.
-    going_down: HashMap<(usize, u32), Event>,
+    going_down: HashMap<(usize, u32), B::Event>,
 
     /// One range per pool, its memory in pieces of [`VRAM_PIECE`] that the
     /// tier gives back when other programs need the device's memory
     /// (`vram.rs`), and the bytes from one slot to the next.
-    pools: Vec<(DeviceRegion, u64)>,
-    tables: DeviceBuffer,
+    pools: Vec<(B::Pool, u64)>,
+    tables: B::DeviceBuffer,
     n_experts: u32,
-    entries: PinnedBuffer,
+    entries: B::PinnedBuffer,
     next_entry: usize,
     /// The marks of the upload stream and of the stream of copies down. A
     /// mark's number says which it is on (its lowest bit).
-    marks: [VecDeque<(u64, Event)>; 2],
-    spare: Vec<Event>,
+    marks: [VecDeque<(u64, B::Event)>; 2],
+    spare: Vec<B::Event>,
     next_mark: u64,
     passed: [u64; 2],
-    fence: Event,
+    fence: B::Event,
     /// Whether `fence` has been recorded at all.
     removed: bool,
-    shares: Option<Shares>,
+    shares: Option<Shares<B>>,
     /// The layers' tables of experts in RAM, which hold records only where the store has the
     /// device read its misses there (`far.rs`).
-    far: Option<FarTables>,
+    far: Option<FarTables<B>>,
 }
 
 /// The tables of experts in RAM of the layers on a device (`ares_cuda::FarExpert`), and their
 /// copy in pinned memory, which the host writes and the device's copies read.
 #[derive(Debug)]
-struct FarTables {
-    device: DeviceBuffer,
-    mirror: PinnedBuffer,
+struct FarTables<B: Gpu> {
+    device: B::DeviceBuffer,
+    mirror: B::PinnedBuffer,
     /// The range of records written since the last flush, in records.
     dirty: Option<(usize, usize)>,
     /// What a record published at once was copied from: a ring of records in pinned memory
     /// that is reused only after the stream has been waited for, as the ring of entries.
-    ring: PinnedBuffer,
+    ring: B::PinnedBuffer,
     next: usize,
 }
 
@@ -220,23 +308,23 @@ const FAR_RING: usize = 1 << 12;
 
 /// The host shares of the layers on a device, and what feeds them.
 #[derive(Debug)]
-struct Shares {
+struct Shares<B: Gpu> {
     /// Claims and sums go on a stream of their own: they are a few
     /// kilobytes that a step waits for, and on the upload stream they
     /// would queue behind megabytes of experts (the promotions that are on
     /// their way while a step runs): measured once that way, a layer's sums
     /// took 1.8 ms from its record at the median instead of 0.2 to 0.3 ms.
-    reply: Stream,
+    reply: B::Stream,
     /// One share per layer, `bytes` apart.
-    device: DeviceBuffer,
+    device: B::DeviceBuffer,
     /// The same layout in pinned memory: what the copies read. A layer's
     /// part is written once per step, when the step is at the layer, so a
     /// copy of the step before has long run.
-    staging: PinnedBuffer,
+    staging: B::PinnedBuffer,
     bytes: u64,
 }
 
-impl CudaSlots {
+impl<B: SlotMemory> Slots<B> {
     /// Allocates the pools (`(slot bytes, slots)` each, in the order of the
     /// store's plan for this device) and the tables of `n_layers` layers of
     /// `n_experts` experts, after reserving them in the ledgers: `vram` for
@@ -244,53 +332,45 @@ impl CudaSlots {
     /// other devices of the model, which may write into the pools' memory
     /// while it is lent to a step's scratch.
     pub fn new(
-        device: &Device,
-        peers: &[Device],
+        device: &B::Device,
+        peers: &[B::Device],
         vram: &mut Ledger,
         pinned: &mut Ledger,
         pools: &[(u64, u32)],
         n_layers: usize,
         n_experts: u32,
     ) -> Result<Self, StoreError> {
-        let stream = Stream::new(device, 0)?;
+        let stream = B::Stream::new(device)?;
         let table_bytes = 4 * n_layers as u64 * u64::from(n_experts);
         vram.reserve("expert slot tables", table_bytes)?;
         pinned.reserve(
-            format!("expert table entries CUDA{}", device.ordinal()),
+            format!("expert table entries {}{}", B::NAME, device.ordinal()),
             4 * ENTRY_RING as u64,
         )?;
-        let tables = DeviceBuffer::new(device, table_bytes)?;
+        let tables = B::DeviceBuffer::new(device, table_bytes)?;
         // SAFETY: the whole buffer, on this stream's device.
         unsafe { stream.fill(tables.ptr(), 0xFF, table_bytes as usize)? };
-        // A peer writes into a pool's memory only over peer access.
-        let mut writers = Vec::new();
-        for peer in peers.iter().filter(|p| p.ordinal() != device.ordinal()) {
-            if ares_cuda::peer_access(peer.ordinal(), device.ordinal())?.0 {
-                writers.push(peer.clone());
-            }
-        }
         let mut buffers = Vec::with_capacity(pools.len());
         for (index, (stride, slots)) in pools.iter().enumerate() {
             let bytes = stride * u64::from(*slots);
             vram.reserve(format!("expert slots {index} ({slots} of {stride} bytes)"), bytes)?;
-            buffers
-                .push((DeviceRegion::new(device, bytes.max(16), VRAM_PIECE, &writers)?, *stride));
+            buffers.push((B::pool(device, bytes.max(16), peers)?, *stride));
         }
         stream.synchronize()?;
         Self {
-            down: Stream::new(device, 0)?,
+            down: B::Stream::new(device)?,
             going_down: HashMap::new(),
             stream,
             pools: buffers,
             tables,
             n_experts,
-            entries: PinnedBuffer::new(device, 4 * ENTRY_RING)?,
+            entries: B::PinnedBuffer::new(device, 4 * ENTRY_RING)?,
             next_entry: 0,
             marks: [VecDeque::new(), VecDeque::new()],
             spare: Vec::new(),
             next_mark: 0,
             passed: [0, 0],
-            fence: Event::new(device)?,
+            fence: B::Event::new(device)?,
             removed: false,
             shares: None,
             far: None,
@@ -312,13 +392,13 @@ impl CudaSlots {
         let bytes = n_layers * u64::from(self.n_experts) * FarExpert::BYTES;
         vram.reserve("expert tables in RAM", bytes)?;
         pinned.reserve(
-            format!("expert tables in RAM CUDA{}", device.ordinal()),
+            format!("expert tables in RAM {}{}", B::NAME, device.ordinal()),
             bytes + FarExpert::BYTES * FAR_RING as u64,
         )?;
-        let table = DeviceBuffer::new(&device, bytes.max(16))?;
+        let table = B::DeviceBuffer::new(&device, bytes.max(16))?;
         // SAFETY: the whole buffer, on this stream's device.
         unsafe { self.stream.fill(table.ptr(), 0, bytes.max(16) as usize)? };
-        let mut mirror = PinnedBuffer::new(&device, bytes.max(16) as usize)?;
+        let mut mirror = B::PinnedBuffer::new(&device, bytes.max(16) as usize)?;
         // SAFETY: the whole of the pinned buffer, which nothing reads yet.
         unsafe { std::ptr::write_bytes(mirror.as_mut_ptr(), 0, bytes.max(16) as usize) };
         self.stream.synchronize()?;
@@ -326,7 +406,7 @@ impl CudaSlots {
             device: table,
             mirror,
             dirty: None,
-            ring: PinnedBuffer::new(&device, FarExpert::BYTES as usize * FAR_RING)?,
+            ring: B::PinnedBuffer::new(&device, FarExpert::BYTES as usize * FAR_RING)?,
             next: 0,
         });
         Ok(self)
@@ -374,15 +454,15 @@ impl CudaSlots {
         let bytes = share_bytes.next_multiple_of(16);
         let total = n_layers * bytes;
         vram.reserve("expert host shares", total)?;
-        pinned.reserve(format!("expert host shares CUDA{}", device.ordinal()), total)?;
-        let buffer = DeviceBuffer::new(device, total.max(16))?;
+        pinned.reserve(format!("expert host shares {}{}", B::NAME, device.ordinal()), total)?;
+        let buffer = B::DeviceBuffer::new(device, total.max(16))?;
         // SAFETY: the whole buffer, on this stream's device.
         unsafe { self.stream.fill(buffer.ptr(), 0, total as usize)? };
         self.stream.synchronize()?;
         self.shares = Some(Shares {
-            reply: Stream::new(device, 0)?,
+            reply: B::Stream::new(device)?,
             device: buffer,
-            staging: PinnedBuffer::new(device, total.max(16) as usize)?,
+            staging: B::PinnedBuffer::new(device, total.max(16) as usize)?,
             bytes,
         });
         Ok(())
@@ -396,7 +476,7 @@ impl CudaSlots {
 
     /// Where pool `pool` starts, and the bytes from one slot to the next.
     pub fn pool(&self, pool: usize) -> (DevicePtr, u64) {
-        (self.pools[pool].0.ptr(), self.pools[pool].1)
+        (B::pool_ptr(&self.pools[pool].0), self.pools[pool].1)
     }
 
     /// The slot table of `layer`: what the expert kernels take.
@@ -410,7 +490,7 @@ impl CudaSlots {
     /// evicted between the steps is then gone from the tables before a
     /// router can find it. Copies that were enqueued after the last removal
     /// are not waited for.
-    pub fn fence(&mut self, stream: &Stream) -> Result<(), StoreError> {
+    pub fn fence(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
         if self.removed {
             stream.wait_event(&self.fence)?;
         }
@@ -440,15 +520,15 @@ impl CudaSlots {
         Ok(cell.cast_const())
     }
 
-    fn event(&mut self) -> Result<Event, StoreError> {
+    fn event(&mut self) -> Result<B::Event, StoreError> {
         match self.spare.pop() {
             Some(event) => Ok(event),
-            None => Ok(Event::new(self.stream.device())?),
+            None => Ok(B::Event::new(self.stream.device())?),
         }
     }
 }
 
-impl SlotDevice for CudaSlots {
+impl<B: SlotMemory> SlotDevice for Slots<B> {
     unsafe fn upload(
         &mut self,
         pool: usize,
@@ -658,16 +738,15 @@ impl SlotDevice for CudaSlots {
     }
 
     fn pieces(&self, pool: usize) -> (u64, usize) {
-        let region = &self.pools[pool].0;
-        (region.piece_bytes(), region.n_pieces())
+        B::pool_pieces(&self.pools[pool].0)
     }
 
     fn give_piece(&mut self, pool: usize, piece: usize) {
-        self.pools[pool].0.unmap(piece);
+        B::give_pool_piece(&mut self.pools[pool].0, piece);
     }
 
     fn take_piece(&mut self, pool: usize, piece: usize) -> Result<bool, StoreError> {
-        Ok(self.pools[pool].0.map(piece)?)
+        B::take_pool_piece(&mut self.pools[pool].0, piece)
     }
 
     fn deliver(&mut self, layer: usize, token: u32, sums: &[f32]) -> Result<(), StoreError> {

@@ -20,14 +20,12 @@
 
 use std::time::{Duration, Instant};
 
-use ares_cuda::{
-    AttendBuffers, AttentionKernels, CacheFormat, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS,
-    Event, PinnedBuffer, PlanConfig, Planner, Stream,
-};
+use ares_gpu::{AttendBuffers, CacheFormat, DevicePtr, ENTRY_CELLS};
 
 use super::super::part::geometry;
 use super::OpenError;
 use crate::blocks::far::converted_entry;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 
 /// What a device was measured to pay for K and V in RAM and for an expert's upload.
@@ -53,14 +51,14 @@ const ROUNDS: u32 = 3;
 
 /// Measures [`NearPrice`] on `device` for the attention layers of `config` with K and V in `kv`
 /// and experts of `expert_bytes` bytes. Nothing stays on the device.
-pub fn near_price(
-    device: &Device,
+pub fn near_price<B: MixtureGpu>(
+    device: &B::Device,
     config: &Config,
     kv: (CacheFormat, CacheFormat),
     expert_bytes: u64,
 ) -> Result<NearPrice, OpenError> {
     let started = Instant::now();
-    let cuda = |e: ares_cuda::Error| OpenError::Device(e.into());
+    let cuda = |e: ares_gpu::Error| OpenError::Device(e.into());
     let geo = geometry(config, kv);
     let ix = &config.indexer;
     // A context four times what a row reads, so that the picks are spread over it as in a
@@ -68,23 +66,23 @@ pub fn near_price(
     let read = ix.dense_limit() as u32;
     let len = (4 * read).next_multiple_of(ENTRY_CELLS);
     let pages = len / ENTRY_CELLS;
-    let kernels = AttentionKernels::load(device).map_err(cuda)?;
-    let stream = Stream::new(device, 0).map_err(cuda)?;
+    let kernels = B::AttentionKernels::load(device).map_err(cuda)?;
+    let stream = B::Stream::new(device).map_err(cuda)?;
     let entry = geo.converted_entry_bytes();
     let bytes = u64::from(pages) * entry;
-    let pool = DeviceBuffer::new(device, bytes).map_err(cuda)?;
+    let pool = B::DeviceBuffer::new(device, bytes).map_err(cuda)?;
     // SAFETY: the pool holds `bytes`; zeros are valid entries (scales of 0).
     unsafe { stream.fill(pool.ptr(), 0, bytes as usize) }.map_err(cuda)?;
-    let mut host = PinnedBuffer::new(device, bytes as usize).map_err(cuda)?;
+    let mut host = B::PinnedBuffer::new(device, bytes as usize).map_err(cuda)?;
     // SAFETY: both hold `bytes`, and the copy has run when `synchronize` returns.
     unsafe { stream.copy_to_host(host.as_mut_ptr(), pool.ptr(), bytes as usize) }.map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
     let table = |far: bool| -> Vec<u32> {
         (0..pages).map(|page| converted_entry(far.then_some(0), page)).collect()
     };
-    let upload = |entries: &[u32]| -> Result<DeviceBuffer, OpenError> {
+    let upload = |entries: &[u32]| -> Result<B::DeviceBuffer, OpenError> {
         let raw: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
-        let buffer = DeviceBuffer::new(device, raw.len() as u64).map_err(cuda)?;
+        let buffer = B::DeviceBuffer::new(device, raw.len() as u64).map_err(cuda)?;
         buffer.write(0, &raw).map_err(cuda)?;
         Ok(buffer)
     };
@@ -109,17 +107,23 @@ pub fn near_price(
         ranges.push(tail_start..len);
     }
     let cells: u32 = ranges.iter().map(|r| r.end - r.start).sum();
-    let mut planner =
-        Planner::new(geo, PlanConfig::for_multiprocessors(device.info().multiprocessors), 1);
+    let mut planner = B::Planner::new(
+        geo,
+        B::plan_config(
+            &kernels,
+            ares_cuda::PlanConfig::for_multiprocessors(B::multiprocessors(device)),
+        ),
+        1,
+    );
     planner.sparse(0, &near_table, 0, len - 1, &ranges);
     let plan = planner.finish();
     let buffers = plan.upload(device).map_err(cuda)?;
     let q_bytes = u64::from(geo.kv_heads * geo.q_per_kv * geo.head_dim) * 4;
-    let q = DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
+    let q = B::DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
     // SAFETY: `q` holds `q_bytes`.
     unsafe { stream.fill(q.ptr(), 0, q_bytes as usize) }.map_err(cuda)?;
-    let out = DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
-    let scratch = DeviceBuffer::new(device, plan.state_bytes(&geo).max(16)).map_err(cuda)?;
+    let out = B::DeviceBuffer::new(device, q_bytes).map_err(cuda)?;
+    let scratch = B::DeviceBuffer::new(device, plan.state_bytes(&geo).max(16)).map_err(cuda)?;
     let scale = 1.0 / (geo.head_dim as f32).sqrt();
     let time = |far: bool| -> Result<f64, OpenError> {
         let args = AttendBuffers {
@@ -139,7 +143,7 @@ pub fn near_price(
             launch().map_err(cuda)?;
         }
         let (start, stop) =
-            (Event::timed(device).map_err(cuda)?, Event::timed(device).map_err(cuda)?);
+            (B::Event::timed(device).map_err(cuda)?, B::Event::timed(device).map_err(cuda)?);
         start.record(&stream).map_err(cuda)?;
         for _ in 0..LAUNCHES {
             launch().map_err(cuda)?;
@@ -154,20 +158,24 @@ pub fn near_price(
         far = far.min(time(true)?);
     }
     let far_cell = (far - near).max(0.0) / f64::from(cells);
-    let upload = upload_time(device, &stream, expert_bytes).map_err(cuda)?;
+    let upload = upload_time::<B>(device, &stream, expert_bytes).map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
     Ok(NearPrice { far_cell, upload, cells, layer_bytes: entry, took: started.elapsed() })
 }
 
 /// Seconds an upload of `bytes` from page-locked RAM to `device` takes on `stream`: the fastest
 /// of [`ROUNDS`] rounds of four.
-fn upload_time(device: &Device, stream: &Stream, bytes: u64) -> Result<f64, ares_cuda::Error> {
+fn upload_time<B: MixtureGpu>(
+    device: &B::Device,
+    stream: &B::Stream,
+    bytes: u64,
+) -> Result<f64, ares_gpu::Error> {
     let len = bytes.max(4096) as usize;
-    let host = PinnedBuffer::new(device, len)?;
-    let target = DeviceBuffer::new(device, len as u64)?;
+    let host = B::PinnedBuffer::new(device, len)?;
+    let target = B::DeviceBuffer::new(device, len as u64)?;
     let mut best = f64::MAX;
     for _ in 0..ROUNDS {
-        let (start, stop) = (Event::timed(device)?, Event::timed(device)?);
+        let (start, stop) = (B::Event::timed(device)?, B::Event::timed(device)?);
         start.record(stream)?;
         for _ in 0..4 {
             // SAFETY: both buffers hold `len` bytes and outlive the copies, which have run when
