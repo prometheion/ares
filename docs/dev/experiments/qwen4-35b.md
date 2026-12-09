@@ -938,25 +938,49 @@ the device beside the first from the start (24.7 against 20.5 us: the first half
 blocks). Uncapped, the kernel for one row took 86 registers and two blocks a multiprocessor;
 capped at the first launch's 80 it has three.
 
-**The read alone** (`mixer_read_bench --shape 4x2048x256`, us, two launches against one;
-shared lock, 23:17, load 3 to 20):
+**The read alone** (`mixer_read_bench --shape 4x2048x256`, us, two launches / one;
+`quiet.sh exclusive`, two runs at 05:15 and 05:16 on 2026-12-09, loads 5.4 and 5.7, given as
+"run 1; run 2"; the RTX 3060 takes the two launches for several rows, see below):
 
-| Type, rows | RTX 4070 two | one | RTX 3060 two | one |
-| --- | --- | --- | --- | --- |
-| Q8_0, 1 | 20.16 | 19.01 | 30.98 | 29.89 |
-| Q8_0, 2 | 27.62 | 26.08 | 45.12 | (two) |
-| Q8_0, 4 | 34.75 | 32.45 | 58.43 | (two) |
-| Q8_0, 8 | 55.09 | 52.15 | 101.70 | (two) |
-| Q5_K, 1 | 19.13 | 20.29 | 38.78 | 36.54 |
-| Q5_K, 4 | 34.04 | 32.36 | 67.78 | (two) |
-| BF16, 1 | 26.84 | 24.84 | 38.78 | 35.33 |
-| BF16, 4 | 47.65 | 42.92 | 75.78 | (two) |
+| Type | RTX 4070, 1 row | RTX 4070, 4 rows | RTX 3060, 1 row |
+| --- | --- | --- | --- |
+| Q8_0 | 20.7 / 19.1; 20.5 / 19.1 | 35.2 / 32.5; 35.1 / 32.4 | 31.1 / 30.0; 31.1 / 30.1 |
+| BF16 | 25.7 / 23.9; 26.8 / 24.8 | 43.9 / 39.4; 47.6 / 42.9 | 38.8 / 35.4; 39.9 / 36.6 |
+| Q4_K | 19.0 / 18.9; 18.9 / 18.9 | 33.5 / 31.4; 37.2 / 34.8 | 36.4 / 33.2; 34.9 / 32.6 |
+| Q5_K | 20.9 / 20.9; 20.9 / 20.9 | 35.5 / 32.9; 39.3 / 36.5 | 38.8 / 36.6; 38.9 / 36.6 |
+| Q6_K | 21.0 / 20.3; 22.7 / 22.1 | 34.7 / 31.9; 38.2 / 35.2 | 37.5 / 35.0; 37.5 / 34.9 |
+
+At 2 and 8 rows the RTX 4070 gains as at 4 (Q8_0 28.1 / 26.1 and 55.4 / 52.1 us). Each run times
+the two ways side by side, so the runs differ more from each other than the ways within one.
+
+Until 2026-12-09 the bench read the pair and the one launch from the copies that the launches
+alone had read just before, so that much of them came from L2: in that state one row of Q5_K was
+1.3 us slower in one launch on the RTX 4070 (21.1 against 22.4 us, four runs alike) and Q4_K
+0.9 us, which the first version of this section reported. Read from memory, as a model reads
+each mixer once a step, the two are a tie; the bench now gives each burst copies that no burst
+read lately.
 
 The RTX 3060 holds 56 blocks of the kernel for several rows (126 registers, two a
 multiprocessor), fewer than the 64 of the second half: a second wave of them cost more than the
 launch they save (58.4 against 70.3 us at 4 rows in an earlier run), so such a device takes the
-two launches. Q5_K for one row on the RTX 4070 (the MTP block's mixer) was 1.2 us slower in this
-run and 1 to 2 us faster at more rows; not looked into.
+two launches.
+
+**Which reads take it.** One launch can be the slower one (a tie for one row of Q4_K and Q5_K on
+the RTX 4070, and slower where the cache is warm), and nothing among the device's properties
+says where. A likely reason for the K-quants: the second half of their read is bound by its
+decode (113 GB/s for Q5_K against 202 for Q8_0 in its own launch), and its 64 blocks run on the
+multiprocessors that the first half leaves first, three on each, where their own launch spreads
+them over all 46 of the RTX 4070 (at most two each; the RTX 3060's 28 take three each either
+way). So a read takes the one launch only where a probe at load found it faster for the shape
+and the number of rows (`Q4Kernels::measure_read`: copies of the mixer of random bytes, twice
+the L2 cache together, each way in bursts of 16, the fastest of five; logged at load as "stream
+mixers' fused reads measured"); unmeasured, the two launches. On the RTX 4070 the probe takes
+the two launches for one row of Q5_K (20.9 / 20.9 to 22.7 / 23.0 us in five probes) and either
+for Q4_K (a tie), the one launch everywhere else; on the RTX 3060 the one launch for one row of
+every type. Beside the probe, a rule from the registers: the one launch only where its registers
+keep as many of the first half's blocks on a multiprocessor as the first launch's own (on
+Blackwell, sm_120, the first launches take 48 to 69 registers and the one launch 80, so it would
+run the first half on fewer blocks; there it takes the two launches without a probe).
 
 **In a decode step** (`qwen4exp_run --ram-gib 15 --cells 8192 --decode-at 1000 --decode-steps
 64 --breakdown --text-file` this file, the 35B UD-Q4_K_XL, `quiet.sh exclusive`, main cc90b3a1
