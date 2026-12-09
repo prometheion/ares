@@ -1071,6 +1071,10 @@ row walk takes the rows past the last whole chunk from the state the chunks left
 stripe widths of 16, 32 and 64 columns, `delta_path` takes the one whose blocks the
 device's multiprocessors finish first, from their number and how many blocks of each width
 one holds (`chunk_stripe`). Decode rows, windows of drafts and commits keep the walk.
+A step of 512 rows takes the delta rule 102 us instead of 301 with the 27B's heads and 66
+instead of 226 with the 35B-A3B's on the RTX 4070 (230 and 189 instead of 661 and 433 on the RTX
+3060); prompts of the 27B read 1.8 to 2.6 % faster (the A B A B and the times by kind in
+[`kernel-profile.md`](../experiments/kernel-profile.md), "The chunked delta rule of prompts").
 
 Against the walk, over segments of up to 1000 rows of made-up inputs, the outputs are
 within 7.5e-4 of the largest (5.6e-4 as a root mean square) and the state after the segment

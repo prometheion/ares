@@ -862,3 +862,57 @@ between the CPU and the upload settles on one of two (about 780 or 880 on the CP
 pass of 2 048 tokens: main 8 of 24 runs at 880, the branch 5, the same time either way) or, in a
 second pass, on one of the two alone (main 1 of 32 runs, the branch 2). Why the store settles as
 it does is not this branch's and is open.
+
+## The chunked delta rule of prompts (2026-12-09, #251)
+
+What changed (`kernels.md`, "Layer kernels"): the direct segments of a prompt of 64 rows or more
+run the delta rule in chunks of 16 rows on the tensor cores (a port of Basalt's `gdn_prompt.cu`),
+the row walk the rest.
+
+*Its share before* (main cc90b3a1, RTX 4070, steps of 512 rows): the walk takes 0.59 us a row
+with the 27B's 48 value heads and 0.44 with the 35B-A3B's 32 (`layers_bench`). In a step of the
+35B-A3B (UD-Q4_K_XL, one card, `--ram-gib 14`, the second pass of 8 192 tokens) the recurrent
+phase (convolution, delta rule, gated norm) was 9.7 of 378 to 435 ms, 2.2 %; the experts 250 to
+298. In a step of the 27B on two cards (UD-Q4_K_S, tensor split 0.625 : 0.375, `q5`, f16 state)
+the layer kernels were 23.1 ms on the RTX 4070 and 38.6 on the RTX 3060, of 397.
+
+*The kernel* (`layers_bench`, load 1.45, us a launch, rows against chunks in stripes of 16 / 32 /
+64 value columns, f32 state; f16 the same within 4 %):
+
+| Card, value heads | 256 rows | 512 rows | 1 024 rows | 2 048 rows |
+|---|---|---|---|---|
+| RTX 4070, 48 | 152.8 : 60.7 / 54.9 / 58.2 | 300.8 : 115.5 / 101.7 / 106.9 | 608.5 : 267.8 / 254.0 / 247.4 | 1 206 : 599 / 563 / 534 |
+| RTX 4070, 32 | 115.0 : 52.1 / 37.1 / 43.7 | 225.6 : 94.4 / 66.2 / 75.8 | 468.5 : 212.1 / 149.9 / 156.8 | 927 : 497 / 325 / 347 |
+| RTX 3060, 48 | 341.9 : 135.0 / 128.6 / 134.7 | 661.2 : 246.4 / 230.1 / 239.2 | 1 302 : 485 / 434 / 450 | 2 590 : 1 103 / 848 / 885 |
+| RTX 3060, 32 | 227.6 : 103.3 / 102.6 / 105.1 | 432.8 : 187.1 / 189.3 / 186.8 | 861 : 380 / 364 / 356 | 1 702 : 867 / 717 / 699 |
+
+Of a launch at 2 048 rows of the 27B's heads on the RTX 4070, the preparation takes 104 us: it
+reads q and k (16 KiB a row) and writes their f16 packets and the controls in their place, bound by
+memory; the recurrence is bound by the tensor cores, whose f32 sums run at half rate on GeForce
+cards. The stripes of 32 are taken (`chunk_stripe`).
+
+*The steps by kind* (`--breakdown`, the branch's first build with stripes of 64, one run each,
+loads 1.3 to 1.5): the 35B-A3B on the RTX 4070, recurrent phase 9.66 to 5.46 ms a step (the step
+378.3 to 369.6); the 27B on two cards, layer kernels 23.1 to 15.2 ms (RTX 4070) and 38.6 to 27.8
+(RTX 3060), the step 397 to 389 ms.
+
+*Prompts, main against the branch* (A B A B, the branch's first build with stripes of 64,
+exclusive, start loads 1.28 to 1.49, tokens a second of the second pass; the 35B-A3B as above,
+two cards with peer access and the split the load chose; the 27B on one card is UD-IQ2_XXS on the
+RTX 4070, on two as above):
+
+| Model, cards, prompt | main | branch | change |
+|---|---|---|---|
+| 35B-A3B, one, 8 192 | 1 256, 1 313 | 1 294, 1 338 | +2.4 % |
+| 35B-A3B, one, 32 768 | 879, 912 | 935, 869 | +0.7 % (pairs +6.4, -4.7) |
+| 35B-A3B, two, 8 192 | 1 653, 1 635 | 1 522, 1 656 | -3.3 % (pairs -7.9, +1.3) |
+| 35B-A3B, two, 32 768 | 1 373, 1 381 | 1 391, 1 389 | +1.0 % |
+| 27B, one, 8 192 | 1 144, 1 145 | 1 167, 1 169 | +2.1 % |
+| 27B, one, 32 768 | 999, 998 | 1 017, 1 016 | +1.8 % |
+| 27B, two, 8 192 | 1 328, 1 331 | 1 363, 1 362 | +2.5 % |
+| 27B, two, 32 768 | 1 193, 1 189 | 1 214, 1 217 | +2.1 % |
+
+The 27B is the same to a few tokens a second from run to run, and every pair gains 1.8 to 2.6 %.
+The 35B-A3B's prompt rate moves by a few percent from run to run with the experts the store has
+outside a step (the pair at -7.9 % had 5.4 experts outside a step against 3.5), more than the
+1 % the delta rule can give it; its recurrent phase, timed by kind, falls by 4.2 ms a step.
