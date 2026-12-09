@@ -295,6 +295,22 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn has_matvec_two(&self) -> bool {
+        true
+    }
+
+    unsafe fn matvec_two(
+        &self,
+        stream: &Stream,
+        two: &crate::MatvecTwo,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::matvec_two(self, stream, two, q, n_in, n_batch) }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_cuda::Kernels::tensor_cores_full_rate(self)
     }

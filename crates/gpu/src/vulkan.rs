@@ -407,6 +407,27 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         }?)
     }
 
+    fn has_matvec_two(&self) -> bool {
+        false
+    }
+
+    /// Not built on Vulkan: its products of one input are recorded without a barrier between
+    /// them and overlap already. Refused.
+    unsafe fn matvec_two(
+        &self,
+        _stream: &Stream,
+        _two: &crate::MatvecTwo,
+        _q: DevicePtr,
+        _n_in: u32,
+        _n_batch: u32,
+    ) -> Result<()> {
+        Err(ares_vulkan::Error::Unsupported {
+            device: self.device().info().name.clone(),
+            reason: "two products in one launch are not built on Vulkan".into(),
+        }
+        .into())
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_vulkan::Kernels::tensor_cores_full_rate(self)
     }

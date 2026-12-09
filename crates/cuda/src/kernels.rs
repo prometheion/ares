@@ -34,6 +34,10 @@ static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin")
 /// matrix, compiled from `kernels/mmv_exact.cu`.
 static EXACT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmv_exact.fatbin"));
 
+/// The module of the decode kernels that multiply two matrices of one type with the same
+/// activations in one launch ([`Kernels::matvec_two`]), compiled from `kernels/mmvq_two.cu`.
+static TWO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmvq_two.fatbin"));
+
 /// The prefill module, compiled from `kernels/prefill.cu`: the tensor-core
 /// weight kernels.
 static PREFILL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill.fatbin"));
@@ -312,10 +316,34 @@ struct Prefill {
     choices: paths::Choices,
 }
 
+/// One matrix of [`Kernels::matvec_two`]: `y = W x` for the `n_out` rows of the matrix at
+/// `w`, into `n_batch * n_out` f32 values at `y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatvecPart {
+    pub w: DevicePtr,
+    pub y: DevicePtr,
+    pub n_out: u32,
+}
+
+/// What one launch of [`Kernels::matvec_two`] computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatvecTwo {
+    /// The type of `first` and `second`.
+    pub ty: GgmlType,
+    pub first: MatvecPart,
+    pub second: Option<MatvecPart>,
+    /// An F32 matrix beside them (qwen4exp's scalar gate of the shared expert, one row).
+    pub side: Option<MatvecPart>,
+    /// Multiplies the outputs of `first` for activation row `b` by `sigmoid(scale[b])`.
+    pub scale: Option<DevicePtr>,
+}
+
 /// The decode kernel of a type on a device.
 #[derive(Debug, Clone)]
 struct Decode {
     function: Function,
+    /// Its kernel of [`Kernels::matvec_two`] (`ares_mmvq_two_<type>`).
+    two: Function,
     /// Whether a thread block walks several tiles of rows ([`DECODE_WALK_TABLE_BYTES`]).
     walks: bool,
 }
@@ -431,12 +459,14 @@ impl Kernels {
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::load(device, IMAGE)?;
         let prefill = Prefill::load(device)?;
+        let two_module = Module::load(device, TWO_IMAGE)?;
         let decode = TYPES
             .iter()
             .map(|t| {
                 let function = module.function(&format!("ares_mmvq_{}", t.ty))?;
+                let two = two_module.function(&format!("ares_mmvq_two_{}", t.ty))?;
                 let (_, table) = function.resources()?;
-                Ok(Decode { function, walks: table >= DECODE_WALK_TABLE_BYTES })
+                Ok(Decode { function, two, walks: table >= DECODE_WALK_TABLE_BYTES })
             })
             .collect::<Result<Vec<_>>>()?;
         let exact_module = Module::load(device, EXACT_IMAGE)?;
@@ -720,6 +750,98 @@ impl Kernels {
         // SAFETY: the argument list matches the ares_mmvq_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { decode.function.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
+    }
+
+    /// Two products of the same activations in one launch, as two calls of
+    /// [`Kernels::matvec`] would compute them, bit for bit: `first` and `second` (if any)
+    /// are matrices of type `ty`, `side` (if any) an F32 matrix, all with `n_in` columns.
+    /// With `scale` the outputs of `first` for activation row `b` are multiplied by
+    /// `sigmoid(scale[b])`, with the arithmetic of `Q4Kernels::gate_scale`.
+    ///
+    /// For the products of a decode step that are bound by the latency of a launch rather
+    /// than by their bytes (issue #265): qwen4exp's shared expert (gate and up with the
+    /// scalar gate beside them, then its down product written scaled), and the small
+    /// products of one input in the recurrent and attention blocks. Each matrix's thread
+    /// blocks are those of its own launch, so two of them cost one launch's latency.
+    ///
+    /// # Safety
+    ///
+    /// As [`Kernels::matvec`] for each matrix (the F32 matrix aligned to 4 bytes), and
+    /// `scale` must address `n_batch` f32 values. No output may overlap an input or
+    /// another output.
+    pub unsafe fn matvec_two(
+        &self,
+        stream: &Stream,
+        two: &MatvecTwo,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        let ty = two.ty;
+        let Some(index) = types::index(ty) else {
+            return Err(Error::Invalid {
+                what: "weight kernel type",
+                detail: format!(
+                    "{ty} has no fast weight kernel (it has one for {})",
+                    types::names(|_| true)
+                ),
+            });
+        };
+        let (align, decode) = (TYPES[index].decode_align, &self.decode[index]);
+        for (block_values, what) in
+            [(ty.block_values(), "weight matrix"), (GgmlType::F32.block_values(), "f32 matrix")]
+        {
+            if n_in == 0 || !n_in.is_multiple_of(block_values) {
+                return Err(Error::Invalid {
+                    what,
+                    detail: format!(
+                        "{n_in} columns are not a whole number of blocks of {block_values} values"
+                    ),
+                });
+            }
+        }
+        check_batch(n_batch)?;
+        check_align("quantized activations", q, 16)?;
+        let none = MatvecPart { w: DevicePtr::NULL, y: DevicePtr::NULL, n_out: 0 };
+        let second = two.second.unwrap_or(none);
+        let side = two.side.unwrap_or(none);
+        for (part, what) in [(&two.first, "weight matrix"), (&second, "second weight matrix")] {
+            if part.n_out > 0 {
+                check_align(what, part.w, align)?;
+            }
+        }
+        if side.n_out > 0 {
+            check_align("f32 matrix", side.w, 4)?;
+        }
+        let tiles: u32 = [two.first.n_out, second.n_out, side.n_out]
+            .iter()
+            .map(|n| n.div_ceil(MMVQ_ROWS_PER_BLOCK))
+            .sum();
+        if tiles == 0 {
+            return Ok(());
+        }
+        let blocks = if decode.walks {
+            tiles.min(DECODE_WALK_BLOCKS_PER_SM * self.device.info().multiprocessors)
+        } else {
+            tiles
+        };
+        let args = Args::new()
+            .ptr(two.first.w)
+            .ptr(two.first.y)
+            .u32(two.first.n_out)
+            .ptr(second.w)
+            .ptr(second.y)
+            .u32(second.n_out)
+            .ptr(side.w)
+            .ptr(side.y)
+            .u32(side.n_out)
+            .ptr(two.scale.unwrap_or(DevicePtr::NULL))
+            .ptr(q)
+            .u32(n_in)
+            .u32(n_batch);
+        // SAFETY: the argument list matches the ares_mmvq_two_* kernels; the ranges are the
+        // caller's guarantee.
+        unsafe { decode.two.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
     }
 
     /// `y[b] = W x[b]` as [`Kernels::matvec`], with the activations as they are: the f32
