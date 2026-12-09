@@ -105,6 +105,9 @@ pub(super) fn store_config(
 /// reading ahead as `opts` asks, with the routers' pruning mask (made on
 /// `device`, which the parts read it from) when the parts prune, and, for two
 /// devices on every layer, which of them owns each expert.
+/// The feed of the parts and the pruning mask they share, if they prune.
+type FeedAndMask<B> = (Feed<B>, Option<Arc<PruneMask<B>>>);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_feed<B: MixtureGpu>(
     store: ExpertStore<Slots<B>>,
@@ -114,7 +117,7 @@ pub(super) fn open_feed<B: MixtureGpu>(
     c: &Config,
     opts: &ModelOptions,
     device: &B::Device,
-) -> Result<(Feed<B>, Option<Arc<PruneMask<B>>>), ModelError> {
+) -> Result<FeedAndMask<B>, ModelError> {
     let firsts = (0..placement.n_devices()).map(|d| placement.part(c, d).first).collect();
     let mut feed = Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32);
     feed.set_read_ahead(opts.read_ahead);

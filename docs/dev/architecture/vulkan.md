@@ -602,6 +602,20 @@ measured on Intel's integrated and NVIDIA's discrete GPUs only; the server logs 
 device's handoff at load and names a class it was not measured on (`Handoff::measured_on`: AMD's
 cards and APUs, other integrated GPUs).
 
+**The wiring (step 11, chunk F of the rebuild).** `mixture/` is generic over
+`B: MixtureGpu` (`mixture/backend.rs`), so its parts, flow, store and session run on a Vulkan
+device with the kernels above. What holds on Vulkan today: one device; steps of up to eight
+rows (`Options::max_rows` is `MAX_BATCH` by default; a wider step loads `ExpertRowKernels`,
+which Vulkan refuses by name), so a prompt goes through the decode kernels eight rows at a
+time; every expert in a slot in VRAM (`feed::check_resident` refuses by name a store with
+fewer slots than experts on a device whose handoff is not `Device`); the partial states of the
+attention plans sized for Vulkan's planner (`Frame::new_for`). Refused by name: the exchange of
+devices on every layer, mapped page-locked memory (the MTP block's kept rows, the mailbox), K
+and V beyond VRAM, the image tower. Not built: the handoff of missing experts (split at the
+layer on discrete cards, host gate on unified memory, #214) and the server's load of a mixture
+on Vulkan. Held to the reference by `qwen4exp_device`'s
+`every_layer_matches_the_reference_on_vulkan`.
+
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
 (refused by name), for up to eight streams of up to 4096 values and a rank of up to 512, every

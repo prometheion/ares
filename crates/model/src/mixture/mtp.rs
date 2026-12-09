@@ -19,7 +19,7 @@
 //!   scratch holds only what writing keys needs ([`Options::whole_rows`]).
 //!   (Until 2026-12-07 it took launches of eight rows: 1 580 for a prompt of
 //!   9 637 tokens, 0.5 s.)
-//! - **Links<B>.** The whole layer, the final mixer and the draft head: the first
+//! - **Links.** The whole layer, the final mixer and the draft head: the first
 //!   rows of the model's output head as the head view orders them. The
 //!   block's experts are layer 0 of the expert store, a drafter's layer in the
 //!   tiers by its heat: a link leaves out a pick that VRAM does not hold

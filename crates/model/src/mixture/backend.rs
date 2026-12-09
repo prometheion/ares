@@ -30,6 +30,10 @@ pub struct Q4<B: Gpu> {
 
 /// A backend the mixture runs on.
 pub trait MixtureGpu: SlotMemory {
+    /// Whether the decode kernels read an expert where it lies in page-locked RAM
+    /// (`ExpertKernels::experts` with `far`, `price_in_ram`).
+    const READS_IN_RAM: bool;
+
     /// The kernels of [`Q4`] on `device`.
     #[doc(hidden)]
     fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
@@ -103,6 +107,8 @@ pub trait MixtureGpu: SlotMemory {
 }
 
 impl MixtureGpu for Cuda {
+    const READS_IN_RAM: bool = true;
+
     fn open_cuda(
         model: &Qwen4Exp<Self>,
         cx: DeviceContext<'_, Cuda>,
@@ -164,7 +170,8 @@ impl MixtureGpu for Cuda {
         number: u32,
     ) -> Result<(), ModelError> {
         // SAFETY: the caller's.
-        Ok(unsafe { escape.write(flags, number)? })
+        unsafe { escape.write(flags, number)? };
+        Ok(())
     }
 
     fn driver_version() -> String {
@@ -185,6 +192,9 @@ impl MixtureGpu for Cuda {
 }
 
 impl MixtureGpu for Vulkan {
+    // Refused by name by `ares_vulkan::ExpertKernels` (#214).
+    const READS_IN_RAM: bool = false;
+
     fn open_cuda(
         _model: &Qwen4Exp<Self>,
         _cx: DeviceContext<'_, Cuda>,

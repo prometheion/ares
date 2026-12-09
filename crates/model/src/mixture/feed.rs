@@ -992,6 +992,10 @@ pub(super) fn price_in_ram<B: MixtureGpu>(
             prices.push(None);
             continue;
         };
+        if !B::READS_IN_RAM {
+            prices.push(Some(Err(format!("{} reads no experts where they lie in RAM", B::NAME))));
+            continue;
+        }
         let bytes = B::ExpertKernels::price_in_ram_bytes(&shape);
         let booked = match ram {
             Some(ram) => match ram.book_for_a_moment(bytes, "the probe of experts read in RAM") {
@@ -1029,6 +1033,14 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
     for (d, device) in devices.iter().enumerate() {
         let Some(shape) = first_shape(layout, d) else { continue };
         let on = match in_ram {
+            InRam::Always if !B::READS_IN_RAM => {
+                return Err(Error::invalid(format!(
+                    "{}{}: the experts cannot be read where they lie in RAM on {} (#214)",
+                    B::NAME,
+                    device.ordinal(),
+                    B::NAME
+                )));
+            }
             InRam::Always => true,
             InRam::Never => false,
             InRam::Measured if store.serve() != Serve::Measured => false,
