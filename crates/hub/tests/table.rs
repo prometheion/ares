@@ -49,15 +49,19 @@ fn every_entry_is_a_pinned_file() {
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
-    // Every model by name drafts with its block by default; a mixture's first load measures
-    // whether it pays (Qwen4 35B-A3B's new block of 2026-12-07 did on the cards measured).
-    assert!(table::models().iter().all(|model| model.mtp_by_default));
+    // Qwen4 35B-A3B's quants carry the older block, which is not turned on by default
+    // (`the_35b_names_unsloths_new_block_and_knows_the_older_one`).
+    let by_default = |name| table::named(name).unwrap().mtp_by_default;
+    assert!(by_default("qwen3.8-27b") && by_default("qwen3.8-flash-next"));
+    assert!(!by_default("qwen4-35b-a3b"));
 }
 
 /// Qwen4 35B-A3B's own MTP block is unsloth's of 2026-12-07, newer than its quants' revision, and
-/// the block those quants carry is known as the older one.
+/// the block those quants carry is known as the older one. A load by name drafts with the block
+/// of the file the table names, so the 35B by name does not draft by default while its quants are
+/// of the older block's revision: the new block drafts by default only with the quants of its own.
 #[test]
-fn the_35b_drafts_with_unsloths_new_block() {
+fn the_35b_names_unsloths_new_block_and_knows_the_older_one() {
     let model = table::named("qwen4-35b-a3b").unwrap();
     assert_eq!(model.mtp.source.repository, model.source.repository);
     assert_eq!(model.mtp.source.revision, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c");
@@ -68,6 +72,7 @@ fn the_35b_drafts_with_unsloths_new_block() {
     assert_eq!(model.mtp.file.sha256, new);
     let [older] = model.older_mtp else { panic!("{:?}", model.older_mtp) };
     assert!(older.tensor.starts_with("blk.40.") && hex(older.sha256, 64), "{older:?}");
+    assert!(!model.mtp_by_default, "its quants carry the older block");
     // The other models' blocks are the ones of their quants' revision.
     for other in table::models().iter().filter(|other| other.name != model.name) {
         assert_eq!(other.mtp.source, other.source, "{}", other.name);

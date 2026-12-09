@@ -129,8 +129,10 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
 
 /// What the log says where the MTP block that drafts (`wanted`, the model file's own or a file
 /// named) is one the model's makers have since replaced (`Named::older_mtp`): files of Qwen4
-/// 35B-A3B fetched before unsloth's block of 2026-12-07 carry the older one. Nothing is swapped:
-/// the block drafts as it is, and the line names the remedies.
+/// 35B-A3B fetched before unsloth's block of 2026-12-07 carry the older one, as do the quants of
+/// Ares's table. Nothing is swapped: the block drafts as it is, and the line names the remedies.
+/// By name, the model file must stay the table's (a load by name refuses any other bytes), so the
+/// remedy there is the new block's file named with `--drafters`, or a new model file by its path.
 fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<String> {
     if wanted.kind != Kind::Mtp || gguf.is_hollow() {
         return None;
@@ -149,19 +151,34 @@ fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<St
     if !named.carries_older_block(&data) {
         return None;
     }
+    Some(older_said(named, &wanted.title(), options.named.is_some()))
+}
+
+/// The line of [`older_block`] for the block `title` of the model `named`, loaded by name or not.
+fn older_said(named: &Named, title: &str, by_name: bool) -> String {
     let new = &named.mtp;
+    let repository = new.source.repository;
     let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
-    Some(format!(
-        "drafter mtp: {} is an older MTP block of {} than the one {} has published since \
-         (revision {revision}), which gets more drafts right; it drafts as it is. To draft with the \
-         new block, update the model file with {}'s MTP/graft_mtp.py, fetch the model file again \
-         at that revision or later, or name the new block's file ({}) with --drafters",
-        wanted.title(),
+    let said = format!(
+        "drafter mtp: {title} is an older MTP block of {} than the one {repository} has published \
+         since (revision {revision}), which gets more drafts right; it drafts as it is. To draft \
+         with the new block,",
         named.title,
-        new.source.repository,
-        new.source.repository,
-        new.file.path,
-    ))
+    );
+    let file = new.file.path;
+    if by_name {
+        format!(
+            "{said} fetch its file ({file} of {repository} at {revision}) and name it with \
+             --drafters FILE. A model file updated with {repository}'s MTP/graft_mtp.py or fetched \
+             again at that revision is no longer the file of Ares's table: a load by name refuses \
+             it, and it loads by its path (--model FILE --drafters mtp)"
+        )
+    } else {
+        format!(
+            "{said} update the model file with {repository}'s MTP/graft_mtp.py, fetch it again at \
+             that revision or later, or name the new block's file ({file}) with --drafters"
+        )
+    }
 }
 
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that

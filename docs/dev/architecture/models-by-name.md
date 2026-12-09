@@ -151,8 +151,11 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp` where the table says so (`Named::mtp_by_default`), else none; it says so for every model now
-(Qwen4 35B-A3B since unsloth's new block of 2026-12-07, which paid on one and two 12 GiB cards).
+`mtp` where the table says so (`Named::mtp_by_default`), else none. Qwen4 35B-A3B's is false: a load
+by name drafts with the block of the table's quant, and those (85a51187) carry the older block, measured
+slower than none on one 12 GiB card. Unsloth's new block of 2026-12-07 paid on one 12 GiB card at the
+first load's measurement and was left out by it on two (prompts surely slower); the field turns true
+with the quants' revision, and `tools/hub-table.py` refuses true while the quants carry an older block.
 `ares setup` writes `drafters = none` where the field is false and no `drafters` key where it is
 true, so that the preset loads as the model by name does (a mixture's first load with a setup weighs
 its block, which a named `drafters = mtp` would skip).
@@ -162,8 +165,10 @@ its block, which a named `drafters = mtp` would skip).
 before still loads, and names unsloth's block of 252c8a4e. `Named::older_mtp` holds a norm of each
 older block (`blk.40.nextn.enorm.weight`, read by `tools/hub-table.py` at each older revision), and
 `older_block` in `load/drafters.rs` says once in a load's plan that the block which drafts (the model
-file's or a named file) is an older one, with the remedies. Nothing else changes: the block drafts as
-it is, and a file named always wins.
+file's or a named file) is an older one, with the remedies. By name these are the new block's file
+named with `--drafters FILE`, or a new model file by its path: a model file grafted or fetched again
+has other bytes than the table's and is refused by name (`NotTheFile`). Nothing else changes: the block
+drafts as it is, and a file named always wins.
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

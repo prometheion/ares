@@ -107,7 +107,7 @@ without any draft may part there too.)
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
-| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default for a dense model file that carries one, and for every model by name; for a mixture by name (Flash-Next, Qwen4 35B-A3B) by default the first load with a setup (devices, `--vram`, `--ram`, split, context, sequences, K and V) measures the model's answers, prompts and short answers with the block, without it and with it again, and leaves the block out only where both measurements say its answers are not surely faster or its prompts or short answers surely slower (three or four loads, a few minutes; a file `<model>-mtp-<source>.<hash>.pays` per setup and Ares version in `drafters`, which says the setup and the numbers; delete it to measure again); refused for a file without one whose model Ares does not know. An older block of Qwen4 35B-A3B is said at load (see below) Under a layer split the 27B drafts with no block, and none is fetched |
+| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | the default for a dense model file that carries one, and for a model by name but Qwen4 35B-A3B (whose quants in Ares's table carry the older block, see below; `--drafters mtp` drafts with it); for Flash-Next by default the first load with a setup (devices, `--vram`, `--ram`, split, context, sequences, K and V) measures the model's answers, prompts and short answers with the block, without it and with it again, and leaves the block out only where both measurements say its answers are not surely faster or its prompts or short answers surely slower (three or four loads, a few minutes; a file `<model>-mtp-<source>.<hash>.pays` per setup and Ares version in `drafters`, which says the setup and the numbers; delete it to measure again); refused for a file without one whose model Ares does not know. An older block of Qwen4 35B-A3B is said at load (see below). Under a layer split the 27B drafts with no block, and none is fetched |
 | `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the MTP block of the model, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the MTP block of the model, from a file of its own | `shared-` and self-contained variants alike; a self-contained file's embedding and head are left, the model's are used. The block's experts are in the tiers like the model's (2.49 GiB of them for `shared-Q8_0`, 1.71 GiB for `shared-Q4_K_M`, 0.66 GiB for `mtp-q2_0.gguf`); in VRAM it keeps its other tensors, and the rows of the embedding table it reads lie in page-locked RAM |
@@ -136,9 +136,17 @@ other weights that get more drafts right (on one 12 GiB card 1.37 to 1.53 drafts
 the older block). Their quants of that revision carry the new block; quants fetched before carry the older one, as do
 the quants of Ares's table, which stays at the revision 85a51187 so that a file fetched before still loads. Ares tells
 the older block by a norm of it and says once at load that it drafts with the older block. It drafts as it is:
-nothing is swapped. To draft with the new block, update the model file with unsloth's `MTP/graft_mtp.py` (it fetches
-only the block's bytes), fetch the file again from unsloth at that revision or later, or name the new block's file
-with `--drafters FILE`. A file you name is always the one that drafts.
+nothing is swapped. Since Ares's quants carry the older block, the 35B by name drafts with no block by default
+(`--drafters mtp` drafts with the older one); it will draft with the new block by default once the table's quants
+are of its revision. To draft with the new block now:
+- by name (`--model qwen4-35b-a3b`): fetch `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` from unsloth at revision 252c8a4e and
+  name it with `--drafters FILE`. Do not change the file Ares fetched: a model file with other bytes than the
+  table's is refused by name;
+- by path (`--model FILE`): update the model file with unsloth's `MTP/graft_mtp.py` (it fetches only the block's
+  bytes), fetch the file again from unsloth at that revision or later, or name the new block's file with
+  `--drafters FILE`. A mixture by path drafts only when asked: add `--drafters mtp` for the block in the file.
+
+A file you name is always the one that drafts.
 
 **At the first load** of a model file with a drafter, fetched, in the model file or named, Ares writes the drafter in 4 and in 2
 bits, loads the model with the drafter as it is (a download: in 4 bits), then in 2, then if need be in 4, and

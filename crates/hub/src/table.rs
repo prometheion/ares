@@ -35,7 +35,9 @@ pub struct Named {
     /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
     /// `ares setup` writes no `drafters` key; else `drafters = none`). Where a mixture's block
     /// drafts by default, its first load with a setup measures whether it pays there
-    /// (`ares-server`'s drafters), and leaves it out where it does not.
+    /// (`ares-server`'s drafters), and leaves it out where it does not. Not while the quants carry
+    /// an older block than [`Named::mtp`] (Qwen4 35B-A3B's at 85a51187): a load by name drafts with
+    /// the block of its file, so the older block would draft (`tools/hub-table.py` refuses it).
     pub mtp_by_default: bool,
     /// A norm of each MTP block older than [`Named::mtp`] that files of this model carried (the
     /// quants of the source's revisions before the block's), by which a file with such a block is

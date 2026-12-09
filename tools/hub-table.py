@@ -75,9 +75,12 @@ MODELS = [
         # The block of the quants before that revision: a load that drafts with it says it is the
         # older one. Its norm is read from the family's quant at each revision named.
         "older_mtp": ("blk.40.nextn.enorm.weight", ["85a51187d937d87d799be9a10fa30732ee31432c"]),
-        # The new block pays on one and two 12 GiB cards at the first load's measurement, which
-        # leaves it out where it does not: docs/dev/experiments/qwen4-35b.md (2026-12-08).
-        "mtp_by_default": True,
+        # Not while the quants are of a revision with the older block (85a51187): a load by name
+        # would draft with that block, which was measured slower than none on one 12 GiB card.
+        # Unsloth's new block (the `mtp` file) paid on one 12 GiB card at the first load's
+        # measurement and was left out by it on two (prompts surely slower):
+        # docs/dev/experiments/qwen4-35b.md (2026-12-09). True goes with moving the revision.
+        "mtp_by_default": False,
         # No DFlash drafter of the model's makers or of incoai's on Hugging Face yet.
         "dflash": None,
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
@@ -333,6 +336,9 @@ def model(entry, keep, written):
     older = []
     if entry.get("older_mtp"):
         name, revisions = entry["older_mtp"]
+        if entry["mtp_by_default"] and revision in revisions:
+            raise SystemExit(f"{entry['name']}: its quants at {revision} carry an older block, which "
+                             "would draft by default")
         mtp_url = f"{BASE}/{repository}/resolve/{mtp_revision}/{entry['mtp']}"
         current = norm(mtp_url, header(mtp_url, entry["mtp"], None), name)
         for old in revisions:

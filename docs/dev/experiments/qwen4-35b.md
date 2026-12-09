@@ -1183,8 +1183,10 @@ table pins the separate file of 2026-12-06 (sha256 397b01d2...).
 ## Unsloth's new MTP block by default (2026-12-08/09, branch `model/35b-new-mtp-default`, #192)
 
 The owner's decision: the 35B drafts with unsloth's block of 2026-12-07 by default. The table's `mtp` entry
-names `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` at revision 252c8a4e (sha256 09ee7bbe...), `mtp_by_default` is true,
-and a file with the older block says so at load. UD-Q4_K_XL by name, `--context 65536 --parallel 1 --kv q8
+names `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` at revision 252c8a4e (sha256 09ee7bbe...), and a file with the older
+block says so at load. `mtp_by_default` stays false: the table's quants carry the older block (below), and a
+load by name drafts with the block of its file, so true would turn on the older block, not the new one. It
+turns true with the quants' revision; the "default" below is a stand-in for that table. UD-Q4_K_XL by name, `--context 65536 --parallel 1 --kv q8
 --ram 14G`, a fresh models directory and expert profile for each first load. Scripts and logs:
 `/var/tmp/ares-mtpdefault/` (`load.sh`, `ask.sh`, `ab.sh`, `runs/`).
 
@@ -1198,8 +1200,8 @@ and its block bytes fetched by range from 252c8a4e; the whole file then had 252c
 The marker of the models directory was written by hand with the table's sha256, a stand-in for a table that
 names 252c8a4e.
 
-**The older block, by name, as a user of the table gets it** (correctness runs, loads 15 to 42: other agents
-built). The load says the line once, and the first load measures as before:
+**The older block, by name, with `mtp_by_default` true** (what the table's quants would give; correctness runs,
+loads 15 to 42: other agents built). The load says the line once, and the first load measures as before:
 - RTX 4070: as it is 1.02 drafts of three, Q2 0.94, Q4 1.12, so Q4 is kept; the weigh's two measurements
   disagreed (answers +32.1 % and +7.3 %), so the default stood and the block drafts. Ready after 415 s.
 - RTX 3060: as it is 1.02, Q2 0.83, Q4 1.00, so the block as it is is kept; the weigh left it out (answers
@@ -1217,7 +1219,7 @@ prompt three times and the 32k prompt once per load, 384 tokens greedy:
 | --- | --- | --- |
 | 1k decode, tok/s | 86.6, 86.4, 87.8; 86.2, 86.6, 86.9 | 88.4, 137.0, 161.4; 106.0, 126.9, 152.4 |
 | 32k decode, tok/s | 77.3; 78.3 | 95.9; 104.8 (+23 to +35 %) |
-| 1k prompt (runs 2 and 3), tok/s | 1684 to 1725 | 1590 to 1653 (-3 to -6 %) |
+| 1k prompt (runs 2 and 3), tok/s | 1684 to 1725 | 1590 to 1653 (-2 to -8 %; run by run -2 to -6 %) |
 | 32k prompt, tok/s | 2109; 2100 | 2061; 2047 (-2 to -3 %) |
 | drafts accepted | | 55 to 80 % |
 

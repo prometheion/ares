@@ -959,16 +959,32 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     let gguf = Gguf::open(&options.model).unwrap();
     let in_model = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
     let said = older_block(&options, &gguf, &in_model).expect("the older block is said");
+    assert_eq!(said, older_said(options.named.unwrap(), "the model file's MTP block", true));
+    // By name, the model file must stay the table's: the remedy is the new block's file named, and
+    // a model file grafted or fetched again loads by its path.
     for words in [
         "the model file's MTP block is an older MTP block of Tiny",
         "it drafts as it is",
-        "someone/Model-GGUF's MTP/graft_mtp.py",
-        "fetch the model file again",
-        "(MTP/mtp-new.gguf) with --drafters",
+        "fetch its file (MTP/mtp-new.gguf of someone/Model-GGUF at 0123abcd) and name it with \
+         --drafters FILE.",
+        "a load by name refuses it, and it loads by its path (--model FILE --drafters mtp)",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
-    assert!(!said.contains("  "), "one line of single spaces: {said}");
+    // By path, the model file itself may be updated or fetched again.
+    let by_path = older_said(options.named.unwrap(), "the model file's MTP block", false);
+    for words in [
+        "it drafts as it is",
+        "update the model file with someone/Model-GGUF's MTP/graft_mtp.py",
+        "fetch it again at that revision or later",
+        "(MTP/mtp-new.gguf) with --drafters",
+    ] {
+        assert!(by_path.contains(words), "{words}: {by_path}");
+    }
+    assert!(!by_path.contains("refuses"), "{by_path}");
+    for line in [&said, &by_path] {
+        assert!(!line.contains("  "), "one line of single spaces: {line}");
+    }
     // Named as a file, it is said too; the table's own block is newer.
     let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
     assert!(older_block(&options, &gguf, &named).is_some());
