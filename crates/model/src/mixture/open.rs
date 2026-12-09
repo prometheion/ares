@@ -26,6 +26,7 @@ use super::feed::{Feed, Layout, plan_transit};
 use super::invalid;
 use super::load::Role;
 use super::options::ModelOptions;
+use super::part::regions::worker_regions;
 use super::part::{Options, Part, PartSetup, Ports};
 use super::placement::{MARGIN, PartPlan, Placement};
 use super::prune::{self, PruneMask};
@@ -182,15 +183,9 @@ pub(super) fn connect(
         .iter()
         .position(|w| *w == index)
         .ok_or_else(|| invalid(format!("part {index} is neither the mixer nor a worker")))?;
-    let core = (0..part.n_layers())
-        .map(|i| {
-            workers[..k]
-                .iter()
-                .filter(|w| peers[**w].cores.get(i).copied().unwrap_or(false))
-                .count() as u32
-        })
-        .collect();
-    part.set_peers(vec![link(tensor.mixer)?], Some((core, k as u32)))
+    let core = |j: usize, i: usize| peers[workers[j]].cores.get(i).copied().unwrap_or(false);
+    let regions = worker_regions(workers.len(), k, part.n_layers(), core);
+    part.set_peers(vec![link(tensor.mixer)?], Some(regions))
 }
 
 /// [`connect`] for the parts of every device, opened on one thread.

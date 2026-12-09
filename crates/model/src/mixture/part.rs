@@ -65,6 +65,7 @@ mod mailbox;
 mod mtp;
 mod pass;
 mod predict;
+pub(in crate::mixture) mod regions;
 mod resume;
 mod wide;
 
@@ -75,6 +76,7 @@ use frame::{Scratch, act_bytes, kv_layer};
 pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
 pub use pass::{MicroPlan, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at};
+use regions::{LIST_CORE, LIST_MOE, LIST_RECORD};
 
 use super::board::Board;
 use super::load::{
@@ -439,11 +441,6 @@ struct Push {
     count: u32,
     token: u32,
 }
-
-/// The lists of a mixer's departures of a layer (`frame::DEPARTURE_LISTS`).
-const LIST_CORE: usize = 0;
-const LIST_MOE: usize = 1;
-const LIST_RECORD: usize = 2;
 
 /// The exchanges of a layer between a mixer and its workers, in the order
 /// they happen: the number of an exchange is the step's base plus eight
@@ -1271,38 +1268,16 @@ impl Part {
         if !fits || peers.iter().any(|p| p.1.len() != layers) {
             return Err(invalid("peers for a part that shares no layers, or of other layers"));
         }
-        self.core_peers =
-            (0..layers).map(|i| peers.iter().filter(|p| p.1[i]).count() as u32).collect();
+        // The mixer waits for as many regions as the list of the recurrent half's input has
+        // entries; its workers write into theirs (`regions::worker_regions`).
+        let core = |k: usize, i: usize| peers[k].1[i];
+        self.core_peers = (0..layers)
+            .map(|i| regions::receivers(peers.len(), LIST_CORE, |k| core(k, i)).count() as u32)
+            .collect();
         if let Some(buffer) = &self.departures {
-            // Per layer and list, an entry per worker that gets it; the input of the recurrent
-            // half goes to those that compute a share of it, first in the list.
-            let n = peers.len() as u64;
-            let mut table = vec![0u8; buffer.len() as usize];
-            for i in 0..layers {
-                let lists = [
-                    peers.iter().filter(|p| p.1[i]).map(|p| (p.0.m, p.0.flags)).collect::<Vec<_>>(),
-                    peers
-                        .iter()
-                        .map(|p| (p.0.acts.offset(i as u64 * p.0.act_stride), p.0.flags))
-                        .collect(),
-                    peers
-                        .iter()
-                        .map(|p| {
-                            (p.0.records.offset(i as u64 * p.0.record_stride), p.0.record_flag)
-                        })
-                        .collect(),
-                ];
-                for (list, entries) in lists.iter().enumerate() {
-                    for (k, (data, flags)) in entries.iter().enumerate() {
-                        let entry =
-                            Departures::entry(&Departure { data: *data, flags: *flags, token: 0 });
-                        let at = (((i * frame::DEPARTURE_LISTS + list) as u64 * n + k as u64)
-                            * Departures::ENTRY_BYTES) as usize;
-                        table[at..at + entry.len()].copy_from_slice(&entry);
-                    }
-                }
-            }
-            buffer.write(0, &table)?;
+            let ports: Vec<Ports> = peers.iter().map(|p| p.0).collect();
+            buffer
+                .write(0, &regions::departure_table(&ports, layers, buffer.len() as usize, core))?;
         } else if self.role == Role::Mixer {
             return Err(invalid("a mixer without its lists of departures"));
         }
@@ -1317,9 +1292,7 @@ impl Part {
     /// The departures of a mixer's push: its list in the table.
     fn departures(&self, push: Push) -> Result<Departures, ModelError> {
         let table = self.departures.as_ref().ok_or_else(|| invalid("no lists of departures"))?;
-        let n = self.peers.len() as u64;
-        let at =
-            (push.layer * frame::DEPARTURE_LISTS + push.list) as u64 * n * Departures::ENTRY_BYTES;
+        let at = regions::departure_at(push.layer, push.list, self.peers.len(), 0);
         Ok(Departures { list: table.ptr().offset(at), count: push.count, token: push.token })
     }
 
@@ -2227,9 +2200,9 @@ impl Part {
                 // those that compute a share of the recurrent half (the first in the
                 // departures' lists), or all for the experts.
                 let values = self.act_values(s.m, n, rows);
-                let pushed =
-                    self.peers.iter().filter(|p| push.list != LIST_CORE || p.core[push.layer]);
-                for peer in pushed {
+                let core = |k: usize| self.peers[k].core[push.layer];
+                for k in regions::receivers(self.peers.len(), push.list, core) {
+                    let peer = &self.peers[k];
                     let to = Departure {
                         data: self.peer_raw(peer)?,
                         flags: peer.ports.flags,

@@ -548,7 +548,9 @@ context): Q2 and Q3 now; Q4 after this round; Q5, Q6, Q7, Q8 and Q9 after `mempl
   order; experts are owned by a device index (`Placement::owners`, the mixer's table
   `peer_owners`), dealt over all devices by room or by a recorded routing; the exchange's
   kernels take regions of arrivals (summed in the order of the workers) and lists of
-  departures; `--split tensor` takes any number of devices. Open: N=3 on a machine with three
+  departures, and who gets which list and which region a worker writes back into come from one
+  place for both sides (`mixture/part/regions.rs`, host-tested for three devices); the session
+  drives the mixer and every worker; `--split tensor` takes any number of devices. Open: N=3 on a machine with three
   cards (two here: N=2 runs through the new shapes with the same bits, the kernels take three
   peers on one card); the roles trial over N (it times two; more are placed by their reads'
   speed, the workers' shares even, not by their speeds); a route per pair (today one route

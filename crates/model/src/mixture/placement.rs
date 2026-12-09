@@ -975,6 +975,92 @@ mod tests {
         assert!(frames[1].departure_bytes > 0 && frames[0].departure_bytes == 0);
     }
 
+    /// Three devices share every layer, and on some recurrent layer the first worker computes
+    /// no share of the first half while the second does: on every layer each of the mixer's lists
+    /// of departures goes to its workers in their order (the first half's input to those that
+    /// compute a share of it), and every worker writes back into the region of the mixer's
+    /// exchange buffer at its place in the list, so the regions the mixer waits for (as many
+    /// as the list has entries) are the ones its workers write. The table fits the mixer's
+    /// frame.
+    #[test]
+    fn the_mixer_waits_for_the_regions_its_workers_write() {
+        use super::super::part::Ports;
+        use super::super::part::regions::{self, LIST_CORE, LIST_MOE, LIST_RECORD};
+        use ares_cuda::DevicePtr;
+        let (gguf, c) = small("regions");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let gib = 1u64 << 30;
+        let memory = [12 * gib, 10 * gib, 8 * gib]
+            .map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+        let mut lacking = 0;
+        for (mixer, core_share) in [(1, 0.25), (0, 0.6), (2, 0.8), (1, 0.9)] {
+            let choice = TensorChoice { mixer, core_share, shared_on_mixer: true };
+            let placement =
+                Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Host).unwrap();
+            let tensor = placement.tensor.as_ref().unwrap();
+            let workers = placement.workers();
+            let n = workers.len();
+            // A part computes a share of a layer's first half where it holds heads of it.
+            let core = |k: usize, i: usize| !tensor.shares[workers[k]][i].heads.is_empty();
+            // Every worker's ports apart from the others'.
+            let ports: Vec<Ports> = (0..n as u64)
+                .map(|k| {
+                    let at = |field: u64| DevicePtr::NULL.offset(((k + 1) << 32) | (field << 24));
+                    Ports {
+                        flags: at(1),
+                        record_flag: at(2),
+                        partial: at(3),
+                        m: at(4),
+                        raw: at(5),
+                        acts: at(6),
+                        act_stride: 4096,
+                        records: at(7),
+                        record_stride: 64,
+                    }
+                })
+                .collect();
+            let len = regions::departure_at(c.n_layer, 0, n, 0);
+            let PartPlan { role, first, shares, head, peers } = placement.part(&c, mixer);
+            let shape = PartShape { role, first, shares, head, peers };
+            assert_eq!(Frame::new(&c, &opts, &shape, 46).unwrap().departure_bytes, len);
+            let table = regions::departure_table(&ports, c.n_layer, len as usize, core);
+            let written: Vec<(Vec<u32>, u32)> =
+                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer, core)).collect();
+            for i in 0..c.n_layer {
+                let cores: Vec<bool> = (0..n).map(|k| core(k, i)).collect();
+                // A worker that computes a share behind one that computes none: its place in
+                // the first half's list is not its place among all workers.
+                lacking += usize::from((1..n).any(|k| cores[k] && cores[..k].contains(&false)));
+                for list in [LIST_CORE, LIST_MOE, LIST_RECORD] {
+                    let to: Vec<usize> = regions::receivers(n, list, |k| cores[k]).collect();
+                    let all: Vec<usize> =
+                        (0..n).filter(|k| list != LIST_CORE || cores[*k]).collect();
+                    assert_eq!(to, all, "mixer {mixer}, layer {i}, list {list}");
+                    for (at, &k) in to.iter().enumerate() {
+                        let p = &ports[k];
+                        let (data, flags) = match list {
+                            LIST_CORE => (p.m, p.flags),
+                            LIST_MOE => (p.acts.offset(i as u64 * 4096), p.flags),
+                            _ => (p.records.offset(i as u64 * 64), p.record_flag),
+                        };
+                        let from = regions::departure_at(i, list, n, at) as usize;
+                        let entry = &table[from..from + 16];
+                        assert_eq!(entry[..8], data.as_raw().to_le_bytes(), "layer {i}");
+                        assert_eq!(entry[8..], flags.as_raw().to_le_bytes(), "layer {i}");
+                        let region = match list {
+                            LIST_CORE => written[k].0[i],
+                            LIST_MOE => written[k].1,
+                            _ => continue,
+                        };
+                        assert_eq!(region as usize, at, "mixer {mixer}, layer {i}, worker {k}");
+                    }
+                }
+            }
+        }
+        assert!(lacking > 0, "no layer where a worker's two places differ");
+    }
+
     /// The share of the heads as two devices had it before more could share the layers: the
     /// mixer the first, with what the rounding leaves carried, the worker the rest.
     #[test]
