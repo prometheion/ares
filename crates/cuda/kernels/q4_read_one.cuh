@@ -16,9 +16,15 @@
 // device functions of the two launches with their arguments, so a read gives the bits of the
 // two launches.
 //
-// The kernel for one row keeps to the registers of the first launch's (80: three blocks of
-// 256 threads on a multiprocessor of 64K registers); without the cap the second half's code
-// takes it to 86, two blocks, and the first half runs on two thirds of the blocks.
+// The kernel for one row keeps to the registers of the first launch's on Ampere and Ada (80:
+// three blocks of 256 threads on a multiprocessor of 64K registers); without the cap the second
+// half's code takes it to 86, two blocks, and the first half runs on two thirds of the blocks.
+// Where the first launch takes fewer (Blackwell's, 48 to 69), the cap keeps fewer of its blocks
+// on a multiprocessor than its own launch has, and the Rust side (`Q4Kernels::one_launch` in
+// src/q4.rs) takes the two launches; so it does wherever the one launch's registers leave
+// fewer blocks of the first half than the first launch's. Where they do not, a probe at load
+// decides (`Q4Kernels::measure_read`): for one row of Q4_K and Q5_K the RTX 4070 gains nothing
+// from the one launch.
 #pragma once
 
 #include "q4_fused.cuh"

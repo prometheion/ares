@@ -1,7 +1,8 @@
 //! Times the fused read of a stream mixer (`Q4Kernels::read_down`, `Q4Kernels::read_up`)
 //! for the weight types its matrices come in, at a few activation rows: each launch alone,
 //! the pair, and the read in one launch (`Q4Kernels::read`), in microseconds and in GB/s of
-//! the bytes of its matrices.
+//! the bytes of its matrices. Where the read cannot run in one launch on the device, the line
+//! says so; after the rows, what `Q4Kernels::measure_read` (a loader's probe) chooses.
 //!
 //! The mixers of a model are read one after another and never twice in a step, so the
 //! matrices are walked from a pool larger than any L2 cache and every launch reads its
@@ -22,7 +23,8 @@
 use ares_core::GgmlType;
 use ares_core::ggml_type::ALL_TYPES;
 use ares_cuda::{
-    Device, DeviceBuffer, Event, MixerMatrix, Q4Kernels, Result, Stream, Wait, devices,
+    Device, DeviceBuffer, Event, MixerMatrix, MixerReadShape, Q4Kernels, ReadChoice, Result,
+    Stream, Wait, devices,
 };
 
 const BURST: u32 = 16;
@@ -160,6 +162,10 @@ fn bench(
         matrix_bytes as f64 / 1e6
     );
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+    // The "one launch" column takes it wherever it can run; what a loader would choose is
+    // printed after the rows.
+    let shape = MixerReadShape { hc, n, rank, down: ty, inject: Some(inject_ty), up: ty };
+    kernels.keep_read_choice(&shape, ReadChoice::ONE_LAUNCH);
     for &rows in rows {
         let launch = |which: u32, at: usize| -> Result<()> {
             // SAFETY: every buffer is of this device and sized for `max_rows` rows of these
@@ -238,8 +244,9 @@ fn bench(
             }
         }
         let gb = |bytes: u64, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
+        let one = kernels.can_read_in_one_launch(rows, (hc, n, rank), (ty, Some(inject_ty), ty))?;
         println!(
-            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s",
+            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s{}",
             best[0] * 1e3,
             gb(matrix_bytes, best[0]),
             best[1] * 1e3,
@@ -248,7 +255,20 @@ fn bench(
             gb(2 * matrix_bytes, best[2]),
             best[3] * 1e3,
             gb(2 * matrix_bytes, best[3]),
+            if one { "" } else { " (the two launches)" },
         );
+    }
+    let choice = kernels.measure_read(&shape)?;
+    if choice.us.iter().any(|us| us[1] > 0.0) {
+        let each = choice.us.iter().zip(choice.one_launch).zip(ares_cuda::READ_ROWS);
+        let each: Vec<String> = each
+            .filter(|((us, _), _)| us[1] > 0.0)
+            .map(|((us, one), rows)| {
+                let way = if one { "one" } else { "two" };
+                format!("{rows} rows {way} ({:.2} / {:.2} us)", us[0], us[1])
+            })
+            .collect();
+        println!("  measure_read chooses (two / one): {}", each.join(", "));
     }
     Ok(())
 }

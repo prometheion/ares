@@ -16,8 +16,8 @@ use ares_core::GgmlType;
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry,
     CommitSet, Device, DeviceBuffer, IndexerShape, Kernels, KeyFormat, LayerKernels, ListHandOver,
-    MixerMatrix, NgramShape, Plan, Q4Kernels, ReadWrite, RopeParams, Segment, SelectionRule,
-    StepRecord, Stream,
+    MixerMatrix, MixerReadShape, NgramShape, Plan, Q4Kernels, READ_ROWS, ReadChoice, ReadWrite,
+    RopeParams, Segment, SelectionRule, StepRecord, Stream,
 };
 use ares_quant::act;
 use common::blocks::{TYPES, random_blocks};
@@ -632,10 +632,14 @@ const TOKEN_OUT: u32 = 9;
 
 /// The read in one launch (`Q4Kernels::read`) gives the bits of the two launches
 /// (`read_down`, `read_up`) it does the work of, in every weight type, for one row and for
-/// several, with blocks wider than the first launch's sums take (streams of 256 and 512
-/// values) and as wide (2048 and 2560), with a write of this device's and a peer's output in
-/// front and the mixed input sent to the peer; and a pair of types no one reader takes
-/// (`down` Q8_0, `up` Q4_K) takes the two launches.
+/// several, with streams of 2048 and 2560 values, with a write of this device's and a peer's
+/// output in front and the mixed input sent to the peer, and for the pair of float types one
+/// reader takes (`down` F16, `up` BF16). It takes the one launch where it should: for one row
+/// of the 35B's shape in the types with a reader of their own on Ampere and Ada (the first
+/// launch's 80 registers, `kernels/q4_read_one.cuh`), on every device; and the two launches
+/// for blocks narrower than the second half's (streams of 256 and 512 values) and for a pair
+/// of types no one reader takes (`down` Q8_0, `up` Q4_K). Unmeasured, a read takes the two
+/// launches; the test keeps the choice of the one launch wherever it can run.
 #[test]
 fn the_read_in_one_launch_gives_the_bits_of_the_two() {
     let Some(gpus) = gpus() else { return };
@@ -645,13 +649,56 @@ fn the_read_in_one_launch_gives_the_bits_of_the_two() {
         cases.push((ty, ty, (4, 2560, 320)));
         cases.push((ty, ty, (3, 256, 32)));
     }
+    cases.push((GgmlType::F16, GgmlType::BF16, (4, 2048, 256)));
     cases.push((GgmlType::F16, GgmlType::BF16, (4, 512, 64)));
     cases.push((GgmlType::Q8_0, GgmlType::Q4_K, (4, 2048, 256)));
+    // The types whose reads are not the one that decodes by the type at run time.
+    let own_reader = [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::BF16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::IQ4_NL,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+    ];
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x6b1d_93e4_27c0_a58f);
+        let ampere_ada = matches!(device.info().compute_capability, (8, 6) | (8, 9));
         eprintln!("  {}", gpu.name());
+        let mut fused = 0;
         for &(ty, up_ty, (hc, n, rank)) in &cases {
+            let floats = [ty, up_ty].iter().all(|t| own_reader[..3].contains(t));
+            let one_reader = (ty == up_ty || floats) && own_reader.contains(&ty);
+            let shape = (hc as u32, n as u32, rank as u32);
+            let matrices = (ty, Some(ty), up_ty);
+            let mixers = MixerReadShape {
+                hc: shape.0,
+                n: shape.1,
+                rank: shape.2,
+                down: ty,
+                inject: Some(ty),
+                up: up_ty,
+            };
+            // Unmeasured, the two launches; here the one wherever it can run.
+            assert!(!gpu.q4.reads_in_one_launch(1, shape, matrices).unwrap());
+            gpu.q4.keep_read_choice(&mixers, ReadChoice::ONE_LAUNCH);
+            for rows in [1, 3, 8] {
+                let one = gpu.q4.reads_in_one_launch(rows, shape, matrices).unwrap();
+                fused += usize::from(one);
+                let what = format!("{ty}/{up_ty} {hc}x{n} rank {rank}, {rows} rows");
+                if n < 2048 || !(ty == up_ty || floats) {
+                    assert!(!one, "{what}: in one launch");
+                } else if ampere_ada && one_reader && n == 2048 && rows == 1 {
+                    assert!(one, "{what}: in two launches");
+                }
+            }
             let d = hc * n;
             let blocks = |ty: GgmlType, values: usize| values / ty.block_values() as usize;
             let down = gpu.bytes(&random_blocks(&mut rng, ty, blocks(ty, rank * d)));
@@ -750,7 +797,45 @@ fn the_read_in_one_launch_gives_the_bits_of_the_two() {
                 assert!(set.into_iter().all(|f| f == want), "{ty}: the peer's flags");
             }
         }
-        eprintln!("    {} cases the same", cases.len());
+        eprintln!(
+            "    {} cases the same, {fused} of {} reads in one launch",
+            cases.len(),
+            3 * cases.len()
+        );
+    }
+}
+
+/// `Q4Kernels::measure_read` times the two ways of a read of the 35B's mixers (Q8_0) where the
+/// one launch can run, keeps the faster, and the read then takes it; a pair of types no one
+/// reader takes is kept as two launches without a probe.
+#[test]
+fn the_read_takes_the_launches_its_probe_measured_faster() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let q8 = GgmlType::Q8_0;
+        let shape =
+            MixerReadShape { hc: 4, n: 2048, rank: 256, down: q8, inject: Some(q8), up: q8 };
+        let sizes = (shape.hc, shape.n, shape.rank);
+        let choice = gpu.q4.measure_read(&shape).unwrap();
+        assert!(choice.measured);
+        assert_eq!(gpu.q4.read_choice(&shape), choice);
+        for (k, rows) in READ_ROWS.into_iter().enumerate() {
+            let can = gpu.q4.can_read_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
+            let [two, one] = choice.us[k];
+            if can {
+                assert!(two > 0.0 && one > 0.0, "{rows} rows: not timed");
+                assert_eq!(choice.one_launch[k], one < two, "{rows} rows");
+            } else {
+                assert!(!choice.one_launch[k] && one == 0.0, "{rows} rows: timed");
+            }
+            let takes = gpu.q4.reads_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
+            assert_eq!(takes, choice.one_launch[k], "{rows} rows");
+        }
+        eprintln!("  {}: {:?}", gpu.name(), choice);
+        let mixed = MixerReadShape { up: GgmlType::Q4_K, ..shape };
+        let choice = gpu.q4.measure_read(&mixed).unwrap();
+        assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 2]; 4]);
     }
 }
 
