@@ -1513,13 +1513,14 @@ impl Part {
         self.read_scratch(self.f.s.out, rows * self.n as usize)
     }
 
-    /// The partial output the peer sent last (`rows * N` values): after a
-    /// layer and its flush, the peer's share of the layer's mixture of
-    /// experts. Waits for the device.
-    pub fn read_peer_partial(&self, rows: usize) -> Result<Vec<f32>, ModelError> {
+    /// The partial output that arrived last in `region` of the exchange buffer (`rows * N`
+    /// values): after a layer and its flush, on a mixer the share of the layer's mixture of
+    /// experts of its worker `region`. Waits for the device.
+    pub fn read_peer_partial(&self, rows: usize, region: usize) -> Result<Vec<f32>, ModelError> {
         let Some(exchange) = &self.exchange else { return Ok(vec![0.0; rows * self.n as usize]) };
         let mut bytes = vec![0u8; rows * self.n as usize * 4];
-        exchange.read((u64::from(self.f.x_flags) * 4).next_multiple_of(64), &mut bytes)?;
+        let at = region as u64 * self.f.x_region;
+        exchange.read(at + (u64::from(self.f.x_flags) * 4).next_multiple_of(64), &mut bytes)?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
