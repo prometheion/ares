@@ -1503,12 +1503,19 @@ impl<B: MixtureGpu> Part<B> {
     pub fn write_residual(&self, r: &[f32]) -> Result<(), ModelError> {
         let bytes: Vec<u8> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
         let at = if self.flipped { self.f.s.r2 } else { self.f.s.r };
-        // Staged in page-locked memory, which a Vulkan device copies from.
-        let mut host = B::PinnedBuffer::new(&self.device, bytes.len().max(4))?;
-        host[..bytes.len()].copy_from_slice(&bytes);
         // SAFETY: the residual section holds the rows of a step; the copy
-        // reads `host` before the stream is waited for.
-        unsafe { self.side.copy_from_host(self.at(at), host.as_ptr(), bytes.len())? };
+        // reads its source before the stream is waited for.
+        unsafe {
+            if B::PAGEABLE_COPIES {
+                self.side.copy_from_host(self.at(at), bytes.as_ptr(), bytes.len())?;
+            } else {
+                // Staged in page-locked memory (a probe's path: allocated for the copy).
+                let mut host = B::PinnedBuffer::new(&self.device, bytes.len().max(4))?;
+                host[..bytes.len()].copy_from_slice(&bytes);
+                self.side.copy_from_host(self.at(at), host.as_ptr(), bytes.len())?;
+                self.side.synchronize()?;
+            }
+        }
         Ok(self.side.synchronize()?)
     }
 
@@ -1537,13 +1544,22 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     fn read_scratch(&self, offset: u64, n: usize) -> Result<Vec<f32>, ModelError> {
-        // Through page-locked memory, which a Vulkan device copies into.
-        let mut host = B::PinnedBuffer::new(&self.device, (n * 4).max(4))?;
+        let mut bytes = vec![0u8; n * 4];
         // SAFETY: the section at `offset` of the running step's scratch holds
-        // `n` values; the stream is waited for before `host` is read.
-        unsafe { self.side.copy_to_host(host.as_mut_ptr(), self.at(offset), n * 4)? };
-        self.side.synchronize()?;
-        Ok(host[..n * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        // `n` values; the stream is waited for before the copy's target is read.
+        unsafe {
+            if B::PAGEABLE_COPIES {
+                self.side.copy_to_host(bytes.as_mut_ptr(), self.at(offset), bytes.len())?;
+                self.side.synchronize()?;
+            } else {
+                // Through page-locked memory (a probe's path: allocated for the copy).
+                let mut host = B::PinnedBuffer::new(&self.device, (n * 4).max(4))?;
+                self.side.copy_to_host(host.as_mut_ptr(), self.at(offset), n * 4)?;
+                self.side.synchronize()?;
+                bytes.copy_from_slice(&host[..n * 4]);
+            }
+        }
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
     /// What the host reads of the part's routers, shared with whoever feeds

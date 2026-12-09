@@ -34,6 +34,10 @@ pub trait MixtureGpu: SlotMemory {
     /// (`ExpertKernels::experts` with `far`, `price_in_ram`).
     const READS_IN_RAM: bool;
 
+    /// Whether a stream copies from and into ordinary (pageable) host memory; where not, a
+    /// copy goes through page-locked memory (`PinnedBuffer`, a registration).
+    const PAGEABLE_COPIES: bool;
+
     /// The kernels of [`Q4`] on `device`.
     #[doc(hidden)]
     fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
@@ -108,6 +112,7 @@ pub trait MixtureGpu: SlotMemory {
 
 impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
+    const PAGEABLE_COPIES: bool = true;
 
     fn open_cuda(
         model: &Qwen4Exp<Self>,
@@ -194,6 +199,7 @@ impl MixtureGpu for Cuda {
 impl MixtureGpu for Vulkan {
     // Refused by name by `ares_vulkan::ExpertKernels` (#214).
     const READS_IN_RAM: bool = false;
+    const PAGEABLE_COPIES: bool = false;
 
     fn open_cuda(
         _model: &Qwen4Exp<Self>,
