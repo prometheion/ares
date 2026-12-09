@@ -905,19 +905,24 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
     }
-    if let Some(named) = older_by_default(options, &gguf) {
+    // A file with the older block by default is left out like a block that does not pay: the
+    // options of drafting are dropped, not refused.
+    let older = older_by_default(options, &gguf);
+    if let Some(named) = older {
         tracing::warn!("{}", older_said(named, "the model file's MTP block", true, true));
     }
     let (found, others) = wanted(options, &gguf)?;
-    if found.is_empty() {
+    if found.is_empty() && older.is_none() {
         return Ok(None);
     }
-    if mode == Mode::Decide {
+    // Nothing drafts where the older block is left out: what the load is asked is checked by
+    // the load, without the options of drafting.
+    if mode == Mode::Decide && !found.is_empty() {
         check(&gguf, options)?;
     }
     let mut plan =
         Plan { options: options.clone(), settled: others, open: Vec::new(), weigh: None };
-    let mut left_out = false;
+    let mut left_out = older.is_some();
     let mixture = mixture(&gguf);
     for wanted in found {
         // The block of a mixture by default: kept or measured for this setup.

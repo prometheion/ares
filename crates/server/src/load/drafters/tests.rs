@@ -1051,3 +1051,27 @@ fn a_header_alone_that_carries_its_block_is_checked_for_drafting() {
         check(&hollow, &options).unwrap_or_else(|e| panic!("{:?}: {e}", options.drafters));
     }
 }
+
+/// A model by name whose file carries the older block, loaded by default with `--window` or
+/// `--draft-vocab`, is loaded without a drafter and without those options, which the log says:
+/// they are no mistake of the operator's where the default drafter is left out, as where a block
+/// that does not pay is.
+#[test]
+fn options_of_drafting_are_dropped_where_an_older_block_is_left_out_by_default() {
+    let (root, mut options) = by_path_with_a_block("drafters-older-window", true);
+    options.drafters = None;
+    let vocabulary = root.join("vocabulary.txt");
+    fs::write(&vocabulary, "# Ares draft vocabulary\n0\n").unwrap();
+    let gguf = Gguf::open(&options.model).unwrap();
+    for (window, draft_vocabulary) in [(Some(3), None), (None, Some(vocabulary))] {
+        (options.window, options.draft_vocabulary) = (window, draft_vocabulary);
+        // As it was asked, the load would refuse the option.
+        let asked = super::super::outlook::check(&gguf, &options, false);
+        assert!(asked.is_err_and(|e| e.to_string().contains("does nothing")));
+        let plan = plan_of(&options, Mode::Decide);
+        assert!(plan.settled.is_empty() && plan.open.is_empty() && plan.weigh.is_none());
+        assert_eq!((plan.options.window, &plan.options.draft_vocabulary), (None, &None));
+        super::super::outlook::check(&gguf, &with(&plan.options, plan.settled), false)
+            .unwrap_or_else(|e| panic!("{window:?}: {e}"));
+    }
+}

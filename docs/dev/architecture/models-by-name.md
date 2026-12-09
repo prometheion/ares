@@ -171,7 +171,9 @@ download made before is then ready by its marker, or hashed once and marked with
 each older revision). By name, a file with an older block drafts with none by default
 (`older_by_default` in `load/drafters.rs`: the older block was measured slower than none on one 12 GiB
 card), and the plan says so with the remedies: move the file away so that a load by name fetches the
-quant at the table's revision, or name the new block's file with `--drafters FILE`. Asked for
+quant at the table's revision, or name the new block's file with `--drafters FILE`. As where a block by
+default does not pay, `--window` and `--draft-vocab` are then dropped from the load with a warning, not
+refused. Asked for
 (`--drafters mtp`, or a named file with the older block), `older_block` says once in the plan that
 the block which drafts is an older one, and it drafts as it is. A file named always wins.
 
