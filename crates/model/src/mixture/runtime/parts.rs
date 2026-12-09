@@ -492,6 +492,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
+        super::super::feed::check_resident(&store, &devices, c.experts().count)
+            .map_err(ModelError::from)?;
         let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
         if let Some(log) = &self.log {
             for line in &lines {

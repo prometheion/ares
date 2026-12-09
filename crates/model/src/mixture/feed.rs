@@ -35,6 +35,7 @@ use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Moe, MtpWeights, Weights};
 use ares_gpu::Cuda;
+use ares_gpu::ExpertHandoff;
 
 /// Where the experts' tensors are in the file, for a store with `per_layer`
 /// entries for each layer of the model. With `draft`, the experts of the
@@ -897,6 +898,32 @@ impl<B: MixtureGpu> Feed<B> {
 }
 
 /// Builds the store of a placement from the slots of its devices.
+/// Refuses by name a store whose experts do not all have a slot in VRAM on a device that cannot
+/// wait for a missing one inside a step (`ares_gpu::Device::expert_handoff` other than
+/// `Device`: Vulkan's, #214). Such a device hands the misses over by a split of the step at the
+/// layer or a host gate, which the mixture does not do yet.
+pub(super) fn check_resident<B: MixtureGpu>(
+    store: &ExpertStore<Slots<B>>,
+    devices: &[B::Device],
+    n: usize,
+) -> Result<(), Error> {
+    let Some(device) = devices.iter().find(|d| d.expert_handoff() != ExpertHandoff::Device) else {
+        return Ok(());
+    };
+    if let Some(layer) = (0..store.n_layers()).find(|&layer| store.slots(layer).0 < n) {
+        return Err(Error::invalid(format!(
+            "{}{}: the experts of the store's layer {layer} do not all fit in VRAM ({} slots for \
+             {n}); a step on this device hands missing experts over by {:?} (#214), which the \
+             mixture does not do yet: a smaller model, more devices or a CUDA device",
+            B::NAME,
+            device.ordinal(),
+            store.slots(layer).0,
+            device.expert_handoff(),
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn build_store<B: MixtureGpu>(
     plan: StorePlan,
     layout: &Layout,
@@ -1009,7 +1036,8 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                 None => false,
                 Some(Err(e)) => {
                     lines.push(format!(
-                        "experts in RAM on CUDA{}: not measured ({e}): uploaded or computed",
+                        "experts in RAM on {}{}: not measured ({e}): uploaded or computed",
+                        B::NAME,
                         device.ordinal()
                     ));
                     false
@@ -1023,9 +1051,10 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                     let react = (price.served - price.upload).max(0.0);
                     let on = price.in_place <= price.served.min(react + cpu);
                     lines.push(format!(
-                        "experts in RAM on CUDA{}: one read where it lies costs a layer of one \
+                        "experts in RAM on {}{}: one read where it lies costs a layer of one \
                          row {:.0} us, served over the link {:.0} us (its upload {:.0} us), on \
                          the CPU {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
+                        B::NAME,
                         device.ordinal(),
                         price.in_place * 1e6,
                         price.served * 1e6,

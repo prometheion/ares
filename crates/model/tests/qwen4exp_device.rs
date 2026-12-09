@@ -28,9 +28,10 @@ use ares_cuda::{
     PruneWeights, Route,
 };
 use ares_gguf::Gguf;
+use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    InRam, LayerOut, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup, RoleMemory,
-    Rows, Session, SessionOptions, Spread, Wanted,
+    InRam, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup,
+    RoleMemory, Rows, Session, SessionOptions, Spread, Wanted,
 };
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
@@ -147,13 +148,16 @@ fn options(devices: usize, n_layer: usize, kv: CacheFormat) -> SessionOptions {
     SessionOptions { model, ram_tier: Some(64 << 20), ..SessionOptions::default() }
 }
 
-fn session<'g>(
+fn session<'g, D: GpuDevice>(
     gguf: &'g Gguf,
     c: &Config,
     w: &'g Weights<'g>,
-    devices: Vec<Device>,
+    devices: Vec<D>,
     kv: CacheFormat,
-) -> Session<'g> {
+) -> Session<'g, D::Gpu>
+where
+    D::Gpu: MixtureGpu,
+{
     let opts = options(devices.len(), c.n_layer, kv);
     let mut session = Session::open(gguf, c, w, devices, opts).expect("the model opens");
     let n_expert = c.experts().count as u32;
@@ -339,6 +343,23 @@ fn expected(
 #[test]
 fn every_layer_matches_the_reference() {
     let Some(devices) = devices() else { return };
+    let route = Route::between(&devices).unwrap();
+    every_layer_matches(devices, Some(route));
+}
+
+/// [`every_layer_matches_the_reference`] on one Vulkan device (`ARES_TEST_VULKAN`): steps of up
+/// to eight rows through the decode kernels, every expert in a slot.
+#[test]
+fn every_layer_matches_the_reference_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    every_layer_matches(vec![device.clone()], None);
+}
+
+/// [`every_layer_matches_the_reference`] on `devices`, which on CUDA reach each other by `route`.
+fn every_layer_matches<D: GpuDevice + Clone>(devices: Vec<D>, route: Option<Route>)
+where
+    D::Gpu: MixtureGpu,
+{
     let synthetic = model(11);
     let gguf = open("layers", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
@@ -355,7 +376,7 @@ fn every_layer_matches_the_reference() {
         let mut session = session(&gguf, &c, &w, devices.clone(), kv);
         if let Some(tensor) = &session.placement().tensor {
             // Into each other's memory with peer access, through host memory without.
-            assert_eq!(tensor.route, Route::between(&devices).unwrap());
+            assert_eq!(Some(tensor.route), route);
             eprintln!("  both devices on every layer, by the route {:?}", tensor.route);
         }
         let mut state = SequenceState::new(&c);

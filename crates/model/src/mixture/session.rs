@@ -441,6 +441,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .then(|| cpu_pool(model.cpu_workers, 1).map(|pool| (pool, model.serve)))
             .transpose()?;
         let mut store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
+        super::feed::check_resident(&store, &devices, c.experts().count)?;
         let in_ram = decide_in_ram(&mut store, &devices, &layout, model.in_ram, &prices)?;
         for (index, part) in parts.iter_mut().enumerate() {
             let layers = part.layer_range();
