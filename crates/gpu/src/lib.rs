@@ -70,6 +70,9 @@ pub use ares_cuda::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
     SELECT_MAX_PICKS, SelectionRule,
 };
+/// Plain data of a step and its route between devices, which both backends read (the step
+/// record is uploaded as bytes; the route is the rule of `ares_cuda::Route::between`).
+pub use ares_cuda::{MAX_BATCH, Route, Segment, StepRecord, WeightRange};
 
 /// When page-locked host memory may change: never while a device runs a job. The rule is the
 /// process's and holds for both backends (`ares_cuda::gate`, host logic only; Vulkan's
