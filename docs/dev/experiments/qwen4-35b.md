@@ -1179,3 +1179,73 @@ The short answers are as fast with the block as without, within the spread of tw
 file, though, and the UD-Q4_K_XL here (fetched 2026-12-05) carries the old one (1.13 of three above, against
 1.37 to 1.53 for the new file); whether unsloth's quants of 2026-12-07 carry the new one was not checked. Ares's
 table pins the separate file of 2026-12-06 (sha256 397b01d2...).
+
+## Unsloth's new MTP block by default (2026-12-08/09, branch `model/35b-new-mtp-default`, #192)
+
+The owner's decision: the 35B drafts with unsloth's block of 2026-12-07 by default. The table's `mtp` entry
+names `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` at revision 252c8a4e (sha256 09ee7bbe...), `mtp_by_default` is true,
+and a file with the older block says so at load. UD-Q4_K_XL by name, `--context 65536 --parallel 1 --kv q8
+--ram 14G`, a fresh models directory and expert profile for each first load. Scripts and logs:
+`/var/tmp/ares-mtpdefault/` (`load.sh`, `ask.sh`, `ab.sh`, `runs/`).
+
+**Which block a file carries.** Between revisions 85a51187 and 252c8a4e unsloth changed the first part of every
+quant (and the second of BF16): the bytes of `blk.40.*`, the block, with the header the same. The norms of the
+block tell the two apart in every quant and in the separate file alike (`blk.40.nextn.enorm.weight`: older
+20a4b766..., new 77ba33cd...); the revisions between (2026-12-07, 13:35 to 14:07) hold one or the other, no
+third block. Ares's table keeps the quants at 85a51187, so a load by name of a file it fetched drafts with
+the older block and says so. To measure the new block by name here, the first part was copied (a reflink)
+and its block bytes fetched by range from 252c8a4e; the whole file then had 252c8a4e's sha256 (df7f699d...).
+The marker of the models directory was written by hand with the table's sha256, a stand-in for a table that
+names 252c8a4e.
+
+**The older block, by name, as a user of the table gets it** (correctness runs, loads 15 to 42: other agents
+built). The load says the line once, and the first load measures as before:
+- RTX 4070: as it is 1.02 drafts of three, Q2 0.94, Q4 1.12, so Q4 is kept; the weigh's two measurements
+  disagreed (answers +32.1 % and +7.3 %), so the default stood and the block drafts. Ready after 415 s.
+- RTX 3060: as it is 1.02, Q2 0.83, Q4 1.00, so the block as it is is kept; the weigh left it out (answers
+  +10.0 %, then -76.9 %, on a machine at load 15 to 25). Ready after 708 s.
+
+**The new block, the RTX 4070 alone.** First load (load 2.7): as it is 1.44, Q2 1.44, Q4 1.52 drafts of three,
+the block as it is kept (no smaller form surely as good); the weigh: it pays in both (answers +29.0 % and
++22.9 %, prompts -3.5 % and -2.3 %, short answers -0.2 % and -1.9 %, none of the costs sure). Ready after
+291 s; every later load in 22 to 23 s (21.6 to 21.9 s without the block).
+
+A B A B (`quiet.sh exclusive`, loads 1.39 to 1.43 at the starts), A `--drafters none`, B the default; the 1k
+prompt three times and the 32k prompt once per load, 384 tokens greedy:
+
+| | none | default (the new block) |
+| --- | --- | --- |
+| 1k decode, tok/s | 86.6, 86.4, 87.8; 86.2, 86.6, 86.9 | 88.4, 137.0, 161.4; 106.0, 126.9, 152.4 |
+| 32k decode, tok/s | 77.3; 78.3 | 95.9; 104.8 (+23 to +35 %) |
+| 1k prompt (runs 2 and 3), tok/s | 1684 to 1725 | 1590 to 1653 (-3 to -6 %) |
+| 32k prompt, tok/s | 2109; 2100 | 2061; 2047 (-2 to -3 %) |
+| drafts accepted | | 55 to 80 % |
+
+Every reply was another text, within a load too, with drafts and without: greedy decoding parts at near ties
+here. So a 1k run with drafts reads another text than the one beside it, and its decode follows how well the
+block guesses that text (the first run of a load: 88 and 106 tok/s at 55 and 67 % accepted; the third: 152
+and 161 at 80 %). Over the six 1k runs with the block, decode is 88 to 161 tok/s against 86 to 88 without:
+none was slower.
+
+**The new block, both cards** (tensor split with peer access). First load (load 4.7): as it is 1.65, Q2 1.55,
+Q4 1.64, the block as it is kept; the weigh: answers +44.8 % and +45.9 %, but prompts -3.3 % and -1.9 %, both
+surely slower (by 0.9 % at least), so the block was left out (`.pays` says none). Ready after 252 s. So the
+default on two cards is the model without the block, and the A B A B of the default against none compared the
+same model: 1k decode 92.5 to 93.9 and 93.1 to 93.6 tok/s (one run at 60.1 and 82.2 when the machine was busy),
+32k decode 76.8 and 78.8 against 57.7 and 78.0. The 32k decode of one setup thus moves by up to a quarter here
+from load to load.
+
+What the weigh left out, measured the same way with the block named (`--drafters mtp`, the kept file), A B A B
+under `quiet.sh exclusive`, loads 1.39 to 1.49 at the starts:
+
+| | none | the new block, named |
+| --- | --- | --- |
+| 1k decode, tok/s | 93.0, 92.8, 94.1; 92.8, 93.6, 93.1 | 130.7, 141.5, 150.7; 121.6, 158.6, 147.3 (+31 to +70 %) |
+| 32k decode, tok/s | 78.3; 78.2 | 104.8; 101.4 (+30 to +34 %) |
+| 1k prompt (runs 2 and 3), tok/s | 1607 to 1640 | 1574 to 1612 (-1 to -4 %) |
+| 32k prompt, tok/s | 1506; 1511 | 1483; 1493 (-1 to -2 %) |
+| drafts accepted | | 54 to 73 % |
+
+So on two cards the block pays in answers by a third and more, and costs prompts 1 to 4 %; the weigh's rule
+(no cost that is sure, whatever the gain) leaves it out for that. Whether a sure cost of a few per cent in
+prompts may buy a sure gain of a third in answers is the owner's to decide (#192); the rule is unchanged here.
