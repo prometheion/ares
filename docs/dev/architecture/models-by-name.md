@@ -204,8 +204,11 @@ removed by the next one: the temporary file is locked while it is written.
 ```
 
 `<model>` is the fingerprint of the model file (16 digits; how many drafts are right depends on the quant that is
-drafted for), `<source>` the first 12 digits of the table's sha256, or of the fingerprint of the file that was
-written smaller. Each file says in its metadata (`ares.drafter.*`) what it is of and by which encoders
+drafted for), `<source>` the first 12 digits of the table's sha256, of the fingerprint of the file named, or for
+the block in the model file of a digest of the block itself (`Full::digest`: its tensors' names and sizes, the
+small ones whole, samples of the others). The file's fingerprint samples the whole file, and a quant whose block
+alone was replaced (the 35B's of 85a51187 and 252c8a4e: the same size and header) keeps it; so the files, the
+choice and the verdicts of one block are never taken for the other's. Each file says in its metadata (`ares.drafter.*`) what it is of and by which encoders
 (`ENCODER`); one that says something else is made again, and so is a choice of other encoders. A kept file that
 is gone is made again by itself (a download is fetched again): the choice holds, and nothing is measured.
 

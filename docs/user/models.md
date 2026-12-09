@@ -137,7 +137,8 @@ they are; the file of another model never gets it.
 85a51187) as well: it loads by name as it is, with no new download. Such a file carries the older block, which was
 slower than none on one 12 GiB card, so by name it drafts with no block by default, and the load says so once
 (`--drafters mtp` drafts with the older block, and says that too); `--window` and `--draft-vocab` are then left out
-of the load with a warning. To draft with the new block:
+of the load with a warning. What was written and measured of one block is never taken for the other: the files in
+`drafters` are named by the block itself. To draft with the new block:
 - by name (`--model qwen4-35b-a3b`): move the model file away, and the next load by name fetches the quant at
   revision 252c8a4e; or fetch `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` from unsloth at that revision and name it with
   `--drafters FILE`;

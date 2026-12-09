@@ -370,7 +370,13 @@ impl Files {
         let model = fingerprint(gguf);
         let source = match &wanted.origin {
             Origin::Official(single) => single.file.short().to_owned(),
-            Origin::InModel => model[..12].to_owned(),
+            // The block itself: a file whose block was replaced keeps its fingerprint, which
+            // samples the whole file, and what was written and measured of the older block is
+            // not the new one's.
+            Origin::InModel => match Full::mtp(gguf).filter(|_| !gguf.is_hollow()) {
+                Some(block) => block.digest(12),
+                None => model[..12].to_owned(),
+            },
             Origin::File(path) => {
                 let file = Gguf::open(path)
                     .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;

@@ -1075,3 +1075,32 @@ fn options_of_drafting_are_dropped_where_an_older_block_is_left_out_by_default()
             .unwrap_or_else(|e| panic!("{window:?}: {e}"));
     }
 }
+
+/// The MTP block in a model file is named by its own bytes (`Full::digest`), not by the file's
+/// fingerprint, which samples the whole file: a file whose block was replaced (unsloth's quants
+/// of Qwen4 35B-A3B before and after 2026-12-07, the same size and header) neither takes the
+/// files written of the other block nor its choice or verdicts. A file that differs outside the
+/// block names the same block.
+#[test]
+fn the_block_of_a_model_file_is_named_by_its_own_bytes() {
+    let (root, options) = by_path_with_a_block("drafters-block-bytes", false);
+    let gguf = Gguf::open(&options.model).unwrap();
+    let dir = Dir::new(&root);
+    let in_model = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
+    let bytes = fs::read(&options.model).unwrap();
+    let changed = |name: &str, tensor: &str| {
+        let info = gguf.tensors().iter().find(|t| t.name == tensor).unwrap();
+        let mut bytes = bytes.clone();
+        bytes[info.offset as usize] ^= 1;
+        let path = root.join(name);
+        fs::write(&path, bytes).unwrap();
+        let file = Gguf::open(&path).unwrap();
+        Files::of(&dir, &file, &in_model, &options).unwrap().about.source
+    };
+    let of_block =
+        |name: &str| name.ends_with("nextn.enorm.weight") || name.contains("pre_fc_norm");
+    let norm = gguf.tensors().iter().find(|t| of_block(&t.name)).unwrap();
+    let source = Files::of(&dir, &gguf, &in_model, &options).unwrap().about.source;
+    assert_ne!(changed("block-changed.gguf", &norm.name), source);
+    assert_eq!(changed("trunk-changed.gguf", "token_embd.weight"), source);
+}
