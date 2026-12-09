@@ -6,7 +6,9 @@
 //! is measured, capped or not, and the faster path runs; there is no option for
 //! another (issue #54).
 
-use ares_cuda::{ExpertChoice, ExpertShape, PrefillChoice, PrefillPath};
+use ares_cuda::{
+    ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
+};
 use ares_gpu::{LayoutSummary, PrefillFamily, PrefillKernels};
 
 use super::join;
@@ -187,6 +189,34 @@ pub(crate) fn experts_line(choices: &[(ExpertShape, ExpertChoice)]) -> Option<St
     })
 }
 
+/// The log's line of the stream mixers' fused reads of one device, without its number: per
+/// shape whose read can run in one launch, the step sizes that take it and the probe's times
+/// (microseconds a read, two launches / one, at 1, 2, 4 and 8 rows); `None` when no shape can.
+pub(crate) fn mixer_reads_line(choices: &[(MixerReadShape, ReadChoice)]) -> Option<String> {
+    let probed: Vec<String> = choices
+        .iter()
+        .filter(|(_, c)| c.us.iter().any(|us| us[1] > 0.0))
+        .map(|(shape, c)| {
+            let inject = shape.inject.map_or(String::new(), |ty| format!(" / {}", ty.name()));
+            let name = format!("{}{inject} / {}", shape.down.name(), shape.up.name());
+            let times = join(
+                c.us.iter()
+                    .zip(READ_ROWS)
+                    .filter(|(us, _)| us[1] > 0.0)
+                    .map(|([a, b], rows)| format!("{rows}: {a:.1} / {b:.1}")),
+                ", ",
+            );
+            format!("{name}: one launch at rows {} ({times})", rows_taking(c.one_launch))
+        })
+        .collect();
+    (!probed.is_empty()).then(|| {
+        format!(
+            "stream mixers' fused reads measured (us a read, two launches / one): {}",
+            probed.join("; ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ares_core::GgmlType;
@@ -290,6 +320,38 @@ mod tests {
             products_line(true, false, Some(int8_only), &[], &[]),
             "the tile kernels in shared memory sum f16 products in f32"
         );
+    }
+
+    #[test]
+    fn the_mixer_reads_line_names_the_rows_that_take_one_launch() {
+        let q8 = GgmlType::Q8_0;
+        let shape =
+            MixerReadShape { hc: 4, n: 2048, rank: 256, down: q8, inject: Some(q8), up: q8 };
+        let measured = ReadChoice {
+            one_launch: [true, true, true, false],
+            measured: true,
+            us: [[20.2, 19.0], [27.6, 26.1], [34.8, 32.5], [0.0, 0.0]],
+        };
+        let k5 = GgmlType::Q5_K;
+        let slower = ReadChoice {
+            one_launch: [false; 4],
+            measured: true,
+            us: [[19.1, 20.3], [0.0; 2], [0.0; 2], [0.0; 2]],
+        };
+        let head = MixerReadShape { inject: None, ..shape };
+        let line = mixer_reads_line(&[
+            (shape, measured),
+            (MixerReadShape { down: k5, inject: Some(k5), up: k5, ..shape }, slower),
+            (head, ReadChoice { measured: true, ..ReadChoice::DEFAULT }),
+        ])
+        .unwrap();
+        assert_eq!(
+            line,
+            "stream mixers' fused reads measured (us a read, two launches / one): q8_0 / q8_0 / \
+             q8_0: one launch at rows 1, 2, 4 (1: 20.2 / 19.0, 2: 27.6 / 26.1, 4: 34.8 / 32.5); \
+             q5_K / q5_K / q5_K: one launch at rows none (1: 19.1 / 20.3)"
+        );
+        assert_eq!(mixer_reads_line(&[(head, ReadChoice::DEFAULT)]), None);
     }
 
     #[test]

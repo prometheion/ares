@@ -538,7 +538,18 @@ product with them decodes each weight as ggml does and sums in f32
   driver's occupancy), and each copies as many of its rows at once as its share of the shared
   memory holds. A read of the 35B's shape (four streams of 2048, rank 256, Q8_0) takes about
   19 us on the RTX 4070 and 31 on the RTX 3060 instead of some 46 and 80
-  (`examples/mixer_read_bench.rs`; `dev/experiments/qwen4-35b.md`, "The stream mixers"). The
+  (`examples/mixer_read_bench.rs`; `dev/experiments/qwen4-35b.md`, "The stream mixers"). Where
+  one reader takes all three matrices (`up` of the type of `down`, as the 35B's UD-Q4_K_XL
+  has them), the one launch keeps as many blocks of the first on a multiprocessor as the first
+  launch does (its registers; on Blackwell it does not, `Q4Kernels::reads_in_one_launch`)
+  and the device holds every block of the second launch at once, the two can be one launch;
+  they are where a probe at load found that faster for the mixers' types and the step's rows
+  (`Q4Kernels::measure_read`, logged; on the RTX 4070 one row of Q4_K and Q5_K is a tie)
+  (`Q4Kernels::read`, `kernels/q4_read_one.cuh`): the second launch's blocks follow the
+  first's in one grid, start the copies of their rows of `up` as soon as the device
+  starts them, and wait for a count the first's blocks raise in the stream's counters
+  (`Stream::counters`), so the second launch's fixed cost and the gap between the two go;
+  its bits are those of the two launches. The
   sums run in an order that does not depend on the type and with the multiplies they fuse
   named (`fmaf`), so a matrix gives the bits of its decoded copy in F32 (the inlined
   decoders round `d * q + m` twice, as ggml does on the CPU) and a row read alone the bits it

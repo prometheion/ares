@@ -2264,6 +2264,35 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
             )
         }?)
     }
+
+    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    }
+
+    fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {
+        ares_cuda::Q4Kernels::read_choices(self)
+    }
+
+    unsafe fn read(
+        &self,
+        stream: &Stream,
+        src_dst: (DevicePtr, DevicePtr),
+        write: Option<crate::ReadWrite>,
+        norm: (DevicePtr, DevicePtr, crate::MixerMatrix, Option<crate::MixerMatrix>),
+        partials: DevicePtr,
+        up: (crate::MixerMatrix, DevicePtr, Option<DevicePtr>),
+        peers: Option<crate::Departures>,
+        rows: u32,
+        shape: (u32, u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::read(
+                self, stream, src_dst, write, norm, partials, up, peers, rows, shape, eps,
+            )
+        }?)
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

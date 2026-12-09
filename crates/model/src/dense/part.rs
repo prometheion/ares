@@ -923,6 +923,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         &self.w.layouts
     }
 
+    /// Whether the fused reads of the stream mixers take one launch or two on this device, per
+    /// shape, as measured when the part was built (empty for one stream).
+    pub fn mixer_read_choices(&self) -> Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)> {
+        use ares_gpu::MixerKernels as _;
+        self.streams.as_ref().map_or_else(Vec::new, |s| s.kernels.read_choices())
+    }
+
     /// Bytes of recurrent state per sequence on this device.
     pub fn state_bytes_per_slot(&self) -> u64 {
         self.state.slot_bytes()
@@ -1904,5 +1911,26 @@ fn streams_of<B: Gpu>(
     // A device without the fused read for these mixers reads through the chain of separate
     // kernels (`part/streams.rs`).
     let fused = kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
+    if fused {
+        // Whether each shape's fused read is faster in one launch or in two, on this device; a
+        // probe that fails leaves the shape on the two launches.
+        let mut shapes: Vec<ares_gpu::MixerReadShape> = Vec::new();
+        for m in streams.blocks.iter().flatten().chain(&streams.head) {
+            let shape = ares_gpu::MixerReadShape {
+                hc: mixer.hc,
+                n: mixer.n,
+                rank: mixer.rank,
+                down: m.down.ty,
+                inject: m.inject.map(|i| i.ty),
+                up: m.up.ty,
+            };
+            if !shapes.contains(&shape) {
+                shapes.push(shape);
+            }
+        }
+        for shape in &shapes {
+            let _ = kernels.measure_read(shape);
+        }
+    }
     Ok(Some(streams::Streams::new(mixer, kernels, fused)))
 }

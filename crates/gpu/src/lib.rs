@@ -56,7 +56,9 @@ pub use ares_cuda::{
     PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
     StepDims, WeightLayout, Wire,
 };
-pub use ares_cuda::{Arrival, Arrivals, Departure, Departures, MixerMatrix, ReadWrite};
+pub use ares_cuda::{
+    Arrival, Arrivals, Departure, Departures, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite,
+};
 pub use ares_cuda::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     Ring, Selector,
