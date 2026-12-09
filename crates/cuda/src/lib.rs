@@ -81,6 +81,7 @@ pub use layers::{
 };
 pub use layers::{
     DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,
+    chunks_by_default,
 };
 pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
 pub use memory::{DeviceBuffer, DevicePtr, HostRegistration, PinnedBuffer};

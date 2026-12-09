@@ -429,6 +429,9 @@ struct DeltaKernels {
     /// Blocks of each stripe width one multiprocessor holds at once.
     chunk_resident: [u32; 3],
     multiprocessors: u32,
+    /// Whether [`LayerKernels::delta_window`] takes chunks on this device's class
+    /// ([`chunks_by_default`]).
+    chunks_by_default: bool,
 }
 
 /// Rows of the matrix a block of the delta-rule kernels takes, and its threads (two lanes a
@@ -498,6 +501,22 @@ pub fn chunk_stripe(n_v_heads: u32, multiprocessors: u32, resident: [u32; 3]) ->
 /// (`layers_bench`, 2026-12-09); with 32 it took stripes of 64, 5 to 13 % slower on the RTX 4070.
 const DELTA_CHUNK_BLOCK_COLUMNS: u32 = 8;
 
+/// The GPU classes (compute capabilities) on which the chunked delta rule was held to the row
+/// walk (`ares-cuda --test layers`) and timed against it (`layers_bench`, the stripe widths
+/// [`chunk_stripe`] picks among): Ampere's GeForce cards (8.6, the RTX 3060) and Ada's (8.9,
+/// the RTX 4070), 2026-12-09. On any other class [`LayerKernels::delta_window`] keeps the row
+/// walk until both have run there: a class joins this list with its measurement
+/// (`docs/dev/architecture/kernels.md`). Blackwell (12.0) is owed; ptxas spills 16 bytes in
+/// the stripes of 32 and 64 there and on 10.0.
+const DELTA_CHUNK_CLASSES: [(u32, u32); 2] = [(8, 6), (8, 9)];
+
+/// Whether prompts take the chunked delta rule by default on a device of compute capability
+/// `class`: the classes it was held to the row walk and timed against it on (Ampere's and Ada's
+/// GeForce cards, 8.6 and 8.9; `DELTA_CHUNK_CLASSES`).
+pub fn chunks_by_default(class: (u32, u32)) -> bool {
+    DELTA_CHUNK_CLASSES.contains(&class)
+}
+
 /// How [`LayerKernels::delta_window_on`] runs the delta rule over the rows of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeltaPath {
@@ -553,6 +572,7 @@ impl LayerKernels {
             ],
             chunk_resident: [0; 3],
             multiprocessors: device.info().multiprocessors,
+            chunks_by_default: chunks_by_default(device.info().compute_capability),
         };
         let mut delta = delta;
         for (i, stripe) in DELTA_CHUNK_STRIPES.into_iter().enumerate() {
@@ -978,13 +998,15 @@ impl LayerKernels {
     }
 
     /// How [`LayerKernels::delta_window`] runs the rows of a step of `dims` with the heads of
-    /// `shape` on this device: in chunks when a segment may have [`DELTA_CHUNK_MIN_ROWS`] rows
+    /// `shape` on this device: in chunks when the device's class is one the chunks were
+    /// measured on ([`chunks_by_default`]), a segment may have [`DELTA_CHUNK_MIN_ROWS`] rows
     /// and the chunked kernels take the shape (heads of 128, at most three value heads per key
     /// head), row by row otherwise. The stripe width is the one whose blocks the device's
     /// multiprocessors finish first by [`chunk_stripe`]; row by row if it holds no block of
     /// any.
     pub fn delta_path(&self, shape: RecurrentShape, dims: StepDims) -> DeltaPath {
-        let takes = shape.head_dim == DELTA_CHUNK_WIDTH
+        let takes = self.delta.chunks_by_default
+            && shape.head_dim == DELTA_CHUNK_WIDTH
             && shape.n_k_heads > 0
             && shape.n_v_heads.is_multiple_of(shape.n_k_heads)
             && shape.n_v_heads / shape.n_k_heads <= DELTA_CHUNK_GROUP;
@@ -1793,6 +1815,17 @@ mod tests {
         assert_eq!(chunk_stripe(48, 46, [5, 4, 0]), Some(32));
         assert_eq!(chunk_stripe(48, 46, [0; 3]), None);
         assert_eq!(chunk_stripe(48, 0, resident), None);
+    }
+
+    /// Prompts take chunks by default only on the classes they were measured on; every other
+    /// class keeps the row walk.
+    #[test]
+    fn the_chunked_delta_rule_is_on_by_default_only_where_it_was_measured() {
+        assert!(chunks_by_default((8, 6)));
+        assert!(chunks_by_default((8, 9)));
+        for class in [(8, 0), (8, 7), (9, 0), (10, 0), (12, 0), (12, 1)] {
+            assert!(!chunks_by_default(class), "{class:?}");
+        }
     }
 
     /// The tokens of a step lie where the record's header says, whatever the segments in

@@ -1071,6 +1071,11 @@ row walk takes the rows past the last whole chunk from the state the chunks left
 stripe widths of 16, 32 and 64 columns, `delta_path` takes the one whose blocks the
 device's multiprocessors finish first, from their number and how many blocks of each width
 one holds (`chunk_stripe`). Decode rows, windows of drafts and commits keep the walk.
+The chunks are on by default only on the GPU classes they were held to the walk and timed
+on, Ampere's and Ada's GeForce cards (compute capabilities 8.6 and 8.9,
+`DELTA_CHUNK_CLASSES`); every other class keeps the walk until `ares-cuda`'s `layers` test
+and `layers_bench` have run there and the class joins the list. Blackwell (12.0) is owed;
+ptxas spills 16 bytes in the stripes of 32 and 64 there and on 10.0.
 A step of 512 rows takes the delta rule 102 us instead of 301 with the 27B's heads and 66
 instead of 226 with the 35B-A3B's on the RTX 4070 (230 and 189 instead of 661 and 433 on the RTX
 3060); prompts of the 27B read 1.8 to 2.6 % faster (the A B A B and the times by kind in

@@ -23,7 +23,7 @@ use ares_core::GgmlType;
 use ares_cuda::{
     AttentionShape, DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device, DeviceBuffer,
     DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape,
-    RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream,
+    RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream, chunks_by_default,
 };
 use ares_quant::act;
 use common::{Rng, gpus, rel_max};
@@ -1037,10 +1037,15 @@ fn the_delta_rule_takes_chunks_only_for_shapes_and_steps_they_hold() {
             head_dim,
             conv_kernel: 4,
         };
-        // A prompt step of the 35B-A3B's heads and of the 27B's: chunks.
+        // A prompt step of the 35B-A3B's heads and of the 27B's: chunks on the classes they
+        // were measured on, rows elsewhere.
         for n_v_heads in [32, 48] {
             let path = gpu.layers.delta_path(shape(16, n_v_heads, 128), dims(512));
-            assert!(matches!(path, DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, .. }));
+            if chunks_by_default(device.info().compute_capability) {
+                assert!(matches!(path, DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, .. }));
+            } else {
+                assert_eq!(path, DeltaPath::Rows);
+            }
         }
         // Decode and windows of drafts, four value heads a key head, other head widths: rows.
         assert_eq!(gpu.layers.delta_path(shape(16, 48, 128), dims(16)), DeltaPath::Rows);
