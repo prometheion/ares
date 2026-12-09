@@ -893,8 +893,9 @@ cards. The stripes of 32 are taken (`chunk_stripe`).
 
 *The steps by kind* (`--breakdown`, the branch's first build with stripes of 64, one run each,
 loads 1.3 to 1.5): the 35B-A3B on the RTX 4070, recurrent phase 9.66 to 5.46 ms a step (the step
-378.3 to 369.6); the 27B on two cards, layer kernels 23.1 to 15.2 ms (RTX 4070) and 38.6 to 27.8
-(RTX 3060), the step 397 to 389 ms.
+378.3 to 369.6); on two cards, where the RTX 4070 holds every recurrent head, 9.65 to 5.44 (the
+step 312.0 to 306.4); the 27B on two cards, layer kernels 23.1 to 15.2 ms (RTX 4070) and 38.6 to
+27.8 (RTX 3060), the step 397 to 389 ms.
 
 *Prompts, main against the branch* (A B A B, the branch's first build with stripes of 64,
 exclusive, start loads 1.28 to 1.49, tokens a second of the second pass; the 35B-A3B as above,
@@ -905,7 +906,7 @@ RTX 4070, on two as above):
 |---|---|---|---|
 | 35B-A3B, one, 8 192 | 1 256, 1 313 | 1 294, 1 338 | +2.4 % |
 | 35B-A3B, one, 32 768 | 879, 912 | 935, 869 | +0.7 % (pairs +6.4, -4.7) |
-| 35B-A3B, two, 8 192 | 1 653, 1 635 | 1 522, 1 656 | -3.3 % (pairs -7.9, +1.3) |
+| 35B-A3B, two, 8 192 | 1 653, 1 635, 1 652, 1 652 | 1 522, 1 656, 1 671, 1 674 | -1.1 % (pairs -7.9, +1.3, +1.1, +1.3) |
 | 35B-A3B, two, 32 768 | 1 373, 1 381 | 1 391, 1 389 | +1.0 % |
 | 27B, one, 8 192 | 1 144, 1 145 | 1 167, 1 169 | +2.1 % |
 | 27B, one, 32 768 | 999, 998 | 1 017, 1 016 | +1.8 % |
