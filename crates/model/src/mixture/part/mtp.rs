@@ -172,6 +172,7 @@ impl<B: MixtureGpu> Part<B> {
         });
         part.prune = Some(PartPrune::drafter(device, ledger, c.experts().count)?);
         part.set_inbox_ring(device, INBOX_RING)?;
+        part.measure_mixers();
         part.measure_experts(&[w.layer.moe()]);
         Ok(part)
     }

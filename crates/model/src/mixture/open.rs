@@ -245,6 +245,9 @@ pub struct PartReport {
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
     pub experts: Vec<(ares_gpu::ExpertShape, ares_gpu::ExpertChoice)>,
+    /// Whether the fused reads of the part's stream mixers take one launch or two, per shape,
+    /// measured on the device.
+    pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
     /// What the device's ledger holds when the part is open, by name: what the
     /// plan's estimate is checked against.
     pub ledger: Vec<(String, u64)>,
@@ -278,6 +281,7 @@ impl PartReport {
             full_rate: part.tensor_cores_full_rate(),
             paths: part.prefill_paths(),
             experts: part.expert_choices(),
+            mixer_reads: part.mixer_read_choices(),
             ledger: ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
         }
     }
