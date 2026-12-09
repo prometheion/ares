@@ -295,6 +295,22 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn has_matvec_two(&self) -> bool {
+        true
+    }
+
+    unsafe fn matvec_two(
+        &self,
+        stream: &Stream,
+        two: &crate::MatvecTwo,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::matvec_two(self, stream, two, q, n_in, n_batch) }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_cuda::Kernels::tensor_cores_full_rate(self)
     }
@@ -2261,6 +2277,35 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         Ok(unsafe {
             ares_cuda::Q4Kernels::read_up(
                 self, stream, xn, partials, up, act, inj, peers, rows, hc, n, rank,
+            )
+        }?)
+    }
+
+    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    }
+
+    fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {
+        ares_cuda::Q4Kernels::read_choices(self)
+    }
+
+    unsafe fn read(
+        &self,
+        stream: &Stream,
+        src_dst: (DevicePtr, DevicePtr),
+        write: Option<crate::ReadWrite>,
+        norm: (DevicePtr, DevicePtr, crate::MixerMatrix, Option<crate::MixerMatrix>),
+        partials: DevicePtr,
+        up: (crate::MixerMatrix, DevicePtr, Option<DevicePtr>),
+        peers: Option<crate::Departures>,
+        rows: u32,
+        shape: (u32, u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::read(
+                self, stream, src_dst, write, norm, partials, up, peers, rows, shape, eps,
             )
         }?)
     }

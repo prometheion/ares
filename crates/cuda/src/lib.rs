@@ -73,11 +73,16 @@ pub use experts::{
 pub use graph::{Graph, GraphExec};
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, Kernels, LayoutKernel, LayoutRows, LayoutTable,
-    MAX_BATCH, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout, WeightRange,
+    MAX_BATCH, MatvecPart, MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape,
+    WeightLayout, WeightRange,
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, OutputGate,
     RecurrentShape, RopeParams, Segment, StateFormat, StepDims, StepRecord,
+};
+pub use layers::{
+    DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,
+    chunks_by_default,
 };
 pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
 pub use memory::{DeviceBuffer, DevicePtr, HostRegistration, PinnedBuffer};
@@ -86,8 +91,9 @@ pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, nvml_available};
 pub use q4::{
     Arrival, Arrivals, Departure, Departures, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM,
-    INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, NgramShape,
-    Q4Kernels, ReadWrite, SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
+    INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, MixerReadShape,
+    NgramShape, Q4Kernels, READ_PROBE_ROUNDS, READ_ROWS, ReadChoice, ReadWrite, SELECT_MAX_BLOCKS,
+    SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
 pub use sampler::{

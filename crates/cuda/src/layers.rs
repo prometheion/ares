@@ -32,6 +32,8 @@
 //! rms_norm, prepare activations, products: qkv, z, beta_in, alpha     (existing kernels)
 //! conv_window      qkv -> q, kv        reads the windows, never writes them
 //! delta_window     q, kv, alpha, beta_in -> o     writes the matrices of direct segments only
+//!                  (a prompt's long direct segments in chunks on the tensor cores, which
+//!                  leave their products in place of q and the keys of kv)
 //! conv_commit(Direct)                 direct segments: windows advance now, while qkv is there
 //! gated_norm_quant o, z -> activations for ssm_out                    (then the product, residual)
 //! ... end of the step, after verification wrote `accepted` into the record:
@@ -43,6 +45,9 @@
 //! row), `kv` (`key_dim + value_dim`), `alpha` and `beta_in` (`n_v_heads` each): 18 528
 //! values per row for the 27B. Direct segments need none of it after their own launches, so
 //! a step without drafts can reuse one set of buffers for all blocks.
+//!
+//! The delta rule of prompts in chunks ([`LayerKernels::delta_path`], [`DeltaPath`]):
+//! `kernels/layer_delta_chunk.cuh`, ported from Basalt (`docs/dev/architecture/kernels.md`).
 //!
 //! All launches are `unsafe`: the device trusts the addresses it is given.
 
@@ -409,19 +414,119 @@ pub struct AttentionShape {
 
 /// The delta-rule kernels (`ARES_DELTA_KERNELS(d128, ...)` in `kernels/layers.cu`): two lanes
 /// per row of the matrix and 64 rows per block, the grid `head_dim / DELTA_ROWS_PER_BLOCK`
-/// blocks per head.
+/// blocks per head; and the chunked kernels of prompts (`ARES_DELTA_CHUNK_KERNELS`,
+/// `kernels/layer_delta_chunk.cuh`) with what the device holds of each stripe width.
 #[derive(Clone, Debug)]
 struct DeltaKernels {
     window_f32: Function,
     window_f16: Function,
     commit_f32: Function,
     commit_f16: Function,
+    prepare: Function,
+    /// By stripe width ([`DELTA_CHUNK_STRIPES`]).
+    chunk_f32: [Function; 3],
+    chunk_f16: [Function; 3],
+    /// Blocks of each stripe width one multiprocessor holds at once.
+    chunk_resident: [u32; 3],
+    multiprocessors: u32,
+    /// Whether [`LayerKernels::delta_window`] takes chunks on this device's class
+    /// ([`chunks_by_default`]).
+    chunks_by_default: bool,
 }
 
 /// Rows of the matrix a block of the delta-rule kernels takes, and its threads (two lanes a
 /// row).
 const DELTA_ROWS_PER_BLOCK: u32 = 64;
 const DELTA_THREADS: u32 = 2 * DELTA_ROWS_PER_BLOCK;
+
+/// Rows of a chunk of the chunked delta rule (`ARES_DELTA_CHUNK_ROWS`).
+pub const DELTA_CHUNK_ROWS: u32 = 16;
+/// The head width the chunked delta rule takes (`ARES_DELTA_CHUNK_WIDTH`).
+const DELTA_CHUNK_WIDTH: u32 = 128;
+/// The most value heads per key head the chunked delta rule takes (`ARES_DELTA_CHUNK_GROUP`):
+/// their controls lie in place of the keys.
+const DELTA_CHUNK_GROUP: u32 = 3;
+/// The stripe widths (value columns a block) the chunked kernels are built for.
+pub const DELTA_CHUNK_STRIPES: [u32; 3] = [16, 32, 64];
+/// Threads of the chunked delta rule's preparation (`ARES_DELTA_CHUNK_PREPARE_THREADS`).
+const DELTA_CHUNK_PREPARE_THREADS: u32 = 128;
+/// The fewest rows of a direct segment the chunked delta rule takes by default.
+pub const DELTA_CHUNK_MIN_ROWS: u32 = 64;
+
+/// Dynamic shared memory of a chunked delta-rule block: the ring of `ARES_DELTA_CHUNK_STAGES`
+/// (2) packets of q and k (8192 bytes each) and two barriers a stage.
+const fn delta_chunk_ring_bytes(_stripe: u32) -> u32 {
+    2 * 8192 + 2 * 2 * 8
+}
+
+/// Threads of a chunked delta-rule block of stripe width `stripe`: a warp per 8 value columns
+/// and the producer.
+const fn delta_chunk_threads(stripe: u32) -> u32 {
+    (stripe / 8 + 1) * 32
+}
+
+/// The stripe width of the chunked delta rule for `n_v_heads` value heads on a device of
+/// `multiprocessors` that holds `resident[i]` blocks of the width `DELTA_CHUNK_STRIPES[i]` at
+/// once; `None` if it holds none of any width.
+///
+/// Each block walks all chunks of its segment on the tensor cores of its multiprocessor, so
+/// the time of the launch is that of the busiest multiprocessor: the blocks it holds at once
+/// share it, and the blocks that find no place run the segment again after them. The cost of
+/// a width is the blocks the busiest multiprocessor runs, in its full rounds and in the last,
+/// times a block's work: its columns and a fixed part for the chunk's q, k and control, which
+/// every block loads (`DELTA_CHUNK_BLOCK_COLUMNS`, 8 columns' worth). The cheapest width wins,
+/// the wider at a tie.
+pub fn chunk_stripe(n_v_heads: u32, multiprocessors: u32, resident: [u32; 3]) -> Option<u32> {
+    let mut best: Option<(u64, u32)> = None;
+    for (i, stripe) in DELTA_CHUNK_STRIPES.into_iter().enumerate() {
+        if resident[i] == 0 || multiprocessors == 0 {
+            continue;
+        }
+        let blocks = u64::from(n_v_heads) * u64::from(DELTA_CHUNK_WIDTH / stripe);
+        let sms = u64::from(multiprocessors);
+        let capacity = sms * u64::from(resident[i]);
+        let busiest =
+            blocks / capacity * u64::from(resident[i]) + (blocks % capacity).div_ceil(sms);
+        let cost = busiest * u64::from(stripe + DELTA_CHUNK_BLOCK_COLUMNS);
+        if best.is_none_or(|(lowest, _)| cost <= lowest) {
+            best = Some((cost, stripe));
+        }
+    }
+    best.map(|(_, stripe)| stripe)
+}
+
+/// The fixed work of a block of the chunked delta rule in value columns' worth (see
+/// [`chunk_stripe`]). With 8 the rule picks, for a step of 512 rows, the fastest width or one
+/// within 1.3 % of it for the 27B's and the 35B-A3B's heads on the RTX 4070 and the RTX 3060
+/// (`layers_bench`, 2026-12-09); with 32 it took stripes of 64, 5 to 13 % slower on the RTX 4070.
+const DELTA_CHUNK_BLOCK_COLUMNS: u32 = 8;
+
+/// The GPU classes (compute capabilities) on which the chunked delta rule was held to the row
+/// walk (`ares-cuda --test layers`) and timed against it (`layers_bench`, the stripe widths
+/// [`chunk_stripe`] picks among): Ampere's GeForce cards (8.6, the RTX 3060) and Ada's (8.9,
+/// the RTX 4070), 2026-12-09. On any other class [`LayerKernels::delta_window`] keeps the row
+/// walk until both have run there: a class joins this list with its measurement
+/// (`docs/dev/architecture/kernels.md`). Blackwell (12.0) is owed; ptxas spills 16 bytes in
+/// the stripes of 32 and 64 there and on 10.0.
+const DELTA_CHUNK_CLASSES: [(u32, u32); 2] = [(8, 6), (8, 9)];
+
+/// Whether prompts take the chunked delta rule by default on a device of compute capability
+/// `class`: the classes it was held to the row walk and timed against it on (Ampere's and Ada's
+/// GeForce cards, 8.6 and 8.9; `DELTA_CHUNK_CLASSES`).
+pub fn chunks_by_default(class: (u32, u32)) -> bool {
+    DELTA_CHUNK_CLASSES.contains(&class)
+}
+
+/// How [`LayerKernels::delta_window_on`] runs the delta rule over the rows of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaPath {
+    /// Row by row, every segment (`layer_delta.cuh`).
+    Rows,
+    /// The direct segments of at least `min_rows` rows in chunks of [`DELTA_CHUNK_ROWS`] on the
+    /// tensor cores, blocks of `stripe` value columns (one of [`DELTA_CHUNK_STRIPES`]); their
+    /// last rows past a whole chunk and every other segment row by row.
+    Chunks { min_rows: u32, stripe: u32 },
+}
 
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
@@ -454,7 +559,31 @@ impl LayerKernels {
             window_f16: module.function("ares_delta_window_f16_d128")?,
             commit_f32: module.function("ares_delta_commit_f32_d128")?,
             commit_f16: module.function("ares_delta_commit_f16_d128")?,
+            prepare: module.function("ares_delta_chunk_prepare_d128")?,
+            chunk_f32: [
+                module.function("ares_delta_chunk_f32_d128_v16")?,
+                module.function("ares_delta_chunk_f32_d128_v32")?,
+                module.function("ares_delta_chunk_f32_d128_v64")?,
+            ],
+            chunk_f16: [
+                module.function("ares_delta_chunk_f16_d128_v16")?,
+                module.function("ares_delta_chunk_f16_d128_v32")?,
+                module.function("ares_delta_chunk_f16_d128_v64")?,
+            ],
+            chunk_resident: [0; 3],
+            multiprocessors: device.info().multiprocessors,
+            chunks_by_default: chunks_by_default(device.info().compute_capability),
         };
+        let mut delta = delta;
+        for (i, stripe) in DELTA_CHUNK_STRIPES.into_iter().enumerate() {
+            let (threads, ring) = (delta_chunk_threads(stripe), delta_chunk_ring_bytes(stripe));
+            let mut resident = u32::MAX;
+            for function in [&delta.chunk_f32[i], &delta.chunk_f16[i]] {
+                function.allow_dynamic_shared(ring)?;
+                resident = resident.min(function.blocks_per_multiprocessor(threads, ring)?);
+            }
+            delta.chunk_resident[i] = resident;
+        }
         Ok(Self {
             device: device.clone(),
             embed_gather: module.function("ares_embed_gather")?,
@@ -817,6 +946,12 @@ impl LayerKernels {
     /// `ssm_a` (`[n_v_heads]`). The decay `exp(softplus(alpha + dt_bias) * a)`
     /// and `sigmoid(beta_in)` are computed inside.
     ///
+    /// The direct segments of a prompt run in chunks of [`DELTA_CHUNK_ROWS`] rows where
+    /// [`LayerKernels::delta_path`] says so: their whole chunks' rows of `q` and the keys of
+    /// `kv` hold the chunks' prepared products afterwards, not what the convolution wrote.
+    /// Nothing reads those after the window: a commit replays only segments that were not
+    /// direct.
+    ///
     /// # Safety
     ///
     /// All buffers on the stream's device and big enough; `state` addresses
@@ -824,6 +959,77 @@ impl LayerKernels {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn delta_window(
         &self,
+        stream: &Stream,
+        step: DevicePtr,
+        dims: StepDims,
+        shape: RecurrentShape,
+        format: StateFormat,
+        q: DevicePtr,
+        kv: DevicePtr,
+        alpha: DevicePtr,
+        beta_in: DevicePtr,
+        dt_bias: DevicePtr,
+        ssm_a: DevicePtr,
+        state: DevicePtr,
+        state_slot_stride: u64,
+        out: DevicePtr,
+    ) -> Result<()> {
+        let path = self.delta_path(shape, dims);
+        // SAFETY: the caller's guarantees.
+        unsafe {
+            self.delta_window_on(
+                path,
+                stream,
+                step,
+                dims,
+                shape,
+                format,
+                q,
+                kv,
+                alpha,
+                beta_in,
+                dt_bias,
+                ssm_a,
+                state,
+                state_slot_stride,
+                out,
+            )
+        }
+    }
+
+    /// How [`LayerKernels::delta_window`] runs the rows of a step of `dims` with the heads of
+    /// `shape` on this device: in chunks when the device's class is one the chunks were
+    /// measured on ([`chunks_by_default`]), a segment may have [`DELTA_CHUNK_MIN_ROWS`] rows
+    /// and the chunked kernels take the shape (heads of 128, at most three value heads per key
+    /// head), row by row otherwise. The stripe width is the one whose blocks the device's
+    /// multiprocessors finish first by [`chunk_stripe`]; row by row if it holds no block of
+    /// any.
+    pub fn delta_path(&self, shape: RecurrentShape, dims: StepDims) -> DeltaPath {
+        let takes = self.delta.chunks_by_default
+            && shape.head_dim == DELTA_CHUNK_WIDTH
+            && shape.n_k_heads > 0
+            && shape.n_v_heads.is_multiple_of(shape.n_k_heads)
+            && shape.n_v_heads / shape.n_k_heads <= DELTA_CHUNK_GROUP;
+        if !takes || dims.max_seg_rows < DELTA_CHUNK_MIN_ROWS {
+            return DeltaPath::Rows;
+        }
+        let k = &self.delta;
+        match chunk_stripe(shape.n_v_heads, k.multiprocessors, k.chunk_resident) {
+            Some(stripe) => DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, stripe },
+            None => DeltaPath::Rows,
+        }
+    }
+
+    /// [`LayerKernels::delta_window`] on the given path: [`DeltaPath::Rows`] is the reference
+    /// the chunked path is held against.
+    ///
+    /// # Safety
+    ///
+    /// As [`LayerKernels::delta_window`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_window_on(
+        &self,
+        path: DeltaPath,
         stream: &Stream,
         step: DevicePtr,
         dims: StepDims,
@@ -847,6 +1053,77 @@ impl LayerKernels {
             return Ok(());
         }
         let k = &self.delta;
+        let chunk_min = match path {
+            DeltaPath::Rows => u32::MAX,
+            DeltaPath::Chunks { min_rows, stripe } => {
+                let Some(at) = DELTA_CHUNK_STRIPES.iter().position(|&w| w == stripe) else {
+                    return Err(invalid(
+                        "delta rule",
+                        format!("no chunked kernel for stripes of {stripe} columns"),
+                    ));
+                };
+                if shape.head_dim != DELTA_CHUNK_WIDTH
+                    || !shape.n_v_heads.is_multiple_of(shape.n_k_heads)
+                    || shape.n_v_heads / shape.n_k_heads > DELTA_CHUNK_GROUP
+                {
+                    return Err(invalid(
+                        "delta rule",
+                        format!("the chunked kernels do not take {shape:?}"),
+                    ));
+                }
+                let min_rows = min_rows.max(DELTA_CHUNK_ROWS);
+                if dims.max_seg_rows >= min_rows {
+                    let args = Args::new()
+                        .ptr(step)
+                        .ptr(q)
+                        .ptr(kv)
+                        .ptr(alpha)
+                        .ptr(beta_in)
+                        .ptr(dt_bias)
+                        .ptr(ssm_a)
+                        .u32(shape.n_k_heads)
+                        .u32(shape.n_v_heads)
+                        .u32(min_rows);
+                    let chunks = dims.max_seg_rows / DELTA_CHUNK_ROWS;
+                    // SAFETY: the argument list matches ares_delta_chunk_prepare_d128.
+                    unsafe {
+                        k.prepare.launch(
+                            stream,
+                            [chunks, shape.n_k_heads, dims.n_segs],
+                            [DELTA_CHUNK_PREPARE_THREADS, 1, 1],
+                            0,
+                            args,
+                        )?;
+                    }
+                    let function = match format {
+                        StateFormat::F32 => &k.chunk_f32[at],
+                        StateFormat::F16 => &k.chunk_f16[at],
+                    };
+                    let args = Args::new()
+                        .ptr(step)
+                        .ptr(q)
+                        .ptr(kv)
+                        .ptr(state)
+                        .u64(state_slot_stride)
+                        .ptr(out)
+                        .u32(shape.n_k_heads)
+                        .u32(shape.n_v_heads)
+                        .u32(min_rows);
+                    let blocks = shape.n_v_heads * (DELTA_CHUNK_WIDTH / stripe);
+                    // SAFETY: the argument list matches ares_delta_chunk_*_d128_v*.
+                    unsafe {
+                        function.launch(
+                            stream,
+                            [blocks, dims.n_segs, 1],
+                            [delta_chunk_threads(stripe), 1, 1],
+                            delta_chunk_ring_bytes(stripe),
+                            args,
+                        )?;
+                    }
+                }
+                min_rows
+            }
+        };
         let function = match format {
             StateFormat::F32 => &k.window_f32,
             StateFormat::F16 => &k.window_f16,
@@ -863,7 +1140,8 @@ impl LayerKernels {
             .u64(state_slot_stride)
             .ptr(out)
             .u32(shape.n_k_heads)
-            .u32(shape.n_v_heads);
+            .u32(shape.n_v_heads)
+            .u32(chunk_min);
         let blocks = shape.n_v_heads * (shape.head_dim / DELTA_ROWS_PER_BLOCK);
         // SAFETY: the argument list matches ares_delta_window_*.
         unsafe { function.launch(stream, [blocks, dims.n_segs, 1], [DELTA_THREADS, 1, 1], 0, args) }
@@ -1509,6 +1787,240 @@ pub enum CommitSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stripe width of the chunked delta rule follows the device: where every block of
+    /// the narrower widths cannot find a place at once, the wide stripes (fewer blocks) win;
+    /// a device with many multiprocessors for the heads takes narrower ones, which spread the
+    /// work over more of them.
+    #[test]
+    fn the_chunked_delta_rule_takes_the_stripe_the_device_finishes_first() {
+        // Blocks a multiprocessor holds of the widths 16, 32 and 64 (the kernels' bounds).
+        let resident = [5, 4, 2];
+        // The RTX 4070 (46) and 3060 (28) with the heads of the 27B (48) and the 35B-A3B (32):
+        // the widths that measured fastest there.
+        for sms in [46, 28] {
+            for heads in [48, 32] {
+                assert_eq!(
+                    chunk_stripe(heads, sms, resident),
+                    Some(32),
+                    "{sms} SMs, {heads} heads"
+                );
+            }
+        }
+        // A device of 170 multiprocessors: 32 heads in stripes of 32 fill it once; 16 heads
+        // take stripes of 16.
+        assert_eq!(chunk_stripe(32, 170, resident), Some(32));
+        assert_eq!(chunk_stripe(16, 170, resident), Some(16));
+        // A width the device holds no block of is never taken; with none, no chunks.
+        assert_eq!(chunk_stripe(48, 46, [5, 4, 0]), Some(32));
+        assert_eq!(chunk_stripe(48, 46, [0; 3]), None);
+        assert_eq!(chunk_stripe(48, 0, resident), None);
+    }
+
+    /// The arithmetic of the chunked delta rule (`layer_delta_chunk.cuh`'s header, Infernix's
+    /// formulation) in f64, one value head, against the row walk of `layer_delta.cuh`'s header.
+    mod chunk_formulation {
+        use super::DELTA_CHUNK_ROWS;
+
+        const D: usize = 128;
+        const C: usize = DELTA_CHUNK_ROWS as usize;
+
+        /// The rows of a segment: q and k of length 1, v, the log of the decay, beta.
+        struct Rows {
+            q: Vec<[f64; D]>,
+            k: Vec<[f64; D]>,
+            v: Vec<[f64; D]>,
+            g: Vec<f64>,
+            beta: Vec<f64>,
+        }
+
+        /// The state as `[key][value]`.
+        type State = Vec<[f64; D]>;
+
+        fn generator(seed: u64) -> impl FnMut() -> f64 {
+            let mut x = seed;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+            }
+        }
+
+        fn rows(n: usize, g: impl Fn(&mut dyn FnMut() -> f64) -> f64, seed: u64) -> Rows {
+            let mut next = generator(seed);
+            let unit = |next: &mut dyn FnMut() -> f64| {
+                let mut x = [0.0; D];
+                x.iter_mut().for_each(|v| *v = next());
+                let norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+                x.map(|v| v / norm)
+            };
+            let mut r = Rows { q: vec![], k: vec![], v: vec![], g: vec![], beta: vec![] };
+            for _ in 0..n {
+                r.q.push(unit(&mut next));
+                r.k.push(unit(&mut next));
+                let mut v = [0.0; D];
+                v.iter_mut().for_each(|x| *x = next());
+                r.v.push(v);
+                r.g.push(g(&mut next));
+                r.beta.push(1.0 / (1.0 + (-2.0 * next()).exp()));
+            }
+            r
+        }
+
+        fn dot(a: &[f64; D], b: &[f64; D]) -> f64 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum()
+        }
+
+        /// The row walk over rows `range`: the outputs, and the state advanced in place.
+        fn walk(r: &Rows, range: std::ops::Range<usize>, s: &mut State) -> Vec<[f64; D]> {
+            let scale = 1.0 / (D as f64).sqrt();
+            let mut out = vec![];
+            for t in range {
+                let decay = r.g[t].exp();
+                let mut d = [0.0; D];
+                for (m, dm) in d.iter_mut().enumerate() {
+                    let sk: f64 = (0..D).map(|i| s[i][m] * r.k[t][i]).sum();
+                    *dm = r.beta[t] * (r.v[t][m] - decay * sk);
+                }
+                for (i, row) in s.iter_mut().enumerate() {
+                    for m in 0..D {
+                        row[m] = decay * row[m] + r.k[t][i] * d[m];
+                    }
+                }
+                let mut o = [0.0; D];
+                for (m, om) in o.iter_mut().enumerate() {
+                    *om = (0..D).map(|i| s[i][m] * r.q[t][i]).sum::<f64>() * scale;
+                }
+                out.push(o);
+            }
+            out
+        }
+
+        /// A segment's whole chunks as the preparation and the recurrence compute them, then
+        /// the rows past the last whole chunk by the walk.
+        fn chunked(r: &Rows, s: &mut State) -> Vec<[f64; D]> {
+            let scale = 1.0 / (D as f64).sqrt();
+            let n = r.g.len();
+            let mut out = vec![];
+            for c0 in (0..n / C * C).step_by(C) {
+                // The preparation: the sums of the logs, L, the solve and mqk (j <= i only:
+                // exp(G_i - G_j) above the diagonal can overflow), the decays of the rows.
+                let mut sums = [0.0; C];
+                let mut sum = 0.0;
+                for i in 0..C {
+                    sum += r.g[c0 + i];
+                    sums[i] = sum;
+                }
+                let mut lower = [[0.0; C]; C];
+                let mut mqk = [[0.0; C]; C];
+                for i in 0..C {
+                    for j in 0..=i {
+                        let decay = (sums[i] - sums[j]).exp();
+                        if j < i {
+                            lower[i][j] = r.beta[c0 + i] * decay * dot(&r.k[c0 + i], &r.k[c0 + j]);
+                        }
+                        mqk[i][j] = decay * dot(&r.q[c0 + i], &r.k[c0 + j]);
+                    }
+                }
+                // (I + L)^-1 by forward substitution, a column at a time, times diag(beta).
+                let mut solve = [[0.0; C]; C];
+                for col in 0..C {
+                    let mut x = [0.0; C];
+                    for i in 0..C {
+                        let v = if i == col { 1.0 } else { 0.0 };
+                        x[i] = v - (0..i).map(|j| lower[i][j] * x[j]).sum::<f64>();
+                    }
+                    for i in 0..C {
+                        solve[i][col] = x[i] * r.beta[c0 + col];
+                    }
+                }
+                let prefix = sums.map(f64::exp);
+                let suffix = sums.map(|g| (sums[C - 1] - g).exp());
+                // The recurrence: R = V - diag(exp(G)) K S0, Delta = solve R,
+                // O = diag(exp(G)) Q S0 + mqk Delta, S1 = exp(G_15) S0 + K^T diag(suffix) Delta.
+                let mut residual = [[0.0; D]; C];
+                let mut qs = [[0.0; D]; C];
+                for i in 0..C {
+                    for m in 0..D {
+                        let ks: f64 = (0..D).map(|a| r.k[c0 + i][a] * s[a][m]).sum();
+                        residual[i][m] = r.v[c0 + i][m] - prefix[i] * ks;
+                        qs[i][m] =
+                            prefix[i] * (0..D).map(|a| r.q[c0 + i][a] * s[a][m]).sum::<f64>();
+                    }
+                }
+                let mut delta = [[0.0; D]; C];
+                for i in 0..C {
+                    for m in 0..D {
+                        delta[i][m] = (0..C).map(|j| solve[i][j] * residual[j][m]).sum();
+                    }
+                }
+                for i in 0..C {
+                    let mut o = [0.0; D];
+                    for m in 0..D {
+                        let local: f64 = (0..=i).map(|j| mqk[i][j] * delta[j][m]).sum();
+                        o[m] = (qs[i][m] + local) * scale;
+                    }
+                    out.push(o);
+                }
+                for (a, row) in s.iter_mut().enumerate() {
+                    for m in 0..D {
+                        let add: f64 =
+                            (0..C).map(|i| r.k[c0 + i][a] * suffix[i] * delta[i][m]).sum();
+                        row[m] = prefix[C - 1] * row[m] + add;
+                    }
+                }
+            }
+            out.extend(walk(r, n / C * C..n, s));
+            out
+        }
+
+        fn rel(got: &[[f64; D]], want: &[[f64; D]]) -> f64 {
+            let big = want.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+            let diff = got.iter().flatten().zip(want.iter().flatten()).map(|(g, w)| (g - w).abs());
+            diff.fold(0.0f64, f64::max) / big
+        }
+
+        /// Over whole chunks and a tail, with a short and a long memory, and with decays whose
+        /// sums over a chunk lie far below f64's exponent range: the chunks give the walk's
+        /// outputs and state to f64's rounding.
+        #[test]
+        fn the_chunks_compute_the_row_walk() {
+            let start = |seed| {
+                let mut next = generator(seed);
+                (0..D).map(|_| std::array::from_fn(|_| 0.3 * next())).collect::<State>()
+            };
+            let short = |next: &mut dyn FnMut() -> f64| -(1.0 + next()) * 0.7;
+            let long = |next: &mut dyn FnMut() -> f64| -(1.0 + next()) * 1e-3;
+            let steep = |next: &mut dyn FnMut() -> f64| -60.0 - 10.0 * next();
+            for (name, g) in [
+                ("short", &short as &dyn Fn(&mut dyn FnMut() -> f64) -> f64),
+                ("long", &long),
+                ("steep", &steep),
+            ] {
+                for n in [C, 3 * C, 5 * C + 7] {
+                    let r = rows(n, g, 0x251 + n as u64);
+                    let (mut s_walk, mut s_chunks) = (start(7), start(7));
+                    let o_walk = walk(&r, 0..n, &mut s_walk);
+                    let o_chunks = chunked(&r, &mut s_chunks);
+                    let (e_out, e_state) = (rel(&o_chunks, &o_walk), rel(&s_chunks, &s_walk));
+                    assert!(o_chunks.iter().flatten().all(|v| v.is_finite()), "{name} {n}");
+                    assert!(e_out < 1e-12 && e_state < 1e-12, "{name} {n}: {e_out:e} {e_state:e}");
+                }
+            }
+        }
+    }
+
+    /// Prompts take chunks by default only on the classes they were measured on; every other
+    /// class keeps the row walk.
+    #[test]
+    fn the_chunked_delta_rule_is_on_by_default_only_where_it_was_measured() {
+        assert!(chunks_by_default((8, 6)));
+        assert!(chunks_by_default((8, 9)));
+        for class in [(8, 0), (8, 7), (9, 0), (10, 0), (12, 0), (12, 1)] {
+            assert!(!chunks_by_default(class), "{class:?}");
+        }
+    }
 
     /// The tokens of a step lie where the record's header says, whatever the segments in
     /// front of them take.

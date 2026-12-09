@@ -98,7 +98,7 @@ use ares_weights::{
     ExpertHeat, GuessQueue, LayerNeed, SlotSet, SplitRule, Start, Swap, Want, split_slots,
 };
 
-pub use device::{CudaSlots, SlotDevice, VRAM_PIECE};
+pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
 pub use elastic::RamShrink;
 use elastic::{Layout, Pieces};
 pub use fill::{FillOrder, FillPace, FillStats, FillTier, TierFill};
@@ -113,6 +113,15 @@ pub use transit::{Named, TransitSizing};
 use transit::{Transit, TransitPlan};
 pub use vram::VramShrink;
 
+impl From<ares_gpu::Error> for StoreError {
+    fn from(error: ares_gpu::Error) -> Self {
+        match error {
+            ares_gpu::Error::Cuda(e) => Self::Cuda(e),
+            ares_gpu::Error::Vulkan(e) => Self::Vulkan(e),
+        }
+    }
+}
+
 /// Why the store could not be built or could not go on.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -120,6 +129,8 @@ pub enum StoreError {
     Io(#[from] ares_io::Error),
     #[error(transparent)]
     Cuda(#[from] ares_cuda::Error),
+    #[error(transparent)]
+    Vulkan(#[from] ares_vulkan::Error),
     #[error(transparent)]
     Ledger(#[from] LedgerError),
     #[error("expert store: {0}")]

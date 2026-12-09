@@ -34,7 +34,7 @@ use super::files::{
     DrafterFiles, MtpFiles, chat_options, drafter_files, mtp_takes_part, open_projector,
     read_vocabulary,
 };
-use super::products::products_line;
+use super::products::{mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_started};
 use super::{
@@ -1077,6 +1077,9 @@ fn log_taken<A: DenseArchitecture>(
                 &layouts.layout_tables
             )
         );
+        if let Some(line) = mixer_reads_line(&report.mixer_reads) {
+            tracing::info!("device {}: {line}", h.device.ordinal());
+        }
     }
     Ok(())
 }

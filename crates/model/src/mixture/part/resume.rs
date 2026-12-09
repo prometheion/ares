@@ -10,11 +10,12 @@
 //! in the slot of the key pool that bears the page's number, one array per
 //! layer.
 
-use ares_cuda::DevicePtr;
+use ares_gpu::DevicePtr;
 use ares_runtime::ModelError;
 
 use super::{Frame, Options, Part, invalid};
 use crate::blocks::slots::{Declared, Extent, GroupDecl, PageArray, PageGroup};
+use crate::mixture::backend::prelude::*;
 
 impl Frame {
     /// What a part of this frame keeps of a sequence (its slot) and of a
@@ -33,7 +34,7 @@ impl Frame {
     }
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// What a checkpoint keeps of the part: its slot of the arena.
     pub(crate) fn arena_extent(&self) -> Extent {
         self.state.extent()
@@ -58,7 +59,7 @@ impl Part {
         &mut self,
         pools: DevicePtr,
         lags: bool,
-    ) -> Result<(Option<PageGroup<'_>>, Vec<PageArray>), ModelError> {
+    ) -> Result<(Option<PageGroup<'_, B>>, Vec<PageArray>), ModelError> {
         let bytes = self.f.indexer.key_slot_bytes();
         let arrays = self
             .f

@@ -2,8 +2,9 @@
 //! nothing but the quantization reference: the step record, the embedding
 //! gather against `ares_quant::dequantize`, the norms, the fused quantization
 //! (byte for byte against `Kernels::quantize_activations`), the rotary table and
-//! the attention preparation against plain f64 formulas. The recurrent kernels
-//! (convolution, delta rule, commit) are held to `ares_model`'s reference in
+//! the attention preparation against plain f64 formulas, and the chunked delta
+//! rule of prompts against the row walk. The recurrent kernels (convolution,
+//! delta rule, commit) are held to `ares_model`'s reference in
 //! `crates/model/tests/layers_gpu.rs`, which needs that crate.
 //!
 //! Like the other GPU tests they run only with `ARES_TEST_CUDA=1`:
@@ -20,8 +21,9 @@
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels,
-    NormKind, OutputGate, RopeParams, Segment, StepRecord, Stream,
+    AttentionShape, DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device, DeviceBuffer,
+    DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape,
+    RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream, chunks_by_default,
 };
 use ares_quant::act;
 use common::{Rng, gpus, rel_max};
@@ -799,5 +801,348 @@ fn the_rope_table_and_the_attention_preparation_match_the_formulas() {
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The chunked delta rule of prompts against the row walk.
+
+/// Rows of `heads` heads of 128 values, each head of length 1: q and k as the
+/// convolution's norm leaves them.
+fn unit_heads(rng: &mut Rng, rows: usize, heads: usize) -> Vec<f32> {
+    let mut v = rng.floats(rows * heads * 128, 1.0);
+    for head in v.chunks_mut(128) {
+        let norm = head.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        head.iter_mut().for_each(|x| *x /= norm);
+    }
+    v
+}
+
+/// A step of the delta rule: the rows of its segments and the state of their slots.
+struct DeltaStep {
+    shape: RecurrentShape,
+    segments: Vec<Segment>,
+    rows: usize,
+    q: Vec<f32>,
+    kv: Vec<f32>,
+    alpha: Vec<f32>,
+    beta_in: Vec<f32>,
+    dt_bias: Vec<f32>,
+    ssm_a: Vec<f32>,
+    /// `[slot][value head][value][key]`, `slot_stride` values a slot.
+    state: Vec<f32>,
+    slot_stride: usize,
+}
+
+impl DeltaStep {
+    fn new(rng: &mut Rng, n_k_heads: u32, n_v_heads: u32, segments: &[(u32, bool)]) -> Self {
+        let shape = RecurrentShape { n_k_heads, n_v_heads, head_dim: 128, conv_kernel: 4 };
+        let (nk, nv) = (n_k_heads as usize, n_v_heads as usize);
+        let mut row0 = 0u32;
+        // Slots in another order than the segments.
+        let n = segments.len() as u32;
+        let segments: Vec<Segment> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, &(n_rows, direct))| {
+                let s = Segment { row0, n_rows, slot: (i as u32 * 3 + 1) % n, pos0: 0, direct };
+                row0 += n_rows;
+                s
+            })
+            .collect();
+        let rows = row0 as usize;
+        let q = unit_heads(rng, rows, nk);
+        let k = unit_heads(rng, rows, nk);
+        let v = rng.floats(rows * nv * 128, 1.0);
+        let mut kv = Vec::with_capacity(rows * (nk + nv) * 128);
+        for r in 0..rows {
+            kv.extend_from_slice(&k[r * nk * 128..][..nk * 128]);
+            kv.extend_from_slice(&v[r * nv * 128..][..nv * 128]);
+        }
+        let slot_stride = shape.delta_state_len() as usize + 64;
+        let mut state = vec![0.0f32; segments.len() * slot_stride];
+        for slot in state.chunks_mut(slot_stride) {
+            let values = rng.floats(shape.delta_state_len() as usize, 0.3);
+            slot[..values.len()].copy_from_slice(&values);
+        }
+        Self {
+            shape,
+            segments,
+            rows,
+            q,
+            kv,
+            alpha: rng.floats(rows * nv, 2.0),
+            beta_in: rng.floats(rows * nv, 2.0),
+            dt_bias: rng.floats(nv, 1.0),
+            ssm_a: rng.floats(nv, 1.5).iter().map(|v| -v.exp()).collect(),
+            state,
+            slot_stride,
+        }
+    }
+
+    /// The outputs and the state after the delta rule on `path`, from fresh copies of the
+    /// inputs.
+    fn run(
+        &self,
+        gpu: &Gpu,
+        path: DeltaPath,
+        format: StateFormat,
+    ) -> ares_cuda::Result<(Vec<f32>, Vec<f32>)> {
+        let record = StepRecord::new(&self.segments, &vec![0; self.rows], None, &[]).unwrap();
+        let step = gpu.step(&record);
+        let (q, kv) = (gpu.floats(&self.q), gpu.floats(&self.kv));
+        let (alpha, beta_in) = (gpu.floats(&self.alpha), gpu.floats(&self.beta_in));
+        let (dt_bias, ssm_a) = (gpu.floats(&self.dt_bias), gpu.floats(&self.ssm_a));
+        let state = match format {
+            StateFormat::F32 => gpu.floats(&self.state),
+            StateFormat::F16 => gpu.bytes(
+                &self
+                    .state
+                    .iter()
+                    .flat_map(|v| ares_quant::f32_to_f16(*v).to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+        };
+        let out = gpu.empty((self.rows * self.shape.value_dim() as usize * 4) as u64);
+        unsafe {
+            gpu.layers.delta_window_on(
+                path,
+                &gpu.stream,
+                step.ptr(),
+                record.dims(),
+                self.shape,
+                format,
+                q.ptr(),
+                kv.ptr(),
+                alpha.ptr(),
+                beta_in.ptr(),
+                dt_bias.ptr(),
+                ssm_a.ptr(),
+                state.ptr(),
+                self.slot_stride as u64,
+                out.ptr(),
+            )?;
+        }
+        let out = gpu.read(&out, self.rows * self.shape.value_dim() as usize);
+        let state = match format {
+            StateFormat::F32 => gpu.read(&state, self.state.len()),
+            StateFormat::F16 => gpu
+                .read_bytes(&state, self.state.len() * 2)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| ares_quant::f16_to_f32(u16::from_le_bytes(*b)))
+                .collect(),
+        };
+        Ok((out, state))
+    }
+}
+
+fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+    let (mut d, mut n) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(want) {
+        d += (f64::from(*g) - f64::from(*w)).powi(2);
+        n += f64::from(*w).powi(2);
+    }
+    (d / n.max(1e-300)).sqrt()
+}
+
+/// The bounds of the chunked delta rule against the row walk: q, k, the state and Delta go to
+/// the tensor cores as f16 (2^-11), the solve and the decayed q.k products as TF32 rounded to
+/// nearest (2^-11), and the walk rounds in another order. Relative to the largest value of the
+/// walk's rows (outputs) or matrix (state), the same on the RTX 4070 and 3060 and every stripe
+/// width. Measured 2026-12-08 over segments of up to a thousand rows with a short memory,
+/// against the walk in the same state format: at most 7.5e-4 (outputs) and 1.03e-3 (state), as
+/// root mean squares 5.6e-4 and 5.6e-4. Measured 2026-12-09 over 4096 rows with a long memory,
+/// against the f32 walk in both formats: at most 1.01e-3 and 1.23e-3, as root mean squares
+/// 9.0e-4 and 9.4e-4 (keys that share a direction; random keys about 6e-4).
+const CHUNK_OUT_MAX: f64 = 3e-3;
+const CHUNK_STATE_MAX: f64 = 3e-3;
+/// The same as root mean squares.
+const CHUNK_OUT_L2: f64 = 2e-3;
+const CHUNK_STATE_L2: f64 = 2e-3;
+
+#[test]
+fn the_chunked_delta_rule_holds_to_the_row_walk() {
+    let Some(gpus) = gpus() else { return };
+    // A long prompt slice with a tail past its last chunk, one of whole chunks, one too short
+    // for chunks, a window of drafts (never in chunks) and a decode row.
+    let segments = [(1000, true), (48, true), (20, true), (70, false), (1, true)];
+    let min_rows = 32;
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0xC4_0251);
+        for (n_k_heads, n_v_heads) in [(2u32, 2u32), (2, 4), (2, 6)] {
+            let case = DeltaStep::new(&mut rng, n_k_heads, n_v_heads, &segments);
+            let vd = case.shape.value_dim() as usize;
+            let len = case.shape.delta_state_len() as usize;
+            for format in [StateFormat::F32, StateFormat::F16] {
+                let (want_out, want_state) = case.run(&gpu, DeltaPath::Rows, format).unwrap();
+                for stripe in DELTA_CHUNK_STRIPES {
+                    let path = DeltaPath::Chunks { min_rows, stripe };
+                    let (out, state) = case.run(&gpu, path, format).unwrap();
+                    let what = format!(
+                        "{} {n_k_heads}/{n_v_heads} heads {format:?} stripe {stripe}",
+                        device.info().name
+                    );
+                    let (mut worst_out, mut worst_state) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
+                    for s in &case.segments {
+                        let rows = s.row0 as usize * vd..(s.row0 + s.n_rows) as usize * vd;
+                        let slot = s.slot as usize * case.slot_stride..;
+                        let (got_s, want_s) =
+                            (&state[slot.clone()][..len], &want_state[slot][..len]);
+                        let (got_o, want_o) = (&out[rows.clone()], &want_out[rows]);
+                        if !(s.direct && s.n_rows >= min_rows) {
+                            assert!(got_o == want_o, "{what}: a segment not in chunks changed");
+                            assert!(got_s == want_s, "{what}: a state not in chunks changed");
+                            continue;
+                        }
+                        let w64: Vec<f64> = want_o.iter().map(|v| f64::from(*v)).collect();
+                        let e_out = (rel_max(got_o, &w64), rel_l2(got_o, want_o));
+                        let w64: Vec<f64> = want_s.iter().map(|v| f64::from(*v)).collect();
+                        let e_state = (rel_max(got_s, &w64), rel_l2(got_s, want_s));
+                        assert!(
+                            e_out.0 < CHUNK_OUT_MAX && e_out.1 < CHUNK_OUT_L2,
+                            "{what}: {} rows: outputs {e_out:?}",
+                            s.n_rows
+                        );
+                        assert!(
+                            e_state.0 < CHUNK_STATE_MAX && e_state.1 < CHUNK_STATE_L2,
+                            "{what}: {} rows: state {e_state:?}",
+                            s.n_rows
+                        );
+                        worst_out = (worst_out.0.max(e_out.0), worst_out.1.max(e_out.1));
+                        worst_state = (worst_state.0.max(e_state.0), worst_state.1.max(e_state.1));
+                    }
+                    // The padding between slots stays as it was.
+                    for slot in state.chunks(case.slot_stride) {
+                        assert!(slot[len..].iter().all(|v| *v == 0.0), "{what}: wrote past a slot");
+                    }
+                    eprintln!(
+                        "{what}: outputs max {:.2e} l2 {:.2e}, state max {:.2e} l2 {:.2e}",
+                        worst_out.0, worst_out.1, worst_state.0, worst_state.1
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The chunks over a long memory: decays of 0.98 to 0.9999 a row (as trained heads have; the
+/// inputs of [`the_chunked_delta_rule_holds_to_the_row_walk`] forget within a few rows) over
+/// segments of 4096 rows, with random keys and with keys that share a direction. Held to the
+/// row walk in f32 from the same state, in both state formats: with the state in f16 the walk
+/// rounds it after every row and drifts from the f32 walk on such inputs (1.9e-2 of the largest
+/// value of the state, 7.2e-3 of the outputs, in the review of 2026-12-09), while the chunks carry it
+/// in f32 and round once at the end, so the f32 walk is the reference for both.
+#[test]
+fn the_chunked_delta_rule_holds_to_the_f32_walk_over_a_long_memory() {
+    let Some(gpus) = gpus() else { return };
+    let (n_k_heads, n_v_heads) = (2u32, 4u32);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for (shift, correlated) in [(5.0f32, false), (8.0, false), (5.0, true), (8.0, true)] {
+            let mut rng = Rng(0xC4_0252);
+            let mut case = DeltaStep::new(&mut rng, n_k_heads, n_v_heads, &[(4096, true)]);
+            case.alpha.iter_mut().for_each(|a| *a = *a * 0.5 - shift);
+            case.dt_bias = vec![0.0; n_v_heads as usize];
+            case.ssm_a = (0..n_v_heads).map(|_| -rng.unit().exp()).collect();
+            if correlated {
+                // The keys of a head: one direction plus noise, of length 1.
+                let nk = n_k_heads as usize;
+                let base = rng.floats(nk * 128, 1.0);
+                let stride = (nk + n_v_heads as usize) * 128;
+                for r in 0..case.rows {
+                    for h in 0..nk {
+                        let key = &mut case.kv[r * stride + h * 128..][..128];
+                        for (x, b) in key.iter_mut().zip(&base[h * 128..]) {
+                            *x = b + 0.3 * rng.unit();
+                        }
+                        let norm = key.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        key.iter_mut().for_each(|x| *x /= norm);
+                    }
+                }
+            }
+            // A state both formats hold exactly, so that both start where the f32 walk does.
+            for v in &mut case.state {
+                *v = ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v));
+            }
+            let vd = case.shape.value_dim() as usize;
+            let len = case.shape.delta_state_len() as usize;
+            let s = &case.segments[0];
+            let rows = s.row0 as usize * vd..(s.row0 + s.n_rows) as usize * vd;
+            let slot = s.slot as usize * case.slot_stride..;
+            let (want_out, want_state) = case.run(&gpu, DeltaPath::Rows, StateFormat::F32).unwrap();
+            let (want_o, want_s) = (&want_out[rows.clone()], &want_state[slot.clone()][..len]);
+            let (wo64, ws64): (Vec<f64>, Vec<f64>) = (
+                want_o.iter().map(|v| f64::from(*v)).collect(),
+                want_s.iter().map(|v| f64::from(*v)).collect(),
+            );
+            for format in [StateFormat::F32, StateFormat::F16] {
+                for stripe in DELTA_CHUNK_STRIPES {
+                    let path = DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, stripe };
+                    let (out, state) = case.run(&gpu, path, format).unwrap();
+                    let (got_o, got_s) = (&out[rows.clone()], &state[slot.clone()][..len]);
+                    let e_out = (rel_max(got_o, &wo64), rel_l2(got_o, want_o));
+                    let e_state = (rel_max(got_s, &ws64), rel_l2(got_s, want_s));
+                    let what = format!(
+                        "{} decays from alpha - {shift}, keys correlated {correlated}, {format:?} \
+                         stripe {stripe}",
+                        device.info().name
+                    );
+                    eprintln!(
+                        "{what}: outputs max {:.2e} l2 {:.2e}, state max {:.2e} l2 {:.2e}",
+                        e_out.0, e_out.1, e_state.0, e_state.1
+                    );
+                    assert!(
+                        e_out.0 < CHUNK_OUT_MAX && e_out.1 < CHUNK_OUT_L2,
+                        "{what}: outputs {e_out:?}"
+                    );
+                    assert!(
+                        e_state.0 < CHUNK_STATE_MAX && e_state.1 < CHUNK_STATE_L2,
+                        "{what}: state {e_state:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_delta_rule_takes_chunks_only_for_shapes_and_steps_they_hold() {
+    let Some(gpus) = gpus() else { return };
+    let dims = |max_seg_rows| StepDims { n_rows: max_seg_rows, n_segs: 1, max_seg_rows, n_out: 0 };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let shape = |n_k_heads, n_v_heads, head_dim| RecurrentShape {
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            conv_kernel: 4,
+        };
+        // A prompt step of the 35B-A3B's heads and of the 27B's: chunks on the classes they
+        // were measured on, rows elsewhere.
+        for n_v_heads in [32, 48] {
+            let path = gpu.layers.delta_path(shape(16, n_v_heads, 128), dims(512));
+            if chunks_by_default(device.info().compute_capability) {
+                assert!(matches!(path, DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, .. }));
+            } else {
+                assert_eq!(path, DeltaPath::Rows);
+            }
+        }
+        // Decode and windows of drafts, four value heads a key head, other head widths: rows.
+        assert_eq!(gpu.layers.delta_path(shape(16, 48, 128), dims(16)), DeltaPath::Rows);
+        let short = DELTA_CHUNK_MIN_ROWS - 1;
+        assert_eq!(gpu.layers.delta_path(shape(16, 48, 128), dims(short)), DeltaPath::Rows);
+        assert_eq!(gpu.layers.delta_path(shape(4, 16, 128), dims(512)), DeltaPath::Rows);
+        assert_eq!(gpu.layers.delta_path(shape(16, 32, 64), dims(512)), DeltaPath::Rows);
+        // Asked for chunks anyway, the kernels refuse what they cannot hold.
+        let mut rng = Rng(7);
+        let case = DeltaStep::new(&mut rng, 1, 4, &[(64, true)]);
+        let path = DeltaPath::Chunks { min_rows: 16, stripe: 32 };
+        assert!(case.run(&gpu, path, StateFormat::F32).is_err());
+        let case = DeltaStep::new(&mut rng, 1, 1, &[(64, true)]);
+        let path = DeltaPath::Chunks { min_rows: 16, stripe: 24 };
+        assert!(case.run(&gpu, path, StateFormat::F32).is_err());
     }
 }

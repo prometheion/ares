@@ -6,20 +6,20 @@
 //! window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
 //! V beyond VRAM from a stage.
 
-use ares_cuda::{ActivationForm, AttentionShape, CommitSet, DevicePtr, OutputGate, RecurrentShape};
-use ares_gpu::Cuda;
+use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, OutputGate, RecurrentShape};
 use ares_runtime::ModelError;
 
 use super::{AttentionAt, Part, Phase, RecurrentAt, StepEnv, kv_layer};
 use crate::blocks::indexer::{Carry, Keys, Selection};
 use crate::blocks::invalid;
 use crate::blocks::recurrent::Inputs;
+use crate::mixture::backend::prelude::*;
 use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
 use crate::pipeline::weights::{AttentionW, IndexerW, Mat, RecurrentW};
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Where the indexer of layer `at` keeps its pooled keys.
-    fn index_key_table(&self, env: &StepEnv<'_>, at: &AttentionAt) -> Keys {
+    fn index_key_table(&self, env: &StepEnv<'_, B>, at: &AttentionAt) -> Keys {
         Keys {
             table: self.tables.ptr().offset(4 * u64::from(self.opts.table_entries())),
             pool: env.pools.offset(at.key_pool),
@@ -29,12 +29,13 @@ impl Part {
     /// Where the rows of the step's plan are in the inbox.
     fn plan_rows(&self) -> Result<DevicePtr, ModelError> {
         let step_plan = self.plan.as_ref().ok_or_else(|| invalid("the step has no plan"))?;
-        Ok(self.inbox_at(self.f.inbox.plan).offset(step_plan.plan.layout().rows))
+        // SAFETY: the plan's bytes are in the inbox for the whole step.
+        Ok(unsafe { step_plan.plan.on_device(self.inbox_at(self.f.inbox.plan)) }.rows())
     }
 }
 
-impl Ops for Part {
-    type Env<'e> = StepEnv<'e>;
+impl<B: MixtureGpu> Ops for Part<B> {
+    type Env<'e> = StepEnv<'e, B>;
     type RecurrentAt = RecurrentAt;
     /// The layer's index in the part, and where its pools and state are.
     type AttentionAt = (usize, AttentionAt);
@@ -57,11 +58,11 @@ impl Ops for Part {
         self.at(self.f.s.p)
     }
 
-    fn independent(&self, _env: &StepEnv<'_>) {
+    fn independent(&self, _env: &StepEnv<'_, B>) {
         // A CUDA stream runs its launches in order.
     }
 
-    fn mark(&mut self, env: &StepEnv<'_>, mark: Mark) -> Result<(), ModelError> {
+    fn mark(&mut self, env: &StepEnv<'_, B>, mark: Mark) -> Result<(), ModelError> {
         let phase = match mark {
             Mark::Products => Phase::Dense,
             Mark::Recurrent => Phase::Recurrent,
@@ -70,14 +71,14 @@ impl Ops for Part {
         Part::mark(self, env.stream, phase)
     }
 
-    unsafe fn prepare_input(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    unsafe fn prepare_input(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         // SAFETY: the rows were written by the read of the half.
         unsafe { self.prepare_mixed(env.stream, env.record.dims().n_rows) }
     }
 
     unsafe fn product(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         m: &Mat,
         x: Input,
         y: DevicePtr,
@@ -91,9 +92,28 @@ impl Ops for Part {
         unsafe { Part::product(self, env.stream, m, act, y, env.record.dims().n_rows) }
     }
 
+    unsafe fn product_two(
+        &self,
+        env: &StepEnv<'_, B>,
+        a: &Mat,
+        ya: DevicePtr,
+        b: &Mat,
+        yb: DevicePtr,
+        x: Input,
+    ) -> Result<(), ModelError> {
+        let s = self.f.s;
+        let act = match x {
+            Input::Half => self.at(s.m),
+            Input::Core => self.at(s.act),
+        };
+        let rows = env.record.dims().n_rows;
+        // SAFETY: the caller's.
+        unsafe { Part::product_two(self, env.stream, a, ya, b, yb, None, act, rows) }
+    }
+
     unsafe fn prepare_for(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         x: DevicePtr,
         n_in: u32,
         _mats: &[&Mat],
@@ -133,7 +153,7 @@ impl Ops for Part {
 
     fn recurrent_inputs(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         at: &RecurrentAt,
         _shape: RecurrentShape,
     ) -> Result<Inputs, ModelError> {
@@ -152,7 +172,7 @@ impl Ops for Part {
 
     unsafe fn recurrent_window(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         at: &RecurrentAt,
         io: &Inputs,
         q: DevicePtr,
@@ -184,7 +204,7 @@ impl Ops for Part {
 
     unsafe fn gated_norm(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         r: &RecurrentW,
         o: DevicePtr,
         z: DevicePtr,
@@ -231,7 +251,7 @@ impl Ops for Part {
 
     fn index_keys(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
     ) -> Result<DevicePtr, ModelError> {
         let deferred = env.segments.iter().any(|s| !s.direct);
@@ -244,7 +264,7 @@ impl Ops for Part {
 
     unsafe fn attention_prep(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         shape: AttentionShape,
         qg: DevicePtr,
         k_raw: DevicePtr,
@@ -277,7 +297,7 @@ impl Ops for Part {
 
     unsafe fn append(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
         _n_kv: u32,
         k: DevicePtr,
@@ -307,7 +327,7 @@ impl Ops for Part {
 
     unsafe fn index(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
         ix: &IndexerW,
         iq: DevicePtr,
@@ -323,12 +343,23 @@ impl Ops for Part {
         let indexer = self.f.indexer;
         // SAFETY: the caller's; the key table and pool hold the entries the plan names.
         unsafe {
-            indexer.window::<Cuda>(
-                &self.q4, stream, step, dims, self.eps, plan_rows, iq, raw, norms, rope, iq, carry,
+            indexer.window::<B>(
+                &self.q4.indexer,
+                stream,
+                step,
+                dims,
+                self.eps,
+                plan_rows,
+                iq,
+                raw,
+                norms,
+                rope,
+                iq,
+                carry,
                 keys,
             )?;
-            indexer.commit::<Cuda>(
-                &self.q4,
+            indexer.commit::<B>(
+                &self.q4.indexer,
                 stream,
                 step,
                 dims,
@@ -343,7 +374,7 @@ impl Ops for Part {
 
     fn far_stage(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (i, at): &(usize, AttentionAt),
     ) -> Result<Option<DevicePtr>, ModelError> {
         let (s, geo) = (self.f.s, self.f.geo);
@@ -362,7 +393,7 @@ impl Ops for Part {
 
     unsafe fn select(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
         iq: DevicePtr,
     ) -> Result<(), ModelError> {
@@ -371,30 +402,32 @@ impl Ops for Part {
             return Ok(());
         }
         let (s, ib) = (self.f.s, self.f.inbox);
-        let layout = step_plan.plan.layout();
         let base = self.inbox_at(ib.plan);
+        let (items, ranges) = step_plan.plan.list_arrays();
+        // SAFETY: the plan's bytes are in the inbox at `base` for the whole step.
+        let plan_rows = unsafe { step_plan.plan.on_device(base) }.rows();
         let tables = self.tables.ptr();
         let selection = Selection {
-            plan_rows: base.offset(layout.rows),
+            plan_rows,
             u: iq,
             keys: self.index_key_table(env, at),
             scores: self.at(s.scores),
             // Without exact entries every entry is in the pool of stored formats: one list.
             kinds: self.group()?.has_exact().then_some(tables),
-            ranges: base.offset(layout.ranges),
+            ranges: base.offset(ranges),
             counts: self.at(s.counts),
             rows: env.record.dims().n_rows,
             max_blocks: step_plan.max_blocks,
             hands: self.inbox_at(ib.hands),
-            items: base.offset(layout.items),
+            items: base.offset(items),
         };
         // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.
-        unsafe { self.f.indexer.select::<Cuda>(&self.q4, env.stream, &selection) }
+        unsafe { self.f.indexer.select::<B>(&self.q4.indexer, env.stream, &selection) }
     }
 
     unsafe fn attend(
         &self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
         _n_kv: u32,
         q: DevicePtr,

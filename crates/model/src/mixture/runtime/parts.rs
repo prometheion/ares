@@ -9,9 +9,9 @@
 use std::sync::{Arc, Mutex};
 
 use ares_core::Ledger;
-use ares_cuda::{ENTRY_CELLS, MAX_BATCH};
+use ares_gpu::{ENTRY_CELLS, MAX_BATCH};
 use ares_runtime::expert_store::{
-    CudaSlots, ExpertStore, HostRegion, PIECE, RamShrink, Serve, StoreError, StorePlan, VRAM_PIECE,
+    ExpertStore, HostRegion, PIECE, RamShrink, Serve, Slots, StoreError, StorePlan, VRAM_PIECE,
     VramShrink,
 };
 use ares_runtime::{DeviceContext, DeviceModel, Model, ModelError, PinnedRam};
@@ -34,35 +34,38 @@ use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
 use super::{Qwen4Exp, pass, widest_rows};
 use crate::blocks::far::FarPool;
+use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
 use crate::qwen3vl::TowerAt;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
+use ares_gpu::Cuda;
 
 /// What the parts hand each other while they open.
-pub(super) struct Build {
+pub(super) struct Build<B: MixtureGpu = Cuda> {
     /// Per part: the VRAM it has left for slots after its dense parts and the
     /// store's tables, what it tells its peer, and its route records.
     room: Vec<u64>,
     peers: Vec<Peer>,
-    boards: Vec<Option<Arc<Board>>>,
+    boards: Vec<Option<Arc<Board<B>>>>,
     /// Per part: its device, which the pools of slots of the others let write
     /// into their memory while it is lent.
-    devices: Vec<Option<ares_cuda::Device>>,
+    devices: Vec<Option<B::Device>>,
     plan: Option<PlanBox>,
-    slots: Vec<Option<CudaSlots>>,
+    slots: Vec<Option<Slots<B>>>,
     places: Vec<Vec<ExpertAt>>,
     /// Per part: the expert slots it has in VRAM, and their bytes.
     n_slots: Vec<usize>,
     slot_bytes: Vec<u64>,
-    flow: Option<Arc<Flow>>,
+    flow: Option<Arc<Flow<B>>>,
     /// Whether a part holds the MTP block, and where its experts are.
     mtp: bool,
     mtp_place: Option<ExpertAt>,
     /// What the tiers hold, for the routers' pruning.
-    prune_mask: Option<Arc<PruneMask>>,
+    prune_mask: Option<Arc<PruneMask<B>>>,
     /// Per part: the bytes of VRAM a step wider than its own scratch runs on,
     /// where the expert slots of its device lend them, and where its input of
-    /// a half block lies in them; the multiprocessors of its device; the rows
+    /// a half block lies in them; the multiprocessors of its device and the planner's
+    /// configuration its frame is sized for (`MixtureGpu::frame_plan`); the rows
     /// of the widest step, as far as the slots can lend for it.
     lent: Vec<u64>,
     lent_at: Vec<Option<Pieces>>,
@@ -74,7 +77,7 @@ pub(super) struct Build {
     /// Per part: the most bytes of each piece that a loan takes, the lent steps' or a pass's:
     /// what the tier keeps when it gives VRAM back to the device.
     kept: Vec<Vec<u64>>,
-    multiprocessors: Vec<u32>,
+    plans: Vec<Option<(u32, B::PlanConfig)>>,
     lone_rows: u32,
     /// The most rows of a prompt read layer by layer (0: none).
     pass_rows: u32,
@@ -86,7 +89,7 @@ pub(super) struct Build {
     mtp_far: Option<Arc<Mutex<FarPool>>>,
 }
 
-impl Build {
+impl<B: MixtureGpu> Build<B> {
     /// What the parts of `n` devices have handed each other before any has
     /// arrived.
     pub(super) fn new(n: usize) -> Self {
@@ -110,7 +113,7 @@ impl Build {
             lent_pieces: vec![Vec::new(); n],
             lendable: vec![Vec::new(); n],
             kept: vec![Vec::new(); n],
-            multiprocessors: vec![0; n],
+            plans: vec![None; n],
             lone_rows: 0,
             pass_rows: 0,
             pass_sizes: Vec::new(),
@@ -129,19 +132,19 @@ struct PlanBox {
     ram_start: u64,
 }
 
-impl Qwen4Exp {
+impl<B: MixtureGpu> Qwen4Exp<B> {
     /// Opens the part of the device thread `cx` is of, the parts of the other
     /// devices at the same time on their threads.
     pub(super) fn open_part(
         &self,
-        mut cx: DeviceContext<'_>,
-    ) -> Result<Box<dyn DeviceModel>, ModelError> {
+        mut cx: DeviceContext<'_, B>,
+    ) -> Result<Box<dyn DeviceModel<B>>, ModelError> {
         self.check_setup(&cx)?;
         let (c, o) = (&self.config, &self.opts.part);
         let (index, n) = (cx.index, self.placement.n_devices());
         let tower = self.open_tower(&mut cx)?;
         let weights = Weights::load(&self.gguf, c).map_err(|e| invalid(e.to_string()))?;
-        let mut part = open::open_part(
+        let mut part = open::open_part::<B>(
             c,
             &weights,
             o,
@@ -170,7 +173,8 @@ impl Qwen4Exp {
             part.take_route(tensor.route)?;
         }
         let (peer, board, holds_mtp) = (Peer::of(&part), part.board(), block.is_some());
-        let (lent, multiprocessors) = (part.lent_bytes(), cx.device.info().multiprocessors);
+        let lent = part.lent_bytes();
+        let plan = (B::multiprocessors(cx.device), B::frame_plan(cx.device)?);
         self.meeting.meet(
             n,
             |build| {
@@ -179,7 +183,7 @@ impl Qwen4Exp {
                 if mtp_far.is_some() {
                     build.mtp_far = mtp_far.clone();
                 }
-                build.multiprocessors[index] = multiprocessors;
+                build.plans[index] = Some(plan);
                 build.room[index] = room;
                 build.peers[index] = peer;
                 build.boards[index] = Some(board);
@@ -194,14 +198,13 @@ impl Qwen4Exp {
         let (pools, devices) = {
             let build = self.meeting.lock();
             let planned = build.value.plan.as_ref().ok_or_else(|| invalid("no plan was made"))?;
-            let devices: Vec<ares_cuda::Device> =
-                build.value.devices.iter().flatten().cloned().collect();
+            let devices: Vec<B::Device> = build.value.devices.iter().flatten().cloned().collect();
             (planned.plan.device_pools(index), devices)
         };
         let mut pinned = Ledger::new("pinned RAM (booked by the engine)", u64::MAX / 2);
         let rows = o.max_rows.min(MAX_BATCH);
         let layout = &self.layout;
-        let slots = device_slots(
+        let slots = device_slots::<B>(
             cx.device,
             &devices,
             cx.ledger,
@@ -304,7 +307,7 @@ impl Qwen4Exp {
 
     /// An error when the runtime was set up for other slots, pages or rows
     /// than the model.
-    fn check_setup(&self, cx: &DeviceContext<'_>) -> Result<(), ModelError> {
+    fn check_setup(&self, cx: &DeviceContext<'_, B>) -> Result<(), ModelError> {
         let o = &self.opts.part;
         let rows = o.max_rows.max(self.opts.pass_rows);
         if cx.max_slots != o.max_slots
@@ -331,12 +334,17 @@ impl Qwen4Exp {
 
     /// The image tower, on the part that runs it, before the part and its
     /// expert slots take what is left of the device.
-    fn open_tower(&self, cx: &mut DeviceContext<'_>) -> Result<Option<TowerAt>, ModelError> {
+    fn open_tower(&self, cx: &mut DeviceContext<'_, B>) -> Result<Option<TowerAt>, ModelError> {
         match &self.text.projector {
             Some((projector, device)) if *device == cx.index => {
                 cx.ledger.reserve("image tower", projector.vram_bytes())?;
+                let (Some(device), Some(kernels)) =
+                    (B::cuda_device(cx.device), B::cuda_kernels(cx.kernels))
+                else {
+                    return Err(invalid("the image tower runs on CUDA only"));
+                };
                 let tower = projector
-                    .load(cx.device, cx.kernels)
+                    .load(device, kernels)
                     .map_err(|e| invalid(format!("the image tower: {e}")))?;
                 Ok(Some(tower))
             }
@@ -347,10 +355,10 @@ impl Qwen4Exp {
     /// The MTP block, on the part that holds the head.
     fn open_mtp(
         &self,
-        part: &Part,
+        part: &Part<B>,
         index: usize,
-        cx: &mut DeviceContext<'_>,
-    ) -> Result<Option<MtpBlock>, ModelError> {
+        cx: &mut DeviceContext<'_, B>,
+    ) -> Result<Option<MtpBlock<B>>, ModelError> {
         let (Some(draft), Some(output)) = (&self.mtp, part.output()) else { return Ok(None) };
         if index != self.head_device() {
             return Ok(None);
@@ -378,9 +386,9 @@ impl Qwen4Exp {
     /// of its newest tokens.
     fn open_dflash(
         &self,
-        part: &mut Part,
+        part: &mut Part<B>,
         index: usize,
-        cx: &mut DeviceContext<'_>,
+        cx: &mut DeviceContext<'_, B>,
     ) -> Result<Option<Arc<crate::blocks::rows::HostTable>>, ModelError> {
         let Some(file) = &self.dflash else { return Ok(None) };
         if index != self.head_device() {
@@ -406,7 +414,7 @@ impl Qwen4Exp {
     /// meeting: the slots each device's room holds (its experts and a 64th
     /// more, or the MTP block's too), the tier in RAM the engine's limit
     /// leaves, and the transit of wide steps.
-    fn plan_store(&self, build: &mut Build, ram: &PinnedRam) -> Result<(), ModelError> {
+    fn plan_store(&self, build: &mut Build<B>, ram: &PinnedRam) -> Result<(), ModelError> {
         let (c, layout) = (&self.config, &self.layout);
         let vram = layout.slot_vram(&self.placement, &build.room);
         let reader = super::super::feed::reader(&self.gguf, self.mtp.as_deref())?;
@@ -458,31 +466,36 @@ impl Qwen4Exp {
     /// the loans of wide steps and passes, the pruning mask.
     fn build_flow(
         &self,
-        build: &mut Build,
+        build: &mut Build<B>,
         ram: &PinnedRam,
-        device: &ares_cuda::Device,
+        device: &B::Device,
     ) -> Result<(), ModelError> {
         let (c, layout, n) = (&self.config, &self.layout, self.placement.n_devices());
         let serve = self.opts.serve;
         let PlanBox { plan, map, reader, ram_start } =
             build.plan.take().ok_or_else(|| invalid("no plan was made"))?;
-        let slots: Vec<CudaSlots> = build.slots.iter_mut().filter_map(Option::take).collect();
+        let slots: Vec<Slots<B>> = build.slots.iter_mut().filter_map(Option::take).collect();
         for (d, bytes) in build.slot_bytes.iter_mut().enumerate().take(n) {
             *bytes = plan.vram_bytes(d);
         }
         let reach = plan.ram_bytes() as u64;
-        let devices: Vec<ares_cuda::Device> = build.devices.iter().flatten().cloned().collect();
+        let devices: Vec<B::Device> = build.devices.iter().flatten().cloned().collect();
         // Before the tier is page-locked: the probe's memory is booked under the same limit.
-        let prices = price_in_ram(&devices, layout, self.opts.in_ram, serve, Some(ram))?;
-        let tier =
-            HostRegion::elastic(plan.ram_bytes(), ram_start as usize, ram.expert_pieces(device))
-                .map_err(|e| invalid(e.to_string()))?;
+        let prices = price_in_ram::<B>(&devices, layout, self.opts.in_ram, serve, Some(ram))?;
+        let tier = HostRegion::elastic(
+            plan.ram_bytes(),
+            ram_start as usize,
+            ram.expert_pieces(device.host()),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
         // Cores for the threads that drive the step: the conductor and
         // one for each device.
         let cpu = (serve != Serve::Stream)
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
+        super::super::feed::check_resident(&store, &devices, c.experts().count)
+            .map_err(ModelError::from)?;
         let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
         if let Some(log) = &self.log {
             for line in &lines {
@@ -574,18 +587,19 @@ impl Qwen4Exp {
     /// plan's estimate may hold more) and where each device's slots lend it
     /// (always the same slots); and the widest prompt read layer by layer, its
     /// kept rows in what every device's slots can lend.
-    fn lend(&self, build: &mut Build, store: &ExpertStore<CudaSlots>) -> Result<(), ModelError> {
+    fn lend(&self, build: &mut Build<B>, store: &ExpertStore<Slots<B>>) -> Result<(), ModelError> {
         let (c, o, n) = (&self.config, &self.opts.part, self.placement.n_devices());
         let own = o.own_rows();
         for (d, lendable) in build.lendable.iter_mut().enumerate().take(n) {
             *lendable = store.lendable_pieces(d);
         }
-        let lent_of = |build: &Build, d: usize, rows: u32| {
+        let lent_of = |build: &Build<B>, d: usize, rows: u32| {
             let PartPlan { role, first, shares, head, peers } = self.placement.part(c, d);
             let shape = PartShape { role, first, shares, head, peers };
             let opts = Options { max_rows: rows, own_rows: own, ..o.clone() };
-            let mp = build.multiprocessors[d];
-            let frame = Frame::new_in(c, &opts, &shape, mp, &build.lendable[d])?;
+            let (mp, plan) =
+                build.plans[d].ok_or_else(|| invalid("a part of the runtime has not opened"))?;
+            let frame = Frame::new_for(c, &opts, &shape, mp, &build.lendable[d], plan)?;
             Ok::<_, ModelError>(frame.lent_pieces().map(|pieces| (pieces, frame.lent_raw())))
         };
         let asked = if build.lent.iter().any(|b| *b > 0) { o.max_rows } else { own };
@@ -715,6 +729,6 @@ fn shrink_line(shrink: &RamShrink) -> String {
 }
 
 /// The meeting of the parts of `n` devices while they open.
-pub(super) fn meeting(n: usize) -> Meeting<Build> {
+pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
     Meeting::new(Build::new(n))
 }

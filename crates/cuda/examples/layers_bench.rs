@@ -22,9 +22,10 @@
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
-    LayerKernels, NormKind, OutputGate, RecurrentShape, Result, RopeParams, Segment, StateFormat,
-    StepDims, StepRecord, Stream, Wait, devices,
+    AttentionShape, CommitSet, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device,
+    DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows, LayerKernels, NormKind, OutputGate,
+    RecurrentShape, Result, RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream, Wait,
+    devices,
 };
 use ares_quant::act;
 
@@ -334,7 +335,8 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                     0
                 };
                 rig.layers
-                    .delta_window(
+                    .delta_window_on(
+                        DeltaPath::Rows,
                         &rig.stream,
                         step.ptr(),
                         rec.dims(),
@@ -360,6 +362,72 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool) {
                 + f64::from(c.rows()) * f64::from(kd + vd) * 4.0 * 0.5;
             (us, gbs(state_bytes + io, us))
         });
+    }
+    // The direct rows of a prompt row by row against the chunks, with the value heads of the
+    // 27B (48) and of the 35B-A3B (32), 16 key heads; the chunks in every stripe width and as
+    // `delta_window` picks them.
+    for n_v_heads in [48u32, 32] {
+        let shape = RecurrentShape { n_v_heads, ..SHAPE };
+        let chosen = rig
+            .layers
+            .delta_path(shape, StepDims { n_rows: 1024, n_segs: 1, max_seg_rows: 1024, n_out: 1 });
+        let mut paths = vec![(format!("delta rows, {n_v_heads} heads"), DeltaPath::Rows)];
+        for stripe in DELTA_CHUNK_STRIPES {
+            paths.push((
+                format!("delta chunks v{stripe}, {n_v_heads} heads"),
+                DeltaPath::Chunks { min_rows: DELTA_CHUNK_ROWS, stripe },
+            ));
+        }
+        for format in [StateFormat::F32, StateFormat::F16] {
+            for (label, path) in &paths {
+                let picked = match (chosen, path) {
+                    (DeltaPath::Chunks { stripe: a, .. }, DeltaPath::Chunks { stripe: b, .. }) => {
+                        a == *b
+                    }
+                    _ => false,
+                };
+                let name = format!("{label} {format:?}{}", if picked { " *" } else { "" });
+                add(&name, &mut |c| {
+                    let rec = record(c, true);
+                    let step = rig.buf(rec.as_bytes().len() as u64, 0);
+                    step.write(0, rec.as_bytes()).unwrap();
+                    let (state, stride_bytes) = match format {
+                        StateFormat::F32 => (&delta32, 4u64),
+                        StateFormat::F16 => (&delta16, 2u64),
+                    };
+                    let us = rig.time(iters(c), |i| unsafe {
+                        let off = if with_state_rotation {
+                            u64::from(i) % LAYERS as u64
+                                * u64::from(max_seqs)
+                                * delta_stride
+                                * stride_bytes
+                        } else {
+                            0
+                        };
+                        rig.layers
+                            .delta_window_on(
+                                *path,
+                                &rig.stream,
+                                step.ptr(),
+                                rec.dims(),
+                                shape,
+                                format,
+                                q_out.ptr(),
+                                kv_out.ptr(),
+                                alpha.ptr(),
+                                beta.ptr(),
+                                dt.ptr(),
+                                ssm_a.ptr(),
+                                state.ptr().offset(off),
+                                delta_stride,
+                                out.ptr(),
+                            )
+                            .unwrap()
+                    });
+                    (us, 0.0)
+                });
+            }
+        }
     }
     for (name, format) in [
         ("delta_commit f32 (all rows)", StateFormat::F32),
@@ -504,6 +572,7 @@ fn decode_configs() -> Vec<Config> {
 fn prompt_configs() -> Vec<Config> {
     vec![
         Config { label: "256 rows".into(), seqs: 1, rows_per_seq: 256 },
+        Config { label: "512 rows".into(), seqs: 1, rows_per_seq: 512 },
         Config { label: "1024 rows".into(), seqs: 1, rows_per_seq: 1024 },
         Config { label: "2048 rows".into(), seqs: 1, rows_per_seq: 2048 },
     ]

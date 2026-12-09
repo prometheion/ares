@@ -20,8 +20,8 @@ use super::backend::{
     StepRecord,
 };
 use super::{
-    Chain, F16_OUTPUT_LIMIT, Gpu, Mode, ROUNDED_EVERY_ROW, add_residual, delta_shapes,
-    embed_gather, gpus,
+    CHUNK_LIMIT, Chain, F16_OUTPUT_LIMIT, Gpu, Mode, ROUNDED_EVERY_ROW, add_residual, chunked_from,
+    delta_shapes, embed_gather, gpus,
 };
 use crate::common::helpers::{Rng, model_path, rel_l2, rel_max};
 
@@ -310,6 +310,10 @@ fn recurrent_protocol(
     ];
     let (mut worst_out, mut worst_conv, mut worst_state) = (0.0f64, 0.0f64, 0.0f64);
     let mut f16_off = 0usize;
+    // The sequences whose state went through the delta rule's chunks (`chunked_from`).
+    let chunked_from = chunked_from(gpu);
+    let mut chunked = [false; 5];
+    let mut f16_off_chunked = 0usize;
     for (step_no, step) in steps.iter().enumerate() {
         // Rows of the step.
         let mut segments = Vec::new();
@@ -371,6 +375,10 @@ fn recurrent_protocol(
                     kv_b.ptr(),
                 )
                 .unwrap();
+        }
+        // Read before the delta rule: its chunks keep their products in place of q and k.
+        let (got_q, got_kv) = (gpu.read(&q_b, n * kd), gpu.read(&kv_b, n * (kd + vd)));
+        unsafe {
             layers
                 .delta_window(
                     &gpu.stream,
@@ -403,9 +411,11 @@ fn recurrent_protocol(
                 )
                 .unwrap();
         }
-        let (got_q, got_kv, got_out) =
-            (gpu.read(&q_b, n * kd), gpu.read(&kv_b, n * (kd + vd)), gpu.read(&out_b, n * vd));
+        let got_out = gpu.read(&out_b, n * vd);
         for (i, s) in step.iter().enumerate() {
+            if s.direct && s.rows as u32 >= chunked_from {
+                chunked[i] = true;
+            }
             let r0 = segments[i].row0 as usize;
             let w = &windows[i];
             let e_q = rel_max(&got_q[r0 * kd..(r0 + s.rows) * kd], &w.q);
@@ -419,6 +429,7 @@ fn recurrent_protocol(
             // compute a few f32 steps apart to different neighbours, and the rows after it
             // go on from there ([`F16_OUTPUT_LIMIT`]).
             let limit = if format == StateFormat::F32 { 5e-5 } else { F16_OUTPUT_LIMIT };
+            let limit = if chunked[i] { CHUNK_LIMIT } else { limit };
             assert!(e_out < limit, "step {step_no} seq {i}: delta output {e_out}");
             worst_out = worst_out.max(e_out);
             worst_conv = worst_conv.max(e_q.max(e_kv));
@@ -474,6 +485,7 @@ fn recurrent_protocol(
             let e_conv = rel_max(&got_conv[slot * conv_stride..][..conv_len], &seq.window);
             let e_state = rel_max(&got_delta[slot * delta_stride..][..delta_len], &seq.s);
             let limit = if format == StateFormat::F32 { 2e-5 } else { 2e-3 };
+            let limit = if chunked[i] { CHUNK_LIMIT } else { limit };
             assert!(e_conv < 1e-6, "step {step_no} seq {i}: conv window {e_conv}");
             assert!(e_state < limit, "step {step_no} seq {i}: matrices {e_state}");
             worst_state = worst_state.max(e_state);
@@ -481,19 +493,24 @@ fn recurrent_protocol(
             let pad = &got_delta[slot * delta_stride + delta_len..][..64];
             assert!(pad.iter().all(|v| *v == 0.0), "the kernel wrote past a slot");
             if format == StateFormat::F16 {
-                // How many elements the two computations rounded to different f16 values.
+                // How many elements the two computations rounded to different f16 values; the
+                // chunks sum in another order and round once, so theirs are counted apart.
                 let off = got_delta[slot * delta_stride..][..delta_len]
                     .iter()
                     .zip(&seq.s)
                     .filter(|(g, w)| g != w)
                     .count();
-                f16_off = f16_off.max(off);
+                if chunked[i] {
+                    f16_off_chunked = f16_off_chunked.max(off);
+                } else {
+                    f16_off = f16_off.max(off);
+                }
             }
         }
     }
     if format == StateFormat::F16 {
         eprintln!(
-            "{variant}: at most {f16_off} of {delta_len} matrix elements of a sequence differ from the reference's"
+            "{variant}: at most {f16_off} of {delta_len} matrix elements of a sequence differ from the reference's ({f16_off_chunked} after chunks)"
         );
     }
     (worst_out, worst_conv, worst_state)

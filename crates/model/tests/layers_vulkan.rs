@@ -126,6 +126,12 @@ const ROUNDED_EVERY_ROW: bool = true;
 /// that (CUDA's twin takes 5e-4), so a return of the driver's rounding fails here.
 const F16_OUTPUT_LIMIT: f64 = 2e-4;
 
+/// Vulkan's delta rule walks every segment row by row: no chunks, no limits of theirs.
+fn chunked_from(_gpu: &Gpu) -> u32 {
+    u32::MAX
+}
+const CHUNK_LIMIT: f64 = 0.0;
+
 /// The layer kernels with each shape of the delta rule the tests run in `format`: every
 /// compiled shape, in both formats.
 fn delta_shapes(gpu: &Gpu, _format: StateFormat) -> Vec<(&'static str, LayerKernels)> {
