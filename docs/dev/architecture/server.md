@@ -674,8 +674,8 @@ devices cannot do, a context that fits nowhere) is found when the model is
 loaded, and is then the reason of a failed load.
 
 *A request and its model* (`crates/server/src/models.rs`). The `model` of a
-request is an id or an alias; anything else is a 404 `model_not_found` that
-lists the ids. A request that names none (the field missing, null or empty) gets
+request is an id or an alias; with several models anything else is a 404
+`model_not_found` that lists the ids. A request that names none (the field missing, null or empty) gets
 the one model of the server, and with several it is a 400 that lists the ids: one
 rule, `routes::wanted`, for every route (the chat reader leaves the name empty,
 `routes::model_of` and the routes that read `?model=` apply the rule). A server

@@ -340,12 +340,22 @@ async fn a_server_of_one_model_serves_every_name_and_loads_by_name_alone() {
     assert_eq!(w.models.loaded("whatever").await.unwrap().id(), "only");
     assert_eq!(w.machine.log(), ["load only"]);
     // What is loaded and unloaded is named: a name no preset has does nothing.
-    assert_eq!(
-        w.models.ask_unload("whatever"),
-        Err(AcquireError::NotFound { model: "whatever".into(), available: vec!["only".into()] })
-    );
+    let not_found =
+        || Err(AcquireError::NotFound { model: "whatever".into(), available: vec!["only".into()] });
+    assert_eq!(w.models.ask_unload("whatever"), not_found());
+    assert_eq!(w.models.ask_load("whatever"), not_found());
     assert!(w.models.preset("whatever").is_none());
     assert!(w.is("only", "loaded"));
+
+    // What a route says of the model it took is read from that model's preset, not from the
+    // name the request gave.
+    let w = world("[only]\nmodel = /only.gguf\ncontext = 4\nparallel = 8\n", &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    drop(w.models.acquire("only").await.unwrap());
+    let (status, props) = json(get(&app, "/props?model=whatever").await).await;
+    assert_eq!(status, 200, "{props}");
+    assert_eq!(props["model"], "only");
+    assert_eq!(props["total_slots"], 8, "{props}");
 
     // A model that is not loaded is not loaded for a name that is not its own.
     let w = world("[only]\nmodel = /only.gguf\ncontext = 4\nload-on-startup = false\n", &[10]);

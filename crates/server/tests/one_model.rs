@@ -210,10 +210,16 @@ async fn the_routes_that_read_the_model_from_the_query_follow_the_same_rule() {
     }
     // The scripted engine has no metrics: 501 is the answer of the model, so the name was taken.
     assert_eq!(get(&app, "/metrics").await.status(), StatusCode::NOT_IMPLEMENTED);
-    // A name the one model does not have is the one model, here too.
-    for path in ["/props?model=nope", "/slots?model=nope"] {
-        assert_eq!(get(&app, path).await.status(), StatusCode::OK, "{path}");
-    }
+    // A name the one model does not have is the one model, here too, and what is said of it
+    // is said of the model by its id.
+    let (status, props) = json(get(&app, "/props?model=nope").await).await;
+    assert_eq!(status, StatusCode::OK, "{props}");
+    assert_eq!(
+        (props["model"].as_str(), props["model_alias"].as_str(), props["role"].as_str()),
+        (Some("mock"), Some("mock"), Some("model")),
+        "{props}"
+    );
+    assert_eq!(get(&app, "/slots?model=nope").await.status(), StatusCode::OK);
     assert_eq!(get(&app, "/metrics?model=nope").await.status(), StatusCode::NOT_IMPLEMENTED);
     let (_, app) = serve(&["mock", "mock-2"]).await;
     // The server's own properties, not a model's, for a router.

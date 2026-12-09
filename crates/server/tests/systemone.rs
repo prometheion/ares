@@ -493,6 +493,38 @@ async fn several_requests_in_one_body_are_answered_together_in_their_order() {
 }
 
 #[tokio::test]
+async fn a_batch_whose_requests_all_name_their_model_is_answered_with_the_body_s_model() {
+    let item = |model: &str| json!({"model": model, "questions": {"q": {"type": "noul"}}});
+    // One model: every name in the body is its own, and the answer says its id.
+    let engine = deciding();
+    let body = json!({"model": "gpt-4", "requests": [item("nope"), item("mock")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["model"], "mock");
+    assert!(engine.decided().iter().all(|request| request.model == "mock"));
+
+    // Two models: the body's name is nobody's, and nothing of the batch runs.
+    let two = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 2 },
+    ];
+    let engine = MockEngine::with_models(
+        two,
+        Plan::Reject(EngineError::Unsupported("no generation".into())),
+        DecisionPlan::Script(vec![deliver_with(favour_the_first)]),
+    );
+    let body = json!({"model": "nope", "requests": [item("mock"), item("mock-2")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert!(engine.decided().is_empty(), "nothing of a refused batch runs");
+    // Without a model in the body, the answer names the first request's.
+    let body = json!({"requests": [item("mock-2"), item("mock")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["model"], "mock-2");
+}
+
+#[tokio::test]
 async fn a_batch_is_checked_whole_before_any_of_it_runs() {
     // Two models, so that the name no model has in the last case is refused: one model alone
     // serves every name (#284).

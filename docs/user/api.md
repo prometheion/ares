@@ -58,7 +58,7 @@ refuse with the same code and are logged as refusals, a warning).
 | 400 | a field the server does not serve, a wrong value, a prompt longer than the context (`context_length_exceeded`), an image without `--mmproj` |
 | 401 | a key is missing or wrong (with `WWW-Authenticate: Bearer`, except on `/v1/messages`) |
 | 403 | a `Host` or a web page's `Origin` the server does not answer to (see [Keys and access](#keys-and-access)) |
-| 404 / 405 | an unknown route or model / a wrong method |
+| 404 / 405 | an unknown route, or a model no model has (with several models served) / a wrong method |
 | 408 / 413 | the body did not arrive within `--timeout` / the body is larger than 64 MiB |
 | 503 | `overloaded` with `Retry-After: 1` (the `--queue` is full), `model_load_failed`, `model_not_loaded` (`/tokenize` and `/detokenize` without a `model`, when the model is not loaded), the server is stopping, `restarting` with `Retry-After: 10` (an engine was stuck in a step and the server restarts in place, `--watchdog`) |
 | 507 | `insufficient_memory` with `Retry-After: 1`: the RAM limit (`--ram`) had no room for the request's state beyond VRAM while it ran, with the prompt cache given up; the request ended (in a stream, as an error event), the model serves on |
@@ -430,8 +430,8 @@ thinking off, read at the first token of the reply as vLLM's and Flide's
 `/v1/systemone` read a chat model. The questions share the state: it is
 computed once (or found in the prompt cache) and forked into the questions.
 Errors are Flide's: 422 with `{"detail": [{"loc", "msg", "type"}]}` for a
-request that cannot be served as written, 404 for a model that is not served,
-429 with `Retry-After` when the line is full, else `{"detail": "..."}`. The
+request that cannot be served as written, 404 for a model that is not served
+(with several models served), 429 with `Retry-After` when the line is full, else `{"detail": "..."}`. The
 query takes `debias` and `debug`, which a chat model has no use for. Images
 are refused (422); there is no streaming. Every answer carries
 `x-typesafe-request-id` (the client's, or one of the server's).

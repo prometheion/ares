@@ -27,8 +27,8 @@
 //!   `cached_tokens` of the prefix the prefix cache held).
 //! * **Errors** are Flide's: 422 with `{"detail": [{"loc", "msg", "type"}]}`
 //!   for a request that cannot be served as written (the messages of Flide's
-//!   checks, the place in the body), 404 for a model that is not served, 429
-//!   when the line is full, and `{"detail": "..."}` with the status of the
+//!   checks, the place in the body), 404 for a model that is not served (with
+//!   several models served), 429 when the line is full, and `{"detail": "..."}` with the status of the
 //!   other routes for everything else. The query takes Flide's `debias` (a
 //!   whole number) and `debug` (a boolean), checked and not used: a chat model
 //!   has no calibration.
@@ -669,7 +669,22 @@ async fn run(
     }
     let main_id = match main_id {
         Some(id) => id,
-        None => main().unwrap_or_else(|_| named[0].clone()),
+        // Every request named a model of its own: the answer names the body's
+        // model, which is held like the others, so that a body with a model
+        // that is not served runs nothing. A body that names none is answered
+        // with the first request's model.
+        None => match model.as_deref().filter(|name| !name.is_empty() && *name != DEFAULT_MODEL) {
+            Some(_) => {
+                let requested = main()?;
+                let mut name = requested.clone();
+                let lease = model_of(app, &mut name).await.map_err(|e| match e.status {
+                    StatusCode::NOT_FOUND => not_served(&requested, &app.models.offered()),
+                    _ => Refusal::from_api(e, body_loc()),
+                })?;
+                lease.id().to_owned()
+            }
+            None => leases[&named[0]].id().to_owned(),
+        },
     };
     let mut runs = Vec::with_capacity(asked.len());
     for (i, (request, requested)) in asked.into_iter().zip(named).enumerate() {
