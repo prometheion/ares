@@ -272,6 +272,14 @@ pub(super) struct Speed {
     pub short: Vec<(usize, f64)>,
 }
 
+/// What a drafter may cost prompts and short answers ([`Speed::pays_against`]): where either is
+/// surely slower with it, the drafter pays only where that cost (the mean) is at most `COST` and
+/// its answers are faster, at the least, by `GAIN_PER_COST` times the cost. On two 12 GiB cards
+/// Qwen4 35B-A3B's MTP block makes answers 45 % faster and prompts 2 to 3 % slower
+/// (docs/dev/experiments/qwen4-35b.md, 2026-12-09): such a block drafts.
+const COST: f64 = 0.05;
+const GAIN_PER_COST: f64 = 4.0;
+
 /// The prompt's reads.
 const PROMPTS: usize = 3;
 
@@ -420,8 +428,8 @@ impl Speed {
     /// measured as `plain` on the same texts: its answers are surely faster (the mean of the
     /// logarithms of the rates' ratios, text by text, above 0 by its one-sided 95 % bound), and
     /// neither its prompt (the difference of the mean logarithms of the reads within the bound of
-    /// their spread) nor its short answers (text by text) are surely slower. With the reasons, in
-    /// words.
+    /// their spread) nor its short answers (text by text) are surely slower, or by little against
+    /// what the answers gain ([`COST`], [`GAIN_PER_COST`]). With the reasons, in words.
     pub fn pays_against(&self, plain: &Self) -> (bool, String) {
         let paired = |mine: &[(usize, f64)], theirs: &[(usize, f64)]| -> Vec<f64> {
             mine.iter()
@@ -443,14 +451,19 @@ impl Speed {
             _ => None,
         };
         let faster = decode - decode_half > 0.0;
-        let not_slower = prompt.is_none_or(|(d, half)| d + half >= 0.0)
-            && short.is_none_or(|(d, half)| d + half >= 0.0);
+        // What prompts and short answers surely lose, as a share of their speed: the mean.
+        let surely = |found: Option<(f64, f64)>| {
+            found.filter(|(d, half)| d + half < 0.0).map(|(d, _)| 1.0 - d.exp())
+        };
+        let cost = surely(prompt).into_iter().chain(surely(short)).fold(0.0, f64::max);
+        let gain = (decode - decode_half).exp() - 1.0;
+        let affordable = cost <= COST && gain >= GAIN_PER_COST * cost;
         let range = |found: Option<(f64, f64)>| {
             found.map_or("unmeasured".to_owned(), |(d, half)| {
                 format!("{:+.1} % ({:+.1} % at the most)", pct(d), pct(d + half))
             })
         };
-        let said = format!(
+        let mut said = format!(
             "answers {:+.1} % ({:+.1} % at the least, {} texts), prompts {}, short answers {}",
             pct(decode),
             pct(decode - decode_half),
@@ -458,7 +471,17 @@ impl Speed {
             range(prompt),
             range(short),
         );
-        (faster && not_slower, said)
+        if cost > 0.0 {
+            said += &format!(
+                "; a sure cost of {:.1} %, {} what a drafter may cost (at most {:.0} %, and the \
+                 answers {:.0} times as much faster at the least)",
+                cost * 100.0,
+                if affordable { "within" } else { "beyond" },
+                COST * 100.0,
+                GAIN_PER_COST,
+            );
+        }
+        (faster && affordable, said)
     }
 }
 
@@ -526,10 +549,10 @@ mod tests {
         // Faster on some, slower on others: not surely faster.
         let mixed = of(&[36.0, 28.0, 38.5, 29.0, 36.3, 28.0], &[1000.0, 1000.0, 1000.0]);
         assert!(!mixed.pays_against(&plain).0);
-        // Faster answers, surely slower prompts.
+        // Faster answers, surely slower prompts: by a tenth, more than a drafter may cost.
         let slow = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[900.0, 905.0, 895.0]);
         let (pays, said) = slow.pays_against(&plain);
-        assert!(!pays, "{said}");
+        assert!(!pays && said.contains("a sure cost of 10.0 %, beyond"), "{said}");
         // Faster answers, surely slower short answers.
         let late = Speed { short: vec![(0, 0.7), (1, 0.75), (2, 0.65)], ..fast.clone() };
         let (pays, said) = late.pays_against(&plain);
@@ -537,6 +560,43 @@ mod tests {
         // Too few answers say nothing.
         assert!(!of(&[40.0], &[]).pays_against(&plain).0);
         assert_eq!(t95(8), 1.895);
+    }
+
+    /// The edges of what a drafter may cost ([`COST`], [`GAIN_PER_COST`]): prompts or short
+    /// answers surely slower by at most 5 %, where the answers are faster by at least four times
+    /// that. The measurements are without spread, so that "surely" is the mean itself.
+    #[test]
+    fn a_drafter_may_cost_prompts_a_little_where_its_answers_gain_much_more() {
+        let plain = Speed {
+            decode: (0..6).map(|at| (at, 30.0 + at as f64)).collect(),
+            prompt: vec![1000.0; 3],
+            short: vec![(0, 1.0), (1, 1.1), (2, 0.9)],
+        };
+        let with = |gain: f64, prompt: f64, short: f64| Speed {
+            decode: plain.decode.iter().map(|(at, rate)| (*at, rate * gain)).collect(),
+            prompt: vec![1000.0 * prompt; 3],
+            short: plain.short.iter().map(|(at, rate)| (*at, rate * short)).collect(),
+        };
+        let pays = |gain, prompt, short| with(gain, prompt, short).pays_against(&plain);
+        // Answers 30 % faster: prompts up to 5 % slower.
+        let (yes, said) = pays(1.30, 0.951, 1.0);
+        assert!(yes && said.contains("a sure cost of 4.9 %, within"), "{said}");
+        let (no, said) = pays(1.30, 0.949, 1.0);
+        assert!(!no && said.contains("a sure cost of 5.1 %, beyond"), "{said}");
+        // Answers 10 % faster: up to 2.5 %, a fourth of it.
+        assert!(pays(1.10, 0.976, 1.0).0);
+        assert!(!pays(1.10, 0.974, 1.0).0);
+        // Short answers the same.
+        assert!(pays(1.30, 1.0, 0.97).0);
+        assert!(!pays(1.10, 1.0, 0.97).0);
+        assert!(!pays(1.30, 1.0, 0.94).0);
+        // The larger of the two costs counts.
+        assert!(!pays(1.10, 0.99, 0.97).0);
+        // No cost: any sure gain.
+        let (yes, said) = pays(1.01, 1.0, 1.0);
+        assert!(yes && !said.contains("sure cost"), "{said}");
+        // Answers no faster: no cost is paid for nothing.
+        assert!(!pays(1.0, 0.99, 1.0).0);
         assert_eq!(t95(100), 1.645);
     }
 }
