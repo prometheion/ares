@@ -30,6 +30,27 @@ of the test models cover 17 types. The other 11 (q4_0, q4_1, q5_0, q5_1,
 q2_K, iq1_s, tq1_0, tq2_0, mxfp4, nvfp4, q1_0) are tested on generated blocks
 only, because no model at hand carries them.
 
+**Two products in one launch.** The products of a decode step of 64 rows or fewer are
+bound by the latency of a launch, not by their bytes (#265): the shared expert's gate
+and up of Qwen4-35B-A3B (512 x 2048 Q8_0) take about 4 us each on an RTX 4070 for
+1 MB. `Kernels::matvec_two` (`kernels/mmvq_two.cu`) runs two matrices of one type on
+the same activations, an F32 matrix beside them (the shared expert's scalar gate) and,
+optionally, the first one's outputs scaled by `sigmoid` of a gate (the shared
+expert's down product written already scaled), in one launch: the thread blocks of
+each are those of its own launch and compute with the same code (`ares_mmvq_tile`,
+`ares_mmvf_tile`), so the outputs have the bits of the separate launches
+(`tests/mmvq_two.rs`). Measured 2026-12-08 with `examples/two_bench.rs` (Q8_0,
+1 row; RTX 4070 / RTX 3060): gate, up and scalar gate 14.1 -> 7.1 / 17.5 -> 9.6 us;
+down and gate 6.1 -> 3.3 / 7.9 -> 6.5 us; two of 512 x 2048 9.9 -> 6.9 / 11.8 ->
+9.2 us; two of 32 x 2048 8.5 -> 3.4 / 9.5 -> 4.5 us; at 8 rows the gains are larger.
+The mixture's decode steps use it (`model/src/mixture/part/two.rs`): the shared expert
+of a part that routes in three launches where it took six, and through
+`pipeline/halves.rs`'s `Ops::product_two` the recurrent block's qkv and z, its beta and
+alpha, attention's K and V and the indexer's query and key in pairs. The dense pipeline
+keeps two launches (the trait's default). The generic mixture reaches it through
+`ares_gpu::Kernels::matvec_two`; Vulkan has no such kernel yet (`has_matvec_two` is
+false there, the call is refused), so the mixture on Vulkan makes the separate launches.
+
 Measured 2026-11-10 against the memory limit of each card (479 GB/s on the
 RTX 4070, 341 GB/s on the RTX 3060, measured with a plain reading kernel), at
 17408 x 5120, in percent of the limit, with the decode kernels alone (the tool

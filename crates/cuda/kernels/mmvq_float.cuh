@@ -71,21 +71,17 @@ struct AresBF16 {
     }
 };
 
-// y[b][r] = sum over c of W[r][c] * x[b][c]; the arguments are those of ares_mmvq,
-// `aq` the prepared activations (the f32 copy is what is read).
+// The outputs of one tile of rows (WARPS * ROWS rows) of y = W x, as ares_mmvq_tile
+// (mmvq.cuh) for the float types: `x` is the f32 copy of the activations, `scale` as there.
 template <class T, int WARPS, int ROWS>
-static __device__ __forceinline__ void ares_mmvf(
-    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
-    const float* __restrict__ x =
-        reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
+static __device__ __forceinline__ void ares_mmvf_tile(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t tile, const float* __restrict__ scale) {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
     const size_t row_bytes = static_cast<size_t>(n_in) * T::ELEM_BYTES;
     const bool vector_path = (n_in % 8 == 0) && ((reinterpret_cast<uintptr_t>(w) | row_bytes) & 15) == 0;
-    const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
-
-    for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+    {
         const uint32_t row0 = (tile * WARPS + warp) * ROWS;
         const uint8_t* wrow[ROWS];
 #pragma unroll
@@ -169,11 +165,26 @@ static __device__ __forceinline__ void ares_mmvf(
                 if (b < static_cast<int>(n_batch)) {
                     const float total = ares_warp_sum(acc[r][b]);
                     if (lane == 0 && row0 + r < n_out) {
-                        y[static_cast<size_t>(b) * n_out + row0 + r] = total;
+                        y[static_cast<size_t>(b) * n_out + row0 + r] =
+                            scale == nullptr ? total : total * ares_sigmoid(scale[b]);
                     }
                 }
             }
         }
+    }
+}
+
+// y[b][r] = sum over c of W[r][c] * x[b][c]; the arguments are those of ares_mmvq,
+// `aq` the prepared activations (the f32 copy is what is read).
+template <class T, int WARPS, int ROWS>
+static __device__ __forceinline__ void ares_mmvf(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    const float* __restrict__ x =
+        reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
+    const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
+    for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        ares_mmvf_tile<T, WARPS, ROWS>(w, x, y, n_in, n_out, n_batch, tile, nullptr);
     }
 }
 

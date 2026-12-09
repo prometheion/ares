@@ -102,6 +102,25 @@ pub(crate) trait Ops {
         x: Input,
         y: DevicePtr,
     ) -> Result<(), ModelError>;
+    /// `ya = a x` and `yb = b x` for the step's rows: two products of one input, which a part
+    /// may run in one launch (the mixture's decode steps, #265). By default the two products,
+    /// independent of each other.
+    unsafe fn product_two(
+        &self,
+        env: &Self::Env<'_>,
+        a: &Mat,
+        ya: DevicePtr,
+        b: &Mat,
+        yb: DevicePtr,
+        x: Input,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.product(env, a, x, ya)?;
+            self.independent(env);
+            self.product(env, b, x, yb)
+        }
+    }
     /// Prepares `x` (`n_in` values a row) as the products of `mats` read it ([`Input::Core`]).
     unsafe fn prepare_for(
         &self,
@@ -225,13 +244,9 @@ pub(crate) fn recurrent<P: Ops>(
     // (the trait's contract); the kept buffers of a step that verifies drafts hold its rows.
     unsafe {
         part.prepare_input(env)?;
-        part.product(env, &r.qkv, Input::Half, io.qkv)?;
+        part.product_two(env, &r.qkv, io.qkv, &r.z, z, Input::Half)?;
         part.independent(env);
-        part.product(env, &r.z, Input::Half, z)?;
-        part.independent(env);
-        part.product(env, &r.beta, Input::Half, io.beta)?;
-        part.independent(env);
-        part.product(env, &r.alpha, Input::Half, io.alpha)?;
+        part.product_two(env, &r.beta, io.beta, &r.alpha, io.alpha, Input::Half)?;
         part.mark(env, Mark::Products)?;
         part.recurrent_window(env, at, &io, q, o, r)?;
         part.gated_norm(env, r, o, z)?;
@@ -275,18 +290,16 @@ pub(crate) fn attend<P: Ops>(
         // and nothing below looks at what comes of them.
         if !keys_only {
             part.product(env, &a.q, Input::Half, qg)?;
-            if let Some((ix, iq, _)) = index {
-                part.independent(env);
-                part.product(env, &ix.q, Input::Half, iq)?;
-            }
             part.independent(env);
         }
-        part.product(env, &a.k, Input::Half, k_raw)?;
-        part.independent(env);
-        part.product(env, &a.v, Input::Half, v)?;
-        if let Some((ix, _, raw)) = index {
+        part.product_two(env, &a.k, k_raw, &a.v, v, Input::Half)?;
+        if let Some((ix, iq, raw)) = index {
             part.independent(env);
-            part.product(env, &ix.k, Input::Half, raw)?;
+            if keys_only {
+                part.product(env, &ix.k, Input::Half, raw)?;
+            } else {
+                part.product_two(env, &ix.q, iq, &ix.k, raw, Input::Half)?;
+            }
         }
         part.mark(env, Mark::Products)?;
         part.attention_prep(env, shape, qg, k_raw, a, q, Some(gate), k)?;

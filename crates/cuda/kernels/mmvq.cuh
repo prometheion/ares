@@ -43,6 +43,7 @@
 #include "common.cuh"
 #include <type_traits>
 
+#include "layer_math.cuh"
 #include "quantize_act.cuh"
 
 // Loads of weights. Every weight byte is read once, so caching it in L1 would only
@@ -129,39 +130,21 @@ struct AresUnroll<T, std::void_t<decltype(T::UNROLL)>> {
 // memory, which is the codebook (DECODE_WALK_TABLE_BYTES in src/kernels.rs, the same number).
 #define ARES_MMVQ_WALK_TABLE_BYTES 16384
 
-// y[b][r] = sum over c of W[r][c] * x[b][c], for b < n_batch, r < n_out.
-//
-//   w   n_out rows of n_in / BLOCK_VALUES blocks, 16-byte aligned
-//   aq  the int8 values of the quantized activations (n_batch rows of n_in)
-//   y   n_batch rows of n_out f32 values
-//
-// Grid: ceil(n_out / (WARPS * ROWS)) blocks of WARPS * 32 threads; for a type that walks
-// (ARES_MMVQ_WALK_TABLE_BYTES) up to that many, each block taking several tiles of rows.
+// The outputs of one tile of rows (WARPS * ROWS rows) of y = W x, for b < n_batch: what a
+// thread block of ares_mmvq computes for tile `tile`. `smem` holds the type's codebook,
+// `ad` the (d, s) pairs of the activations. With `scale` (not null) each output of batch
+// row b is multiplied by sigmoid(scale[b]), as ares_q4_gate_scale does (q4_mixer.cuh): the
+// shared expert of qwen4exp, scaled by its scalar gate as its down product is written
+// (mmvq_two.cu). The plain kernels pass a null constant, which the compiler folds away.
 template <class T, int WARPS, int ROWS>
-static __device__ __forceinline__ void ares_mmvq(
-    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+static __device__ __forceinline__ void ares_mmvq_tile(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, const float2* __restrict__ ad,
+    float* __restrict__ y, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t tile,
+    const uint8_t* smem, const float* __restrict__ scale) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
-
-    // A codebook goes to shared memory once per thread block: lookups with a
-    // different index in every lane are conflict-limited there and would touch
-    // many cache lines in global memory.
-    __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
-    if (T::SMEM_BYTES > 0) {
-        T::init(smem, threadIdx.x, WARPS * 32);
-        __syncthreads();
-    }
-
-    const float2* __restrict__ ad =
-        reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_batch) * n_in));
-
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
-
-    // Thread blocks walk the tiles of rows (WARPS * ROWS rows each) in steps of the
-    // grid, so that a grid smaller than the matrix amortises the codebook copy.
-    const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
-    const auto rows_of_tile = [&](const uint32_t tile) {
+    {
         const uint32_t row0 = (tile * WARPS + warp) * ROWS;
         const uint32_t blocks_per_row = n_in / T::BLOCK_VALUES;
         const size_t row_bytes = static_cast<size_t>(blocks_per_row) * T::BLOCK_BYTES;
@@ -247,11 +230,44 @@ static __device__ __forceinline__ void ares_mmvq(
                 if (b < static_cast<int>(n_batch)) {
                     const float total = ares_warp_sum(acc[r][b]);
                     if (lane == 0 && row0 + r < n_out) {
-                        y[static_cast<size_t>(b) * n_out + row0 + r] = total;
+                        y[static_cast<size_t>(b) * n_out + row0 + r] =
+                            scale == nullptr ? total : total * ares_sigmoid(scale[b]);
                     }
                 }
             }
         }
+    }
+}
+
+// y[b][r] = sum over c of W[r][c] * x[b][c], for b < n_batch, r < n_out.
+//
+//   w   n_out rows of n_in / BLOCK_VALUES blocks, 16-byte aligned
+//   aq  the int8 values of the quantized activations (n_batch rows of n_in)
+//   y   n_batch rows of n_out f32 values
+//
+// Grid: ceil(n_out / (WARPS * ROWS)) blocks of WARPS * 32 threads; for a type that walks
+// (ARES_MMVQ_WALK_TABLE_BYTES) up to that many, each block taking several tiles of rows.
+template <class T, int WARPS, int ROWS>
+static __device__ __forceinline__ void ares_mmvq(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    // A codebook goes to shared memory once per thread block: lookups with a
+    // different index in every lane are conflict-limited there and would touch
+    // many cache lines in global memory.
+    __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
+    if (T::SMEM_BYTES > 0) {
+        T::init(smem, threadIdx.x, WARPS * 32);
+        __syncthreads();
+    }
+
+    const float2* __restrict__ ad =
+        reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_batch) * n_in));
+
+    // Thread blocks walk the tiles of rows (WARPS * ROWS rows each) in steps of the
+    // grid, so that a grid smaller than the matrix amortises the codebook copy.
+    const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
+    const auto rows_of_tile = [&](const uint32_t tile) {
+        ares_mmvq_tile<T, WARPS, ROWS>(w, aq, ad, y, n_in, n_out, n_batch, tile, smem, nullptr);
     };
     // Only the types with a large codebook walk several tiles per block (the launch of
     // the others has a block for every tile, and the loop would cost them registers).
