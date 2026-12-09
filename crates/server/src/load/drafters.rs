@@ -19,8 +19,9 @@
 //! with a setup (the devices, `--vram`, `--ram`, the split, the context, the sequences and the
 //! formats of K and V) measures the model's speed with the block, without it and with it again,
 //! as a server drafts ([`acceptance::speed`]). Each measurement with the block is set against the
-//! one without ([`acceptance::Speed::pays_against`]: answers surely faster, neither prompts nor
-//! short answers surely slower). Where both say it pays it drafts, where neither does it is left
+//! one without ([`acceptance::Speed::pays_against`]: answers surely faster, and prompts and short
+//! answers not surely slower, or by at most 5 % where the answers gain at least four times as
+//! much). Where both say it pays it drafts, where neither does it is left
 //! out, and where they disagree the drift of the machine was larger than what the block changes,
 //! and the default stands.
 //! The verdict is kept beside the choice of the block's file, a file per setup and build
@@ -128,11 +129,10 @@ fn family(gguf: &Gguf) -> Option<&'static Named> {
 }
 
 /// What the log says where the MTP block that drafts (`wanted`, the model file's own or a file
-/// named) is one the model's makers have since replaced (`Named::older_mtp`): files of Qwen4
-/// 35B-A3B fetched before unsloth's block of 2026-12-07 carry the older one, as do the quants of
-/// Ares's table. Nothing is swapped: the block drafts as it is, and the line names the remedies.
-/// By name, the model file must stay the table's (a load by name refuses any other bytes), so the
-/// remedy there is the new block's file named with `--drafters`, or a new model file by its path.
+/// named) is one the model's makers have since replaced (`Named::older_mtp`): the quants of Qwen4
+/// 35B-A3B fetched before unsloth's block of 2026-12-07 (revision 85a51187, which Ares's table
+/// takes too) carry the older one. Nothing is swapped: the block drafts as it is, and the line
+/// names the remedies.
 fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<String> {
     if wanted.kind != Kind::Mtp || gguf.is_hollow() {
         return None;
@@ -151,27 +151,46 @@ fn older_block(options: &LoadOptions, gguf: &Gguf, wanted: &Wanted) -> Option<St
     if !named.carries_older_block(&data) {
         return None;
     }
-    Some(older_said(named, &wanted.title(), options.named.is_some()))
+    Some(older_said(named, &wanted.title(), options.named.is_some(), false))
 }
 
-/// The line of [`older_block`] for the block `title` of the model `named`, loaded by name or not.
-fn older_said(named: &Named, title: &str, by_name: bool) -> String {
+/// The model by name whose file carries an older MTP block than the table's
+/// (`Named::carries_older_block`), where its block would draft by default: the model then drafts
+/// with none unless `--drafters` asks, since the older block was measured slower than none where
+/// the new one pays. A header alone says nothing of its block.
+fn older_by_default(options: &LoadOptions, gguf: &Gguf) -> Option<&'static Named> {
+    let named = options.named.filter(|named| named.mtp_by_default)?;
+    if options.drafters.is_some() || gguf.is_hollow() || Full::mtp(gguf).is_none() {
+        return None;
+    }
+    let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
+    named.carries_older_block(&data).then_some(named)
+}
+
+/// The line of [`older_block`] for the block `title` of the model `named`, loaded by name or not;
+/// `by_default`: the block would have drafted by default and the model drafts with none
+/// ([`older_by_default`]).
+fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> String {
     let new = &named.mtp;
     let repository = new.source.repository;
     let revision = new.source.revision.get(..8).unwrap_or(new.source.revision);
+    let drafts = if by_default {
+        "so the model drafts with none by default (--drafters mtp drafts with it)"
+    } else {
+        "it drafts as it is"
+    };
     let said = format!(
         "drafter mtp: {title} is an older MTP block of {} than the one {repository} has published \
-         since (revision {revision}), which gets more drafts right; it drafts as it is. To draft \
-         with the new block,",
+         since (revision {revision}), which gets more drafts right; {drafts}. To draft with the new \
+         block,",
         named.title,
     );
     let file = new.file.path;
     if by_name {
         format!(
-            "{said} fetch its file ({file} of {repository} at {revision}) and name it with \
-             --drafters FILE. A model file updated with {repository}'s MTP/graft_mtp.py or fetched \
-             again at that revision is no longer the file of Ares's table: a load by name refuses \
-             it, and it loads by its path (--model FILE --drafters mtp)"
+            "{said} move the model file away, and a load by name fetches the quant at that \
+             revision; or fetch the block's file ({file} of {repository} at {revision}) and name \
+             it with --drafters FILE"
         )
     } else {
         format!(
@@ -189,7 +208,8 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     let block = Full::mtp(gguf).is_some();
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if options.named.is_some_and(|named| named.mtp_by_default)
+        None if (options.named.is_some_and(|named| named.mtp_by_default)
+            && older_by_default(options, gguf).is_none())
             || (block && !mixture(gguf) && super::block_drafts(gguf)) =>
         {
             vec![Drafter::Mtp]
@@ -882,6 +902,9 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     let implemented = gguf.architecture().is_some_and(|a| super::IMPLEMENTED.contains(&a));
     if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
+    }
+    if let Some(named) = older_by_default(options, &gguf) {
+        tracing::warn!("{}", older_said(named, "the model file's MTP block", true, true));
     }
     let (found, others) = wanted(options, &gguf)?;
     if found.is_empty() {

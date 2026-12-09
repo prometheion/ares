@@ -26,7 +26,8 @@ What the files are like, looked up 2026-11-30:
   tensors instead of 866), and their `block_count` says 64 instead of 65.
 - Parts of Flash-Next's quants are the same file: the n-gram table is the last part of nine quants in two
   versions (28.8 GB each), and of the three largest in a third (54.4 GB).
-- Every quant of Qwen4-35B-A3B (revision 85a51187, looked up 2026-12-04) is two parts, the second the
+- Every quant of Qwen4-35B-A3B (revision 85a51187, looked up 2026-12-04; the same at 252c8a4e, where only
+  the part with the MTP block changed) is two parts, the second the
   n-gram table alone: the same file for the fifteen quants up to `UD-Q4_K_XL` (IQ4_NL, 11.5 GB), for the
   three `UD-Q5_K_*` (Q5_1, 15.4 GB) and for `UD-Q6_K`, `UD-Q6_K_XL`, `Q8_0` and `UD-Q8_K_XL` (Q8_0, 21.8
   GB); BF16 is three parts. Every quant carries the MTP block; there is no DFlash drafter of it.
@@ -151,24 +152,26 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp` where the table says so (`Named::mtp_by_default`), else none. Qwen4 35B-A3B's is false: a load
-by name drafts with the block of the table's quant, and those (85a51187) carry the older block, measured
-slower than none on one 12 GiB card. Unsloth's new block of 2026-12-07 paid on one 12 GiB card at the
-first load's measurement and was left out by it on two (prompts surely slower); the field turns true
-with the quants' revision, and `tools/hub-table.py` refuses true while the quants carry an older block.
-`ares setup` writes `drafters = none` where the field is false and no `drafters` key where it is
+`mtp` where the table says so (`Named::mtp_by_default`, true for every model of the table), else none.
+A mixture's block by default is weighed at its first load with a setup (`speculation.md`, "The
+policy"). `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
+another block than `Named::mtp`. `ares setup` writes `drafters = none` where the field is false and no `drafters` key where it is
 true, so that the preset loads as the model by name does (a mixture's first load with a setup weighs
 its block, which a named `drafters = mtp` would skip).
 
-**An older block.** `Named::mtp` may be at a newer revision than the quants (`Named::source`): the
-35B's table keeps its quants at 85a51187, whose files carry the older block, so that a file fetched
-before still loads, and names unsloth's block of 252c8a4e. `Named::older_mtp` holds a norm of each
-older block (`blk.40.nextn.enorm.weight`, read by `tools/hub-table.py` at each older revision), and
-`older_block` in `load/drafters.rs` says once in a load's plan that the block which drafts (the model
-file's or a named file) is an older one, with the remedies. By name these are the new block's file
-named with `--drafters FILE`, or a new model file by its path: a model file grafted or fetched again
-has other bytes than the table's and is refused by name (`NotTheFile`). Nothing else changes: the block
-drafts as it is, and a file named always wins.
+**An older block, and the files of an older revision.** The 35B's table names unsloth's quants and
+block of 252c8a4e (2026-12-07), and takes the quants of 85a51187 too: `File::older` holds, for a path,
+the sha256s it had at the older revisions at the same size (`older_revisions` of
+`tools/hub-table.py`; one file of each quant, the one with the block), and `File::is` accepts either. A
+download made before is then ready by its marker, or hashed once and marked with the sha256 it has
+(`dir.rs`, `fetch.rs`), and is never `NotTheFile`; what is missing is fetched at the table's revision.
+`Named::older_mtp` holds a norm of each older block (`blk.40.nextn.enorm.weight`, read by the tool at
+each older revision). By name, a file with an older block drafts with none by default
+(`older_by_default` in `load/drafters.rs`: the older block was measured slower than none on one 12 GiB
+card), and the plan says so with the remedies: move the file away so that a load by name fetches the
+quant at the table's revision, or name the new block's file with `--drafters FILE`. Asked for
+(`--drafters mtp`, or a named file with the older block), `older_block` says once in the plan that
+the block which drafts is an older one, and it drafts as it is. A file named always wins.
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

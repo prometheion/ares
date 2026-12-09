@@ -30,14 +30,16 @@ pub struct Named {
     /// Its quants, from the smallest download to the largest.
     pub quants: &'static [Quant],
     /// The official MTP block, for the files that carry none. Its revision may be newer than the
-    /// quants' (`source`): Qwen4 35B-A3B's is unsloth's block of 2026-12-07.
+    /// quants' (`source`).
     pub mtp: Single,
     /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
     /// `ares setup` writes no `drafters` key; else `drafters = none`). Where a mixture's block
     /// drafts by default, its first load with a setup measures whether it pays there
-    /// (`ares-server`'s drafters), and leaves it out where it does not. Not while the quants carry
-    /// an older block than [`Named::mtp`] (Qwen4 35B-A3B's at 85a51187): a load by name drafts with
-    /// the block of its file, so the older block would draft (`tools/hub-table.py` refuses it).
+    /// (`ares-server`'s drafters), and leaves it out where it does not. A file of the model that
+    /// carries an older block ([`Named::older_mtp`], the quants of Qwen4 35B-A3B's revision
+    /// 85a51187, which the table takes too) drafts with none by default. The quants of the table's
+    /// revision carry the block of [`Named::mtp`] where it drafts by default (`tools/hub-table.py`
+    /// checks it).
     pub mtp_by_default: bool,
     /// A norm of each MTP block older than [`Named::mtp`] that files of this model carried (the
     /// quants of the source's revisions before the block's), by which a file with such a block is
@@ -89,6 +91,10 @@ pub struct File {
     pub bytes: u64,
     /// The sha256 of its bytes, 64 hexadecimal digits.
     pub sha256: &'static str,
+    /// The sha256s of the file of this path and size at older revisions of its source that a load
+    /// takes as well ([`File::is`]): a download made before the table moved on to the revision
+    /// stays good. Qwen4 35B-A3B's quants of 85a51187, whose MTP block is the older one.
+    pub older: &'static [&'static str],
 }
 
 /// A file of its own: a drafter, or the model of the self-check.
@@ -151,6 +157,11 @@ impl File {
     /// The first 12 digits of its sha256, as file names carry them.
     pub fn short(&self) -> &'static str {
         &self.sha256[..12]
+    }
+
+    /// Whether `sha256` is of this file: the table's, or one of its [`File::older`].
+    pub fn is(&self, sha256: &str) -> bool {
+        self.sha256 == sha256 || self.older.contains(&sha256)
     }
 }
 

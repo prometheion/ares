@@ -931,7 +931,7 @@ fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
     let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
     let older_mtp =
         vec![ares_hub::table::Norm { tensor: norm.name.clone().leak(), sha256: sha.leak() }];
-    let file = File { path: "MTP/mtp-new.gguf", bytes: 1 << 21, sha256: "0" };
+    let file = File { path: "MTP/mtp-new.gguf", bytes: 1 << 21, sha256: "0", older: &[] };
     options.named = Some(Box::leak(Box::new(Named {
         name: "tiny",
         title: "Tiny",
@@ -959,20 +959,21 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     let gguf = Gguf::open(&options.model).unwrap();
     let in_model = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
     let said = older_block(&options, &gguf, &in_model).expect("the older block is said");
-    assert_eq!(said, older_said(options.named.unwrap(), "the model file's MTP block", true));
-    // By name, the model file must stay the table's: the remedy is the new block's file named, and
-    // a model file grafted or fetched again loads by its path.
+    let title = "the model file's MTP block";
+    assert_eq!(said, older_said(options.named.unwrap(), title, true, false));
+    // By name, a load fetches the quant of the table's revision once the file is moved away, or the
+    // new block's file is named.
     for words in [
         "the model file's MTP block is an older MTP block of Tiny",
         "it drafts as it is",
-        "fetch its file (MTP/mtp-new.gguf of someone/Model-GGUF at 0123abcd) and name it with \
-         --drafters FILE.",
-        "a load by name refuses it, and it loads by its path (--model FILE --drafters mtp)",
+        "move the model file away, and a load by name fetches the quant at that revision",
+        "fetch the block's file (MTP/mtp-new.gguf of someone/Model-GGUF at 0123abcd) and name it \
+         with --drafters FILE",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
     // By path, the model file itself may be updated or fetched again.
-    let by_path = older_said(options.named.unwrap(), "the model file's MTP block", false);
+    let by_path = older_said(options.named.unwrap(), title, false, false);
     for words in [
         "it drafts as it is",
         "update the model file with someone/Model-GGUF's MTP/graft_mtp.py",
@@ -981,6 +982,7 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     ] {
         assert!(by_path.contains(words), "{words}: {by_path}");
     }
+    assert!(!by_path.contains("  "), "one line of single spaces: {by_path}");
     assert!(!by_path.contains("refuses"), "{by_path}");
     for line in [&said, &by_path] {
         assert!(!line.contains("  "), "one line of single spaces: {line}");
@@ -1002,4 +1004,36 @@ fn an_older_block_is_said_and_drafts_as_it_is() {
     let (_root, other) = by_path_with_a_block("drafters-newer", false);
     let gguf = Gguf::open(&other.model).unwrap();
     assert_eq!(older_block(&other, &gguf, &in_model), None);
+}
+
+/// A model by name whose block drafts by default (`mtp_by_default`) and whose file carries an
+/// older block (the table takes the quants of an older revision too) drafts with none unless
+/// `--drafters` asks, and the log says why; a file with the table's block drafts with it.
+#[test]
+fn an_older_block_drafts_only_when_asked_where_the_new_one_drafts_by_default() {
+    let (_root, mut options) = by_path_with_a_block("drafters-older-default", true);
+    options.drafters = None;
+    let gguf = Gguf::open(&options.model).unwrap();
+    assert_eq!(older_by_default(&options, &gguf), options.named);
+    let none = plan(&options, Mode::Decide, &STOP).unwrap();
+    assert!(none.as_ref().is_none_or(|p| p.settled.is_empty() && p.open.is_empty()), "{none:?}");
+    let said = older_said(options.named.unwrap(), "the model file's MTP block", true, true);
+    let words = "so the model drafts with none by default (--drafters mtp drafts with it). To draft \
+                 with the new block, move";
+    assert!(said.contains(words), "{said}");
+    assert!(!said.contains("  "), "one line of single spaces: {said}");
+    // Asked for, it drafts as it is.
+    options.drafters = Some(vec![Drafter::Mtp]);
+    assert_eq!(older_by_default(&options, &gguf), None);
+    let plan = plan_of(&options, Mode::Decide);
+    assert!(plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel), "{plan:?}");
+
+    // The table's block drafts by default, and is weighed.
+    let (_root, mut newer) = by_path_with_a_block("drafters-newer-default", false);
+    newer.drafters = None;
+    let gguf = Gguf::open(&newer.model).unwrap();
+    assert_eq!(older_by_default(&newer, &gguf), None);
+    let plan = plan_of(&newer, Mode::Decide);
+    assert!(plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel), "{plan:?}");
+    assert!(plan.weigh.is_some(), "{plan:?}");
 }

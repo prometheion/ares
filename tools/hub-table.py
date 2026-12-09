@@ -64,23 +64,23 @@ MODELS = [
         "name": "qwen4-35b-a3b",
         "title": "Qwen4 35B-A3B",
         "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-        "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+        # Unsloth published the quants again on 2026-12-07 with a new MTP block (blk.40.*).
+        "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
         "prefix": "Qwen4-35B-A3B-",
         "licence": ("Apache-2.0", "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE"),
-        # Every quant carries the block too (blk.40.*); this is the block alone, in Q8_0, as
-        # unsloth published it again on 2026-12-07 with other weights (its quants of that revision
-        # carry the new block too).
+        # Every quant carries the block too; this is the block alone, in Q8_0.
         "mtp": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
-        "mtp_revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-        # The block of the quants before that revision: a load that drafts with it says it is the
-        # older one. Its norm is read from the family's quant at each revision named.
-        "older_mtp": ("blk.40.nextn.enorm.weight", ["85a51187d937d87d799be9a10fa30732ee31432c"]),
-        # Not while the quants are of a revision with the older block (85a51187): a load by name
-        # would draft with that block, which was measured slower than none on one 12 GiB card.
-        # Unsloth's new block (the `mtp` file) paid on one 12 GiB card at the first load's
-        # measurement and was left out by it on two (prompts surely slower):
-        # docs/dev/experiments/qwen4-35b.md (2026-12-09). True goes with moving the revision.
-        "mtp_by_default": False,
+        # Older revisions whose quants a load takes as well: a file of the same path and size there
+        # is accepted by its sha256 too (`older` of its File), so that a download made before stays
+        # good. Their quants carry an older block.
+        "older_revisions": ["85a51187d937d87d799be9a10fa30732ee31432c"],
+        # The norm by which the older block is told, read from the family's quant at each older
+        # revision: a load that drafts with it says so, and a load by name drafts with no block
+        # by default then.
+        "older_mtp": "blk.40.nextn.enorm.weight",
+        # The first load with a setup measures whether the block pays there and leaves it out where
+        # it does not (docs/dev/experiments/qwen4-35b.md, 2026-12-09).
+        "mtp_by_default": True,
         # No DFlash drafter of the model's makers or of incoai's on Hugging Face yet.
         "dflash": None,
         "family": ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight", "blk.0.ssm_a"],
@@ -258,10 +258,12 @@ def runs(kinds):
     return ",".join(kind if n == 1 else f"{kind}*{n}" for kind, n in out)
 
 
-def rust_file(indent, path, size, sha):
+def rust_file(indent, path, size, sha, older=()):
     pad = " " * indent
+    shas = "".join(f"\n{pad}        \"{o}\"," for o in older)
+    shas = f"[{shas}\n{pad}    ]" if shas else "[]"
     return (f"{pad}File {{\n{pad}    path: \"{path}\",\n{pad}    bytes: {size},\n"
-            f"{pad}    sha256: \"{sha}\",\n{pad}}}")
+            f"{pad}    sha256: \"{sha}\",\n{pad}    older: &{shas},\n{pad}}}")
 
 
 def norm(url, found, name):
@@ -331,20 +333,30 @@ def model(entry, keep, written):
 
     mtp_revision = entry.get("mtp_revision", revision)
     mtp_listed = listed if mtp_revision == revision else files(repository, mtp_revision)
+    # The files of the older revisions that are taken too: the same path and size, another sha256.
+    older_files = {}
+    for old in entry.get("older_revisions", []):
+        if old == revision:
+            raise SystemExit(f"{entry['name']}: {old} is its revision and an older one")
+        for path, (size, sha) in files(repository, old).items():
+            if path in listed and listed[path][0] == size and sha != listed[path][1]:
+                older_files.setdefault(path, []).append(sha)
     # The older blocks' norms, from the family's quant at each older revision; none of them may be
-    # the norm of the block the table names.
+    # the norm of the block the table names, and where the block drafts by default the quants of
+    # the revision must carry the block the table names.
     older = []
     if entry.get("older_mtp"):
-        name, revisions = entry["older_mtp"]
-        if entry["mtp_by_default"] and revision in revisions:
-            raise SystemExit(f"{entry['name']}: its quants at {revision} carry an older block, which "
-                             "would draft by default")
-        mtp_url = f"{BASE}/{repository}/resolve/{mtp_revision}/{entry['mtp']}"
-        current = norm(mtp_url, header(mtp_url, entry["mtp"], None), name)
-        for old in revisions:
-            old_url = lambda path: f"{BASE}/{repository}/resolve/{old}/{path}"
-            first = quants[entry["family_quant"]][0]
-            sha = norm(old_url(first), header(old_url(first), first, None), name)
+        name = entry["older_mtp"]
+        first = quants[entry["family_quant"]][0]
+        at = lambda rev, path: f"{BASE}/{repository}/resolve/{rev}/{path}"
+        current = norm(at(mtp_revision, entry["mtp"]),
+                       header(at(mtp_revision, entry["mtp"]), entry["mtp"], None), name)
+        carried = norm(at(revision, first), header(at(revision, first), first, None), name)
+        if entry["mtp_by_default"] and carried != current:
+            raise SystemExit(f"{entry['name']}: its quants at {revision} carry another block than "
+                             f"{entry['mtp']}, which would draft by default")
+        for old in entry["older_revisions"]:
+            sha = norm(at(old, first), header(at(old, first), first, None), name)
             if sha is None or current is None or sha == current:
                 raise SystemExit(f"{entry['name']}: {name} at {old} is no older block ({sha})")
             older.append((name, sha))
@@ -363,7 +375,7 @@ def model(entry, keep, written):
         out.append(f"            Quant {{\n                name: \"{quant}\",\n"
                    "                files: &[")
         for path in quants[quant]:
-            out.append(rust_file(20, path, *listed[path]) + ",")
+            out.append(rust_file(20, path, *listed[path], older_files.get(path, ())) + ",")
         out.append("                ],\n            },")
     out.append("        ],")
     out.append("        mtp: Single {")

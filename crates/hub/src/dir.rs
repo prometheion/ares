@@ -3,8 +3,9 @@
 //!
 //! A file is kept under its repository's name and its path there. Beside it stands a marker,
 //! `<file>.sha256`: the sha256 of the file's bytes, its size and its time of change. A file whose
-//! marker says the table's sha256 and the file's own size and time is used without being read. A
-//! file without such a marker (put there by hand, or changed) is hashed once. A download is
+//! marker says the table's sha256 (or an older one the table takes too, `File::older`) and the
+//! file's own size and time is used without being read. A file without such a marker (put there
+//! by hand, or changed) is hashed once. A download is
 //! `<file>.<12 digits of its sha256>.part` until all of it was checked, with the length that is known to
 //! be on the drive in `<part>.synced`.
 
@@ -33,7 +34,7 @@ pub struct Dir {
 /// What the directory holds of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
-    /// The table's file, checked.
+    /// The table's file, or one of its older ones ([`File::older`]), checked.
     Ready,
     /// A file of that name that was not checked, or was changed since.
     Unchecked,
@@ -172,13 +173,13 @@ impl Dir {
         let Ok(metadata) = fs::metadata(self.path(source, file)) else {
             return Kept::Missing;
         };
-        let now = Marker {
-            sha256: file.sha256.to_owned(),
-            bytes: file.bytes,
-            changed: changed(&metadata),
-        };
         let marked = Marker::read(&self.marker(source, file));
-        if metadata.is_file() && metadata.len() == file.bytes && marked == Some(now) {
+        let now = |marked: &Marker| {
+            file.is(&marked.sha256)
+                && marked.bytes == file.bytes
+                && marked.changed == changed(&metadata)
+        };
+        if metadata.is_file() && metadata.len() == file.bytes && marked.as_ref().is_some_and(now) {
             Kept::Ready
         } else {
             Kept::Unchecked
@@ -195,14 +196,17 @@ impl Dir {
         self.path(&model.source, &quant.files[0])
     }
 
-    /// Writes the marker of a file whose bytes were found to have the table's sha256 as it was at
-    /// `metadata`: a file that changed since does not go by it.
-    pub(crate) fn mark(&self, source: &Source, file: &File, metadata: &Metadata) -> io::Result<()> {
-        let marker = Marker {
-            sha256: file.sha256.to_owned(),
-            bytes: metadata.len(),
-            changed: changed(metadata),
-        };
+    /// Writes the marker of a file whose bytes were found to have `sha256` (the table's, or one of
+    /// its older ones) as it was at `metadata`: a file that changed since does not go by it.
+    pub(crate) fn mark(
+        &self,
+        source: &Source,
+        file: &File,
+        sha256: &str,
+        metadata: &Metadata,
+    ) -> io::Result<()> {
+        let marker =
+            Marker { sha256: sha256.to_owned(), bytes: metadata.len(), changed: changed(metadata) };
         write_whole(&self.marker(source, file), marker.text().as_bytes())
     }
 
