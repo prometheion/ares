@@ -925,6 +925,56 @@ launches of 1.1 MB and less, bound by their latency: the shared expert's gate an
 ms a step for some 140 MB. A fusion of the shared expert's launches (its gate, up and scalar
 gate in one) is the next lever there; not built here.
 
+## The stream mixers' read in one launch (2026-12-09, branch `cuda/hc-read-write-fused`, #193)
+
+The read was two launches, each with a fixed cost of some 4 us on a read of 20 (the section
+above). `Q4Kernels::read` puts the blocks of both in one grid (`kernels/q4_read_one.cuh`): the
+second half's blocks start the copies of their rows of `up` when the device starts them and
+wait for a count the first half's blocks raise. The bits are those of the two launches.
+Tried first and dropped (`mixer_read_bench`, RTX 4070, 35B shape, Q8_0): a cooperative launch
+whose blocks do both halves with a grid.sync between them (1 row as fast as two launches, 4
+and 8 rows twice as slow: 106 and 139 registers, fewer blocks); a grid whose second half sits on
+the device beside the first from the start (24.7 against 20.5 us: the first half on too few
+blocks). Uncapped, the kernel for one row took 86 registers and two blocks a multiprocessor;
+capped at the first launch's 80 it has three.
+
+**The read alone** (`mixer_read_bench --shape 4x2048x256`, us, two launches against one;
+shared lock, 23:17, load 3 to 20):
+
+| Type, rows | RTX 4070 two | one | RTX 3060 two | one |
+| --- | --- | --- | --- | --- |
+| Q8_0, 1 | 20.16 | 19.01 | 30.98 | 29.89 |
+| Q8_0, 2 | 27.62 | 26.08 | 45.12 | (two) |
+| Q8_0, 4 | 34.75 | 32.45 | 58.43 | (two) |
+| Q8_0, 8 | 55.09 | 52.15 | 101.70 | (two) |
+| Q5_K, 1 | 19.13 | 20.29 | 38.78 | 36.54 |
+| Q5_K, 4 | 34.04 | 32.36 | 67.78 | (two) |
+| BF16, 1 | 26.84 | 24.84 | 38.78 | 35.33 |
+| BF16, 4 | 47.65 | 42.92 | 75.78 | (two) |
+
+The RTX 3060 holds 56 blocks of the kernel for several rows (126 registers, two a
+multiprocessor), fewer than the 64 of the second half: a second wave of them cost more than the
+launch they save (58.4 against 70.3 us at 4 rows in an earlier run), so such a device takes the
+two launches. Q5_K for one row on the RTX 4070 (the MTP block's mixer) was 1.2 us slower in this
+run and 1 to 2 us faster at more rows; not looked into.
+
+**In a decode step** (`qwen4exp_run --ram-gib 15 --cells 8192 --decode-at 1000 --decode-steps
+64 --breakdown --text-file` this file, the 35B UD-Q4_K_XL, `quiet.sh exclusive`, main cc90b3a1
+against the branch, A B A B; device time a step):
+
+| Cards (loads at the starts) | | main | branch |
+| --- | --- | --- | --- |
+| RTX 4070 (4.9, 4.7, 6.6, 4.1) | Mixers | 1.79, 1.79 | 1.65, 1.66 |
+| | median step | 12.36, 12.35 | 12.14, 11.96 |
+| both, by layers (4.1, 4.0, 5.5, 3.5) | Mixers, RTX 4070 | 0.98, 0.98 | 0.90, 0.90 |
+| | Mixers, RTX 3060 | 1.31, 1.30 | 1.20, 1.20 |
+| | median step | 13.14, 13.17 | 13.08, 12.93 |
+
+The mixers' phase is 0.14 ms (8 %) shorter on one card and 0.08 and 0.11 ms on each of two; Dense,
+Recurrent and Attention are unchanged. The loads were above the gate of 1.5 (other agents'
+builds); the step at 1 000 tokens is bound by the host's enqueue (9.9 of 12.4 ms), so the median
+step moves less than the device time.
+
 ## The MTP block's fixed costs (2026-12-07, branch `model/mtp-fixed-costs`)
 
 #192: a loaded MTP block is to cost nothing where it does not draft. UD-Q4_K_XL, the block of the
