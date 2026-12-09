@@ -234,7 +234,10 @@ fn bench(
                 start.record(&stream)?;
                 for i in 0..BURST as usize {
                     let which = if k == 3 { 4 } else { k as u32 + 1 };
-                    launch(which, (round * BURST as usize + i) % copies)?;
+                    // Each burst on copies no burst before it read lately: the pair and the
+                    // one launch on the copies the launches alone just read would find them
+                    // in L2.
+                    launch(which, ((round * 4 + k) * BURST as usize + i) % copies)?;
                 }
                 end.record(&stream)?;
                 end.synchronize()?;
