@@ -47,7 +47,10 @@ a flag or a constant of this machine:
   `load/acceptance.rs`, the one place of the rule). Qwen4 35B-A3B's block on
   two 12 GiB cards, answers 45 % faster and prompts 2 to 3 % slower, drafts
   ([`qwen4-35b.md`](../experiments/qwen4-35b.md), 2026-12-09). The log says the
-  verdict with its numbers, and the `.pays` file of the setup keeps them.
+  verdict with its numbers, and the `.pays` file of the setup keeps them. The
+  setup names the way of weighing (`WEIGH` in `load/drafters.rs`, 3 since
+  this rule): a verdict of an earlier rule, such as a `none` for a small sure
+  cost of prompts, is measured again.
 - *The price of a step is a table*, by its rows, because the weight kernels
   read their rows in launches of eight and a ninth row is a second launch
   (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16). `Conductor::warm_up`

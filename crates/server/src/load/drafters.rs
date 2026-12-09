@@ -865,8 +865,10 @@ struct Plan {
     weigh: Option<(Files, String)>,
 }
 
-/// The way [`weigh_block`] measures: a verdict measured another way is measured again.
-const WEIGH: u32 = 2;
+/// The way [`weigh_block`] measures and judges ([`acceptance::Speed::pays_against`]): a verdict
+/// measured or judged another way is measured again. 3: a small sure cost of prompts may pay
+/// against a large gain of answers (`acceptance::COST`, 2026-12-09).
+const WEIGH: u32 = 3;
 
 /// Whether the model of `gguf` is a mixture of experts, by its metadata: its layers route among
 /// experts (`<architecture>.expert_count`).
