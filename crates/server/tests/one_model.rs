@@ -1,7 +1,7 @@
-//! A request that names no model: one rule on every route (`routes::wanted`). With one model
-//! served, a missing or empty name is that model; with several, a 400 that lists the ids; a name
-//! no model has stays a 404. Every route that takes a model has its own case here, in-process
-//! against a scripted engine.
+//! Which model a request gets: one rule on every route. With one model served, a missing, empty
+//! or unknown name is that model (a harness may call the model by a name of its own, #284); with
+//! several, a missing name is a 400 that lists the ids and a name no model has stays a 404. Every
+//! route that takes a model has its own case here, in-process against a scripted engine.
 
 mod common;
 
@@ -120,6 +120,7 @@ async fn with_one_model_a_request_without_a_name_is_that_model_on_every_route() 
             ("model null", with_model(&route, Value::Null)),
             ("model empty", with_model(&route, json!(""))),
             ("model named", with_model(&route, json!("mock"))),
+            ("model named otherwise", with_model(&route, json!("Qwen3.8-27B Ares"))),
         ] {
             let response = post(&app, route.path, &body).await;
             let status = response.status();
@@ -173,16 +174,30 @@ async fn with_several_models_a_request_without_a_name_is_a_400_that_lists_the_id
 }
 
 #[tokio::test]
-async fn a_name_no_model_has_stays_a_404_with_one_model_and_with_several() {
-    for ids in [&["mock"][..], &["mock", "mock-2"][..]] {
-        for route in routes() {
-            let (_, app) = serve(ids).await;
-            let response = post(&app, route.path, &with_model(&route, json!("nope"))).await;
-            let status = response.status();
-            let text = body_text(response).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{} over {ids:?}: {text}", route.name);
-            assert!(text.contains("nope"), "{}: {text}", route.name);
-        }
+async fn a_name_no_model_has_is_a_404_only_when_several_models_are_served() {
+    for route in routes() {
+        // One model: whatever the request calls it, that model answers, and the engine is asked
+        // under the model's id.
+        let (engine, app) = serve(&["mock"]).await;
+        let response = post(&app, route.path, &with_model(&route, json!("nope"))).await;
+        let status = response.status();
+        let text = body_text(response).await;
+        assert_eq!(status, StatusCode::OK, "{}: {text}", route.name);
+        let generated: Vec<String> = engine.submitted().into_iter().map(|r| r.model).collect();
+        let decided: Vec<String> = engine.decided().into_iter().map(|r| r.model).collect();
+        assert!(
+            generated.iter().chain(&decided).all(|model| model == "mock"),
+            "{}: {generated:?} {decided:?}",
+            route.name
+        );
+        // Several: nobody has the name, and nothing is asked of an engine.
+        let (engine, app) = serve(&["mock", "mock-2"]).await;
+        let response = post(&app, route.path, &with_model(&route, json!("nope"))).await;
+        let status = response.status();
+        let text = body_text(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}: {text}", route.name);
+        assert!(text.contains("nope"), "{}: {text}", route.name);
+        assert!(engine.submitted().is_empty() && engine.decided().is_empty(), "{}", route.name);
     }
 }
 
@@ -195,6 +210,11 @@ async fn the_routes_that_read_the_model_from_the_query_follow_the_same_rule() {
     }
     // The scripted engine has no metrics: 501 is the answer of the model, so the name was taken.
     assert_eq!(get(&app, "/metrics").await.status(), StatusCode::NOT_IMPLEMENTED);
+    // A name the one model does not have is the one model, here too.
+    for path in ["/props?model=nope", "/slots?model=nope"] {
+        assert_eq!(get(&app, path).await.status(), StatusCode::OK, "{path}");
+    }
+    assert_eq!(get(&app, "/metrics?model=nope").await.status(), StatusCode::NOT_IMPLEMENTED);
     let (_, app) = serve(&["mock", "mock-2"]).await;
     // The server's own properties, not a model's, for a router.
     assert_eq!(get(&app, "/props").await.status(), StatusCode::OK);
@@ -230,6 +250,13 @@ async fn tokenize_and_detokenize_follow_the_same_rule() {
     }
     let named = json!({"content": "hi", "model": "nope"});
     assert_eq!(post(&app, "/tokenize", &named.to_string()).await.status(), StatusCode::NOT_FOUND);
+    // One model: the name is the one model's, and the answer is the scripted engine's (it does
+    // not tokenize).
+    let (_, app) = serve(&["mock"]).await;
+    assert_eq!(
+        post(&app, "/tokenize", &named.to_string()).await.status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
 }
 
 #[tokio::test]

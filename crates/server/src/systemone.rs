@@ -8,7 +8,8 @@
 //!
 //! * **A request** is `state` (any JSON, null when left out), `model` (the
 //!   served model's id, or `jev-latest`, the API's default name, for the one
-//!   model the server serves) and a map of `questions`, each with a `type`
+//!   model the server serves, which also serves every other name) and a map
+//!   of `questions`, each with a `type`
 //!   (`choice`, `score` or `noul`), `instructions` (any JSON, optional) and
 //!   `criteria`: a map of option to description for a choice (1 to 256), a
 //!   list of levels for a score (1 to 256), `{"true", "false"}` descriptions
@@ -591,8 +592,11 @@ async fn run_batch(
     ])))
 }
 
-/// The served id of the model `asked` names: the API's default name and an
-/// empty one name the one model the server serves.
+/// The name of the model `asked` asks for: the API's default name and an
+/// empty one name the one model the server serves. Any other name is the
+/// model's own, which [`model_of`] takes for the one model of a server that
+/// serves one alone, and refuses (404) when several are served and none has
+/// it.
 fn resolve(app: &App, asked: Option<&str>) -> Result<String, Refusal> {
     let offered = app.models.offered();
     match asked.filter(|name| !name.is_empty() && *name != DEFAULT_MODEL) {

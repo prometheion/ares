@@ -433,10 +433,11 @@ async fn the_runtime_counts_the_prompt_a_run_of_the_same_request_reports() {
         + usage["cache_read_input_tokens"].as_u64().unwrap();
     assert_eq!(counted, ran, "{answer}");
 
-    // A model the runtime does not hold is not counted for.
+    // The server serves one model, and it counts for whatever name the request gives it (#284).
     let other = body.replace("synthetic", "another");
-    let (status, _) = json(post(&app, "/v1/messages/count_tokens", &other).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, again) = json(post(&app, "/v1/messages/count_tokens", &other).await).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["input_tokens"].as_u64().unwrap(), counted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -483,11 +484,11 @@ async fn the_counts_of_the_openai_routes_are_the_prompts_their_requests_report()
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(counted["input_tokens"], answer["usage"]["prompt_tokens"], "{answer}");
 
-    // A model the runtime does not hold is not counted for.
+    // The server serves one model, and it counts for whatever name the request gives it (#284).
     let other = json!({"model": "another", "messages": [{"role": "user", "content": "hi"}]});
-    let (status, _) = json(post(&app, path, &other.to_string()).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, again) = json(post(&app, path, &other.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
     let other = json!({"model": "another", "input": "hi"}).to_string();
-    let (status, _) = json(post(&app, "/v1/responses/input_tokens", &other).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, again) = json(post(&app, "/v1/responses/input_tokens", &other).await).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
 }

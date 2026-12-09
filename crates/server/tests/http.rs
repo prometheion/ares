@@ -1141,7 +1141,16 @@ async fn the_default_buffer_takes_a_long_burst_without_cutting_anyone_off() {
 
 #[tokio::test]
 async fn an_unknown_model_is_not_found_whatever_the_request_asks_of_its_template() {
-    let engine = instant();
+    // Two models, so that "nope" is nobody's: one model alone serves every name (#284).
+    let models = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1_700_000_000 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 1_700_000_001 },
+    ];
+    let engine = MockEngine::with_models(
+        models,
+        Plan::Script(vec![done(FinishReason::Stop, 1, 0)]),
+        DecisionPlan::Script(Vec::new()),
+    );
     let app = app(&engine).await;
     let tools =
         json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);

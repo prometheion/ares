@@ -471,10 +471,13 @@ fn what_the_engine_cannot_do_is_refused_by_name() {
     refused(chat_path, image, 400, &["projector", "--mmproj"]);
     let error = refused(chat_path, json!({"model": "gpt-4", "messages": []}), 400, &["messages"]);
     assert_eq!(error["param"], "messages");
+    // The server serves one model, and it serves it under whatever name a request gives it
+    // (#284): the answer says the model's id.
     let mut other = chat(json!({}));
     other["model"] = json!("gpt-4");
-    let error = refused(chat_path, other, 404, &["'gpt-4'", &server.model]);
-    assert_eq!(error["code"], "model_not_found");
+    let reply = server.post(chat_path, &other);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.json()["model"], server.model);
     // A prompt that does not fit is told so with both numbers.
     let long = "word ".repeat(9000);
     let error =

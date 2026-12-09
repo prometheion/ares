@@ -7,9 +7,10 @@
 //! its model is loaded. A request names a model by its id or an alias and
 //! takes a [`Lease`] on it ([`Models::acquire`]): if the model is not loaded
 //! the request waits until it is, and while the lease lives the model is not
-//! unloaded. One task, the manager, does every load and every unload, one at
-//! a time, so that what the devices report as free is what the next load
-//! finds.
+//! unloaded. A server that serves one model alone answers to every name a
+//! request gives it, for there is no other model the request could mean. One
+//! task, the manager, does every load and every unload, one at a time, so
+//! that what the devices report as free is what the next load finds.
 //!
 //! # Making room
 //!
@@ -787,12 +788,36 @@ impl Shared {
         }
     }
 
+    /// The entry that answers to `name`: its id or one of its aliases.
     fn resolve(&self, state: &State, name: &str) -> Result<usize, AcquireError> {
         let answers = |e: &Entry| e.preset.id == name || e.preset.aliases.iter().any(|a| a == name);
         state.entries.iter().position(answers).ok_or_else(|| AcquireError::NotFound {
             model: name.to_owned(),
             available: state.entries.iter().map(|e| e.preset.id.clone()).collect(),
         })
+    }
+
+    /// The entry that serves a request for `name`. A server that serves one
+    /// model alone serves it under every name: harnesses name models as they
+    /// like (a preset of their own, a display name), and no other model could
+    /// be meant. The answer says the model's id, so that a client learns what
+    /// it is talking to. With several models a name none of them has is
+    /// refused, as it is for the loads and unloads, which are by name.
+    fn resolve_request(&self, state: &State, name: &str) -> Result<usize, AcquireError> {
+        match self.resolve(state, name) {
+            Ok(index) => Ok(index),
+            Err(refused) => match state.entries.as_slice() {
+                [only] => {
+                    tracing::debug!(
+                        asked = name,
+                        model = only.preset.id.as_str(),
+                        "no model has this name; the only model of the server serves the request"
+                    );
+                    Ok(0)
+                }
+                _ => Err(refused),
+            },
+        }
     }
 
     /// Puts entry `index` in the line of loads, if it is not there.
@@ -1002,13 +1027,16 @@ impl Models {
     }
 
     /// The model `name` for one request: loaded if it is not, which the
-    /// request waits for. Dropping the future (the client went away) gives
-    /// the wait up; a load that has begun is finished all the same.
+    /// request waits for. A server that serves one model alone gives that
+    /// model for every name, whatever the request called it. Dropping the
+    /// future (the client went away) gives the wait up; a load that has begun
+    /// is finished all the same.
     pub async fn acquire(&self, name: &str) -> Result<Lease, AcquireError> {
         self.take(name, true).await
     }
 
-    /// The model `name` if it is loaded now; nothing is loaded for this.
+    /// The model `name` if it is loaded now, as [`Models::acquire`] names
+    /// it; nothing is loaded for this.
     pub async fn loaded(&self, name: &str) -> Result<Lease, AcquireError> {
         self.take(name, false).await
     }
@@ -1027,7 +1055,7 @@ impl Models {
                     return Err(AcquireError::Stopping);
                 }
                 let draining = state.draining;
-                let index = shared.resolve(&state, name)?;
+                let index = shared.resolve_request(&state, name)?;
                 let now = shared.clock.now();
                 let entry = &mut state.entries[index];
                 if entry.phase == Phase::Loaded
