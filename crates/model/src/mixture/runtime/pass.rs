@@ -167,7 +167,8 @@ pub(super) fn pass_span(own: u32, asked: u32, fits: impl Fn(u32) -> bool) -> u32
 
 impl<B: MixtureGpu> Flow<B> {
     /// Before a step begins (by the first part to begin it): the loan of the pass the step
-    /// is (`pass`), or of none. A pass that is not done keeps its loan; a new pass takes the
+    /// is (`pass`), or of none. A pass that is not done keeps its loan, against a step that
+    /// is no pass and against a pass of other rows, which is refused; a new pass takes the
     /// loan of the one before when its rows fit in it, else that loan goes back and the
     /// devices lend anew; a step that is no pass gives a done pass's loan back. A new pass's
     /// loan holds a copy of `far_slots` far slots of a layer (the far slots the pages in use
@@ -184,6 +185,21 @@ impl<B: MixtureGpu> Flow<B> {
             && !loan.done
         {
             return Ok(());
+        }
+        if let (Some(loan), Some(key)) = (current.as_ref(), pass)
+            && !loan.done
+        {
+            // Other rows than the pass that holds the loan (the check above returned
+            // otherwise). A pass that has not read its rows cannot begin again: its
+            // sequence's state is in the middle of its rows, and the n-gram feed is
+            // past them. Until 2026-12-09 the loan went to the new pass all the same
+            // (a step of the own rows with a copy of the far slots, which the conductor
+            // does not know is a pass), and the paused pass began again when it went on.
+            return Err(invalid(format!(
+                "a pass of {} rows for slot {} began while the pass of {} rows for slot {} \
+                 has not read its rows",
+                key.rows, key.slot, loan.key.rows, loan.key.slot
+            )));
         }
         if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && loan.done
@@ -323,6 +339,17 @@ impl<B: MixtureGpu> Flow<B> {
         let each = (u64::from(rows) * u64::from(self.top_k) / u64::from(n.max(1))).max(1);
         let named = vec![u32::try_from(each).unwrap_or(u32::MAX); experts.len()];
         feed.store.transit_guess(at, &experts, Some(&named)).map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Whether a pass that has not read all its rows holds the loan, and it is not the
+    /// pass `key`: a step between the pieces of a paused pass must leave that pass its
+    /// loan ([`Flow::lend_pass`]).
+    pub(super) fn pass_waits(&self, key: &PassKey) -> bool {
+        self.pass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|loan| !loan.done && !loan.key.same(key))
     }
 
     /// Whether the pass `key` holds its loan and has not read all its rows.
@@ -589,7 +616,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// The copy reads each far cell of a layer once, for all rows. Steps of a few rows (decode,
     /// drafts) read their cells in place: they read fewer than the copy would move. A step that
     /// saves checkpoints inside its rows, of several sequences or with a drafter's rows runs on
-    /// its own scratch as before.
+    /// its own scratch as before. So does a step that comes between the pieces of a paused
+    /// pass: that pass keeps its loan, which this step's would take (2026-12-09: the paused
+    /// pass then began again, and the engine failed with the n-gram feed past its rows).
     fn stages_far(&self, step: &StepContext<'_, B>) -> bool {
         let record = &step.record;
         if record.rows() < 2 * ares_gpu::MAX_BATCH
@@ -600,7 +629,14 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         {
             return false;
         }
-        self.flow.far_reach() > 0
+        let segment = record.segment(0);
+        let key = PassKey {
+            slot: segment.slot,
+            pos0: segment.pos0,
+            rows: record.rows(),
+            cuts: Vec::new(),
+        };
+        self.flow.far_reach() > 0 && !self.flow.pass_waits(&key)
     }
 
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the

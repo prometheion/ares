@@ -1419,6 +1419,19 @@ fn start_passing_near(
     own: u32,
     near: Option<u32>,
 ) -> (Runtime, Arc<Qwen4Exp>) {
+    start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default())
+}
+
+/// [`start_passing_near`] with the runtime's settings `config` (its pages, cells per page and
+/// slots are the test's).
+fn start_passing_near_with(
+    path: &std::path::Path,
+    placement: Placement,
+    pass_rows: u32,
+    own: u32,
+    near: Option<u32>,
+    config: RuntimeConfig,
+) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -1429,8 +1442,7 @@ fn start_passing_near(
     opts.part.near_pages = near;
     let inner =
         Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
-    let config =
-        RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
+    let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
     let mut gpu = GpuConfig::new(&config, &*model);
     // Room for the tier of experts and the K and V beyond VRAM next to what the
@@ -1797,6 +1809,79 @@ fn a_request_cuts_in_between_the_pieces_of_a_long_prompt() {
         );
         assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
         assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
+        assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
+        assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
+    }
+}
+
+/// A request that cuts in between the pieces of a long prompt whose K and V lie in host
+/// memory: its prompt step of the own rows is a pass of one micro-batch with a copy of the far
+/// slots on a loan ([`a_short_turn_after_a_history_beyond_vram_reads_it_from_a_copy`]), and it
+/// must leave the paused pass its loan. Until 2026-12-09 it took it: the paused pass found no
+/// loan when it went on, began again from its first layer with the n-gram feed already past
+/// its rows, and the engine failed with "the rows of slot 1 start at cell 8851 and its
+/// sequence is at cell 10572" (production's 35B, three times in one evening). Both answer as
+/// they do alone. The long prompt goes on from a checkpoint of the history before it, so that
+/// its pass starts deep in its sequence, as production's did.
+#[test]
+fn a_request_that_cuts_in_between_the_pieces_of_a_long_prompt_leaves_its_loan() {
+    if !enabled() {
+        return;
+    }
+    let history = prompt(200, 6);
+    let long: Vec<u32> = history.iter().copied().chain(prompt(280, 7)).collect();
+    // At least two decode batches of rows, so that the step is one a copy of the far slots
+    // is worth, and no more than the parts' own rows.
+    let short = prompt(40, 8);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let short_reference = reference_answer_at(&path, &short, 8);
+    let long_reference = reference_answer_at(&path, &long, 8);
+    // Checkpoints of the history in the cache's RAM, so that the long prompt restores one.
+    let config = RuntimeConfig {
+        cache_ram: 256 << 20,
+        checkpoint_prompt_interval: 128,
+        ..RuntimeConfig::default()
+    };
+    for placement in placements() {
+        let (runtime, _) =
+            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+        let _ = ask(&runtime, 1, &history, 4);
+        let long_alone = ask(&runtime, 2, &long, 8);
+        let short_alone = ask(&runtime, 3, &short, 8);
+        runtime.shutdown();
+        let (runtime, model) =
+            start_passing_near_with(&path, placement, 512, 64, Some(1), config.clone());
+        let _ = ask(&runtime, 1, &history, 4);
+        let passes_before = model.passes().expect("the parts are open");
+        let begun = std::time::Instant::now();
+        let (long_rx, long_first) = submit_timed(&runtime, 4, &long, 8);
+        std::thread::sleep(Duration::from_millis(5));
+        let asked = begun.elapsed();
+        let (short_rx, short_first) = submit_timed(&runtime, 5, &short, 8);
+        let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        let paused = counters.steps_paused;
+        let passes = model.passes().expect("the parts are open") - passes_before;
+        runtime.shutdown();
+        let (short_at, long_at) =
+            (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
+        eprintln!(
+            "CUT FAR {placement:?}: short asked after {asked:?}, its first token after {:?}; the \
+             long prompt's after {:?}; {paused} steps paused; {passes} passes lent for",
+            short_at.duration_since(begun),
+            long_at.duration_since(begun),
+        );
+        eprintln!(
+            "CUT FAR {placement:?}: short {short_got:?} (alone {short_alone:?}, reference \
+             {short_reference:?}); long {long_got:?} (alone {long_alone:?}, reference \
+             {long_reference:?})"
+        );
+        assert!(counters.checkpoints_restored >= 1, "{placement:?}: the long prompt began at 0");
+        assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
+        assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
+        // The long prompt's pass alone: the short request's step runs on the own scratch.
+        assert_eq!(passes, 1, "{placement:?}: a step between the pieces took a loan of its own");
         assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
         assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
     }
