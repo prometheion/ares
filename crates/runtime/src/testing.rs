@@ -197,6 +197,10 @@ pub struct HostExecutor {
     /// the step the model runs in pieces.
     shares: Option<Duration>,
     piece: Option<(u32, u32)>,
+    /// The draft windows of the last step that ran the model's rows (slot and first row): the
+    /// next record must say how many rows of each count, as a device that keeps them refuses
+    /// any record that does not.
+    windows: Vec<(u32, u32)>,
 }
 
 /// Which steps a model that reads long prompts in pieces pauses: a step of one prompt
@@ -317,6 +321,7 @@ impl HostExecutor {
             paused: false,
             shares: None,
             piece: None,
+            windows: Vec::new(),
         }
     }
 
@@ -553,6 +558,26 @@ impl Executor for HostExecutor {
         let view = RecordView::new(&self.record[..meta.record_bytes]).map_err(broken)?;
         if let Some(observer) = &mut self.observer {
             observer(&view);
+        }
+        // The windows of the step before are committed by this record, whatever it is (a step
+        // that only drafts, a record without rows), before anything else; a device refuses
+        // a record that names no outcome for one of them.
+        for (slot, row0) in std::mem::take(&mut self.windows) {
+            let commits = (0..view.commits()).map(|i| view.commit(i));
+            if !commits.into_iter().any(|c| c.slot == slot && c.row0 == row0) {
+                return Err(ExecError::Device {
+                    device: 0,
+                    message: format!("no outcome for the window of slot {slot}"),
+                });
+            }
+        }
+        if !view.drafts_only() {
+            self.windows.extend(
+                (0..view.segments())
+                    .map(|i| view.segment(i))
+                    .filter(|s| !s.direct)
+                    .map(|s| (s.slot, s.row0)),
+            );
         }
         self.failing = self.fail_at_step == Some(meta.step);
         // A step that only drafts runs no row: it takes its chain.
