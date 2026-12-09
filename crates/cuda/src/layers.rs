@@ -1817,6 +1817,200 @@ mod tests {
         assert_eq!(chunk_stripe(48, 0, resident), None);
     }
 
+    /// The arithmetic of the chunked delta rule (`layer_delta_chunk.cuh`'s header, Infernix's
+    /// formulation) in f64, one value head, against the row walk of `layer_delta.cuh`'s header.
+    mod chunk_formulation {
+        use super::DELTA_CHUNK_ROWS;
+
+        const D: usize = 128;
+        const C: usize = DELTA_CHUNK_ROWS as usize;
+
+        /// The rows of a segment: q and k of length 1, v, the log of the decay, beta.
+        struct Rows {
+            q: Vec<[f64; D]>,
+            k: Vec<[f64; D]>,
+            v: Vec<[f64; D]>,
+            g: Vec<f64>,
+            beta: Vec<f64>,
+        }
+
+        /// The state as `[key][value]`.
+        type State = Vec<[f64; D]>;
+
+        fn generator(seed: u64) -> impl FnMut() -> f64 {
+            let mut x = seed;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+            }
+        }
+
+        fn rows(n: usize, g: impl Fn(&mut dyn FnMut() -> f64) -> f64, seed: u64) -> Rows {
+            let mut next = generator(seed);
+            let unit = |next: &mut dyn FnMut() -> f64| {
+                let mut x = [0.0; D];
+                x.iter_mut().for_each(|v| *v = next());
+                let norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+                x.map(|v| v / norm)
+            };
+            let mut r = Rows { q: vec![], k: vec![], v: vec![], g: vec![], beta: vec![] };
+            for _ in 0..n {
+                r.q.push(unit(&mut next));
+                r.k.push(unit(&mut next));
+                let mut v = [0.0; D];
+                v.iter_mut().for_each(|x| *x = next());
+                r.v.push(v);
+                r.g.push(g(&mut next));
+                r.beta.push(1.0 / (1.0 + (-2.0 * next()).exp()));
+            }
+            r
+        }
+
+        fn dot(a: &[f64; D], b: &[f64; D]) -> f64 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum()
+        }
+
+        /// The row walk over rows `range`: the outputs, and the state advanced in place.
+        fn walk(r: &Rows, range: std::ops::Range<usize>, s: &mut State) -> Vec<[f64; D]> {
+            let scale = 1.0 / (D as f64).sqrt();
+            let mut out = vec![];
+            for t in range {
+                let decay = r.g[t].exp();
+                let mut d = [0.0; D];
+                for (m, dm) in d.iter_mut().enumerate() {
+                    let sk: f64 = (0..D).map(|i| s[i][m] * r.k[t][i]).sum();
+                    *dm = r.beta[t] * (r.v[t][m] - decay * sk);
+                }
+                for (i, row) in s.iter_mut().enumerate() {
+                    for m in 0..D {
+                        row[m] = decay * row[m] + r.k[t][i] * d[m];
+                    }
+                }
+                let mut o = [0.0; D];
+                for (m, om) in o.iter_mut().enumerate() {
+                    *om = (0..D).map(|i| s[i][m] * r.q[t][i]).sum::<f64>() * scale;
+                }
+                out.push(o);
+            }
+            out
+        }
+
+        /// A segment's whole chunks as the preparation and the recurrence compute them, then
+        /// the rows past the last whole chunk by the walk.
+        fn chunked(r: &Rows, s: &mut State) -> Vec<[f64; D]> {
+            let scale = 1.0 / (D as f64).sqrt();
+            let n = r.g.len();
+            let mut out = vec![];
+            for c0 in (0..n / C * C).step_by(C) {
+                // The preparation: the sums of the logs, L, the solve and mqk (j <= i only:
+                // exp(G_i - G_j) above the diagonal can overflow), the decays of the rows.
+                let mut sums = [0.0; C];
+                let mut sum = 0.0;
+                for i in 0..C {
+                    sum += r.g[c0 + i];
+                    sums[i] = sum;
+                }
+                let mut lower = [[0.0; C]; C];
+                let mut mqk = [[0.0; C]; C];
+                for i in 0..C {
+                    for j in 0..=i {
+                        let decay = (sums[i] - sums[j]).exp();
+                        if j < i {
+                            lower[i][j] = r.beta[c0 + i] * decay * dot(&r.k[c0 + i], &r.k[c0 + j]);
+                        }
+                        mqk[i][j] = decay * dot(&r.q[c0 + i], &r.k[c0 + j]);
+                    }
+                }
+                // (I + L)^-1 by forward substitution, a column at a time, times diag(beta).
+                let mut solve = [[0.0; C]; C];
+                for col in 0..C {
+                    let mut x = [0.0; C];
+                    for i in 0..C {
+                        let v = if i == col { 1.0 } else { 0.0 };
+                        x[i] = v - (0..i).map(|j| lower[i][j] * x[j]).sum::<f64>();
+                    }
+                    for i in 0..C {
+                        solve[i][col] = x[i] * r.beta[c0 + col];
+                    }
+                }
+                let prefix = sums.map(f64::exp);
+                let suffix = sums.map(|g| (sums[C - 1] - g).exp());
+                // The recurrence: R = V - diag(exp(G)) K S0, Delta = solve R,
+                // O = diag(exp(G)) Q S0 + mqk Delta, S1 = exp(G_15) S0 + K^T diag(suffix) Delta.
+                let mut residual = [[0.0; D]; C];
+                let mut qs = [[0.0; D]; C];
+                for i in 0..C {
+                    for m in 0..D {
+                        let ks: f64 = (0..D).map(|a| r.k[c0 + i][a] * s[a][m]).sum();
+                        residual[i][m] = r.v[c0 + i][m] - prefix[i] * ks;
+                        qs[i][m] =
+                            prefix[i] * (0..D).map(|a| r.q[c0 + i][a] * s[a][m]).sum::<f64>();
+                    }
+                }
+                let mut delta = [[0.0; D]; C];
+                for i in 0..C {
+                    for m in 0..D {
+                        delta[i][m] = (0..C).map(|j| solve[i][j] * residual[j][m]).sum();
+                    }
+                }
+                for i in 0..C {
+                    let mut o = [0.0; D];
+                    for m in 0..D {
+                        let local: f64 = (0..=i).map(|j| mqk[i][j] * delta[j][m]).sum();
+                        o[m] = (qs[i][m] + local) * scale;
+                    }
+                    out.push(o);
+                }
+                for (a, row) in s.iter_mut().enumerate() {
+                    for m in 0..D {
+                        let add: f64 =
+                            (0..C).map(|i| r.k[c0 + i][a] * suffix[i] * delta[i][m]).sum();
+                        row[m] = prefix[C - 1] * row[m] + add;
+                    }
+                }
+            }
+            out.extend(walk(r, n / C * C..n, s));
+            out
+        }
+
+        fn rel(got: &[[f64; D]], want: &[[f64; D]]) -> f64 {
+            let big = want.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+            let diff = got.iter().flatten().zip(want.iter().flatten()).map(|(g, w)| (g - w).abs());
+            diff.fold(0.0f64, f64::max) / big
+        }
+
+        /// Over whole chunks and a tail, with a short and a long memory, and with decays whose
+        /// sums over a chunk lie far below f64's exponent range: the chunks give the walk's
+        /// outputs and state to f64's rounding.
+        #[test]
+        fn the_chunks_compute_the_row_walk() {
+            let start = |seed| {
+                let mut next = generator(seed);
+                (0..D).map(|_| std::array::from_fn(|_| 0.3 * next())).collect::<State>()
+            };
+            let short = |next: &mut dyn FnMut() -> f64| -(1.0 + next()) * 0.7;
+            let long = |next: &mut dyn FnMut() -> f64| -(1.0 + next()) * 1e-3;
+            let steep = |next: &mut dyn FnMut() -> f64| -60.0 - 10.0 * next();
+            for (name, g) in [
+                ("short", &short as &dyn Fn(&mut dyn FnMut() -> f64) -> f64),
+                ("long", &long),
+                ("steep", &steep),
+            ] {
+                for n in [C, 3 * C, 5 * C + 7] {
+                    let r = rows(n, g, 0x251 + n as u64);
+                    let (mut s_walk, mut s_chunks) = (start(7), start(7));
+                    let o_walk = walk(&r, 0..n, &mut s_walk);
+                    let o_chunks = chunked(&r, &mut s_chunks);
+                    let (e_out, e_state) = (rel(&o_chunks, &o_walk), rel(&s_chunks, &s_walk));
+                    assert!(o_chunks.iter().flatten().all(|v| v.is_finite()), "{name} {n}");
+                    assert!(e_out < 1e-12 && e_state < 1e-12, "{name} {n}: {e_out:e} {e_state:e}");
+                }
+            }
+        }
+    }
+
     /// Prompts take chunks by default only on the classes they were measured on; every other
     /// class keeps the row walk.
     #[test]

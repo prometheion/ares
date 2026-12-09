@@ -127,7 +127,9 @@ const ROUNDED_EVERY_ROW: bool = true;
 const F16_OUTPUT_LIMIT: f64 = 2e-4;
 
 /// Vulkan's delta rule walks every segment row by row: no chunks, no limits of theirs.
-const CHUNKED_FROM: u32 = u32::MAX;
+fn chunked_from(_gpu: &Gpu) -> u32 {
+    u32::MAX
+}
 const CHUNK_LIMIT: f64 = 0.0;
 
 /// The layer kernels with each shape of the delta rule the tests run in `format`: every

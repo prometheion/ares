@@ -947,12 +947,15 @@ fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
     (d / n.max(1e-300)).sqrt()
 }
 
-/// The bounds of the chunked delta rule against the row walk, over a segment of up to a
-/// thousand rows: q, k, the state and Delta go to the tensor cores as f16 (2^-11), the solve
-/// and the decayed q.k products as TF32 rounded to nearest (2^-11), and the walk rounds in
-/// another order. Relative to the largest value of the walk's rows (outputs) or matrix (state);
-/// measured 2026-12-08 on the RTX 4070 and 3060: at most 7.5e-4 (outputs) and 1.03e-3 (state),
-/// as root mean squares 5.6e-4 and 5.6e-4, the same on both cards and every stripe width.
+/// The bounds of the chunked delta rule against the row walk: q, k, the state and Delta go to
+/// the tensor cores as f16 (2^-11), the solve and the decayed q.k products as TF32 rounded to
+/// nearest (2^-11), and the walk rounds in another order. Relative to the largest value of the
+/// walk's rows (outputs) or matrix (state), the same on the RTX 4070 and 3060 and every stripe
+/// width. Measured 2026-12-08 over segments of up to a thousand rows with a short memory,
+/// against the walk in the same state format: at most 7.5e-4 (outputs) and 1.03e-3 (state), as
+/// root mean squares 5.6e-4 and 5.6e-4. Measured 2026-12-09 over 4096 rows with a long memory,
+/// against the f32 walk in both formats: at most 1.01e-3 and 1.23e-3, as root mean squares
+/// 9.0e-4 and 9.4e-4 (keys that share a direction; random keys about 6e-4).
 const CHUNK_OUT_MAX: f64 = 3e-3;
 const CHUNK_STATE_MAX: f64 = 3e-3;
 /// The same as root mean squares.
@@ -1018,6 +1021,86 @@ fn the_chunked_delta_rule_holds_to_the_row_walk() {
                     eprintln!(
                         "{what}: outputs max {:.2e} l2 {:.2e}, state max {:.2e} l2 {:.2e}",
                         worst_out.0, worst_out.1, worst_state.0, worst_state.1
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The chunks over a long memory: decays of 0.98 to 0.9999 a row (as trained heads have; the
+/// inputs of [`the_chunked_delta_rule_holds_to_the_row_walk`] forget within a few rows) over
+/// segments of 4096 rows, with random keys and with keys that share a direction. Held to the
+/// row walk in f32 from the same state, in both state formats: with the state in f16 the walk
+/// rounds it after every row and drifts from the f32 walk on such inputs (1.9e-2 of the largest
+/// value of the state, 7.2e-3 of the outputs, in the review of 2026-12-09), while the chunks carry it
+/// in f32 and round once at the end, so the f32 walk is the reference for both.
+#[test]
+fn the_chunked_delta_rule_holds_to_the_f32_walk_over_a_long_memory() {
+    let Some(gpus) = gpus() else { return };
+    let (n_k_heads, n_v_heads) = (2u32, 4u32);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for (shift, correlated) in [(5.0f32, false), (8.0, false), (5.0, true), (8.0, true)] {
+            let mut rng = Rng(0xC4_0252);
+            let mut case = DeltaStep::new(&mut rng, n_k_heads, n_v_heads, &[(4096, true)]);
+            case.alpha.iter_mut().for_each(|a| *a = *a * 0.5 - shift);
+            case.dt_bias = vec![0.0; n_v_heads as usize];
+            case.ssm_a = (0..n_v_heads).map(|_| -rng.unit().exp()).collect();
+            if correlated {
+                // The keys of a head: one direction plus noise, of length 1.
+                let nk = n_k_heads as usize;
+                let base = rng.floats(nk * 128, 1.0);
+                let stride = (nk + n_v_heads as usize) * 128;
+                for r in 0..case.rows {
+                    for h in 0..nk {
+                        let key = &mut case.kv[r * stride + h * 128..][..128];
+                        for (x, b) in key.iter_mut().zip(&base[h * 128..]) {
+                            *x = b + 0.3 * rng.unit();
+                        }
+                        let norm = key.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        key.iter_mut().for_each(|x| *x /= norm);
+                    }
+                }
+            }
+            // A state both formats hold exactly, so that both start where the f32 walk does.
+            for v in &mut case.state {
+                *v = ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v));
+            }
+            let vd = case.shape.value_dim() as usize;
+            let len = case.shape.delta_state_len() as usize;
+            let s = &case.segments[0];
+            let rows = s.row0 as usize * vd..(s.row0 + s.n_rows) as usize * vd;
+            let slot = s.slot as usize * case.slot_stride..;
+            let (want_out, want_state) = case.run(&gpu, DeltaPath::Rows, StateFormat::F32).unwrap();
+            let (want_o, want_s) = (&want_out[rows.clone()], &want_state[slot.clone()][..len]);
+            let (wo64, ws64): (Vec<f64>, Vec<f64>) = (
+                want_o.iter().map(|v| f64::from(*v)).collect(),
+                want_s.iter().map(|v| f64::from(*v)).collect(),
+            );
+            for format in [StateFormat::F32, StateFormat::F16] {
+                for stripe in DELTA_CHUNK_STRIPES {
+                    let path = DeltaPath::Chunks { min_rows: DELTA_CHUNK_MIN_ROWS, stripe };
+                    let (out, state) = case.run(&gpu, path, format).unwrap();
+                    let (got_o, got_s) = (&out[rows.clone()], &state[slot.clone()][..len]);
+                    let e_out = (rel_max(got_o, &wo64), rel_l2(got_o, want_o));
+                    let e_state = (rel_max(got_s, &ws64), rel_l2(got_s, want_s));
+                    let what = format!(
+                        "{} decays from alpha - {shift}, keys correlated {correlated}, {format:?} \
+                         stripe {stripe}",
+                        device.info().name
+                    );
+                    eprintln!(
+                        "{what}: outputs max {:.2e} l2 {:.2e}, state max {:.2e} l2 {:.2e}",
+                        e_out.0, e_out.1, e_state.0, e_state.1
+                    );
+                    assert!(
+                        e_out.0 < CHUNK_OUT_MAX && e_out.1 < CHUNK_OUT_L2,
+                        "{what}: outputs {e_out:?}"
+                    );
+                    assert!(
+                        e_state.0 < CHUNK_STATE_MAX && e_state.1 < CHUNK_STATE_L2,
+                        "{what}: state {e_state:?}"
                     );
                 }
             }
