@@ -52,11 +52,11 @@ pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
-    DevicePtr, ENTRY_CELLS, EmbedRows, KeptRows, MergeNorm, NormKind, OutputGate, Precision,
+    DevicePtr, ENTRY_CELLS, EmbedRows, KeptRows, MatvecPart, MatvecTwo, MergeNorm, NormKind, OutputGate, Precision,
     PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
     StepDims, WeightLayout, Wire,
 };
-pub use ares_cuda::{Arrival, Departure, MixerMatrix, ReadWrite};
+pub use ares_cuda::{Arrival, Arrivals, Departure, Departures, MixerMatrix, ReadWrite};
 pub use ares_cuda::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
     Ring, Selector,
@@ -70,6 +70,9 @@ pub use ares_cuda::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
     SELECT_MAX_PICKS, SelectionRule,
 };
+/// Plain data of a step and its route between devices, which both backends read (the step
+/// record is uploaded as bytes; the route is the rule of `ares_cuda::Route::between`).
+pub use ares_cuda::{MAX_BATCH, Route, Segment, StepRecord, WeightRange};
 
 /// When page-locked host memory may change: never while a device runs a job. The rule is the
 /// process's and holds for both backends (`ares_cuda::gate`, host logic only; Vulkan's

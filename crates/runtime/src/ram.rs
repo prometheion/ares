@@ -58,7 +58,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
-use ares_cuda::{DevicePtr, HostRegistration};
+use ares_cuda::DevicePtr;
 use ares_gpu::{HostDevice, HostLock, HostPinned};
 use ares_store::Aligned;
 
@@ -591,8 +591,8 @@ impl PinnedRam {
     /// What locks the pieces of the tier of experts: each piece is booked
     /// here, locked for `device`, and gives its booking back when its lock
     /// is dropped.
-    pub fn expert_pieces(&self, device: &ares_cuda::Device) -> Box<dyn Locker> {
-        Box::new(ExpertPieces { ram: self.clone(), device: device.clone() })
+    pub fn expert_pieces(&self, device: impl Into<HostDevice>) -> Box<dyn Locker> {
+        Box::new(ExpertPieces { ram: self.clone(), device: device.into() })
     }
 
     /// Books `bytes` for `user`, or says why the limit has no room for them
@@ -1152,9 +1152,40 @@ impl std::fmt::Debug for MomentBooking {
 }
 
 /// Locks pieces of the tier of experts for a device and books them.
+/// Locks `len` bytes at `ptr` for `device`: on CUDA mapped for the devices at their host
+/// addresses (the devices that read misses where they lie in RAM read the tier there,
+/// `expert_store/far.rs`, #219); on Vulkan registered for copies (no device reads RAM in place
+/// there).
+///
+/// # Safety
+///
+/// That of the registration: `ptr` valid for `len` bytes until the lock is dropped.
+pub(crate) unsafe fn lock_for_device(
+    device: &HostDevice,
+    ptr: *mut u8,
+    len: usize,
+    what: &str,
+) -> Result<HostLock, StoreError> {
+    match device {
+        HostDevice::Cuda(_) => {
+            // SAFETY: the caller's.
+            let (lock, at) = unsafe { device.mapped(ptr, len)? };
+            if at.as_raw() != ptr as u64 {
+                return Err(StoreError::Plan(format!(
+                    "the device maps the {what} at {:#x}, not at its host address {ptr:p}",
+                    at.as_raw()
+                )));
+            }
+            Ok(lock)
+        }
+        // SAFETY: the caller's.
+        HostDevice::Vulkan(_) => Ok(unsafe { device.register(ptr, len, false)? }),
+    }
+}
+
 struct ExpertPieces {
     ram: PinnedRam,
-    device: ares_cuda::Device,
+    device: HostDevice,
 }
 
 impl Locker for ExpertPieces {
@@ -1165,20 +1196,14 @@ impl Locker for ExpertPieces {
         // Mapped for the devices: those that read the misses where they lie in RAM read
         // the tier at its host addresses (`expert_store/far.rs`, #219).
         // SAFETY: the caller's contract is that of the registration.
-        let (registration, at) = unsafe { HostRegistration::mapped(&self.device, ptr, len)? };
-        if at.as_raw() != ptr as u64 {
-            return Err(StoreError::Plan(format!(
-                "the device maps the tier of experts at {:#x}, not at its host address {ptr:p}",
-                at.as_raw()
-            )));
-        }
+        let registration = unsafe { lock_for_device(&self.device, ptr, len, "tier of experts")? };
         Ok(Box::new(ExpertPiece(Some((registration, booking)))))
     }
 }
 
 /// A locked piece of the tier of experts: unlocked and then unbooked when it is
 /// dropped, where no step runs.
-struct ExpertPiece(Option<(HostRegistration, Booking)>);
+struct ExpertPiece(Option<(HostLock, Booking)>);
 
 impl Drop for ExpertPiece {
     fn drop(&mut self) {

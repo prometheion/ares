@@ -100,7 +100,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             let write = ReadWrite {
                 own: Some(self.rows(own, self.d)),
                 inj: self.rows(inj, mix.hc),
-                peer: None,
+                peers: None,
             };
             let partials = self.at(self.s.partials);
             // SAFETY: the residual holds the rows being enqueued of every stream, the output
@@ -301,7 +301,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 write: write.map(|(own, inj)| ReadWrite {
                     own: Some(own.offset(at * d * 4)),
                     inj: inj.offset(at * hc * 4),
-                    peer: None,
+                    peers: None,
                 }),
                 xn: sxn,
                 partials,

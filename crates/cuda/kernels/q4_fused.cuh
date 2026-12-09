@@ -30,21 +30,23 @@
 // as many blocks as the device keeps at once (the driver's occupancy, so no shape is
 // fixed to a card).
 //
-// **Two devices.** One device, the mixer, holds the residual streams and runs
-// every read. The other, the worker, gets the mixed input of each half block
-// and returns its partial output:
+// **Several devices.** One device, the mixer, holds the residual streams and runs
+// every read. The others, the workers, get the mixed input of each half block
+// and return their partial outputs:
 //
-//   mixer   ares_q4_read_up writes the activations into the worker's memory
+//   mixer   ares_q4_read_up writes the activations into every worker's memory
 //           as well, and a flag per block behind them
 //   worker  ares_q4_swap waits for the flags, computes nothing itself; the
 //           worker's products follow it; the next ares_q4_swap writes the
-//           worker's partial output into the mixer's memory, then a flag
-//   mixer   the next ares_q4_read_down waits for that flag and adds the
-//           worker's partial to its own while it writes the streams
+//           worker's partial output into its region of the mixer's memory,
+//           then a flag
+//   mixer   the next ares_q4_read_down waits for every worker's flag and adds
+//           their partials to its own, in the order of the workers, while it
+//           writes the streams
 //
 // The router runs on the mixer. ares_q4_route_split cuts its record into one
 // record per device (the expert kernels walk the groups of a record, so each
-// device computes the experts of its record) and writes the worker's into the
+// device computes the experts of its record) and writes each worker's into the
 // worker's memory; ares_q4_route_recv waits for it there.
 //
 // Everything that crosses is written into the peer's memory by the sender
@@ -377,6 +379,30 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
     return true;
 }
 
+// Where one of several peers' data or flags lie: peer `k`'s region begins `k * stride` bytes
+// after peer 0's (`ares_cuda::Arrivals`).
+template <class T>
+static __device__ __forceinline__ const T* ares_q4_region(const T* first, uint32_t k, uint64_t stride) {
+    return reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(first) + k * stride);
+}
+
+// Waits until flag `at` of every one of `n_peers` peers' regions holds `token` (or a later
+// number). False when one never did.
+static __device__ __forceinline__ bool ares_q4_wait_peers(const uint32_t* flags, uint32_t n_peers, uint64_t stride,
+                                                          uint32_t at, uint32_t token) {
+    bool there = true;
+    for (uint32_t k = 0; k < n_peers; k++) {
+        there = ares_q4_wait(ares_q4_region(flags, k, stride) + at, token) && there;
+    }
+    return there;
+}
+
+// A device a kernel writes into (`ares_cuda::Departures`): where its data go and its flags.
+struct AresPeer {
+    uint8_t* data;
+    uint32_t* flags;
+};
+
 // The shared memory of the read kernels beyond their fixed arrays: the stages of weights, and
 // in the second launch the squashed sums and the gated values in front of them.
 extern __shared__ __align__(16) uint8_t ares_q4_dynamic[];
@@ -443,15 +469,15 @@ static __device__ __forceinline__ void ares_q4_down_stage(const uint8_t* base, u
 // with the separate kernels): block (c, row) of grid (hc, rows) writes stream c of row `row`, as
 // ares_q4_read_down_t writes it.
 ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* block_out, const float* peer_out,
-                               const uint32_t* peer_flags, uint32_t token, const float* inj, uint32_t hc,
-                               uint32_t n) {
+                               const uint32_t* peer_flags, uint32_t token, uint32_t n_peers, uint64_t peer_stride,
+                               const float* inj, uint32_t hc, uint32_t n) {
     __shared__ uint32_t arrived;
     const uint32_t c = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t chunks = n >> 2;
     if (peer_out != nullptr) {
         if (threadIdx.x == 0) {
-            const bool there = ares_q4_wait(&peer_flags[row], token);
+            const bool there = ares_q4_wait_peers(peer_flags, n_peers, peer_stride, row, token);
             __threadfence();
             arrived = there ? 1u : 0u;
         }
@@ -466,8 +492,10 @@ ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* bl
         if (block_out != nullptr) {
             o = (reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks)[i];
         }
-        if (peer_out != nullptr) {
-            const float4 p = (reinterpret_cast<const float4*>(peer_out) + static_cast<size_t>(row) * chunks)[i];
+        // The peers' shares in the order of the peers: every run sums alike.
+        for (uint32_t k = 0; peer_out != nullptr && k < n_peers; k++) {
+            const float4 p =
+                (reinterpret_cast<const float4*>(ares_q4_region(peer_out, k, peer_stride)) + static_cast<size_t>(row) * chunks)[i];
             o = make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w);
         }
         const float4 x = src4[i];
@@ -492,7 +520,9 @@ ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* bl
 //
 //   write (block_out or peer_out not null):
 //     r_dst[row][c] = r_src[row][c] + (block_out[row] + peer_out[row]) * 2 * sigmoid(inj[row][c] / hc)
-//     `peer_out` is waited for: flag `row` of `peer_flags` must hold `token`.
+//     `peer_out` is the sum of `n_peers` peers' outputs, in their order, each in a region
+//     `peer_stride` bytes after the one before, and waited for: flag `row` of every region's
+//     `peer_flags` must hold `token`.
 //     With a norm and more than one tile, r_dst must not be r_src: every tile
 //     reads the stream and tile 0 writes it.
 //   norm (norm not null):
@@ -512,7 +542,8 @@ ARES_KERNEL ares_q4_read_write(const float* r_src, float* r_dst, const float* bl
 template <class W, int G>
 static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, float* r_dst, const float* block_out,
                                                            const float* peer_out, const uint32_t* peer_flags,
-                                                           uint32_t token, const float* inj, const float* norm,
+                                                           uint32_t token, uint32_t n_peers, uint64_t peer_stride,
+                                                           const float* inj, const float* norm,
                                                            float* xn, const uint8_t* down, const uint8_t* inject,
                                                            float* downp, uint32_t shape, uint32_t n, uint32_t rank,
                                                            float eps, uint32_t rows, uint32_t plan, uint32_t pitch,
@@ -569,7 +600,7 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
 
     if (peer_out != nullptr) {
         if (threadIdx.x < rows) {
-            const bool there = ares_q4_wait(&peer_flags[threadIdx.x], token);
+            const bool there = ares_q4_wait_peers(peer_flags, n_peers, peer_stride, threadIdx.x, token);
             __threadfence();
             arrived[threadIdx.x] = there ? 1u : 0u;
         }
@@ -610,7 +641,6 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                 write ? 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc)) : 0.0f;
             const float4* src4 = reinterpret_cast<const float4*>(r_src) + at;
             const float4* own4 = reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks;
-            const float4* peer4 = reinterpret_cast<const float4*>(peer_out) + static_cast<size_t>(row) * chunks;
 #pragma unroll
             for (int k = 0; k < ARES_Q4_RESIDENT; k++) {
                 const uint32_t i = threadIdx.x + k * blockDim.x;
@@ -621,8 +651,10 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
                         if (block_out != nullptr) {
                             o = own4[i];
                         }
-                        if (peer_out != nullptr) {
-                            const float4 p = peer4[i];
+                        // The peers' shares in the order of the peers.
+                        for (uint32_t q = 0; peer_out != nullptr && q < n_peers; q++) {
+                            const float4 p = (reinterpret_cast<const float4*>(ares_q4_region(peer_out, q, peer_stride)) +
+                                              static_cast<size_t>(row) * chunks)[i];
                             o = make_float4(o.x + p.x, o.y + p.y, o.z + p.z, o.w + p.w);
                         }
                         x = make_float4(fmaf(o.x, factor, x.x), fmaf(o.y, factor, x.y), fmaf(o.z, factor, x.z),
@@ -714,14 +746,14 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
 //   act             the activations of all rows in the layout of ares_quantize_act
 //                   over rows * n values
 //   inj[row][k]     = sum_c injp[row][c][k]        when inj is not null
-//   peer_act        the same activations once more, in the peer's memory, with
-//                   flag `row * (n / 32) + g` of `peer_flags` set to `token` behind
-//                   them; null for none
+//   peers           `n_peers` devices that get the same activations once more, in their
+//                   memory, with flag `row * (n / 32) + g` of each one's flags set to
+//                   `token` behind them
 // `W` reads `up`, of type `up_ty` (`block` as for the first launch, in the low half).
 template <class W, int G>
 static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const float* downp, const uint8_t* up,
-                                                         int8_t* act, float* inj, int8_t* peer_act,
-                                                         uint32_t* peer_flags, uint32_t token, uint32_t up_ty,
+                                                         int8_t* act, float* inj, const AresPeer* peers,
+                                                         uint32_t n_peers, uint32_t token, uint32_t up_ty,
                                                          uint32_t hc, uint32_t n, uint32_t rank, uint32_t rows,
                                                          uint32_t plan, uint32_t block) {
     const float* injp = downp + static_cast<size_t>(rows) * hc * rank;
@@ -851,9 +883,8 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
     packed |= __shfl_xor_sync(0xffffffffu, packed, 2);
     const size_t n_values = static_cast<size_t>(rows) * n;
     const size_t index = static_cast<size_t>(t) * n + group * 32 + lane;
-#pragma unroll
-    for (int target = 0; target < 2; target++) {
-        uint8_t* base = reinterpret_cast<uint8_t*>(target == 0 ? act : peer_act);
+    for (uint32_t target = 0; target <= n_peers; target++) {
+        uint8_t* base = target == 0 ? reinterpret_cast<uint8_t*>(act) : peers[target - 1].data;
         if (base != nullptr) {
             if ((lane & 3) == 0) {
                 reinterpret_cast<uint32_t*>(base)[index >> 2] = packed;
@@ -865,12 +896,15 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
             }
         }
     }
-    if (peer_act != nullptr) {
+    if (n_peers > 0) {
         __syncwarp();
         if (lane == 0) {
-            // The data must be on its way before the flag that announces it.
+            // The data must be on its way before the flags that announce it.
             __threadfence_system();
-            *reinterpret_cast<volatile uint32_t*>(&peer_flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
+            for (uint32_t k = 0; k < n_peers; k++) {
+                uint32_t* flags = peers[k].flags;
+                *reinterpret_cast<volatile uint32_t*>(&flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
+            }
         }
     }
 }
@@ -883,19 +917,21 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
 #define ARES_Q4_READ_DOWN(NAME, W, G, BOUNDS)                                                                    \
     extern "C" __global__ void BOUNDS NAME(const float* r_src, float* r_dst, const float* block_out,             \
                                            const float* peer_out, const uint32_t* peer_flags, uint32_t token,    \
-                                           const float* inj, const float* norm, float* xn, const uint8_t* down,  \
+                                           uint32_t n_peers, uint64_t peer_stride, const float* inj,             \
+                                           const float* norm, float* xn, const uint8_t* down,                    \
                                            const uint8_t* inject, float* downp, uint32_t shape, uint32_t n,      \
                                            uint32_t rank, float eps, uint32_t rows, uint32_t plan,               \
                                            uint32_t pitch, uint32_t blocks) {                                    \
-        ares_q4_read_down_t<W, G>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down,     \
-                                  inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks);                \
+        ares_q4_read_down_t<W, G>(r_src, r_dst, block_out, peer_out, peer_flags, token, n_peers, peer_stride,    \
+                                  inj, norm, xn, down, inject, downp, shape, n, rank, eps, rows, plan, pitch,    \
+                                  blocks);                                                                       \
     }
 #define ARES_Q4_READ_UP(NAME, W, G)                                                                              \
     ARES_KERNEL NAME(const float* xn, const float* downp, const uint8_t* up, int8_t* act, float* inj,            \
-                     int8_t* peer_act, uint32_t* peer_flags, uint32_t token, uint32_t up_ty, uint32_t hc,        \
+                     const AresPeer* peers, uint32_t n_peers, uint32_t token, uint32_t up_ty, uint32_t hc,       \
                      uint32_t n, uint32_t rank, uint32_t rows, uint32_t plan, uint32_t block) {                  \
-        ares_q4_read_up_t<W, G>(xn, downp, up, act, inj, peer_act, peer_flags, token, up_ty, hc, n, rank, rows,  \
-                                plan, block);                                                                    \
+        ares_q4_read_up_t<W, G>(xn, downp, up, act, inj, peers, n_peers, token, up_ty, hc, n, rank, rows, plan,  \
+                                block);                                                                          \
     }
 #define ARES_Q4_READS(SUFFIX, W, BOUNDS)                                 \
     ARES_Q4_READ_DOWN(ares_q4_read_down##SUFFIX, W, 1, BOUNDS)           \
@@ -980,18 +1016,18 @@ ARES_KERNEL ares_q4_swap(const float* a, const float* b, const float* s, float* 
 }
 
 // Cuts the route record of a layer (expert_layout.cuh) into the record of
-// this device and the record of its peer: group g goes to the peer when
-// `owner[expert]` is not 0. Both records keep the picks and weights per row;
-// their groups are the device's own, with `first_pair` counted over them.
-// The peer's record is written into the peer's memory with -1 for every slot
-// (its own table says where its experts are: ares_q4_route_recv), then
-// `peer_flag` = token. One block.
+// this device and one record per peer: group g goes to peer k when
+// `owner[expert]` is k + 1, and stays when it is 0. Every record keeps the picks
+// and weights per row; its groups are the device's own, with `first_pair` counted
+// over them. A peer's record is written into the peer's memory with -1 for every
+// slot (its own table says where its experts are: ares_q4_route_recv), then the
+// first of its flags = token. One block.
 //
 //   zero   `zero_values` f32 (a multiple of 4) that are cleared first, or
 //          null: the buffer the device's experts add their outputs to
 //   cap    n_rows * k of the record
-ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uint8_t* own, uint8_t* peer,
-                                uint32_t* peer_flag, uint32_t token, float* zero, uint32_t zero_values,
+ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uint8_t* own, const AresPeer* peers,
+                                uint32_t n_peers, uint32_t token, float* zero, uint32_t zero_values,
                                 uint32_t cap) {
     if (zero != nullptr) {
         for (uint32_t i = threadIdx.x; i < zero_values >> 2; i += blockDim.x) {
@@ -1002,41 +1038,45 @@ ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uin
     for (uint32_t i = threadIdx.x; i < 2 * cap; i += blockDim.x) {
         const uint32_t word = src[i];
         reinterpret_cast<uint32_t*>(own + sizeof(AresRouteHeader))[i] = word;
-        reinterpret_cast<uint32_t*>(peer + sizeof(AresRouteHeader))[i] = word;
+        for (uint32_t k = 0; k < n_peers; k++) {
+            reinterpret_cast<uint32_t*>(peers[k].data + sizeof(AresRouteHeader))[i] = word;
+        }
     }
     if (threadIdx.x == 0) {
         const AresRouteHeader head = *ares_route_header(record);
         const AresExpertGroup* groups = ares_route_groups(record, cap);
-        AresExpertGroup* mine = const_cast<AresExpertGroup*>(ares_route_groups(own, cap));
-        AresExpertGroup* theirs = const_cast<AresExpertGroup*>(ares_route_groups(peer, cap));
-        uint32_t n_mine = 0, n_theirs = 0, pairs_mine = 0, pairs_theirs = 0, missing = 0;
-        for (uint32_t g = 0; g < head.n_groups; g++) {
-            AresExpertGroup group = groups[g];
-            const uint32_t pairs = __popc(group.rows);
-            if (owner[group.expert] != 0) {
-                group.first_pair = pairs_theirs;
-                group.slot = -1;
-                theirs[n_theirs++] = group;
-                pairs_theirs += pairs;
-            } else {
-                group.first_pair = pairs_mine;
-                missing += group.slot < 0 ? 1u : 0u;
+        // Each device's groups in the order of the record: this device's (owner 0), then
+        // every peer's.
+        for (uint32_t d = 0; d <= n_peers; d++) {
+            uint8_t* to = d == 0 ? own : peers[d - 1].data;
+            AresExpertGroup* mine = const_cast<AresExpertGroup*>(ares_route_groups(to, cap));
+            uint32_t n_mine = 0, pairs = 0, missing = 0;
+            for (uint32_t g = 0; g < head.n_groups; g++) {
+                AresExpertGroup group = groups[g];
+                if (owner[group.expert] != d) {
+                    continue;
+                }
+                group.first_pair = pairs;
+                if (d == 0) {
+                    missing += group.slot < 0 ? 1u : 0u;
+                } else {
+                    group.slot = -1;
+                }
                 mine[n_mine++] = group;
-                pairs_mine += pairs;
+                pairs += __popc(group.rows);
             }
+            AresRouteHeader out = head;
+            out.n_groups = n_mine;
+            out.n_missing = missing;
+            *reinterpret_cast<AresRouteHeader*>(to) = out;
         }
-        AresRouteHeader out = head;
-        out.n_groups = n_mine;
-        out.n_missing = missing;
-        *reinterpret_cast<AresRouteHeader*>(own) = out;
-        out.n_groups = n_theirs;
-        out.n_missing = 0;
-        *reinterpret_cast<AresRouteHeader*>(peer) = out;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && n_peers > 0) {
         __threadfence_system();
-        *reinterpret_cast<volatile uint32_t*>(peer_flag) = token;
+        for (uint32_t k = 0; k < n_peers; k++) {
+            *reinterpret_cast<volatile uint32_t*>(peers[k].flags) = token;
+        }
     }
 }
 

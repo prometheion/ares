@@ -34,12 +34,12 @@ use std::time::{Duration, Instant};
 
 use ares_runtime::expert_store::{WideCpu, WidePick};
 
-use ares_cuda::{Device, Event, PinnedBuffer};
-
 use super::Error;
 use super::board::Board;
 use super::feed::Feed;
 use super::part::{Part, StepEnv};
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// What wide steps found and waited for, added up over layers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -121,11 +121,11 @@ enum Stage {
 /// looked ([`Enqueued`]), but the mixer's device runs those copies behind the routers of the next
 /// layer, and every micro-batch there takes the worker's output of the layer first, which the
 /// worker sends when it is done with the layer's picks.
-pub(super) struct SpanPicks {
-    host: PinnedBuffer,
+pub(super) struct SpanPicks<B: MixtureGpu = Cuda> {
+    host: B::PinnedBuffer,
     /// The bytes the picks of the running pass take, at most those of the buffer.
     len: AtomicUsize,
-    copied: Event,
+    copied: B::Event,
     enqueued: Enqueued,
 }
 
@@ -167,7 +167,7 @@ impl Enqueued {
     }
 }
 
-impl SpanPicks {
+impl<B: MixtureGpu> SpanPicks<B> {
     /// The bytes of the picks of `rows` rows of `top_k` picks each.
     fn bytes(rows: u32, top_k: u32) -> usize {
         16 + 8 * rows as usize * top_k as usize
@@ -175,10 +175,10 @@ impl SpanPicks {
 
     /// Room for the picks of up to `rows` rows of `top_k` picks each. Taken when the part
     /// is opened: a pass runs inside a step, where page-locked memory does not change.
-    pub(super) fn new(device: &Device, rows: u32, top_k: u32) -> Result<Self, Error> {
+    pub(super) fn new(device: &B::Device, rows: u32, top_k: u32) -> Result<Self, Error> {
         let len = Self::bytes(rows, top_k);
-        let host = PinnedBuffer::new(device, len)?;
-        let copied = Event::new(device)?;
+        let host = B::PinnedBuffer::new(device, len)?;
+        let copied = B::Event::new(device)?;
         Ok(Self { host, len: AtomicUsize::new(len), copied, enqueued: Enqueued::default() })
     }
 
@@ -188,7 +188,7 @@ impl SpanPicks {
     }
 
     /// Where the copies write, and the event recorded behind them.
-    pub(super) fn target(&self) -> (*mut u8, &Event) {
+    pub(super) fn target(&self) -> (*mut u8, &B::Event) {
         (self.host.as_ptr().cast_mut(), &self.copied)
     }
 
@@ -230,7 +230,7 @@ pub(super) enum Progress {
 }
 
 /// One layer of a wide step on one part, between its first round and the end of its last.
-pub(super) struct Misses {
+pub(super) struct Misses<B: MixtureGpu = Cuda> {
     /// The part and the layer within the part.
     part: usize,
     layer: usize,
@@ -240,9 +240,9 @@ pub(super) struct Misses {
     /// The board that has the layer's picks: the part's own, or the mixer's for a worker,
     /// which does not route. `relay` says the first round waits for them. In a pass, the
     /// picks of all its rows instead (`span`).
-    source: Arc<Board>,
+    source: Arc<Board<B>>,
     relay: bool,
-    span: Option<Arc<SpanPicks>>,
+    span: Option<Arc<SpanPicks<B>>>,
     stage: Stage,
     since: Instant,
     /// The first round's table: the address of every expert that had a slot.
@@ -274,8 +274,8 @@ pub(super) struct Misses {
 /// share where the store has a CPU half and the expert lies in the RAM tier (#166). What is
 /// left is refused: the runtime takes a step's error for a failure of the devices
 /// (`docs/dev/architecture/flash-next.md`, "Experts in a float type").
-fn refuse_beyond(
-    feed: &Feed,
+fn refuse_beyond<B: MixtureGpu>(
+    feed: &Feed<B>,
     at: usize,
     layer: usize,
     mut experts: impl Iterator<Item = u32>,
@@ -290,23 +290,23 @@ fn refuse_beyond(
          range of f16 (65504) in which the many-row kernels of a step of more than {} rows hold \
          a float expert's weights; steps of up to {} rows compute it as stored, and so does the \
          CPU where the expert is in the RAM tier",
-        ares_cuda::MAX_BATCH,
-        ares_cuda::MAX_BATCH,
+        ares_gpu::MAX_BATCH,
+        ares_gpu::MAX_BATCH,
     )))
 }
 
-impl Misses {
+impl<B: MixtureGpu> Misses<B> {
     /// Starts layer `layer` of `part` (`index` among the parts) with the experts that are in
     /// a slot of the part's device now and that `owned` says the part computes: enqueues the
     /// first round, or, for a part that does not route (`source`: the board of the part that
     /// does), leaves it to [`Misses::advance`] once the picks have reached the host.
     pub(super) fn begin(
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &Feed<B>,
         index: usize,
         layer: usize,
-        source: Option<Arc<Board>>,
+        source: Option<Arc<Board<B>>>,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         Self::begin_with(part, env, feed, index, layer, source, None, owned)
@@ -317,12 +317,12 @@ impl Misses {
     /// from the part that routes, whose picks the first round waits for.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_pass(
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &Feed<B>,
         index: usize,
         layer: usize,
-        span: Arc<SpanPicks>,
+        span: Arc<SpanPicks<B>>,
         relay: bool,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
@@ -332,13 +332,13 @@ impl Misses {
 
     #[allow(clippy::too_many_arguments)]
     fn begin_with(
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &Feed<B>,
         index: usize,
         layer: usize,
-        source: Option<Arc<Board>>,
-        span: Option<Arc<SpanPicks>>,
+        source: Option<Arc<Board<B>>>,
+        span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Self, Error> {
         let at = feed.layout().store_layer(index, part.layer_range().start + layer);
@@ -387,9 +387,9 @@ impl Misses {
     /// read after that).
     pub(super) fn advance(
         &mut self,
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &mut Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &mut Feed<B>,
         routed: bool,
         owned: &dyn Fn(u32) -> bool,
     ) -> Result<Progress, Error> {
@@ -569,7 +569,7 @@ impl Misses {
 
     /// Asks the store for the next batch of misses: as many as the layer has slots, which no
     /// kernel reads any more.
-    fn bring(&mut self, feed: &mut Feed) -> Result<(), Error> {
+    fn bring(&mut self, feed: &mut Feed<B>) -> Result<(), Error> {
         let room = feed.store.slots(self.at).0.max(1);
         let first = self.batch.end;
         // What the rounds so far computed has ended on the device: it may give way.
@@ -588,9 +588,9 @@ impl Misses {
     /// Ends the layer once the CPU's sums have been added too.
     fn finish(
         &mut self,
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &mut Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &mut Feed<B>,
     ) -> Result<Progress, Error> {
         let ended = *self.rounds_ended.get_or_insert_with(Instant::now);
         if !self.serve_cpu(part, env, feed)? {
@@ -608,7 +608,7 @@ impl Misses {
     /// Takes the misses the cost model gives the CPU out of `self.missing` and returns their
     /// picks, from the layer's `record` (the ids of the rows' picks after a header of 16 bytes,
     /// then their weights); `counts` are the rows that picked each expert.
-    fn split_for_cpu(&mut self, feed: &Feed, record: &[u8], counts: &[u32]) -> Vec<WidePick> {
+    fn split_for_cpu(&mut self, feed: &Feed<B>, record: &[u8], counts: &[u32]) -> Vec<WidePick> {
         let misses: Vec<(u32, u32)> =
             self.missing.iter().map(|e| (*e, counts[*e as usize])).collect();
         let on_cpu = feed.store.wide_split(self.at, &misses);
@@ -648,9 +648,9 @@ impl Misses {
     /// none).
     fn serve_cpu(
         &mut self,
-        part: &mut Part,
-        env: &StepEnv<'_>,
-        feed: &mut Feed,
+        part: &mut Part<B>,
+        env: &StepEnv<'_, B>,
+        feed: &mut Feed<B>,
     ) -> Result<bool, Error> {
         if self.cpu.as_ref().is_some_and(WideCpu::is_done) {
             let cpu = self.cpu.take().expect("the CPU's part");

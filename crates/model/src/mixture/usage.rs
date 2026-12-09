@@ -42,14 +42,16 @@ use std::time::{Duration, Instant};
 
 use ares_gguf::Gguf;
 use ares_runtime::expert_store::{
-    CudaSlots, ExpertProfile, ExpertStore, FillOrder, FillPace, FillStats, ProfileKey, StoreError,
+    ExpertProfile, ExpertStore, FillOrder, FillPace, FillStats, ProfileKey, Slots, StoreError,
     TierFill,
 };
 
 use super::feed::Layout;
 use super::flow::Flow;
 use super::placement::Placement;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
+use ares_gpu::Cuda;
 
 /// How long no step must have run before the empty slots are filled.
 pub const IDLE_AFTER: Duration = Duration::from_secs(1);
@@ -140,7 +142,7 @@ impl LayerMap {
     }
 
     /// Sets the store's heat of the model's layers to `profile`'s.
-    fn seed(&self, store: &mut ExpertStore<CudaSlots>, profile: &ExpertProfile) {
+    fn seed<B: MixtureGpu>(&self, store: &mut ExpertStore<Slots<B>>, profile: &ExpertProfile) {
         for (layer, parts) in self.layers.iter().enumerate() {
             let heat = profile.layer(layer);
             for (at, owned) in parts {
@@ -156,7 +158,7 @@ impl LayerMap {
     }
 
     /// The store's heat of the model's layers as a profile.
-    fn profile_of(&self, store: &ExpertStore<CudaSlots>) -> ExpertProfile {
+    fn profile_of<B: MixtureGpu>(&self, store: &ExpertStore<Slots<B>>) -> ExpertProfile {
         let mut profile = ExpertProfile::new(self.key);
         for (layer, parts) in self.layers.iter().enumerate() {
             let out = profile.layer_mut(layer);
@@ -171,7 +173,10 @@ impl LayerMap {
 
     /// Experts in the slots of the model's layers, and the slots, in VRAM and
     /// in the RAM tier.
-    fn occupancy(&self, store: &ExpertStore<CudaSlots>) -> ((usize, usize), (usize, usize)) {
+    fn occupancy<B: MixtureGpu>(
+        &self,
+        store: &ExpertStore<Slots<B>>,
+    ) -> ((usize, usize), (usize, usize)) {
         self.store_layers().into_iter().fold(((0, 0), (0, 0)), |(vram, ram), at| {
             let (held_vram, held_ram) = store.held(at);
             let (slots_vram, slots_ram) = store.slots(at);
@@ -184,31 +189,35 @@ impl LayerMap {
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The usage profile of a model: nothing for a model that keeps none.
-#[derive(Default)]
-pub(super) struct Usage(Option<Arc<Inner>>);
+pub(super) struct Usage<B: MixtureGpu = Cuda>(Option<Arc<Inner<B>>>);
 
-impl std::fmt::Debug for Usage {
+impl<B: MixtureGpu> Default for Usage<B> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<B: MixtureGpu> std::fmt::Debug for Usage<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Usage").field("dir", &self.0.as_ref().map(|i| &i.dir)).finish()
     }
 }
 
-struct Inner {
+struct Inner<B: MixtureGpu = Cuda> {
     dir: PathBuf,
     key: ProfileKey,
     log: Log,
-    state: Mutex<State>,
+    state: Mutex<State<B>>,
     wake: Condvar,
 }
 
-#[derive(Default)]
-struct State {
+struct State<B: MixtureGpu = Cuda> {
     found: Option<ProfileFound>,
     /// The profile, until the engine serves and the store is seeded from it.
     profile: Option<ExpertProfile>,
     filled: Option<(FillStats, Duration)>,
     map: Option<Arc<LayerMap>>,
-    flow: Option<Arc<Flow>>,
+    flow: Option<Arc<Flow<B>>>,
     serving: bool,
     /// The store's clock when the profile was last written (or when the
     /// engine began to serve): a profile is written only when steps ran.
@@ -220,14 +229,32 @@ struct State {
     keeper: Option<JoinHandle<()>>,
 }
 
-impl Inner {
-    fn lock(&self) -> MutexGuard<'_, State> {
+impl<B: MixtureGpu> State<B> {
+    fn empty() -> Self {
+        Self {
+            found: None,
+            profile: None,
+            filled: None,
+            map: None,
+            flow: None,
+            serving: false,
+            saved: None,
+            error: None,
+            stats: UsageStats::default(),
+            stop: false,
+            keeper: None,
+        }
+    }
+}
+
+impl<B: MixtureGpu> Inner<B> {
+    fn lock(&self) -> MutexGuard<'_, State<B>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Writes the store's heat as the profile, when steps ran since it was
     /// last written. Returns the path, or `None` when there was nothing new.
-    fn save(&self, state: &mut State) -> Option<Result<PathBuf, String>> {
+    fn save(&self, state: &mut State<B>) -> Option<Result<PathBuf, String>> {
         let (flow, map) = (state.flow.as_ref()?, state.map.as_ref()?);
         if !state.serving {
             return None;
@@ -259,7 +286,7 @@ impl Inner {
     }
 }
 
-impl Usage {
+impl<B: MixtureGpu> Usage<B> {
     /// The profile of the model in `gguf` kept in `dir`: read now, so that
     /// the start can fill the tiers from it. `log` gets the lines the owner
     /// should know of (a profile that cannot be written).
@@ -270,7 +297,7 @@ impl Usage {
             Ok(None) => (ProfileFound::None, None),
             Err(why) => (ProfileFound::Ignored(why.to_string()), None),
         };
-        let state = State { found: Some(found), profile, ..State::default() };
+        let state = State { found: Some(found), profile, ..State::empty() };
         Self(Some(Arc::new(Inner {
             dir: dir.to_owned(),
             key,
@@ -282,7 +309,7 @@ impl Usage {
 
     /// The runtime's flow, which holds the store, once it is made, and where
     /// the experts of every layer of the model are in it.
-    pub(super) fn attach(&self, flow: &Arc<Flow>, layout: &Layout, placement: &Placement) {
+    pub(super) fn attach(&self, flow: &Arc<Flow<B>>, layout: &Layout, placement: &Placement) {
         if let Some(inner) = &self.0 {
             let mut state = inner.lock();
             state.map = Some(Arc::new(LayerMap::new(inner.key, layout, placement)));
@@ -376,8 +403,8 @@ pub fn profile_key(gguf: &Gguf, c: &Config) -> ProfileKey {
 /// Seeds the heat of `store` with `profile` and fills the tiers from it in one
 /// sweep through the file, as a start of the runtime does
 /// ([`Usage::serving`]), for a store that one thread drives (`Session`).
-pub(super) fn seed_and_fill(
-    store: &mut ExpertStore<CudaSlots>,
+pub(super) fn seed_and_fill<B: MixtureGpu>(
+    store: &mut ExpertStore<Slots<B>>,
     layout: &Layout,
     placement: &Placement,
     profile: &ExpertProfile,
@@ -411,7 +438,12 @@ pub(super) fn seed_and_fill(
 /// give memory back meanwhile. A `stop` that is set ends it at the next
 /// turn: what it has asked of the drive still comes and takes its slots, and
 /// nothing more is asked. Returns what was brought and how long it took.
-fn fill_from(flow: &Flow, map: &LayerMap, log: &Log, stop: &AtomicBool) -> (FillStats, Duration) {
+fn fill_from<B: MixtureGpu>(
+    flow: &Flow<B>,
+    map: &LayerMap,
+    log: &Log,
+    stop: &AtomicBool,
+) -> (FillStats, Duration) {
     let begun = Instant::now();
     let mut fill = flow.lock_feed().store.plan_fill(&map.store_layers(), FillOrder::File);
     let mut seen = (usize::MAX, Instant::now());
@@ -443,7 +475,7 @@ fn fill_from(flow: &Flow, map: &LayerMap, log: &Log, stop: &AtomicBool) -> (Fill
     (fill.stats(), begun.elapsed())
 }
 
-impl Drop for Usage {
+impl<B: MixtureGpu> Drop for Usage<B> {
     /// The keeper stops, and the profile is written a last time.
     fn drop(&mut self) {
         let Some(inner) = &self.0 else { return };
@@ -464,7 +496,7 @@ impl Drop for Usage {
 
 /// The keeper's thread: fills the empty slots while nothing runs (until
 /// `stop` is set) and writes the profile while steps run, until the model goes.
-fn keep(inner: &Inner, stop: &AtomicBool) {
+fn keep<B: MixtureGpu>(inner: &Inner<B>, stop: &AtomicBool) {
     let mut fill: Option<TierFill> = None;
     // The store's clock when it was last seen to move, and since when it
     // stands.

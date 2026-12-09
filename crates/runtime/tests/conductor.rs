@@ -1339,7 +1339,8 @@ fn the_calibration_finds_the_edge_of_a_launch_and_the_cost_of_a_link() {
 /// steps only, and [`Runtime::measure_prices`] measures what a step costs then, on what the
 /// owner has made of the devices meanwhile (here a device that was slow at the start, as the
 /// tiers of a mixture of experts are cold before they are filled). A text read before the
-/// measurement is the same after it.
+/// measurement is the same after it. That text ended with drafts in its last step, whose windows
+/// the first step of the measurement commits (#231).
 #[test]
 fn the_owner_measures_the_prices_later_on_the_devices_as_they_are_then() {
     let model = drafting_model(&[0.97], 64);

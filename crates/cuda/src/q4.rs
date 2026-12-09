@@ -1288,9 +1288,9 @@ pub struct ReadWrite {
     pub own: Option<DevicePtr>,
     /// The inject values of the read before, `rows * hc` f32.
     pub inj: DevicePtr,
-    /// The peer's partial output of the same half block, which the kernel
-    /// waits for.
-    pub peer: Option<Arrival>,
+    /// The peers' partial outputs of the same half block, which the kernel
+    /// waits for and adds in their order.
+    pub peers: Option<Arrivals>,
 }
 
 /// Something a peer device writes into this device's memory, and the flags
@@ -1303,6 +1303,59 @@ pub struct Arrival {
     pub flags: DevicePtr,
     /// The number of the exchange.
     pub token: u32,
+}
+
+/// What several peers write into this device's memory, each into a region of its own laid
+/// out alike: peer `k`'s data and flags lie `k * stride` bytes after `first`'s (peer 0's).
+#[derive(Clone, Copy, Debug)]
+pub struct Arrivals {
+    /// Peer 0's data and flags, and the number of the exchange.
+    pub first: Arrival,
+    /// How many peers write.
+    pub count: u32,
+    /// The bytes from one peer's region to the next.
+    pub stride: u64,
+}
+
+impl Arrivals {
+    /// What one peer writes.
+    pub fn one(arrival: Arrival) -> Self {
+        Self { first: arrival, count: 1, stride: 0 }
+    }
+
+    /// What peer `k` writes.
+    pub fn of(&self, k: u32) -> Arrival {
+        let at = u64::from(k) * self.stride;
+        Arrival {
+            data: self.first.data.offset(at),
+            flags: self.first.flags.offset(at),
+            ..self.first
+        }
+    }
+}
+
+/// The devices a kernel writes into, each where its data go and its flags: a list of `count`
+/// entries in the memory of the device the kernel runs on ([`Departures::entry`], laid out
+/// as the kernels' `AresPeer`), and the number of the exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct Departures {
+    pub list: DevicePtr,
+    pub count: u32,
+    pub token: u32,
+}
+
+impl Departures {
+    /// The bytes of one entry of a list.
+    pub const ENTRY_BYTES: u64 = 16;
+
+    /// The entry of a list for a device whose data go to `to.data` and whose flags are at
+    /// `to.flags` (`to.token` is not a part of it).
+    pub fn entry(to: &Departure) -> [u8; 16] {
+        let mut entry = [0; 16];
+        entry[..8].copy_from_slice(&to.data.as_raw().to_le_bytes());
+        entry[8..].copy_from_slice(&to.flags.as_raw().to_le_bytes());
+        entry
+    }
 }
 
 /// Where a kernel writes into the peer's memory, and the flags it sets there
@@ -1559,12 +1612,19 @@ impl Q4Kernels {
             return Err(invalid("read", format!("{rows} rows of {hc} streams")));
         }
         let null = DevicePtr::NULL;
-        let (own, inj, peer) = match write {
-            Some(w) => (w.own.unwrap_or(null), w.inj, w.peer),
+        let (own, inj, peers) = match write {
+            Some(w) => (w.own.unwrap_or(null), w.inj, w.peers),
             None => (null, null, None),
         };
-        let (peer_out, peer_flags, token) =
-            peer.map_or((null, null, 0), |p| (p.data, p.flags, p.token));
+        let (peer_out, peer_flags, token, n_peers, stride) = match peers {
+            Some(p) if p.count > 0 => {
+                if !p.stride.is_multiple_of(16) && p.count > 1 {
+                    return Err(invalid("read", format!("peers {} bytes apart", p.stride)));
+                }
+                (p.first.data, p.first.flags, p.first.token, p.count, p.stride)
+            }
+            _ => (null, null, 0, 0, 0),
+        };
         let Some((weights, xn, down, inject)) = norm else {
             // The write alone: a block per stream and row.
             check_all_aligned("read", &[r_src, r_dst, own, peer_out], 16)?;
@@ -1575,6 +1635,8 @@ impl Q4Kernels {
                 .ptr(peer_out)
                 .ptr(peer_flags)
                 .u32(token)
+                .u32(n_peers)
+                .u64(stride)
                 .ptr(inj)
                 .u32(hc)
                 .u32(n);
@@ -1614,6 +1676,8 @@ impl Q4Kernels {
             .ptr(peer_out)
             .ptr(peer_flags)
             .u32(token)
+            .u32(n_peers)
+            .u64(stride)
             .ptr(inj)
             .ptr(weights)
             .ptr(xn)
@@ -1638,8 +1702,8 @@ impl Q4Kernels {
     /// @ lo`, the gated mean of the streams, written as quantized activations
     /// over `rows * n` values into `act` (the layout of
     /// `Kernels::quantize_activations`), and the inject values of the read
-    /// into `inj` (`rows * hc` f32) when it is given. With `peer` the
-    /// activations are written into the peer's memory as well and
+    /// into `inj` (`rows * hc` f32) when it is given. With `peers` the
+    /// activations are written into every peer's memory as well and
     /// [`Q4Kernels::read_flags`] flags are set there.
     ///
     /// # Safety
@@ -1647,8 +1711,9 @@ impl Q4Kernels {
     /// On the stream's device and alive until the launch has run: `xn`,
     /// and `partials` as [`Q4Kernels::read_down`] wrote them, `up`
     /// `hc * n` rows of `rank` values, `act` the bytes of the layout, 16-byte
-    /// aligned. A peer's data and flags must be memory of a device this one
-    /// has peer access to, of the same sizes.
+    /// aligned. `peers.list` must be on the stream's device and alive until the launch has
+    /// run; every peer's data and flags memory this device can write (a device it has peer
+    /// access to, or mapped page-locked memory), of the same sizes, 16-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn read_up(
         &self,
@@ -1658,7 +1723,7 @@ impl Q4Kernels {
         up: MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<Departure>,
+        peers: Option<Departures>,
         rows: u32,
         hc: u32,
         n: u32,
@@ -1676,17 +1741,16 @@ impl Q4Kernels {
         let (unit_rows, ring, unit_bytes) = up_plan(up.ty, (hc, rank), rows, room.shared);
         let shared = up_fixed_bytes(hc, rank, rows) + ring * unit_bytes;
         let null = DevicePtr::NULL;
-        let (peer_act, peer_flags, token) =
-            peer.map_or((null, null, 0), |p| (p.data, p.flags, p.token));
-        check_all_aligned("read", &[xn, up.ptr, act, peer_act], 16)?;
+        let (list, n_peers, token) = peers.map_or((null, 0, 0), |p| (p.list, p.count, p.token));
+        check_all_aligned("read", &[xn, up.ptr, act, list], 16)?;
         let args = Args::new()
             .ptr(xn)
             .ptr(partials)
             .ptr(up.ptr)
             .ptr(act)
             .ptr(inj.unwrap_or(null))
-            .ptr(peer_act)
-            .ptr(peer_flags)
+            .ptr(list)
+            .u32(n_peers)
             .u32(token)
             .u32(up_ty)
             .u32(hc)
@@ -1773,17 +1837,18 @@ impl Q4Kernels {
     }
 
     /// Cuts the route record of a layer into this device's record (`own`) and
-    /// its peer's, which is written into the peer's memory and announced by
-    /// one flag: the groups of experts whose byte in `owner` (one per expert)
-    /// is not 0 go to the peer. `zero`, when given, is cleared first
-    /// (`(buffer, f32 values)`): the buffer this device's experts add to.
+    /// one per peer, which is written into the peer's memory and announced by
+    /// the first of its flags: the groups of experts whose byte in `owner` (one
+    /// per expert) is `k + 1` go to peer `k`, those whose byte is 0 stay. `zero`,
+    /// when given, is cleared first (`(buffer, f32 values)`): the buffer this
+    /// device's experts add to.
     ///
     /// # Safety
     ///
     /// `record` and `own` must be records for `cap` pairs (`rows * top_k`)
-    /// on the stream's device, `owner` a byte per expert of the layer, the
-    /// departure a record of the same size in memory of a device this one
-    /// has peer access to, and its flag.
+    /// on the stream's device, `owner` a byte per expert of the layer, `peers.list` on the
+    /// stream's device, and each peer's a record of the same size in memory this device can
+    /// write, and its flag.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn route_split(
         &self,
@@ -1791,19 +1856,19 @@ impl Q4Kernels {
         record: DevicePtr,
         owner: DevicePtr,
         own: DevicePtr,
-        peer: Departure,
+        peers: Departures,
         zero: Option<(DevicePtr, u32)>,
         cap: u32,
     ) -> Result<()> {
         let (zero, zero_values) = zero.unwrap_or((DevicePtr::NULL, 0));
-        check_all_aligned("route split", &[record, own, peer.data, zero], 16)?;
+        check_all_aligned("route split", &[record, own, peers.list, zero], 16)?;
         let args = Args::new()
             .ptr(record)
             .ptr(owner)
             .ptr(own)
-            .ptr(peer.data)
-            .ptr(peer.flags)
-            .u32(peer.token)
+            .ptr(peers.list)
+            .u32(peers.count)
+            .u32(peers.token)
             .ptr(zero)
             .u32(zero_values)
             .u32(cap);

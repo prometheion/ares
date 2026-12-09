@@ -5,7 +5,7 @@ use ares_core::GgmlType;
 
 use crate::WeightLayout;
 use crate::{
-    ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillFamily, PrefillPath, Result,
+    ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily, PrefillPath, Result,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
@@ -111,6 +111,27 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
+        n_batch: u32,
+    ) -> Result<()>;
+
+    /// Whether the backend has [`Kernels::matvec_two`]. Where it has not, a caller makes the
+    /// separate launches.
+    fn has_matvec_two(&self) -> bool;
+
+    /// Two decode products of the same quantized activations in one launch, with an F32
+    /// matrix beside them and the first matrix's outputs scaled by `sigmoid(scale[b])` if
+    /// asked; the bits of the separate launches (#265). CUDA has it; Vulkan refuses it
+    /// ([`Kernels::has_matvec_two`] is false there).
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matvec_two`.
+    unsafe fn matvec_two(
+        &self,
+        stream: &B::Stream,
+        two: &MatvecTwo,
+        q: DevicePtr,
+        n_in: u32,
         n_batch: u32,
     ) -> Result<()>;
 

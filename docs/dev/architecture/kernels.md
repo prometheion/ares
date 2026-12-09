@@ -47,7 +47,9 @@ The mixture's decode steps use it (`model/src/mixture/part/two.rs`): the shared 
 of a part that routes in three launches where it took six, and through
 `pipeline/halves.rs`'s `Ops::product_two` the recurrent block's qkv and z, its beta and
 alpha, attention's K and V and the indexer's query and key in pairs. The dense pipeline
-keeps two launches (the trait's default); Vulkan has no such kernel yet.
+keeps two launches (the trait's default). The generic mixture reaches it through
+`ares_gpu::Kernels::matvec_two`; Vulkan has no such kernel yet (`has_matvec_two` is
+false there, the call is refused), so the mixture on Vulkan makes the separate launches.
 
 Measured 2026-11-10 against the memory limit of each card (479 GB/s on the
 RTX 4070, 341 GB/s on the RTX 3060, measured with a plain reading kernel), at

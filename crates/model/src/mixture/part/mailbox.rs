@@ -1,34 +1,36 @@
-//! The host route of the exchange of two devices that share every layer.
+//! The host route of the exchange of devices that share every layer.
 //!
 //! With peer access a part's kernels write what they send straight into the peer's memory (its
 //! [`Ports`]) and set flags there, which the peer's kernels wait for. Without it (consumer
 //! cards on a driver without peer access) every part that receives has a **mailbox**: page-locked
-//! host memory mapped for both devices, laid out like its ports. The peer's kernels write into
+//! host memory mapped for every device, laid out like its ports (a mixer's exchange buffer
+//! with a region per worker). The peer's kernels write into
 //! the mailbox, unchanged but for the address; the receiving part enqueues a relay
 //! (`Q4Kernels::relay`) right in front of each kernel that waits, which waits for the
 //! mailbox's flags, carries the data to the port the kernel reads and sets the port's flags.
 //! The kernels behind it find what they wait for as if the peer had written it there; the same
 //! values cross, so the bits are the peer route's.
 //!
-//! It is `ares_cuda::Route::Host` for the mixture, the rule of [`ares_cuda::Route::between`]
+//! It is `ares_gpu::Route::Host` for the mixture, the rule of [`ares_gpu::Route::between`]
 //! that the dense pipeline's mesh follows as well.
 
-use ares_cuda::{Device, PinnedBuffer};
 use ares_runtime::ModelError;
 
 use crate::blocks::invalid;
 
 use super::Ports;
 use super::frame::Frame;
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// Where a peer's kernels write to a part without peer access: page-locked host memory both
 /// devices reach, with the part's ports laid out in it.
-pub(in crate::mixture) struct Mailbox {
-    buffer: PinnedBuffer,
+pub(in crate::mixture) struct Mailbox<B: MixtureGpu = Cuda> {
+    buffer: B::PinnedBuffer,
     ports: Ports,
 }
 
-impl std::fmt::Debug for Mailbox {
+impl<B: MixtureGpu> std::fmt::Debug for Mailbox<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mailbox").field("bytes", &self.buffer.len()).finish()
     }
@@ -55,7 +57,7 @@ impl Places {
     }
 }
 
-impl Mailbox {
+impl<B: MixtureGpu> Mailbox<B> {
     /// The bytes of the mailbox of a part of `f`'s layout; 0 for a part that holds whole
     /// layers.
     pub(in crate::mixture) fn bytes(f: &Frame) -> u64 {
@@ -63,9 +65,9 @@ impl Mailbox {
     }
 
     /// The mailbox of a part of `f`'s layout on `device`, cleared.
-    pub(in crate::mixture) fn new(device: &Device, f: &Frame) -> Result<Self, ModelError> {
+    pub(in crate::mixture) fn new(device: &B::Device, f: &Frame) -> Result<Self, ModelError> {
         let places = Places::of(f);
-        let (buffer, at) = PinnedBuffer::mapped(device, places.len as usize)?;
+        let (buffer, at) = B::mapped_pinned(device, places.len as usize)?;
         let flags = u64::from(f.x_flags) * 4;
         let ports = Ports {
             flags: at,
@@ -86,13 +88,15 @@ impl Mailbox {
         self.ports
     }
 
-    /// The flags of the mailbox as the host writes them (`n` `u32`), to let go of a relay whose
-    /// peer will not come.
-    pub(in crate::mixture) fn host_flags(&self, n: u32) -> Result<HostFlags, ModelError> {
-        if n as usize * 4 > self.buffer.len() {
-            return Err(invalid(format!("{n} flags of a mailbox")));
+    /// The flags of the mailbox as the host writes them (`n` `u32` from byte `at`, a region of
+    /// the exchange buffer), to let go of a relay whose peer will not come.
+    pub(in crate::mixture) fn host_flags(&self, at: u64, n: u32) -> Result<HostFlags, ModelError> {
+        if !at.is_multiple_of(4) || at as usize + n as usize * 4 > self.buffer.len() {
+            return Err(invalid(format!("{n} flags of a mailbox at byte {at}")));
         }
-        Ok(HostFlags { ptr: self.buffer.as_ptr().cast_mut().cast(), n })
+        // SAFETY: inside the buffer (checked above).
+        let ptr = unsafe { self.buffer.as_ptr().add(at as usize) }.cast_mut().cast();
+        Ok(HostFlags { ptr, n })
     }
 }
 

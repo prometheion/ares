@@ -295,6 +295,22 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn has_matvec_two(&self) -> bool {
+        true
+    }
+
+    unsafe fn matvec_two(
+        &self,
+        stream: &Stream,
+        two: &crate::MatvecTwo,
+        q: DevicePtr,
+        n_in: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::matvec_two(self, stream, two, q, n_in, n_batch) }?)
+    }
+
     fn tensor_cores_full_rate(&self) -> bool {
         ares_cuda::Kernels::tensor_cores_full_rate(self)
     }
@@ -2251,7 +2267,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         up: crate::MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<crate::Departure>,
+        peers: Option<crate::Departures>,
         rows: u32,
         hc: u32,
         n: u32,
@@ -2260,7 +2276,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read_up`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::read_up(
-                self, stream, xn, partials, up, act, inj, peer, rows, hc, n, rank,
+                self, stream, xn, partials, up, act, inj, peers, rows, hc, n, rank,
             )
         }?)
     }
@@ -2292,13 +2308,13 @@ impl crate::ExchangeKernels<Cuda> for ares_cuda::Q4Kernels {
         record: DevicePtr,
         owner: DevicePtr,
         own: DevicePtr,
-        peer: crate::Departure,
+        peers: crate::Departures,
         zero: Option<(DevicePtr, u32)>,
         cap: u32,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::route_split`.
         Ok(unsafe {
-            ares_cuda::Q4Kernels::route_split(self, stream, record, owner, own, peer, zero, cap)
+            ares_cuda::Q4Kernels::route_split(self, stream, record, owner, own, peers, zero, cap)
         }?)
     }
 

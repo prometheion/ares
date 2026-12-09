@@ -49,10 +49,69 @@ fn every_entry_is_a_pinned_file() {
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
-    // Qwen4 35B-A3B's block is not surely faster than none on any setup measured yet.
+    // Qwen4 35B-A3B's quants carry the older block, which is not turned on by default
+    // (`the_35b_names_unsloths_new_block_and_knows_the_older_one`).
     let by_default = |name| table::named(name).unwrap().mtp_by_default;
     assert!(by_default("qwen3.8-27b") && by_default("qwen3.8-flash-next"));
     assert!(!by_default("qwen4-35b-a3b"));
+}
+
+/// Qwen4 35B-A3B's own MTP block is unsloth's of 2026-12-07, newer than its quants' revision, and
+/// the block those quants carry is known as the older one. A load by name drafts with the block
+/// of the file the table names, so the 35B by name does not draft by default while its quants are
+/// of the older block's revision: the new block drafts by default only with the quants of its own.
+#[test]
+fn the_35b_names_unsloths_new_block_and_knows_the_older_one() {
+    let model = table::named("qwen4-35b-a3b").unwrap();
+    assert_eq!(model.mtp.source.repository, model.source.repository);
+    assert_eq!(model.mtp.source.revision, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c");
+    assert_ne!(model.mtp.source.revision, model.source.revision);
+    assert_eq!(model.mtp.file.path, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
+    assert_eq!(model.mtp.file.bytes, 2_006_805_984);
+    let new = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6";
+    assert_eq!(model.mtp.file.sha256, new);
+    let [older] = model.older_mtp else { panic!("{:?}", model.older_mtp) };
+    assert!(older.tensor.starts_with("blk.40.") && hex(older.sha256, 64), "{older:?}");
+    assert!(!model.mtp_by_default, "its quants carry the older block");
+    // The other models' blocks are the ones of their quants' revision.
+    for other in table::models().iter().filter(|other| other.name != model.name) {
+        assert_eq!(other.mtp.source, other.source, "{}", other.name);
+        assert!(other.older_mtp.is_empty(), "{}", other.name);
+    }
+}
+
+/// A block is the older one by a norm of it; another block, or a file with no block, is not.
+#[test]
+fn an_older_block_is_told_by_its_norm() {
+    use ares_hub::table::{Licence, Norm, Single, Source};
+    use sha2::{Digest, Sha256};
+    let older: String =
+        Sha256::digest(b"the old norm").iter().map(|b| format!("{b:02x}")).collect();
+    let source = Source { repository: "someone/Model-GGUF", revision: "0" };
+    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "" } };
+    let mut model = Named {
+        name: "tiny",
+        title: "Tiny",
+        architecture: "qwen4exp",
+        licence: Licence { name: "none", link: "nowhere" },
+        source,
+        quants: &[],
+        mtp: single(),
+        mtp_by_default: true,
+        older_mtp: vec![Norm { tensor: "blk.40.nextn.enorm.weight", sha256: older.leak() }].leak(),
+        dflash: None,
+        family: &[],
+        shape: "",
+        types: "",
+    };
+    let with = |norm: &'static [u8]| {
+        move |name: &str| (name == "blk.40.nextn.enorm.weight").then_some(norm)
+    };
+    assert!(model.carries_older_block(&with(b"the old norm")));
+    assert!(!model.carries_older_block(&with(b"the new norm")));
+    assert!(!model.carries_older_block(&|_| None), "no block at all");
+    model.older_mtp = &[];
+    assert!(!model.carries_older_block(&with(b"the old norm")), "a model with no older block");
 }
 
 #[test]
@@ -152,6 +211,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         quants: &[],
         mtp: single(),
         mtp_by_default: true,
+        older_mtp: &[],
         dflash: Some(single()),
         family: vec![
             Norm { tensor: "output_norm.weight", sha256: sha(b"the last norm") },

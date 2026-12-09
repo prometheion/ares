@@ -23,7 +23,7 @@
 //! reads and the exchange with a peer are the pipeline's; the order of the launches and their
 //! arguments are the block's.
 
-use ares_gpu::{Departure, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
+use ares_gpu::{Departures, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
 use ares_runtime::ModelError;
 
 /// A model's stream mixers: the streams, their width, the mixer's rank and the norm's epsilon.
@@ -98,10 +98,10 @@ impl Mixer {
         w: &MixerWeights,
         (src, dst): (DevicePtr, DevicePtr),
         r: &Read,
-        push: Option<Departure>,
+        push: Option<Departures>,
     ) -> Result<bool, ModelError> {
         let inject = w.inject.filter(|_| r.inj.is_some());
-        let writes = r.write.is_some_and(|w| w.own.is_some() || w.peer.is_some());
+        let writes = r.write.is_some_and(|w| w.own.is_some() || w.peers.is_some());
         let (hc, n, rank) = (self.hc, self.n, self.rank);
         // SAFETY: the caller's.
         unsafe {
@@ -148,7 +148,7 @@ impl Mixer {
         // SAFETY: the caller's.
         unsafe {
             let write = match rd.write {
-                Some(write) if write.peer.is_some() => {
+                Some(write) if write.peers.is_some() => {
                     kernels.read_down(
                         stream,
                         residual,
