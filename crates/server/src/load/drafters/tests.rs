@@ -1037,3 +1037,17 @@ fn an_older_block_drafts_only_when_asked_where_the_new_one_drafts_by_default() {
     assert!(plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel), "{plan:?}");
     assert!(plan.weigh.is_some(), "{plan:?}");
 }
+
+/// A mixture by name whose file carries its block is checked from its header before the file is
+/// there (`super::fetch`): drafting with the block in the file, by default or asked for, is not
+/// refused for want of the file, which is fetched after the check.
+#[test]
+fn a_header_alone_that_carries_its_block_is_checked_for_drafting() {
+    let (_root, mut options) = by_path_with_a_block("drafters-hollow", false);
+    let bytes = std::fs::read(&options.model).unwrap();
+    let hollow = Gguf::hollow(&bytes, bytes.len() as u64).unwrap();
+    for drafters in [None, Some(vec![Drafter::Mtp])] {
+        options.drafters = drafters;
+        check(&hollow, &options).unwrap_or_else(|e| panic!("{:?}: {e}", options.drafters));
+    }
+}

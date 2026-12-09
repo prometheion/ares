@@ -105,6 +105,8 @@ at once, and the server exits when the part is synced and the log said what is k
 
 `load/fetch.rs` decides the quant, refuses what no load would do (the options, over the hollow header; a
 machine that does not run the model) before the first byte, says what it fetches and calls `ares_hub::fetch`.
+Over the hollow header a mixture's block in the model file counts as drafting and is read at the load (the
+header has no file to open; Qwen4 35B-A3B's quants carry their block).
 `names.rs` is everything that looks at the disk alone: what a name means, which quant, where the file
 is, what is missing. `load` resolves a name with it and refuses what is not there.
 
