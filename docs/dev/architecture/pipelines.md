@@ -31,7 +31,8 @@ changes the same files.
 - `qwen4exp/device/` (about 19 500 lines; `mixture/` since step 10 below): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. Generic over the backend since step 11 (`B: mixture::MixtureGpu`, an
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
-  on CUDA, and Vulkan's part of it is being wired (step 11).
+  on CUDA, and on one Vulkan device when every expert fits in VRAM (steps of up to eight
+  rows; the handoff of missing experts and the server's load on Vulkan are next, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
@@ -344,7 +345,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
     what the traits do not cover (the store's slot memory, `ares_runtime::expert_store::SlotMemory`;
     one load of the stream mixer's, exchange's, indexer's and n-gram kernels; the route
     between devices and peer access; mapped page-locked memory; the escape of waiting
-    kernels; the planner's configuration), with Vulkan refusing by name what it lacks.
+    kernels; the planner's configuration), with Vulkan refusing by name what it lacks. *On
+    Vulkan*: a session on one device steps against the reference (`qwen4exp_device`'s
+    `every_layer_matches_the_reference_on_vulkan`, RTX 4070 and 3060); *left*: the handoff of
+    missing experts (#214, split at the layer or host gate), many-row expert kernels, the MTP
+    block's mapped memory, K and V beyond VRAM, the split by layers over Vulkan devices, the
+    server's load.
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
