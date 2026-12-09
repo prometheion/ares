@@ -72,7 +72,7 @@ mod wide;
 
 pub use frame::Pieces;
 pub(super) use frame::ngram_shape;
-pub(crate) use frame::{Frame, PartShape, geometry};
+pub(crate) use frame::{Frame, PartShape, frame_plan_config, geometry};
 use frame::{Scratch, act_bytes, kv_layer};
 pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
@@ -1404,8 +1404,8 @@ impl<B: MixtureGpu> Part<B> {
             return Ok(0);
         }
         let opts = Options { max_rows: rows, own_rows: own, ..self.opts.clone() };
-        let mp = B::multiprocessors(&self.device);
-        self.lent_s = Frame::new_in(c, &opts, shape, mp, pieces)?.s;
+        let (mp, plan) = (B::multiprocessors(&self.device), B::frame_plan(&self.device)?);
+        self.lent_s = Frame::new_for(c, &opts, shape, mp, pieces, plan)?.s;
         Ok(self.lent_s.len)
     }
 

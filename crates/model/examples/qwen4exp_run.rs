@@ -709,10 +709,8 @@ fn run() -> Result<(), AnyError> {
         let memory: Vec<DeviceMemory> = devices
             .iter()
             .map(|d| {
-                Ok(DeviceMemory {
-                    budget: d.mem_info()?.free.saturating_sub(opts.model.headroom),
-                    multiprocessors: d.info().multiprocessors,
-                })
+                let budget = d.mem_info()?.free.saturating_sub(opts.model.headroom);
+                Ok(DeviceMemory::cuda(budget, d.info().multiprocessors))
             })
             .collect::<Result<_, ares_cuda::Error>>()?;
         let placement = match (&opts.model.spread, &opts.model.bounds) {

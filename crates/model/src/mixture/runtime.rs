@@ -224,7 +224,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                     .as_ref()
                     .is_some_and(|g| (first..first + layers).contains(&g.layer));
             let shape = PartShape { role, first, shares, head, peers };
-            let frame = Frame::new(&config, &opts.part, &shape, B::multiprocessors(device))?;
+            let (mp, plan) = (B::multiprocessors(device), B::frame_plan(device)?);
+            let frame = Frame::new_for(&config, &opts.part, &shape, mp, &[], plan)?;
             far_bytes += frame.page_parts().0;
             let mut part = frame.declared(&opts.part);
             if feeds {

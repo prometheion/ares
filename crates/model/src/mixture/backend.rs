@@ -38,6 +38,12 @@ pub trait MixtureGpu: SlotMemory {
     /// copy goes through page-locked memory (`PinnedBuffer`, a registration).
     const PAGEABLE_COPIES: bool;
 
+    /// Whether devices of this backend can share every layer (the tensor split, whose
+    /// exchange runs through a route into each other's memory or page-locked host memory).
+    /// Where not, devices split the model by layers, and a tensor split is refused by name
+    /// ([`MixtureGpu::route_between`]).
+    const EXCHANGE: bool;
+
     /// The kernels of [`Q4`] on `device`.
     #[doc(hidden)]
     fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
@@ -50,8 +56,17 @@ pub trait MixtureGpu: SlotMemory {
         sized: ares_cuda::PlanConfig,
     ) -> Self::PlanConfig;
 
+    /// The planner's configuration that a part's frame on `device` sizes its attention plans'
+    /// partial states for, before the part opens (the placement, the runtime's declared
+    /// sizes): the same as [`MixtureGpu::plan_config`] gives the part's frame and steps.
+    fn frame_plan(device: &Self::Device) -> Result<Self::PlanConfig, ModelError>;
+
     /// How the devices of `devices` reach each other's memory.
     fn route_between(devices: &[Self::Device]) -> Result<Route, ModelError>;
+
+    /// Whether `n` devices of this backend may split the model by layers; refused by name
+    /// where that is not held to the reference.
+    fn split_by_layers(n: usize) -> Result<(), ModelError>;
 
     /// Lets `device` write into `peer`'s memory.
     fn enable_peer_access(device: &Self::Device, peer: &Self::Device) -> Result<(), ModelError>;
@@ -87,8 +102,9 @@ pub trait MixtureGpu: SlotMemory {
     /// A device's name and UUID, for keys of measurements kept between runs.
     fn identity(device: &Self::Device) -> (String, [u8; 16]);
 
-    /// The multiprocessors (compute units) of `device` that the part's frame sizes the
-    /// attention plans' partial states for.
+    /// The multiprocessors (compute units) of `device`, of which CUDA's planner configuration
+    /// is made ([`MixtureGpu::frame_plan`]); 0 on Vulkan, whose planner is configured by a
+    /// measurement of the device.
     fn multiprocessors(device: &Self::Device) -> u32;
 
     /// [`Model::open`](ares_runtime::Model::open) of `model` on a CUDA device.
@@ -113,6 +129,7 @@ pub trait MixtureGpu: SlotMemory {
 impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
     const PAGEABLE_COPIES: bool = true;
+    const EXCHANGE: bool = true;
 
     fn open_cuda(
         model: &Qwen4Exp<Self>,
@@ -145,8 +162,16 @@ impl MixtureGpu for Cuda {
         sized
     }
 
+    fn frame_plan(device: &ares_cuda::Device) -> Result<ares_cuda::PlanConfig, ModelError> {
+        Ok(super::part::frame_plan_config(device.info().multiprocessors))
+    }
+
     fn route_between(devices: &[ares_cuda::Device]) -> Result<Route, ModelError> {
         Ok(Route::between(devices)?)
+    }
+
+    fn split_by_layers(_n: usize) -> Result<(), ModelError> {
+        Ok(())
     }
 
     fn enable_peer_access(
@@ -200,6 +225,8 @@ impl MixtureGpu for Vulkan {
     // Refused by name by `ares_vulkan::ExpertKernels` (#214).
     const READS_IN_RAM: bool = false;
     const PAGEABLE_COPIES: bool = false;
+    // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
+    const EXCHANGE: bool = false;
 
     fn open_cuda(
         _model: &Qwen4Exp<Self>,
@@ -229,7 +256,15 @@ impl MixtureGpu for Vulkan {
         attention: &ares_vulkan::AttentionKernels,
         _sized: ares_cuda::PlanConfig,
     ) -> ares_vulkan::PlanConfig {
-        attention.plan_config()
+        kept_plan::keep(attention.device(), attention.plan_config())
+    }
+
+    fn frame_plan(device: &ares_vulkan::Device) -> Result<ares_vulkan::PlanConfig, ModelError> {
+        if let Some(plan) = kept_plan::kept(device) {
+            return Ok(plan);
+        }
+        let attention = ares_vulkan::AttentionKernels::load(device)?;
+        Ok(kept_plan::keep(device, attention.plan_config()))
     }
 
     fn route_between(devices: &[ares_vulkan::Device]) -> Result<Route, ModelError> {
@@ -238,7 +273,20 @@ impl MixtureGpu for Vulkan {
         }
         Err(invalid(
             "the mixture's exchange of devices on every layer is not built on Vulkan \
-             (no route into a peer's memory): split the model by layers",
+             (no route into a peer's memory)",
+        ))
+    }
+
+    fn split_by_layers(n: usize) -> Result<(), ModelError> {
+        if n < 2 {
+            return Ok(());
+        }
+        // With the RTX 4070 before the RTX 3060 the second device's attention layers differ
+        // from the reference once a step's rows select among blocks (`qwen4exp_device`,
+        // chunk F's hand-back); the other order holds to it.
+        Err(invalid(
+            "the mixture's split by layers over Vulkan devices is not held to the reference \
+             yet: open the model on one Vulkan device",
         ))
     }
 
@@ -282,12 +330,47 @@ impl MixtureGpu for Vulkan {
     }
 
     fn multiprocessors(_device: &ares_vulkan::Device) -> u32 {
-        // Item 2 of chunk F: the frame on Vulkan sizes for the device's own plan config.
         0
     }
 
     fn memory_limit(device: &ares_vulkan::Device) -> u64 {
         ares_gpu::Device::<Vulkan>::mem_info(device).map_or(0, |(_, total)| total)
+    }
+}
+
+/// The planner's configuration of each Vulkan device, kept for the process from its first
+/// measurement (`AttentionKernels::load` measures the workgroups the device runs at once,
+/// which may come out a step of its ladder apart from one load to the next): the placement,
+/// the runtime's declared sizes, the part's frame and its steps' plans then agree on the
+/// partial states, so a part never takes more than its placement counted.
+mod kept_plan {
+    use std::sync::{Mutex, PoisonError};
+
+    use ares_vulkan::{Device, PlanConfig};
+
+    type Key = (u32, [u8; 16]);
+
+    static KEPT: Mutex<Vec<(Key, PlanConfig)>> = Mutex::new(Vec::new());
+
+    fn key(device: &Device) -> Key {
+        (ares_gpu::Device::<ares_gpu::Vulkan>::ordinal(device), device.info().uuid)
+    }
+
+    /// The configuration kept for `device`, if one is.
+    pub(super) fn kept(device: &Device) -> Option<PlanConfig> {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter().find(|(k, _)| *k == key(device)).map(|(_, plan)| *plan)
+    }
+
+    /// The configuration kept for `device`: the one kept before, or `measured`, kept now.
+    pub(super) fn keep(device: &Device, measured: PlanConfig) -> PlanConfig {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = key(device);
+        if let Some((_, plan)) = kept.iter().find(|(k, _)| *k == key) {
+            return *plan;
+        }
+        kept.push((key, measured));
+        measured
     }
 }
 

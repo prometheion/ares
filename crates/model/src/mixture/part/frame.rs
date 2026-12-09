@@ -539,7 +539,7 @@ impl Frame {
         multiprocessors: u32,
         pieces: &[u64],
     ) -> Result<Self, ModelError> {
-        Self::new_for(c, opts, shape, multiprocessors, pieces, plan_config(multiprocessors))
+        Self::new_for(c, opts, shape, multiprocessors, pieces, frame_plan_config(multiprocessors))
     }
 
     /// [`Frame::new_in`] with the partial states of the attention plans sized for the
@@ -607,7 +607,7 @@ impl Frame {
         let indexer = Indexer { shape: ix, keys: opts.keys, rule: opts.rule };
         indexer.check_cells(opts.cells)?;
         let ng = ngram_shape(c);
-        let plan_config = plan_config(multiprocessors);
+        let plan_config = frame_plan_config(multiprocessors);
         let (pages, near) = (u64::from(opts.pages()), u64::from(opts.near_pages()));
         // The exact slots of the K/V group, when its formats have a tile mean,
         // with the tails the prefix cache may hold.
@@ -978,13 +978,14 @@ impl Frame {
     }
 }
 
-/// The planner's configuration. A step whose rows all read dense windows
+/// CUDA's planner configuration for a part's frame on a device of `multiprocessors`
+/// multiprocessors (`MixtureGpu::frame_plan`). A step whose rows all read dense windows
 /// (`Part::build_plan`) ends at most at the dense limit, 2051 cells of the shipped models; every
 /// later one is made of lists, which the prompt budget does not cut. At so few cells none of the
 /// measured plans takes more pieces than the budget of the decode kernels gives, and the partial
 /// states they would need cost expert slots (22 MB and 48 slots of the attention card, an RTX
 /// 4070 beside an RTX 3060): no waves beyond that budget.
-fn plan_config(multiprocessors: u32) -> PlanConfig {
+pub(crate) fn frame_plan_config(multiprocessors: u32) -> PlanConfig {
     PlanConfig { prompt_waves: 0, ..PlanConfig::for_multiprocessors(multiprocessors) }
 }
 

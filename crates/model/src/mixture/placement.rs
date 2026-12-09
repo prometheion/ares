@@ -49,15 +49,27 @@ use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Mixer, Weights};
 
-/// What a device offers.
+/// What a device offers, with `C` its backend's planner configuration (CUDA's by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceMemory {
+pub struct DeviceMemory<C = ares_cuda::PlanConfig> {
     /// Bytes the model may take: what the device reports free, less what is
     /// to stay free.
     pub budget: u64,
-    /// The device's multiprocessors: the attention plans, and with them the
-    /// scratch, are cut by it.
+    /// The device's multiprocessors (0 on Vulkan), of which CUDA's planner configuration is
+    /// made.
     pub multiprocessors: u32,
+    /// How the device's attention planner cuts a step (`MixtureGpu::frame_plan`): it bounds
+    /// the partial states, and with them the scratch, of a part's frame there.
+    pub plan: C,
+}
+
+impl DeviceMemory {
+    /// A CUDA device of `multiprocessors` multiprocessors on which the model may take
+    /// `budget` bytes.
+    pub fn cuda(budget: u64, multiprocessors: u32) -> Self {
+        let plan = super::part::frame_plan_config(multiprocessors);
+        Self { budget, multiprocessors, plan }
+    }
 }
 
 /// The steps an expert share of two devices on every layer is taken in: a 64th, about 190 MiB
@@ -196,11 +208,11 @@ impl Placement {
     ///
     /// When the dense parts do not fit: the model needs more devices or a
     /// smaller context.
-    pub fn plan(
+    pub fn plan<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
     ) -> Result<Self, ModelError> {
         let (n_layer, n_dev) = (c.n_layer, devices.len());
         if n_dev == 0 || n_dev > n_layer {
@@ -263,11 +275,11 @@ impl Placement {
     /// # Errors
     ///
     /// Bounds that are not such a list, or a device whose share does not fit.
-    pub fn at(
+    pub fn at<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
         bounds: &[usize],
     ) -> Result<Self, ModelError> {
         let ordered = bounds.windows(2).all(|p| p[0] < p[1]);
@@ -306,11 +318,11 @@ impl Placement {
     ///
     /// Fewer than two devices, a mixer that is none of them, a share outside 0 to 1, or a
     /// device whose share does not fit.
-    pub fn tensor(
+    pub fn tensor<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        devices: &[DeviceMemory],
+        devices: &[DeviceMemory<C>],
         choice: &TensorChoice,
         route: Route,
     ) -> Result<Self, ModelError> {
@@ -335,7 +347,7 @@ impl Placement {
                 head: role == Role::Mixer,
                 peers: if role == Role::Mixer { n - 1 } else { 1 },
             };
-            let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
+            let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
             let mut dense = if shape.head { head } else { 0 };
             for (layer, share) in shape.shares.iter().enumerate() {
                 dense += layer_bytes(c, w, layer, role, share)?;
@@ -404,18 +416,18 @@ impl Placement {
     }
 
     /// The share of one device, or `None` when it does not fit there.
-    fn device(
+    fn device<C: ares_gpu::PlanConfig>(
         c: &Config,
         w: &Weights<'_>,
         opts: &Options,
-        memory: &DeviceMemory,
+        memory: &DeviceMemory<C>,
         weights: &[u64],
         head_bytes: u64,
         layers: Range<usize>,
     ) -> Result<Option<DevicePlan>, ModelError> {
         let head = layers.end == c.n_layer;
         let shape = PartShape::whole(c, layers.clone(), head);
-        let frame = Frame::new(c, opts, &shape, memory.multiprocessors)?;
+        let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
         // The drafters' bytes are the head's device's, beside its share of the model; a
         // device after the first receives the residual in an inbox of its own.
@@ -730,13 +742,13 @@ pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
 }
 
 /// What [`choose`] decided and measured.
-pub(super) struct Chosen {
+pub(super) struct Chosen<C> {
     pub placement: Placement,
     /// For devices that share every layer: the time of a read of a stream mixer on each, and
     /// the mixer among them.
     pub speeds: Option<(Vec<f64>, usize)>,
     /// What each device had to give the model when it was looked at.
-    pub memory: Vec<DeviceMemory>,
+    pub memory: Vec<DeviceMemory<C>>,
 }
 
 /// Where the layers of the model go on `devices`: a range each, or both
@@ -750,7 +762,7 @@ pub(super) fn choose<B: MixtureGpu>(
     w: &Weights<'_>,
     devices: &[B::Device],
     opts: &ModelOptions,
-) -> Result<Chosen, Error> {
+) -> Result<Chosen<B::PlanConfig>, Error> {
     let (part, bounds) = (&opts.part, opts.bounds.as_deref());
     let mut memory = Vec::with_capacity(devices.len());
     for device in devices {
@@ -759,38 +771,20 @@ pub(super) fn choose<B: MixtureGpu>(
         memory.push(DeviceMemory {
             budget: free.saturating_sub(opts.headroom),
             multiprocessors: B::multiprocessors(device),
+            plan: B::frame_plan(device)?,
         });
     }
-    // Both devices on every layer by default when each can write the other's memory and the
-    // mixers run as fused reads; asked for, also through page-locked host memory, which is
-    // slower (docs/dev/experiments/pipelines.md).
-    let route = B::route_between(devices)?;
-    let fused = reads_fused(c, w);
-    let shared = match opts.spread {
-        Spread::Layers => None,
-        // More than two devices share every layer only when asked: their speed against the
-        // split by layers is not measured yet.
-        Spread::Auto
-            if bounds.is_some() || route != Route::Peer || !fused || devices.len() != 2 =>
-        {
-            None
-        }
-        Spread::Auto => Some((None, None, None)),
-        Spread::Tensor { .. } if devices.len() < 2 => {
-            return Err(Error::Invalid(format!(
-                "{} device(s) cannot share every layer: two or more do",
-                devices.len()
-            )));
-        }
-        Spread::Tensor { mixer, core_share, shared_on_mixer } => {
-            Some((mixer, core_share, shared_on_mixer))
-        }
-    };
+    let fused = || reads_fused(c, w);
+    let route = || B::route_between(devices).map_err(Error::from);
+    let shared = sharing(&opts.spread, B::EXCHANGE, bounds.is_some(), devices.len(), fused, route)?;
+    if shared.is_none() {
+        B::split_by_layers(devices.len())?;
+    }
     // What is measured of devices that share the layers: the time of a read of a stream
     // mixer on each, and the mixer among them.
     let mut speeds: Option<(Vec<f64>, usize)> = None;
     let placement = match (shared, bounds) {
-        (Some((mixer, core_share, shared_on_mixer)), _) => {
+        (Some((route, mixer, core_share, shared_on_mixer)), _) => {
             if route == Route::Peer {
                 for (i, a) in devices.iter().enumerate() {
                     for b in devices.iter().skip(i + 1) {
@@ -854,6 +848,47 @@ pub(super) fn choose<B: MixtureGpu>(
     Ok(Chosen { placement, speeds, memory })
 }
 
+/// The route of devices that share every layer, and the choices of `Spread::Tensor` (the mixer,
+/// its share of the recurrent heads, the shared expert on the mixer).
+type Shared = (Route, Option<usize>, Option<f64>, Option<bool>);
+
+/// Whether `n` devices share every layer under `spread` (`bounds` says the layers were given
+/// to them by range), and if so their route and the choices of `Spread::Tensor` (none for
+/// `Spread::Auto`). Both devices on every layer by default when each can write the other's
+/// memory and the mixers run as fused reads (`fused`); asked for, also through page-locked
+/// host memory, which is slower (docs/dev/experiments/pipelines.md). The `route` between the
+/// devices is asked for only where they may share every layer: on a backend without the
+/// exchange (`exchange`, [`MixtureGpu::EXCHANGE`]: Vulkan) they split by layers (where the
+/// backend holds that to the reference, [`MixtureGpu::split_by_layers`]), and a tensor split
+/// is refused by name by the route ([`MixtureGpu::route_between`]).
+fn sharing(
+    spread: &Spread,
+    exchange: bool,
+    bounds: bool,
+    n: usize,
+    fused: impl FnOnce() -> bool,
+    route: impl FnOnce() -> Result<Route, Error>,
+) -> Result<Option<Shared>, Error> {
+    Ok(match *spread {
+        Spread::Layers => None,
+        // More than two devices share every layer only when asked: their speed against the
+        // split by layers is not measured yet.
+        Spread::Auto if !exchange || bounds || n != 2 || !fused() => None,
+        Spread::Auto => match route()? {
+            Route::Peer => Some((Route::Peer, None, None, None)),
+            Route::Host => None,
+        },
+        Spread::Tensor { .. } if n < 2 => {
+            return Err(Error::Invalid(format!(
+                "{n} device(s) cannot share every layer: two or more do"
+            )));
+        }
+        Spread::Tensor { mixer, core_share, shared_on_mixer } => {
+            Some((route()?, mixer, core_share, shared_on_mixer))
+        }
+    })
+}
+
 /// The bytes of page-locked RAM for the experts' tier in host memory: `want`
 /// when given, otherwise half of what the system reports available (a tool's
 /// guess: the engine follows the machine instead), and never more than
@@ -885,7 +920,7 @@ mod tests {
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
         let place = |budgets: [u64; 2]| {
-            let memory = budgets.map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+            let memory = budgets.map(|budget| DeviceMemory::cuda(budget, 46));
             Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap()
         };
         let mib = 1u64 << 20;
@@ -925,8 +960,7 @@ mod tests {
         let w = Weights::load(&gguf, &c).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
-        let memory = [12 * gib, 10 * gib, 8 * gib]
-            .map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
         let choice = TensorChoice { mixer: 1, core_share: 0.25, shared_on_mixer: false };
         let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Host).unwrap();
         let tensor = placement.tensor.as_ref().unwrap();
@@ -997,8 +1031,7 @@ mod tests {
         let w = Weights::load(&gguf, &c).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
-        let memory = [12 * gib, 10 * gib, 8 * gib]
-            .map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
         let mut lacking = 0;
         for (mixer, core_share) in [(1, 0.25), (0, 0.6), (2, 0.8), (1, 0.9)] {
             let choice = TensorChoice { mixer, core_share, shared_on_mixer: true };
@@ -1115,8 +1148,7 @@ mod tests {
             .map(|l| (0..n_experts).map(|e| ((e * 7 + l * 3) % 11) as u32 * 10 + 1).collect())
             .collect();
         // Two devices: the rule as it was.
-        let memory =
-            [12 * gib, 10 * gib].map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+        let memory = [12 * gib, 10 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
         let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
         let mut two = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
         let slots: Vec<Vec<usize>> = vec![vec![3; c.n_layer], vec![2; c.n_layer]];
@@ -1147,8 +1179,7 @@ mod tests {
             }
         }
         // Three devices: each holds no more than its slots but the tail, which owns the rest.
-        let memory = [12 * gib, 10 * gib, 8 * gib]
-            .map(|budget| DeviceMemory { budget, multiprocessors: 46 });
+        let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
         let mut three = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
         let slots: Vec<Vec<usize>> =
             vec![vec![2; c.n_layer], vec![1; c.n_layer], vec![2; c.n_layer]];
@@ -1164,5 +1195,65 @@ mod tests {
                 (0..n_experts).max_by_key(|e| (counts[*e], std::cmp::Reverse(*e))).unwrap();
             assert_eq!(owners[layer][hottest], 0, "layer {layer}");
         }
+    }
+
+    /// A backend without the exchange (Vulkan) splits two devices by layers, asked for or by
+    /// default, and refuses a tensor split by its route's reason: the route was asked for
+    /// before the spread, so every placement of two Vulkan devices was refused.
+    #[test]
+    fn a_backend_without_the_exchange_splits_by_layers_and_refuses_a_tensor_split() {
+        let no_route = || -> Result<Route, Error> { Err(Error::Invalid("no route".into())) };
+        let unasked = || -> Result<Route, Error> { panic!("the route is not asked for") };
+        let tensor = Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None };
+        for bounds in [false, true] {
+            assert!(
+                sharing(&Spread::Layers, false, bounds, 2, || true, unasked).unwrap().is_none()
+            );
+            assert!(sharing(&Spread::Auto, false, bounds, 2, || true, unasked).unwrap().is_none());
+            let refused = sharing(&tensor, false, bounds, 2, || true, no_route).unwrap_err();
+            assert!(refused.to_string().contains("no route"), "{refused}");
+        }
+        // With the exchange: both devices on every layer by default where each writes the
+        // other's memory, by layers through host memory, by bounds or with three devices.
+        let peer = || Ok(Route::Peer);
+        let host = || Ok(Route::Host);
+        let auto = |bounds, n, route: fn() -> Result<Route, Error>| {
+            sharing(&Spread::Auto, true, bounds, n, || true, route).unwrap().map(|s| s.0)
+        };
+        assert_eq!(auto(false, 2, peer), Some(Route::Peer));
+        assert_eq!(auto(false, 2, host), None);
+        assert_eq!(auto(true, 2, unasked), None);
+        assert_eq!(auto(false, 3, unasked), None);
+        assert!(sharing(&Spread::Auto, true, false, 2, || false, unasked).unwrap().is_none());
+        assert_eq!(
+            sharing(&tensor, true, false, 3, || false, host).unwrap().map(|s| s.0),
+            Some(Route::Host)
+        );
+        assert!(sharing(&tensor, true, false, 1, || true, unasked).is_err());
+    }
+
+    /// The placement sizes a part's frame by its device's planner (`DeviceMemory::plan`), as
+    /// the part does: a Vulkan device's partial states were sized by CUDA's configuration of
+    /// its 0 multiprocessors (a budget of one piece a head), so the part took more than the
+    /// placement counted.
+    #[test]
+    fn the_placement_sizes_a_frame_by_the_devices_planner() {
+        let (gguf, c) = small("planner");
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, max_rows: 8, cells: 4096, ..Options::default() };
+        let budget = 8u64 << 30;
+        let vulkan = ares_vulkan::PlanConfig::new(3 * 184, 16);
+        let memory = [DeviceMemory { budget, multiprocessors: 0, plan: vulkan }];
+        let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
+        let shape = PartShape::whole(&c, 0..c.n_layer, true);
+        let part = Frame::new_for(&c, &opts, &shape, 0, &[], vulkan).unwrap();
+        assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
+        let cuda = Frame::new(&c, &opts, &shape, 0).unwrap();
+        assert!(part.step_bytes(&opts) > cuda.step_bytes(&opts), "the planners differ here");
+        // On CUDA the same frame as before.
+        let memory = [DeviceMemory::cuda(budget, 46)];
+        let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
+        let part = Frame::new(&c, &opts, &shape, 46).unwrap();
+        assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
     }
 }

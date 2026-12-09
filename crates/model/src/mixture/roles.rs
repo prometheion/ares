@@ -137,7 +137,7 @@ pub(super) fn remembered_or_trial<B: MixtureGpu>(
     w: &Weights<'_>,
     devices: &[B::Device],
     part: &Options,
-    memory: &[DeviceMemory],
+    memory: &[DeviceMemory<B::PlanConfig>],
     choices: &[TensorChoice],
     dir: Option<&Path>,
 ) -> Result<RoleTrial, Error> {
@@ -317,7 +317,7 @@ pub(super) fn trial<B: MixtureGpu>(
     w: &Weights<'_>,
     devices: &[B::Device],
     part: &Options,
-    memory: &[DeviceMemory],
+    memory: &[DeviceMemory<B::PlanConfig>],
     choices: &[TensorChoice],
 ) -> Result<RoleTrial, Error> {
     let started = Instant::now();
@@ -391,7 +391,7 @@ fn time_choice<B: MixtureGpu>(
     w: &Weights<'_>,
     devices: &[B::Device],
     opts: &Options,
-    memory: &[DeviceMemory],
+    memory: &[DeviceMemory<B::PlanConfig>],
     placement: &Placement,
     table: &Arc<HostTable>,
     wide_rows: u32,

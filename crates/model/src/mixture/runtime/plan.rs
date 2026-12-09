@@ -5,6 +5,7 @@
 
 use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
+use ares_runtime::ModelError;
 use ares_runtime::expert_store::StoreConfig;
 
 use super::super::feed::Layout;
@@ -251,16 +252,21 @@ pub fn batch_rows<B: MixtureGpu>(
             (all, pools)
         })
         .collect();
+    // Per device: its multiprocessors and the planner's configuration a frame there is sized for.
+    let plans = devices
+        .iter()
+        .map(|device| Ok((B::multiprocessors(device), B::frame_plan(device)?)))
+        .collect::<Result<Vec<_>, ModelError>>()?;
     widest_rows(own, asked.max(own), |rows| {
         let wide = Options { max_rows: rows, own_rows: own, ..opts.part.clone() };
         let narrow = Options { max_rows: own, own_rows: 0, ..opts.part.clone() };
-        let fits = devices.iter().enumerate().all(|(d, device)| {
+        let fits = plans.iter().enumerate().all(|(d, &(mp, planner))| {
             let PartPlan { role, first, shares, head, peers } = placement.part(&config, d);
             let shape = PartShape { role, first, shares, head, peers };
-            let mp = B::multiprocessors(device);
-            let (Ok(f), Ok(g)) =
-                (Frame::new(&config, &wide, &shape, mp), Frame::new(&config, &narrow, &shape, mp))
-            else {
+            let (Ok(f), Ok(g)) = (
+                Frame::new_for(&config, &wide, &shape, mp, &[], planner),
+                Frame::new_for(&config, &narrow, &shape, mp, &[], planner),
+            ) else {
                 return false;
             };
             let plan = &placement.devices[d];
@@ -277,7 +283,7 @@ pub fn batch_rows<B: MixtureGpu>(
             let (all, pools) = &rounds[d];
             let per_layer = (room / (*all).max(1)).saturating_sub(floor);
             let pieces: Vec<u64> = pools.iter().map(|sum| per_layer * sum / 10 * 9).collect();
-            Frame::new_in(&config, &wide, &shape, mp, &pieces)
+            Frame::new_for(&config, &wide, &shape, mp, &pieces, planner)
                 .is_ok_and(|f| f.lent_pieces().is_some())
         });
         Ok(fits)
@@ -359,11 +365,11 @@ pub fn page_parts_for(
 /// can write the other's memory), and which is the faster. A plan by numbers: devices
 /// that share every layer are given a nominal choice, the faster one the mixer with its
 /// even share of the recurrent heads, where a load measures it.
-pub fn place_for(
+pub fn place_for<C: ares_gpu::PlanConfig>(
     gguf: &Gguf,
     config: &Config,
     opts: &Options,
-    memory: &[DeviceMemory],
+    memory: &[DeviceMemory<C>],
     shared: Option<ares_gpu::Route>,
     faster: usize,
 ) -> Result<Placement, OpenError> {
@@ -387,13 +393,14 @@ pub(super) fn place_in<B: MixtureGpu>(
     devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {
-    let Chosen { placement, .. } = choose::<B>(gguf, config, weights, devices, opts)?;
+    let Chosen { placement, memory, .. } = choose::<B>(gguf, config, weights, devices, opts)?;
     let pages = u64::from(opts.part.pages());
     let mut page_bytes = Vec::with_capacity(devices.len());
-    for (index, device) in devices.iter().enumerate() {
+    for (index, memory) in memory.iter().enumerate() {
         let PartPlan { role, first, shares, head, peers } = placement.part(config, index);
         let shape = PartShape { role, first, shares, head, peers };
-        let frame = Frame::new(config, &opts.part, &shape, B::multiprocessors(device))?;
+        let (mp, plan) = (memory.multiprocessors, memory.plan);
+        let frame = Frame::new_for(config, &opts.part, &shape, mp, &[], plan)?;
         page_bytes.push(frame.pool_bytes().div_ceil(pages));
     }
     Ok((placement, page_bytes))

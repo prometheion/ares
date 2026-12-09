@@ -609,9 +609,13 @@ rows (`Options::max_rows` is `MAX_BATCH` by default; a wider step loads `ExpertR
 which Vulkan refuses by name), so a prompt goes through the decode kernels eight rows at a
 time; every expert in a slot in VRAM (`feed::check_resident` refuses by name a store with
 fewer slots than experts on a device whose handoff is not `Device`); the partial states of the
-attention plans sized for Vulkan's planner (`Frame::new_for`). Refused by name: the exchange of
-devices on every layer, mapped page-locked memory (the MTP block's kept rows, the mailbox), K
-and V beyond VRAM, the image tower. Not built: the handoff of missing experts (split at the
+attention plans sized for Vulkan's planner, measured once per device and process
+(`MixtureGpu::frame_plan`), so the placement, the runtime's declared sizes and the part count
+the same. Refused by name: the exchange of devices on every layer (a tensor split; two devices
+by default split by layers), the split by layers over Vulkan devices (with the RTX 4070 before
+the RTX 3060 the second device's attention layers differ from the reference once a step's rows
+select among blocks; the other order holds to it), mapped page-locked memory (the MTP block's
+kept rows, the mailbox), K and V beyond VRAM, the image tower. Not built: the handoff of missing experts (split at the
 layer on discrete cards, host gate on unified memory, #214) and the server's load of a mixture
 on Vulkan. Held to the reference by `qwen4exp_device`'s
 `every_layer_matches_the_reference_on_vulkan`.

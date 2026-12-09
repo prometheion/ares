@@ -1118,9 +1118,8 @@ pub(super) fn outlook(
     let model_context = config.n_ctx as u32;
     let memory: Vec<DeviceMemory> = devices
         .iter()
-        .map(|device| DeviceMemory {
-            budget: device.room.saturating_sub(VRAM_HEADROOM),
-            multiprocessors: device.multiprocessors,
+        .map(|device| {
+            DeviceMemory::cuda(device.room.saturating_sub(VRAM_HEADROOM), device.multiprocessors)
         })
         .collect();
     let sms: Vec<u32> = devices.iter().map(|device| device.multiprocessors).collect();

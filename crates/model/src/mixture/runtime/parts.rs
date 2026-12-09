@@ -64,7 +64,8 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     prune_mask: Option<Arc<PruneMask<B>>>,
     /// Per part: the bytes of VRAM a step wider than its own scratch runs on,
     /// where the expert slots of its device lend them, and where its input of
-    /// a half block lies in them; the multiprocessors of its device; the rows
+    /// a half block lies in them; the multiprocessors of its device and the planner's
+    /// configuration its frame is sized for (`MixtureGpu::frame_plan`); the rows
     /// of the widest step, as far as the slots can lend for it.
     lent: Vec<u64>,
     lent_at: Vec<Option<Pieces>>,
@@ -76,7 +77,7 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     /// Per part: the most bytes of each piece that a loan takes, the lent steps' or a pass's:
     /// what the tier keeps when it gives VRAM back to the device.
     kept: Vec<Vec<u64>>,
-    multiprocessors: Vec<u32>,
+    plans: Vec<Option<(u32, B::PlanConfig)>>,
     lone_rows: u32,
     /// The most rows of a prompt read layer by layer (0: none).
     pass_rows: u32,
@@ -112,7 +113,7 @@ impl<B: MixtureGpu> Build<B> {
             lent_pieces: vec![Vec::new(); n],
             lendable: vec![Vec::new(); n],
             kept: vec![Vec::new(); n],
-            multiprocessors: vec![0; n],
+            plans: vec![None; n],
             lone_rows: 0,
             pass_rows: 0,
             pass_sizes: Vec::new(),
@@ -172,7 +173,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             part.take_route(tensor.route)?;
         }
         let (peer, board, holds_mtp) = (Peer::of(&part), part.board(), block.is_some());
-        let (lent, multiprocessors) = (part.lent_bytes(), B::multiprocessors(cx.device));
+        let lent = part.lent_bytes();
+        let plan = (B::multiprocessors(cx.device), B::frame_plan(cx.device)?);
         self.meeting.meet(
             n,
             |build| {
@@ -181,7 +183,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 if mtp_far.is_some() {
                     build.mtp_far = mtp_far.clone();
                 }
-                build.multiprocessors[index] = multiprocessors;
+                build.plans[index] = Some(plan);
                 build.room[index] = room;
                 build.peers[index] = peer;
                 build.boards[index] = Some(board);
@@ -595,8 +597,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             let PartPlan { role, first, shares, head, peers } = self.placement.part(c, d);
             let shape = PartShape { role, first, shares, head, peers };
             let opts = Options { max_rows: rows, own_rows: own, ..o.clone() };
-            let mp = build.multiprocessors[d];
-            let frame = Frame::new_in(c, &opts, &shape, mp, &build.lendable[d])?;
+            let (mp, plan) =
+                build.plans[d].ok_or_else(|| invalid("a part of the runtime has not opened"))?;
+            let frame = Frame::new_for(c, &opts, &shape, mp, &build.lendable[d], plan)?;
             Ok::<_, ModelError>(frame.lent_pieces().map(|pieces| (pieces, frame.lent_raw())))
         };
         let asked = if build.lent.iter().any(|b| *b > 0) { o.max_rows } else { own };

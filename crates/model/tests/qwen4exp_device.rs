@@ -355,6 +355,29 @@ fn every_layer_matches_the_reference_on_vulkan() {
     every_layer_matches(vec![device.clone()], None);
 }
 
+/// Two or more Vulkan devices (`ARES_TEST_VULKAN`, `ARES_TEST_DEVICES` naming them) are
+/// refused by name, by layers as by default: a split by layers is not held to the reference
+/// on Vulkan yet ([`every_layer_matches`] on the RTX 4070 before the RTX 3060 differs in the
+/// second device's attention layers once a step selects among blocks; the other order holds).
+/// Once it holds, this test runs `every_layer_matches(devices, None)`.
+#[test]
+fn several_vulkan_devices_are_refused_by_name() {
+    let Some(devices) = common::gpu::vulkan_list().filter(|d| d.len() >= 2) else { return };
+    let synthetic = model(11);
+    let gguf = open("vk-layers", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    for spread in [Spread::Layers, Spread::Auto] {
+        let mut opts = options(devices.len(), c.n_layer, CacheFormat::F16);
+        opts.model.spread = spread;
+        let Err(refused) = Session::open(&gguf, &c, &w, devices.clone(), opts) else {
+            panic!("{spread:?} over Vulkan devices opened");
+        };
+        let refused = refused.to_string();
+        assert!(refused.contains("split by layers over Vulkan devices"), "{spread:?}: {refused}");
+    }
+}
+
 /// [`every_layer_matches_the_reference`] on `devices`, which on CUDA reach each other by `route`.
 fn every_layer_matches<D: GpuDevice + Clone>(devices: Vec<D>, route: Option<Route>)
 where
