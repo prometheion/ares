@@ -69,6 +69,23 @@ const ROUNDED_EVERY_ROW: bool = true;
 /// of 128 values).
 const F16_OUTPUT_LIMIT: f64 = 5e-4;
 
+/// The direct segments of at least this many rows run the delta rule in chunks on the tensor
+/// cores (`layer_delta_chunk.cuh`) on the classes that take them by default, and the limits of
+/// a sequence whose state went through them are [`CHUNK_LIMIT`]: q, k, the state and Delta go
+/// to the tensor cores as f16, the solve as TF32 (the bounds of `ares-cuda`'s
+/// `the_chunked_delta_rule_holds_to_the_row_walk`). Measured on the RTX 4070 and 3060
+/// (2026-12-09): outputs 5.6e-4 (f32 state) and 6.2e-4 (f16), matrices 3.3e-4 of their
+/// largest values. The limit is a few times that, as the f32 and f16 limits beside it are, so
+/// chunks several times less exact fail here and not only in `ares-cuda`'s test.
+fn chunked_from(gpu: &Gpu) -> u32 {
+    if backend::chunks_by_default(gpu.device.info().compute_capability) {
+        backend::DELTA_CHUNK_MIN_ROWS
+    } else {
+        u32::MAX
+    }
+}
+const CHUNK_LIMIT: f64 = 2e-3;
+
 /// The layer kernels with each shape of the delta rule the tests run in `format`: CUDA has one.
 fn delta_shapes(gpu: &Gpu, _format: StateFormat) -> Vec<(&'static str, LayerKernels)> {
     vec![("d128", gpu.layers.clone())]
