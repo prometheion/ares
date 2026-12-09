@@ -229,8 +229,8 @@ fn numbers_choose_and_a_wrong_answer_is_asked_again() {
     assert!(!std::fs::read_to_string(&path).unwrap().contains("drafters"));
 }
 
-/// Qwen4 35B-A3B drafts with no block by default (`Named::mtp_by_default`): its preset and its
-/// load say none, and the load chooses no drafter.
+/// Qwen4 35B-A3B drafts with no block by default (`Named::mtp_by_default`) while its quants carry
+/// the older block: its preset and its load say none, and the load chooses no drafter.
 #[test]
 fn a_model_that_drafts_with_none_by_default_gets_a_preset_without_a_drafter() {
     let mut steps = Fake::new("no-drafter");

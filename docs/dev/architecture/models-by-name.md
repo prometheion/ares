@@ -151,12 +151,24 @@ the block of the model file, a file the operator named, or the model's **officia
 (`Named::mtp`, `Named::dflash`), which belongs to every file of the model's family: `table::family` compares
 the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the norms, gets it, and a
 model that has other norms never does (`--drafters mtp` refuses it by name). For a model by name the default is
-`mtp` where the table says so (`Named::mtp_by_default`), else none: Qwen4 35B-A3B's block was
-measured slower than none on one 12 GiB card, and with its experts in the tiers faster on two cards
-in decode only, so it drafts only with `--drafters mtp`. `ares setup` writes `drafters = none` where
-the field is false and no `drafters` key where it is true, so that the preset loads as the model by
-name does (Flash-Next's first load with a setup weighs its block, which a named `drafters = mtp`
-would skip).
+`mtp` where the table says so (`Named::mtp_by_default`), else none. Qwen4 35B-A3B's is false: a load
+by name drafts with the block of the table's quant, and those (85a51187) carry the older block, measured
+slower than none on one 12 GiB card. Unsloth's new block of 2026-12-07 paid on one 12 GiB card at the
+first load's measurement and was left out by it on two (prompts surely slower); the field turns true
+with the quants' revision, and `tools/hub-table.py` refuses true while the quants carry an older block.
+`ares setup` writes `drafters = none` where the field is false and no `drafters` key where it is
+true, so that the preset loads as the model by name does (a mixture's first load with a setup weighs
+its block, which a named `drafters = mtp` would skip).
+
+**An older block.** `Named::mtp` may be at a newer revision than the quants (`Named::source`): the
+35B's table keeps its quants at 85a51187, whose files carry the older block, so that a file fetched
+before still loads, and names unsloth's block of 252c8a4e. `Named::older_mtp` holds a norm of each
+older block (`blk.40.nextn.enorm.weight`, read by `tools/hub-table.py` at each older revision), and
+`older_block` in `load/drafters.rs` says once in a load's plan that the block which drafts (the model
+file's or a named file) is an older one, with the remedies. By name these are the new block's file
+named with `--drafters FILE`, or a new model file by its path: a model file grafted or fetched again
+has other bytes than the table's and is refused by name (`NotTheFile`). Nothing else changes: the block
+drafts as it is, and a file named always wins.
 
 **Written smaller.** `ares_model::drafters` writes any of them in Q4 and in Q2 as a file of its own that the
 loaders take as they take every other. The weights it makes smaller:

@@ -256,6 +256,7 @@ mod tests {
             quants: quants.leak(),
             mtp: drafter(),
             mtp_by_default: true,
+            older_mtp: &[],
             dflash: Some(drafter()),
             family: real.family,
             shape: real.shape,
