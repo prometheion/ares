@@ -1078,15 +1078,24 @@ and `layers_bench` have run there and the class joins the list. Blackwell (12.0)
 ptxas spills 16 bytes in the stripes of 32 and 64 there and on 10.0.
 A step of 512 rows takes the delta rule 102 us instead of 301 with the 27B's heads and 66
 instead of 226 with the 35B-A3B's on the RTX 4070 (230 and 189 instead of 661 and 433 on the RTX
-3060); prompts of the 27B read 1.8 to 2.6 % faster (the A B A B and the times by kind in
-[`kernel-profile.md`](../experiments/kernel-profile.md), "The chunked delta rule of prompts").
+3060); prompts of the 27B read 1.7 to 3.0 % faster on these cards, in the first build (stripes
+of 64) and the shipped one (stripes of 32); the 35B-A3B's recurrent phase takes 4.2 ms less of a
+370 ms step, which its prompt rate, noisier by a few percent from run to run, does not resolve
+(the A B A B and the times by kind in [`kernel-profile.md`](../experiments/kernel-profile.md),
+"The chunked delta rule of prompts").
 
-Against the walk, over segments of up to 1000 rows of made-up inputs, the outputs are
-within 7.5e-4 of the largest (5.6e-4 as a root mean square) and the state after the segment
-within 1.03e-3 (5.6e-4), in f32 and f16 state alike, the same on the RTX 4070 and 3060 and
-every stripe width (`crates/cuda/tests/layers.rs`, which holds them to 3e-3 and 2e-3). With
-an f16 state the chunks carry the matrix in f32 over the segment and round it once at the
-end; the walk rounds it after every row. A prompt's rows therefore depend on where its
+Against the walk the chunks are held to 3e-3 of the largest value (outputs and the state
+after the segment) and 2e-3 as a root mean square (`crates/cuda/tests/layers.rs`), the same on
+the RTX 4070 and 3060 and every stripe width, in two regimes. With a short memory (decays of
+about 0.5 a row, segments of up to 1000 rows), against the walk in the same state format, f32
+or f16: outputs within 7.5e-4 (5.6e-4 as a root mean square), the state within 1.03e-3
+(5.6e-4). With a long memory (decays of 0.98 to 0.9999 a row, as trained heads have, 4096
+rows, random keys and keys that share a direction), against the walk in f32 for both state
+formats: outputs within 1.01e-3 (9.0e-4), the state within 1.23e-3 (9.4e-4). With an f16
+state the chunks carry the matrix in f32 over the segment and round it once at the end; the
+walk rounds it after every row, and over such a long memory drifts from the f32 walk by
+7.2e-3 (outputs) and 1.9e-2 (state; the review of 2026-12-09), so it is no reference there: the chunks are closer to
+f32 than the f16 walk is. A prompt's rows therefore depend on where its
 steps begin, which the walk's rows do not; windows and decode rows are unchanged.
 
 A row of a draft window has the bits of the row alone in these kernels: the
@@ -1099,10 +1108,13 @@ the outputs, the state and the logits to that, bit for bit).
 The state of the delta rule can be held in `f16` (`StateFormat::F16`), which
 halves the 150 MiB per sequence of the 27B and takes the delta rule of four
 sequences from 55 to 32 µs (measured before the rounding per row that
-follows). The matrix is then rounded to `f16` after every
-row, in the registers of a window, a prompt and a commit as well, because a
-step of one row stores the rounded matrix: a row must not depend on the step
-that computed it. Measured on the CPU reference with the 0.8B over
+follows). The row walk then rounds the matrix to `f16` after every row, in
+the registers of a window, of a prompt's rows it takes and of a commit as
+well, because a step of one row stores the rounded matrix: a row the walk
+computes must not depend on the step that computed it. The chunks of a
+prompt's long direct segments are the exception: they round once at the end
+of the segment (above), so those rows depend on where the steps begin; draft
+windows, decode rows and commits never take chunks. Measured on the CPU reference with the 0.8B over
 1000 tokens of real text, rounding the state to `f16` after every step moves
 the logits by a KL divergence of 1e-6 to 3e-6 and never changes the most
 likely token, but the error grows with the length (the hidden state is off

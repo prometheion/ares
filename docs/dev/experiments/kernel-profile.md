@@ -917,3 +917,13 @@ The 27B is the same to a few tokens a second from run to run, and every pair gai
 The 35B-A3B's prompt rate moves by a few percent from run to run with the experts the store has
 outside a step (the pair at -7.9 % had 5.4 experts outside a step against 3.5), more than the
 1 % the delta rule can give it; its recurrent phase, timed by kind, falls by 4.2 ms a step.
+
+*The shipped build* (stripes of 32, the class rule; ef886438, same machine and hold rules, start
+loads 1.24 to 1.49, main first in each hold): the 27B on one card at 8 192, main 1 149 and 1 146
+against 1 171 and 1 169 (+1.9, +2.0 %); at 32 768, 999 against 1 016 (+1.7 %); on two cards at
+8 192, 1 326 against 1 366 (+3.0 %). The 35B-A3B on one card at 32 768, four more pairs: main
+894.8, 891.6, 907.9, 960.1 against 913.4, 926.6, 959.4, 892.0 (+2.1, +3.9, +5.7, -7.1 %; +1.0 % on
+the means). With the first build's two pairs, four of six gain and the median pair is +3 %, but
+main alone moves from 879 to 960 between runs, so the rate cannot resolve a gain of about 1 %
+here; the recurrent phase timed by kind (-4.2 ms of a 370 ms step) is the evidence for the
+35B-A3B. Flash-Next and prompts of 128k tokens are not measured.
