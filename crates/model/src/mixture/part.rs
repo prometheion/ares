@@ -681,7 +681,7 @@ impl<B: MixtureGpu> Part<B> {
             )));
         }
         let shape = PartShape { role, first, shares, head, peers };
-        let f = Frame::new(c, opts, &shape, B::multiprocessors(device))?;
+        let (f, attention) = Self::frame(c, opts, &shape, device)?;
         // The head's rows in the view's order, and the token of each.
         let order = opts.head_order.as_deref().filter(|_| head && role != Role::Worker);
         let w = DeviceWeights::load(
@@ -698,8 +698,19 @@ impl<B: MixtureGpu> Part<B> {
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
         let moes: Vec<&Moe<'_>> = layers.clone().map(|l| weights.layers[l].moe()).collect();
-        let mut part =
-            Self::assemble(c, opts, index, role, head, f, w, device, ledger, starts, "qwen4exp")?;
+        let mut part = Self::assemble(
+            c,
+            opts,
+            index,
+            role,
+            head,
+            (f, attention),
+            w,
+            device,
+            ledger,
+            starts,
+            "qwen4exp",
+        )?;
         if let Some(order) = order {
             let bytes: Vec<u8> = order.iter().flat_map(|t| t.to_le_bytes()).collect();
             ledger.reserve("qwen4exp head view tokens", bytes.len() as u64)?;
@@ -760,6 +771,25 @@ impl<B: MixtureGpu> Part<B> {
         self.expert_shapes().into_iter().map(|s| (s, self.experts.choice(&s))).collect()
     }
 
+    /// The frame of a part of `shape` on `device`, and its attention kernels when it has
+    /// attention layers: the partial states of the plans sized as the device's planner
+    /// bounds them (on CUDA the frame's own configuration, so the same frame).
+    fn frame(
+        c: &Config,
+        opts: &Options,
+        shape: &PartShape,
+        device: &B::Device,
+    ) -> Result<(Frame, Option<B::AttentionKernels>), ModelError> {
+        let mp = B::multiprocessors(device);
+        let f = Frame::new(c, opts, shape, mp)?;
+        if !f.attention.iter().any(Option::is_some) {
+            return Ok((f, None));
+        }
+        let kernels = B::AttentionKernels::load(device)?;
+        let config = B::plan_config(&kernels, f.plan_config);
+        Ok((Frame::new_for(c, opts, shape, mp, &[], config)?, Some(kernels)))
+    }
+
     /// The part around its weights `w` and its frame `f`: reserves (under
     /// names that start with `label`) and allocates state, pools' tables and
     /// scratch. `starts` says whether the part starts the residual from the
@@ -771,7 +801,7 @@ impl<B: MixtureGpu> Part<B> {
         index: usize,
         role: Role,
         head: bool,
-        f: Frame,
+        (f, attention): (Frame, Option<B::AttentionKernels>),
         w: DeviceWeights<B>,
         device: &B::Device,
         ledger: &mut Ledger,
@@ -872,10 +902,9 @@ impl<B: MixtureGpu> Part<B> {
         let stream_events = |n: usize| -> Result<Vec<B::Event>, ModelError> {
             (0..n).map(|_| B::Event::new(device).map_err(ModelError::from)).collect()
         };
-        let has_attention = f.attention.iter().any(Option::is_some);
-        let attention = has_attention.then(|| B::AttentionKernels::load(device)).transpose()?;
         // The K/V group writes the entries of its exact tiles into the
         // attention half of the tables, which hold the conductor's entries.
+        let has_attention = attention.is_some();
         let kv = has_attention
             .then(|| {
                 let layers = f.attention.iter().flatten().map(|at| kv_layer(&f, at)).collect();

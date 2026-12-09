@@ -47,8 +47,7 @@ use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::ModelError;
 
 use super::{
-    ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
-    wide,
+    ActivationForm, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid, wide,
 };
 use crate::mixture::backend::prelude::*;
 use crate::mixture::load::{DeviceWeights, Mat, MixerW};
@@ -123,7 +122,7 @@ impl<B: MixtureGpu> Part<B> {
         // memory ([`Part::open_far`]), so that the VRAM is the experts'.
         let opts = &Options { kv: MTP_KV, prune: None, ..opts.clone() };
         let shape = PartShape::whole(c, 0..1, true);
-        let f = Frame::new(c, opts, &shape, B::multiprocessors(device))?;
+        let f = Self::frame(c, opts, &shape, device)?;
         let weights = DeviceWeights::load_block(device, ledger, c, w, output)?;
         let mut part = Self::assemble(
             c,

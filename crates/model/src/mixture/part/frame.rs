@@ -539,13 +539,27 @@ impl Frame {
         multiprocessors: u32,
         pieces: &[u64],
     ) -> Result<Self, ModelError> {
+        Self::new_for(c, opts, shape, multiprocessors, pieces, plan_config(multiprocessors))
+    }
+
+    /// [`Frame::new_in`] with the partial states of the attention plans sized for the
+    /// planner's configuration `config` of the device (CUDA's is the frame's own, without
+    /// waves; another backend's planner bounds its states by its own rule).
+    pub(crate) fn new_for<C: ares_gpu::PlanConfig>(
+        c: &Config,
+        opts: &Options,
+        shape: &PartShape,
+        multiprocessors: u32,
+        pieces: &[u64],
+        config: C,
+    ) -> Result<Self, ModelError> {
         let own = opts.own_rows();
         let lends = own < opts.max_rows;
-        let mut frame =
-            Self::widest(c, opts, shape, multiprocessors, lends, if lends { pieces } else { &[] })?;
+        let pieces = if lends { pieces } else { &[] };
+        let mut frame = Self::widest(c, opts, shape, multiprocessors, config, lends, pieces)?;
         if lends {
             let small = Options { max_rows: own, own_rows: 0, ..opts.clone() };
-            frame.own = Self::widest(c, &small, shape, multiprocessors, false, &[])?.s;
+            frame.own = Self::widest(c, &small, shape, multiprocessors, config, false, &[])?.s;
             frame.lends = true;
         }
         Ok(frame)
@@ -557,11 +571,12 @@ impl Frame {
     /// block share their place: a layer uses them one after the other.
     ///
     /// The scratch lies in `pieces` as [`Frame::new_in`] says.
-    pub(super) fn widest(
+    pub(super) fn widest<C: ares_gpu::PlanConfig>(
         c: &Config,
         opts: &Options,
         shape: &PartShape,
         multiprocessors: u32,
+        config: C,
         overlay: bool,
         pieces: &[u64],
     ) -> Result<Self, ModelError> {
@@ -692,7 +707,7 @@ impl Frame {
         // device-made lists (`build_plan`).
         let alone = opts.window_rows.max(opts.max_slots);
         let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
-        let dense = plan_config
+        let dense = config
             .state_slots_bound(
                 geo.kv_heads,
                 geo.q_per_kv,
@@ -701,8 +716,9 @@ impl Frame {
                 opts.max_slots,
                 mean,
             )
-            .min((whole + u64::from(alone)) * PlanConfig::row_slots_bound(opts.cells));
-        let state_slots = dense.max(list_state_slots(plan_config, geo.kv_heads, whole, alone));
+            .min((whole + u64::from(alone)) * C::row_slots_bound(opts.cells));
+        let lists = list_state_slots(config.target_blocks(), geo.kv_heads, whole, alone);
+        let state_slots = dense.max(lists);
         // A state is, per query head, the weighted V and the log of the sum.
         let state = c.attention.n_head as u64 * (u64::from(geo.head_dim) + 1) * 4;
         let attn_state_bytes = att * state_slots * state;
@@ -974,8 +990,8 @@ fn plan_config(multiprocessors: u32) -> PlanConfig {
 
 /// The most partial states a plan of device-made lists takes (`Part::build_plan`, a step with
 /// a row past the dense limit): [`indexer::list_state_slots`] for this device's plans.
-fn list_state_slots(config: PlanConfig, kv_heads: u32, rows: u64, alone: u32) -> u64 {
-    indexer::list_state_slots(config.target_blocks, kv_heads, rows, alone)
+fn list_state_slots(target_blocks: u32, kv_heads: u32, rows: u64, alone: u32) -> u64 {
+    indexer::list_state_slots(target_blocks, kv_heads, rows, alone)
 }
 
 #[cfg(test)]
@@ -1014,7 +1030,12 @@ mod tests {
             let config = PlanConfig::for_multiprocessors(sms);
             for kv_heads in [1, 2, 4] {
                 for (rows, most_alone) in [(8u32, 8u32), (64, 8), (512, 4), (4096, 8)] {
-                    let bound = list_state_slots(config, kv_heads, u64::from(rows), most_alone);
+                    let bound = list_state_slots(
+                        config.target_blocks,
+                        kv_heads,
+                        u64::from(rows),
+                        most_alone,
+                    );
                     let alone_pieces = (config.target_blocks / kv_heads).clamp(1, MAX_PIECES);
                     for alone in 0..=most_alone.min(rows) {
                         let prompt = rows - alone;
