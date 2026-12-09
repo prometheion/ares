@@ -49,34 +49,45 @@ fn every_entry_is_a_pinned_file() {
     }
     assert_eq!(table::names(), "qwen3.8-27b, qwen3.8-flash-next, qwen4-35b-a3b");
     assert!(table::named("qwen3.8").is_none());
-    // Qwen4 35B-A3B's quants carry the older block, which is not turned on by default
-    // (`the_35b_names_unsloths_new_block_and_knows_the_older_one`).
-    let by_default = |name| table::named(name).unwrap().mtp_by_default;
-    assert!(by_default("qwen3.8-27b") && by_default("qwen3.8-flash-next"));
-    assert!(!by_default("qwen4-35b-a3b"));
+    // Every model's block drafts by default; Qwen4 35B-A3B's quants of an older revision do not
+    // (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
+    assert!(table::models().iter().all(|model| model.mtp_by_default));
 }
 
-/// Qwen4 35B-A3B's own MTP block is unsloth's of 2026-12-07, newer than its quants' revision, and
-/// the block those quants carry is known as the older one. A load by name drafts with the block
-/// of the file the table names, so the 35B by name does not draft by default while its quants are
-/// of the older block's revision: the new block drafts by default only with the quants of its own.
+/// Qwen4 35B-A3B's quants and MTP block are unsloth's of 2026-12-07, and the quants of the revision
+/// before it are taken too, a file of the same path and size by its sha256 there: a download made
+/// before stays good. The block those carry is known as the older one, by which a load by name
+/// drafts with none by default (`ares-server`'s drafters); the new block drafts by default.
 #[test]
-fn the_35b_names_unsloths_new_block_and_knows_the_older_one() {
+fn the_35b_names_unsloths_new_block_and_takes_the_older_quants() {
     let model = table::named("qwen4-35b-a3b").unwrap();
-    assert_eq!(model.mtp.source.repository, model.source.repository);
-    assert_eq!(model.mtp.source.revision, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c");
-    assert_ne!(model.mtp.source.revision, model.source.revision);
+    assert_eq!(model.source.revision, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c");
+    assert_eq!(model.mtp.source, model.source);
     assert_eq!(model.mtp.file.path, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
     assert_eq!(model.mtp.file.bytes, 2_006_805_984);
     let new = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6";
     assert_eq!(model.mtp.file.sha256, new);
+    assert!(model.mtp.file.older.is_empty(), "the older block alone is not taken");
     let [older] = model.older_mtp else { panic!("{:?}", model.older_mtp) };
     assert!(older.tensor.starts_with("blk.40.") && hex(older.sha256, 64), "{older:?}");
-    assert!(!model.mtp_by_default, "its quants carry the older block");
-    // The other models' blocks are the ones of their quants' revision.
+    assert!(model.mtp_by_default);
+    // One file of every quant holds the block and changed; the others are as they were.
+    for quant in model.quants {
+        let changed: Vec<_> = quant.files.iter().filter(|file| !file.older.is_empty()).collect();
+        let [file] = changed[..] else { panic!("{}: {changed:?}", quant.name) };
+        let [before] = file.older else { panic!("{}: {:?}", quant.name, file.older) };
+        assert!(hex(before, 64) && *before != file.sha256, "{}", quant.name);
+        assert!(file.is(before) && file.is(file.sha256) && !file.is(new));
+    }
+    let q4 = model.quant("UD-Q4_K_XL").unwrap();
+    let before = "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8";
+    assert!(q4.files.iter().any(|file| file.older == [before]), "{q4:?}");
+    // The other models take no older files, and their blocks are of their quants' revision.
     for other in table::models().iter().filter(|other| other.name != model.name) {
         assert_eq!(other.mtp.source, other.source, "{}", other.name);
         assert!(other.older_mtp.is_empty(), "{}", other.name);
+        let files = other.quants.iter().flat_map(|quant| quant.files);
+        assert!(files.chain([&other.mtp.file]).all(|file| file.older.is_empty()), "{}", other.name);
     }
 }
 
@@ -88,7 +99,7 @@ fn an_older_block_is_told_by_its_norm() {
     let older: String =
         Sha256::digest(b"the old norm").iter().map(|b| format!("{b:02x}")).collect();
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
-    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "" } };
+    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "", older: &[] } };
     let mut model = Named {
         name: "tiny",
         title: "Tiny",
@@ -201,7 +212,7 @@ fn a_file_is_of_a_model_by_the_bytes_of_its_norms() {
         Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>().leak()
     };
     let source = Source { repository: "someone/Model-GGUF", revision: "0" };
-    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "" } };
+    let single = || Single { source, file: File { path: "x", bytes: 1, sha256: "", older: &[] } };
     let mut model = Named {
         name: "tiny",
         title: "Tiny",

@@ -167,7 +167,8 @@ pub fn has_room(dir: &Dir, need: u64) -> Result<(), FetchError> {
     })
 }
 
-/// A file that is there without its marker: the right sha256 gives it one.
+/// A file that is there without its marker: the right sha256 (the table's, or an older one it takes)
+/// gives it one.
 fn check(
     dir: &Dir,
     source: &Source,
@@ -192,10 +193,10 @@ fn check(
         .map_err(io_error(&path))?
         .ok_or(FetchError::Stopped)?;
     let found = dir::hex(hash);
-    if found != file.sha256 {
+    if !file.is(&found) {
         return Err(not_the_file(found));
     }
-    dir.mark(source, file, &metadata).map_err(io_error(&path))
+    dir.mark(source, file, &found, &metadata).map_err(io_error(&path))
 }
 
 /// Gives a file that is in the directory under another name this one too, where the drive has hard
@@ -208,7 +209,7 @@ fn link(dir: &Dir, source: &Source, file: &File, say: Say<'_>) -> Result<bool, F
         return Ok(false);
     }
     let metadata = fs::metadata(&path).map_err(io_error(&path))?;
-    dir.mark(source, file, &metadata).map_err(io_error(&path))?;
+    dir.mark(source, file, file.sha256, &metadata).map_err(io_error(&path))?;
     say(Progress::Linked { path: &path, from: &from });
     Ok(true)
 }

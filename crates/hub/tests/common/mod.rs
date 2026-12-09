@@ -255,7 +255,12 @@ pub fn file(path: &str, bytes: usize, seed: u8) -> (File, Vec<u8>) {
 /// A file of these bytes, as a table would name it.
 pub fn file_of(path: &str, data: &[u8]) -> File {
     let sha256: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
-    File { path: path.to_owned().leak(), bytes: data.len() as u64, sha256: sha256.leak() }
+    File {
+        path: path.to_owned().leak(),
+        bytes: data.len() as u64,
+        sha256: sha256.leak(),
+        older: &[],
+    }
 }
 
 /// Leaves `bytes` as the part of a file in `dir`, of which `synced` are known to be on the drive.

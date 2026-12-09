@@ -37,7 +37,20 @@ a flag or a constant of this machine:
   models (Flash-Next with the model's own MTP file on an RTX 3060 and an RTX 4070
   without peer access: 0.56 to 0.62 of the drafts accepted, 2026-11-30,
   [`two-small-cards.md`](../experiments/two-small-cards.md)); a DFlash drafter
-  does not run there (see "Not built" below).
+  does not run there (see "Not built" below). A mixture's block by default
+  (Flash-Next, and Qwen4 35B-A3B by name) is weighed once per setup at its
+  first load (`load/drafters.rs`): the model's speed with it, without it and
+  with it again (`acceptance::speed`). It drafts where its answers are surely
+  faster and neither prompts nor short answers are surely slower, or slower
+  by a little against a large gain: at most 5 % (the mean), where the answers
+  are faster at the least by four times that (`COST` and `GAIN_PER_COST` in
+  `load/acceptance.rs`, the one place of the rule). Qwen4 35B-A3B's block on
+  two 12 GiB cards, answers 45 % faster and prompts 2 to 3 % slower, drafts
+  ([`qwen4-35b.md`](../experiments/qwen4-35b.md), 2026-12-09). The log says the
+  verdict with its numbers, and the `.pays` file of the setup keeps them. The
+  setup names the way of weighing (`WEIGH` in `load/drafters.rs`, 3 since
+  this rule): a verdict of an earlier rule, such as a `none` for a small sure
+  cost of prompts, is measured again.
 - *The price of a step is a table*, by its rows, because the weight kernels
   read their rows in launches of eight and a ninth row is a second launch
   (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16). `Conductor::warm_up`

@@ -180,7 +180,7 @@ impl Part {
         let metadata = self.disk.metadata().map_err(io_error(&self.path))?;
         fs::rename(&self.path, &path).map_err(io_error(&path))?;
         dir::sync_parent(&path).map_err(io_error(&path))?;
-        dir.mark(source, file, &metadata).map_err(io_error(&path))?;
+        dir.mark(source, file, file.sha256, &metadata).map_err(io_error(&path))?;
         let _ = fs::remove_file(dir::synced(&self.path));
         Ok(())
     }

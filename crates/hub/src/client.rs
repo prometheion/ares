@@ -221,7 +221,8 @@ impl Hub {
     pub(crate) fn ask(&self, source: &Source, file: &File, from: u64, to: u64) -> Receiver<Event> {
         let (say, events) = sync_channel(4);
         let (hub, source) = (self.clone(), *source);
-        let file = File { path: file.path, bytes: file.bytes, sha256: file.sha256 };
+        let file =
+            File { path: file.path, bytes: file.bytes, sha256: file.sha256, older: file.older };
         let failed = say.clone();
         let work = move || {
             let mut answer = match hub.range(&source, &file, from, to) {
@@ -460,7 +461,7 @@ mod tests {
     }
 
     const SOURCE: Source = Source { repository: "someone/Model-GGUF", revision: "0123abcd" };
-    const FILE: File = File { path: "model.gguf", bytes: 100, sha256: "00" };
+    const FILE: File = File { path: "model.gguf", bytes: 100, sha256: "00", older: &[] };
 
     fn pace() -> Pace {
         let short = Duration::from_secs(5);

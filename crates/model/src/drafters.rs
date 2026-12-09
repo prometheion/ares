@@ -210,6 +210,33 @@ impl<'g> Full<'g> {
         self.tensors.iter().map(|t| t.size).sum()
     }
 
+    /// What it is, in so many hexadecimal digits of a digest of its tensors: their names and sizes,
+    /// every small one (the norms) whole and samples of the others. Two model files that differ in
+    /// their block alone (a block the model's makers have since replaced) have the same
+    /// [`crate::files::fingerprint`], which samples the whole file, and are two drafters by this.
+    pub fn digest(&self, digits: usize) -> String {
+        const WHOLE: usize = 64 << 10;
+        const SAMPLE: usize = 4096;
+        const SAMPLES: usize = 8;
+        let mut hash = Sha256::new();
+        for tensor in &self.tensors {
+            let data = self.gguf.data(tensor);
+            hash.update(tensor.name.as_bytes());
+            hash.update(tensor.size.to_le_bytes());
+            if data.len() <= WHOLE {
+                hash.update(data);
+                continue;
+            }
+            for i in 0..=SAMPLES {
+                let at = (data.len() - SAMPLE) / SAMPLES * i;
+                hash.update(&data[at..at + SAMPLE]);
+            }
+        }
+        let mut text: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        text.truncate(digits);
+        text
+    }
+
     /// The type `tensor` is written in.
     fn ty(&self, tensor: &TensorInfo, level: Level) -> GgmlType {
         let name = &*tensor.name;

@@ -39,7 +39,7 @@ fn get_with(
 }
 
 fn copy(file: &File) -> File {
-    File { path: file.path, bytes: file.bytes, sha256: file.sha256 }
+    File { path: file.path, bytes: file.bytes, sha256: file.sha256, older: file.older }
 }
 
 /// The names in the directory of the made-up repository.
@@ -854,4 +854,36 @@ fn a_directory_that_cannot_be_written_is_an_error_with_its_path() {
     let error = get(&server, &Dir::new(&root), &[file]).unwrap_err();
     assert!(matches!(error, FetchError::Io { .. }), "{error}");
     assert!(error.to_string().contains("someone"), "{error}");
+}
+
+/// A file of an older revision that the table takes too (`File::older`): one fetched when the table
+/// named it is ready as it is, one placed by hand is checked once, and other bytes are still not
+/// the file. Nothing is fetched for either.
+#[test]
+fn a_file_of_an_older_revision_the_table_takes_is_kept() {
+    let server = Server::start();
+    let dir = Dir::new(scratch("older"));
+    let (before, data) = file("model.gguf", 900, 31);
+    let (now, _) = file("model.gguf", 900, 32);
+    server.add(&SOURCE, &before, &data);
+    // The table of the time fetched it.
+    get(&server, &dir, &[copy(&before)]).unwrap();
+    server.requests();
+    let older: &'static [&'static str] = Box::leak(Box::new([before.sha256]));
+    let table = File { older, ..copy(&now) };
+    assert_eq!(dir.kept(&SOURCE, &table), Kept::Ready);
+    assert_eq!(get(&server, &dir, &[copy(&table)]).unwrap(), Vec::<String>::new());
+    // Without its marker it is checked once, and keeps the sha256 it has.
+    let path = dir.path(&SOURCE, &table);
+    std::fs::remove_file(path.with_extension("gguf.sha256")).unwrap();
+    assert_eq!(dir.kept(&SOURCE, &table), Kept::Unchecked);
+    assert_eq!(get(&server, &dir, &[copy(&table)]).unwrap(), ["checking"]);
+    assert_eq!(get(&server, &dir, &[copy(&table)]).unwrap(), Vec::<String>::new());
+    let marker = std::fs::read_to_string(path.with_extension("gguf.sha256")).unwrap();
+    assert!(marker.starts_with(before.sha256), "{marker}");
+    // A table that takes no older file has it checked again, and refuses it.
+    assert_eq!(dir.kept(&SOURCE, &now), Kept::Unchecked);
+    let error = get(&server, &dir, &[copy(&now)]).unwrap_err();
+    assert!(matches!(error, FetchError::NotTheFile { .. }), "{error}");
+    assert_eq!(server.requests(), Vec::<String>::new());
 }

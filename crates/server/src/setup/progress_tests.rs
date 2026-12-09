@@ -69,6 +69,7 @@ fn the_drafter_has_a_line_of_its_own() {
             path: "MTP/mtp-Qwen3.8.gguf",
             bytes: 2 << 30,
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            older: &[],
         },
     }));
     let root = scratch("setup-progress-drafter");

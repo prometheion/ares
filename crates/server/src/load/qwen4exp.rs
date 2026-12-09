@@ -355,8 +355,15 @@ impl Asked {
                          fetches the official one, and a file of one is named by its path",
                     ));
                 }
-                let file = Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
-                Some((path, file))
+                // A header alone (a load by name checked before its file is there): the block
+                // in it is read at the load.
+                if gguf.is_hollow() {
+                    None
+                } else {
+                    let file =
+                        Gguf::open(&path).map_err(|e| refuse(format!("--drafters mtp: {e}")))?;
+                    Some((path, file))
+                }
             }
             None => None,
         };
@@ -367,7 +374,8 @@ impl Asked {
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
         let window = options.window.unwrap_or(DRAFT_WINDOW);
-        let drafts = mtp.is_some() || dflash.is_some() || promised;
+        let drafts =
+            mtp.is_some() || dflash.is_some() || promised || (in_model && gguf.is_hollow());
         if options.window.is_some() && !drafts {
             return Err(refuse("--window without a model drafter does nothing"));
         }
