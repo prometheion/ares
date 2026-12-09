@@ -6,14 +6,18 @@
 //!
 //! A read is either fused, two launches that stage the mixer's matrices in shared memory
 //! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them; `read`
-//! runs both, in one launch where the backend has one), or the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`). Both
+//! runs both, in one launch where the backend has one and [`MixerKernels::measure_read`] found
+//! it faster), or the chain of separate kernels (`stream_norm`, the products, `squash`,
+//! `mix_quant`). Both
 //! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
 //! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
 //! by name there.
 
 use ares_core::GgmlType;
 
-use crate::{Arrival, Departure, DevicePtr, Gpu, MixerMatrix, ReadWrite, Result};
+use crate::{
+    Arrival, Departure, DevicePtr, Gpu, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite, Result,
+};
 
 /// The stream mixer's kernels on a device, with `ares_cuda::Q4Kernels`'s methods of these
 /// names.
@@ -122,9 +126,22 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         rank: u32,
     ) -> Result<()>;
+    /// Measures whether [`MixerKernels::read`] reads mixers of `shape` faster in one launch or
+    /// in two, for steps of 1, 2, 4 and 8 rows, and keeps the faster
+    /// (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once per shape). By default
+    /// there is no one launch and nothing to measure.
+    fn measure_read(&self, shape: &MixerReadShape) -> Result<ReadChoice> {
+        let _ = shape;
+        Ok(ReadChoice::DEFAULT)
+    }
+    /// What [`MixerKernels::measure_read`] chose, per shape.
+    fn read_choices(&self) -> Vec<(MixerReadShape, ReadChoice)> {
+        Vec::new()
+    }
     /// [`MixerKernels::read_down`] with a norm, then [`MixerKernels::read_up`] with the same
     /// arguments (`ares_cuda::Q4Kernels::read`, one launch where one reader takes the three
-    /// matrices); the two launches by default.
+    /// matrices and [`MixerKernels::measure_read`] found it faster); the two launches by
+    /// default.
     unsafe fn read(
         &self,
         stream: &B::Stream,

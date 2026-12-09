@@ -660,8 +660,42 @@ impl Part {
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
             part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts().count)?);
         }
+        part.measure_mixers();
         part.measure_experts(&moes);
         Ok(part)
+    }
+
+    /// Measures for each shape of the part's stream mixers (their types) whether a fused read
+    /// is faster in one launch or in two (`Q4Kernels::measure_read`): mixers read through the
+    /// chain have nothing to measure; a probe that fails leaves the shape on the two launches.
+    pub(super) fn measure_mixers(&self) {
+        let mixers = self.w.layers.iter().filter_map(|l| l.mixers).flat_map(|(a, b)| [a, b]);
+        let mut shapes: Vec<ares_cuda::MixerReadShape> = Vec::new();
+        for m in mixers.chain(self.w.head.map(|h| h.mixer)) {
+            let shape = ares_cuda::MixerReadShape {
+                hc: self.hc,
+                n: self.n,
+                rank: self.rank,
+                down: m.down.ty,
+                inject: m.inject.map(|i| i.ty),
+                up: m.up.ty,
+            };
+            let types = [Some(shape.down), shape.inject, Some(shape.up)];
+            let types: Vec<_> = types.into_iter().flatten().collect();
+            if Q4Kernels::reads_fused(self.hc, self.n, self.rank, &types)
+                && !shapes.contains(&shape)
+            {
+                shapes.push(shape);
+            }
+        }
+        for shape in shapes {
+            let _ = self.q4.measure_read(&shape);
+        }
+    }
+
+    /// What `Part::measure_mixers` chose, per shape.
+    pub fn mixer_read_choices(&self) -> Vec<(ares_cuda::MixerReadShape, ares_cuda::ReadChoice)> {
+        self.q4.read_choices()
     }
 
     /// The shapes of the routed experts of the part's layers, each once.

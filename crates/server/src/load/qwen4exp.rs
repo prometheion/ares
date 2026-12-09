@@ -41,7 +41,7 @@ use super::devices::{
     DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
-use super::products::{experts_line, products_line};
+use super::products::{experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::{self, Engine, log_prices, log_started};
 use super::{LoadError, Loaded, VRAM_HEADROOM, join, log_context, model_error, refuse, short};
@@ -1382,6 +1382,9 @@ fn log_taken(
             products_line(report.full_rate, true, None, &report.paths, &[])
         );
         if let Some(line) = experts_line(&report.experts) {
+            tracing::info!("device {}: {line}", h.device.ordinal());
+        }
+        if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
         }
         tracing::info!(

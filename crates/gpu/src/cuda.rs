@@ -2265,6 +2265,14 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         }?)
     }
 
+    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    }
+
+    fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {
+        ares_cuda::Q4Kernels::read_choices(self)
+    }
+
     unsafe fn read(
         &self,
         stream: &Stream,
