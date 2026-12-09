@@ -112,7 +112,7 @@ fn check(device: &Device, kernels: &Kernels, q4: &Q4Kernels, rng: &mut Rng, c: &
 
 /// Every type, with both matrices, the F32 matrix and the scale in every combination of
 /// shapes that matter: one row, rows that do not fill a thread block, many thread blocks,
-/// every batch size.
+/// every batch size, and more tiles than a walking launch has blocks.
 #[test]
 fn two_products_in_one_launch_are_the_separate_launches_bit_for_bit() {
     let Some(gpus) = gpus() else { return };
@@ -120,6 +120,12 @@ fn two_products_in_one_launch_are_the_separate_launches_bit_for_bit() {
     for device in gpus {
         let kernels = Kernels::load(device).unwrap();
         let q4 = Q4Kernels::load(device).unwrap();
+        // A type whose codebook makes its kernel walk (IQ1_S, IQ1_M) launches 12 blocks per
+        // multiprocessor (`DECODE_WALK_BLOCKS_PER_SM`), each taking tiles of 8 rows in
+        // steps of the grid. With one tile more than the grid in each matrix, every block
+        // takes at least two tiles, and the blocks' walks cross from the first matrix into
+        // the second and from the second into the F32 matrix.
+        let grid_rows = 8 * 12 * device.info().multiprocessors as usize;
         for ty in TYPES {
             let bv = ty.block_values() as usize;
             // The float types' row length must be a whole number of 32-value groups of
@@ -132,6 +138,7 @@ fn two_products_in_one_launch_are_the_separate_launches_bit_for_bit() {
                 (n_in, 64, 64, 0, 2, false),
                 (n_in, 1, 0, 0, 7, true),
                 (n_in * 4, 40, 9, 3, 5, false),
+                (n_in, grid_rows + 3, grid_rows + 5, 3, 2, true),
             ];
             for (n_in, n0, n1, n_side, n_batch, scaled) in shapes {
                 let case = Case { ty, n_in, n0, n1, n_side, n_batch, scaled };
