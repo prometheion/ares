@@ -98,7 +98,7 @@ The mixture models come to Vulkan with step 1: their shaders exist, the kernels 
 ## 7. Server and features
 
 - **Models and loading:** #120 two large models at once.
-- **Parallel requests:** #286 a context limit for a single request, so one request cannot take the whole context.
+- **Parallel requests:** #286 a context limit for a single request, so one request cannot take the whole context; #287 the reply tells how much context the request has left, so an agent can set its compaction threshold.
 - **Tools and grammars:** #33, #142, #141.
 - **Logs:** #86 progress in the log.
 - **Decision mode:** #82, #83.
