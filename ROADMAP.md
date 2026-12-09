@@ -49,6 +49,7 @@ Qwen4-35B-A3B shares its architecture with Flash-Next, and both run through one 
 - **Speed:** #193 the stream mixers' bandwidth, #265 the dense part's small launches, #251 the delta rule in prompts in chunks on tensor cores, #196 two cards slower than one on long prompts.
 - **Every unit busy (#209), after the decode step's host overhead is cut:** the discrete GPU does the heavy work, an integrated GPU the misses (#208), and the CPU what only it can do: pipelining the next step's host work, SSD I/O, predicting and reading ahead experts, grammar masks, the prompt cache in the background. Each role is chosen by a measurement at load.
 - **Choice and prompts:**
+  - #282 an expert usage profile shipped with the models by name, so the first start is warm;
   - #28 expert pruning's table of similar experts;
   - #172 several prompts in one pass;
   - #173 a prompt of higher priority beside a paused pass.
