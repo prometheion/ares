@@ -1083,3 +1083,30 @@ and from the drive, and until they do its links leave out the experts they miss.
 % on the branch). That cost follows every loan, not the pause, so lending the block's slots only
 while no sequence generates would not remove it; filling the block's slots first when a loan comes
 back might (issue text in the hand-back of #192).
+
+## The dense part's small launches in pairs (2026-12-09, branch `cuda/small-launches-fused`, #265)
+
+`Kernels::matvec_two` runs two decode products of one input in one launch, with the bits of the
+separate launches; the mixture's decode step uses it for the shared expert (gate, up and scalar gate
+in one launch, the down product written already scaled: three launches where there were six), for
+qkv and z, beta and alpha, K and V, and the indexer's query and key. UD-Q4_K_XL, `qwen4exp_run
+--ram-gib 15 --cells 8192 --text-file corpus.md --decode-at 1000 --decode-steps 128 --breakdown`,
+release builds of main (cc90b3a1) and the branch, A B A B under the exclusive lock, each run started
+at a load below 1.5 (1.35, 1.27, 1.42, 1.40; two cards 1.29, 1.19, 1.23, 1.32). Milliseconds per
+step: median of 128, fastest, and the device time of the dense products ("Dense") on the RTX 4070.
+
+| Run | 4070 alone: median | fastest | Dense | both cards: median | fastest | Dense (4070) |
+| --- | --- | --- | --- | --- | --- | --- |
+| main | 11.50 | 10.57 | 5.70 | 11.01 | 10.58 | 5.70 |
+| branch | 11.35 | 10.12 | 5.14 | 10.70 | 10.26 | 5.15 |
+| main | 14.57 | 10.70 | 5.69 | 11.06 | 10.60 | 5.71 |
+| branch | 11.16 | 10.25 | 5.14 | 10.76 | 10.28 | 5.15 |
+
+The dense products' device time falls by 0.56 ms a step on every run; the fastest step by 0.45 ms
+on one card and 0.32 on two (both cards: tensor split pinned to `--spread tensor --mixer 0
+--core-share 1.0 --shared mixer`, the 4070 holds the dense part and the 3060 waits on the
+exchange). The medians move with the store's misses (main's third run read n-gram rows from the
+drive for 2.1 ms a step): an earlier A B A B at loads of 4.7 to 8.5 gave 11.50, 10.99, 11.60, 12.17
+(the last with the CPU computing misses at load 8.5) and the same Dense column. Same bits: the
+35B one card and two by layers and Flash-Next IQ2_XS one card, `qwen4exp_bits --serve stream`,
+every step the same bits as main.
