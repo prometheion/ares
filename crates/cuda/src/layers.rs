@@ -471,7 +471,7 @@ const fn delta_chunk_threads(stripe: u32) -> u32 {
 /// share it, and the blocks that find no place run the segment again after them. The cost of
 /// a width is the blocks the busiest multiprocessor runs, in its full rounds and in the last,
 /// times a block's work: its columns and a fixed part for the chunk's q, k and control, which
-/// every block loads (`DELTA_CHUNK_BLOCK_COLUMNS`, 32 columns' worth). The cheapest width wins,
+/// every block loads (`DELTA_CHUNK_BLOCK_COLUMNS`, 8 columns' worth). The cheapest width wins,
 /// the wider at a tie.
 pub fn chunk_stripe(n_v_heads: u32, multiprocessors: u32, resident: [u32; 3]) -> Option<u32> {
     let mut best: Option<(u64, u32)> = None;
@@ -493,8 +493,10 @@ pub fn chunk_stripe(n_v_heads: u32, multiprocessors: u32, resident: [u32; 3]) ->
 }
 
 /// The fixed work of a block of the chunked delta rule in value columns' worth (see
-/// [`chunk_stripe`]).
-const DELTA_CHUNK_BLOCK_COLUMNS: u32 = 32;
+/// [`chunk_stripe`]). With 8 the rule picks, for a step of 512 rows, the fastest width or one
+/// within 1.3 % of it for the 27B's and the 35B-A3B's heads on the RTX 4070 and the RTX 3060
+/// (`layers_bench`, 2026-12-09); with 32 it took stripes of 64, 5 to 13 % slower on the RTX 4070.
+const DELTA_CHUNK_BLOCK_COLUMNS: u32 = 8;
 
 /// How [`LayerKernels::delta_window_on`] runs the delta rule over the rows of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1772,12 +1774,13 @@ mod tests {
     fn the_chunked_delta_rule_takes_the_stripe_the_device_finishes_first() {
         // Blocks a multiprocessor holds of the widths 16, 32 and 64 (the kernels' bounds).
         let resident = [5, 4, 2];
-        // The RTX 4070 (46) and 3060 (28) with the heads of the 27B (48) and the 35B-A3B (32).
+        // The RTX 4070 (46) and 3060 (28) with the heads of the 27B (48) and the 35B-A3B (32):
+        // the widths that measured fastest there.
         for sms in [46, 28] {
             for heads in [48, 32] {
                 assert_eq!(
                     chunk_stripe(heads, sms, resident),
-                    Some(64),
+                    Some(32),
                     "{sms} SMs, {heads} heads"
                 );
             }
