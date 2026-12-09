@@ -16,38 +16,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DevicePtr, ENTRY_CELLS, MAX_BATCH};
+use ares_gpu::{DevicePtr, ENTRY_CELLS, MAX_BATCH};
 use ares_io::Reader;
 use ares_runtime::ModelError;
-use ares_runtime::expert_store::{CudaSlots, ExpertStore, Serve, StoreConfig};
+use ares_runtime::expert_store::{ExpertStore, Serve, Slots, StoreConfig};
 
 use super::board::Board;
 use super::feed::{Feed, Layout, plan_transit};
 use super::invalid;
 use super::load::Role;
 use super::options::ModelOptions;
+use super::part::regions::worker_regions;
 use super::part::{Options, Part, PartSetup, Ports};
 use super::placement::{MARGIN, PartPlan, Placement};
 use super::prune::{self, PruneMask};
 use crate::blocks::rows::HostTable;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::Weights;
 
 /// Opens the part of device `index` (`device`, booked in `ledger`) as
 /// `placement` places it, with the token rows it stages a step's rows from.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open_part(
+pub(super) fn open_part<B: MixtureGpu>(
     c: &Config,
     w: &Weights<'_>,
     opts: &Options,
     placement: &Placement,
     index: usize,
-    device: &Device,
+    device: &B::Device,
     ledger: &mut Ledger,
     rows: &Arc<HostTable>,
-) -> Result<Part, ModelError> {
-    let PartPlan { role, first, shares, head } = placement.part(c, index);
-    let setup = PartSetup { index, role, first, shares, head, device, ledger };
+) -> Result<Part<B>, ModelError> {
+    let PartPlan { role, first, shares, head, peers } = placement.part(c, index);
+    let setup = PartSetup { index, role, first, shares, head, peers, device, ledger };
     let mut part = Part::open(c, w, opts, setup)?;
     part.set_token_rows(rows.clone());
     Ok(part)
@@ -103,16 +105,19 @@ pub(super) fn store_config(
 /// reading ahead as `opts` asks, with the routers' pruning mask (made on
 /// `device`, which the parts read it from) when the parts prune, and, for two
 /// devices on every layer, which of them owns each expert.
+/// The feed of the parts and the pruning mask they share, if they prune.
+type FeedAndMask<B> = (Feed<B>, Option<Arc<PruneMask<B>>>);
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open_feed(
-    store: ExpertStore<CudaSlots>,
-    boards: Vec<Arc<Board>>,
+pub(super) fn open_feed<B: MixtureGpu>(
+    store: ExpertStore<Slots<B>>,
+    boards: Vec<Arc<Board<B>>>,
     placement: &Placement,
     layout: &Layout,
     c: &Config,
     opts: &ModelOptions,
-    device: &Device,
-) -> Result<(Feed, Option<Arc<PruneMask>>), ModelError> {
+    device: &B::Device,
+) -> Result<FeedAndMask<B>, ModelError> {
     let firsts = (0..placement.n_devices()).map(|d| placement.part(c, d).first).collect();
     let mut feed = Feed::new(store, boards, firsts, layout.clone(), c.experts().used as u32);
     feed.set_read_ahead(opts.read_ahead);
@@ -144,7 +149,7 @@ pub(super) struct Peer {
 impl Peer {
     /// What `part` tells its peer, before any loan: where the peer writes to it on the route
     /// the part took ([`Part::take_route`]).
-    pub(super) fn of(part: &Part) -> Self {
+    pub(super) fn of<B: MixtureGpu>(part: &Part<B>) -> Self {
         Self {
             ports: part.inbound(),
             cores: (0..part.n_layers()).map(|i| part.has_core(i)).collect(),
@@ -153,28 +158,43 @@ impl Peer {
     }
 }
 
-/// Part `index` of `placement` learns its peer, when two devices share every
-/// layer: where it writes and what the peer computes, and the mixer which
-/// experts are the worker's ([`Placement::others`]).
-pub(super) fn connect(
-    part: &mut Part,
+/// Part `index` of `placement` learns its peers, when devices share every layer
+/// (`peers[d]` is what device `d`'s part tells the others): a mixer its workers, where it
+/// writes to each and what each computes, and which experts are whose
+/// ([`Placement::peer_owners`]); a worker its mixer and its regions of the mixer's exchange
+/// buffer, which are the workers' in their order (of those that compute a share of a layer's
+/// first half for that half's output).
+pub(super) fn connect<B: MixtureGpu>(
+    part: &mut Part<B>,
     placement: &Placement,
     c: &Config,
     index: usize,
-    peer: Peer,
+    peers: &[Peer],
 ) -> Result<(), ModelError> {
     let Some(tensor) = &placement.tensor else { return Ok(()) };
-    let ports = peer.ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
-    part.set_peer(ports, peer.cores, peer.lent)?;
+    let workers = placement.workers();
+    let link = |d: usize| {
+        let peer = peers.get(d).ok_or_else(|| invalid(format!("no part {d} to exchange with")))?;
+        let ports = peer.ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
+        Ok::<_, ModelError>((ports, peer.cores.clone(), peer.lent))
+    };
     if index == tensor.mixer {
-        part.set_owner(&placement.others(c, tensor.mixer))?;
+        let links = workers.iter().map(|w| link(*w)).collect::<Result<Vec<_>, _>>()?;
+        part.set_peers(links, None)?;
+        return part.set_owner(&placement.peer_owners(c));
     }
-    Ok(())
+    let k = workers
+        .iter()
+        .position(|w| *w == index)
+        .ok_or_else(|| invalid(format!("part {index} is neither the mixer nor a worker")))?;
+    let core = |j: usize, i: usize| peers[workers[j]].cores.get(i).copied().unwrap_or(false);
+    let regions = worker_regions(workers.len(), k, part.n_layers(), core);
+    part.set_peers(vec![link(tensor.mixer)?], Some(regions))
 }
 
 /// [`connect`] for the parts of every device, opened on one thread.
-pub(super) fn connect_all(
-    parts: &mut [Part],
+pub(super) fn connect_all<B: MixtureGpu>(
+    parts: &mut [Part<B>],
     placement: &Placement,
     c: &Config,
 ) -> Result<(), ModelError> {
@@ -184,7 +204,7 @@ pub(super) fn connect_all(
     }
     let peers: Vec<Peer> = parts.iter().map(Peer::of).collect();
     for (index, part) in parts.iter_mut().enumerate() {
-        connect(part, placement, c, index, peers[1 - index].clone())?;
+        connect(part, placement, c, index, &peers)?;
     }
     Ok(())
 }
@@ -221,13 +241,13 @@ pub struct PartReport {
     pub full_rate: bool,
     /// The path of the tile kernels each quantized dense type takes in wide
     /// steps, measured on the device.
-    pub paths: Vec<ares_cuda::PrefillChoice>,
+    pub paths: Vec<ares_gpu::PrefillChoice>,
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
-    pub experts: Vec<(ares_cuda::ExpertShape, ares_cuda::ExpertChoice)>,
+    pub experts: Vec<(ares_gpu::ExpertShape, ares_gpu::ExpertChoice)>,
     /// Whether the fused reads of the part's stream mixers take one launch or two, per shape,
     /// measured on the device.
-    pub mixer_reads: Vec<(ares_cuda::MixerReadShape, ares_cuda::ReadChoice)>,
+    pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
     /// What the device's ledger holds when the part is open, by name: what the
     /// plan's estimate is checked against.
     pub ledger: Vec<(String, u64)>,
@@ -236,8 +256,8 @@ pub struct PartReport {
 impl PartReport {
     /// The report of `part`, the `index`-th, with `n_slots` expert slots of
     /// `slots` bytes and what `ledger` has booked on its device.
-    pub(super) fn of(
-        part: &Part,
+    pub(super) fn of<B: MixtureGpu>(
+        part: &Part<B>,
         index: usize,
         slots: u64,
         n_slots: usize,
@@ -246,7 +266,7 @@ impl PartReport {
         let per_1000 = |bytes: u64| bytes * 1000 / u64::from(ENTRY_CELLS);
         Self {
             index,
-            device: part.device().info().name.clone(),
+            device: part.device().name().to_owned(),
             role: part.role(),
             layers: part.layer_range(),
             weights: part.weight_bytes(),

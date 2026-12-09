@@ -30,22 +30,23 @@
 #include "q4_fused.cuh"
 
 // The read in one launch: the arguments of ares_q4_read_down, then those of ares_q4_read_up
-// that it does not share (its inject values `inj_out`, its peer's activations and flags with
-// their token, its plan, and the block code of `up` with its type in bits 16 to 23), then the
+// that it does not share (its inject values `inj_out`, its peers' list and count with their
+// token, its plan, and the block code of `up` with its type in bits 16 to 23), then the
 // stream's counters (two words, zero) and the number of blocks of the first half. The block
 // is that of the first launch (n / 8 threads rounded up to whole warps), at least
 // ARES_Q4_UP_THREADS; its dynamic shared memory is what the larger half needs.
 template <class W, int GD, int GU>
 static __device__ __forceinline__ void ares_q4_read_one_t(
     const float* r_src, float* r_dst, const float* block_out, const float* peer_out, const uint32_t* peer_flags,
-    uint32_t token, const float* inj, const float* norm, float* xn, const uint8_t* down, const uint8_t* inject,
-    float* downp, uint32_t shape, uint32_t n, uint32_t rank, float eps, uint32_t rows, uint32_t plan,
-    uint32_t pitch, uint32_t blocks, const uint8_t* up, int8_t* act, float* inj_out, int8_t* peer_act,
-    uint32_t* peer_flags_out, uint32_t token_out, uint32_t up_plan, uint32_t up_code, uint32_t* counters,
-    uint32_t down_blocks) {
+    uint32_t token, uint32_t n_peers, uint64_t peer_stride, const float* inj, const float* norm, float* xn,
+    const uint8_t* down, const uint8_t* inject, float* downp, uint32_t shape, uint32_t n, uint32_t rank, float eps,
+    uint32_t rows, uint32_t plan, uint32_t pitch, uint32_t blocks, const uint8_t* up, int8_t* act, float* inj_out,
+    const AresPeer* peers_out, uint32_t n_peers_out, uint32_t token_out, uint32_t up_plan, uint32_t up_code,
+    uint32_t* counters, uint32_t down_blocks) {
     if (blockIdx.x < down_blocks) {
-        ares_q4_read_down_t<W, GD>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down,
-                                   inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks, blockIdx.x);
+        ares_q4_read_down_t<W, GD>(r_src, r_dst, block_out, peer_out, peer_flags, token, n_peers, peer_stride, inj,
+                                   norm, xn, down, inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks,
+                                   blockIdx.x);
         // Every thread's sums, normed values and residual are in memory before the count.
         __threadfence();
         __syncthreads();
@@ -56,7 +57,7 @@ static __device__ __forceinline__ void ares_q4_read_one_t(
     }
     const uint32_t hc = (shape >> 16) & 0xffu;
     const uint32_t group = blockIdx.x - down_blocks;
-    ares_q4_read_up_t<W, GU>(xn, downp, up, act, inj_out, peer_act, peer_flags_out, token_out,
+    ares_q4_read_up_t<W, GU>(xn, downp, up, act, inj_out, peers_out, n_peers_out, token_out,
                              (up_code >> 16) & 0xffu, hc, n, rank, rows, up_plan, up_code & 0xffffu, group,
                              counters, down_blocks);
     // Thread 0 is past its wait, as every block of the second half that counts here: the
@@ -73,15 +74,15 @@ static __device__ __forceinline__ void ares_q4_read_one_t(
 #define ARES_Q4_READ_ONE(NAME, W, GD, GU, BOUNDS)                                                                \
     extern "C" __global__ void BOUNDS NAME(                                                                      \
         const float* r_src, float* r_dst, const float* block_out, const float* peer_out,                         \
-        const uint32_t* peer_flags, uint32_t token, const float* inj, const float* norm, float* xn,              \
-        const uint8_t* down, const uint8_t* inject, float* downp, uint32_t shape, uint32_t n, uint32_t rank,     \
-        float eps, uint32_t rows, uint32_t plan, uint32_t pitch, uint32_t blocks, const uint8_t* up,             \
-        int8_t* act, float* inj_out, int8_t* peer_act, uint32_t* peer_flags_out, uint32_t token_out,             \
-        uint32_t up_plan, uint32_t up_code, uint32_t* counters, uint32_t down_blocks) {                          \
-        ares_q4_read_one_t<W, GD, GU>(r_src, r_dst, block_out, peer_out, peer_flags, token, inj, norm, xn, down, \
-                                      inject, downp, shape, n, rank, eps, rows, plan, pitch, blocks, up, act,    \
-                                      inj_out, peer_act, peer_flags_out, token_out, up_plan, up_code, counters,  \
-                                      down_blocks);                                                              \
+        const uint32_t* peer_flags, uint32_t token, uint32_t n_peers, uint64_t peer_stride, const float* inj,    \
+        const float* norm, float* xn, const uint8_t* down, const uint8_t* inject, float* downp, uint32_t shape,  \
+        uint32_t n, uint32_t rank, float eps, uint32_t rows, uint32_t plan, uint32_t pitch, uint32_t blocks,     \
+        const uint8_t* up, int8_t* act, float* inj_out, const AresPeer* peers_out, uint32_t n_peers_out,         \
+        uint32_t token_out, uint32_t up_plan, uint32_t up_code, uint32_t* counters, uint32_t down_blocks) {      \
+        ares_q4_read_one_t<W, GD, GU>(r_src, r_dst, block_out, peer_out, peer_flags, token, n_peers,             \
+                                      peer_stride, inj, norm, xn, down, inject, downp, shape, n, rank, eps,      \
+                                      rows, plan, pitch, blocks, up, act, inj_out, peers_out, n_peers_out,       \
+                                      token_out, up_plan, up_code, counters, down_blocks);                       \
     }
 #define ARES_Q4_READS_ONE(SUFFIX, W, BOUNDS, BOUNDS_ONE)                         \
     ARES_Q4_READ_ONE(ares_q4_read_one##SUFFIX, W, 1, 1, BOUNDS_ONE)              \

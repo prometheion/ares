@@ -29,16 +29,20 @@ pub struct Named {
     pub source: Source,
     /// Its quants, from the smallest download to the largest.
     pub quants: &'static [Quant],
-    /// The official MTP block, for the files that carry none.
+    /// The official MTP block, for the files that carry none. Its revision may be newer than the
+    /// quants' (`source`): Qwen4 35B-A3B's is unsloth's block of 2026-12-07.
     pub mtp: Single,
     /// Whether a load by name drafts with the MTP block when `--drafters` is not given (and
     /// `ares setup` writes no `drafters` key; else `drafters = none`). Where a mixture's block
     /// drafts by default, its first load with a setup measures whether it pays there
-    /// (`ares-server`'s drafters). Not for Qwen4 35B-A3B: its block was measured slower than none
-    /// on one 12 GiB card, and with its experts in the tiers (2026-12-06) it was faster on two
-    /// cards only in decode, while a step of the mixture is bound by the host
-    /// (`docs/dev/experiments/qwen4-35b.md`).
+    /// (`ares-server`'s drafters), and leaves it out where it does not. Not while the quants carry
+    /// an older block than [`Named::mtp`] (Qwen4 35B-A3B's at 85a51187): a load by name drafts with
+    /// the block of its file, so the older block would draft (`tools/hub-table.py` refuses it).
     pub mtp_by_default: bool,
+    /// A norm of each MTP block older than [`Named::mtp`] that files of this model carried (the
+    /// quants of the source's revisions before the block's), by which a file with such a block is
+    /// told ([`Named::carries_older_block`]). Empty where there is no older block.
+    pub older_mtp: &'static [Norm],
     /// The official DFlash drafter, where there is one.
     pub dflash: Option<Single>,
     /// The norms that tell a file of this model, whatever its quant, from other models' files.
@@ -176,6 +180,13 @@ impl Named {
         let is = |norm: &Norm| data(norm.tensor).is_some_and(|data| sha256(data) == norm.sha256);
         let known = self.architecture == architecture && !self.family.is_empty();
         known && self.family.iter().all(is)
+    }
+
+    /// Whether the MTP block of a file of this model (`data`, of a tensor by its name) is one of
+    /// the older blocks of [`Named::older_mtp`]: a block the model's makers have since replaced.
+    pub fn carries_older_block<'a>(&self, data: &dyn Fn(&str) -> Option<&'a [u8]>) -> bool {
+        let is = |norm: &Norm| data(norm.tensor).is_some_and(|data| sha256(data) == norm.sha256);
+        self.older_mtp.iter().any(is)
     }
 
     /// The quant of this name, in any case of letters.

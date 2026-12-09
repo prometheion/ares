@@ -1483,21 +1483,35 @@ fn pictured(inner: &Arc<Qwen4Exp>, width: u32, rows: Arc<Vec<f32>>) -> Wrapped {
             Ok(out)
         })
         .vision(Vision { width, max_rows: 64, device: 0, units: 1 })
-        .open(move |cx| Ok(Box::new(Towered { part: part.open(cx)?, rows: rows.clone() })))
+        .open(move |cx| {
+            let rows = Some(rows.clone());
+            Ok(Box::new(Watched { part: part.open(cx)?, rows, seen: None }))
+        })
 }
 
-/// A device part of [`pictured`]: the model's, with a tower that gives the made-up rows.
-struct Towered {
+/// A device part of the model's that a test looks into: with `rows`, a tower that gives those
+/// made-up rows ([`pictured`]); with `seen`, the rows of each step and how far the step said it
+/// had got when the part's enqueue came back (`StepContext::share`, as the runtime encodes it).
+struct Watched {
     part: Box<dyn DeviceModel>,
-    rows: Arc<Vec<f32>>,
+    rows: Option<Arc<Vec<f32>>>,
+    seen: Option<Seen>,
 }
 
-impl DeviceModel for Towered {
+/// Per step its rows and its share when the part's enqueue came back.
+type Seen = Arc<Mutex<Vec<(u32, u32)>>>;
+
+impl DeviceModel for Watched {
     fn logits_per_row(&self) -> u32 {
         self.part.logits_per_row()
     }
     fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
-        self.part.enqueue(step)
+        let out = self.part.enqueue(step);
+        if let Some(seen) = &self.seen {
+            let share = step.share.load(std::sync::atomic::Ordering::Relaxed);
+            seen.lock().unwrap().push((step.record.rows(), share));
+        }
+        out
     }
     fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
         self.part.wait(end)
@@ -1518,8 +1532,9 @@ impl DeviceModel for Towered {
     ) -> Result<(), ModelError> {
         self.part.transfer(cx, item)
     }
-    fn tower(&mut self, _stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
-        job.rows = self.rows.to_vec();
+    fn tower(&mut self, stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        let Some(rows) = &self.rows else { return self.part.tower(stream, job) };
+        job.rows = rows.to_vec();
         job.ms = 0.1;
         Ok(())
     }
@@ -1537,6 +1552,57 @@ impl DeviceModel for Towered {
     }
     fn step_failed(&mut self, stream: &ares_cuda::Stream) {
         self.part.step_failed(stream)
+    }
+}
+
+/// A step wider than the decode kernels that is not read layer by layer says how far it has
+/// got as the host goes through its layers (#86): when a part's enqueue comes back its
+/// layers are through the host, so on one device such a step has said all of it, and under a
+/// split the device with the last layers has; a step of a few rows says nothing.
+#[test]
+fn a_wide_step_that_is_no_pass_says_how_far_it_has_got() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(1);
+    let n_layer = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_layer;
+    let full = ares_runtime::share_of(1, 1);
+    for placement in placements() {
+        let devices = open_devices(placement);
+        // Steps of up to 32 rows, none read layer by layer.
+        let mut opts = options(placement, n_layer, 16, MAX_ROWS, 32);
+        opts.pass_rows = 0;
+        let gguf = Gguf::open(&path).unwrap();
+        let inner = Arc::new(
+            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (part, kept) = (inner.clone(), seen.clone());
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off).open(move |cx| {
+            Ok(Box::new(Watched { part: part.open(cx)?, rows: None, seen: Some(kept.clone()) }))
+        }));
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            ..RuntimeConfig::default()
+        };
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        let answer = ask(&runtime, 1, &prompt(30, 5), 4);
+        runtime.shutdown();
+        assert_eq!(answer.len(), 4, "{placement:?}");
+        let seen = seen.lock().unwrap().clone();
+        let wide: Vec<u32> = seen.iter().filter(|(rows, _)| *rows > 8).map(|s| s.1).collect();
+        let narrow: Vec<u32> =
+            seen.iter().filter(|(rows, _)| (1..=8).contains(rows)).map(|s| s.1).collect();
+        eprintln!("{placement:?}: wide steps' shares {wide:?}, narrow steps' {narrow:?}");
+        assert!(!wide.is_empty(), "{placement:?}: no step of more than 8 rows: {seen:?}");
+        assert!(wide.iter().all(|s| *s > 0), "{placement:?}: a wide step said nothing: {seen:?}");
+        assert_eq!(wide.iter().max(), Some(&full), "{placement:?}: {seen:?}");
+        assert!(narrow.iter().all(|s| *s == 0), "{placement:?}: a narrow step said: {seen:?}");
     }
 }
 

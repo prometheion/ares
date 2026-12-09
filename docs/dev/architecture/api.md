@@ -870,8 +870,9 @@ one card) pass.
 
 For a mixture of experts (`qwen4exp`) the plan is another one
 (`crates/server/src/load/qwen4exp.rs`): where the layers go (`--split tensor`:
-both devices on every layer, `layer`: a range each, by default the first when
-there are two devices and each can write the other's memory), the context
+every device on every layer, one of them the mixer, `layer`: a range each, by
+default the first when there are two devices and each can write the other's
+memory), the context
 (without `--context`, the model's own as far as the indexer's keys of every page
 fit in half of the room above the slots' floors, the keys in VRAM and the K and V
 of every page but page 0 in page-locked RAM as the sequences grow into them; a

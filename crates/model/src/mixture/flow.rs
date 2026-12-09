@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ares_api::ExpertStats;
 use ares_core::units::Bytes;
-use ares_cuda::{Device, DevicePtr, Escape, Event, Stream};
+use ares_gpu::DevicePtr;
 use ares_runtime::vram::{VramHeld, VramUser};
 use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView};
 
@@ -36,7 +36,9 @@ use super::runtime::{PassKey, PassLoan};
 use super::yielding::Yielding;
 use crate::blocks::PAGE_ENTRY;
 use crate::blocks::far::FarPool;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
+use ares_gpu::Cuda;
 
 /// How many layers a device thread enqueues ahead of the last layer of its
 /// part whose route record the store has handled.
@@ -105,8 +107,8 @@ impl HostClock {
 
 /// The expert store, the rows of the n-gram table, and the counters that tell
 /// the threads how far each part's step has got.
-pub(super) struct Flow {
-    pub(super) feed: Yielding<Feed>,
+pub(super) struct Flow<B: MixtureGpu = Cuda> {
+    pub(super) feed: Yielding<Feed<B>>,
     pub(super) ngram: Yielding<NgramFeed>,
     /// Per part: the layers of the running step that it has enqueued, and the
     /// layers whose route records the store has handled.
@@ -157,12 +159,12 @@ pub(super) struct Flow {
     /// Both devices on every layer: the pieces of the pass the mixer has let run, and the
     /// picks its router made, which the worker takes.
     pub(super) pass_go: AtomicU64,
-    pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks>)>>,
+    pub(super) pass_picks: Mutex<Option<(u64, Arc<SpanPicks<B>>)>>,
     /// The passes that took a loan so far: each is numbered by it.
     pub(super) pass_count: AtomicU64,
     /// Both devices on every layer, at the end of a pass (its number): per micro-batch, what
     /// happens once the mixer has read the worker's share of the last layer's output.
-    pub(super) pass_reads: Mutex<(u64, Vec<Arc<ares_cuda::Event>>)>,
+    pub(super) pass_reads: Mutex<(u64, Vec<Arc<B::Event>>)>,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
     /// The far pools of the parts (`blocks/far.rs`), the far slots their
@@ -186,7 +188,7 @@ pub(super) struct Flow {
     /// Both devices on every layer: per part, the way out of its kernels that
     /// wait for the other part's ([`Flow::release_waiters`]), while the part is
     /// open.
-    pub(super) exits: Vec<Mutex<Option<Exit>>>,
+    pub(super) exits: Vec<Mutex<Option<Exit<B>>>>,
     /// Where the host's time went.
     pub(super) host: HostClock,
     /// Says when everything above has been dropped: the slots in VRAM, the RAM tier and the
@@ -196,30 +198,29 @@ pub(super) struct Flow {
 
 /// What lets the kernels of a part go that wait on its device for the flags the other part's
 /// kernels write: the flags, and how many exchanges a step numbers.
-pub(super) struct Exit {
-    escape: Escape,
-    flags: DevicePtr,
-    /// On the host route, the flags of the part's mailbox, which its relays wait for.
-    mailbox: Option<HostFlags>,
+pub(super) struct Exit<B: MixtureGpu = Cuda> {
+    escape: B::Escape,
+    /// Per region of the exchange buffer its flags and, on the host route, the flags of the
+    /// part's mailbox, which its relays wait for.
+    flags: Vec<(DevicePtr, Option<HostFlags>)>,
     per_step: u32,
 }
 
-impl Exit {
-    /// The exit of a part on `device` whose flags are the `n` at `flags`, in steps that number
-    /// `per_step` exchanges.
+impl<B: MixtureGpu> Exit<B> {
+    /// The exit of a part on `device` whose flags are the `n` at each of `flags` (with the
+    /// mailbox's of each on the host route), in steps that number `per_step` exchanges.
     ///
     /// # Safety
     ///
     /// The flags must be the part's, on `device`, and live until the exit is taken out of
     /// the flow ([`Flow::close_exit`]).
     pub(super) unsafe fn new(
-        device: &Device,
-        flags: DevicePtr,
+        device: &B::Device,
+        flags: Vec<(DevicePtr, Option<HostFlags>)>,
         n: u32,
-        mailbox: Option<HostFlags>,
         per_step: u32,
     ) -> Result<Self, ModelError> {
-        Ok(Self { escape: Escape::new(device, n as usize)?, flags, mailbox, per_step })
+        Ok(Self { escape: B::escape(device, n as usize)?, flags, per_step })
     }
 
     /// Writes the flags ahead of every exchange of step `step` and of any step near it: the
@@ -229,22 +230,24 @@ impl Exit {
         // SAFETY: the flags are the escape's and the mailbox's, and live as long as the exit
         // (`Exit::new`).
         unsafe {
-            if let Some(mailbox) = &self.mailbox {
-                mailbox.write(ahead);
+            for (flags, mailbox) in &self.flags {
+                if let Some(mailbox) = mailbox {
+                    mailbox.write(ahead);
+                }
+                B::escape_write(&mut self.escape, *flags, ahead)?;
             }
-            self.escape.write(self.flags, ahead)?;
         }
         Ok(())
     }
 }
 
-impl Flow {
+impl<B: MixtureGpu> Flow<B> {
     /// The flow of `parts` parts over `feed` and `ngram`: no step runs on VRAM the
     /// expert slots lend and none is read layer by layer (the runtime says where its
     /// loans lie), and no K or V lies beyond VRAM. A step that stands still for `stall`
     /// is given up.
     pub(super) fn new(
-        feed: Feed,
+        feed: Feed<B>,
         ngram: NgramFeed,
         parts: usize,
         stall: Duration,
@@ -324,7 +327,7 @@ impl Flow {
 
     /// The store, once no other thread holds it: for work that needs it. The threads
     /// that only serve it ([`Flow::pump`]) leave it to this one meanwhile.
-    pub(super) fn lock_feed(&self) -> MutexGuard<'_, Feed> {
+    pub(super) fn lock_feed(&self) -> MutexGuard<'_, Feed<B>> {
         self.feed.lock()
     }
 
@@ -336,7 +339,7 @@ impl Flow {
     /// meanwhile: the driver's unlock waits for the device, and a step's
     /// kernels can wait for the store, which this thread holds. What it gives
     /// up while a step runs is unlocked when the step ends
-    /// ([`ares_cuda::gate::retire`]).
+    /// ([`ares_gpu::gate::retire`]).
     pub(super) fn follow_ram(&self, ram: &PinnedRam, allowance: u64) {
         let mut feed = self.lock_feed();
         feed.store.set_ram_target(allowance);
@@ -354,7 +357,7 @@ impl Flow {
         while begun.elapsed() < GROW_SLICE && !feed.store.in_step() {
             // Only while no step runs, without waiting for one: a step that
             // begins would wait for the store, which this thread holds.
-            if !matches!(ares_cuda::gate::try_change(|| feed.store.grow_ram(1)), Some(Ok(1))) {
+            if !matches!(ares_gpu::gate::try_change(|| feed.store.grow_ram(1)), Some(Ok(1))) {
                 break;
             }
         }
@@ -362,7 +365,7 @@ impl Flow {
 
     /// What the tier of experts holds of every device's memory, by the
     /// devices' ordinals, read from `feed`.
-    fn vram_of(&self, feed: &Feed) -> Vec<VramHeld> {
+    fn vram_of(&self, feed: &Feed<B>) -> Vec<VramHeld> {
         let held: Vec<VramHeld> = (0..self.ordinals.len())
             .map(|d| {
                 let (held, most) = feed.store.vram_elastic(d);
@@ -380,7 +383,7 @@ impl Flow {
     /// [`Flow::follow_ram`] does; while a step runs, its end gives
     /// ([`Flow::finish`]) and the conductor takes before the next one
     /// ([`Flow::before_step`]).
-    fn follow_vram(&self, feed: &mut Feed) {
+    fn follow_vram(&self, feed: &mut Feed<B>) {
         for (d, allowed) in self.vram_allowed.iter().enumerate() {
             feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
         }
@@ -399,10 +402,8 @@ impl Flow {
                 // Only while no step runs, without waiting for one: a step
                 // that begins would wait for the store, which this thread
                 // holds.
-                if !matches!(
-                    ares_cuda::gate::try_change(|| feed.store.grow_vram(d, 1)),
-                    Some(Ok(1))
-                ) {
+                if !matches!(ares_gpu::gate::try_change(|| feed.store.grow_vram(d, 1)), Some(Ok(1)))
+                {
                     break;
                 }
             }
@@ -508,7 +509,7 @@ impl Flow {
         rows: u32,
         windows: Option<StepWindows<'_>>,
         index: usize,
-        stream: &Stream,
+        stream: &B::Stream,
         pass: Option<&PassKey>,
     ) -> Result<(), ModelError> {
         let mut feed = self.lock_feed();
@@ -574,7 +575,7 @@ impl Flow {
     /// has nothing more to give) and `wait` has passed, `None` when all is locked.
     fn lock_far(
         &self,
-        feed: &mut Feed,
+        feed: &mut Feed<B>,
         live: &[bool],
         wait: Duration,
     ) -> Result<Option<u64>, ModelError> {
@@ -657,7 +658,7 @@ impl Flow {
     /// Lends every device the VRAM of a step wider than the parts' own
     /// scratch, if it has not yet, and waits until the memory is free: the
     /// slots' experts moved out and copied down. Between steps.
-    pub(super) fn lend(&self, feed: &mut Feed) -> Result<(), ModelError> {
+    pub(super) fn lend(&self, feed: &mut Feed<B>) -> Result<(), ModelError> {
         let started = Instant::now();
         for (device, pieces) in self.lent.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
             while feed
@@ -874,7 +875,7 @@ impl Flow {
     }
 
     /// Part `index` is open, and `exit` lets its kernels go.
-    pub(super) fn open_exit(&self, index: usize, exit: Exit) {
+    pub(super) fn open_exit(&self, index: usize, exit: Exit<B>) {
         *self.exits[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
     }
 
@@ -969,9 +970,9 @@ impl Flow {
     /// [`LEAD_LAYERS`] ahead of the route records the store has handled.
     pub(super) fn enqueue_layer(
         &self,
-        part: &mut Part,
+        part: &mut Part<B>,
         index: usize,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
     ) -> Result<(), ModelError> {
         self.throttle(index)?;
@@ -984,7 +985,7 @@ impl Flow {
 
     /// Serves the store until `end` has happened on its device. A wide step's last layers
     /// may take long: it stands still only when no layer's route record reaches the store.
-    pub(super) fn wait_for(&self, end: &Event, what: &str) -> Result<(), ModelError> {
+    pub(super) fn wait_for(&self, end: &B::Event, what: &str) -> Result<(), ModelError> {
         let followed = || self.followed.iter().map(|n| n.load(Ordering::Acquire)).sum::<usize>();
         let (mut started, mut seen) = (Instant::now(), followed());
         while !end.is_done()? {
@@ -1002,7 +1003,7 @@ impl Flow {
     /// Serves the store until everything enqueued on `stream` has run: where a step must not
     /// go on before, and what is enqueued may wait for the other device (which a wait in the
     /// driver would do for ever once the other part failed).
-    pub(super) fn wait_until_idle(&self, stream: &Stream, what: &str) -> Result<(), ModelError> {
+    pub(super) fn wait_until_idle(&self, stream: &B::Stream, what: &str) -> Result<(), ModelError> {
         let started = Instant::now();
         while !stream.is_idle()? {
             self.check(started, what)?;
@@ -1030,8 +1031,8 @@ impl Flow {
     pub(super) fn complete(
         &self,
         layer: usize,
-        turns: &mut [Turn<'_, '_>],
-        misses: &mut [Misses],
+        turns: &mut [Turn<'_, '_, B>],
+        misses: &mut [Misses<B>],
         what: &str,
     ) -> Result<(), ModelError> {
         let (mut started, mut seen) = (Instant::now(), self.progress());
@@ -1104,10 +1105,10 @@ type StepWindows<'a> = (&'a [(u32, u32)], Option<&'a [f32]>);
 /// One part's share of a layer whose experts it computes in rounds: the part (the
 /// `index`-th), the step as it sees it, who routes for it, and whether the layer is one of a
 /// pass (whose picks come with the pass).
-pub(super) struct Turn<'a, 'e> {
-    pub(super) part: &'a mut Part,
+pub(super) struct Turn<'a, 'e, B: MixtureGpu = Cuda> {
+    pub(super) part: &'a mut Part<B>,
     pub(super) index: usize,
-    pub(super) env: &'a StepEnv<'e>,
+    pub(super) env: &'a StepEnv<'e, B>,
     pub(super) routing: &'a Routing,
     pub(super) pass: bool,
 }
@@ -1116,10 +1117,10 @@ pub(super) struct Turn<'a, 'e> {
 /// the first round of each is enqueued with the experts that have a slot, then the store is
 /// served until the misses are brought and computed (`Misses`). The parts of a layer that
 /// two devices share are given together by a thread that drives both.
-pub(super) fn wide_layer(
-    flow: &Flow,
+pub(super) fn wide_layer<B: MixtureGpu>(
+    flow: &Flow<B>,
     layer: usize,
-    turns: &mut [Turn<'_, '_>],
+    turns: &mut [Turn<'_, '_, B>],
 ) -> Result<(), ModelError> {
     let mut misses = Vec::with_capacity(turns.len());
     for turn in turns.iter_mut() {
@@ -1180,7 +1181,7 @@ impl Routing {
 
 /// The tier of experts gives VRAM back when other programs need the devices'
 /// memory, and takes it again (`ares_runtime::vram`).
-impl VramUser for Flow {
+impl<B: MixtureGpu> VramUser for Flow<B> {
     fn vram(&self) -> Vec<VramHeld> {
         match self.feed.try_help() {
             Ok(Some(feed)) => self.vram_of(&feed),

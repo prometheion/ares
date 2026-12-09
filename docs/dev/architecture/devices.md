@@ -86,12 +86,18 @@ routes:
 
 The route is one rule for every exchange between devices (`ares_cuda::Route::between`): the
 peer route when every pair has peer access both ways, else the host route. The mixture's
-exchange of two devices on every layer follows it too. Its kernels write straight into the
-other device's memory and set flags there (the mixer's fused read pushes the mixed input,
-`swap` sends a worker's partial output, `route_split` a route record), and the other
-device's kernels wait for the flags. Without peer access each part that receives has a
-*mailbox* (`mixture/part/mailbox.rs`): page-locked host memory mapped for both devices, laid
-out like the part's ports. The sending kernels write there, unchanged but for the address,
+exchange of devices on every layer follows it too: one mixer and any number of workers (every
+other device). Its kernels write straight into the other device's memory and set flags there
+(the mixer's fused read pushes the mixed input to every worker that takes part, from a list of
+departures per layer in the mixer's memory, `ares_cuda::Departures`; `swap` sends a worker's
+partial output into its own region of the mixer's exchange buffer; `route_split` gives each
+worker the record of the experts it owns, by the owner byte `k + 1` of worker `k`), and the
+other device's kernels wait for the flags. The mixer's write in front of a read waits for every
+worker's region and adds their partials in the order of the workers (`ares_cuda::Arrivals`),
+so every run gives the same bits; with one worker the launches and the bits are those of the
+two devices before. Without peer access each part that receives has a
+*mailbox* (`mixture/part/mailbox.rs`): page-locked host memory mapped for every device, laid
+out like the part's ports (a mixer's with a region per worker, each relayed on its own). The sending kernels write there, unchanged but for the address,
 and the receiving part enqueues a relay (`Q4Kernels::relay`) right in front of every kernel
 that waits: it waits for the mailbox's flags, copies the data to the port and sets the port's
 flags as it found them. The same values cross, so the bits are the peer route's; a host

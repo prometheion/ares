@@ -150,6 +150,13 @@ pub trait Plan<B: Gpu>: Clone + Send + std::fmt::Debug {
     ) -> (Self, Vec<ListHandOver>)
     where
         Self: Sized;
+
+    /// The plan of a step whose rows only write keys and values: each of `rows` (of the
+    /// step's `n_rows`) with its table and position, and nothing to read (`converted` and
+    /// `exact` are not read).
+    fn keys_only(n_rows: u32, rows: &[ListedRow]) -> Self
+    where
+        Self: Sized;
 }
 
 /// A row of a step whose cells a list gives ([`Plan::listed`]): its number in the step, its
@@ -225,6 +232,20 @@ macro_rules! listed_plan {
             }
             plan.state_slots = slots;
             (plan, hands)
+        }
+
+        fn keys_only(n_rows: u32, rows: &[$crate::ListedRow]) -> Self {
+            use $backend::AttnRow;
+            let mut plan = $backend::Plan {
+                rows: vec![AttnRow::default(); n_rows as usize],
+                row_ids: (0..n_rows).collect(),
+                ..$backend::Plan::default()
+            };
+            for r in rows {
+                plan.rows[r.row as usize] =
+                    AttnRow { table: r.table, pos: r.pos, slot_base: 0, n_slots: 0 };
+            }
+            plan
         }
     };
 }

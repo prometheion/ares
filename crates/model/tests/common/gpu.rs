@@ -84,6 +84,23 @@ pub fn vulkan() -> Option<&'static ares_vulkan::Device> {
         .as_ref()
 }
 
+/// The Vulkan devices `ARES_TEST_DEVICES` names (a list of their places among those the
+/// switches of `ares_vulkan::test_devices` leave, `0` by default), each opened once for the
+/// tests of a file; `None` without `ARES_TEST_VULKAN`.
+pub fn vulkan_list() -> Option<Vec<ares_vulkan::Device>> {
+    if !vulkan_enabled() {
+        return None;
+    }
+    let wanted = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0".into());
+    let all = vulkan_devices();
+    let list = wanted.split(',').map(|d| {
+        let at: usize = d.trim().parse().expect("ARES_TEST_DEVICES: a list of numbers");
+        assert!(at < all.len(), "Vulkan device {at} of {}", all.len());
+        all[at].clone()
+    });
+    Some(list.collect())
+}
+
 /// The device `ARES_TEST_DEVICE` names (0 by default), opened once for all the
 /// tests of a file.
 pub fn gpu() -> Option<&'static Device> {

@@ -2251,7 +2251,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         up: crate::MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<crate::Departure>,
+        peers: Option<crate::Departures>,
         rows: u32,
         hc: u32,
         n: u32,
@@ -2260,7 +2260,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read_up`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::read_up(
-                self, stream, xn, partials, up, act, inj, peer, rows, hc, n, rank,
+                self, stream, xn, partials, up, act, inj, peers, rows, hc, n, rank,
             )
         }?)
     }
@@ -2281,7 +2281,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         norm: (DevicePtr, DevicePtr, crate::MixerMatrix, Option<crate::MixerMatrix>),
         partials: DevicePtr,
         up: (crate::MixerMatrix, DevicePtr, Option<DevicePtr>),
-        peer: Option<crate::Departure>,
+        peers: Option<crate::Departures>,
         rows: u32,
         shape: (u32, u32, u32),
         eps: f32,
@@ -2289,7 +2289,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::read`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::read(
-                self, stream, src_dst, write, norm, partials, up, peer, rows, shape, eps,
+                self, stream, src_dst, write, norm, partials, up, peers, rows, shape, eps,
             )
         }?)
     }
@@ -2321,13 +2321,13 @@ impl crate::ExchangeKernels<Cuda> for ares_cuda::Q4Kernels {
         record: DevicePtr,
         owner: DevicePtr,
         own: DevicePtr,
-        peer: crate::Departure,
+        peers: crate::Departures,
         zero: Option<(DevicePtr, u32)>,
         cap: u32,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::route_split`.
         Ok(unsafe {
-            ares_cuda::Q4Kernels::route_split(self, stream, record, owner, own, peer, zero, cap)
+            ares_cuda::Q4Kernels::route_split(self, stream, record, owner, own, peers, zero, cap)
         }?)
     }
 

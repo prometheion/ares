@@ -723,11 +723,13 @@ What its files differ in, read since 2026-12-04:
 - **The MTP block in every quant**, as layer 40 (`nextn_predict_layers` 1, `block_count` 41,
   the per-layer arrays one entry longer). The configuration keeps the model's 40 layers
   (`Config::n_nextn`), and `MtpForm::Named { in_model }` reads the block from the model file;
-  unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it
-  only when asked (`--drafters mtp`), as a file and as a model by name
-  (`Named::mtp_by_default` false, and `ares setup` writes `drafters = none`): on one 12 GiB
-  card the decode was slower with it, and with its experts in the tiers it was faster on two
-  cards in decode only ([`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
+  unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` holds it alone. The 35B drafts with it only
+  when asked (`--drafters mtp`), as a file and as a model by name (`Named::mtp_by_default`
+  false, and `ares setup` writes `drafters = none`): the table's quants (85a51187) carry the
+  older block, which was slower than none on one 12 GiB card. Unsloth's new block of
+  2026-12-07 paid there; it drafts by default once the table's quants are of its revision. A
+  file with the older block says so at load ([`models-by-name.md`](models-by-name.md),
+  [`../experiments/qwen4-35b.md`](../experiments/qwen4-35b.md)).
 - **The n-gram table in a part of its own**, the second of every quant, the same file for
   the quants of one table type (IQ4_NL, Q5_1, Q8_0, BF16): it is read row by row as on
   Flash-Next, never in VRAM and never whole in RAM: a token's rows come from the drive

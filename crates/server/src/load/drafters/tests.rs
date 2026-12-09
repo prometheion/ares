@@ -62,6 +62,7 @@ fn world_drafting(name: &str, mtp_by_default: bool) -> World {
         quants: Box::leak(Box::new([Quant { name: "Q", files }])),
         mtp: single("MTP/mtp.gguf", &block),
         mtp_by_default,
+        older_mtp: &[],
         dflash: Some(single("dflash.gguf", b"no drafter at all")),
         family: &[],
         shape: "",
@@ -581,6 +582,8 @@ struct Scripted {
     chains: u64,
     /// The loads after which a stop ends the measurement.
     stop_at: usize,
+    /// The first load that fails, whatever is loaded (the memory went to another program).
+    fails_from: usize,
     loads: usize,
     done: Vec<String>,
 }
@@ -588,7 +591,14 @@ struct Scripted {
 impl Scripted {
     fn new(right: &[Option<f64>]) -> Self {
         let right = right.to_vec();
-        Self { right, chains: 6000, stop_at: usize::MAX, loads: 0, done: Vec::new() }
+        Self {
+            right,
+            chains: 6000,
+            stop_at: usize::MAX,
+            fails_from: usize::MAX,
+            loads: 0,
+            done: Vec::new(),
+        }
     }
 }
 
@@ -598,6 +608,9 @@ impl Trial for Scripted {
     fn load(&mut self, candidate: &Candidate) -> Result<Choice, LoadError> {
         self.loads += 1;
         let at = [FILE, Q4, Q2].iter().position(|choice| *choice == candidate.choice).unwrap();
+        if self.loads >= self.fails_from {
+            return Err(refuse("the memory is taken"));
+        }
         match self.right[at] {
             Some(_) => {
                 self.done.push(format!("load {}", candidate.choice.name()));
@@ -635,7 +648,9 @@ fn candidates(list: &[Choice]) -> Vec<Candidate> {
 /// What is kept of `list` with what each gets right (as it is, Q4, Q2), and what was done.
 fn decided(list: &[Choice], mut trial: Scripted) -> (Choice, bool, String) {
     let candidates = candidates(list);
-    let outcome = decide(&candidates, &mut trial).unwrap();
+    let Ok(Decided::Outcome(outcome)) = decide(&candidates, &mut trial) else {
+        panic!("nothing loaded");
+    };
     let chosen = candidates[outcome.loaded_with].choice;
     assert_eq!(outcome.loaded, chosen);
     (chosen, outcome.undecided.is_none(), trial.done.join(", "))
@@ -671,8 +686,15 @@ fn what_cannot_be_compared_is_not_decided() {
     let (kept, sure, _) = decided(&there, Scripted::new(&[None, None, Some(0.8)]));
     assert_eq!((kept, sure), (Q2, false));
     let mut trial = Scripted::new(&[None, None, None]);
-    let error = decide(&candidates(&there), &mut trial).map(|_| ()).unwrap_err();
+    let Ok(Decided::NoForm(error)) = decide(&candidates(&there), &mut trial) else {
+        panic!("no form loads");
+    };
     assert!(error.to_string().contains("file is too large"), "the baseline's: {error}");
+    // The baseline, measured, does not load again: an error, which says nothing of the forms.
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.7), Some(0.6)]);
+    trial.fails_from = 4;
+    let error = decide(&candidates(&there), &mut trial).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("the memory is taken"), "{error}");
     // A candidate that does not load, which is not expected of a smaller one.
     let (kept, sure, done) = decided(&there, Scripted::new(&[Some(0.8), Some(0.8), None]));
     assert_eq!((kept, sure), (FILE, false));
@@ -724,13 +746,15 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
         dir: root.clone(),
         stem: "0123-mtp-abcd".to_owned(),
         about: About { model: "0123".to_owned(), source: "abcd".to_owned() },
+        setup: "a setup".to_owned(),
     };
     for level in Level::ALL {
         fs::write(files.level(level), b"").unwrap();
     }
     let wanted = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
     let mut trial = Scripted::new(&[Some(0.80), Some(0.8), Some(0.79)]);
-    let (_, drafter) = choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial).unwrap();
+    let (_, drafter) =
+        choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial, &mut Vec::new()).unwrap();
     assert_eq!(drafter, Drafter::File(PathBuf::from("q2")));
     let text = fs::read_to_string(files.choice()).unwrap();
     assert!(text.starts_with("q2\nencoder 1\n"), "{text}");
@@ -742,6 +766,240 @@ fn a_choice_is_kept_with_its_numbers_and_what_it_was_chosen_from_is_removed() {
     fs::remove_file(files.choice()).unwrap();
     let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
     trial.stop_at = 2;
-    choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial).unwrap();
+    choose(&wanted, &files, &candidates(&[FILE, Q2, Q4]), &mut trial, &mut Vec::new()).unwrap();
     assert!(!files.choice().exists() && files.level(Level::Q2).exists());
+    assert!(!files.held_file().exists());
+}
+
+/// What could not be decided is written down with the reason, for the setup of the load alone,
+/// so that the next load with it takes what loaded without measuring again (#231: measured again at
+/// every load, two minutes each); another setup (a shorter context) decides for itself, and nothing
+/// is removed. Deleting the file measures again. A stop is no result and writes nothing, and where
+/// no form loads the choice writes nothing either ([`load`] does, once the model loads without it).
+#[test]
+fn what_could_not_be_decided_is_kept_with_its_reason_for_its_setup_alone() {
+    let root = scratch("drafters-undecided");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source.clone())]));
+    options.context = Some(262_144);
+    let mut shorter = options.clone();
+    shorter.context = Some(131_072);
+    let plan = plan_of(&options, Mode::Decide);
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    assert_eq!(choices(candidates), [FILE, Q2, Q4]);
+
+    // The drafter as it is does not load: Q4 is loaded and kept for this setup, with the reason.
+    let mut trial = Scripted::new(&[None, Some(0.8), Some(0.8)]);
+    let (_, drafter) = choose(wanted, files, candidates, &mut trial, &mut Vec::new()).unwrap();
+    assert_eq!(drafter, Drafter::File(files.level(Level::Q4)));
+    let text = fs::read_to_string(files.held_file()).unwrap();
+    assert!(text.starts_with("q4\nsetup ares "), "{text}");
+    assert!(text.contains("context Some(262144)"), "{text}");
+    assert!(text.contains("\nencoder 1\nnothing was decided: "), "{text}");
+    assert!(text.contains("the drafter as it is does not load: file is too large"), "{text}");
+    assert!(!files.choice().exists() && files.level(Level::Q2).exists(), "nothing is decided");
+    let again = plan_of(&options, Mode::Decide);
+    assert_eq!((again.settled, again.open.len()), (vec![drafter], 0), "nothing is measured");
+    let other = plan_of(&shorter, Mode::Decide);
+    assert_eq!((other.settled.len(), other.open.len()), (0, 1), "another context measures");
+
+    // Deleted, it is measured again; a stop writes nothing.
+    fs::remove_file(files.held_file()).unwrap();
+    let plan = plan_of(&options, Mode::Decide);
+    let [(wanted, files, candidates)] = plan.open.as_slice() else { panic!("{plan:?}") };
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.8), Some(0.8)]);
+    trial.stop_at = 1;
+    choose(wanted, files, candidates, &mut trial, &mut Vec::new()).unwrap();
+    assert!(!files.choice().exists() && !files.held_file().exists());
+
+    // No form of it loads: the choice fails and says which, and writes nothing.
+    let mut unloadable = Vec::new();
+    let mut trial = Scripted::new(&[None, None, None]);
+    let error = choose(wanted, files, candidates, &mut trial, &mut unloadable).map(|_| ());
+    assert!(error.unwrap_err().to_string().contains("file is too large"));
+    let [(left, why)] = unloadable.as_slice() else { panic!("{unloadable:?}") };
+    assert_eq!(left.held_file(), files.held_file());
+    assert!(why.starts_with("no form of it loads: "), "{why}");
+    assert!(!files.held_file().exists() && !files.choice().exists());
+    // The baseline measured and not loaded again: nothing of the forms is known.
+    let mut unloadable = Vec::new();
+    let mut trial = Scripted::new(&[Some(0.8), Some(0.7), Some(0.6)]);
+    trial.fails_from = 4;
+    choose(wanted, files, candidates, &mut trial, &mut unloadable).map(|_| ()).unwrap_err();
+    assert!(unloadable.is_empty() && !files.held_file().exists());
+    assert!(source.exists(), "the operator's file stays");
+}
+
+/// Where no form of a drafter loads and the model loads without it, that is kept for the setup of
+/// the load: later loads with it leave the drafter out, and another context tries it. Where the
+/// model does not load without it either, the drafter is not at fault and nothing is kept.
+#[test]
+fn a_drafter_none_of_whose_forms_load_is_left_out_where_the_model_loads_without_it() {
+    let root = scratch("drafters-none");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source)]));
+    options.context = Some(262_144);
+    let mut shorter = options.clone();
+    shorter.context = Some(131_072);
+    let held = plan_of(&options, Mode::Decide).open[0].1.held_file();
+
+    // Nothing loads, the model without it neither: the trunk does not fit, and nothing is kept.
+    let mut trunk_too_large = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        Err(LoadError::Start("out of memory".into()))
+    };
+    let error = load(&options, Mode::Decide, &STOP, &mut trunk_too_large).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("out of memory"), "{error}");
+    assert!(!held.exists());
+    assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "measured again");
+
+    // No form loads, the model without it does: left out with this setup alone.
+    let mut asked = Vec::new();
+    let mut no_drafter_fits = |options: &LoadOptions| {
+        let drafters = options.drafters.as_ref().map_or(0, Vec::len);
+        asked.push(drafters);
+        if drafters > 0 {
+            return Err(LoadError::Start("out of memory".into()));
+        }
+        super::super::host::load(options, Instant::now())
+    };
+    load(&options, Mode::Decide, &STOP, &mut no_drafter_fits).unwrap().unload();
+    assert_eq!(asked, [1, 1, 1, 0], "every form, then the model without them");
+    let text = fs::read_to_string(&held).unwrap();
+    assert!(text.starts_with("none\nsetup ares "), "{text}");
+    assert!(text.contains("no form of it loads: "), "{text}");
+    let without = plan_of(&options, Mode::Decide);
+    assert!(without.settled.is_empty() && without.open.is_empty(), "{without:?}");
+    let other = plan_of(&shorter, Mode::Decide);
+    assert_eq!(other.open.len(), 1, "another context tries it: {other:?}");
+    fs::remove_file(&held).unwrap();
+    assert_eq!(plan_of(&options, Mode::Decide).open.len(), 1, "deleted, it is tried again");
+}
+
+/// A load that fails with its drafters is loaded without them, and says why: a drafter is never
+/// the reason a model is not served (#231). A load that fails without them fails, and another
+/// model's room is made, not worked around.
+#[test]
+fn a_model_that_does_not_load_with_its_drafters_is_loaded_without_them() {
+    let root = scratch("drafters-fallback");
+    let model = synthetic();
+    let source = root.join("block.gguf");
+    fs::write(&source, model.draft_bytes(EXPERTS)).unwrap();
+    let mut options = by_path(&root, &trunk(&model), Some(vec![Drafter::File(source)]));
+    options.window = Some(4);
+    let mut asked: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut one = |options: &LoadOptions| {
+        let drafters = options.drafters.as_ref().map_or(0, Vec::len);
+        asked.push((drafters, options.window));
+        if drafters > 0 {
+            return Err(LoadError::Start("no outcome for the window of slot 0".into()));
+        }
+        super::super::host::load(options, Instant::now())
+    };
+    let loaded = load(&options, Mode::UseKept, &STOP, &mut one).unwrap();
+    loaded.unload();
+    assert_eq!(asked, [(1, Some(4)), (0, None)]);
+
+    let mut full = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        Err(LoadError::NoRoom("beside the other".into()))
+    };
+    let error = load(&options, Mode::UseKept, &STOP, &mut full).unwrap_err();
+    assert!(matches!(error, LoadError::NoRoom(_)), "{error}");
+    let mut broken = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        Err(LoadError::Model("a broken file".into()))
+    };
+    let error = load(&options, Mode::UseKept, &STOP, &mut broken).unwrap_err();
+    assert!(error.to_string().contains("a broken file"), "{error}");
+}
+
+/// A model by path with its block, named as unsloth's table names Qwen4 35B-A3B: `older_mtp` holds
+/// the norm of the block in the file when `older`, of another block else.
+fn by_path_with_a_block(name: &str, older: bool) -> (PathBuf, LoadOptions) {
+    use sha2::{Digest, Sha256};
+    let root = scratch(name);
+    let carried = synthetic().bytes_with_mtp(EXPERTS.unwrap());
+    let mut options = by_path(&root, &carried, Some(vec![Drafter::Mtp]));
+    let gguf = Gguf::open(&options.model).unwrap();
+    // A norm of the block, under the names unsloth's files or the model's makers give it.
+    let of_block =
+        |name: &str| name.ends_with("nextn.enorm.weight") || name.contains("pre_fc_norm");
+    let norm = gguf.tensors().iter().find(|t| of_block(&t.name)).unwrap();
+    let data = if older { gguf.data(norm) } else { b"the norm of another block".as_slice() };
+    let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let older_mtp =
+        vec![ares_hub::table::Norm { tensor: norm.name.clone().leak(), sha256: sha.leak() }];
+    let file = File { path: "MTP/mtp-new.gguf", bytes: 1 << 21, sha256: "0" };
+    options.named = Some(Box::leak(Box::new(Named {
+        name: "tiny",
+        title: "Tiny",
+        architecture: "qwen4exp",
+        licence: Licence { name: "none", link: "nowhere" },
+        source: SOURCE,
+        quants: &[],
+        mtp: Single { source: SOURCE, file },
+        mtp_by_default: true,
+        older_mtp: older_mtp.leak(),
+        dflash: None,
+        family: &[],
+        shape: "",
+        types: "",
+    })));
+    (root, options)
+}
+
+/// A block the model's makers have since replaced (`Named::older_mtp`) is said in the log with the
+/// remedies, and drafts as it is: nothing is swapped for the table's newer block. Another block,
+/// and the table's own, are said nothing of.
+#[test]
+fn an_older_block_is_said_and_drafts_as_it_is() {
+    let (_root, options) = by_path_with_a_block("drafters-older", true);
+    let gguf = Gguf::open(&options.model).unwrap();
+    let in_model = Wanted { kind: Kind::Mtp, origin: Origin::InModel };
+    let said = older_block(&options, &gguf, &in_model).expect("the older block is said");
+    assert_eq!(said, older_said(options.named.unwrap(), "the model file's MTP block", true));
+    // By name, the model file must stay the table's: the remedy is the new block's file named, and
+    // a model file grafted or fetched again loads by its path.
+    for words in [
+        "the model file's MTP block is an older MTP block of Tiny",
+        "it drafts as it is",
+        "fetch its file (MTP/mtp-new.gguf of someone/Model-GGUF at 0123abcd) and name it with \
+         --drafters FILE.",
+        "a load by name refuses it, and it loads by its path (--model FILE --drafters mtp)",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    // By path, the model file itself may be updated or fetched again.
+    let by_path = older_said(options.named.unwrap(), "the model file's MTP block", false);
+    for words in [
+        "it drafts as it is",
+        "update the model file with someone/Model-GGUF's MTP/graft_mtp.py",
+        "fetch it again at that revision or later",
+        "(MTP/mtp-new.gguf) with --drafters",
+    ] {
+        assert!(by_path.contains(words), "{words}: {by_path}");
+    }
+    assert!(!by_path.contains("refuses"), "{by_path}");
+    for line in [&said, &by_path] {
+        assert!(!line.contains("  "), "one line of single spaces: {line}");
+    }
+    // Named as a file, it is said too; the table's own block is newer.
+    let named = Wanted { kind: Kind::Mtp, origin: Origin::File(options.model.clone()) };
+    assert!(older_block(&options, &gguf, &named).is_some());
+    let official =
+        Wanted { kind: Kind::Mtp, origin: Origin::Official(&options.named.unwrap().mtp) };
+    assert_eq!(older_block(&options, &gguf, &official), None);
+    // The model drafts with the block in its file, as without the line.
+    let plan = plan_of(&options, Mode::Decide);
+    let in_file = plan.open.iter().any(|(wanted, _, _)| wanted.origin == Origin::InModel);
+    assert!(in_file || plan.settled == [Drafter::Mtp], "{plan:?}");
+    assert!(
+        !plan.settled.iter().any(|d| matches!(d, Drafter::File(p) if p.ends_with("mtp-new.gguf")))
+    );
+
+    let (_root, other) = by_path_with_a_block("drafters-newer", false);
+    let gguf = Gguf::open(&other.model).unwrap();
+    assert_eq!(older_block(&other, &gguf, &in_model), None);
 }

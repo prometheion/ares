@@ -380,7 +380,7 @@ fn open<'g>(
         args.devices.iter().map(|d| Device::open(*d, Wait::Spin)).collect::<Result<_, _>>()?;
     let rows = match rows {
         Some(rows) => rows,
-        None => step_rows(gguf, &devices, &Options::default())?,
+        None => step_rows::<ares_gpu::Cuda>(gguf, &devices, &Options::default())?,
     };
     let mut opts = session_options(args, c, rows);
     opts.model.part.prune = prune;

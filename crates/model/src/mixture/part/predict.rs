@@ -29,19 +29,21 @@
 //! [`Board::ahead_depth`]: super::super::board::Board::ahead_depth
 
 use ares_core::GgmlType;
-use ares_cuda::{DeviceBuffer, DevicePtr, Event, PrefillPath, Stream};
+use ares_gpu::{DevicePtr, PrefillPath};
 use ares_quant::act;
 use ares_runtime::ModelError;
 
 use super::{Frame, Part, invalid};
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// The buffers and the stream of the predictions of a part.
-pub(super) struct State {
-    stream: Stream,
+pub(super) struct State<B: MixtureGpu = Cuda> {
+    stream: B::Stream,
     /// The logits of the routers (the layers ahead times the rows of a decode step times the
     /// experts, f32), then the lists of every layer of the part, `list_bytes` apart per layer
     /// ahead.
-    buffer: DeviceBuffer,
+    buffer: B::DeviceBuffer,
     lists: u64,
     /// For wide steps, offsets in the buffer: the f16 form of the rows, their logits by the
     /// next layer's router, and their picks.
@@ -49,16 +51,16 @@ pub(super) struct State {
     wide_logits: u64,
     wide_record: u64,
     /// Recorded on the stream behind the f16 copy of a wide step's rows.
-    input_copied: Event,
+    input_copied: B::Event,
     /// Recorded on the stream behind the last prediction of a step.
-    done: Event,
+    done: B::Event,
     /// Whether a prediction was enqueued since the step's stream last waited for `done`.
     pending: bool,
 }
 
-impl State {
+impl<B: MixtureGpu> State<B> {
     /// The buffers `f` sizes ([`Frame::predict_bytes`] in all).
-    pub(super) fn open(device: &ares_cuda::Device, f: &Frame) -> Result<Self, ModelError> {
+    pub(super) fn open(device: &B::Device, f: &Frame) -> Result<Self, ModelError> {
         let lists = f.ahead_logits_bytes.next_multiple_of(256);
         let wide_input = lists + f.predict_lists_bytes().max(64).next_multiple_of(256);
         let wide_logits = wide_input + f.wide_input_bytes.next_multiple_of(256);
@@ -66,20 +68,20 @@ impl State {
         let len = wide_record + f.wide_record_bytes.next_multiple_of(256);
         debug_assert_eq!(len, f.predict_bytes());
         Ok(Self {
-            stream: Stream::new(device, 0)?,
-            buffer: DeviceBuffer::new(device, len)?,
+            stream: B::Stream::new(device)?,
+            buffer: B::DeviceBuffer::new(device, len)?,
             lists,
             wide_input,
             wide_logits,
             wide_record,
-            input_copied: Event::new(device)?,
-            done: Event::new(device)?,
+            input_copied: B::Event::new(device)?,
+            done: B::Event::new(device)?,
             pending: false,
         })
     }
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Enqueues the prediction of the picks of the layers after layer `i` of the part for the
     /// `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and
     /// the router's event has been recorded on the step's stream. Nothing for a part without
@@ -145,7 +147,7 @@ impl Part {
     /// the f16 tile kernels do not take.
     pub(super) fn enqueue_wide_prediction(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         i: usize,
         act: DevicePtr,
         rows: u32,
@@ -207,7 +209,7 @@ impl Part {
 
     /// Makes the step's stream wait for the predictions enqueued so far: before a step writes
     /// the rows that the predictions of the step before read.
-    pub(super) fn predictions_done(&mut self, stream: &Stream) -> Result<(), ModelError> {
+    pub(super) fn predictions_done(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
         if let Some(state) = self.predict.as_mut().filter(|state| state.pending) {
             stream.wait_event(&state.done)?;
             state.pending = false;

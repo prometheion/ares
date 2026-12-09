@@ -19,7 +19,9 @@ A device of another class is refused when it is opened: the server skips it and
 logs why, and the load fails only when no device is left. Code for 8.6 does not
 run an 8.7 device. Every other GPU runs through the Vulkan backend (`--backend`,
 [options.md](options.md)): the 27B and the smaller `qwen35` models on one device, without
-the image tower so far; Flash-Next does not run there yet. Without `--backend` the server
+the image tower so far. Flash-Next and Qwen4 35B-A3B do not load there yet: their device
+parts run on one Vulkan device only when every expert fits in VRAM, and the server loads them
+on CUDA only (the handoff of experts that miss on Vulkan is the next piece). Without `--backend` the server
 takes CUDA when its driver reports a device of a class this build runs, and Vulkan when
 there is no CUDA driver, no CUDA device or none of such a class; the log says which and why.
 A CUDA driver that is there but fails (cuInit, a library that does not match the kernel

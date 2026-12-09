@@ -11,16 +11,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{
-    Device, ExpertKernels, ExpertShape, InRamPrice, MAX_BATCH, PredictedList, RouteGroup,
-    RouteRecord, WeightRange,
-};
 use ares_gguf::Gguf;
+use ares_gpu::{
+    ExpertShape, InRamPrice, MAX_BATCH, PredictedList, RouteGroup, RouteRecord, WeightRange,
+};
 use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
-    CudaSlots, ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, StoreConfig,
-    StorePlan, TransitSizing,
+    ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, Slots, StoreConfig, StorePlan,
+    TransitSizing,
 };
 use ares_weights::{Lookahead, LookaheadRule};
 
@@ -32,8 +31,11 @@ use super::part::ExpertAt;
 use super::placement::Placement;
 use super::prune::{PruneMask, PruneStats};
 use super::usage::START_STALL;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Moe, MtpWeights, Weights};
+use ares_gpu::Cuda;
+use ares_gpu::ExpertHandoff;
 
 /// Where the experts' tensors are in the file, for a store with `per_layer`
 /// entries for each layer of the model. With `draft`, the experts of the
@@ -257,17 +259,17 @@ pub(super) fn plan_transit(
 /// and in `pinned`; `devices` are the model's, which may write into the
 /// pools' memory while it is lent.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn device_slots(
-    device: &Device,
-    devices: &[Device],
+pub(super) fn device_slots<B: MixtureGpu>(
+    device: &B::Device,
+    devices: &[B::Device],
     ledger: &mut Ledger,
     pinned: &mut Ledger,
     pools: &[(u64, u32)],
     layout: &Layout,
     serve: Serve,
     rows: u32,
-) -> Result<CudaSlots, Error> {
-    let mut slots = CudaSlots::new(
+) -> Result<Slots<B>, Error> {
+    let mut slots = Slots::<B>::new(
         device,
         devices,
         ledger,
@@ -283,8 +285,8 @@ pub(super) fn device_slots(
 }
 
 /// Where the experts of the layers of `part` are on its device.
-pub(super) fn places(
-    store: &ExpertStore<CudaSlots>,
+pub(super) fn places<B: MixtureGpu>(
+    store: &ExpertStore<Slots<B>>,
     layers: std::ops::Range<usize>,
     layout: &Layout,
     index: usize,
@@ -332,9 +334,9 @@ pub struct Fill {
 }
 
 /// The expert store and the route records that feed it.
-pub(super) struct Feed {
-    pub store: ExpertStore<CudaSlots>,
-    boards: Vec<Arc<Board>>,
+pub(super) struct Feed<B: MixtureGpu = Cuda> {
+    pub store: ExpertStore<Slots<B>>,
+    boards: Vec<Arc<Board<B>>>,
     /// The first layer of every part.
     firsts: Vec<usize>,
     layout: Layout,
@@ -378,13 +380,13 @@ pub(super) struct Feed {
     /// its picks after a step that drafts.
     mtp: bool,
     /// The pruning of the routers, when the model prunes (`prune.rs`).
-    prune: Option<FeedPrune>,
+    prune: Option<FeedPrune<B>>,
 }
 
 /// What the store's side of pruning keeps: the mask it writes at the start
 /// of a step, which experts each part owns, and the counts.
-struct FeedPrune {
-    mask: Arc<PruneMask>,
+struct FeedPrune<B: MixtureGpu = Cuda> {
+    mask: Arc<PruneMask<B>>,
     /// With two devices on every layer: the mixer's index and, per layer and
     /// expert, 1 where the other device owns the expert.
     owner: Option<(usize, Vec<u8>)>,
@@ -397,10 +399,10 @@ struct FeedPrune {
     counts: Vec<u32>,
 }
 
-impl Feed {
+impl<B: MixtureGpu> Feed<B> {
     pub(super) fn new(
-        store: ExpertStore<CudaSlots>,
-        boards: Vec<Arc<Board>>,
+        store: ExpertStore<Slots<B>>,
+        boards: Vec<Arc<Board<B>>>,
         firsts: Vec<usize>,
         layout: Layout,
         used: u32,
@@ -431,12 +433,12 @@ impl Feed {
     }
 
     /// The model prunes: `mask` is the one its parts copy at the start of a
-    /// step, which the store writes from here on. With two devices on every
-    /// layer, `owner` is the mixer's index and, per layer and expert, 1 where
-    /// the other device owns the expert.
+    /// step, which the store writes from here on. With every device on every
+    /// layer, `owner` is the mixer's index and, per layer and expert, the device
+    /// that owns the expert ([`super::Placement::owners`]).
     pub(super) fn set_prune(
         &mut self,
-        mask: Arc<PruneMask>,
+        mask: Arc<PruneMask<B>>,
         owner: Option<(usize, Vec<u8>)>,
         n_experts: usize,
     ) {
@@ -544,7 +546,7 @@ impl Feed {
     }
 
     /// The board of part `index`.
-    pub(super) fn board(&self, index: usize) -> Arc<Board> {
+    pub(super) fn board(&self, index: usize) -> Arc<Board<B>> {
         self.boards[index].clone()
     }
 
@@ -896,15 +898,41 @@ impl Feed {
 }
 
 /// Builds the store of a placement from the slots of its devices.
-pub(super) fn build_store(
+/// Refuses by name a store whose experts do not all have a slot in VRAM on a device that cannot
+/// wait for a missing one inside a step (`ares_gpu::Device::expert_handoff` other than
+/// `Device`: Vulkan's, #214). Such a device hands the misses over by a split of the step at the
+/// layer or a host gate, which the mixture does not do yet.
+pub(super) fn check_resident<B: MixtureGpu>(
+    store: &ExpertStore<Slots<B>>,
+    devices: &[B::Device],
+    n: usize,
+) -> Result<(), Error> {
+    let Some(device) = devices.iter().find(|d| d.expert_handoff() != ExpertHandoff::Device) else {
+        return Ok(());
+    };
+    if let Some(layer) = (0..store.n_layers()).find(|&layer| store.slots(layer).0 < n) {
+        return Err(Error::invalid(format!(
+            "{}{}: the experts of the store's layer {layer} do not all fit in VRAM ({} slots for \
+             {n}); a step on this device hands missing experts over by {:?} (#214), which the \
+             mixture does not do yet: a smaller model, more devices or a CUDA device",
+            B::NAME,
+            device.ordinal(),
+            store.slots(layer).0,
+            device.expert_handoff(),
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn build_store<B: MixtureGpu>(
     plan: StorePlan,
     layout: &Layout,
     map: ExpertMap,
     reader: Reader,
-    slots: Vec<CudaSlots>,
+    slots: Vec<Slots<B>>,
     region: HostRegion,
     cpu: Option<(CpuPool, Serve)>,
-) -> Result<ExpertStore<CudaSlots>, Error> {
+) -> Result<ExpertStore<Slots<B>>, Error> {
     if let Some((pool, _)) = &cpu {
         // The I/O thread runs where no worker spins.
         reader.run_on(pool.free_cpus())?;
@@ -949,8 +977,8 @@ fn first_shape(layout: &Layout, d: usize) -> Option<ExpertShape> {
 /// ask for it: before the RAM tier is page-locked, with the probe's page-locked memory booked
 /// in `ram` while it runs ("`--ram` is the one upper limit", review of #219). `None` where
 /// nothing is measured; an error text where the limit had no room for the probe.
-pub(super) fn price_in_ram(
-    devices: &[Device],
+pub(super) fn price_in_ram<B: MixtureGpu>(
+    devices: &[B::Device],
     layout: &Layout,
     in_ram: InRam,
     serve: Serve,
@@ -964,7 +992,11 @@ pub(super) fn price_in_ram(
             prices.push(None);
             continue;
         };
-        let bytes = ExpertKernels::price_in_ram_bytes(&shape);
+        if !B::READS_IN_RAM {
+            prices.push(Some(Err(format!("{} reads no experts where they lie in RAM", B::NAME))));
+            continue;
+        }
+        let bytes = B::ExpertKernels::price_in_ram_bytes(&shape);
         let booked = match ram {
             Some(ram) => match ram.book_for_a_moment(bytes, "the probe of experts read in RAM") {
                 Ok(booked) => Some(booked),
@@ -975,7 +1007,7 @@ pub(super) fn price_in_ram(
             },
             None => None,
         };
-        let price = ExpertKernels::load(device)?.price_in_ram(&shape)?;
+        let price = B::ExpertKernels::load(device)?.price_in_ram(&shape)?;
         drop(booked);
         prices.push(Some(Ok(price)));
     }
@@ -990,9 +1022,9 @@ pub(super) fn price_in_ram(
 /// [`price_in_ram`]), nor the CPU's job of it (the store's cost model) after the same reaction
 /// of the host. Only where the store serves its misses by the measured costs
 /// ([`Serve::Measured`]). Returns a line for the log per device that measured.
-pub(super) fn decide_in_ram(
-    store: &mut ExpertStore<CudaSlots>,
-    devices: &[Device],
+pub(super) fn decide_in_ram<B: MixtureGpu>(
+    store: &mut ExpertStore<Slots<B>>,
+    devices: &[B::Device],
     layout: &Layout,
     in_ram: InRam,
     prices: &[Option<Result<InRamPrice, String>>],
@@ -1001,6 +1033,14 @@ pub(super) fn decide_in_ram(
     for (d, device) in devices.iter().enumerate() {
         let Some(shape) = first_shape(layout, d) else { continue };
         let on = match in_ram {
+            InRam::Always if !B::READS_IN_RAM => {
+                return Err(Error::invalid(format!(
+                    "{}{}: the experts cannot be read where they lie in RAM on {} (#214)",
+                    B::NAME,
+                    device.ordinal(),
+                    B::NAME
+                )));
+            }
             InRam::Always => true,
             InRam::Never => false,
             InRam::Measured if store.serve() != Serve::Measured => false,
@@ -1008,7 +1048,8 @@ pub(super) fn decide_in_ram(
                 None => false,
                 Some(Err(e)) => {
                     lines.push(format!(
-                        "experts in RAM on CUDA{}: not measured ({e}): uploaded or computed",
+                        "experts in RAM on {}{}: not measured ({e}): uploaded or computed",
+                        B::NAME,
                         device.ordinal()
                     ));
                     false
@@ -1022,9 +1063,10 @@ pub(super) fn decide_in_ram(
                     let react = (price.served - price.upload).max(0.0);
                     let on = price.in_place <= price.served.min(react + cpu);
                     lines.push(format!(
-                        "experts in RAM on CUDA{}: one read where it lies costs a layer of one \
+                        "experts in RAM on {}{}: one read where it lies costs a layer of one \
                          row {:.0} us, served over the link {:.0} us (its upload {:.0} us), on \
                          the CPU {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
+                        B::NAME,
                         device.ordinal(),
                         price.in_place * 1e6,
                         price.served * 1e6,
@@ -1044,14 +1086,14 @@ pub(super) fn decide_in_ram(
     Ok(lines)
 }
 
-impl FeedPrune {
+impl<B: MixtureGpu> FeedPrune<B> {
     /// Counts what the router of `layer` (store layer `at`, on part `index`)
     /// pruned in the record, and gives the picks it left out or stood an
     /// expert in for their heat: the router wanted them, and the tiers are to
     /// learn that, so that a text's experts come in between steps.
     fn follow(
         &mut self,
-        store: &mut ExpertStore<CudaSlots>,
+        store: &mut ExpertStore<Slots<B>>,
         at: usize,
         index: usize,
         layer: usize,
@@ -1061,7 +1103,7 @@ impl FeedPrune {
         let n = self.n_experts;
         let owned = |e: u32| match &self.owner {
             None => true,
-            Some((mixer, owner)) => (owner[layer * n + e as usize] != 0) == (index != *mixer),
+            Some((_, owner)) => usize::from(owner[layer * n + e as usize]) == index,
         };
         let mut pruned = 0u64;
         let mut stood_in = 0u64;

@@ -16,7 +16,8 @@
 use ares_core::GgmlType;
 
 use crate::{
-    Arrival, Departure, DevicePtr, Gpu, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite, Result,
+    Arrival, Departure, Departures, DevicePtr, Gpu, MixerMatrix, MixerReadShape, ReadChoice,
+    ReadWrite, Result,
 };
 
 /// The stream mixer's kernels on a device, with `ares_cuda::Q4Kernels`'s methods of these
@@ -120,7 +121,7 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         up: MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<Departure>,
+        peers: Option<Departures>,
         rows: u32,
         hc: u32,
         n: u32,
@@ -150,7 +151,7 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         norm: (DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>),
         partials: DevicePtr,
         (up, act, inj): (MixerMatrix, DevicePtr, Option<DevicePtr>),
-        peer: Option<Departure>,
+        peers: Option<Departures>,
         rows: u32,
         (hc, n, rank): (u32, u32, u32),
         eps: f32,
@@ -171,7 +172,7 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
                 rank,
                 eps,
             )?;
-            self.read_up(stream, xn, partials, up, act, inj, peer, rows, hc, n, rank)
+            self.read_up(stream, xn, partials, up, act, inj, peers, rows, hc, n, rank)
         }
     }
 }
@@ -202,7 +203,7 @@ pub trait ExchangeKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized
         record: DevicePtr,
         owner: DevicePtr,
         own: DevicePtr,
-        peer: Departure,
+        peers: Departures,
         zero: Option<(DevicePtr, u32)>,
         cap: u32,
     ) -> Result<()>;

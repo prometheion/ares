@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use ares_cuda::{Segment, StepRecord};
+use ares_gpu::{Segment, StepRecord};
 use ares_runtime::{Logits, ModelError, StepContext};
 
 use super::super::feed::Feed;
@@ -38,6 +38,8 @@ use super::super::part::{
 };
 use super::device::Qwen4ExpDevice;
 use crate::blocks::rows;
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// The prompt rows a pass reads: its sequence's slot, its first position and its rows, and
 /// the rows (from its first) at which it saves the state for checkpoints inside it.
@@ -163,7 +165,7 @@ pub(super) fn pass_span(own: u32, asked: u32, fits: impl Fn(u32) -> bool) -> u32
     lo
 }
 
-impl Flow {
+impl<B: MixtureGpu> Flow<B> {
     /// Before a step begins (by the first part to begin it): the loan of the pass the step
     /// is (`pass`), or of none. A pass that is not done keeps its loan; a new pass takes the
     /// loan of the one before when its rows fit in it, else that loan goes back and the
@@ -172,7 +174,7 @@ impl Flow {
     /// reach) where a part keeps K and V in host memory.
     pub(in super::super) fn lend_pass(
         &self,
-        feed: &mut Feed,
+        feed: &mut Feed<B>,
         pass: Option<&PassKey>,
         far_slots: u32,
     ) -> Result<(), ModelError> {
@@ -227,7 +229,7 @@ impl Flow {
     /// when they do not fit.
     fn place_pass(
         &self,
-        feed: &mut Feed,
+        feed: &mut Feed<B>,
         key: &PassKey,
         pieces: &[Vec<u64>],
         lend: bool,
@@ -339,7 +341,7 @@ impl Flow {
 
     /// Both devices on every layer: the picks of the pass numbered `generation` that the
     /// mixer's thread made room for, once it has.
-    fn await_picks(&self, generation: u64) -> Result<Arc<SpanPicks>, ModelError> {
+    fn await_picks(&self, generation: u64) -> Result<Arc<SpanPicks<B>>, ModelError> {
         let started = Instant::now();
         loop {
             if let Some((at, picks)) =
@@ -356,7 +358,7 @@ impl Flow {
 
     /// Both devices on every layer, at the end of the pass numbered `generation`: the mixer has
     /// enqueued its read of the worker's share of micro-batch `m`, behind which `read` happens.
-    fn mark_pass_read(&self, generation: u64, m: usize, read: ares_cuda::Event) {
+    fn mark_pass_read(&self, generation: u64, m: usize, read: B::Event) {
         let mut reads = self.pass_reads.lock().unwrap_or_else(|e| e.into_inner());
         if reads.0 != generation {
             *reads = (generation, Vec::new());
@@ -367,11 +369,7 @@ impl Flow {
 
     /// Waits, serving the store, until the mixer has enqueued its read of the worker's share of
     /// micro-batch `m` at the end of the pass numbered `generation`: what happens behind it.
-    fn await_pass_read(
-        &self,
-        generation: u64,
-        m: usize,
-    ) -> Result<Arc<ares_cuda::Event>, ModelError> {
+    fn await_pass_read(&self, generation: u64, m: usize) -> Result<Arc<B::Event>, ModelError> {
         let started = Instant::now();
         loop {
             {
@@ -441,7 +439,7 @@ impl Flow {
         lag: WorkerLag,
         layer: usize,
         n_layers: usize,
-        picks: &SpanPicks,
+        picks: &SpanPicks<B>,
     ) -> Result<(), ModelError> {
         let started = Instant::now();
         while match lag {
@@ -486,12 +484,12 @@ impl Flow {
 }
 
 /// A micro-batch of a pass as a step of its own.
-struct Micro {
+struct Micro<B: MixtureGpu = Cuda> {
     segments: [Segment; 1],
     tokens: Vec<u32>,
     record: StepRecord,
     replay: Vec<std::ops::Range<u32>>,
-    plan: MicroPlan,
+    plan: MicroPlan<B>,
     /// Its rows' rotary positions where they are not their cells (a prompt with images;
     /// empty otherwise), and the rows the runtime staged for its image cells, which the part
     /// that embeds copies over the gathered ones.
@@ -503,19 +501,19 @@ struct Micro {
 }
 
 /// A pass on one device part: its micro-batches and where it is.
-pub(super) struct PassRun {
+pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     key: PassKey,
     /// The loan's number of the pass ([`Flow::pass_generation`]).
     generation: u64,
     /// The checkpoints inside the pass: the row of the step each is at, and its place.
     saves: Vec<(u32, u32)>,
-    micro: Vec<Micro>,
+    micro: Vec<Micro<B>>,
     /// The step of all the rows, for the rounds of the experts, with its segments and tokens.
     span: StepRecord,
     segments: Vec<Segment>,
     tokens: Vec<u32>,
     /// The picks of a layer of all rows, as the host reads them.
-    picks: Arc<SpanPicks>,
+    picks: Arc<SpanPicks<B>>,
     /// The rows of the n-gram table of all rows, read when the pass starts (a step that
     /// runs while the pass is paused asks for its own).
     fetched: Option<Vec<u8>>,
@@ -530,18 +528,18 @@ pub(super) struct PassRun {
     done: bool,
 }
 
-impl PassRun {
+impl<B: MixtureGpu> PassRun<B> {
     /// The pass reads the rows of `key`.
     pub(super) fn is(&self, key: &PassKey) -> bool {
         self.key.same(key)
     }
 }
 
-impl Qwen4ExpDevice {
+impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// The pass the step is, if it is one: a step of one prompt wider than the parts' own
     /// scratch, on a model that reads such prompts layer by layer; and a step of one prompt of
     /// the own rows that reads K and V in host memory ([`Qwen4ExpDevice::stages_far`]).
-    pub(super) fn pass_of(&self, step: &StepContext<'_>) -> Result<Option<PassKey>, ModelError> {
+    pub(super) fn pass_of(&self, step: &StepContext<'_, B>) -> Result<Option<PassKey>, ModelError> {
         let record = &step.record;
         let rows = record.rows();
         if self.flow.pass_rows == 0 || record.drafts_only() {
@@ -592,9 +590,9 @@ impl Qwen4ExpDevice {
     /// drafts) read their cells in place: they read fewer than the copy would move. A step that
     /// saves checkpoints inside its rows, of several sequences or with a drafter's rows runs on
     /// its own scratch as before.
-    fn stages_far(&self, step: &StepContext<'_>) -> bool {
+    fn stages_far(&self, step: &StepContext<'_, B>) -> bool {
         let record = &step.record;
-        if record.rows() < 2 * ares_cuda::MAX_BATCH
+        if record.rows() < 2 * ares_gpu::MAX_BATCH
             || record.segments() != 1
             || record.drafter(0).is_some()
             || record.inner_saves() > 0
@@ -607,7 +605,7 @@ impl Qwen4ExpDevice {
 
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
     /// device before paused it): it goes on where it stopped in a later step.
-    fn pause_pass(&mut self, run: PassRun) -> Option<Logits> {
+    fn pause_pass(&mut self, run: PassRun<B>) -> Option<Logits> {
         self.part.pass_pause();
         self.pass_run = Some(run);
         self.paused = true;
@@ -657,7 +655,7 @@ impl Qwen4ExpDevice {
     /// or the record's time for it has passed (after one micro-batch at least).
     pub(super) fn enqueue_pass(
         &mut self,
-        step: &StepContext<'_>,
+        step: &StepContext<'_, B>,
         key: PassKey,
         token: u32,
     ) -> Result<Option<Logits>, ModelError> {
@@ -860,7 +858,7 @@ impl Qwen4ExpDevice {
             }
             n_out += self.part.pass_end(&env, m, &mut micro.plan)?;
             if shared && !follows && m + 1 < micro_count {
-                let read = ares_cuda::Event::new(self.part.device())?;
+                let read = B::Event::new(self.part.device())?;
                 read.record(stream)?;
                 self.flow.mark_pass_read(run.generation, m, read);
             }
@@ -921,10 +919,10 @@ impl Qwen4ExpDevice {
     /// their own, with their attention plans.
     fn open_pass(
         &mut self,
-        step: &StepContext<'_>,
+        step: &StepContext<'_, B>,
         key: PassKey,
         at: PassAt,
-    ) -> Result<PassRun, ModelError> {
+    ) -> Result<PassRun<B>, ModelError> {
         let stream = step.stream;
         let micro = micro_batches_at(key.rows, self.flow.own_rows, &key.cuts);
         self.part.pass_open(
@@ -1062,14 +1060,14 @@ impl Qwen4ExpDevice {
 /// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
 /// they are computed.
-fn pass_experts(
-    part: &mut Part,
-    flow: &Flow,
+fn pass_experts<B: MixtureGpu>(
+    part: &mut Part<B>,
+    flow: &Flow<B>,
     index: usize,
-    env: &StepEnv<'_>,
+    env: &StepEnv<'_, B>,
     layer: usize,
     routing: &Routing,
-    picks: &Arc<SpanPicks>,
+    picks: &Arc<SpanPicks<B>>,
 ) -> Result<(), ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
