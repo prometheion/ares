@@ -64,6 +64,7 @@ const MODULES: &[(&str, &str)] = &[
     ("expertrows_f.cu", "expertrows_f.fatbin"),
     ("q4.cu", "q4.fatbin"),
     ("q4_reads.cu", "q4_reads.fatbin"),
+    ("q4_read_one.cu", "q4_read_one.fatbin"),
     ("mmv_exact.cu", "mmv_exact.fatbin"),
     ("mmvq_two.cu", "mmvq_two.fatbin"),
     ("tower.cu", "tower.fatbin"),

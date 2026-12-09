@@ -16,8 +16,9 @@ use ares_core::GgmlType;
 use ares_cuda::{
     Arrival, Arrivals, AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat,
     CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexerShape, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MixerMatrix, NgramShape, Plan, Q4Kernels, ReadWrite,
-    RopeParams, Segment, SelectionRule, StepRecord, Stream,
+    KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
+    Q4Kernels, READ_ROWS, ReadChoice, ReadWrite, RopeParams, Segment, SelectionRule, StepRecord,
+    Stream,
 };
 use ares_quant::act;
 use common::blocks::{TYPES, random_blocks};
@@ -824,6 +825,279 @@ const ROPE: RopeParams = RopeParams { dim: 64, freq_base: 10_000_000.0, sections
 const NARROW: (u32, u32) = (4, 128);
 /// transformers' default for a dense Qwen4: 16 query heads of 256 (#254).
 const WIDE: (u32, u32) = (16, 256);
+
+/// The buffers of one read with everything a read can do: the write of the last half block's
+/// output (this device's and a peer's) in front, `inject`, and the mixed input sent to a peer.
+/// The peer is memory of the same device here, with its flags set before the read.
+struct ReadCase {
+    r_src: DeviceBuffer,
+    r_dst: DeviceBuffer,
+    out: DeviceBuffer,
+    inj_in: DeviceBuffer,
+    peer_out: DeviceBuffer,
+    peer_flags: DeviceBuffer,
+    norm: DeviceBuffer,
+    xn: DeviceBuffer,
+    partials: DeviceBuffer,
+    act: DeviceBuffer,
+    inj: DeviceBuffer,
+    peer_act: DeviceBuffer,
+    flags_out: DeviceBuffer,
+}
+
+impl ReadCase {
+    fn new(gpu: &Gpu, rng: &mut Rng, (rows, hc, n, rank): (usize, usize, usize, usize)) -> Self {
+        let d = hc * n;
+        let act_bytes = act::Layout::of((rows * n) as u64).bytes;
+        Self {
+            r_src: gpu.floats(&rng.floats(rows * d, 3.0)),
+            r_dst: gpu.empty((rows * d * 4) as u64),
+            out: gpu.floats(&rng.floats(rows * n, 1.0)),
+            inj_in: gpu.floats(&rng.floats(rows * hc, 2.0)),
+            peer_out: gpu.floats(&rng.floats(rows * n, 1.0)),
+            peer_flags: gpu.words(&vec![TOKEN_IN; rows]),
+            norm: gpu.floats(&rng.floats(d, 1.5)),
+            xn: gpu.empty((rows * d * 4) as u64),
+            partials: gpu.empty(Q4Kernels::read_partials(rows as u32, hc as u32, rank as u32) * 4),
+            act: gpu.empty(act_bytes),
+            inj: gpu.empty((rows * hc * 4) as u64),
+            peer_act: gpu.empty(act_bytes),
+            flags_out: gpu.words(&vec![0; Q4Kernels::read_flags(rows as u32, n as u32) as usize]),
+        }
+    }
+
+    /// What the read wrote: the residual, the normed streams, the activations, the inject
+    /// values, the peer's activations and its flags, as bytes.
+    fn results(&self, gpu: &Gpu, (rows, hc, n, _): (usize, usize, usize, usize)) -> Vec<Vec<u8>> {
+        let act_bytes = act::Layout::of((rows * n) as u64).bytes as usize;
+        let flags = Q4Kernels::read_flags(rows as u32, n as u32) as usize;
+        vec![
+            gpu.read_bytes(&self.r_dst, 0, rows * hc * n * 4),
+            gpu.read_bytes(&self.xn, 0, rows * hc * n * 4),
+            gpu.read_bytes(&self.act, 0, act_bytes),
+            gpu.read_bytes(&self.inj, 0, rows * hc * 4),
+            gpu.read_bytes(&self.peer_act, 0, act_bytes),
+            gpu.read_bytes(&self.flags_out, 0, flags * 4),
+        ]
+    }
+}
+
+const TOKEN_IN: u32 = 7;
+const TOKEN_OUT: u32 = 9;
+
+/// The read in one launch (`Q4Kernels::read`) gives the bits of the two launches
+/// (`read_down`, `read_up`) it does the work of, in every weight type, for one row and for
+/// several, with streams of 2048 and 2560 values, with a write of this device's and a peer's
+/// output in front and the mixed input sent to the peer, and for the pair of float types one
+/// reader takes (`down` F16, `up` BF16). It takes the one launch where it should: for one row
+/// of the 35B's shape in the types with a reader of their own on Ampere and Ada (the first
+/// launch's 80 registers, `kernels/q4_read_one.cuh`), on every device; and the two launches
+/// for blocks narrower than the second half's (streams of 256 and 512 values) and for a pair
+/// of types no one reader takes (`down` Q8_0, `up` Q4_K). Unmeasured, a read takes the two
+/// launches; the test keeps the choice of the one launch wherever it can run.
+#[test]
+fn the_read_in_one_launch_gives_the_bits_of_the_two() {
+    let Some(gpus) = gpus() else { return };
+    let mut cases: Vec<(GgmlType, GgmlType, (usize, usize, usize))> =
+        TYPES.iter().map(|&ty| (ty, ty, (4, 2048, 256))).collect();
+    for ty in [GgmlType::F32, GgmlType::BF16, GgmlType::Q8_0] {
+        cases.push((ty, ty, (4, 2560, 320)));
+        cases.push((ty, ty, (3, 256, 32)));
+    }
+    cases.push((GgmlType::F16, GgmlType::BF16, (4, 2048, 256)));
+    cases.push((GgmlType::F16, GgmlType::BF16, (4, 512, 64)));
+    cases.push((GgmlType::Q8_0, GgmlType::Q4_K, (4, 2048, 256)));
+    // The types whose reads are not the one that decodes by the type at run time.
+    let own_reader = [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::BF16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::IQ4_NL,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x6b1d_93e4_27c0_a58f);
+        let ampere_ada = matches!(device.info().compute_capability, (8, 6) | (8, 9));
+        eprintln!("  {}", gpu.name());
+        let mut fused = 0;
+        for &(ty, up_ty, (hc, n, rank)) in &cases {
+            let floats = [ty, up_ty].iter().all(|t| own_reader[..3].contains(t));
+            let one_reader = (ty == up_ty || floats) && own_reader.contains(&ty);
+            let shape = (hc as u32, n as u32, rank as u32);
+            let matrices = (ty, Some(ty), up_ty);
+            let mixers = MixerReadShape {
+                hc: shape.0,
+                n: shape.1,
+                rank: shape.2,
+                down: ty,
+                inject: Some(ty),
+                up: up_ty,
+            };
+            // Unmeasured, the two launches; here the one wherever it can run.
+            assert!(!gpu.q4.reads_in_one_launch(1, shape, matrices).unwrap());
+            gpu.q4.keep_read_choice(&mixers, ReadChoice::ONE_LAUNCH);
+            for rows in [1, 3, 8] {
+                let one = gpu.q4.reads_in_one_launch(rows, shape, matrices).unwrap();
+                fused += usize::from(one);
+                let what = format!("{ty}/{up_ty} {hc}x{n} rank {rank}, {rows} rows");
+                if n < 2048 || !(ty == up_ty || floats) {
+                    assert!(!one, "{what}: in one launch");
+                } else if ampere_ada && one_reader && n == 2048 && rows == 1 {
+                    assert!(one, "{what}: in two launches");
+                }
+            }
+            let d = hc * n;
+            let blocks = |ty: GgmlType, values: usize| values / ty.block_values() as usize;
+            let down = gpu.bytes(&random_blocks(&mut rng, ty, blocks(ty, rank * d)));
+            let inject = gpu.bytes(&random_blocks(&mut rng, ty, blocks(ty, hc * d)));
+            let up = gpu.bytes(&random_blocks(&mut rng, up_ty, blocks(up_ty, d * rank)));
+            for (rows, peer) in [(1usize, false), (1, true), (3, true), (8, false)] {
+                let shape = (rows, hc, n, rank);
+                let seed = rng.0;
+                let mut results = Vec::new();
+                for one in [false, true] {
+                    // The same inputs for both.
+                    let c = ReadCase::new(&gpu, &mut Rng(seed), shape);
+                    let write = ReadWrite {
+                        own: Some(c.out.ptr()),
+                        inj: c.inj_in.ptr(),
+                        peers: peer.then_some(Arrivals {
+                            first: Arrival {
+                                data: c.peer_out.ptr(),
+                                flags: c.peer_flags.ptr(),
+                                token: TOKEN_IN,
+                            },
+                            count: 1,
+                            stride: 0,
+                        }),
+                    };
+                    let norm = (
+                        c.norm.ptr(),
+                        c.xn.ptr(),
+                        MixerMatrix { ptr: down.ptr(), ty },
+                        Some(MixerMatrix { ptr: inject.ptr(), ty }),
+                    );
+                    let up_m = MixerMatrix { ptr: up.ptr(), ty: up_ty };
+                    // The peer's activations and flags, as a list of one in device memory.
+                    let to =
+                        Departure { data: c.peer_act.ptr(), flags: c.flags_out.ptr(), token: 0 };
+                    let list = gpu.bytes(&Departures::entry(&to));
+                    let push =
+                        peer.then_some(Departures { list: list.ptr(), count: 1, token: TOKEN_OUT });
+                    let (r32, h32, n32, k32) = (rows as u32, hc as u32, n as u32, rank as u32);
+                    unsafe {
+                        if one {
+                            gpu.q4
+                                .read(
+                                    &gpu.stream,
+                                    (c.r_src.ptr(), c.r_dst.ptr()),
+                                    Some(write),
+                                    norm,
+                                    c.partials.ptr(),
+                                    (up_m, c.act.ptr(), Some(c.inj.ptr())),
+                                    push,
+                                    r32,
+                                    (h32, n32, k32),
+                                    EPS,
+                                )
+                                .unwrap();
+                        } else {
+                            gpu.q4
+                                .read_down(
+                                    &gpu.stream,
+                                    c.r_src.ptr(),
+                                    c.r_dst.ptr(),
+                                    Some(write),
+                                    Some(norm),
+                                    c.partials.ptr(),
+                                    r32,
+                                    h32,
+                                    n32,
+                                    k32,
+                                    EPS,
+                                )
+                                .unwrap();
+                            gpu.q4
+                                .read_up(
+                                    &gpu.stream,
+                                    c.xn.ptr(),
+                                    c.partials.ptr(),
+                                    up_m,
+                                    c.act.ptr(),
+                                    Some(c.inj.ptr()),
+                                    push,
+                                    r32,
+                                    h32,
+                                    n32,
+                                    k32,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    results.push(c.results(&gpu, shape));
+                }
+                let what = ["residual", "normed streams", "activations", "inject", "peer", "flags"];
+                for (k, name) in what.iter().enumerate() {
+                    assert!(
+                        results[0][k] == results[1][k],
+                        "{ty}/{up_ty} {hc}x{n} rank {rank}, {rows} rows, peer {peer}: {name} differ"
+                    );
+                }
+                let flags = &results[1][5];
+                let set = flags.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b));
+                let want = if peer { TOKEN_OUT } else { 0 };
+                assert!(set.into_iter().all(|f| f == want), "{ty}: the peer's flags");
+            }
+        }
+        eprintln!(
+            "    {} cases the same, {fused} of {} reads in one launch",
+            cases.len(),
+            3 * cases.len()
+        );
+    }
+}
+
+/// `Q4Kernels::measure_read` times the two ways of a read of the 35B's mixers (Q8_0) where the
+/// one launch can run, keeps the faster, and the read then takes it; a pair of types no one
+/// reader takes is kept as two launches without a probe.
+#[test]
+fn the_read_takes_the_launches_its_probe_measured_faster() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let q8 = GgmlType::Q8_0;
+        let shape =
+            MixerReadShape { hc: 4, n: 2048, rank: 256, down: q8, inject: Some(q8), up: q8 };
+        let sizes = (shape.hc, shape.n, shape.rank);
+        let choice = gpu.q4.measure_read(&shape).unwrap();
+        assert!(choice.measured);
+        assert_eq!(gpu.q4.read_choice(&shape), choice);
+        for (k, rows) in READ_ROWS.into_iter().enumerate() {
+            let can = gpu.q4.can_read_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
+            let [two, one] = choice.us[k];
+            if can {
+                assert!(two > 0.0 && one > 0.0, "{rows} rows: not timed");
+                assert_eq!(choice.one_launch[k], one < two, "{rows} rows");
+            } else {
+                assert!(!choice.one_launch[k] && one == 0.0, "{rows} rows: timed");
+            }
+            let takes = gpu.q4.reads_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
+            assert_eq!(takes, choice.one_launch[k], "{rows} rows");
+        }
+        eprintln!("  {}: {:?}", gpu.name(), choice);
+        let mixed = MixerReadShape { up: GgmlType::Q4_K, ..shape };
+        let choice = gpu.q4.measure_read(&mixed).unwrap();
+        assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 2]; 4]);
+    }
+}
 
 fn indexer_shape(top_k: u32) -> IndexerShape {
     indexer_shape_of(NARROW, top_k)

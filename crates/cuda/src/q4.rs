@@ -91,14 +91,16 @@ use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
 use crate::kernels::types;
 use crate::layers::{CommitSet, StepDims};
-use crate::memory::DevicePtr;
+use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Module};
-use crate::stream::Stream;
+use crate::stream::{Event, Stream};
 
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4.fatbin"));
 
 /// The fused read of the stream mixer for the quantized types (`kernels/q4_reads.cu`).
 static READS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_reads.fatbin"));
+/// The fused read in one launch for every reader (`kernels/q4_read_one.cu`).
+static READ_ONE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_read_one.fatbin"));
 
 // The kernels read these two types of the attention module by offset.
 const _: () = {
@@ -410,9 +412,11 @@ pub struct Q4Kernels {
     /// with the same.
     read_any: Read,
     /// What the read kernels can have on a multiprocessor, found once per kernel and block
-    /// size: (`down` or `up`, the kernel's type and whether it decodes by the type at run
+    /// size: (the launch, rows == 1, the kernel's type and whether it decodes by the type at run
     /// time, threads, blocks wanted).
     rooms: Arc<Mutex<Vec<(RoomKey, Room)>>>,
+    /// What [`Q4Kernels::measure_read`] chose per shape of mixers, shared by the clones.
+    read_choices: Arc<Mutex<Vec<(MixerReadShape, ReadChoice)>>>,
     /// The write of a read's first launch alone.
     read_write: Function,
     swap: Function,
@@ -432,6 +436,7 @@ impl Q4Kernels {
     /// Loads the kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::load(device, IMAGE)?;
+        let both = Module::load(device, READ_ONE_IMAGE)?;
         Ok(Self {
             device: device.clone(),
             stream: module.function("ares_q4_stream")?,
@@ -448,9 +453,10 @@ impl Q4Kernels {
             ngram_gate: module.function("ares_q4_ngram_gate")?,
             ngram_window: module.function("ares_q4_ngram_window")?,
             ngram_commit: module.function("ares_q4_ngram_commit")?,
-            reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?, device)?,
-            read_any: Read::load(&module, "_any", device)?,
+            reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?, &both, device)?,
+            read_any: Read::load(&module, &both, "_any", device)?,
             rooms: Arc::default(),
+            read_choices: Arc::default(),
             read_write: module.function("ares_q4_read_write")?,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
@@ -468,9 +474,14 @@ impl Q4Kernels {
     /// one that decodes by the type at run time from `module`, those of the types whose read
     /// has its decoder inlined (`TypeInfo::inlined_read`) from `typed`, by the names
     /// `kernels/q4_reads.cu` gives them.
-    fn load_reads(module: &Module, typed: &Module, device: &Device) -> Result<Vec<Read>> {
-        let float = Read::load(module, "", device)?;
-        let any = Read::load(module, "_any", device)?;
+    fn load_reads(
+        module: &Module,
+        typed: &Module,
+        both: &Module,
+        device: &Device,
+    ) -> Result<Vec<Read>> {
+        let float = Read::load(module, both, "", device)?;
+        let any = Read::load(module, both, "_any", device)?;
         ALL_TYPES
             .into_iter()
             .filter(|ty| ty.is_weight())
@@ -478,7 +489,7 @@ impl Q4Kernels {
                 let read = if is_float(ty) {
                     float.clone()
                 } else if types::info(ty).is_some_and(|t| t.inlined_read) {
-                    Read::load(typed, &format!("_{}", ty.name()), device)?
+                    Read::load(typed, both, &format!("_{}", ty.name()), device)?
                 } else {
                     any.clone()
                 };
@@ -490,19 +501,19 @@ impl Q4Kernels {
     /// [`Room::of`] for a read kernel, remembered.
     fn room(
         &self,
-        up: bool,
+        launch: Launch,
         rows: u32,
         read: &Read,
         threads: u32,
         blocks: Option<u32>,
     ) -> Result<Room> {
         let any = std::ptr::eq(read, &self.read_any);
-        let key = (up, rows == 1, read.ty.id(), any, threads, blocks);
+        let key = (launch, rows == 1, read.ty.id(), any, threads, blocks);
         let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, room)) = rooms.iter().find(|(k, _)| *k == key) {
             return Ok(*room);
         }
-        let room = Room::of(read.function(up, rows), &self.device, threads, blocks)?;
+        let room = Room::of(read.function(launch, rows), &self.device, threads, blocks)?;
         rooms.push((key, room));
         Ok(room)
     }
@@ -1233,49 +1244,261 @@ impl MixerMatrix {
     /// Checks that the matrix's type holds weights and that rows of `values` values are
     /// whole blocks of it, and gives the type's ggml id, which the kernels know it by.
     fn code(&self, values: u32) -> Result<u32> {
-        let ty = self.ty;
-        if !ty.is_weight() || !values.is_multiple_of(ty.block_values()) {
-            return Err(invalid(
-                "read",
-                format!("a mixer matrix of {ty} in rows of {values} values (whole blocks)"),
-            ));
-        }
-        Ok(ty.id())
+        matrix_code(self.ty, values)
     }
 }
 
-/// The two launches of a fused read for matrices of one type, and the most threads a block
-/// of each can have on the device (what its registers leave).
+/// [`MixerMatrix::code`] of a matrix of `ty`.
+fn matrix_code(ty: GgmlType, values: u32) -> Result<u32> {
+    if !ty.is_weight() || !values.is_multiple_of(ty.block_values()) {
+        return Err(invalid(
+            "read",
+            format!("a mixer matrix of {ty} in rows of {values} values (whole blocks)"),
+        ));
+    }
+    Ok(ty.id())
+}
+
+/// The two launches of a fused read for matrices of one type, the launch that does both,
+/// and the most threads a block of each can have on the device (what its registers leave).
 #[derive(Clone, Debug)]
 struct Read {
     ty: GgmlType,
+    /// The suffix of the kernels' names: matrices whose reads have the same one are read by
+    /// the same kernels.
+    suffix: String,
     /// The two launches for one row of activations, and for up to eight.
     one: [Function; 2],
     rows: [Function; 2],
     /// The most threads a block of the first launches can have on the device (what their
     /// registers leave).
     max_threads: u32,
+    /// The read in one launch (`kernels/q4_read_one.cuh`) for one row and for up to eight,
+    /// and the most threads a block of either can have.
+    both: [Function; 2],
+    both_max_threads: u32,
 }
 
 impl Read {
     /// The launches `ares_q4_read_{down,up}{suffix}` and `ares_q4_read_rows_{down,up}{suffix}`
     /// of `module`, each allowed as much dynamic shared memory as the device gives a block.
-    fn load(module: &Module, suffix: &str, device: &Device) -> Result<Self> {
-        let function = |name: &str| -> Result<Function> {
+    /// The launch in one, `ares_q4_read_{one,rows_one}{suffix}`, comes from `both`.
+    fn load(module: &Module, both: &Module, suffix: &str, device: &Device) -> Result<Self> {
+        let function = |module: &Module, name: &str| -> Result<Function> {
             let f = module.function(&format!("ares_q4_read_{name}{suffix}"))?;
             let limit = device.info().max_shared_per_block_optin;
             f.allow_dynamic_shared(limit.saturating_sub(f.resources()?.1))?;
             Ok(f)
         };
-        let one = [function("down")?, function("up")?];
-        let rows = [function("rows_down")?, function("rows_up")?];
+        let one = [function(module, "down")?, function(module, "up")?];
+        let rows = [function(module, "rows_down")?, function(module, "rows_up")?];
         let max_threads = one[0].max_threads()?.min(rows[0].max_threads()?);
-        Ok(Self { ty: GgmlType::F32, one, rows, max_threads })
+        let both = [function(both, "one")?, function(both, "rows_one")?];
+        let both_max_threads = both[0].max_threads()?.min(both[1].max_threads()?);
+        let suffix = suffix.to_owned();
+        Ok(Self { ty: GgmlType::F32, suffix, one, rows, max_threads, both, both_max_threads })
     }
 
-    /// The first (`up` false) or second launch for `rows` rows.
-    fn function(&self, up: bool, rows: u32) -> &Function {
-        &(if rows == 1 { &self.one } else { &self.rows })[usize::from(up)]
+    /// A launch for `rows` rows.
+    fn function(&self, launch: Launch, rows: u32) -> &Function {
+        let pair = if rows == 1 { &self.one } else { &self.rows };
+        match launch {
+            Launch::Down => &pair[0],
+            Launch::Up => &pair[1],
+            Launch::Both => &self.both[usize::from(rows != 1)],
+        }
+    }
+}
+
+/// The launches of a fused read: the first of two, the second, or both in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Launch {
+    Down,
+    Up,
+    Both,
+}
+
+/// How a read runs in one launch ([`Q4Kernels::read`]): the reader, its block, the first
+/// half's plan, the second half's (`up_plan`), the dynamic shared memory of a block and the
+/// blocks of the first half.
+struct OneLaunch<'a> {
+    read: &'a Read,
+    threads: u32,
+    plan: DownPlan,
+    up_plan: (u32, u32, u32),
+    shared: u32,
+    down_blocks: u32,
+}
+
+/// The sizes and the matrices' types of a model's stream mixers: what the choice of a read's
+/// launches is kept for ([`Q4Kernels::measure_read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixerReadShape {
+    /// Streams, values a stream, the mixer's rank.
+    pub hc: u32,
+    pub n: u32,
+    pub rank: u32,
+    pub down: GgmlType,
+    /// `None` for the mixer in front of the head.
+    pub inject: Option<GgmlType>,
+    pub up: GgmlType,
+}
+
+/// The steps a [`ReadChoice`] is made for: steps of up to 1, 2, 4 and 8 rows.
+pub const READ_ROWS: [u32; 4] = [1, 2, 4, 8];
+
+/// The entry of [`READ_ROWS`] that a step of `rows` rows takes.
+fn read_rows_index(rows: u32) -> usize {
+    READ_ROWS.iter().position(|&r| rows <= r).unwrap_or(READ_ROWS.len() - 1)
+}
+
+/// How [`Q4Kernels::read`] reads mixers of a shape on a device, per entry of [`READ_ROWS`]:
+/// in one launch or in the two ([`Q4Kernels::measure_read`]). Both give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadChoice {
+    /// In one launch, for steps of up to that many rows.
+    pub one_launch: [bool; 4],
+    /// Whether the probe ran for the shape (false: not measured, the two launches).
+    pub measured: bool,
+    /// The probe's microseconds of a read, two launches and one, where the one launch can run
+    /// (0 elsewhere).
+    pub us: [[f32; 2]; 4],
+}
+
+impl ReadChoice {
+    /// The two launches everywhere, not measured.
+    pub const DEFAULT: Self = Self { one_launch: [false; 4], measured: false, us: [[0.0; 2]; 4] };
+    /// The one launch wherever it can run, not measured (tests and benches).
+    pub const ONE_LAUNCH: Self = Self { one_launch: [true; 4], ..Self::DEFAULT };
+}
+
+/// The timed rounds of each way per entry of [`READ_ROWS`] in [`Q4Kernels::measure_read`],
+/// after one that is not timed; a round is 16 reads back to back.
+pub const READ_PROBE_ROUNDS: u32 = 5;
+const READ_PROBE_BURST: u32 = 16;
+
+/// The buffers of [`Q4Kernels::measure_read`]: copies of a mixer of random bytes, together
+/// twice the device's L2 cache, so that each read of a burst finds its matrices in memory (the
+/// copies of each matrix side by side, as a model's layers have them); the read's scratch for
+/// eight rows; its own stream and events.
+struct ReadProbe {
+    shape: MixerReadShape,
+    stream: Stream,
+    pool: DeviceBuffer,
+    copies: u64,
+    /// The bytes of a copy of `down`, `inject` and `up`.
+    sizes: [u64; 3],
+    r: DeviceBuffer,
+    norm: DeviceBuffer,
+    xn: DeviceBuffer,
+    partials: DeviceBuffer,
+    act: DeviceBuffer,
+    inj: DeviceBuffer,
+    start: Event,
+    end: Event,
+}
+
+impl ReadProbe {
+    fn new(device: &Device, shape: &MixerReadShape) -> Result<Self> {
+        let MixerReadShape { hc, n, rank, down, inject, up } = *shape;
+        let d = u64::from(hc) * u64::from(n);
+        let bytes = |ty: GgmlType, values: u64| -> Result<u64> {
+            ty.bytes_for(values)
+                .map(|b| b.next_multiple_of(256))
+                .ok_or_else(|| invalid("read probe", format!("{values} values of {ty}")))
+        };
+        let down_bytes = bytes(down, u64::from(rank) * d)?;
+        let inject_bytes = inject.map_or(Ok(0), |ty| bytes(ty, u64::from(hc) * d))?;
+        let sizes = [down_bytes, inject_bytes, bytes(up, d * u64::from(rank))?];
+        let stride: u64 = sizes.iter().sum();
+        let l2 = u64::from(device.info().l2_cache_bytes);
+        let copies = (2 * l2).div_ceil(stride).max(2);
+        let pool = DeviceBuffer::new(device, copies * stride)?;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..stride)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                // Small values, so that the scales of the quantized types are finite.
+                ((state >> 32) as u8) & 0x2f
+            })
+            .collect();
+        for copy in 0..copies {
+            pool.write(copy * stride, &random)?;
+        }
+        let rows = u64::from(READ_MAX_ROWS);
+        let zeroed = |len: u64| -> Result<DeviceBuffer> {
+            let buffer = DeviceBuffer::new(device, len.max(64))?;
+            buffer.write(0, &vec![0; buffer.len() as usize])?;
+            Ok(buffer)
+        };
+        Ok(Self {
+            shape: *shape,
+            stream: Stream::new(device, 0)?,
+            pool,
+            copies,
+            sizes,
+            r: zeroed(rows * d * 4)?,
+            norm: zeroed(d * 4)?,
+            xn: zeroed(rows * d * 4)?,
+            partials: zeroed(Q4Kernels::read_partials(READ_MAX_ROWS, hc, rank) * 4)?,
+            act: zeroed(2 * rows * u64::from(n) * 4 + 4096)?,
+            inj: zeroed(rows * u64::from(hc) * 4)?,
+            start: Event::timed(device)?,
+            end: Event::timed(device)?,
+        })
+    }
+
+    /// The fastest round of each way for steps of `rows` rows, in microseconds a read: the
+    /// two launches and the one.
+    fn time(&self, kernels: &Q4Kernels, rows: u32) -> Result<[f32; 2]> {
+        let MixerReadShape { hc, n, rank, down, inject, up } = self.shape;
+        let mut best = [f32::INFINITY; 2];
+        let mut copy = 0;
+        for round in 0..=READ_PROBE_ROUNDS {
+            for (k, one) in [false, true].into_iter().enumerate() {
+                self.start.record(&self.stream)?;
+                for _ in 0..READ_PROBE_BURST {
+                    let [a, b, c] = self.sizes;
+                    let at = |region: u64, size: u64| region * self.copies + copy * size;
+                    let base = self.pool.ptr();
+                    let matrix = |at: u64, ty: GgmlType| MixerMatrix { ptr: base.offset(at), ty };
+                    let (down_at, inject_at, up_at) = (at(0, a), at(a, b), at(a + b, c));
+                    copy = (copy + 1) % self.copies;
+                    // SAFETY: every buffer is the probe's, sized for eight rows of the shape;
+                    // the copies hold whole matrices of its types.
+                    unsafe {
+                        kernels.read_with(
+                            Some(one),
+                            &self.stream,
+                            (self.r.ptr(), self.r.ptr()),
+                            None,
+                            (
+                                self.norm.ptr(),
+                                self.xn.ptr(),
+                                matrix(down_at, down),
+                                inject.map(|ty| matrix(inject_at, ty)),
+                            ),
+                            self.partials.ptr(),
+                            (matrix(up_at, up), self.act.ptr(), Some(self.inj.ptr())),
+                            None,
+                            rows,
+                            (hc, n, rank),
+                            1e-6,
+                        )?;
+                    }
+                }
+                self.end.record(&self.stream)?;
+                self.end.synchronize()?;
+                if round > 0 {
+                    let us =
+                        self.end.elapsed_ms_since(&self.start)? * 1e3 / READ_PROBE_BURST as f32;
+                    best[k] = best[k].min(us);
+                }
+            }
+        }
+        Ok(best)
     }
 }
 
@@ -1507,7 +1730,7 @@ fn up_fixed_bytes(hc: u32, rank: u32, rows: u32) -> u32 {
     4 * rows * (rank + 32 * hc)
 }
 
-type RoomKey = (bool, bool, u32, bool, u32, Option<u32>);
+type RoomKey = (Launch, bool, u32, bool, u32, Option<u32>);
 
 /// What a launch of `threads` threads of a function can have on a multiprocessor: blocks, and
 /// the dynamic shared memory each of that many blocks can have.
@@ -1654,7 +1877,7 @@ impl Q4Kernels {
         if threads > read.max_threads {
             read = &self.read_any;
         }
-        let function = read.function(false, rows);
+        let function = read.function(Launch::Down, rows);
         if rank == 0 || rank > READ_MAX_RANK {
             return Err(invalid("read", format!("a mixer of rank {rank}")));
         }
@@ -1662,7 +1885,7 @@ impl Q4Kernels {
         // multiplies its stream's part of its rows, which it reads once for a group of rows of
         // activations, and the blocks' copies of their rows into shared memory, all started at
         // once where they fit, fill the bus.
-        let room = self.room(false, rows, read, threads, None)?;
+        let room = self.room(Launch::Down, rows, read, threads, None)?;
         let blocks = room.blocks * self.device.info().multiprocessors;
         let plan = DownPlan::new(blocks, room.shared, (hc, n, rank), down.ty, inject.map(|m| m.ty));
         let codes = block_code(down.ty) | (inject.map_or(0, |m| block_code(m.ty)) << 16);
@@ -1737,7 +1960,7 @@ impl Q4Kernels {
         // with the shared memory that leaves it.
         let read = self.reads_of(up.ty)?;
         let wanted = (n / 32).div_ceil(self.device.info().multiprocessors);
-        let room = self.room(true, rows, read, READ_UP_THREADS, Some(wanted))?;
+        let room = self.room(Launch::Up, rows, read, READ_UP_THREADS, Some(wanted))?;
         let (unit_rows, ring, unit_bytes) = up_plan(up.ty, (hc, rank), rows, room.shared);
         let shared = up_fixed_bytes(hc, rank, rows) + ring * unit_bytes;
         let null = DevicePtr::NULL;
@@ -1762,7 +1985,7 @@ impl Q4Kernels {
         // SAFETY: the argument list matches the ares_q4_read_up kernels (one per type of
         // `up`).
         unsafe {
-            read.function(true, rows).launch(
+            read.function(Launch::Up, rows).launch(
                 stream,
                 [n / 32, 1, 1],
                 [READ_UP_THREADS, 1, 1],
@@ -1770,6 +1993,334 @@ impl Q4Kernels {
                 args,
             )
         }
+    }
+
+    /// A fused read, [`Q4Kernels::read_down`] with a norm and then [`Q4Kernels::read_up`]
+    /// with the same arguments (the write of the last half block, the norm and the products
+    /// of `down` and `inject`, then those of `up`, the gated mean and its quantization), in one
+    /// launch where one reader takes all three matrices (`up` of the type of `down`, or both
+    /// of the float types): a grid of the first launch's blocks and the second's, which wait
+    /// for the first ones (`kernels/q4_read_one.cuh`; the stream's counters,
+    /// `Stream::counters`). Its results are the bits of the two launches. Other matrices, and
+    /// a device where the one launch would run the first half on fewer blocks than its own
+    /// launch or does not hold all blocks of the second half at once, take the two launches
+    /// ([`Q4Kernels::reads_in_one_launch`]). Where it can run in one launch, it does so only
+    /// where [`Q4Kernels::measure_read`] found that faster for steps of this many rows on the
+    /// device ([`ReadChoice`]); unmeasured, it takes the two launches.
+    ///
+    /// # Safety
+    ///
+    /// The contracts of [`Q4Kernels::read_down`] and [`Q4Kernels::read_up`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn read(
+        &self,
+        stream: &Stream,
+        src_dst: (DevicePtr, DevicePtr),
+        write: Option<ReadWrite>,
+        norm: (DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>),
+        partials: DevicePtr,
+        up: (MixerMatrix, DevicePtr, Option<DevicePtr>),
+        peers: Option<Departures>,
+        rows: u32,
+        shape: (u32, u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.read_with(
+                None, stream, src_dst, write, norm, partials, up, peers, rows, shape, eps,
+            )
+        }
+    }
+
+    /// [`Q4Kernels::read`] as `launches` says: `None` as chosen, `Some(true)` in one launch
+    /// where one can run it, `Some(false)` in the two.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Q4Kernels::read`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn read_with(
+        &self,
+        launches: Option<bool>,
+        stream: &Stream,
+        (r_src, r_dst): (DevicePtr, DevicePtr),
+        write: Option<ReadWrite>,
+        (weights, xn, down, inject): (DevicePtr, DevicePtr, MixerMatrix, Option<MixerMatrix>),
+        partials: DevicePtr,
+        (up, act, inj): (MixerMatrix, DevicePtr, Option<DevicePtr>),
+        peers: Option<Departures>,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        let two = || {
+            // SAFETY: the caller's.
+            unsafe {
+                self.read_down(
+                    stream,
+                    r_src,
+                    r_dst,
+                    write,
+                    Some((weights, xn, down, inject)),
+                    partials,
+                    rows,
+                    hc,
+                    n,
+                    rank,
+                    eps,
+                )?;
+                self.read_up(stream, xn, partials, up, act, inj, peers, rows, hc, n, rank)
+            }
+        };
+        let types = (down.ty, inject.map(|m| m.ty), up.ty);
+        let one = match launches {
+            None => self.chosen_one_launch(rows, (hc, n, rank), types)?,
+            Some(true) => self.one_launch(rows, (hc, n, rank), types)?,
+            Some(false) => None,
+        };
+        let Some(one) = one else {
+            return two();
+        };
+        let OneLaunch {
+            read,
+            threads,
+            plan,
+            up_plan: (unit_rows, ring, unit_bytes),
+            shared,
+            down_blocks,
+        } = one;
+        let down_ty = down.code(hc * n)?;
+        let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?;
+        let up_ty = up.code(rank)?;
+        let groups = n / 32;
+        let function = read.function(Launch::Both, rows);
+        let counters = stream.counters()?;
+        let null = DevicePtr::NULL;
+        let (own, write_inj, arrivals) = match write {
+            Some(w) => (w.own.unwrap_or(null), w.inj, w.peers),
+            None => (null, null, None),
+        };
+        // The peers' partials as the first launch takes them (`Q4Kernels::read_down`).
+        let (peer_out, peer_flags, token, n_peers, stride) = match arrivals {
+            Some(p) if p.count > 0 => {
+                if !p.stride.is_multiple_of(16) && p.count > 1 {
+                    return Err(invalid("read", format!("peers {} bytes apart", p.stride)));
+                }
+                (p.first.data, p.first.flags, p.first.token, p.count, p.stride)
+            }
+            _ => (null, null, 0, 0, 0),
+        };
+        let (list, n_peers_out, token_out) =
+            peers.map_or((null, 0, 0), |p| (p.list, p.count, p.token));
+        let codes = block_code(down.ty) | (inject.map_or(0, |m| block_code(m.ty)) << 16);
+        let types = down_ty | (inject_ty.unwrap_or(0) << 8);
+        let inject = inject.map_or(null, |m| m.ptr);
+        check_all_aligned(
+            "read",
+            &[r_src, r_dst, own, peer_out, weights, xn, down.ptr, inject, up.ptr, act, list],
+            16,
+        )?;
+        let args = Args::new()
+            .ptr(r_src)
+            .ptr(r_dst)
+            .ptr(own)
+            .ptr(peer_out)
+            .ptr(peer_flags)
+            .u32(token)
+            .u32(n_peers)
+            .u64(stride)
+            .ptr(write_inj)
+            .ptr(weights)
+            .ptr(xn)
+            .ptr(down.ptr)
+            .ptr(inject)
+            .ptr(partials)
+            .u32(types | (hc << 16) | (plan.tiles << 24))
+            .u32(n)
+            .u32(rank)
+            .f32(eps)
+            .u32(rows)
+            .u32(plan.code())
+            .u32(plan.pitch)
+            .u32(codes)
+            .ptr(up.ptr)
+            .ptr(act)
+            .ptr(inj.unwrap_or(null))
+            .ptr(list)
+            .u32(n_peers_out)
+            .u32(token_out)
+            .u32(unit_rows | (ring << 8) | (unit_bytes << 12))
+            .u32(block_code(up.ty) | (up_ty << 16))
+            .ptr(counters)
+            .u32(down_blocks);
+        // SAFETY: the argument list matches the ares_q4_read_one kernels (one per reader); the
+        // counters are the stream's; the ranges are the caller's guarantee.
+        unsafe {
+            function.launch(stream, [down_blocks + groups, 1, 1], [threads, 1, 1], shared, args)
+        }
+    }
+
+    /// Whether [`Q4Kernels::read`] reads a mixer of these matrices (`down`, `inject`, `up`)
+    /// in one launch on this device for `rows` rows, else in the two launches: where it can
+    /// ([`Q4Kernels::can_read_in_one_launch`]) and the device's choice for the mixers' shape
+    /// says so ([`Q4Kernels::measure_read`]). Errors as the read does for sizes and types it
+    /// does not take.
+    pub fn reads_in_one_launch(
+        &self,
+        rows: u32,
+        shape: (u32, u32, u32),
+        matrices: (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<bool> {
+        Ok(self.chosen_one_launch(rows, shape, matrices)?.is_some())
+    }
+
+    /// Whether [`Q4Kernels::read`] can read a mixer of these matrices in one launch on this
+    /// device for `rows` rows (`Q4Kernels::one_launch` has the rules), whether or not it is
+    /// chosen. Errors as the read does for sizes and types it does not take.
+    pub fn can_read_in_one_launch(
+        &self,
+        rows: u32,
+        shape: (u32, u32, u32),
+        matrices: (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<bool> {
+        Ok(self.one_launch(rows, shape, matrices)?.is_some())
+    }
+
+    /// The one launch where it can run and is chosen for steps of `rows` rows.
+    fn chosen_one_launch(
+        &self,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+        (down, inject, up): (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<Option<OneLaunch<'_>>> {
+        let one = self.one_launch(rows, (hc, n, rank), (down, inject, up))?;
+        let shape = MixerReadShape { hc, n, rank, down, inject, up };
+        Ok(one.filter(|_| self.read_choice(&shape).one_launch[read_rows_index(rows)]))
+    }
+
+    /// How [`Q4Kernels::read`] reads mixers of `shape` on this device: what
+    /// [`Q4Kernels::measure_read`] or [`Q4Kernels::keep_read_choice`] chose, else
+    /// [`ReadChoice::DEFAULT`] (the two launches).
+    pub fn read_choice(&self, shape: &MixerReadShape) -> ReadChoice {
+        let choices = self.read_choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.iter().find(|(s, _)| s == shape).map_or(ReadChoice::DEFAULT, |(_, c)| *c)
+    }
+
+    /// Reads mixers of `shape` as `choice` says from now on (a test or a bench that compares
+    /// the launches; a loader measures, [`Q4Kernels::measure_read`]).
+    pub fn keep_read_choice(&self, shape: &MixerReadShape, choice: ReadChoice) {
+        let mut choices = self.read_choices.lock().unwrap_or_else(|e| e.into_inner());
+        choices.retain(|(s, _)| s != shape);
+        choices.push((*shape, choice));
+    }
+
+    /// Measures, for steps of 1, 2, 4 and 8 rows ([`READ_ROWS`]) where the read can run in one
+    /// launch, whether the one launch or the two are faster on this device, and keeps the
+    /// faster ([`Q4Kernels::read_choice`]). Whether it is depends on the device and the types,
+    /// not only on what the rules of the one launch can see: on the RTX 4070 the one launch for
+    /// one row is 1.5 us faster for Q8_0 and 1.8 us for BF16 but a tie for Q4_K and Q5_K (and
+    /// 1 us slower for them where L2 holds part of the matrices), while the RTX 3060 is 1 to 3
+    /// us faster in each (`docs/dev/experiments/qwen4-35b.md`, "The stream mixers' read in one
+    /// launch").
+    ///
+    /// The probe reads copies of a mixer of random bytes of the shape's types, together twice
+    /// the device's L2 cache (72 MB on the RTX 4070), one after another, so that each read
+    /// finds its matrices in memory as a model's step does; each way in bursts of
+    /// back-to-back reads, [`READ_PROBE_ROUNDS`] times after one that is not timed, the
+    /// fastest burst counting. It frees its memory when it ends and takes some tens of
+    /// milliseconds a shape. A shape that cannot run in one launch at any row count is kept
+    /// without a probe. An error of the probe (as one that finds no memory) leaves the choice
+    /// as it was.
+    pub fn measure_read(&self, shape: &MixerReadShape) -> Result<ReadChoice> {
+        let MixerReadShape { hc, n, rank, down, inject, up } = *shape;
+        let mut possible = [false; 4];
+        for (can, rows) in possible.iter_mut().zip(READ_ROWS) {
+            *can = self.one_launch(rows, (hc, n, rank), (down, inject, up))?.is_some();
+        }
+        let mut choice = ReadChoice { measured: true, ..ReadChoice::DEFAULT };
+        if possible.contains(&true) {
+            let probe = ReadProbe::new(&self.device, shape)?;
+            for (k, rows) in READ_ROWS.into_iter().enumerate().filter(|&(k, _)| possible[k]) {
+                let us = probe.time(self, rows)?;
+                choice.us[k] = us;
+                choice.one_launch[k] = us[1] < us[0];
+            }
+        }
+        self.keep_read_choice(shape, choice);
+        Ok(choice)
+    }
+
+    /// Every choice of [`Q4Kernels::measure_read`] and [`Q4Kernels::keep_read_choice`].
+    pub fn read_choices(&self) -> Vec<(MixerReadShape, ReadChoice)> {
+        self.read_choices.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// How [`Q4Kernels::read`] runs in one launch, or `None` for the two launches. One launch
+    /// only where all of these hold:
+    ///
+    /// - the reader the first launch takes is the one `up`'s type takes;
+    /// - the first launch's blocks are wide enough for the second's (streams of at least 2048
+    ///   values);
+    /// - the first half keeps as many blocks on a multiprocessor as its own launch: the one
+    ///   launch's registers are those of its larger half, capped for one row at what the first
+    ///   launch takes on Ampere and Ada (`kernels/q4_read_one.cuh`), and where the first launch
+    ///   takes fewer (Blackwell's take 48 to 69, the one launch 80) the first half would read
+    ///   `down` on fewer blocks than the first launch does;
+    /// - the device holds all blocks of the second half at once: they wait for the first's, so
+    ///   a second wave of them costs more than the launch it saves (the RTX 3060's 28
+    ///   multiprocessors hold 56 blocks of eight rows, of 64 for streams of 2048).
+    ///
+    /// Errors as the two launches do.
+    fn one_launch(
+        &self,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+        (down, inject, up): (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<Option<OneLaunch<'_>>> {
+        let threads = read_block("read", n)?;
+        if hc == 0 || hc > READ_MAX_STREAMS || rows == 0 || rows > READ_MAX_ROWS {
+            return Err(invalid("read", format!("{rows} rows of {hc} streams")));
+        }
+        if !Self::reads_fused(hc, n, rank, &[]) {
+            return Err(invalid("read", format!("{hc} streams of {n}, rank {rank}")));
+        }
+        matrix_code(down, hc * n)?;
+        if let Some(inject) = inject {
+            matrix_code(inject, hc * n)?;
+        }
+        matrix_code(up, rank)?;
+        let mut read = self.reads_of(down)?;
+        if threads > read.max_threads {
+            read = &self.read_any;
+        }
+        let same = read.suffix == self.reads_of(up)?.suffix;
+        let wide = (READ_UP_THREADS..=read.both_max_threads).contains(&threads);
+        if !same || !wide {
+            return Ok(None);
+        }
+        let room = self.room(Launch::Both, rows, read, threads, None)?;
+        if room.blocks < self.room(Launch::Down, rows, read, threads, None)?.blocks {
+            return Ok(None);
+        }
+        // The first half's blocks as many as the device keeps at once, cut as the first launch
+        // cuts its own; the second half's, a block per group of 32 values, start as they end.
+        let multiprocessors = self.device.info().multiprocessors;
+        let resident = room.blocks * multiprocessors;
+        let plan = DownPlan::new(resident, room.shared, (hc, n, rank), down, inject);
+        let up_plan = up_plan(up, (hc, rank), rows, room.shared);
+        let shared = plan.shared().max(up_fixed_bytes(hc, rank, rows) + up_plan.1 * up_plan.2);
+        let fit = if shared > room.shared {
+            read.function(Launch::Both, rows).blocks_per_multiprocessor(threads, shared)?
+                * multiprocessors
+        } else {
+            resident
+        };
+        if fit < n / 32 {
+            return Ok(None);
+        }
+        let down_blocks = hc * (plan.tiles + u32::from(inject.is_some()));
+        Ok(Some(OneLaunch { read, threads, plan, up_plan, shared, down_blocks }))
     }
 
     /// The worker's side of an exchange between two devices, either half or
