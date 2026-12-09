@@ -25,15 +25,18 @@
 //! every file seen so far; the first of them also writes the output of the
 //! half block before it, so the residual alternates between two buffers.
 //!
-//! **Two devices on every layer.** A part is then a *mixer* or a *worker*
-//! ([`Role`]). The mixer holds the streams and runs every read; its read
-//! writes the mixed input of the half block into the worker's memory. The
-//! worker computes its share of the half (key heads of a recurrent layer, the
-//! shared expert, the routed experts it owns) and writes its partial output
-//! into the mixer's memory, where the next read waits for it and adds it to
-//! the mixer's own partial. The router runs on the mixer, whose split kernel
-//! gives each device the record of the experts it owns. Nothing of this
-//! passes through the host.
+//! **Devices on every layer.** A part is then a *mixer* or one of its
+//! *workers* ([`Role`]). The mixer holds the streams and runs every read; its
+//! read writes the mixed input of the half block into the memory of each
+//! worker that computes a share of it (its lists of departures,
+//! [`regions`]). A worker computes its share of the half (key heads of a
+//! recurrent layer, the shared expert, the routed experts it owns) and writes
+//! its partial output into its region of the mixer's exchange buffer, where
+//! the next read waits for every region and adds them to the mixer's own
+//! partial in the order of the workers. The router runs on the mixer, whose
+//! split kernel gives each device the record of the experts it owns. On peer
+//! access nothing of this passes through the host; without it the writes go
+//! to a mailbox in host memory that the receiving part relays.
 //!
 //! Windows and commits: rows of a segment that is *direct* (a slice of a
 //! prompt, a generated token without drafts) advance the recurrent state in

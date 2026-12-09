@@ -45,7 +45,7 @@ Beside them, what both already share:
   `Vulkan` converts the plain data). It covers the device layer and the weight, layer,
   attention, sampler, mesh and DFlash kernels, and since step 11's kernel half the mixture's:
   the experts (`ExpertKernels`, `ExpertRowKernels`), the stream mixer (`MixerKernels`), the
-  exchange of two devices on every layer (`ExchangeKernels`), the indexer and the n-gram block.
+  exchange of the devices on every layer (`ExchangeKernels`), the indexer and the n-gram block.
   `mixture/` still calls `ares-cuda` directly until the wiring (step 11's other half).
 - `ares-runtime`: the `Model` and `DeviceModel` traits, the conductor, the expert store and
   the RAM books (`PinnedRam`).
@@ -61,7 +61,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Dense<A>`; `qwen35::device::Qwen35` names `Dense<qwen35::Architecture>`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
 | The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
-| Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or both devices on every layer, with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
+| Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or every device on every layer (one mixer, its workers), with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
 | Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `DeviceWeights`) | One arena and `Mat` since step 9 (`pipeline/weights.rs`: `Arena::{push, floats, matrix, whole, rows, columns}`); each pipeline's `Layout` wraps it (the dense one with its chooser). Which tensor goes where is the architecture's |
 | The layouts of the weights, measured at load | `choose.rs` (`Chooser`, `Layouts`, `Balance`) | none: every dense matrix in the file's layout | Pipeline in a model. The mixture lacks it |
@@ -306,7 +306,7 @@ green; a step that moves code changes no arithmetic and no order of launches.
    order can be the dense one's without moving launches between two moves); DFlash's hooks
    (with step 11: the mixture's `Part` is CUDA's until then); one exchange between devices
    (done: one route rule, `ares_cuda::Route::between`, for the dense mesh and the mixture's
-   exchange of two devices on every layer; without peer access the mixture's kernels write
+   exchange of the devices on every layer; without peer access the mixture's kernels write
    into a mailbox in page-locked host memory and the receiving part relays it in front of the
    kernel that waits, so `--split tensor` runs without peer access, same bits as with it; the
    default without peer access stays the split by layers). Each its own pull request
