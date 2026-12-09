@@ -5,7 +5,8 @@ use ares_core::GgmlType;
 
 use crate::WeightLayout;
 use crate::{
-    ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily, PrefillPath, Result,
+    ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily,
+    PrefillPath, Result,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The

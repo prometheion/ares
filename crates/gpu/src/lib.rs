@@ -52,9 +52,9 @@ pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
-    DevicePtr, ENTRY_CELLS, EmbedRows, KeptRows, MatvecPart, MatvecTwo, MergeNorm, NormKind, OutputGate, Precision,
-    PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
-    StepDims, WeightLayout, Wire,
+    DevicePtr, ENTRY_CELLS, EmbedRows, KeptRows, MatvecPart, MatvecTwo, MergeNorm, NormKind,
+    OutputGate, Precision, PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams,
+    SampleBatch, StateFormat, StepDims, WeightLayout, Wire,
 };
 pub use ares_cuda::{Arrival, Arrivals, Departure, Departures, MixerMatrix, ReadWrite};
 pub use ares_cuda::{
