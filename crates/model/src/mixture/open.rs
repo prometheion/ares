@@ -26,6 +26,7 @@ use super::feed::{Feed, Layout, plan_transit};
 use super::invalid;
 use super::load::Role;
 use super::options::ModelOptions;
+use super::part::regions::worker_regions;
 use super::part::{Options, Part, PartSetup, Ports};
 use super::placement::{MARGIN, PartPlan, Placement};
 use super::prune::{self, PruneMask};
@@ -46,8 +47,8 @@ pub(super) fn open_part(
     ledger: &mut Ledger,
     rows: &Arc<HostTable>,
 ) -> Result<Part, ModelError> {
-    let PartPlan { role, first, shares, head } = placement.part(c, index);
-    let setup = PartSetup { index, role, first, shares, head, device, ledger };
+    let PartPlan { role, first, shares, head, peers } = placement.part(c, index);
+    let setup = PartSetup { index, role, first, shares, head, peers, device, ledger };
     let mut part = Part::open(c, w, opts, setup)?;
     part.set_token_rows(rows.clone());
     Ok(part)
@@ -153,23 +154,38 @@ impl Peer {
     }
 }
 
-/// Part `index` of `placement` learns its peer, when two devices share every
-/// layer: where it writes and what the peer computes, and the mixer which
-/// experts are the worker's ([`Placement::others`]).
+/// Part `index` of `placement` learns its peers, when devices share every layer
+/// (`peers[d]` is what device `d`'s part tells the others): a mixer its workers, where it
+/// writes to each and what each computes, and which experts are whose
+/// ([`Placement::peer_owners`]); a worker its mixer and its regions of the mixer's exchange
+/// buffer, which are the workers' in their order (of those that compute a share of a layer's
+/// first half for that half's output).
 pub(super) fn connect(
     part: &mut Part,
     placement: &Placement,
     c: &Config,
     index: usize,
-    peer: Peer,
+    peers: &[Peer],
 ) -> Result<(), ModelError> {
     let Some(tensor) = &placement.tensor else { return Ok(()) };
-    let ports = peer.ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
-    part.set_peer(ports, peer.cores, peer.lent)?;
+    let workers = placement.workers();
+    let link = |d: usize| {
+        let peer = peers.get(d).ok_or_else(|| invalid(format!("no part {d} to exchange with")))?;
+        let ports = peer.ports.ok_or_else(|| invalid("a part that shares layers has no ports"))?;
+        Ok::<_, ModelError>((ports, peer.cores.clone(), peer.lent))
+    };
     if index == tensor.mixer {
-        part.set_owner(&placement.others(c, tensor.mixer))?;
+        let links = workers.iter().map(|w| link(*w)).collect::<Result<Vec<_>, _>>()?;
+        part.set_peers(links, None)?;
+        return part.set_owner(&placement.peer_owners(c));
     }
-    Ok(())
+    let k = workers
+        .iter()
+        .position(|w| *w == index)
+        .ok_or_else(|| invalid(format!("part {index} is neither the mixer nor a worker")))?;
+    let core = |j: usize, i: usize| peers[workers[j]].cores.get(i).copied().unwrap_or(false);
+    let regions = worker_regions(workers.len(), k, part.n_layers(), core);
+    part.set_peers(vec![link(tensor.mixer)?], Some(regions))
 }
 
 /// [`connect`] for the parts of every device, opened on one thread.
@@ -184,7 +200,7 @@ pub(super) fn connect_all(
     }
     let peers: Vec<Peer> = parts.iter().map(Peer::of).collect();
     for (index, part) in parts.iter_mut().enumerate() {
-        connect(part, placement, c, index, peers[1 - index].clone())?;
+        connect(part, placement, c, index, &peers)?;
     }
     Ok(())
 }

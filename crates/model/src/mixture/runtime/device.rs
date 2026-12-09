@@ -3,6 +3,7 @@
 //! [`Flow`] the device threads share.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ares_cuda::{Device, DevicePtr, Event, MAX_BATCH, StepRecord, Stream};
 use ares_runtime::{
@@ -154,10 +155,10 @@ impl Qwen4ExpDevice {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &Device) -> Result<(), ModelError> {
-        if let Some((flags, n, mailbox)) = self.part.exchange_flags()? {
+        if let Some((flags, n)) = self.part.exchange_flags()? {
             // SAFETY: the flags (and the mailbox's) are the part's, which lives until `drop`
             // has closed the exit.
-            let exit = unsafe { Exit::new(device, flags, n, mailbox, self.per_step)? };
+            let exit = unsafe { Exit::new(device, flags, n, self.per_step)? };
             self.flow.open_exit(self.index, exit);
         }
         Ok(())
@@ -416,6 +417,13 @@ impl Qwen4ExpDevice {
                 let (index, routing) = (self.index, &self.routing);
                 let turn = Turn { part, index, env: &env, routing, pass: false };
                 wide_layer(&self.flow, i, &mut [turn])?;
+                // A wide step that is not a pass says how far it has got (#86): the host is
+                // through a layer once the device has routed it and the layer's experts are
+                // brought, so the model's layers before and this part's so far are done. Under
+                // a split the most of the devices' counts is the step's.
+                let done = (self.part.layer_range().start + i + 1) as u64;
+                let share = ares_runtime::share_of(done, self.model_layers as u64);
+                step.share.fetch_max(share, Ordering::Relaxed);
             }
             self.flow.pump()?;
         }

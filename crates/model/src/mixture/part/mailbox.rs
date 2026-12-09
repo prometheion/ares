@@ -1,9 +1,10 @@
-//! The host route of the exchange of two devices that share every layer.
+//! The host route of the exchange of devices that share every layer.
 //!
 //! With peer access a part's kernels write what they send straight into the peer's memory (its
 //! [`Ports`]) and set flags there, which the peer's kernels wait for. Without it (consumer
 //! cards on a driver without peer access) every part that receives has a **mailbox**: page-locked
-//! host memory mapped for both devices, laid out like its ports. The peer's kernels write into
+//! host memory mapped for every device, laid out like its ports (a mixer's exchange buffer
+//! with a region per worker). The peer's kernels write into
 //! the mailbox, unchanged but for the address; the receiving part enqueues a relay
 //! (`Q4Kernels::relay`) right in front of each kernel that waits, which waits for the
 //! mailbox's flags, carries the data to the port the kernel reads and sets the port's flags.
@@ -86,13 +87,15 @@ impl Mailbox {
         self.ports
     }
 
-    /// The flags of the mailbox as the host writes them (`n` `u32`), to let go of a relay whose
-    /// peer will not come.
-    pub(in crate::mixture) fn host_flags(&self, n: u32) -> Result<HostFlags, ModelError> {
-        if n as usize * 4 > self.buffer.len() {
-            return Err(invalid(format!("{n} flags of a mailbox")));
+    /// The flags of the mailbox as the host writes them (`n` `u32` from byte `at`, a region of
+    /// the exchange buffer), to let go of a relay whose peer will not come.
+    pub(in crate::mixture) fn host_flags(&self, at: u64, n: u32) -> Result<HostFlags, ModelError> {
+        if !at.is_multiple_of(4) || at as usize + n as usize * 4 > self.buffer.len() {
+            return Err(invalid(format!("{n} flags of a mailbox at byte {at}")));
         }
-        Ok(HostFlags { ptr: self.buffer.as_ptr().cast_mut().cast(), n })
+        // SAFETY: inside the buffer (checked above).
+        let ptr = unsafe { self.buffer.as_ptr().add(at as usize) }.cast_mut().cast();
+        Ok(HostFlags { ptr, n })
     }
 }
 

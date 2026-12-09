@@ -387,16 +387,31 @@ impl<'g> Session<'g> {
                         .collect()
                 })
                 .collect();
-            let worker = 1 - mixer;
-            let worker_picks = opts
-                .worker_picks
-                .unwrap_or(times[mixer] / (times[0] + times[1]).max(1e-9))
-                .clamp(0.0, 1.0);
-            let mut picks = [1.0 - worker_picks; 2];
-            picks[worker] = worker_picks;
+            // The workers' share of the picks is their speed's share of all devices' (or as
+            // asked), each worker's its speed's share of the workers'.
+            let speed: Vec<f64> = times.iter().map(|t| 1.0 / t.max(1e-12)).collect();
+            let all: f64 = speed.iter().sum();
+            let workers = all - speed[mixer];
+            let default = if times.len() == 2 {
+                times[mixer] / (times[0] + times[1]).max(1e-9)
+            } else {
+                workers / all.max(1e-12)
+            };
+            let worker_picks = opts.worker_picks.unwrap_or(default).clamp(0.0, 1.0);
+            let picks: Vec<f64> = (0..times.len())
+                .map(|d| match d {
+                    d if d == mixer => 1.0 - worker_picks,
+                    _ if times.len() == 2 => worker_picks,
+                    d => worker_picks * speed[d] / workers.max(1e-12),
+                })
+                .collect();
             let expert = layout.shapes[0].slot_bytes().unwrap_or(1 << 20);
-            let uploads = [upload_time(&devices[0], expert)?, upload_time(&devices[1], expert)?];
-            placement.assign(routing, &slots, picks, usize::from(uploads[1] < uploads[0]));
+            let uploads =
+                devices.iter().map(|d| upload_time(d, expert)).collect::<Result<Vec<_>, _>>()?;
+            // What a step misses is owned where an upload is fastest (the first of equals).
+            let tail =
+                (0..uploads.len()).fold(0, |b, d| if uploads[d] < uploads[b] { d } else { b });
+            placement.assign(routing, &slots, &picks, tail);
         }
         open::connect_all(&mut parts, &placement, c)?;
         let mut pinned = Ledger::new("pinned RAM", ram_bytes + (1 << 30));
@@ -877,9 +892,9 @@ impl<'g> Session<'g> {
         Ok(())
     }
 
-    /// The step of two devices that share every layer: each layer is
-    /// enqueued on the mixer and on the worker, which exchange what they
-    /// need between themselves.
+    /// The step of devices that share every layer: each layer is enqueued on
+    /// the mixer and then on its workers in the order of the devices, which
+    /// exchange what they need with the mixer.
     fn enqueue_shared(
         &mut self,
         step: &Step<'_>,
@@ -887,78 +902,83 @@ impl<'g> Session<'g> {
         mut probe: Option<&mut dyn Probe>,
         waited_rows: &mut Duration,
     ) -> Result<u32, Error> {
-        let worker = 1 - mixer;
+        let workers = self.placement.workers();
+        if workers.is_empty() || workers.iter().chain([&mixer]).any(|d| *d >= self.parts.len()) {
+            return Err(Error::invalid("a mixer without its workers, or of other devices"));
+        }
+        // The mixer first, then its workers; in front of and behind a probed
+        // layer every device comes to rest, the workers first.
+        let order: Vec<usize> = std::iter::once(mixer).chain(workers.iter().copied()).collect();
+        let rest: Vec<usize> = workers.iter().copied().chain([mixer]).collect();
         let dims = step.record.dims();
         let rows = dims.n_rows as usize;
         let mut fetched: Option<Vec<u8>> = None;
-        for device in [mixer, worker] {
+        for &device in &order {
             let began = Instant::now();
             self.parts[device].begin(&step_env!(self, step, device, fetched, None))?;
             self.begin_time += began.elapsed();
         }
-        // In front of and behind a probed layer both devices come to rest.
-        let both = [worker, mixer];
         for i in 0..self.c.n_layer {
             if self.parts[mixer].ngram_layer() == Some(i) {
                 Self::fetch_rows(&self.flow, &mut fetched, waited_rows)?;
             }
             if let Some(probe) = probe.as_deref_mut() {
-                self.settle(step, &fetched, &both)?;
+                self.settle(step, &fetched, &rest)?;
                 if let Some(r) = probe.before(i) {
                     self.parts[mixer].write_residual(&r)?;
                 }
             }
-            let (m_env, w_env) = (
-                step_env!(self, step, mixer, fetched, None),
-                step_env!(self, step, worker, fetched, None),
-            );
-            let (first, second) = self.parts.split_at_mut(1);
-            let (m_part, w_part) = if mixer == 0 {
-                (&mut first[0], &mut second[0])
-            } else {
-                (&mut second[0], &mut first[0])
-            };
-            self.flow.enqueue_layer(m_part, mixer, &m_env, i)?;
-            self.flow.enqueue_layer(w_part, worker, &w_env, i)?;
+            let envs: Vec<StepEnv<'_>> =
+                order.iter().map(|&device| step_env!(self, step, device, fetched, None)).collect();
+            // Every part once, in the order of `order`.
+            let mut parts: Vec<Option<&mut Part>> = self.parts.iter_mut().map(Some).collect();
+            let mut parts: Vec<&mut Part> = order
+                .iter()
+                .map(|&device| parts[device].take().expect("every device once"))
+                .collect();
+            for ((part, &device), env) in parts.iter_mut().zip(&order).zip(&envs) {
+                self.flow.enqueue_layer(part, device, env, i)?;
+            }
             if dims.n_rows > MAX_BATCH {
-                let (m_routing, w_routing) = (&self.routing[mixer], &self.routing[worker]);
-                let mut turns = [
-                    Turn {
-                        part: m_part,
-                        index: mixer,
-                        env: &m_env,
-                        routing: m_routing,
+                let mut turns: Vec<Turn<'_, '_>> = parts
+                    .into_iter()
+                    .zip(&order)
+                    .zip(&envs)
+                    .map(|((part, &index), env)| Turn {
+                        part,
+                        index,
+                        env,
+                        routing: &self.routing[index],
                         pass: false,
-                    },
-                    Turn {
-                        part: w_part,
-                        index: worker,
-                        env: &w_env,
-                        routing: w_routing,
-                        pass: false,
-                    },
-                ];
+                    })
+                    .collect();
                 wide_layer(&self.flow, i, &mut turns)?;
             }
             self.flow.pump()?;
             if let Some(probe) = probe.as_deref_mut() {
-                self.settle(step, &fetched, &both)?;
-                self.flow.follow(mixer)?;
-                self.flow.follow(worker)?;
-                let (m, w) = (&self.parts[mixer], &self.parts[worker]);
+                self.settle(step, &fetched, &rest)?;
+                for &device in &order {
+                    self.flow.follow(device)?;
+                }
                 let sum = |mut a: Vec<f32>, b: Vec<f32>| {
                     a.iter_mut().zip(&b).for_each(|(a, b)| *a += b);
                     a
                 };
-                // Each half is the sum of the two devices' shares; the
-                // worker's share of the experts is what it sent last.
-                let none = || vec![0.0f32; rows * self.c.n_embd];
-                let core = sum(
-                    if m.has_core(i) { m.read_core_out(rows)? } else { none() },
-                    if w.has_core(i) { w.read_core_out(rows)? } else { none() },
-                );
-                let ffn = sum(m.read_ffn_out(rows)?, m.read_peer_partial(rows)?);
-                // Both records keep every row's picks.
+                // Each half is the sum of the devices' shares; a worker's
+                // share of the experts is what it sent last, into its region
+                // of the mixer's exchange buffer.
+                let mut core = vec![0.0f32; rows * self.c.n_embd];
+                for &device in &order {
+                    if self.parts[device].has_core(i) {
+                        core = sum(core, self.parts[device].read_core_out(rows)?);
+                    }
+                }
+                let m = &self.parts[mixer];
+                let mut ffn = m.read_ffn_out(rows)?;
+                for region in 0..workers.len() {
+                    ffn = sum(ffn, m.read_peer_partial(rows, region)?);
+                }
+                // Every record keeps every row's picks.
                 let out = LayerOut {
                     residual: &m.read_residual(rows)?,
                     core: &core,
@@ -968,9 +988,11 @@ impl<'g> Session<'g> {
                 probe.after(i, out);
             }
         }
-        self.parts[worker].end(&step_env!(self, step, worker, fetched, None))?;
+        for &device in &workers {
+            self.parts[device].end(&step_env!(self, step, device, fetched, None))?;
+        }
         let n_out = self.parts[mixer].end(&step_env!(self, step, mixer, fetched, None))?;
-        for device in [mixer, worker] {
+        for &device in &order {
             self.done[device].record(&self.streams[device])?;
         }
         Ok(n_out)

@@ -496,12 +496,6 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
                 kind.name()
             )));
         }
-        Some(SplitKind::Tensor) if held.len() != 2 => {
-            return Err(refuse(format!(
-                "--split tensor puts two devices on every layer, and {} are named",
-                held.len()
-            )));
-        }
         _ => {}
     }
     if options.split == Some(SplitKind::Single) && held.len() > 1 {
@@ -1129,7 +1123,9 @@ pub(super) fn outlook(
         })
         .collect();
     let sms: Vec<u32> = devices.iter().map(|device| device.multiprocessors).collect();
-    let faster = usize::from(devices.len() > 1 && devices[1].bandwidth > devices[0].bandwidth);
+    // The device of the most bandwidth (the first of equals).
+    let faster = (0..devices.len())
+        .fold(0, |b, d| if devices[d].bandwidth > devices[b].bandwidth { d } else { b });
     let window_rows = if drafter_bytes > 0 { MAX_ROWS } else { 0 };
     let base = Options {
         kv: options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8)),
@@ -1150,12 +1146,12 @@ pub(super) fn outlook(
     let base = Options { max_rows: rows, own_rows: rows, ..base };
     let place = |opts: &Options| {
         // Two devices share every layer by default where they reach each other's memory, and
-        // through host memory where `--split tensor` asks for it.
+        // through host memory, or more devices, where `--split tensor` asks for it.
         let route = if peers { ares_cuda::Route::Peer } else { ares_cuda::Route::Host };
         let shared = match options.split {
             Some(SplitKind::Layer) => None,
             Some(SplitKind::Tensor) => Some(route),
-            _ => peers.then_some(route),
+            _ => peers.then_some(route).filter(|_| devices.len() == 2),
         };
         place_for(gguf, &config, opts, &memory, shared, faster).map_err(failed)
     };
@@ -1250,8 +1246,9 @@ fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
         "plan: {} ({why_split})",
         match &placement.tensor {
             Some(tensor) => format!(
-                "both devices on every layer: device {} holds the streams and runs the mixers, \
-                 the other {}",
+                "{} devices on every layer: device {} holds the streams and runs the mixers, \
+                 every other {}",
+                held.len(),
                 held[tensor.mixer].device.ordinal(),
                 match (tensor.choice.core_share >= 1.0, tensor.choice.shared_on_mixer) {
                     (true, true) => "holds and computes the experts it owns, nothing else",
@@ -1502,7 +1499,7 @@ fn expert_prune(
 }
 
 /// Says what the trial of the second device's role measured, when `placement`
-/// made one (both devices on every layer, the role not remembered).
+/// made one (every device on every layer, the role not remembered).
 fn log_trial(placement: &Placement, held: &[Held]) {
     let Some((tensor, trial)) =
         placement.tensor.as_ref().and_then(|t| Some((t, t.trial.as_ref()?)))
@@ -1560,7 +1557,7 @@ fn log_trial(placement: &Placement, held: &[Held]) {
 }
 
 /// The spread that places the model again as `placement` does: its split of
-/// two devices that share every layer, measured or given.
+/// devices that share every layer, measured or given.
 fn pinned(spread: Spread, placement: &Placement) -> Spread {
     match &placement.tensor {
         Some(tensor) => Spread::Tensor {
@@ -1572,7 +1569,7 @@ fn pinned(spread: Spread, placement: &Placement) -> Spread {
     }
 }
 
-/// The split of two devices that share every layer as a load measured it,
+/// The split of devices that share every layer as a load measured it,
 /// kept in a file next to the prompt cache's stores, by model file and for
 /// the devices it was measured on.
 struct SavedSpread {
@@ -1597,7 +1594,7 @@ impl SavedSpread {
         let value = |key: &str| {
             text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' ').map(str::trim))
         };
-        if devices.len() != 2 || value("devices")? != Self::devices(devices) {
+        if devices.len() < 2 || value("devices")? != Self::devices(devices) {
             return None;
         }
         let choice = TensorChoice {

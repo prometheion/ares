@@ -508,7 +508,7 @@ impl Part {
         if let Some(Some(Pending::Moe { exchange: Some(at), .. })) =
             self.pass.as_mut().and_then(|p| p.pending.get_mut(m))
         {
-            *at = no;
+            at.no = no;
         }
     }
 

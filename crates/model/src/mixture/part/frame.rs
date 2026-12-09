@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, CacheGeometry, DevicePtr, IndexerShape, Kernels, ListHandOver, MAX_BATCH,
-    NgramShape, PlanConfig, Q4Kernels, RecurrentShape,
+    CacheFormat, CacheGeometry, Departures, DevicePtr, IndexerShape, Kernels, ListHandOver,
+    MAX_BATCH, NgramShape, PlanConfig, Q4Kernels, RecurrentShape,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -21,6 +21,10 @@ use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 use crate::qwen4exp::Config;
 
+/// The lists of a mixer's departures per layer ([`Frame::departure_bytes`]): the input of
+/// the recurrent half, the experts' input, the route record.
+pub(super) const DEPARTURE_LISTS: usize = 3;
+
 /// What a part is and holds: its role and, per layer from `first` on, its
 /// share.
 #[derive(Clone, Debug)]
@@ -29,6 +33,8 @@ pub(crate) struct PartShape {
     pub first: usize,
     pub shares: Vec<LayerShare>,
     pub head: bool,
+    /// How many devices the part exchanges with on every layer ([`super::super::PartPlan`]).
+    pub peers: usize,
 }
 
 impl PartShape {
@@ -39,6 +45,7 @@ impl PartShape {
             first: layers.start,
             shares: layers.map(|l| LayerShare::whole(c, l)).collect(),
             head,
+            peers: 0,
         }
     }
 }
@@ -419,9 +426,15 @@ pub(crate) struct Frame {
     pub(super) ng: Option<NgramShape>,
     pub(super) plan_config: PlanConfig,
     /// The flags of the exchange with a peer and the bytes of the exchange
-    /// buffer (flags, then a partial output); 0 for a whole part.
+    /// buffer, a region per peer (flags, then a partial output), and of one
+    /// region; 0 for a whole part.
     pub(super) x_flags: u32,
-    pub(super) x_bytes: u64,
+    pub(in crate::mixture) x_bytes: u64,
+    pub(in crate::mixture) x_region: u64,
+    /// Bytes of a mixer's lists of where its kernels write into its workers
+    /// (`ares_cuda::Departures`): per layer one for the input of the recurrent
+    /// half, one for the experts' input and one for the route record.
+    pub(in crate::mixture) departure_bytes: u64,
     /// Bytes of the mixed input of a half block as a mixer pushes it in a wide step (`m_raw`
     /// of the widest step); 0 when steps have at most [`MAX_BATCH`] rows.
     pub(super) m_raw_bytes: u64,
@@ -773,6 +786,11 @@ impl Frame {
 
         // A flag per block of a read, and one for a route record.
         let x_flags = Q4Kernels::read_flags(opts.max_rows, c.n_embd as u32) + 16;
+        let x_region = if shape.role == Role::Whole {
+            0
+        } else {
+            (u64::from(x_flags) * 4).next_multiple_of(64) + rows * n * 4
+        };
 
         // What the host sends with a step.
         let inbox = Inbox::lay_out(opts, n, &geo, &ix, ng.as_ref(), any_attention, any_ngram);
@@ -809,10 +827,13 @@ impl Frame {
             plan_config,
             x_flags,
             m_raw_bytes: if opts.max_rows > MAX_BATCH { rows * n * 4 } else { 0 },
-            x_bytes: if shape.role == Role::Whole {
-                0
+            x_bytes: x_region * shape.peers as u64,
+            x_region,
+            departure_bytes: if shape.role == Role::Mixer {
+                (shape.shares.len() * DEPARTURE_LISTS * shape.peers) as u64
+                    * Departures::ENTRY_BYTES
             } else {
-                (u64::from(x_flags) * 4).next_multiple_of(64) + rows * n * 4
+                0
             },
             owner_bytes: if shape.role == Role::Mixer {
                 (shape.shares.len() as u64 * c.experts().count as u64).next_multiple_of(64)
@@ -896,6 +917,7 @@ impl Frame {
             + self.inbox.len
             + self.tables_bytes(opts)
             + self.x_bytes
+            + self.departure_bytes
             + self.owner_bytes
             + self.exact_device
             + self.predict_bytes()

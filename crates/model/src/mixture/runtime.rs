@@ -208,7 +208,7 @@ impl Qwen4Exp {
         let mut far_bytes = 0;
         let mut declared = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {
-            let PartPlan { role, first, shares, head } = placement.part(&config, index);
+            let PartPlan { role, first, shares, head, peers } = placement.part(&config, index);
             let layers = shares.len();
             // The part that holds the n-gram block drives the feed of its rows,
             // whose checkpoint keeps what the feed knows of a sequence.
@@ -217,7 +217,7 @@ impl Qwen4Exp {
                     .ngram
                     .as_ref()
                     .is_some_and(|g| (first..first + layers).contains(&g.layer));
-            let shape = PartShape { role, first, shares, head };
+            let shape = PartShape { role, first, shares, head, peers };
             let frame = Frame::new(&config, &opts.part, &shape, device.info().multiprocessors)?;
             far_bytes += frame.page_parts().0;
             let mut part = frame.declared(&opts.part);
@@ -733,7 +733,8 @@ impl Qwen4Exp {
         );
         out.extend_from_slice(settings.as_bytes());
         for device in 0..self.placement.n_devices() {
-            let PartPlan { role, first, shares, head } = self.placement.part(&self.config, device);
+            let PartPlan { role, first, shares, head, .. } =
+                self.placement.part(&self.config, device);
             out.push(0xff);
             out.extend_from_slice(format!("{role:?} {first} {head}").as_bytes());
             for share in shares {

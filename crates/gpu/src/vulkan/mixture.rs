@@ -10,7 +10,7 @@ use ares_vulkan::Stream;
 
 use super::{Vulkan, vk};
 use crate::{
-    Arrival, Departure, DevicePtr, ExpertChoice, ExpertSample, ExpertShape, InRamPrice,
+    Arrival, Departure, Departures, DevicePtr, ExpertChoice, ExpertSample, ExpertShape, InRamPrice,
     MixerMatrix, Prune, PruneLayer, PruneRule, PruneWeights, ReadWrite, Result,
 };
 
@@ -628,7 +628,7 @@ impl crate::MixerKernels<Vulkan> for ares_vulkan::Q4Kernels {
         rank: u32,
         eps: f32,
     ) -> Result<()> {
-        if write.is_some_and(|w| w.peer.is_some()) {
+        if write.is_some_and(|w| w.peers.is_some()) {
             return Err(no_peer(self));
         }
         let write = write.map(|w| ares_vulkan::ReadWrite { own: w.own.map(vk), inj: vk(w.inj) });
@@ -662,13 +662,13 @@ impl crate::MixerKernels<Vulkan> for ares_vulkan::Q4Kernels {
         up: MixerMatrix,
         act: DevicePtr,
         inj: Option<DevicePtr>,
-        peer: Option<Departure>,
+        peers: Option<Departures>,
         rows: u32,
         hc: u32,
         n: u32,
         rank: u32,
     ) -> Result<()> {
-        if peer.is_some() {
+        if peers.is_some() {
             return Err(no_peer(self));
         }
         // SAFETY: as above.
@@ -739,7 +739,7 @@ impl crate::ExchangeKernels<Vulkan> for ares_vulkan::Q4Kernels {
         _record: DevicePtr,
         _owner: DevicePtr,
         _own: DevicePtr,
-        _peer: Departure,
+        _peers: Departures,
         _zero: Option<(DevicePtr, u32)>,
         _cap: u32,
     ) -> Result<()> {
