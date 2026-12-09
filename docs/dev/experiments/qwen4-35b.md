@@ -1326,6 +1326,31 @@ So on two cards the block pays in answers by a third and more, and costs prompts
 (no cost that is sure, whatever the gain) leaves it out for that. Whether a sure cost of a few per cent in
 prompts may buy a sure gain of a third in answers is the owner's to decide (#192); the rule is unchanged here.
 
+## The new block by default, and a small prompt cost allowed (2026-12-09, branch `model/35b-mtp-on`, #192)
+
+The owner's decisions: the table's quants move to revision 252c8a4e (the new block in them), the files of
+85a51187 load by name as well (with the older block, drafting with none by default), and the first load's
+weigh keeps a drafter whose prompts or short answers are surely slower by at most 5 % where its answers are
+faster, at the least, by four times that (`COST`, `GAIN_PER_COST` in `load/acceptance.rs`). Release build
+at 8b92a25d, UD-Q4_K_XL by name on both cards, `--context 65536 --parallel 1 --kv q8 --ram 14G`, a fresh
+models directory each, the files there without markers (hashed once at the load). Logs:
+`/var/tmp/ares-mtpdefault2/runs/first-{new,old}.*`.
+
+- **The new block** (the grafted file of the section above, sha256 df7f699d..., the table's): hashed and
+  accepted; forms 1.68 / Q2 1.55 / Q4 1.56 drafts of three, the block as it is kept. The weigh (load 1.40 at
+  the start, `quiet.sh exclusive`): answers +43.1 % (+21.8 % at the least) and +40.6 % (+25.0 %), prompts
+  -5.1 % and -4.3 %, short answers not slower. The first measurement's cost is beyond the rule (5.1 %), the
+  second's within it, so the two disagree and the default stands: the block drafts. Ready after 280 s. Then
+  1k decode 105, 127, 133 tok/s at 57 to 77 % of drafts accepted, 32k decode 72.5 tok/s.
+- This run had no peer access between the cards (the log: "the devices exchange through page-locked host
+  memory"); the run of the section above had it, with prompts 1.9 to 3.3 % slower. Without peer access the
+  prompt cost is larger and sits at the rule's edge.
+- **A file of 85a51187** (the older block, sha256 c70ce391...): hashed and accepted by its older sha256, no
+  `NotTheFile`; the load says once that it carries the older block and drafts with none by default; no form
+  measurement, no weigh. Ready after 47 s; 1k decode 81 to 84 tok/s, no drafts.
+- The first try of both failed before the fetch with "--drafters mtp: (a model that is not there)": the
+  check over the hollow header opened the model file to read its block (fixed in 8b92a25d).
+
 ## The dense part's small launches in pairs (2026-12-09, branch `cuda/small-launches-fused`, #265)
 
 `Kernels::matvec_two` runs two decode products of one input in one launch, with the bits of the
