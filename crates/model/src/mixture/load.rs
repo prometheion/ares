@@ -19,13 +19,14 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Device, DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
 use ares_gpu::{Arena as DeviceArena, Cuda};
+use ares_gpu::{DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::invalid;
+use crate::mixture::backend::prelude::*;
 use crate::pipeline::weights::Arena;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{
@@ -439,7 +440,11 @@ pub(crate) fn head_bytes(w: &Weights<'_>) -> u64 {
 
 impl Layout<'_> {
     /// The device memory of the arena laid out, `len` bytes, cut where its tensors begin.
-    fn allocate(&self, device: &Device, len: u64) -> Result<DeviceArena<Cuda>, ModelError> {
+    fn allocate<B: MixtureGpu>(
+        &self,
+        device: &B::Device,
+        len: u64,
+    ) -> Result<DeviceArena<B>, ModelError> {
         let starts: Vec<u64> = self.arena.items.iter().map(|item| item.at).collect();
         Ok(DeviceArena::new(device, len, &starts)?)
     }
@@ -447,10 +452,10 @@ impl Layout<'_> {
 
 /// The dense weights of one device.
 #[derive(Debug)]
-pub(crate) struct DeviceWeights {
+pub(crate) struct DeviceWeights<B: MixtureGpu = Cuda> {
     /// The arena, in buffers cut where tensors begin as [`DeviceArena`] does on every
     /// backend (one buffer on CUDA, whose buffers have no limit below its memory).
-    arena: DeviceArena<Cuda>,
+    arena: DeviceArena<B>,
     pub layers: Vec<LayerW>,
     pub head: Option<HeadW>,
     /// The input projections of an MTP block; `None` for a part of the model.
@@ -461,7 +466,7 @@ pub(crate) struct DeviceWeights {
     upload: Duration,
 }
 
-impl DeviceWeights {
+impl<B: MixtureGpu> DeviceWeights<B> {
     /// The address of offset `at` of the arena.
     pub fn at(&self, at: u64) -> DevicePtr {
         self.arena.ptr(at)
@@ -494,7 +499,7 @@ impl DeviceWeights {
     /// orders them), after reserving them in the ledger.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
         c: &Config,
         w: &Weights<'_>,
@@ -513,7 +518,7 @@ impl DeviceWeights {
         let head = head.then(|| layout.head(w, order));
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp dense weights", len)?;
-        let arena = layout.allocate(device, len)?;
+        let arena = layout.allocate::<B>(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
         for item in &layout.arena.items {
@@ -534,7 +539,7 @@ impl DeviceWeights {
     /// and its own final mixer. Its output head is `output`, the model's, which
     /// is on `device` already.
     pub fn load_block(
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
         c: &Config,
         w: &MtpWeights<'_>,
@@ -546,7 +551,7 @@ impl DeviceWeights {
         let mtp_in = layout.mtp_in(w)?;
         let len = layout.arena.bytes();
         ledger.reserve("qwen4exp MTP block weights", len)?;
-        let arena = layout.allocate(device, len)?;
+        let arena = layout.allocate::<B>(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
         for item in &layout.arena.items {

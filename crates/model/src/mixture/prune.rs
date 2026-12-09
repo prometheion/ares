@@ -26,16 +26,18 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, NearEntry, PinnedBuffer, Prune, PruneLayer, Stream};
+use ares_gpu::{NearEntry, Prune, PruneLayer};
 use ares_runtime::ModelError;
-use ares_runtime::expert_store::{CudaSlots, ExpertNeighbours, ExpertStore};
+use ares_runtime::expert_store::{ExpertNeighbours, ExpertStore, Slots};
 
 use super::feed::Layout;
 use super::placement::Placement;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
+use ares_gpu::Cuda;
 
 /// The pruning a model is opened with: the dial, and for
-/// [`ares_cuda::PruneRule::Similar`] the table of similar experts.
+/// [`ares_gpu::PruneRule::Similar`] the table of similar experts.
 #[derive(Clone, Debug)]
 pub struct PruneSetup {
     pub prune: Prune,
@@ -46,30 +48,30 @@ pub struct PruneSetup {
 /// model, as the host writes it at the start of a step. Two buffers take
 /// turns: the copies a step enqueued from one are done before the step after
 /// the next writes it again.
-pub struct PruneMask {
+pub struct PruneMask<B: MixtureGpu = Cuda> {
     n_layers: usize,
     n_experts: usize,
-    inner: Mutex<MaskInner>,
+    inner: Mutex<MaskInner<B>>,
 }
 
-struct MaskInner {
-    buffers: [PinnedBuffer; 2],
+struct MaskInner<B: MixtureGpu = Cuda> {
+    buffers: [B::PinnedBuffer; 2],
     current: usize,
 }
 
-impl std::fmt::Debug for PruneMask {
+impl<B: MixtureGpu> std::fmt::Debug for PruneMask<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PruneMask").field("layers", &self.n_layers).finish_non_exhaustive()
     }
 }
 
-impl PruneMask {
+impl<B: MixtureGpu> PruneMask<B> {
     /// A mask of `n_layers` layers of `n_experts` experts, every expert held
     /// until the store first writes it at the start of a step: nothing is
     /// pruned before.
-    pub fn new(device: &Device, n_layers: usize, n_experts: usize) -> Result<Self, ModelError> {
+    pub fn new(device: &B::Device, n_layers: usize, n_experts: usize) -> Result<Self, ModelError> {
         let len = (n_layers * n_experts).max(1);
-        let mut buffers = [PinnedBuffer::new(device, len)?, PinnedBuffer::new(device, len)?];
+        let mut buffers = [B::PinnedBuffer::new(device, len)?, B::PinnedBuffer::new(device, len)?];
         for buffer in &mut buffers {
             // SAFETY: the buffer is `len` bytes and nothing reads it yet.
             unsafe { buffer.as_mut_ptr().write_bytes(1, len) };
@@ -82,7 +84,7 @@ impl PruneMask {
         2 * (n_layers * n_experts).max(1) as u64
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, MaskInner> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MaskInner<B>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -90,7 +92,7 @@ impl PruneMask {
     /// current and makes it current. Call it when a step begins, before any
     /// part enqueues the step.
     /// With `paused`, every expert counts as held and the step prunes nothing.
-    pub(super) fn build(&self, store: &ExpertStore<CudaSlots>, layout: &Layout, paused: bool) {
+    pub(super) fn build(&self, store: &ExpertStore<Slots<B>>, layout: &Layout, paused: bool) {
         let mut inner = self.lock();
         let next = 1 - inner.current;
         let n = self.n_experts;
@@ -119,8 +121,8 @@ impl PruneMask {
     /// device, alive until the copy has run.
     unsafe fn enqueue(
         &self,
-        stream: &Stream,
-        dst: ares_cuda::DevicePtr,
+        stream: &B::Stream,
+        dst: ares_gpu::DevicePtr,
         layers: Range<usize>,
     ) -> Result<(), ModelError> {
         let inner = self.lock();
@@ -136,23 +138,23 @@ impl PruneMask {
 /// The pruning of one part that routes: the dial, its layers' bytes of the
 /// mask on its device, and its layers' table of similar experts.
 #[derive(Debug)]
-pub(super) struct PartPrune {
+pub(super) struct PartPrune<B: MixtureGpu = Cuda> {
     prune: Prune,
     layers: Range<usize>,
     n_experts: u32,
-    cached: DeviceBuffer,
-    near: Option<(DeviceBuffer, u32)>,
-    mask: Option<Arc<PruneMask>>,
+    cached: B::DeviceBuffer,
+    near: Option<(B::DeviceBuffer, u32)>,
+    mask: Option<Arc<PruneMask<B>>>,
     /// The bytes come from the layer's slot table on the device at the start of every step
     /// ([`PartPrune::drafter`]), not from the host's mask.
     from_table: bool,
 }
 
-impl PartPrune {
+impl<B: MixtureGpu> PartPrune<B> {
     /// The tables of the part that routes `layers` of a model with
     /// `n_experts` experts per layer, reserved in `ledger`.
     pub(super) fn new(
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
         setup: &PruneSetup,
         layers: Range<usize>,
@@ -160,7 +162,7 @@ impl PartPrune {
     ) -> Result<Self, ModelError> {
         let cached_bytes = (layers.len() * n_experts).max(1) as u64;
         ledger.reserve("qwen4exp pruning: experts in a tier", cached_bytes)?;
-        let cached = DeviceBuffer::new(device, cached_bytes)?;
+        let cached = B::DeviceBuffer::new(device, cached_bytes)?;
         // Every expert held until a mask is attached: nothing is pruned.
         cached.write(0, &vec![1u8; cached_bytes as usize])?;
         let near = match &setup.near {
@@ -188,7 +190,7 @@ impl PartPrune {
                 }
                 let len = (bytes.len() as u64).max(8);
                 ledger.reserve("qwen4exp pruning: similar experts", len)?;
-                let buffer = DeviceBuffer::new(device, len)?;
+                let buffer = B::DeviceBuffer::new(device, len)?;
                 buffer.write(0, &bytes)?;
                 Some((buffer, count as u32))
             }
@@ -210,16 +212,16 @@ impl PartPrune {
     /// renormalised, by the bytes of the layer's slot table at the start of every link
     /// (`ExpertKernels::present`). One layer of `n_experts` experts, reserved in `ledger`.
     pub(super) fn drafter(
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
         n_experts: usize,
     ) -> Result<Self, ModelError> {
         let bytes = n_experts.max(1) as u64;
         ledger.reserve("qwen4exp drafter: experts in VRAM", bytes)?;
-        let cached = DeviceBuffer::new(device, bytes)?;
+        let cached = B::DeviceBuffer::new(device, bytes)?;
         let prune = Prune {
-            weights: ares_cuda::PruneWeights::Renormalise,
-            ..Prune::new(ares_cuda::PruneRule::Skip, 0)
+            weights: ares_gpu::PruneWeights::Renormalise,
+            ..Prune::new(ares_gpu::PruneRule::Skip, 0)
         };
         Ok(Self {
             prune,
@@ -237,7 +239,7 @@ impl PartPrune {
         self.from_table
     }
 
-    pub(super) fn set_mask(&mut self, mask: Arc<PruneMask>) {
+    pub(super) fn set_mask(&mut self, mask: Arc<PruneMask<B>>) {
         self.mask = Some(mask);
     }
 
@@ -246,7 +248,7 @@ impl PartPrune {
     }
 
     /// A step begins: the mask of its start comes onto the device.
-    pub(super) fn begin(&self, stream: &Stream) -> Result<(), ModelError> {
+    pub(super) fn begin(&self, stream: &B::Stream) -> Result<(), ModelError> {
         let Some(mask) = &self.mask else { return Ok(()) };
         // SAFETY: the buffer holds the part's layers.
         unsafe { mask.enqueue(stream, self.cached.ptr(), self.layers.clone()) }
@@ -255,7 +257,7 @@ impl PartPrune {
     /// Where the pruning of the part's layer `i` reads.
     pub(super) fn layer(&self, i: usize) -> PruneLayer {
         let (near, near_count) =
-            self.near.as_ref().map_or((ares_cuda::DevicePtr::NULL, 0), |(b, n)| (b.ptr(), *n));
+            self.near.as_ref().map_or((ares_gpu::DevicePtr::NULL, 0), |(b, n)| (b.ptr(), *n));
         let per_layer = u64::from(self.n_experts);
         PruneLayer {
             cached: self.cached.ptr().offset(i as u64 * per_layer),

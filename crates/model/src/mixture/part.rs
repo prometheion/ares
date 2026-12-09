@@ -49,13 +49,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{
-    ActivationForm, Arrival, Arrivals, AttentionKernels, AttentionShape, AttnRow, CacheFormat,
-    CommitSet, Departure, Departures, Device, DeviceBuffer, DevicePtr, ENTRY_CELLS, Event,
-    ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample, ExpertShape, KeptRows, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MAX_BATCH, MixerMatrix, PinnedBuffer, Plan, Planner,
-    Precision, Q4Kernels, ReadWrite, RopeParams, Route, Segment, SelectionRule, StateFormat,
-    StepRecord, Stream, WeightLayout,
+use ares_gpu::{
+    ActivationForm, Arrival, Arrivals, AttentionShape, CacheFormat, CommitSet, Departure,
+    Departures, DevicePtr, ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows,
+    KeyFormat, ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, Precision, ReadWrite, RopeParams,
+    Route, Segment, SelectionRule, StateFormat, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -97,6 +95,7 @@ use crate::blocks::recurrent::{self, Recurrent};
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::arch::{self, Core};
 use crate::qwen4exp::weights::{Moe, Weights};
@@ -313,13 +312,13 @@ const BETWEEN: [bool; 8] = [false, false, false, false, false, true, false, fals
 /// mixture's phases).
 pub type Profile = crate::pipeline::profile::Profile<8>;
 
-type Marks = crate::pipeline::profile::Marks<ares_gpu::Cuda, 8>;
+type Marks<B> = crate::pipeline::profile::Marks<B, 8>;
 
 /// One step, as a part needs it.
 #[derive(Clone, Copy)]
-pub struct StepEnv<'a> {
+pub struct StepEnv<'a, B: MixtureGpu = Cuda> {
     /// The stream the step is enqueued on.
-    pub stream: &'a Stream,
+    pub stream: &'a B::Stream,
     /// The step record: segments, tokens, positions, the rows whose logits
     /// are wanted.
     pub record: &'a StepRecord,
@@ -350,7 +349,7 @@ pub struct StepEnv<'a> {
     pub replay: &'a [Range<u32>],
 }
 
-impl std::fmt::Debug for StepEnv<'_> {
+impl<B: MixtureGpu> std::fmt::Debug for StepEnv<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepEnv").field("dims", &self.record.dims()).finish_non_exhaustive()
     }
@@ -484,8 +483,8 @@ struct Crossing {
 }
 
 /// The attention plan of a step on the device.
-struct StepPlan {
-    plan: Plan,
+struct StepPlan<B: MixtureGpu = Cuda> {
+    plan: B::Plan,
     /// What the hand-over of each row's lists reads, when the lists are made
     /// on the device; `None` for a plan the planner made for dense rows.
     hands: Option<Vec<ListHandOver>>,
@@ -497,7 +496,7 @@ struct StepPlan {
 }
 
 /// One device's part of the model.
-pub struct Part {
+pub struct Part<B: MixtureGpu = Cuda> {
     index: usize,
     role: Role,
     /// Whether the part starts the residual from the embeddings.
@@ -507,14 +506,14 @@ pub struct Part {
     /// Which of the two residual buffers holds the residual.
     flipped: bool,
     opts: Options,
-    device: Device,
-    kernels: Kernels,
-    layers: LayerKernels,
-    q4: Q4Kernels,
-    attention: Option<AttentionKernels>,
-    experts: ExpertKernels,
-    side: Stream,
-    w: DeviceWeights,
+    device: B::Device,
+    kernels: B::Kernels,
+    layers: B::LayerKernels,
+    q4: crate::mixture::backend::Q4<B>,
+    attention: Option<B::AttentionKernels>,
+    experts: B::ExpertKernels,
+    side: B::Stream,
+    w: DeviceWeights<B>,
     f: Frame,
     // Model sizes.
     n: u32,
@@ -528,7 +527,7 @@ pub struct Part {
     rope: RopeParams,
     attn_shape: AttentionShape,
     /// The scratch the part keeps for good, laid out as `f.own`.
-    scratch: DeviceBuffer,
+    scratch: B::DeviceBuffer,
     /// Where the scratch of the running step starts: `scratch`, or the VRAM
     /// lent for a step wider than it, laid out as `lent_s` (`f.s` is the
     /// layout of the running step).
@@ -546,51 +545,51 @@ pub struct Part {
     far_reach: u32,
     /// The slot arena: per sequence slot the recurrent state, the carried
     /// keys of the indexer and the n-gram history.
-    state: Arena,
-    tables: DeviceBuffer,
+    state: Arena<B>,
+    tables: B::DeviceBuffer,
     /// The tables as the host last wrote them, in page-locked memory, which
     /// the copies of an update read; and the entries of the attention tables
     /// for the planner.
-    tables_host: PinnedBuffer,
+    tables_host: B::PinnedBuffer,
     entries: Vec<u32>,
     /// The K/V group of the part's attention layers: their exact pool, the
     /// entries of the table that name it, and the rules of their rows.
-    kv: Option<kv::Group>,
+    kv: Option<kv::Group<B>>,
     /// The recurrent layers: their state's format and a draft window's kept
     /// inputs.
-    rec: Recurrent,
+    rec: Recurrent<B>,
     /// The raw keys of the indexer that a draft window keeps.
-    kept_raw: Option<DeviceBuffer>,
-    records: DeviceBuffer,
+    kept_raw: Option<B::DeviceBuffer>,
+    records: B::DeviceBuffer,
     /// Per layer the input rows of its mixture of experts as activations.
-    acts: DeviceBuffer,
+    acts: B::DeviceBuffer,
     /// What the host reads of the routers: the records and the rows.
-    board: Arc<Board>,
-    routed: Vec<Event>,
-    inbox_host: PinnedBuffer,
-    inbox: DeviceBuffer,
+    board: Arc<Board<B>>,
+    routed: Vec<B::Event>,
+    inbox_host: B::PinnedBuffer,
+    inbox: B::DeviceBuffer,
     /// For a part whose steps follow each other without the host waiting (an
     /// MTP block's): buffers the records and plans are sent from in turn, the
     /// event behind each one's copy, and the next to use.
-    inbox_ring: Vec<(PinnedBuffer, Event)>,
+    inbox_ring: Vec<(B::PinnedBuffer, B::Event)>,
     ring_at: usize,
-    logits_host: PinnedBuffer,
+    logits_host: B::PinnedBuffer,
     expert_at: Vec<ExpertAt>,
     /// The plan of the step being enqueued.
-    plan: Option<StepPlan>,
+    plan: Option<StepPlan<B>>,
     /// The output of the last half block, not yet written to the residual
     /// (or, on a worker, not yet sent).
     pending: Option<Pending>,
     /// The step being enqueued only writes keys ([`Part::begin_keys`]).
     keys_step: bool,
     /// The flags and the partial output a peer writes here.
-    exchange: Option<DeviceBuffer>,
+    exchange: Option<B::DeviceBuffer>,
     /// Where the peer writes on the host route (devices without peer access), which the
     /// part relays to its ports ([`mailbox`]); `None` on the peer route.
-    mailbox: Option<Mailbox>,
+    mailbox: Option<Mailbox<B>>,
     /// Per layer and expert, which worker owns the expert (a mixer's: 0 for its own, `k + 1`
     /// for worker `k`).
-    owner: Option<DeviceBuffer>,
+    owner: Option<B::DeviceBuffer>,
     /// The devices the part exchanges with, in the order of the devices: a mixer's workers,
     /// a worker's mixer.
     peers: Vec<PeerLink>,
@@ -598,44 +597,44 @@ pub struct Part {
     /// attention half (they are the first of the layer's list of departures).
     core_peers: Vec<u32>,
     /// A mixer's lists of departures ([`Frame::departure_bytes`]).
-    departures: Option<DeviceBuffer>,
+    departures: Option<B::DeviceBuffer>,
     /// A worker's regions of the mixer's exchange buffer: per layer the one its share of the
     /// recurrent half goes to, and the one its experts' output goes to.
     regions: Option<(Vec<u32>, u32)>,
     /// The record of a step whose deferred segments wait for their commit,
     /// and the slot of each of its segments and whether it was direct.
     deferred: Option<(StepRecord, Vec<(u32, bool)>)>,
-    status_host: PinnedBuffer,
+    status_host: B::PinnedBuffer,
     status_pending: bool,
     /// Recorded behind the copy of the status word.
-    status_copied: Event,
-    marks: Option<Marks>,
+    status_copied: B::Event,
+    marks: Option<Marks<B>>,
     /// What steps wider than the decode kernels take need; `None` when no step has more
     /// than [`MAX_BATCH`] rows.
-    wide_state: Option<wide::State>,
+    wide_state: Option<wide::State<B>>,
     /// A prompt read layer by layer (`pass.rs`), while one is open.
-    pass: Option<pass::State>,
+    pass: Option<pass::State<B>>,
     /// The page-locked buffers a pass sends its inbox from, taken when the part
     /// is opened ([`Part::prepare_passes`]) and kept by the first pass.
-    pass_ring: Vec<(PinnedBuffer, Event)>,
+    pass_ring: Vec<(B::PinnedBuffer, B::Event)>,
     /// What a part that runs the model's MTP block needs besides a layer.
-    mtp: Option<mtp::State>,
+    mtp: Option<mtp::State<B>>,
     /// The pruning of the routers of a part that routes.
-    prune: Option<PartPrune>,
+    prune: Option<PartPrune<B>>,
     /// The predictions of the picks of the next layers, for a part that routes.
-    predict: Option<predict::State>,
+    predict: Option<predict::State<B>>,
     /// A DFlash drafter, on the part that holds the streams and the head.
-    dflash: Option<crate::dflash::Drafter>,
+    dflash: Option<crate::dflash::Drafter<B>>,
     /// The token embedding table on the host, for the part that embeds.
     token_rows: Option<Arc<HostTable>>,
     /// Rows of the next step that another source computed (`blocks/rows.rs`).
     spliced: Vec<rows::Splice>,
     /// The tokens of the head's rows (u32 each) when a draft vocabulary
     /// orders them, on the part with the head.
-    head_tokens: Option<DeviceBuffer>,
+    head_tokens: Option<B::DeviceBuffer>,
 }
 
-impl std::fmt::Debug for Part {
+impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part")
             .field("index", &self.index)
@@ -647,7 +646,7 @@ impl std::fmt::Debug for Part {
 
 /// What a part is built from.
 #[derive(Debug)]
-pub struct PartSetup<'a> {
+pub struct PartSetup<'a, B: MixtureGpu = Cuda> {
     /// Which part of the placement this is.
     pub index: usize,
     /// What the part is to the residual streams.
@@ -660,19 +659,19 @@ pub struct PartSetup<'a> {
     pub head: bool,
     /// How many devices it exchanges with on every layer.
     pub peers: usize,
-    pub device: &'a Device,
+    pub device: &'a B::Device,
     /// The device's memory accounts.
     pub ledger: &'a mut Ledger,
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Builds a part: uploads its dense weights and reserves and allocates
     /// its state, pools and scratch.
     pub fn open(
         c: &Config,
         weights: &Weights<'_>,
         opts: &Options,
-        setup: PartSetup<'_>,
+        setup: PartSetup<'_, B>,
     ) -> Result<Self, ModelError> {
         let PartSetup { index, role, first, shares, head, peers, device, ledger } = setup;
         if shares.is_empty() || first + shares.len() > c.n_layer {
@@ -682,7 +681,7 @@ impl Part {
             )));
         }
         let shape = PartShape { role, first, shares, head, peers };
-        let f = Frame::new(c, opts, &shape, device.info().multiprocessors)?;
+        let f = Frame::new(c, opts, &shape, B::multiprocessors(device))?;
         // The head's rows in the view's order, and the token of each.
         let order = opts.head_order.as_deref().filter(|_| head && role != Role::Worker);
         let w = DeviceWeights::load(
@@ -704,7 +703,7 @@ impl Part {
         if let Some(order) = order {
             let bytes: Vec<u8> = order.iter().flat_map(|t| t.to_le_bytes()).collect();
             ledger.reserve("qwen4exp head view tokens", bytes.len() as u64)?;
-            let tokens = DeviceBuffer::new(device, bytes.len() as u64)?;
+            let tokens = B::DeviceBuffer::new(device, bytes.len() as u64)?;
             tokens.write(0, &bytes)?;
             part.head_tokens = Some(tokens);
         }
@@ -773,8 +772,8 @@ impl Part {
         role: Role,
         head: bool,
         f: Frame,
-        w: DeviceWeights,
-        device: &Device,
+        w: DeviceWeights<B>,
+        device: &B::Device,
         ledger: &mut Ledger,
         starts: bool,
         label: &str,
@@ -785,7 +784,8 @@ impl Part {
             mixer_types.extend([mixer.down.ty, mixer.up.ty]);
             mixer_types.extend(mixer.inject.map(|m| m.ty));
         }
-        let fused = Q4Kernels::reads_fused(
+        let q4 = B::q4(device)?;
+        let fused = q4.mixer.reads_fused(
             c.n_stream as u32,
             c.n_embd as u32,
             c.mixer_rank as u32,
@@ -807,7 +807,7 @@ impl Part {
         ledger.reserve(format!("{label} page tables"), tables_bytes)?;
         let exchange = if f.x_bytes > 0 {
             ledger.reserve(format!("{label} exchange"), f.x_bytes)?;
-            let buffer = DeviceBuffer::new(device, f.x_bytes)?;
+            let buffer = B::DeviceBuffer::new(device, f.x_bytes)?;
             buffer.write(0, &vec![0u8; f.x_bytes as usize])?;
             Some(buffer)
         } else {
@@ -815,13 +815,13 @@ impl Part {
         };
         let departures = if f.departure_bytes > 0 {
             ledger.reserve(format!("{label} departures"), f.departure_bytes)?;
-            Some(DeviceBuffer::new(device, f.departure_bytes)?)
+            Some(B::DeviceBuffer::new(device, f.departure_bytes)?)
         } else {
             None
         };
         let owner = if f.owner_bytes > 0 {
             ledger.reserve(format!("{label} expert owners"), f.owner_bytes)?;
-            let buffer = DeviceBuffer::new(device, f.owner_bytes)?;
+            let buffer = B::DeviceBuffer::new(device, f.owner_bytes)?;
             buffer.write(0, &vec![0u8; f.owner_bytes as usize])?;
             Some(buffer)
         } else {
@@ -836,7 +836,7 @@ impl Part {
                 predict::State::open(device, &f)
             })
             .transpose()?;
-        let scratch = DeviceBuffer::new(device, f.own.len)?;
+        let scratch = B::DeviceBuffer::new(device, f.own.len)?;
         // A defined start: the state of a slot is cleared again when a
         // sequence starts in it.
         let state = Arena::new(
@@ -846,10 +846,10 @@ impl Part {
             f.slot_bytes,
             opts.max_slots,
         )?;
-        let tables = DeviceBuffer::new(device, tables_bytes)?;
+        let tables = B::DeviceBuffer::new(device, tables_bytes)?;
         let rec = Recurrent::new(device, ledger, label, &f.rec)?;
         let kept_raw =
-            (f.raw_bytes > 0).then(|| DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
+            (f.raw_bytes > 0).then(|| B::DeviceBuffer::new(device, f.raw_bytes)).transpose()?;
         // The zeros stay zeros.
         scratch.write(f.own.zeros, &vec![0u8; (f.own.xn - f.own.zeros) as usize])?;
         scratch.write(f.own.status, &[0u8; 16])?;
@@ -863,17 +863,17 @@ impl Part {
             word.copy_from_slice(&entry.to_le_bytes());
         }
         tables.write(0, &start)?;
-        let mut tables_host = PinnedBuffer::new(device, tables_bytes as usize)?;
+        let mut tables_host = B::PinnedBuffer::new(device, tables_bytes as usize)?;
         // SAFETY: the buffer is `tables_bytes` long and nothing reads it yet.
         unsafe {
             std::ptr::copy_nonoverlapping(start.as_ptr(), tables_host.as_mut_ptr(), start.len());
         }
 
-        let stream_events = |n: usize| -> Result<Vec<Event>, ModelError> {
-            (0..n).map(|_| Event::new(device).map_err(ModelError::from)).collect()
+        let stream_events = |n: usize| -> Result<Vec<B::Event>, ModelError> {
+            (0..n).map(|_| B::Event::new(device).map_err(ModelError::from)).collect()
         };
         let has_attention = f.attention.iter().any(Option::is_some);
-        let attention = has_attention.then(|| AttentionKernels::load(device)).transpose()?;
+        let attention = has_attention.then(|| B::AttentionKernels::load(device)).transpose()?;
         // The K/V group writes the entries of its exact tiles into the
         // attention half of the tables, which hold the conductor's entries.
         let kv = has_attention
@@ -898,7 +898,7 @@ impl Part {
                 group
             });
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
-        let kernels = Kernels::load(device)?;
+        let kernels = B::Kernels::load(device)?;
         let wide_state = (opts.max_rows > MAX_BATCH)
             .then(|| wide::State::open(device, &kernels, &w, opts, &f))
             .transpose()?;
@@ -915,12 +915,12 @@ impl Part {
             flipped: false,
             opts: opts.clone(),
             device: device.clone(),
+            layers: B::LayerKernels::load(&kernels)?,
             kernels,
-            layers: LayerKernels::load(device)?,
-            q4: Q4Kernels::load(device)?,
+            q4,
             attention,
-            experts: ExpertKernels::load(device)?,
-            side: Stream::new(device, 0)?,
+            experts: B::ExpertKernels::load(device)?,
+            side: B::Stream::new(device)?,
             n: c.n_embd as u32,
             hc: c.n_stream as u32,
             wide: c.wide() as u32,
@@ -957,8 +957,8 @@ impl Part {
             kv,
             rec,
             kept_raw,
-            records: DeviceBuffer::new(device, records_bytes)?,
-            acts: DeviceBuffer::new(device, acts_bytes)?,
+            records: B::DeviceBuffer::new(device, records_bytes)?,
+            acts: B::DeviceBuffer::new(device, acts_bytes)?,
             board: Arc::new(Board::new(
                 device,
                 w.layers.len(),
@@ -968,11 +968,11 @@ impl Part {
                 (f.ahead_layers as usize, f.ahead_list_bytes as usize, f.wide_ids_bytes as usize),
             )?),
             routed: stream_events(w.layers.len())?,
-            inbox_host: PinnedBuffer::new(device, f.inbox.host_len as usize)?,
-            inbox: DeviceBuffer::new(device, f.inbox.len)?,
+            inbox_host: B::PinnedBuffer::new(device, f.inbox.host_len as usize)?,
+            inbox: B::DeviceBuffer::new(device, f.inbox.len)?,
             inbox_ring: Vec::new(),
             ring_at: 0,
-            logits_host: PinnedBuffer::new(
+            logits_host: B::PinnedBuffer::new(
                 device,
                 (u64::from(opts.logit_rows)
                     * c.n_vocab as u64
@@ -992,9 +992,9 @@ impl Part {
             departures,
             regions: None,
             deferred: None,
-            status_host: PinnedBuffer::new(device, 16)?,
+            status_host: B::PinnedBuffer::new(device, 16)?,
             status_pending: false,
-            status_copied: Event::new(device)?,
+            status_copied: B::Event::new(device)?,
             marks,
             wide_state,
             pass: None,
@@ -1014,7 +1014,7 @@ impl Part {
     // --- facts -------------------------------------------------------------
 
     /// The device the part is on.
-    pub fn device(&self) -> &Device {
+    pub fn device(&self) -> &B::Device {
         &self.device
     }
 
@@ -1042,7 +1042,7 @@ impl Part {
 
     /// The path of the tile kernels each quantized dense type takes in wide steps,
     /// measured on the device when the part was opened; none without wide steps.
-    pub fn prefill_paths(&self) -> Vec<ares_cuda::PrefillChoice> {
+    pub fn prefill_paths(&self) -> Vec<ares_gpu::PrefillChoice> {
         self.wide_state.as_ref().map_or_else(Vec::new, |wide| wide.paths(&self.kernels))
     }
 
@@ -1109,7 +1109,7 @@ impl Part {
     }
 
     /// The layer kernels of the part, for a block that drives it.
-    pub(crate) fn layers(&self) -> LayerKernels {
+    pub(crate) fn layers(&self) -> B::LayerKernels {
         self.layers.clone()
     }
 
@@ -1117,17 +1117,21 @@ impl Part {
     /// draft vocabulary orders the head's rows; null when column `i` is token
     /// `i`.
     pub fn head_tokens(&self) -> DevicePtr {
-        self.head_tokens.as_ref().map_or(DevicePtr::NULL, DeviceBuffer::ptr)
+        self.head_tokens.as_ref().map_or(DevicePtr::NULL, B::DeviceBuffer::ptr)
     }
 
     /// Gives the part `n` buffers to send the records and plans of its steps
     /// from in turn, so that its steps can follow each other without the host
     /// waiting for the device between them (an MTP block's).
-    pub(crate) fn set_inbox_ring(&mut self, device: &Device, n: usize) -> Result<(), ModelError> {
+    pub(crate) fn set_inbox_ring(
+        &mut self,
+        device: &B::Device,
+        n: usize,
+    ) -> Result<(), ModelError> {
         // The record, the plan and the hands, which come first in the inbox.
         let len = self.f.inbox.ngram as usize;
         self.inbox_ring = (0..n)
-            .map(|_| Ok((PinnedBuffer::new(device, len.max(64))?, Event::new(device)?)))
+            .map(|_| Ok((B::PinnedBuffer::new(device, len.max(64))?, B::Event::new(device)?)))
             .collect::<Result<_, ModelError>>()?;
         self.ring_at = 0;
         Ok(())
@@ -1151,7 +1155,7 @@ impl Part {
     /// Gives the routers of the part the mask of what the tiers hold, which
     /// the host writes at the start of every step; without it a part opened
     /// with [`Options::prune`] prunes nothing.
-    pub fn set_prune_mask(&mut self, mask: Arc<PruneMask>) {
+    pub fn set_prune_mask(&mut self, mask: Arc<PruneMask<B>>) {
         if let Some(prune) = &mut self.prune {
             prune.set_mask(mask);
         }
@@ -1211,7 +1215,7 @@ impl Part {
     /// The bytes of page-locked memory of the mailbox of a part of `f`'s layout on the host
     /// route.
     pub(super) fn mailbox_bytes(f: &Frame) -> u64 {
-        Mailbox::bytes(f)
+        Mailbox::<B>::bytes(f)
     }
 
     /// Where the peer's kernels write what they send to this part: its ports, or on the host
@@ -1229,7 +1233,7 @@ impl Part {
     /// (a wide step's rows on lent VRAM). Nothing on the peer route.
     fn relay(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         token: u32,
         at: impl Fn(&Ports) -> (DevicePtr, DevicePtr),
         to: Option<DevicePtr>,
@@ -1243,7 +1247,7 @@ impl Part {
         // SAFETY: the mailbox is page-locked memory mapped for every device, laid out like the
         // ports (`Mailbox::new`); the ports are this part's memory; `bytes` fit both, rounded
         // within the 64-byte places of both.
-        unsafe { self.q4.relay(stream, from, to, n_flags, bytes.next_multiple_of(16))? };
+        unsafe { self.q4.exchange.relay(stream, from, to, n_flags, bytes.next_multiple_of(16))? };
         Ok(())
     }
 
@@ -1371,7 +1375,7 @@ impl Part {
             return Ok(0);
         }
         let opts = Options { max_rows: rows, own_rows: own, ..self.opts.clone() };
-        let mp = self.device.info().multiprocessors;
+        let mp = B::multiprocessors(&self.device);
         self.lent_s = Frame::new_in(c, &opts, shape, mp, pieces)?.s;
         Ok(self.lent_s.len)
     }
@@ -1386,7 +1390,7 @@ impl Part {
 
     /// Lays the scratch out for a step of `rows` rows: on the own scratch, or
     /// on lent VRAM, whose zeros and status word it writes first.
-    fn lay_out(&mut self, stream: &Stream, rows: u32) -> Result<(), ModelError> {
+    fn lay_out(&mut self, stream: &B::Stream, rows: u32) -> Result<(), ModelError> {
         if rows <= self.opts.own_rows() {
             self.on_loan = false;
             self.base = self.scratch.ptr();
@@ -1427,7 +1431,7 @@ impl Part {
     }
 
     /// The number of exchange `kind` of the part's layer `i` in the step.
-    fn exchange_no(&self, env: &StepEnv<'_>, i: usize, kind: u32) -> u32 {
+    fn exchange_no(&self, env: &StepEnv<'_, B>, i: usize, kind: u32) -> u32 {
         let layer = self.w.layers.get(i).map_or(i, |l| l.layer) as u32;
         env.xbase.wrapping_add(layer * 8 + kind)
     }
@@ -1511,7 +1515,7 @@ impl Part {
 
     /// What the host reads of the part's routers, shared with whoever feeds
     /// the expert store.
-    pub fn board(&self) -> Arc<Board> {
+    pub fn board(&self) -> Arc<Board<B>> {
         self.board.clone()
     }
 
@@ -1532,7 +1536,7 @@ impl Part {
     /// enqueued on `stream` and run before what is enqueued after them.
     pub fn update_table(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         slot: u32,
         first: u32,
         entries: impl IntoIterator<Item = u32>,
@@ -1644,7 +1648,7 @@ impl Part {
 
     // --- profile -------------------------------------------------------------
 
-    fn mark(&mut self, stream: &Stream, phase: Phase) -> Result<(), ModelError> {
+    fn mark(&mut self, stream: &B::Stream, phase: Phase) -> Result<(), ModelError> {
         match &mut self.marks {
             Some(marks) => marks.mark(&self.device, stream, phase as usize),
             None => Ok(()),
@@ -1662,7 +1666,7 @@ impl Part {
 
     // --- the step ------------------------------------------------------------
 
-    fn check(&self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn check(&self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let dims = env.record.dims();
         let most = if self.keys_step { self.opts.max_rows } else { self.opts.whole_rows() };
         if dims.n_rows == 0 || dims.n_rows > most {
@@ -1707,16 +1711,17 @@ impl Part {
     /// entries and one of those in exact entries, each with its pieces. A
     /// generated row has the pieces it has alone in a step; the rows of a
     /// prompt share the step's.
-    fn build_plan(&self, env: &StepEnv<'_>) -> Result<StepPlan, ModelError> {
+    fn build_plan(&self, env: &StepEnv<'_, B>) -> Result<StepPlan<B>, ModelError> {
         let (geo, ix) = (self.f.geo, self.f.ix);
         let kv = self.kv.as_ref().ok_or_else(|| invalid("no K/V group"))?;
         let n_rows = env.record.dims().n_rows;
         let stride = self.opts.table_stride();
         let last = env.segments.iter().map(|s| s.pos0 as u32 + s.n_rows).max().unwrap_or(0);
         let max_blocks = (last / ix.block).max(1);
-        let config = self.f.plan_config;
+        let attention = self.attention.as_ref().ok_or_else(|| invalid("no attention kernels"))?;
+        let config = B::plan_config(attention, self.f.plan_config);
         if last <= ix.dense_limit() {
-            let mut planner = Planner::new(geo, config, n_rows);
+            let mut planner = B::Planner::new(geo, config, n_rows);
             kv.plan_rows(&mut planner, env.segments, &self.entries, stride);
             let plan = planner.finish();
             self.check_states(&plan)?;
@@ -1736,11 +1741,11 @@ impl Part {
             stride,
             &shadows,
             shadow_base,
-            config.target_blocks,
+            config.target_blocks(),
             geo.kv_heads,
         );
         let (plan, hands) =
-            <Plan as ares_gpu::Plan<Cuda>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
+            <B::Plan as ares_gpu::Plan<B>>::listed(n_rows, &rows, geo.kv_heads, geo.q_per_kv, cap);
         self.check_states(&plan)?;
         Ok(StepPlan { plan, hands: Some(hands), max_blocks, shadows })
     }
@@ -1748,7 +1753,11 @@ impl Part {
     /// Writes the shadow rows of the step's tables (`kv::Shadow`) behind the rows of the
     /// sequences and their keys: the entries of the shadow, and the keys of the sequence's row,
     /// which name the same pages.
-    fn write_shadows(&mut self, stream: &Stream, shadows: &[kv::Shadow]) -> Result<(), ModelError> {
+    fn write_shadows(
+        &mut self,
+        stream: &B::Stream,
+        shadows: &[kv::Shadow],
+    ) -> Result<(), ModelError> {
         if shadows.is_empty() {
             return Ok(());
         }
@@ -1793,28 +1802,29 @@ impl Part {
     /// The attention plan of a step whose rows only write keys and values: the
     /// rows (the cell each writes and its sequence's table), which the append and
     /// the indexer's keys read, and nothing to read.
-    fn keys_plan(&self, env: &StepEnv<'_>) -> StepPlan {
+    fn keys_plan(&self, env: &StepEnv<'_, B>) -> StepPlan<B> {
         let n_rows = env.record.dims().n_rows;
         let stride = self.opts.table_stride();
-        let mut plan = Plan { rows: vec![AttnRow::default(); n_rows as usize], ..Plan::default() };
-        plan.row_ids = (0..n_rows).collect();
-        for s in env.segments {
-            for t in 0..s.n_rows {
-                plan.rows[(s.row0 + t) as usize] = AttnRow {
+        let rows: Vec<ListedRow> = env
+            .segments
+            .iter()
+            .flat_map(|s| {
+                (0..s.n_rows).map(move |t| ListedRow {
+                    row: s.row0 + t,
                     table: s.slot * stride,
                     pos: s.pos0 as u32 + t,
-                    slot_base: 0,
-                    n_slots: 0,
-                };
-            }
-        }
+                    ..ListedRow::default()
+                })
+            })
+            .collect();
+        let plan = B::Plan::keys_only(n_rows, &rows);
         StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new() }
     }
 
     /// The far slots that the sequences of the step reach: one more than the
     /// highest far slot of a page their tables name up to their last row, 0
     /// when none is far.
-    fn far_reach(&self, env: &StepEnv<'_>) -> u32 {
+    fn far_reach(&self, env: &StepEnv<'_, B>) -> u32 {
         let Some(near) = self.kv.as_ref().and_then(kv::Group::near) else { return 0 };
         let stride = self.opts.table_stride() as usize;
         let mut reach = 0;
@@ -1833,7 +1843,7 @@ impl Part {
 
     /// The first far slot of a page the rows of the step write (the tiles of their own
     /// cells), `u32::MAX` when they write none.
-    fn far_written(&self, env: &StepEnv<'_>) -> u32 {
+    fn far_written(&self, env: &StepEnv<'_, B>) -> u32 {
         let Some(near) = self.kv.as_ref().and_then(kv::Group::near) else { return u32::MAX };
         let stride = self.opts.table_stride() as usize;
         let mut first = u32::MAX;
@@ -1853,7 +1863,7 @@ impl Part {
     }
 
     /// Whether the partial states of `plan` fit the scratch.
-    fn check_states(&self, plan: &Plan) -> Result<(), ModelError> {
+    fn check_states(&self, plan: &B::Plan) -> Result<(), ModelError> {
         let state = plan.state_bytes(&self.f.geo);
         if state > self.f.attn_state_bytes {
             return Err(invalid(format!(
@@ -1868,7 +1878,7 @@ impl Part {
     /// plan to the device, starts the residual (from the embeddings, or
     /// from what the previous device handed over) and builds the rotary
     /// table.
-    pub fn begin(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.keys_step = false;
         self.begin_step(env)
     }
@@ -1876,12 +1886,12 @@ impl Part {
     /// [`Part::begin`] for a step whose rows only write keys and values
     /// ([`Part::enqueue_keys`], an MTP block's): it may have up to `max_rows` rows,
     /// past [`Options::whole_rows`], and its attention plan holds the rows alone.
-    pub fn begin_keys(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn begin_keys(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.keys_step = true;
         self.begin_step(env)
     }
 
-    fn begin_step(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    fn begin_step(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.check(env)?;
         let stream = env.stream;
         let dims = env.record.dims();
@@ -1987,17 +1997,17 @@ impl Part {
         };
         let mut sent = ib.record_cap;
         if let Some(step_plan) = &plan {
-            let layout = step_plan.plan.layout();
-            if layout.bytes > ib.plan_cap {
-                return Err(invalid(format!("an attention plan of {} bytes", layout.bytes)));
+            let plan_bytes = step_plan.plan.bytes();
+            if plan_bytes > ib.plan_cap {
+                return Err(invalid(format!("an attention plan of {plan_bytes} bytes")));
             }
             // SAFETY: the plan section holds `plan_cap` bytes, the hands a
             // record per row.
             let bytes = unsafe {
-                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), layout.bytes as usize)
+                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), plan_bytes as usize)
             };
             step_plan.plan.write(bytes);
-            sent = ib.plan + layout.bytes;
+            sent = ib.plan + plan_bytes;
             if let Some(hands) = &step_plan.hands {
                 let bytes = ListHandOver::to_bytes(hands);
                 // SAFETY: as above.
@@ -2036,7 +2046,7 @@ impl Part {
                 // 3.1: the embedding in every stream. The write kernel adds
                 // `x * 2 sigmoid(0)`, which is `x`, to the zeroed streams.
                 stream.fill(r, 0, (n * self.wide * 4) as usize)?;
-                self.q4.stream_write(
+                self.q4.mixer.stream_write(
                     stream,
                     r,
                     self.inbox_at(ib.x),
@@ -2075,7 +2085,7 @@ impl Part {
     /// the form the matrix's type reads, `y` `rows * m.n_out` f32 values.
     unsafe fn product(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
         y: DevicePtr,
@@ -2102,7 +2112,7 @@ impl Part {
     /// As [`Part::product`], with only the f32 section of the rows written.
     unsafe fn exact_product(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         act: DevicePtr,
         y: DevicePtr,
@@ -2126,7 +2136,7 @@ impl Part {
     #[allow(clippy::too_many_arguments)]
     fn read(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         mixer: &StreamMixerW,
         write: Option<ReadWrite>,
         inj: Option<DevicePtr>,
@@ -2159,8 +2169,8 @@ impl Part {
             // SAFETY: scratch of this part sized for the most rows; weights
             // in the arena; a peer's memory as `set_peers` was told.
             let wrote = unsafe {
-                self.mixer.fused_read::<Cuda>(
-                    &self.q4,
+                self.mixer.fused_read::<B>(
+                    &self.q4.mixer,
                     stream,
                     &weights,
                     (src, dst),
@@ -2196,8 +2206,15 @@ impl Part {
         // the arena; a peer's memory as `set_peers` was told.
         unsafe {
             let r = self.r();
-            self.mixer
-                .chain_read::<Cuda>(&self.q4, stream, &weights, r, &read, &chain, &product)?;
+            self.mixer.chain_read::<B>(
+                &self.q4.mixer,
+                stream,
+                &weights,
+                r,
+                &read,
+                &chain,
+                &product,
+            )?;
             if let Some(push) = push {
                 // Every worker that takes part gets the mixed values and prepares them itself:
                 // those that compute a share of the recurrent half (the first in the
@@ -2211,7 +2228,7 @@ impl Part {
                         flags: peer.ports.flags,
                         token: push.token,
                     };
-                    self.q4.swap(
+                    self.q4.exchange.swap(
                         stream,
                         Some((Some(values), None, None, to)),
                         None,
@@ -2230,7 +2247,7 @@ impl Part {
     /// per peer a row of `n` values and a flag per row, in its region.
     fn relay_partial(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         write: Option<ReadWrite>,
         rows: u32,
     ) -> Result<(), ModelError> {
@@ -2267,7 +2284,7 @@ impl Part {
     /// the rows that arrived, where the gate goes) and clears `zero`.
     fn swap(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         wait: Option<(u32, Input)>,
         gate: Option<(DevicePtr, DevicePtr, DevicePtr)>,
         zero: Option<DevicePtr>,
@@ -2296,7 +2313,7 @@ impl Part {
         };
         // A wide step's input arrives with a flag per row, not per block of the read.
         let wide = Self::is_wide(rows);
-        let flags = if wide { rows } else { Q4Kernels::read_flags(rows, self.n) };
+        let flags = if wide { rows } else { B::MixerKernels::read_flags(rows, self.n) };
         let input = wait.map(|(_, input)| input);
         let wait = wait.map(|(no, _)| (own.flags, flags, no));
         // SAFETY: scratch of this part; the peer's ports are memory of a
@@ -2306,7 +2323,7 @@ impl Part {
                 // The host route: what this part sends goes first, then the relay of what
                 // it waits for, which comes only after the mixer has what was sent.
                 if push.is_some() {
-                    self.q4.swap(env.stream, push, None, None, None, rows, self.n)?;
+                    self.q4.exchange.swap(env.stream, push, None, None, None, rows, self.n)?;
                 }
                 let n = u64::from(self.n);
                 if wide {
@@ -2320,16 +2337,16 @@ impl Part {
                     };
                     self.relay(env.stream, no, at, None, flags, bytes)?;
                 }
-                self.q4.swap(env.stream, None, wait, gate, zero, rows, self.n)?;
+                self.q4.exchange.swap(env.stream, None, wait, gate, zero, rows, self.n)?;
             } else if wide && push.is_some() && wait.is_some() {
                 // A block of the kernel per row, and the blocks that wait must not keep
                 // the ones that push from running: the mixer needs every row pushed before
                 // it sends what the waits are for, and a wide step has more rows than
                 // blocks that fit the device at once. So the push is a launch of its own.
-                self.q4.swap(env.stream, push, None, None, None, rows, self.n)?;
-                self.q4.swap(env.stream, None, wait, gate, zero, rows, self.n)?;
+                self.q4.exchange.swap(env.stream, push, None, None, None, rows, self.n)?;
+                self.q4.exchange.swap(env.stream, None, wait, gate, zero, rows, self.n)?;
             } else {
-                self.q4.swap(env.stream, push, wait, gate, zero, rows, self.n)?;
+                self.q4.exchange.swap(env.stream, push, wait, gate, zero, rows, self.n)?;
             }
         }
         self.mark(env.stream, Phase::Exchange)
@@ -2338,7 +2355,7 @@ impl Part {
     /// Writes the pending output of the last half block to the residual, or
     /// on a worker sends it to the mixer: for a caller that needs the
     /// residual between layers, and at the end of a step.
-    pub fn flush(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn flush(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.role == Role::Worker {
             return if self.pending.is_some() { self.swap(env, None, None, None) } else { Ok(()) };
         }
@@ -2351,7 +2368,7 @@ impl Part {
         // block's results, a peer's share arrives in the exchange buffer.
         unsafe {
             if self.fused {
-                self.q4.read_down(
+                self.q4.mixer.read_down(
                     env.stream,
                     r,
                     r,
@@ -2366,14 +2383,14 @@ impl Part {
                 )?;
             } else {
                 let out = write.own.ok_or_else(|| invalid("nothing of this part to write"))?;
-                self.q4.stream_write(env.stream, r, out, write.inj, rows, self.hc, self.n)?;
+                self.q4.mixer.stream_write(env.stream, r, out, write.inj, rows, self.hc, self.n)?;
             }
         }
         self.mark(env.stream, Phase::Mixers)
     }
 
     /// Enqueues layer `i` of the part for the rows of the step.
-    pub fn enqueue_layer(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
+    pub fn enqueue_layer(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         let layer: LayerW =
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
@@ -2449,7 +2466,7 @@ impl Part {
 
     /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
     /// builder (`qwen4exp/arch.rs`); `None` where the part holds no head of the layer.
-    fn core<'w>(&self, i: usize, w: &'w MixerW) -> Result<Option<Core<'w, Part>>, ModelError> {
+    fn core<'w>(&self, i: usize, w: &'w MixerW) -> Result<Option<Core<'w, Part<B>>>, ModelError> {
         Ok(match w {
             MixerW::Recurrent(r) => {
                 let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
@@ -2467,7 +2484,7 @@ impl Part {
     /// exchanges with the mixer.
     fn worker_layer(
         &mut self,
-        env: &StepEnv<'_>,
+        env: &StepEnv<'_, B>,
         i: usize,
         layer: &LayerW,
     ) -> Result<(), ModelError> {
@@ -2519,7 +2536,7 @@ impl Part {
         Ok(())
     }
 
-    fn ngram(&mut self, env: &StepEnv<'_>, g: &NgramW) -> Result<(), ModelError> {
+    fn ngram(&mut self, env: &StepEnv<'_, B>, g: &NgramW) -> Result<(), ModelError> {
         let (stream, dims) = (env.stream, env.record.dims());
         let rows = dims.n_rows;
         let s = self.f.s;
@@ -2550,12 +2567,12 @@ impl Part {
                 bytes,
             )?;
             self.mark(stream, Phase::Exchange)?;
-            self.q4.ngram_decode(stream, shape, self.inbox_at(ib.ngram), emb, rows)?;
+            self.q4.ngram.ngram_decode(stream, shape, self.inbox_at(ib.ngram), emb, rows)?;
             self.mark(stream, Phase::Other)?;
             self.exact_product(stream, &g.key, self.at(s.emb), self.at(s.key), rows)?;
             self.exact_product(stream, &g.value, self.at(s.emb), self.at(s.value), rows)?;
             self.mark(stream, Phase::Dense)?;
-            self.q4.ngram_gate(
+            self.q4.ngram.ngram_gate(
                 stream,
                 shape,
                 self.eps,
@@ -2572,7 +2589,7 @@ impl Part {
             )?;
             let history = self.state.ptr().offset(history);
             let stride = self.f.slot_bytes / 4;
-            self.q4.ngram_window(
+            self.q4.ngram.ngram_window(
                 stream,
                 step,
                 dims,
@@ -2585,7 +2602,7 @@ impl Part {
                 history,
                 stride,
             )?;
-            self.q4.ngram_commit(
+            self.q4.ngram.ngram_commit(
                 stream,
                 step,
                 dims,
@@ -2601,7 +2618,7 @@ impl Part {
         self.mark(stream, Phase::Other)
     }
 
-    fn moe(&mut self, env: &StepEnv<'_>, i: usize, w: &MoeW) -> Result<(), ModelError> {
+    fn moe(&mut self, env: &StepEnv<'_, B>, i: usize, w: &MoeW) -> Result<(), ModelError> {
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
         if Self::is_wide(rows) {
@@ -2632,7 +2649,7 @@ impl Part {
                 let place =
                     |p: &Ports| (p.records.offset(i as u64 * p.record_stride), p.record_flag);
                 self.relay(stream, token, place, None, 1, self.f.record_stride)?;
-                self.q4.route_recv(stream, arrival, at.table, cap)?;
+                self.q4.exchange.route_recv(stream, arrival, at.table, cap)?;
             } else {
                 // The router first: the host learns of a missing expert
                 // while the shared expert is computed.
@@ -2669,7 +2686,7 @@ impl Part {
                     })?;
                     let zero = w.shared.is_none().then(|| (self.at(s.out), rows * self.n));
                     let owner = owner.ptr().offset(i as u64 * u64::from(w.shape.n_experts));
-                    self.q4.route_split(stream, full, owner, record, to, zero, cap)?;
+                    self.q4.exchange.route_split(stream, full, owner, record, to, zero, cap)?;
                 }
             }
             if let Some(block) = &self.mtp {
@@ -2702,7 +2719,7 @@ impl Part {
                 // routed experts add their weighted outputs to.
                 self.product(stream, &shared.inp, m, self.at(s.s), rows)?;
                 self.shared(stream, shared, m, rows)?;
-                self.q4.gate_scale(
+                self.q4.mixer.gate_scale(
                     stream,
                     self.at(s.ysh),
                     self.at(s.s),
@@ -2738,7 +2755,7 @@ impl Part {
     /// `m` must hold the activations of `rows` rows.
     unsafe fn shared(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         shared: &SharedW,
         m: DevicePtr,
         rows: u32,
@@ -2778,7 +2795,7 @@ impl Part {
     /// hands to the next device ([`Part::residual`]). The part with the head
     /// computes the logits of the wanted rows and copies them to the host
     /// ([`Part::logits`]); it returns how many rows that is.
-    pub fn end(&mut self, env: &StepEnv<'_>) -> Result<u32, ModelError> {
+    pub fn end(&mut self, env: &StepEnv<'_, B>) -> Result<u32, ModelError> {
         let stream = env.stream;
         let dims = env.record.dims();
         let s = self.f.s;
@@ -2840,7 +2857,7 @@ impl Part {
     /// Enqueues the whole share of the part in a step: [`Part::begin`],
     /// every layer, [`Part::end`]. The n-gram rows must be in `env` when the
     /// part holds that layer.
-    pub fn enqueue(&mut self, env: &StepEnv<'_>) -> Result<u32, ModelError> {
+    pub fn enqueue(&mut self, env: &StepEnv<'_, B>) -> Result<u32, ModelError> {
         self.begin(env)?;
         for i in 0..self.w.layers.len() {
             self.enqueue_layer(env, i)?;
@@ -2849,7 +2866,7 @@ impl Part {
     }
 
     /// The K/V group of the part's attention layers.
-    fn group(&self) -> Result<&kv::Group, ModelError> {
+    fn group(&self) -> Result<&kv::Group<B>, ModelError> {
         self.kv.as_ref().ok_or_else(|| invalid("no K/V group"))
     }
 
@@ -2864,7 +2881,7 @@ impl Part {
         let Some(kv) = self.kv.as_mut().filter(|_| near < pages) else { return Ok(None) };
         let layers = self.f.attention.iter().flatten().count();
         let entries = vec![self.f.geo.converted_entry_bytes(); layers];
-        let pool = FarPool::new(ram, &self.device, near, pages, &entries)?;
+        let pool = FarPool::new(ram, self.device.host(), near, pages, &entries)?;
         kv.set_far(pool.layers())?;
         // The tables name page 0 everywhere until a driver writes them: page 0
         // is in VRAM whatever the split.
@@ -2908,7 +2925,11 @@ impl Part {
     /// state, the n-gram history and the carried indexer state advance over
     /// the accepted rows; K and V of rejected rows are overwritten by the
     /// rows that take their cells. Enqueue it before the next step.
-    pub fn enqueue_commit(&mut self, stream: &Stream, accepted: &[u32]) -> Result<(), ModelError> {
+    pub fn enqueue_commit(
+        &mut self,
+        stream: &B::Stream,
+        accepted: &[u32],
+    ) -> Result<(), ModelError> {
         let Some((mut record, segments)) = self.deferred.take() else {
             return Err(invalid("no draft windows wait for a commit"));
         };
@@ -2958,7 +2979,7 @@ impl Part {
                 if let (Some(_), Some(shape), Some(history)) =
                     (&layer.ngram, self.f.ng, self.f.ngram_history)
                 {
-                    self.q4.ngram_commit(
+                    self.q4.ngram.ngram_commit(
                         stream,
                         step,
                         dims,
@@ -2990,13 +3011,13 @@ impl Part {
                             .kept_raw
                             .as_ref()
                             .ok_or_else(|| invalid("no draft windows were reserved"))?;
-                        let plan_rows = self.inbox_at(ib.plan).offset(plan.plan.layout().rows);
+                        let plan_rows = plan.plan.on_device(self.inbox_at(ib.plan)).rows();
                         let carry = Carry {
                             at: self.state.ptr().offset(at.carry),
                             stride: self.f.slot_bytes / 4,
                         };
-                        self.f.indexer.commit::<Cuda>(
-                            &self.q4,
+                        self.f.indexer.commit::<B>(
+                            &self.q4.indexer,
                             stream,
                             step,
                             dims,

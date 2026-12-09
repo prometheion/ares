@@ -6,9 +6,12 @@
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_cuda::{
-    CacheFormat, CacheGeometry, Departures, DevicePtr, IndexerShape, Kernels, ListHandOver,
-    MAX_BATCH, NgramShape, PlanConfig, Q4Kernels, RecurrentShape,
+// The sizes are CUDA's: the planner's configuration (`PlanConfig`, `MixtureGpu::plan_config`)
+// and the stream mixer's read (`Q4Kernels`), plain host arithmetic.
+use ares_cuda::{Kernels, PlanConfig, Q4Kernels};
+use ares_gpu::{
+    CacheFormat, CacheGeometry, Departures, DevicePtr, IndexerShape, ListHandOver, MAX_BATCH,
+    NgramShape, RecurrentShape,
 };
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -19,6 +22,7 @@ use super::{AttentionAt, Options, RecurrentAt, wide};
 use crate::blocks::indexer::{self, Indexer, MAX_PIECES};
 use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
+
 use crate::qwen4exp::Config;
 
 /// The lists of a mixer's departures per layer ([`Frame::departure_bytes`]): the input of
@@ -715,7 +719,7 @@ impl Frame {
         s.nrm = take!(gram * rows * wide * 4);
         carve.len = carve.len.max(shared_end);
         s.status = take!(16);
-        let expert_shape = ares_cuda::ExpertShape {
+        let expert_shape = ares_gpu::ExpertShape {
             n_embd: n as u32,
             n_ff: c.experts().ff as u32,
             n_experts: c.experts().count as u32,
@@ -751,7 +755,7 @@ impl Frame {
         if opts.max_rows > MAX_BATCH {
             let f16 = |width: u64| {
                 Kernels::prefill_activation_bytes(
-                    ares_cuda::PrefillPath::F16,
+                    ares_gpu::PrefillPath::F16,
                     width as u32,
                     opts.max_rows,
                 )
@@ -765,7 +769,7 @@ impl Frame {
         if whole > u64::from(MAX_BATCH) {
             let whole = whole as u32;
             let f16 = |width: u64| {
-                Kernels::prefill_activation_bytes(ares_cuda::PrefillPath::F16, width as u32, whole)
+                Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, width as u32, whole)
             };
             s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
             s.addresses = take!(wide::ROUNDS * 8 * c.experts().count as u64);
@@ -850,7 +854,7 @@ impl Frame {
             ahead_logits_bytes: u64::from(ahead_layers) * expert_shape.logits_bytes(decode_rows),
             wide_input_bytes: wide_ahead
                 * Kernels::prefill_activation_bytes(
-                    ares_cuda::PrefillPath::F16,
+                    ares_gpu::PrefillPath::F16,
                     n as u32,
                     opts.max_rows,
                 ),

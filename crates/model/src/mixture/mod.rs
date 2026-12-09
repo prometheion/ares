@@ -36,6 +36,7 @@
 //! The CPU reference in [`crate::qwen4exp::reference`] is what every path
 //! here is measured against (`tests/qwen4exp_device.rs`).
 
+mod backend;
 mod board;
 mod feed;
 mod flow;
@@ -55,6 +56,7 @@ mod session;
 mod usage;
 mod yielding;
 
+pub use backend::MixtureGpu;
 pub use board::Board;
 pub use feed::Fill;
 pub use load::{LayerShare, Role};
@@ -90,7 +92,7 @@ pub enum Error {
     Store(#[from] ares_runtime::expert_store::StoreError),
     /// A device call of the session itself.
     #[error(transparent)]
-    Cuda(#[from] ares_cuda::Error),
+    Gpu(#[from] ares_gpu::Error),
     /// Reading the model file.
     #[error(transparent)]
     Io(#[from] ares_io::Error),
@@ -117,11 +119,23 @@ impl Error {
     /// budget, or an allocation the driver refused.
     pub fn is_no_room(&self) -> bool {
         match self {
-            Self::Cuda(e) => e.is_out_of_memory(),
+            Self::Gpu(e) => e.is_out_of_memory(),
             Self::Memory(_) => true,
             Self::Model(e) => e.is_no_room(),
             _ => false,
         }
+    }
+}
+
+impl From<ares_cuda::Error> for Error {
+    fn from(error: ares_cuda::Error) -> Self {
+        Self::Gpu(error.into())
+    }
+}
+
+impl From<ares_vulkan::Error> for Error {
+    fn from(error: ares_vulkan::Error) -> Self {
+        Self::Gpu(error.into())
     }
 }
 

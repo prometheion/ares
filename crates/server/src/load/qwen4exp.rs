@@ -25,6 +25,7 @@ use std::time::Instant;
 use ares_core::units::Bytes;
 use ares_cuda::{CacheFormat, Device};
 use ares_gguf::Gguf;
+use ares_gpu::Cuda;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
     DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
@@ -153,7 +154,7 @@ pub(super) fn load(
     // the memory a step's scratch may take, unless --ubatch-size says.
     let own_rows = match options.ubatch {
         Some(rows) => rows,
-        None => step_rows(
+        None => step_rows::<Cuda>(
             &Gguf::open(&options.model)?,
             &devices,
             &Options {
@@ -603,7 +604,7 @@ impl Planning<'_> {
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
         let gguf = Gguf::open(&self.options.model)?;
-        place(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
+        place::<Cuda>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
     /// The context: the operator's (`--context`, for all sequences together;
@@ -638,7 +639,7 @@ impl Planning<'_> {
         let trial_options =
             self.session(trial, plan::pool_pages(trial, parallel), None, spread, self.own_rows);
         let (placement, page_bytes) =
-            place(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
+            place::<Cuda>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
         // The pools of the trial are slots again.
@@ -650,8 +651,8 @@ impl Planning<'_> {
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
         let floors = slot_floors(config, &placement);
-        let parts =
-            page_parts(&gguf, self.devices, &trial_options, &placement).map_err(model_error)?;
+        let parts = page_parts::<Cuda>(&gguf, self.devices, &trial_options, &placement)
+            .map_err(model_error)?;
         // The MTP block's K and V of a far page lie in host memory beside the model's.
         let block = match self.asked.mtp {
             Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
@@ -851,7 +852,7 @@ impl Planning<'_> {
         let mut said = Vec::new();
         for (d, (kv, keys)) in parts.iter().enumerate().filter(|(_, (kv, _))| *kv > 0) {
             let ordinal = self.held[d].device.ordinal();
-            match near_price(&self.devices[d], config, self.asked.kv, expert) {
+            match near_price::<Cuda>(&self.devices[d], config, self.asked.kv, expert) {
                 Ok(price) => {
                     let layers = (*kv / price.layer_bytes.max(1)) as u32;
                     let miss = plan::miss_price(price.upload, expert, held, drive_rate);
@@ -979,7 +980,7 @@ impl Planning<'_> {
             (own_rows, batch.unwrap_or(DEFAULT_PASS).max(own_rows))
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
-            let max_rows = batch_rows(
+            let max_rows = batch_rows::<Cuda>(
                 &Gguf::open(&self.options.model)?,
                 self.devices,
                 &own,

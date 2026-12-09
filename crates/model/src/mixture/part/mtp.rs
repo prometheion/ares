@@ -43,26 +43,28 @@
 //!   [`Part::pick_counts`]) and hands them to the store as heat.
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, DevicePtr, Kernels, MAX_BATCH, PinnedBuffer, Stream};
+use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::ModelError;
 
 use super::{
     ActivationForm, Frame, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid,
     wide,
 };
+use crate::mixture::backend::prelude::*;
 use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::arch;
 use crate::qwen4exp::weights::MtpWeights;
+use ares_gpu::Cuda;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
 /// the plans of its steps from.
 const INBOX_RING: usize = 8;
 
 /// The buffers of an MTP block's input, for the most rows of a step of the part.
-pub(super) struct State {
-    scratch: DeviceBuffer,
+pub(super) struct State<B: MixtureGpu = Cuda> {
+    scratch: B::DeviceBuffer,
     /// Offsets in the scratch: the normed values (`rows * D` f32), the
     /// projected embeddings (`rows * N`), the input of the block
     /// (`rows * D`), and the activations of up to `rows` rows of `N` values
@@ -75,21 +77,21 @@ pub(super) struct State {
     act_f16: u64,
     rows: u32,
     /// The state of every sequence slot as it was saved.
-    saved: DeviceBuffer,
+    saved: B::DeviceBuffer,
     /// The picks of the block's router per expert since they were last read (u32 each), on
     /// the device and as the host reads them.
-    counts: DeviceBuffer,
-    counts_host: PinnedBuffer,
+    counts: B::DeviceBuffer,
+    counts_host: B::PinnedBuffer,
 }
 
-impl State {
+impl<B: MixtureGpu> State<B> {
     /// Where the device counts the router's picks.
     pub(super) fn counts(&self) -> DevicePtr {
         self.counts.ptr()
     }
 }
 
-impl Part {
+impl<B: MixtureGpu> Part<B> {
     /// Builds the part of an MTP block: `c` is the block as a model of one
     /// layer (`reference::mtp_config`), `w` its weights, and `output` the
     /// model's output head on `device` with its description
@@ -103,7 +105,7 @@ impl Part {
         opts: &Options,
         index: usize,
         output: (Mat, DevicePtr),
-        device: &Device,
+        device: &B::Device,
         ledger: &mut Ledger,
     ) -> Result<Self, ModelError> {
         if c.n_layer != 1 || !c.is_attention(0) || c.ngram.is_some() {
@@ -121,7 +123,7 @@ impl Part {
         // memory ([`Part::open_far`]), so that the VRAM is the experts'.
         let opts = &Options { kv: MTP_KV, prune: None, ..opts.clone() };
         let shape = PartShape::whole(c, 0..1, true);
-        let f = Frame::new(c, opts, &shape, device.info().multiprocessors)?;
+        let f = Frame::new(c, opts, &shape, B::multiprocessors(device))?;
         let weights = DeviceWeights::load_block(device, ledger, c, w, output)?;
         let mut part = Self::assemble(
             c,
@@ -140,14 +142,14 @@ impl Part {
         let (row, n) = (c.wide() as u64 * 4, c.n_embd as u32);
         let (normed, e) = (0, rows * row);
         let input = e + rows * u64::from(n) * 4;
-        let act = (input + rows * row).next_multiple_of(Kernels::ACTIVATION_LINE);
+        let act = (input + rows * row).next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
         // The projections of a wide step take up to `rows` rows of `N` values at a time,
         // a link's eight at a time.
         let act_rows = opts.max_rows.max(MAX_BATCH);
-        let act_f16 = (act + Kernels::quantized_activation_bytes(n, act_rows))
-            .next_multiple_of(Kernels::ACTIVATION_LINE);
+        let act_f16 = (act + B::Kernels::quantized_activation_bytes(n, act_rows))
+            .next_multiple_of(ares_cuda::Kernels::ACTIVATION_LINE);
         let f16_bytes = if opts.max_rows > MAX_BATCH {
-            Kernels::prefill_activation_bytes(ares_cuda::PrefillPath::F16, n, opts.max_rows)
+            B::Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, n, opts.max_rows)
         } else {
             0
         };
@@ -155,19 +157,19 @@ impl Part {
         let saved = part.f.slot_bytes * u64::from(opts.max_slots);
         let count_bytes = c.experts().count as u64 * 4;
         ledger.reserve("qwen4exp MTP block input", len + saved + count_bytes)?;
-        let counts = DeviceBuffer::new(device, count_bytes)?;
+        let counts = B::DeviceBuffer::new(device, count_bytes)?;
         counts.write(0, &vec![0u8; count_bytes as usize])?;
         part.mtp = Some(State {
-            scratch: DeviceBuffer::new(device, len)?,
+            scratch: B::DeviceBuffer::new(device, len)?,
             normed,
             e,
             input,
             act,
             act_f16,
             rows: opts.max_rows,
-            saved: DeviceBuffer::new(device, saved)?,
+            saved: B::DeviceBuffer::new(device, saved)?,
             counts,
-            counts_host: PinnedBuffer::new(device, count_bytes as usize)?,
+            counts_host: B::PinnedBuffer::new(device, count_bytes as usize)?,
         });
         part.prune = Some(PartPrune::drafter(device, ledger, c.experts().count)?);
         part.set_inbox_ring(device, INBOX_RING)?;
@@ -194,7 +196,7 @@ impl Part {
     /// run.
     pub unsafe fn mtp_input(
         &mut self,
-        stream: &Stream,
+        stream: &B::Stream,
         residual: DevicePtr,
         embeddings: DevicePtr,
         rows: u32,
@@ -228,7 +230,7 @@ impl Part {
             // The residual, every stream normed by itself, then each stream
             // through its projection, and `e` added to every stream (the
             // write adds `e * 2 sigmoid(0)`, which is `e`).
-            self.q4.stream_norm(
+            self.q4.mixer.stream_norm(
                 stream,
                 residual,
                 self.w.at(input.norm_hidden),
@@ -246,7 +248,7 @@ impl Part {
                 rows * hc,
                 Self::is_wide(rows),
             )?;
-            self.q4.stream_write(stream, out, e, zeros, rows, hc, n)?;
+            self.q4.mixer.stream_write(stream, out, e, zeros, rows, hc, n)?;
         }
         Ok(out)
     }
@@ -262,7 +264,7 @@ impl Part {
     /// nothing else writes until the launches have run.
     unsafe fn mtp_project(
         &self,
-        stream: &Stream,
+        stream: &B::Stream,
         m: &Mat,
         x: DevicePtr,
         y: DevicePtr,
@@ -332,7 +334,7 @@ impl Part {
     /// into the pages, the indexer's keys. The rows read nothing and the
     /// layer's mixture of experts does not run. Between [`Part::begin`] and
     /// [`Part::end_keys`].
-    pub fn enqueue_keys(&mut self, env: &StepEnv<'_>, i: usize) -> Result<(), ModelError> {
+    pub fn enqueue_keys(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         let layer =
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
@@ -352,7 +354,7 @@ impl Part {
     /// residual is written back and no head runs. What writing the keys
     /// reported is read with the next step that runs the whole layer
     /// ([`Part::end`]): the host does not wait between steps of this kind.
-    pub fn end_keys(&mut self, env: &StepEnv<'_>) -> Result<(), ModelError> {
+    pub fn end_keys(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if env.segments.iter().any(|s| !s.direct) {
             return Err(invalid("rows that only write keys are certain"));
         }
@@ -363,7 +365,7 @@ impl Part {
     /// Enqueues a copy of the state of sequence slot `slot` (what the part
     /// carries of a sequence besides its pages) to where
     /// [`Part::restore_slot`] finds it.
-    pub fn save_slot(&self, stream: &Stream, slot: u32) -> Result<(), ModelError> {
+    pub fn save_slot(&self, stream: &B::Stream, slot: u32) -> Result<(), ModelError> {
         let (state, saved, len) = self.slot_copy(slot)?;
         // SAFETY: both ranges are one slot of buffers of `max_slots` slots.
         unsafe { stream.copy(saved, state, len)? };
@@ -372,7 +374,7 @@ impl Part {
 
     /// Enqueues putting back the state of `slot` as [`Part::save_slot`] left
     /// it.
-    pub fn restore_slot(&self, stream: &Stream, slot: u32) -> Result<(), ModelError> {
+    pub fn restore_slot(&self, stream: &B::Stream, slot: u32) -> Result<(), ModelError> {
         let (state, saved, len) = self.slot_copy(slot)?;
         // SAFETY: as in `save_slot`.
         unsafe { stream.copy(state, saved, len)? };
@@ -382,7 +384,7 @@ impl Part {
     /// Enqueues the copy of the picks the block's router counted to where
     /// [`Part::pick_counts`] reads them once the stream has run it, and starts
     /// the counts again.
-    pub fn enqueue_pick_counts(&self, stream: &Stream) -> Result<(), ModelError> {
+    pub fn enqueue_pick_counts(&self, stream: &B::Stream) -> Result<(), ModelError> {
         let block = self.mtp.as_ref().ok_or_else(|| invalid("the part is no MTP block"))?;
         let len = block.counts_host.len();
         // SAFETY: both buffers hold a count per expert and live as long as the part; the

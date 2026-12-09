@@ -693,7 +693,7 @@ fn run() -> Result<(), AnyError> {
         // What the session measures at load to choose the mixer.
         for device in &devices {
             let mut us: Vec<f64> = (0..5)
-                .map(|_| read_time(device, &c, &w).map(|t| t.as_secs_f64() * 1e6))
+                .map(|_| read_time::<ares_gpu::Cuda>(device, &c, &w).map(|t| t.as_secs_f64() * 1e6))
                 .collect::<Result<_, _>>()?;
             us.sort_by(f64::total_cmp);
             println!(

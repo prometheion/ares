@@ -35,8 +35,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ares_core::GgmlType;
-use ares_cuda::{Device, DeviceBuffer, Kernels, MixerMatrix, Q4Kernels, Route, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::{MixerMatrix, Route};
 use ares_runtime::ModelError;
 
 use super::Error;
@@ -45,6 +45,7 @@ use super::options::{ModelOptions, Spread};
 use super::part::{Frame, Options, PartShape};
 use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Mixer, Weights};
 
@@ -646,24 +647,28 @@ fn core_shares(
 /// How long a read of a stream mixer of the model's sizes takes on `device`:
 /// the two fused launches over weights of the first layer's types, which are
 /// bound by the device's memory as the model's dense products are.
-pub fn read_time(device: &Device, c: &Config, w: &Weights<'_>) -> Result<Duration, Error> {
+pub fn read_time<B: MixtureGpu>(
+    device: &B::Device,
+    c: &Config,
+    w: &Weights<'_>,
+) -> Result<Duration, Error> {
     let (hc, n, rank) = (c.n_stream as u32, c.n_embd as u32, c.mixer_rank as u32);
     let mixer = &w.layers[0].attn_mixer;
     let wide = u64::from(hc) * u64::from(n);
     // The bytes of a matrix of `values` values of the type it has in the file (whole blocks).
     let bytes = |ty: GgmlType, values: u64| ty.bytes_for(values).unwrap_or(4 * values);
-    let zeroed = |bytes: u64| -> Result<DeviceBuffer, Error> {
-        let buffer = DeviceBuffer::new(device, bytes.max(64))?;
+    let zeroed = |bytes: u64| -> Result<B::DeviceBuffer, Error> {
+        let buffer = B::DeviceBuffer::new(device, bytes.max(64))?;
         buffer.write(0, &vec![0u8; bytes.max(64) as usize])?;
         Ok(buffer)
     };
-    let kernels = Q4Kernels::load(device)?;
-    let stream = Stream::new(device, 0)?;
+    let kernels = B::q4(device)?.mixer;
+    let stream = B::Stream::new(device)?;
     let (r, norm, xn) = (zeroed(wide * 4)?, zeroed(wide * 4)?, zeroed(wide * 4)?);
     let down = zeroed(bytes(mixer.down.ty(), u64::from(rank) * wide))?;
     let up = zeroed(bytes(mixer.up.ty(), wide * u64::from(rank)))?;
-    let partials = zeroed(Q4Kernels::read_partials(1, hc, rank) * 4)?;
-    let act = zeroed(Kernels::quantized_activation_bytes(n, 1))?;
+    let partials = zeroed(B::MixerKernels::read_partials(1, hc, rank) * 4)?;
+    let act = zeroed(B::Kernels::quantized_activation_bytes(n, 1))?;
     let run = |count: u32| -> Result<(), Error> {
         for _ in 0..count {
             // SAFETY: every buffer is of this device and of the sizes the
@@ -715,7 +720,8 @@ pub fn read_time(device: &Device, c: &Config, w: &Weights<'_>) -> Result<Duratio
 /// layer need.
 pub(super) fn reads_fused(c: &Config, w: &Weights<'_>) -> bool {
     let mixer = &w.layers[0].attn_mixer;
-    Q4Kernels::reads_fused(
+    // The rule of CUDA's kernels, which alone have the exchange between devices.
+    ares_cuda::Q4Kernels::reads_fused(
         c.n_stream as u32,
         c.n_embd as u32,
         c.mixer_rank as u32,
@@ -738,11 +744,11 @@ pub(super) struct Chosen {
 /// mixers run as fused reads. Measures a read of a stream mixer on each of
 /// two devices that share the layers, and, unless `spread` gives the
 /// worker's role, times both roles on them (`roles.rs`, a few seconds).
-pub(super) fn choose(
+pub(super) fn choose<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<Chosen, Error> {
     let (part, bounds) = (&opts.part, opts.bounds.as_deref());
@@ -752,13 +758,13 @@ pub(super) fn choose(
         let free = device.room()?;
         memory.push(DeviceMemory {
             budget: free.saturating_sub(opts.headroom),
-            multiprocessors: device.info().multiprocessors,
+            multiprocessors: B::multiprocessors(device),
         });
     }
     // Both devices on every layer by default when each can write the other's memory and the
     // mixers run as fused reads; asked for, also through page-locked host memory, which is
     // slower (docs/dev/experiments/pipelines.md).
-    let route = Route::between(devices)?;
+    let route = B::route_between(devices)?;
     let fused = reads_fused(c, w);
     let shared = match opts.spread {
         Spread::Layers => None,
@@ -788,14 +794,14 @@ pub(super) fn choose(
             if route == Route::Peer {
                 for (i, a) in devices.iter().enumerate() {
                     for b in devices.iter().skip(i + 1) {
-                        a.enable_peer_access(b)?;
-                        b.enable_peer_access(a)?;
+                        B::enable_peer_access(a, b)?;
+                        B::enable_peer_access(b, a)?;
                     }
                 }
             }
             let times = devices
                 .iter()
-                .map(|d| Ok(read_time(d, c, w)?.as_secs_f64()))
+                .map(|d| Ok(read_time::<B>(d, c, w)?.as_secs_f64()))
                 .collect::<Result<Vec<f64>, Error>>()?;
             // The device whose reads are fastest mixes (the first of equals).
             let fastest = (0..times.len()).fold(0, |b, d| if times[d] < times[b] { d } else { b });
@@ -822,7 +828,7 @@ pub(super) fn choose(
                 // measured (testing-owed: the trial over three).
                 (None, None) if devices.len() == 2 => {
                     let alone = TensorChoice { mixer, core_share: 1.0, shared_on_mixer: true };
-                    Some(roles::remembered_or_trial(
+                    Some(roles::remembered_or_trial::<B>(
                         gguf,
                         c,
                         w,
@@ -986,7 +992,7 @@ mod tests {
     fn the_mixer_waits_for_the_regions_its_workers_write() {
         use super::super::part::Ports;
         use super::super::part::regions::{self, LIST_CORE, LIST_MOE, LIST_RECORD};
-        use ares_cuda::DevicePtr;
+        use ares_gpu::DevicePtr;
         let (gguf, c) = small("regions");
         let w = Weights::load(&gguf, &c).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };

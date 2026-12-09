@@ -3,8 +3,8 @@
 //! each device cannot do without, and the widest step the expert slots can
 //! lend for.
 
-use ares_cuda::{Device, MAX_BATCH};
 use ares_gguf::Gguf;
+use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::StoreConfig;
 
 use super::super::feed::Layout;
@@ -14,6 +14,7 @@ use super::super::placement::{
     Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
 };
 use super::OpenError;
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
@@ -31,11 +32,12 @@ use crate::qwen4exp::weights::{MtpWeights, Weights};
 /// ignored. A device under the operator's cap (`--vram`, [`ares_cuda::vram`]) counts as a
 /// device of that size, as a card that small would size its step: under a cap of 4 GiB on a
 /// 12 GiB card a step of 512 rows took 571 MiB of the 4 GiB.
-pub fn step_rows(gguf: &Gguf, devices: &[Device], opts: &Options) -> Result<u32, OpenError> {
-    let total: Vec<u64> = devices
-        .iter()
-        .map(|d| memory_of(d.info().total_memory, ares_cuda::vram::vram_limit(d.ordinal())))
-        .collect();
+pub fn step_rows<B: MixtureGpu>(
+    gguf: &Gguf,
+    devices: &[B::Device],
+    opts: &Options,
+) -> Result<u32, OpenError> {
+    let total: Vec<u64> = devices.iter().map(|d| B::memory_limit(d)).collect();
     step_rows_for(&Config::from_gguf(gguf)?.mixture_only()?, &total, opts)
 }
 
@@ -215,9 +217,9 @@ pub fn widest_rows<E>(
 /// here leaves a tenth of the lendable room spare for what the plan of the
 /// store takes besides (transit). What the drafters take on the device with the head the
 /// placement has taken out of that device's slots already ([`Options::drafter_bytes`]).
-pub fn batch_rows(
+pub fn batch_rows<B: MixtureGpu>(
     gguf: &Gguf,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
     placement: &Placement,
     pages: u32,
@@ -255,7 +257,7 @@ pub fn batch_rows(
         let fits = devices.iter().enumerate().all(|(d, device)| {
             let PartPlan { role, first, shares, head, peers } = placement.part(&config, d);
             let shape = PartShape { role, first, shares, head, peers };
-            let mp = device.info().multiprocessors;
+            let mp = B::multiprocessors(device);
             let (Ok(f), Ok(g)) =
                 (Frame::new(&config, &wide, &shape, mp), Frame::new(&config, &narrow, &shape, mp))
             else {
@@ -289,27 +291,27 @@ pub fn batch_rows(
 /// the worker's role, times both roles with parts opened for the trial and
 /// closed again (`roles.rs`): the placement's `TensorPlan::trial` says what
 /// that found. A caller that places the model again pins the choice.
-pub fn place(
+pub fn place<B: MixtureGpu>(
     gguf: &Gguf,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {
     let config = Config::from_gguf(gguf)?.mixture_only()?;
     let weights = Weights::load(gguf, &config)?;
-    place_in(gguf, &config, &weights, devices, opts)
+    place_in::<B>(gguf, &config, &weights, devices, opts)
 }
 
 /// What a page takes on each device of `placement`: the converted entries of
 /// K and V of its attention layers, and the indexer's keys. The first lies in
 /// host memory for a page beyond VRAM ([`Options::near_pages`]), the second in
 /// VRAM for every page.
-pub fn page_parts(
+pub fn page_parts<B: MixtureGpu>(
     gguf: &Gguf,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
     placement: &Placement,
 ) -> Result<Vec<(u64, u64)>, OpenError> {
-    let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
+    let multiprocessors: Vec<u32> = devices.iter().map(|d| B::multiprocessors(d)).collect();
     page_parts_for(
         &Config::from_gguf(gguf)?.mixture_only()?,
         &multiprocessors,
@@ -362,7 +364,7 @@ pub fn place_for(
     config: &Config,
     opts: &Options,
     memory: &[DeviceMemory],
-    shared: Option<ares_cuda::Route>,
+    shared: Option<ares_gpu::Route>,
     faster: usize,
 ) -> Result<Placement, OpenError> {
     let weights = Weights::load(gguf, config)?;
@@ -378,20 +380,20 @@ pub fn place_for(
     })
 }
 
-pub(super) fn place_in(
+pub(super) fn place_in<B: MixtureGpu>(
     gguf: &Gguf,
     config: &Config,
     weights: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {
-    let Chosen { placement, .. } = choose(gguf, config, weights, devices, opts)?;
+    let Chosen { placement, .. } = choose::<B>(gguf, config, weights, devices, opts)?;
     let pages = u64::from(opts.part.pages());
     let mut page_bytes = Vec::with_capacity(devices.len());
     for (index, device) in devices.iter().enumerate() {
         let PartPlan { role, first, shares, head, peers } = placement.part(config, index);
         let shape = PartShape { role, first, shares, head, peers };
-        let frame = Frame::new(config, &opts.part, &shape, device.info().multiprocessors)?;
+        let frame = Frame::new(config, &opts.part, &shape, B::multiprocessors(device))?;
         page_bytes.push(frame.pool_bytes().div_ceil(pages));
     }
     Ok((placement, page_bytes))

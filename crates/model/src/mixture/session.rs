@@ -29,15 +29,12 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
-use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, Lane, MAX_BATCH, Mesh, Parcel, RouteRecord, Segment,
-    StepRecord, Stream,
-};
 use ares_gguf::Gguf;
+use ares_gpu::{DevicePtr, MAX_BATCH, RouteRecord, Segment, StepRecord};
 use ares_io::Reader;
 use ares_runtime::PinnedRam;
 use ares_runtime::expert_store::{
-    CudaSlots, ExpertProfile, ExpertStore, FillStats, HostRegion, StorePlan, StoreStats,
+    ExpertProfile, ExpertStore, FillStats, HostRegion, Slots, StorePlan, StoreStats,
 };
 
 use super::Error;
@@ -55,8 +52,11 @@ use super::prune::{PruneMask, PruneStats};
 use super::usage;
 use crate::blocks::far::FarPool;
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::Weights;
+use ares_gpu::Cuda;
+use ares_gpu::GpuDevice;
 
 /// The choices of a session: the model's, and how the session itself sets
 /// up the tier in RAM and divides the experts of two devices, which the
@@ -214,11 +214,11 @@ fn picks_of(record: &[u8], used: usize, rows: u32) -> Result<Vec<Vec<u32>>, Erro
 
 /// How long the upload of `bytes` bytes from page-locked memory to `device`
 /// takes: what an expert that is in host memory costs when a step misses it.
-fn upload_time(device: &Device, bytes: u64) -> Result<Duration, Error> {
+fn upload_time<B: MixtureGpu>(device: &B::Device, bytes: u64) -> Result<Duration, Error> {
     let len = bytes.max(4096) as usize;
-    let host = ares_cuda::PinnedBuffer::new(device, len)?;
-    let target = DeviceBuffer::new(device, len as u64)?;
-    let stream = Stream::new(device, 0)?;
+    let host = B::PinnedBuffer::new(device, len)?;
+    let target = B::DeviceBuffer::new(device, len as u64)?;
+    let stream = B::Stream::new(device)?;
     let run = |count: u32| -> Result<(), Error> {
         for _ in 0..count {
             // SAFETY: both buffers hold `len` bytes and outlive the copies,
@@ -236,16 +236,16 @@ fn upload_time(device: &Device, bytes: u64) -> Result<Duration, Error> {
 
 /// The expert store of a session, held while it is looked at: no step runs
 /// meanwhile.
-pub struct StoreRef<'a>(MutexGuard<'a, Feed>);
+pub struct StoreRef<'a, B: MixtureGpu = Cuda>(MutexGuard<'a, Feed<B>>);
 
-impl std::fmt::Debug for StoreRef<'_> {
+impl<B: MixtureGpu> std::fmt::Debug for StoreRef<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreRef").finish_non_exhaustive()
     }
 }
 
-impl Deref for StoreRef<'_> {
-    type Target = ExpertStore<CudaSlots>;
+impl<B: MixtureGpu> Deref for StoreRef<'_, B> {
+    type Target = ExpertStore<Slots<B>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0.store
@@ -253,27 +253,27 @@ impl Deref for StoreRef<'_> {
 }
 
 /// A model on its devices, stepped by hand.
-pub struct Session<'g> {
+pub struct Session<'g, B: MixtureGpu = Cuda> {
     c: Config,
     /// The weights the session was opened from, which it does not outlive.
     _weights: &'g Weights<'g>,
     opts: SessionOptions,
     placement: Placement,
-    devices: Vec<Device>,
-    streams: Vec<Stream>,
-    done: Vec<Event>,
-    probe_done: Vec<Event>,
-    parts: Vec<Part>,
+    devices: Vec<B::Device>,
+    streams: Vec<B::Stream>,
+    done: Vec<B::Event>,
+    probe_done: Vec<B::Event>,
+    parts: Vec<Part<B>>,
     /// Per part: who routes for it and which experts it computes.
     routing: Vec<Routing>,
     /// The pools of K/V and keys of every part, and the K and V of the pages
     /// beyond VRAM.
-    pools: Vec<DeviceBuffer>,
+    pools: Vec<B::DeviceBuffer>,
     _far: Vec<FarPool>,
     ledgers: Vec<Ledger>,
-    flow: Flow,
-    lanes: Vec<Lane>,
-    _mesh: Option<Mesh>,
+    flow: Flow<B>,
+    lanes: Vec<B::Lane>,
+    _mesh: Option<B::Mesh>,
     step: u32,
     picks: Vec<u32>,
     n_out: usize,
@@ -284,24 +284,26 @@ pub struct Session<'g> {
     in_ram: Vec<String>,
 }
 
-impl std::fmt::Debug for Session<'_> {
+impl<B: MixtureGpu> std::fmt::Debug for Session<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").field("placement", &self.placement).finish_non_exhaustive()
     }
 }
 
-impl<'g> Session<'g> {
+impl<'g, B: MixtureGpu> Session<'g, B> {
     /// Opens the model of `gguf` on `devices`: places the layers, uploads
     /// the dense weights, and builds the expert store with empty tiers
     /// ([`Session::fill`] fills them). A dense model is refused by name
     /// ([`Config::mixture_only`]).
-    pub fn open(
+    pub fn open<D: GpuDevice<Gpu = B>>(
         gguf: &'g Gguf,
         c: &Config,
         w: &'g Weights<'g>,
-        devices: Vec<Device>,
+        devices: Vec<D>,
         opts: SessionOptions,
     ) -> Result<Self, Error> {
+        let devices: Vec<B::Device> =
+            devices.iter().map(|d| ares_gpu::device_of(d).clone()).collect();
         if c.is_dense() {
             return Err(Error::invalid(crate::qwen4exp::Error::Dense.to_string()));
         }
@@ -309,11 +311,11 @@ impl<'g> Session<'g> {
             return Err(Error::invalid("a session needs a device"));
         }
         let model = &opts.model;
-        let Chosen { mut placement, speeds, memory } = choose(gguf, c, w, &devices, model)?;
+        let Chosen { mut placement, speeds, memory } = choose::<B>(gguf, c, w, &devices, model)?;
         let mut ledgers: Vec<Ledger> = devices
             .iter()
             .zip(&memory)
-            .map(|(device, m)| Ledger::new(format!("CUDA{}", device.ordinal()), m.budget))
+            .map(|(device, m)| Ledger::new(format!("{}{}", B::NAME, device.ordinal()), m.budget))
             .collect();
         // The embedding table where the file is mapped: the part that embeds
         // stages a step's rows from it.
@@ -322,7 +324,7 @@ impl<'g> Session<'g> {
         let mut parts = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {
             let ledger = &mut ledgers[index];
-            parts.push(open::open_part(
+            parts.push(open::open_part::<B>(
                 c,
                 w,
                 &model.part,
@@ -342,7 +344,7 @@ impl<'g> Session<'g> {
         let ram = PinnedRam::new(u64::MAX / 4);
         for (index, part) in parts.iter_mut().enumerate() {
             ledgers[index].reserve("qwen4exp K/V and key pools", part.pool_bytes())?;
-            pools.push(DeviceBuffer::new(&devices[index], part.pool_bytes())?);
+            pools.push(B::DeviceBuffer::new(&devices[index], part.pool_bytes())?);
             if let Some(mut pool) = part.open_far(&ram)? {
                 pool.lock_all().map_err(|short| match short {
                     Ok(short) => {
@@ -406,8 +408,10 @@ impl<'g> Session<'g> {
                 })
                 .collect();
             let expert = layout.shapes[0].slot_bytes().unwrap_or(1 << 20);
-            let uploads =
-                devices.iter().map(|d| upload_time(d, expert)).collect::<Result<Vec<_>, _>>()?;
+            let uploads = devices
+                .iter()
+                .map(|d| upload_time::<B>(d, expert))
+                .collect::<Result<Vec<_>, _>>()?;
             // What a step misses is owned where an upload is fastest (the first of equals).
             let tail =
                 (0..uploads.len()).fold(0, |b, d| if uploads[d] < uploads[b] { d } else { b });
@@ -417,7 +421,7 @@ impl<'g> Session<'g> {
         let mut pinned = Ledger::new("pinned RAM", ram_bytes + (1 << 30));
         let mut slots = Vec::with_capacity(devices.len());
         for (index, device) in devices.iter().enumerate() {
-            slots.push(device_slots(
+            slots.push(device_slots::<B>(
                 device,
                 &devices,
                 &mut ledgers[index],
@@ -430,8 +434,8 @@ impl<'g> Session<'g> {
         }
         // The tools' sessions keep no limit of page-locked memory beyond their ledger's
         // headroom, which holds the probe.
-        let prices = price_in_ram(&devices, &layout, model.in_ram, model.serve, None)?;
-        let region = HostRegion::pinned(&devices[0], &mut pinned, plan.ram_bytes())?;
+        let prices = price_in_ram::<B>(&devices, &layout, model.in_ram, model.serve, None)?;
+        let region = HostRegion::pinned(devices[0].host(), &mut pinned, plan.ram_bytes())?;
         // One core stays with the thread that drives the step.
         let cpu = (model.serve != ares_runtime::expert_store::Serve::Stream)
             .then(|| cpu_pool(model.cpu_workers, 1).map(|pool| (pool, model.serve)))
@@ -443,8 +447,10 @@ impl<'g> Session<'g> {
             part.set_experts(places(&store, layers, &layout, index))?;
         }
         if model.part.prune.is_some() {
-            pinned
-                .reserve("qwen4exp pruning mask", PruneMask::bytes(c.n_layer, c.experts().count))?;
+            pinned.reserve(
+                "qwen4exp pruning mask",
+                PruneMask::<B>::bytes(c.n_layer, c.experts().count),
+            )?;
         }
         let boards = parts.iter().map(Part::board).collect();
         let (feed, mask) =
@@ -463,22 +469,22 @@ impl<'g> Session<'g> {
         let wide = c.wide() as u32;
         let (mesh, lanes) = if devices.len() > 1 && placement.tensor.is_none() {
             let values = model.part.max_rows * wide;
-            let mesh = Mesh::new(&devices, values)?;
+            let mesh = B::Mesh::new(&devices, values)?;
             let lanes = (1..devices.len())
-                .map(|to| Lane::new(&mesh, to - 1, to, 2, values))
+                .map(|to| B::Lane::new(&mesh, to - 1, to, 2, values))
                 .collect::<Result<_, _>>()?;
             (Some(mesh), lanes)
         } else {
             (None, Vec::new())
         };
-        let events = || -> Result<Vec<Event>, Error> {
-            devices.iter().map(|d| Event::new(d).map_err(Error::from)).collect()
+        let events = || -> Result<Vec<B::Event>, Error> {
+            devices.iter().map(|d| B::Event::new(d).map_err(Error::from)).collect()
         };
         let routing = (0..parts.len()).map(|index| Routing::of(&placement, c, index)).collect();
         Ok(Self {
             c: c.clone(),
             _weights: w,
-            streams: devices.iter().map(|d| Stream::new(d, 0)).collect::<Result<_, _>>()?,
+            streams: devices.iter().map(|d| B::Stream::new(d)).collect::<Result<_, _>>()?,
             done: events()?,
             probe_done: events()?,
             opts,
@@ -513,12 +519,12 @@ impl<'g> Session<'g> {
     }
 
     /// The parts, in the order of the layers.
-    pub fn parts(&self) -> &[Part] {
+    pub fn parts(&self) -> &[Part<B>] {
         &self.parts
     }
 
     /// The expert store. No step runs while it is held.
-    pub fn store(&self) -> StoreRef<'_> {
+    pub fn store(&self) -> StoreRef<'_, B> {
         StoreRef(self.flow.lock_feed())
     }
 
@@ -681,9 +687,9 @@ impl<'g> Session<'g> {
         // The tier of experts takes a piece more when it may hold more, before
         // the step, as the runtime's conductor does: page-locked memory does
         // not change inside a step, which runs from here to the end of this
-        // call (`ares_cuda::gate`).
+        // call (`ares_gpu::gate`).
         self.flow.lock_feed().store.grow_ram(1).map_err(|e| Error::invalid(e.to_string()))?;
-        let _steps = ares_cuda::gate::Steps::begin();
+        let _steps = ares_gpu::gate::Steps::begin();
         self.flow.host.take();
 
         // The step begins for the store, as the runtime's does: its windows
@@ -782,7 +788,7 @@ impl<'g> Session<'g> {
     /// Waits for the rows of the n-gram table of the step the first time a
     /// layer needs them, and for how long into `waited`.
     fn fetch_rows(
-        flow: &Flow,
+        flow: &Flow<B>,
         fetched: &mut Option<Vec<u8>>,
         waited: &mut Duration,
     ) -> Result<(), Error> {
@@ -805,7 +811,7 @@ impl<'g> Session<'g> {
         let dims = step.record.dims();
         let mut fetched: Option<Vec<u8>> = None;
         let mut inbound: Option<DevicePtr> = None;
-        let mut parcel: Option<Parcel> = None;
+        let mut parcel: Option<B::Parcel> = None;
         let mut n_out = 0;
         for device in 0..self.parts.len() {
             if let Some(parcel) = &parcel {
@@ -928,11 +934,11 @@ impl<'g> Session<'g> {
                     self.parts[mixer].write_residual(&r)?;
                 }
             }
-            let envs: Vec<StepEnv<'_>> =
+            let envs: Vec<StepEnv<'_, B>> =
                 order.iter().map(|&device| step_env!(self, step, device, fetched, None)).collect();
             // Every part once, in the order of `order`.
-            let mut parts: Vec<Option<&mut Part>> = self.parts.iter_mut().map(Some).collect();
-            let mut parts: Vec<&mut Part> = order
+            let mut parts: Vec<Option<&mut Part<B>>> = self.parts.iter_mut().map(Some).collect();
+            let mut parts: Vec<&mut Part<B>> = order
                 .iter()
                 .map(|&device| parts[device].take().expect("every device once"))
                 .collect();
@@ -940,7 +946,7 @@ impl<'g> Session<'g> {
                 self.flow.enqueue_layer(part, device, env, i)?;
             }
             if dims.n_rows > MAX_BATCH {
-                let mut turns: Vec<Turn<'_, '_>> = parts
+                let mut turns: Vec<Turn<'_, '_, B>> = parts
                     .into_iter()
                     .zip(&order)
                     .zip(&envs)
@@ -1040,7 +1046,7 @@ impl<'g> Session<'g> {
     }
 
     /// The devices of the session, in the order of the layers.
-    pub fn devices(&self) -> &[Device] {
+    pub fn devices(&self) -> &[B::Device] {
         &self.devices
     }
 
@@ -1050,13 +1056,13 @@ impl<'g> Session<'g> {
     }
 }
 
-impl Drop for Session<'_> {
+impl<B: MixtureGpu> Drop for Session<'_, B> {
     fn drop(&mut self) {
         // Nothing of the session may be freed under a kernel that still
         // runs, and nothing may synchronise with a device while a kernel
         // there waits for the host: let the store serve what a broken step
         // left waiting, for a while, before the buffers go.
-        let idle = |streams: &[Stream]| streams.iter().all(|s| s.is_idle().unwrap_or(true));
+        let idle = |streams: &[B::Stream]| streams.iter().all(|s| s.is_idle().unwrap_or(true));
         self.flow.drain(|| idle(&self.streams));
         if idle(&self.streams) {
             for stream in &self.streams {

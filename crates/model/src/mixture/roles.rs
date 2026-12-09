@@ -37,8 +37,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
-use ares_cuda::{Device, DeviceBuffer, MAX_BATCH, Route, Segment, StepRecord, Stream};
 use ares_gguf::Gguf;
+use ares_gpu::{MAX_BATCH, Route, Segment, StepRecord};
 
 use super::Error;
 use super::feed::Layout;
@@ -46,8 +46,10 @@ use super::open;
 use super::part::{ExpertAt, Options, Part, StepEnv, ngram_shape};
 use super::placement::{DeviceMemory, Placement, TensorChoice};
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
+use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::Weights;
+use ares_gpu::Cuda;
 
 /// Decode steps of a trial that are not timed (the first ones after the parts
 /// open), and those that are: their median counts.
@@ -129,26 +131,26 @@ const MEMORY_FORMAT: &str = "ares roles 1";
 /// when the choice it kept fits the devices now; a trial measured now is written
 /// there.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn remembered_or_trial(
+pub(super) fn remembered_or_trial<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory],
     choices: &[TensorChoice],
     dir: Option<&Path>,
 ) -> Result<RoleTrial, Error> {
-    let Some(dir) = dir else { return trial(gguf, c, w, devices, part, memory, choices) };
-    let route = Route::between(devices)?;
-    let path = dir.join(memory_name(gguf, devices, route, wide_rows(part)));
+    let Some(dir) = dir else { return trial::<B>(gguf, c, w, devices, part, memory, choices) };
+    let route = B::route_between(devices)?;
+    let path = dir.join(memory_name::<B>(gguf, devices, route, wide_rows(part)));
     if let Some(mut kept) = std::fs::read_to_string(&path).ok().and_then(|text| parse(&text))
         && Placement::tensor(c, w, part, memory, &kept.kept, route).is_ok()
     {
         kept.memory = RoleMemory::Remembered(path);
         return Ok(kept);
     }
-    let mut trial = trial(gguf, c, w, devices, part, memory, choices)?;
+    let mut trial = trial::<B>(gguf, c, w, devices, part, memory, choices)?;
     if !trial.times.is_empty() {
         let written = std::fs::create_dir_all(dir).and_then(|()| {
             let tmp = path.with_extension("roles.tmp");
@@ -175,19 +177,24 @@ fn wide_rows(part: &Options) -> u32 {
 /// wide step. The patched driver with peer access and the system's without it can report
 /// the same version, so the route is a part of its own: a trial measured with peer writes
 /// is not kept for a load through host memory, nor the other way.
-fn memory_name(gguf: &Gguf, devices: &[Device], route: Route, wide_rows: u32) -> String {
+fn memory_name<B: MixtureGpu>(
+    gguf: &Gguf,
+    devices: &[B::Device],
+    route: Route,
+    wide_rows: u32,
+) -> String {
     let mut key = MEMORY_FORMAT.as_bytes().to_vec();
     for part in 0..gguf.n_parts() {
         crate::files::identity(gguf.path(part as u16), &mut key);
     }
     for device in devices {
-        let info = device.info();
-        key.extend_from_slice(info.name.as_bytes());
-        key.extend_from_slice(&info.uuid);
+        let (name, uuid) = B::identity(device);
+        key.extend_from_slice(name.as_bytes());
+        key.extend_from_slice(&uuid);
     }
     let driver = std::fs::read_to_string("/proc/driver/nvidia/version").unwrap_or_default();
     key.extend_from_slice(driver.lines().next().unwrap_or_default().as_bytes());
-    key.extend_from_slice(format!("{:?}", ares_cuda::driver_version().ok()).as_bytes());
+    key.extend_from_slice(B::driver_version().as_bytes());
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         key.extend_from_slice(&meta.len().to_le_bytes());
         let written =
@@ -304,11 +311,11 @@ fn parse(text: &str) -> Option<RoleTrial> {
 /// mixer the same in all) and keeps the fastest. A choice that does not fit
 /// with the model's options `part` is refused; when none fits, the first is
 /// kept, and placing it says why it does not fit.
-pub(super) fn trial(
+pub(super) fn trial<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory],
     choices: &[TensorChoice],
@@ -333,7 +340,7 @@ pub(super) fn trial(
         prune: None,
         ..part.clone()
     };
-    let route = Route::between(devices)?;
+    let route = B::route_between(devices)?;
     let mapped = Gguf::open(gguf.path(0)).map_err(|e| Error::Invalid(e.to_string()))?;
     let table = Arc::new(HostTable::mapped(Arc::new(mapped), TOKEN_EMBD)?);
     let mut times = Vec::with_capacity(choices.len());
@@ -348,7 +355,7 @@ pub(super) fn trial(
                 continue;
             }
         };
-        match time_choice(gguf, c, w, devices, &opts, memory, &placement, &table, wide_rows) {
+        match time_choice::<B>(gguf, c, w, devices, &opts, memory, &placement, &table, wide_rows) {
             Ok(time) => times.push(RoleTime { choice: *choice, ..time }),
             Err(e) if is_out_of_memory(&e) => refused.push((*choice, e.to_string())),
             Err(e) => return Err(e),
@@ -378,11 +385,11 @@ fn is_out_of_memory(e: &Error) -> bool {
 /// The median decode step and the fastest wide step of `placement`'s parts,
 /// opened with `opts` and every expert in a slot of zeros.
 #[allow(clippy::too_many_arguments)]
-fn time_choice(
+fn time_choice<B: MixtureGpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
-    devices: &[Device],
+    devices: &[B::Device],
     opts: &Options,
     memory: &[DeviceMemory],
     placement: &Placement,
@@ -396,12 +403,12 @@ fn time_choice(
     let mut ledgers: Vec<Ledger> = devices
         .iter()
         .zip(memory)
-        .map(|(d, m)| Ledger::new(format!("CUDA{} trial", d.ordinal()), m.budget))
+        .map(|(d, m)| Ledger::new(format!("{}{} trial", B::NAME, d.ordinal()), m.budget))
         .collect();
-    let mut parts = Vec::with_capacity(2);
+    let mut parts: Vec<Part<B>> = Vec::with_capacity(2);
     for (index, device) in devices.iter().enumerate() {
         let ledger = &mut ledgers[index];
-        parts.push(open::open_part(c, w, opts, placement, index, device, ledger, table)?);
+        parts.push(open::open_part::<B>(c, w, opts, placement, index, device, ledger, table)?);
     }
     open::connect_all(&mut parts, placement, c)?;
 
@@ -415,28 +422,28 @@ fn time_choice(
     let mut addresses: Vec<Vec<Vec<u64>>> = vec![Vec::new(); 2];
     for (index, device) in devices.iter().enumerate() {
         let part = &mut parts[index];
-        pools.push(DeviceBuffer::new(device, part.pool_bytes().max(64))?);
+        pools.push(B::DeviceBuffer::new(device, part.pool_bytes().max(64))?);
         part.own_pages()?;
         let stride = (0..c.n_layer)
             .map(|layer| layout.specs[layout.store_layer(index, layer)].slot_bytes)
             .max()
             .unwrap_or(1)
             .max(1);
-        let l2 = u64::from(device.info().l2_cache_bytes);
+        let l2 = u64::from(device.l2_cache_bytes());
         let count = (SLOTS_OVER_L2 * l2)
             .div_ceil(stride)
             .max(2 * c.experts().used as u64)
             .min(n_experts as u64)
             .max(1);
-        let pool = DeviceBuffer::new(device, count * stride)?;
-        let stream = Stream::new(device, 0)?;
+        let pool = B::DeviceBuffer::new(device, count * stride)?;
+        let stream = B::Stream::new(device)?;
         // SAFETY: the whole buffer, of this device.
         unsafe { stream.fill(pool.ptr(), 0, (count * stride) as usize)? };
         stream.synchronize()?;
         let entries: Vec<u8> = (0..c.n_layer)
             .flat_map(|_| (0..n_experts).flat_map(|e| ((e as u64 % count) as i32).to_le_bytes()))
             .collect();
-        let table = DeviceBuffer::new(device, entries.len() as u64)?;
+        let table = B::DeviceBuffer::new(device, entries.len() as u64)?;
         table.write(0, &entries)?;
         let row = 4 * n_experts as u64;
         part.set_experts(
@@ -465,8 +472,8 @@ fn time_choice(
         slots.push(pool);
         tables.push(table);
     }
-    let streams: Vec<Stream> =
-        devices.iter().map(|d| Stream::new(d, 0)).collect::<Result<_, _>>()?;
+    let streams: Vec<B::Stream> =
+        devices.iter().map(|d| B::Stream::new(d)).collect::<Result<_, _>>()?;
     let mut run = Runner {
         c,
         parts: &mut parts,
@@ -507,11 +514,11 @@ fn time_choice(
 }
 
 /// The steps of a trial on the parts of one choice.
-struct Runner<'a> {
+struct Runner<'a, B: MixtureGpu = Cuda> {
     c: &'a Config,
-    parts: &'a mut [Part],
-    streams: &'a [Stream],
-    pools: &'a [DeviceBuffer],
+    parts: &'a mut [Part<B>],
+    streams: &'a [B::Stream],
+    pools: &'a [B::DeviceBuffer],
     /// Per device and layer, where each expert the device owns is (0 for the
     /// others): the tables of a wide step's round.
     addresses: &'a [Vec<Vec<u64>>],
@@ -523,7 +530,7 @@ struct Runner<'a> {
     ngram: u64,
 }
 
-impl Runner<'_> {
+impl<B: MixtureGpu> Runner<'_, B> {
     /// One step of `rows` rows of the sequence, timed from its first launch to
     /// the end of both devices.
     fn step(&mut self, rows: u32) -> Result<Duration, Error> {

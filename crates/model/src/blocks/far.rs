@@ -74,7 +74,7 @@ impl FarPool {
     /// Nothing is locked yet.
     pub(crate) fn new(
         ram: &PinnedRam,
-        device: &ares_cuda::Device,
+        device: ares_gpu::HostDevice,
         near: u32,
         pages: u32,
         entries: &[u64],

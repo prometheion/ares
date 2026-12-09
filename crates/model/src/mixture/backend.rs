@@ -1,0 +1,287 @@
+//! What the mixture asks of a backend beyond `ares-gpu`'s traits.
+//!
+//! The mixture's parts, flow and store are generic over the backend (`B: MixtureGpu`) and
+//! monomorphized: every kernel goes through `ares-gpu`'s traits (`Kernels`, `LayerKernels`,
+//! `AttentionKernels`, `ExpertKernels`, `ExpertRowKernels`, `MixerKernels`,
+//! `ExchangeKernels`, `IndexerKernels`, `NgramKernels`). This trait holds the few things
+//! those traits do not cover: the slot memory of the expert store (`SlotMemory`), the
+//! planner's configuration the mixture sizes its partial states for, the route between
+//! devices and their peer access, host memory the device reads and writes in place, and
+//! the escape of kernels that wait for a peer. CUDA has all of them; Vulkan refuses by name
+//! what it lacks (the exchange between devices on every layer, #42).
+
+use ares_gpu::{Cuda, DevicePtr, Gpu, Route, Vulkan};
+use ares_runtime::{DeviceContext, DeviceModel, ModelError};
+
+use super::Qwen4Exp;
+use ares_runtime::expert_store::SlotMemory;
+
+use crate::blocks::invalid;
+
+/// The stream mixer's, the exchange's, the indexer's and the n-gram block's kernels of one
+/// device (one module on both backends, loaded once).
+#[derive(Clone, Debug)]
+pub struct Q4<B: Gpu> {
+    pub mixer: B::MixerKernels,
+    pub exchange: B::ExchangeKernels,
+    pub indexer: B::IndexerKernels,
+    pub ngram: B::NgramKernels,
+}
+
+/// A backend the mixture runs on.
+pub trait MixtureGpu: SlotMemory {
+    /// The kernels of [`Q4`] on `device`.
+    #[doc(hidden)]
+    fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
+
+    /// The planner's configuration on the device of `attention`, where the part's frame sized
+    /// the partial states for `sized` (CUDA's configuration without waves of prompt rows
+    /// beyond the decode kernels' budget, `part/frame.rs`).
+    fn plan_config(
+        attention: &Self::AttentionKernels,
+        sized: ares_cuda::PlanConfig,
+    ) -> Self::PlanConfig;
+
+    /// How the devices of `devices` reach each other's memory.
+    fn route_between(devices: &[Self::Device]) -> Result<Route, ModelError>;
+
+    /// Lets `device` write into `peer`'s memory.
+    fn enable_peer_access(device: &Self::Device, peer: &Self::Device) -> Result<(), ModelError>;
+
+    /// `len` bytes of page-locked host memory that the device reads and writes in place, and
+    /// the address the device sees them at.
+    fn mapped_pinned(
+        device: &Self::Device,
+        len: usize,
+    ) -> Result<(Self::PinnedBuffer, DevicePtr), ModelError>;
+
+    /// What writes a device's flags from the host while kernels on it wait for them
+    /// (`ares_cuda::Escape`).
+    type Escape: Send + std::fmt::Debug;
+
+    /// The escape of `flags` flags on `device`.
+    fn escape(device: &Self::Device, flags: usize) -> Result<Self::Escape, ModelError>;
+
+    /// Writes `number` into the flags at `flags`.
+    ///
+    /// # Safety
+    ///
+    /// `flags` must be flags of the escape's device that live until the write has run.
+    unsafe fn escape_write(
+        escape: &mut Self::Escape,
+        flags: DevicePtr,
+        number: u32,
+    ) -> Result<(), ModelError>;
+
+    /// The driver's version, for keys of measurements kept between runs.
+    fn driver_version() -> String;
+
+    /// A device's name and UUID, for keys of measurements kept between runs.
+    fn identity(device: &Self::Device) -> (String, [u8; 16]);
+
+    /// The multiprocessors (compute units) of `device` that the part's frame sizes the
+    /// attention plans' partial states for.
+    fn multiprocessors(device: &Self::Device) -> u32;
+
+    /// [`Model::open`](ares_runtime::Model::open) of `model` on a CUDA device.
+    #[doc(hidden)]
+    fn open_cuda(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError>;
+
+    /// [`Model::open_vulkan`](ares_runtime::Model::open_vulkan) of `model` on a Vulkan device.
+    #[doc(hidden)]
+    fn open_vulkan(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError>;
+
+    /// The bytes of VRAM the engine may take of `device` at most: its memory, less a cap the
+    /// operator set.
+    fn memory_limit(device: &Self::Device) -> u64;
+}
+
+impl MixtureGpu for Cuda {
+    fn open_cuda(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
+        model.open_here(cx)
+    }
+
+    fn open_vulkan(
+        _model: &Qwen4Exp<Self>,
+        _cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        Err(invalid("the model was opened for CUDA devices, not Vulkan ones"))
+    }
+
+    fn q4(device: &ares_cuda::Device) -> Result<Q4<Self>, ModelError> {
+        let kernels = ares_cuda::Q4Kernels::load(device)?;
+        Ok(Q4 {
+            mixer: kernels.clone(),
+            exchange: kernels.clone(),
+            indexer: kernels.clone(),
+            ngram: kernels,
+        })
+    }
+
+    fn plan_config(
+        _attention: &ares_cuda::AttentionKernels,
+        sized: ares_cuda::PlanConfig,
+    ) -> ares_cuda::PlanConfig {
+        sized
+    }
+
+    fn route_between(devices: &[ares_cuda::Device]) -> Result<Route, ModelError> {
+        Ok(Route::between(devices)?)
+    }
+
+    fn enable_peer_access(
+        device: &ares_cuda::Device,
+        peer: &ares_cuda::Device,
+    ) -> Result<(), ModelError> {
+        Ok(device.enable_peer_access(peer)?)
+    }
+
+    fn mapped_pinned(
+        device: &ares_cuda::Device,
+        len: usize,
+    ) -> Result<(ares_cuda::PinnedBuffer, DevicePtr), ModelError> {
+        Ok(ares_cuda::PinnedBuffer::mapped(device, len)?)
+    }
+
+    type Escape = ares_cuda::Escape;
+
+    fn escape(device: &ares_cuda::Device, flags: usize) -> Result<ares_cuda::Escape, ModelError> {
+        Ok(ares_cuda::Escape::new(device, flags)?)
+    }
+
+    unsafe fn escape_write(
+        escape: &mut ares_cuda::Escape,
+        flags: DevicePtr,
+        number: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        Ok(unsafe { escape.write(flags, number)? })
+    }
+
+    fn driver_version() -> String {
+        format!("{:?}", ares_cuda::driver_version().ok())
+    }
+
+    fn identity(device: &ares_cuda::Device) -> (String, [u8; 16]) {
+        (device.info().name.clone(), device.info().uuid)
+    }
+
+    fn multiprocessors(device: &ares_cuda::Device) -> u32 {
+        device.info().multiprocessors
+    }
+
+    fn memory_limit(device: &ares_cuda::Device) -> u64 {
+        super::memory_of(device.info().total_memory, ares_cuda::vram::vram_limit(device.ordinal()))
+    }
+}
+
+impl MixtureGpu for Vulkan {
+    fn open_cuda(
+        _model: &Qwen4Exp<Self>,
+        _cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
+        Err(invalid("the model was opened for Vulkan devices, not CUDA ones"))
+    }
+
+    fn open_vulkan(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        model.open_here(cx)
+    }
+
+    fn q4(device: &ares_vulkan::Device) -> Result<Q4<Self>, ModelError> {
+        let kernels = ares_vulkan::Q4Kernels::load(device)?;
+        Ok(Q4 {
+            mixer: kernels.clone(),
+            exchange: kernels.clone(),
+            indexer: kernels.clone(),
+            ngram: kernels,
+        })
+    }
+
+    fn plan_config(
+        attention: &ares_vulkan::AttentionKernels,
+        _sized: ares_cuda::PlanConfig,
+    ) -> ares_vulkan::PlanConfig {
+        attention.plan_config()
+    }
+
+    fn route_between(devices: &[ares_vulkan::Device]) -> Result<Route, ModelError> {
+        if devices.len() < 2 {
+            return Ok(Route::Peer);
+        }
+        Err(invalid(
+            "the mixture's exchange of devices on every layer is not built on Vulkan \
+             (no route into a peer's memory): split the model by layers",
+        ))
+    }
+
+    fn enable_peer_access(
+        _device: &ares_vulkan::Device,
+        _peer: &ares_vulkan::Device,
+    ) -> Result<(), ModelError> {
+        Err(invalid("Vulkan devices have no peer access"))
+    }
+
+    fn mapped_pinned(
+        _device: &ares_vulkan::Device,
+        _len: usize,
+    ) -> Result<(ares_vulkan::PinnedBuffer, DevicePtr), ModelError> {
+        Err(invalid(
+            "page-locked memory that a Vulkan device writes in place is not built for the \
+             mixture (the exchange's mailbox, the MTP block's kept rows)",
+        ))
+    }
+
+    type Escape = ();
+
+    fn escape(_device: &ares_vulkan::Device, _flags: usize) -> Result<(), ModelError> {
+        Err(invalid("the exchange of devices on every layer is not built on Vulkan"))
+    }
+
+    unsafe fn escape_write(
+        _escape: &mut (),
+        _flags: DevicePtr,
+        _number: u32,
+    ) -> Result<(), ModelError> {
+        Err(invalid("the exchange of devices on every layer is not built on Vulkan"))
+    }
+
+    fn driver_version() -> String {
+        "vulkan".into()
+    }
+
+    fn identity(device: &ares_vulkan::Device) -> (String, [u8; 16]) {
+        (device.info().name.clone(), device.info().uuid)
+    }
+
+    fn multiprocessors(_device: &ares_vulkan::Device) -> u32 {
+        // Item 2 of chunk F: the frame on Vulkan sizes for the device's own plan config.
+        0
+    }
+
+    fn memory_limit(device: &ares_vulkan::Device) -> u64 {
+        ares_gpu::Device::<Vulkan>::mem_info(device).map_or(0, |(_, total)| total)
+    }
+}
+
+/// The traits of `ares-gpu` whose methods the mixture calls, for `use prelude::*`.
+pub(crate) mod prelude {
+    pub(crate) use super::MixtureGpu;
+    pub(crate) use ares_gpu::{
+        AttentionKernels as _, Device as _, DeviceBuffer as _, Event as _, ExchangeKernels as _,
+        ExpertKernels as _, ExpertRowKernels as _, Kernels as _, Lane as _, LayerKernels as _,
+        Mesh as _, MixerKernels as _, NgramKernels as _, PinnedBuffer as _, Plan as _,
+        PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
+    };
+}

@@ -11,25 +11,26 @@
 //! The kernels behind it find what they wait for as if the peer had written it there; the same
 //! values cross, so the bits are the peer route's.
 //!
-//! It is `ares_cuda::Route::Host` for the mixture, the rule of [`ares_cuda::Route::between`]
+//! It is `ares_gpu::Route::Host` for the mixture, the rule of [`ares_gpu::Route::between`]
 //! that the dense pipeline's mesh follows as well.
 
-use ares_cuda::{Device, PinnedBuffer};
 use ares_runtime::ModelError;
 
 use crate::blocks::invalid;
 
 use super::Ports;
 use super::frame::Frame;
+use crate::mixture::backend::prelude::*;
+use ares_gpu::Cuda;
 
 /// Where a peer's kernels write to a part without peer access: page-locked host memory both
 /// devices reach, with the part's ports laid out in it.
-pub(in crate::mixture) struct Mailbox {
-    buffer: PinnedBuffer,
+pub(in crate::mixture) struct Mailbox<B: MixtureGpu = Cuda> {
+    buffer: B::PinnedBuffer,
     ports: Ports,
 }
 
-impl std::fmt::Debug for Mailbox {
+impl<B: MixtureGpu> std::fmt::Debug for Mailbox<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mailbox").field("bytes", &self.buffer.len()).finish()
     }
@@ -56,7 +57,7 @@ impl Places {
     }
 }
 
-impl Mailbox {
+impl<B: MixtureGpu> Mailbox<B> {
     /// The bytes of the mailbox of a part of `f`'s layout; 0 for a part that holds whole
     /// layers.
     pub(in crate::mixture) fn bytes(f: &Frame) -> u64 {
@@ -64,9 +65,9 @@ impl Mailbox {
     }
 
     /// The mailbox of a part of `f`'s layout on `device`, cleared.
-    pub(in crate::mixture) fn new(device: &Device, f: &Frame) -> Result<Self, ModelError> {
+    pub(in crate::mixture) fn new(device: &B::Device, f: &Frame) -> Result<Self, ModelError> {
         let places = Places::of(f);
-        let (buffer, at) = PinnedBuffer::mapped(device, places.len as usize)?;
+        let (buffer, at) = B::mapped_pinned(device, places.len as usize)?;
         let flags = u64::from(f.x_flags) * 4;
         let ports = Ports {
             flags: at,
