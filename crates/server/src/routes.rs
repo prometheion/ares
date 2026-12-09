@@ -59,10 +59,11 @@ pub(crate) async fn models(State(app): State<App>) -> Response {
 /// The model a request names, loaded if it was not, which the request waits
 /// for: behind a load that runs, and behind the requests of a model that has
 /// to make room. A request that names none (`model` empty) gets the one model
-/// of the server ([`wanted`]). `model` becomes the id the engine knows the
-/// model by, which is what the answer says, whatever alias the request used.
-/// A client that goes away gives the wait up, and so does the end of the
-/// server.
+/// of the server ([`wanted`]), and so does one that names a model the server
+/// does not have, when it serves one model alone ([`Models::acquire`]).
+/// `model` becomes the id the engine knows the model by, which is what the
+/// answer says, whatever name the request used. A client that goes away gives
+/// the wait up, and so does the end of the server.
 pub(crate) async fn model_of(app: &App, model: &mut String) -> Result<Lease, ApiError> {
     if model.is_empty() {
         *model = wanted(app, None)?;
@@ -80,7 +81,9 @@ pub(crate) async fn model_of(app: &App, model: &mut String) -> Result<Lease, Api
 /// the request gives (`asked`), or, when it gives none or an empty one, the
 /// only model of the server. With several models a request without a name is
 /// refused (400) with the ids to choose from; a name that no model has stays
-/// what it is (404, in `model_of` and the loads).
+/// what it is (404, in `model_of` and the loads). The rule ends here: what a
+/// name no model has is served by, when the server serves one model alone,
+/// is [`Models::acquire`]'s.
 pub(crate) fn wanted(app: &App, asked: Option<String>) -> Result<String, ApiError> {
     if let Some(name) = asked.filter(|name| !name.is_empty()) {
         return Ok(name);

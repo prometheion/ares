@@ -327,6 +327,46 @@ async fn a_request_loads_the_model_it_names_by_id_or_alias() {
 }
 
 #[tokio::test]
+async fn a_server_of_one_model_serves_every_name_and_loads_by_name_alone() {
+    let w = world("[only]\nmodel = /only.gguf\ncontext = 4\n", &[10]);
+    // A name no preset has is the one model, which the request loads and
+    // which is handed over under its id.
+    let lease = w.models.acquire("Qwen3.8-27B Ares").await.unwrap();
+    assert_eq!(lease.id(), "only");
+    assert_eq!(lease.engine().models()[0].id, "only");
+    assert_eq!(w.machine.log(), ["load only"]);
+    // The model's own name is still its name, and asking loads nothing.
+    drop(w.models.acquire("only").await.unwrap());
+    assert_eq!(w.models.loaded("whatever").await.unwrap().id(), "only");
+    assert_eq!(w.machine.log(), ["load only"]);
+    // What is loaded and unloaded is named: a name no preset has does nothing.
+    let not_found =
+        || Err(AcquireError::NotFound { model: "whatever".into(), available: vec!["only".into()] });
+    assert_eq!(w.models.ask_unload("whatever"), not_found());
+    assert_eq!(w.models.ask_load("whatever"), not_found());
+    assert!(w.models.preset("whatever").is_none());
+    assert!(w.is("only", "loaded"));
+
+    // What a route says of the model it took is read from that model's preset, not from the
+    // name the request gave.
+    let w = world("[only]\nmodel = /only.gguf\ncontext = 4\nparallel = 8\n", &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    drop(w.models.acquire("only").await.unwrap());
+    let (status, props) = json(get(&app, "/props?model=whatever").await).await;
+    assert_eq!(status, 200, "{props}");
+    assert_eq!(props["model"], "only");
+    assert_eq!(props["total_slots"], 8, "{props}");
+
+    // A model that is not loaded is not loaded for a name that is not its own.
+    let w = world("[only]\nmodel = /only.gguf\ncontext = 4\nload-on-startup = false\n", &[10]);
+    assert_eq!(
+        w.models.loaded("whatever").await.unwrap_err(),
+        AcquireError::NotLoaded { model: "only".into() }
+    );
+    assert!(w.machine.log().is_empty());
+}
+
+#[tokio::test]
 async fn requests_for_a_model_that_is_loading_wait_for_the_one_load() {
     let w = world(THREE, &[10, 10]);
     let weights = w.machine.latch("a");
