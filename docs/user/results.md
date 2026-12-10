@@ -59,6 +59,12 @@ recommended it. Median of 6 runs (22k and 16k prompts) each; decode in tok/s wit
 | 24 GB | 16G | 10.7 / 10.4 | 1,020 / 1,148 | 2.8 / 2.3 s |
 | 16 GB | 9G | 9.4 / 8.2 | 910 / 1,012 | 3.9 / 3.3 s |
 
+## Qwen4 35B-A3B (mixture of experts)
+
+| Date | Machine | Commit | Model, setup | Decode with MTP | Decode, no drafter | Prompt | First token | Next turn | Other engine, same machine |
+| --- | --- | --- | --- | ---: | ---: | --- | --- | --- | --- |
+| 2026-12-06 | A | e67c0cd4 | unsloth UD-Q4_K_M, one card, K/V q8, `ram 24G`, context 90,112 | – | 40-46 after a 22k prompt; 47-52 after 16k | 22k: 2,468-2,884; 16k: about 2,920 | 22k: 7.6-8.9 s; 16k: 5.5 s | 0.85-0.97 s (22k); 0.35-0.39 s (16k) | – |
+
 ## Where the numbers come from
 
 - A: a tester's report to the owner, issue #127.
