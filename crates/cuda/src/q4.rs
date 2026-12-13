@@ -126,6 +126,9 @@ pub const SELECT_MAX_PICKS: u32 = 4096;
 const SCORE_ROWS: u32 = 4;
 /// The shared memory the wider block scores stage the queries of their rows in, at most.
 const SCORE_WIDE_SHARED: u32 = 32 << 10;
+/// The block scores of a launch (rows times blocks) past which the wider ones are scored for
+/// several rows at a time.
+const WIDE_GROUP_FROM: u64 = 1 << 17;
 /// The threads of a block of the selection for a few rows, one block per row (`Q4_SEL_THREADS`).
 const SELECT_THREADS: u32 = 1024;
 /// The same for many rows (`Q4_SEL_MANY_THREADS`), or for rows short enough that its threads
@@ -915,12 +918,18 @@ impl Q4Kernels {
             return Ok(());
         }
         // The rows of a thread block: up to four whose queries are in registers, or as many
-        // as fit in 32 KiB of shared memory for the wider shapes (one at the widest).
+        // as fit in 32 KiB of shared memory for the wider shapes (one at the widest). Staged
+        // queries hold fewer thread blocks on a multiprocessor (two rows of 16 heads of 256
+        // take 32 KiB, half as many), which pays only for long steps: up to WIDE_GROUP_FROM
+        // block scores in all (four rows at 131 072 cells) one row a thread block is faster on
+        // the RTX 4070 and 3060, up to twice at 4096 cells and 7% at 65 536; past it the group
+        // is 1 to 4% faster.
         let wide = shape.n_head > 4 || shape.key_dim > 128;
         let staged = shape.n_head * shape.key_dim * 4;
+        let long = u64::from(n_rows) * u64::from(max_blocks) > WIDE_GROUP_FROM;
         let group = match (wide, n_rows) {
-            (true, _) => (SCORE_WIDE_SHARED / staged).clamp(1, SCORE_ROWS),
-            (false, 1) => 1,
+            (true, _) if long => (SCORE_WIDE_SHARED / staged).clamp(1, SCORE_ROWS).min(n_rows),
+            (true, _) | (false, 1) => 1,
             (false, _) => SCORE_ROWS,
         };
         let groups = n_rows.div_ceil(group);
