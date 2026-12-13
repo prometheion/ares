@@ -88,4 +88,5 @@ tested on an RTX 4070 with an RTX 3060, on an RTX 4060 Ti and on an RTX 5060 Ti 
 | Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go (host and, on Vulkan, the device's time from each barrier to the next and the gaps between batches) ([options.md](options.md#the-line-of-requests)) |
 | Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Version | `ares --version` names the version, the commit and the day of the build; so do the log's first line and `/props` |
+| Turing on CUDA | a build with `ARES_CUDA_ARCHS=75` runs RTX 20 and GTX 16 cards on CUDA with paths of their own; untested on a real card so far ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the 0.8B against the CPU reference on every device, fixed benchmarks of the models found; a JSON report and a summary for a hardware report, sent nowhere ([self-check.md](self-check.md)) |

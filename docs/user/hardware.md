@@ -6,14 +6,22 @@ Ares runs on Linux with NVIDIA cards through CUDA. It loads the driver's
 
 ## GPUs
 
-CUDA runs only on the GPU classes Ares was tested on.
+CUDA runs only on the GPU classes Ares was tested on, and on Turing in a build that names it.
 
 | Class | Compute capability | Cards | CUDA |
 | --- | --- | --- | --- |
 | Ampere | 8.6 | RTX 30 | runs |
 | Ada | 8.9 | RTX 40 | runs |
 | Blackwell | 12.0 | RTX 50 | runs |
-| any other (8.0, 8.7, 9.0, 10.x, 12.1, below 8.0) | | | refused |
+| Turing | 7.5 | RTX 20, GTX 16, T4, Quadro RTX | builds with `ARES_CUDA_ARCHS=75`, untested on a real card |
+| any other (8.0, 8.7, 9.0, 10.x, 12.1, below 7.5) | | | refused |
+
+Turing lacks some of what the kernels use (asynchronous copies, the larger tensor-core
+products, 99 KiB of shared memory per block): it has paths of its own, which were run on
+Ampere and Ada cards against the reference but not yet on a Turing card, and nothing of them
+is tuned yet. Until someone runs the tests there, a Turing card is safest on the Vulkan
+backend; [dev/turing-profiling.md](../dev/turing-profiling.md) says what to run on one. A
+default build has no code for 7.5 and sends a Turing card to Vulkan as any other class.
 
 A device of another class is refused when it is opened: the server skips it and
 logs why, and the load fails only when no device is left. Code for 8.6 does not
@@ -44,9 +52,9 @@ when one takes 5 s or more; name a smaller `--ubatch-size` there (with the 27B o
 Lake iGPU, 64 rows took 18.8 s a step and 8 rows 3 s; the default is 512).
 
 `ARES_CUDA_ARCHS` sets the classes a build makes machine code for, such as `89`
-for one RTX 40 card. The default is the tested classes, `86,89,120`. A class that is
-not tested can be named on purpose and the build warns; a class below 8.0 is
-an error, and so is a class the installed `nvcc` does not list.
+for one RTX 40 card, or `75,86,89,120` to add Turing. The default is the tested classes,
+`86,89,120`. A class that is not tested can be named on purpose and the build warns; a class
+below 7.5 is an error, and so is a class the installed `nvcc` does not list.
 
 ## One card or two
 

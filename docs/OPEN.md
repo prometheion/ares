@@ -769,16 +769,10 @@ DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB). Notes: `/var/tmp/ares
       and opens only the tested classes, Ampere (8.6) and Ada (8.9) (`cuda/tested-archs`); Turing,
       Pascal, Hopper, data-centre Blackwell, Jetson and every other GPU are to run through the
       Vulkan backend once it runs models. What was not tuned on CUDA goes there too.
-      **Turing on CUDA after all** (the owner, 2026-11-26): after Blackwell's tests on the RTX 5060 Ti.
-      Someone interested may give access to a Turing card for the tests. Turing (7.5) lacks
-      several things the kernels use:
-      - `cp.async` (13 kernel files);
-      - `mma` m16n8k16 (9 files); Turing has m16n8k8 for f16 and m8n8k16 for int8;
-      - bf16 in hardware (5 files);
-      - more than 64 KiB of shared memory per block.
-
-      llama.cpp's `mma.cuh` has Turing's paths (MIT). Its cards have 8 to 11 GiB, the T4 16 and
-      the Titan RTX 24.
+      **Turing on CUDA after all** (the owner, 2026-11-26; [#26](https://github.com/prometheion/ares/issues/26)):
+      a build with `ARES_CUDA_ARCHS=75` has its own paths of the kernels (`kernels/turing.cuh`,
+      run on Ampere and Ada in a test build of them, [`dev/turing-profiling.md`](dev/turing-profiling.md));
+      the suite on a real Turing card is owed, and 75 joins `TESTED` when it passes.
 - [ ] Left of cleanup phase 1, at Vulkan parity (#47): its delta-rule shape sweep (24 shaders),
       which needs timing. The draft carry is gone, the activation layout is `ares_quant::act`, and
       the helpers of the two backends' weight-kernel tests are one crate (`crates/testing`).

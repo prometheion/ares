@@ -13,6 +13,7 @@ repository and are not needed to build, run or test Ares.
 | [`studies/`](studies/) | Studies of other engines and of the model architectures, each made on its date. Not kept current. |
 | [`history.md`](history.md) | What `OPEN.md` listed as done, verbatim, by date. |
 | [`features-in-detail.md`](features-in-detail.md) | The long feature list of 2026-11-23. Not kept current. |
+| [`turing-profiling.md`](turing-profiling.md) | For someone with a Turing card: how to build for it, the tests to run first, how to profile it, what to send back. |
 
 ## Architecture
 

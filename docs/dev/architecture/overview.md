@@ -698,5 +698,6 @@ were measured; the current ones are in `docs/user/features.md`.
   attention keeps at the cut-off. This must be settled against the real
   Qwen4.
 - **Pascal and Turing cards (GTX 10, GTX 16, RTX 20).** Settled: CUDA runs
-  only on the tested classes (see [Devices](devices.md)); these and every other
-  untested GPU go through the Vulkan backend.
+  only on the tested classes (see [Devices](devices.md)); Pascal and every other
+  untested GPU go through the Vulkan backend. Turing has CUDA paths of its own in a build
+  that names it (#26), untested on a real card until someone runs the suite there.

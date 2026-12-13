@@ -13,9 +13,33 @@ Vulkan backend. A build has machine code for its classes only and no PTX, so
 no other GPU compiles the kernels on its first load and runs code nobody ran.
 `ARES_CUDA_ARCHS` (for example `89`, or `80`) builds other classes on purpose:
 each named class is built, the build warns about every untested one, and a
-class below 8.0 (the kernels use the `mma` shapes, `cp.async` and `ldmatrix`
-of Ampere) or one the toolkit does not list is a build error. The classes a
-build has are `ares_cuda::BUILT_CLASSES`, which `build.rs` writes.
+class below 7.5 (no `ldmatrix` and no tensor-core product of 16 rows) or one the
+toolkit does not list is a build error. The classes a build has are
+`ares_cuda::BUILT_CLASSES`, which `build.rs` writes.
+
+**Turing (7.5, RTX 20, GTX 16; #26).** Built when `ARES_CUDA_ARCHS` names 75, untested on a
+real card. The kernels use what Turing lacks of Ampere, and each such place has a Turing path
+behind `ARES_TURING` (`kernels/turing.cuh`), which the sm_75 build takes while the other
+classes keep their own code byte for byte: `cp.async` becomes a load into registers and a
+store to shared memory (the copy is done when it returns, so the async groups' waits have
+nothing left); the f16 product m16n8k16 is two m16n8k8 and the int8 m16n8k16 and m16n8k32 are
+two and four m8n8k16, over the same fragment registers (taken from llama.cpp's `mma.cuh`); the
+chunked delta rule's TF32 products run in f32 on the cores with its operands unrounded, and its
+`mbarrier` ring is a word of shared memory per barrier with fenced atomic arrivals and a spin
+on the phase's parity; `__reduce_add_sync` is a shuffle sum. The int8 sums are exact either
+way; f32 accumulation rounds once more between the two halves of K, and f16 accumulation rounds
+to f16 between them, which the weight kernels flush to f32 as before. Turing gives a block 64
+KiB of shared memory (99 KiB on the other classes): the host decides by the device's limit, so
+the large shape of the f16 weight kernels is left out (its rows go to the medium one), and the
+attention at a head size of 256 takes the layouts of `AttnShape::layout` on Turing (chunks of
+16 cells in the two smallest decode shapes, 64 vectors in the prompt kernel, no integer prompt
+kernel) while Decode48 and Wide64 do not run: the planner cuts their items by rows into items
+of Decode16 (`PlanConfig::held_vecs`). The chunked delta rule stays off there by default, as on
+every class it was not timed on. A test build, `ARES_CUDA_TURING_PATHS=1`, compiles every class
+with the Turing paths and holds the device to Turing's 64 KiB (`ares_cuda::TURING_PATHS`), so
+the Turing paths and choices run against the reference on the cards a developer has; the load
+log names the kernels' Turing paths. What to run on a Turing card and what to profile:
+[`turing-profiling.md`](../turing-profiling.md).
 
 A device is run only if its compute capability is one of those exactly:
 `Device::open` refuses any other (`DeviceInfo::check_class`), also an 8.7
@@ -24,7 +48,7 @@ refusal names the device, its capability and the classes of the build, and
 says that other GPUs are to run through the Vulkan backend. The server's
 device choice (`--devices`, or every device the driver reports) skips such a
 device with a log line while another remains and refuses with the refusal
-when none does. Since every built class is Ampere or newer, every device that
+when none does. Since every built class is Turing or newer, every device that
 opens has the tensor-core kernels (prefill, attention, many-row experts, the
 image tower); there is no path for a device without them.
 
