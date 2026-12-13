@@ -91,8 +91,9 @@ What was replaced on Turing was chosen to be right, not fast:
   which holds one block a multiprocessor in f16 on Turing; the attention at a head size of 256
   takes chunks of 16 cells (`AttnShape::layout`) and cuts the items of wide windows into items of
   16 vectors, each reading K and V again. Tiles chosen for 64 KiB could beat both.
-- **Registers**: ptxas spills on sm_75 in the attention kernels of head size 256 (the prompt
-  kernel, Decode16) where sm_86 does not; `cuobjdump -res-usage` on the binary lists them.
+- **Registers**: at a head size of 256 the prompt kernel and Decode16 spill more on sm_75 (16
+  and 32 bytes of stack a thread) than on sm_86 (8 and 0); `cuobjdump -res-usage` on a module's
+  fat binary lists them.
 - **Threads**: a Turing multiprocessor holds 1024 threads (Ampere's GeForce cards 1536), so the
   blocks a launch keeps at once are fewer; what is measured at load (the prompt kernel's blocks,
   the chunked delta rule's widths) adapts, the fixed shapes do not.
