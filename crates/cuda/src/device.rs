@@ -210,15 +210,19 @@ fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
         multiprocessors: attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         memory_bus_width_bits: attribute(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?,
         memory_clock_khz: attribute(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?,
-        // A test build of the Turing paths holds every card to Turing's limit, so that each
-        // choice made from it is the one a Turing card gets.
-        max_shared_per_block_optin: attribute(
+        max_shared_per_block_optin: shared_per_block(attribute(
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-        )?
-        .min(if TURING_PATHS { TURING_SHARED_PER_BLOCK } else { u32::MAX }),
+        )?),
         l2_cache_bytes: attribute(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?,
     };
     Ok((handle, info))
+}
+
+/// The shared memory per block a device's kernels may take: what the driver reports, and in a
+/// test build of the Turing paths at most Turing's, so that each choice made from it is the one
+/// a Turing card gets.
+fn shared_per_block(reported: u32) -> u32 {
+    if TURING_PATHS { reported.min(TURING_SHARED_PER_BLOCK) } else { reported }
 }
 
 /// Whether the driver lets `from` read and write the memory of `to` directly
