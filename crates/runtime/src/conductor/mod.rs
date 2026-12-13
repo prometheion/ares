@@ -1701,6 +1701,11 @@ impl Conductor {
         } else {
             0.0
         };
+        // The drafts' step found every sequence of the round wrong: their requests ended
+        // there (`Conductor::drop_faulted_parts`), and nothing is left to verify.
+        if self.parts.is_empty() {
+            return;
+        }
         let pause_ms =
             if pass && generating > 0 { self.config.piece_ms.max(1.0) as u32 } else { 0 };
         let used = match self.write_record(RecordKind::Round { pause_ms }) {

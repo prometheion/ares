@@ -669,6 +669,31 @@ fn a_fault_of_one_sequence_in_its_reply_ends_that_request_alone() {
     }
 }
 
+/// A request that runs alone and is found wrong in any step of its reply, those that only
+/// draft among them: a step that only drafts may then lose its only part, and the engine
+/// still answers the next request.
+#[test]
+fn a_fault_of_the_only_sequence_leaves_the_engine_serving() {
+    let model = model(repeating);
+    let reference = runtime(&model, true);
+    let fine = "the sequence of the next request is fine";
+    let expected = alone(&reference, fine, Some(40)).text;
+    for after in 0..12 {
+        let rt = runtime_with(&model, config(true, 4096), |e| {
+            e.faulting_on(POISON, after).with_delay(Duration::from_micros(200))
+        });
+        let doomed = start(&rt, request("this one is \u{1} wrong", Some(40))).unwrap();
+        let error = doomed.failure();
+        assert!(
+            matches!(&error, EngineError::Internal(m) if m.contains("hold token 1")),
+            "{error}"
+        );
+        assert_eq!(alone(&rt, fine, Some(40)).text, expected, "after {after}");
+        assert_eq!(rt.failure(), None);
+        assert_eq!(snapshot(&rt).counters.requests_faulted, 1, "after {after}");
+    }
+}
+
 #[test]
 fn a_failing_warm_up_step_reports_the_device_and_the_cause() {
     let model = model(|_| {});
