@@ -19,7 +19,7 @@ use ares_io::{ExpertMap, ExpertSpan, FileId, Reader};
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, Slots, StoreConfig, StorePlan,
-    TransitSizing,
+    TransitSizing, ram_matrix_bytes,
 };
 use ares_weights::{Lookahead, LookaheadRule};
 
@@ -88,6 +88,25 @@ pub(super) fn reader(gguf: &Gguf, mtp: Option<&Gguf>) -> Result<Reader, Error> {
     Ok(Reader::open(&paths, config)?)
 }
 
+/// The block the reader of the model's parts and of its MTP block's file reads in
+/// ([`Reader::block_of`]: the largest of the files'), as [`reader`] would open them. A file of a
+/// header alone ([`Gguf::is_hollow`]: a model weighed before it is fetched) adds none.
+pub(super) fn read_block(gguf: &Gguf, mtp: Option<&Gguf>) -> Result<u64, Error> {
+    let config = ares_io::Config::default();
+    let mut block = 1;
+    for file in [Some(gguf), mtp].into_iter().flatten().filter(|file| !file.is_hollow()) {
+        for part in 0..file.n_parts() {
+            block = block.max(Reader::block_of(file.path(part as u16), &config)?);
+        }
+    }
+    Ok(block)
+}
+
+/// The block `reader` reads its files in: the largest of theirs, as its store plans with it.
+pub(super) fn reader_block(reader: &Reader) -> u64 {
+    reader.files().iter().map(|file| file.block).max().unwrap_or(1).max(1)
+}
+
 /// The MTP block of a model as the store sees it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MtpExperts<'a> {
@@ -108,8 +127,7 @@ pub(super) struct Layout {
     /// Entries of the store per layer of the model: 1, or the number of
     /// devices when they share every layer.
     pub per_layer: usize,
-    /// The bytes of the experts a device would hold if it held its share of
-    /// them all.
+    /// The bytes of all experts of the model's layers, the MTP block's left out.
     pub expert_bytes: u64,
     /// The store's layers in front of the model's: 1 with an MTP block, whose
     /// experts are layer 0 (a step routes it before any layer of the model),
@@ -210,12 +228,72 @@ impl Layout {
             .collect()
     }
 
-    /// The most bytes a tier in host memory can use: one slot per expert that
-    /// has none in VRAM is all it ever holds, and a slot is the expert and a
-    /// few blocks of the file.
-    pub(super) fn ram_wanted(&self, vram_bytes: u64) -> u64 {
+    /// The most bytes of experts the slots of each device of `placement` hold when device `d`
+    /// has `vram[d]` bytes for them ([`Layout::slot_vram`]). A device holds only experts it
+    /// owns. By layers those are its layers' experts, which its bytes are cut to already. When
+    /// every device shares every layer, its bytes may reach all experts (it may own more of one
+    /// layer than its share), so they are cut here to the experts it owns
+    /// ([`Placement::owner`]): summed uncut, two devices whose room passes their share counted
+    /// every expert twice, the tier wanted nothing and planned with less than its floor.
+    pub(super) fn vram_held(&self, placement: &Placement, vram: &[u64]) -> u64 {
+        if placement.tensor.is_none() {
+            return vram.iter().sum();
+        }
+        let n_layer = self.model_layers().len() / self.per_layer.max(1);
+        let n_experts = self.shapes.last().map_or(0, |shape| shape.n_experts);
+        let mut owned = vec![0u64; placement.n_devices()];
+        for layer in 0..n_layer {
+            for expert in 0..n_experts {
+                let device = placement.owner(layer, expert);
+                let spec = &self.specs[self.store_layer(device, layer)];
+                owned[device] += spec.slot_bytes;
+            }
+        }
+        vram.iter()
+            .zip(owned)
+            .enumerate()
+            .map(|(device, (bytes, owned))| {
+                let own = owned + self.mtp_bytes(device);
+                (*bytes).min(own + (own >> 6))
+            })
+            .sum()
+    }
+
+    /// The most bytes a tier in host memory can use when device `d` of `placement` has
+    /// `vram[d]` bytes for slots ([`Layout::slot_vram`]) and the files are read in blocks of
+    /// `block` bytes: one slot per expert that has none in VRAM is all it ever holds
+    /// ([`Layout::vram_held`]), and a slot is the expert and a few blocks of the file; never
+    /// less than the store plans the tier with ([`Layout::ram_floor`]).
+    pub(super) fn ram_wanted(&self, placement: &Placement, vram: &[u64], block: u64) -> u64 {
         let all = self.expert_bytes + self.mtp.map_or(0, |(_, bytes)| bytes);
-        (all + (all >> 4)).saturating_sub(vram_bytes).max(64 << 20)
+        let held = self.vram_held(placement, vram);
+        (all + (all >> 4)).saturating_sub(held).max(self.ram_floor(block))
+    }
+
+    /// The least a tier in host memory is planned with, the files read in blocks of `block`
+    /// bytes: two slots of every layer of the store as the store lays them out in RAM
+    /// ([`ram_matrix_bytes`]), a drafter's layer in as many rounds as devices share the model's
+    /// layers ([`StoreConfig::drafter_rounds`]), and the staging of the reads one drive takes
+    /// at once ([`StoreConfig::plan_transit`]). Where VRAM does not hold a step's picks of a
+    /// layer the store keeps more of it in RAM, but then the tier wants far more than this.
+    pub(super) fn ram_floor(&self, block: u64) -> u64 {
+        let layers = || self.specs.iter().zip(&self.shapes);
+        let stage =
+            layers().filter(|(spec, _)| !spec.drafter).map(|(_, shape)| ram_slot(shape, block));
+        let at_once = ares_io::Config::default().queue_depth.div_ceil(3) as u64;
+        2 * at_once * stage.max().unwrap_or(0) + 2 * self.ram_round(block)
+    }
+
+    /// The bytes of a round of slots in RAM, the files read in blocks of `block` bytes: one
+    /// slot of every layer of the store, a drafter's layer one for each device that shares the
+    /// model's layers. The store's tier holds at least two rounds.
+    fn ram_round(&self, block: u64) -> u64 {
+        let weight = |spec: &LayerSpec| if spec.drafter { self.per_layer as u64 } else { 1 };
+        self.specs
+            .iter()
+            .zip(&self.shapes)
+            .map(|(spec, shape)| weight(spec) * ram_slot(shape, block))
+            .sum()
     }
 
     /// The store layer of layer `layer` on device `part`.
@@ -227,6 +305,15 @@ impl Layout {
     pub(super) fn model_layers(&self) -> std::ops::Range<usize> {
         self.base..self.specs.len()
     }
+}
+
+/// The bytes of a slot of an expert of `shape` in the store's tier in RAM, the files read in
+/// blocks of `block` bytes ([`ram_matrix_bytes`]).
+fn ram_slot(shape: &ExpertShape, block: u64) -> u64 {
+    let block = block.max(1) as usize;
+    let gate = shape.gate_bytes().unwrap_or(0) as usize;
+    let down = shape.down_bytes().unwrap_or(0) as usize;
+    (2 * ram_matrix_bytes(gate, block) + ram_matrix_bytes(down, block)) as u64
 }
 
 /// Gives `config` the transit slots of every device and the staging slots in host memory
@@ -1132,5 +1219,161 @@ impl<B: MixtureGpu> FeedPrune<B> {
             store.record_counts(at, &self.counts, 1.0);
             self.counts.fill(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_core::GgmlType;
+    use ares_gpu::Route;
+
+    use super::super::part::Options;
+    use super::super::placement::{DeviceMemory, DevicePlan, TensorChoice, TensorPlan};
+    use super::*;
+    use crate::qwen4exp::Config;
+    use crate::qwen4exp::weights::Weights;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    /// Two devices that share every layer, each owning half of every layer's experts.
+    fn two_devices_on_every_layer(n_layer: usize) -> Placement {
+        let device = |head| DevicePlan {
+            layers: 0..n_layer,
+            head,
+            weights: 0,
+            state: 0,
+            pools: 0,
+            step: 0,
+            slots: 0,
+            experts: 0,
+        };
+        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        Placement {
+            devices: vec![device(true), device(false)],
+            tensor: Some(TensorPlan {
+                mixer: 0,
+                shares: vec![Vec::new(), Vec::new()],
+                expert_share: vec![0.5, 0.5],
+                owners: None,
+                choice,
+                trial: None,
+                route: Route::Peer,
+            }),
+        }
+    }
+
+    /// The layout of Qwen4-35B-A3B in IQ3_XXS on two devices that share every layer: 40
+    /// layers of 256 experts, each layer once per device, and the MTP block's layer of Q8_0
+    /// experts on device 0.
+    fn layout_35b_on_two_devices() -> Layout {
+        let shape = |ty| ExpertShape {
+            n_embd: 2048,
+            n_ff: 512,
+            n_experts: 256,
+            top_k: 8,
+            gate_ty: ty,
+            down_ty: ty,
+        };
+        let spec = |device, shape: &ExpertShape, drafter| LayerSpec {
+            device,
+            offsets: [0, shape.up_offset().unwrap(), shape.down_offset().unwrap()],
+            slot_bytes: shape.slot_bytes().unwrap(),
+            drafter,
+        };
+        let (model, mtp) = (shape(GgmlType::IQ3_XXS), shape(GgmlType::Q8_0));
+        let mut specs = vec![spec(0, &mtp, true)];
+        let mut shapes = vec![mtp];
+        for at in 0..80 {
+            specs.push(spec(at % 2, &model, false));
+            shapes.push(model);
+        }
+        let slot = model.slot_bytes().unwrap();
+        Layout {
+            specs,
+            shapes,
+            per_layer: 2,
+            expert_bytes: 40 * 256 * slot,
+            base: 1,
+            mtp: Some((0, 256 * mtp.slot_bytes().unwrap())),
+        }
+    }
+
+    /// A tester's two RTX 3060 under a tensor split of the 35B could not load (2026-12-09):
+    /// each device's room passed its share of the experts, the slots each device's room holds
+    /// were summed as if each could hold every expert, so the tier wanted nothing, and its
+    /// floor of 64 MiB was below the store's two slots of each of the 81 layers (181 MiB).
+    /// What the slots hold counts each expert once, on its owner; the tier wants the margin
+    /// of the experts that VRAM holds whole, and never less than the store's floor.
+    #[test]
+    fn a_tensor_split_counts_every_expert_once_and_the_tier_keeps_the_stores_floor() {
+        let layout = layout_35b_on_two_devices();
+        let placement = two_devices_on_every_layer(40);
+        let all = layout.expert_bytes + layout.mtp.unwrap().1;
+        let block = 4096;
+
+        // Room for 7 GiB of slots on each device: more than its half of 11.7 GiB.
+        let vram = layout.slot_vram(&placement, &[7 * GIB, 7 * GIB]);
+        assert_eq!(vram, [7 * GIB, 7 * GIB], "a device may hold more of a layer than its share");
+        let held = layout.vram_held(&placement, &vram);
+        assert!(held <= all + (all >> 6), "{held} of {all}: every expert counted once");
+        assert!(held >= all - all / 50, "{held} of {all}: VRAM holds nearly every expert");
+        let want = layout.ram_wanted(&placement, &vram, block);
+        let floor = layout.ram_floor(block);
+        // Two slots of every layer as the store lays them out, the MTP block's in both rounds.
+        let stride = |ty: GgmlType| {
+            let len = ty.bytes_for(2048 * 512).unwrap() as usize;
+            ram_matrix_bytes(len, block as usize) as u64
+        };
+        let (model_slot, mtp_slot) = (3 * stride(GgmlType::IQ3_XXS), 3 * stride(GgmlType::Q8_0));
+        let stores_floor = 2 * (80 * model_slot + 2 * mtp_slot);
+        assert!(stores_floor > 181 * MIB, "{} MiB", stores_floor / MIB);
+        assert!(floor >= stores_floor, "{} MiB of {} MiB", floor / MIB, stores_floor / MIB);
+        assert!(want >= floor, "{} MiB, floor {} MiB", want / MIB, floor / MIB);
+        // The margin of the experts held whole: a sixteenth of them less a sixty-fourth.
+        assert!(want >= all * 3 / 64 - MIB, "{} MiB", want / MIB);
+
+        // Room for less than each share: the slots hold what the rooms hold.
+        let vram = layout.slot_vram(&placement, &[4 * GIB, 3 * GIB]);
+        assert_eq!(layout.vram_held(&placement, &vram), 7 * GIB);
+        assert_eq!(layout.ram_wanted(&placement, &vram, block), all + (all >> 4) - 7 * GIB);
+    }
+
+    /// The floor of the tier is the store's: a tensor split of a small model, read from its
+    /// file, plans its store with a tier of two rounds of slots in RAM and refuses one of a
+    /// byte less; the tier wants at least that whatever VRAM holds.
+    #[test]
+    fn the_tiers_floor_is_what_the_store_plans_with() {
+        let dir = std::env::temp_dir().join(format!("tierfloor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("small.gguf");
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
+        std::fs::write(&path, synthetic.bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let reader = Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let block = read_block(&gguf, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(block, reader_block(&reader));
+
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let memory = [GIB, GIB].map(|budget| DeviceMemory::cuda(budget, 46));
+        let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let (layout, map) = Layout::new(&gguf, &c, &w, &placement, None).unwrap();
+        let vram = layout.slot_vram(&placement, &[GIB, GIB]);
+        let plan = |ram| {
+            let mut config = StoreConfig::new(1, c.experts().used as u32, vram.clone(), ram);
+            config.cpu_serves = true;
+            config.drafter_rounds = layout.per_layer;
+            StorePlan::new(config, &map, &reader, &layout.specs, None)
+        };
+        let round = layout.ram_round(block);
+        assert!(plan(2 * round).is_ok());
+        assert!(plan(2 * round - 1).is_err());
+        assert!(layout.ram_floor(block) >= 2 * round);
+        assert!(layout.ram_wanted(&placement, &vram, block) >= layout.ram_floor(block));
     }
 }

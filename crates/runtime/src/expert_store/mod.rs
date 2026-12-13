@@ -716,6 +716,14 @@ fn ram_source(ram: &SlotSet, stats: &mut StoreStats, expert: u32) -> Source {
     }
 }
 
+/// The bytes a matrix of `len` bytes takes in a slot of the tier in host memory, for files read
+/// in blocks of `block` bytes: a read covers whole blocks, at most one more than the length
+/// rounded up (the matrix need not start on a block). What the store lays its RAM slots out
+/// with, for plans of memory made before it exists.
+pub fn ram_matrix_bytes(len: usize, block: usize) -> usize {
+    len.next_multiple_of(block.max(1)) + block.max(1)
+}
+
 /// The fewest slots each layer has in each tier.
 ///
 /// A decode step of `max_rows` rows can pick `max_rows * top_k` experts of a layer, and the
@@ -919,9 +927,7 @@ impl StorePlan {
             for (part, range) in ranges.iter().enumerate() {
                 lens[part] = range.len;
                 ram_bases[part] = at;
-                // A read covers whole blocks: at most one more than the
-                // length rounded up.
-                at += range.len.next_multiple_of(block) + block;
+                at += ram_matrix_bytes(range.len, block);
             }
             if spec.offsets[2] + lens[2] as u64 > spec.slot_bytes {
                 return Err(plan_error(format!("layer {layer}: the matrices do not fit the slot")));

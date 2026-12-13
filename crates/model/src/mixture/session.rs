@@ -40,6 +40,7 @@ use ares_runtime::expert_store::{
 use super::Error;
 use super::feed::{
     Feed, Fill, Layout, build_store, cpu_pool, decide_in_ram, device_slots, places, price_in_ram,
+    reader_block,
 };
 use super::flow::{Flow, Routing, Turn, wide_layer};
 use super::misses::WideStats;
@@ -368,7 +369,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .iter()
             .map(|d| d.slots.min(model.slot_bytes.unwrap_or(u64::MAX)))
             .collect();
-        let ram_bytes = ram_tier_bytes(opts.ram_tier, layout.ram_wanted(vram.iter().sum()));
+        let wanted = layout.ram_wanted(&placement, &vram, reader_block(&reader));
+        let ram_bytes = ram_tier_bytes(opts.ram_tier, wanted);
         let room: Vec<u64> =
             ledgers.iter().map(|l| open::slot_room(l.free(), &layout, c, model)).collect();
         let config = open::store_config(c, model, &layout, &reader, vram, ram_bytes, &room);
