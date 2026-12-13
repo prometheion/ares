@@ -35,13 +35,16 @@ holds on every route (chat, completions, Responses, Messages, `count_tokens` and
 `input_tokens`, decisions, `/tokenize`, `/detokenize`, and `/props`, `/slots` and `/metrics`
 with `?model=<id>`):
 
-- **One model served** (a preset file with one model is one): a request without `model`, or
-  with an empty one, is that model. Clients that never send a name, such as the llama.cpp web
-  UI against a single model, work as they are.
+- **One model served** (a preset file with one model is one): a request without `model`, with
+  an empty one, or with a name no model has is that model. Clients that never send a name, such
+  as the llama.cpp web UI against a single model, work as they are, and so do harnesses that
+  call the model by a name of their own: the answer says the model's id. `/models/load` and
+  `/models/unload` are by name: a name no model has is a 404 there.
 - **Several models served:** a request without a name is a 400 (`invalid_request`, param
   `model`) that lists the ids to choose from (the decisions route answers in its own error
   shape, a 422 with `detail`).
-- **A name no model has** is a 404 `model_not_found` that lists the ids.
+- **A name no model has**, with several models served, is a 404 `model_not_found` that lists
+  the ids.
 
 A model that is not loaded is loaded, and the request waits; with a preset file the model idle
 the longest makes room, and a model that serves requests is never unloaded under them.
@@ -55,7 +58,7 @@ refuse with the same code and are logged as refusals, a warning).
 | 400 | a field the server does not serve, a wrong value, a prompt longer than the context (`context_length_exceeded`), an image without `--mmproj` |
 | 401 | a key is missing or wrong (with `WWW-Authenticate: Bearer`, except on `/v1/messages`) |
 | 403 | a `Host` or a web page's `Origin` the server does not answer to (see [Keys and access](#keys-and-access)) |
-| 404 / 405 | an unknown route or model / a wrong method |
+| 404 / 405 | an unknown route, or a model no model has (with several models served) / a wrong method |
 | 408 / 413 | the body did not arrive within `--timeout` / the body is larger than 64 MiB |
 | 503 | `overloaded` with `Retry-After: 1` (the `--queue` is full), `model_load_failed`, `model_not_loaded` (`/tokenize` and `/detokenize` without a `model`, when the model is not loaded), the server is stopping, `restarting` with `Retry-After: 10` (an engine was stuck in a step and the server restarts in place, `--watchdog`) |
 | 507 | `insufficient_memory` with `Retry-After: 1`: the RAM limit (`--ram`) had no room for the request's state beyond VRAM while it ran, with the prompt cache given up; the request ended (in a stream, as an error event), the model serves on |
@@ -408,7 +411,7 @@ Flide works unchanged.
 | Field | Meaning |
 | --- | --- |
 | `state` | what the questions are about: text, or any JSON (written into the prompt as Python's `json.dumps` writes it); null when left out |
-| `model` | the model's id or an alias; `jev-latest` or none: the one model the server serves (with several, none is a 422 that lists the ids, and `jev-latest` a 404) |
+| `model` | the model's id or an alias; `jev-latest`, none or any other name: the one model the server serves (with several, none is a 422 that lists the ids, and `jev-latest` or another name no model has a 404) |
 | `questions` | a map of question id to `{"type", "instructions", "criteria"}`: `choice` with `criteria` a map of option to description (1 to 256 options), `score` with a list of levels (1 to 256), `noul` with `{"true", "false"}` descriptions (optional); `instructions` (any JSON) optional |
 | `requests` | instead of `state` and `questions`: a list of up to 1024 such requests, answered together; one that fails fails them all |
 
@@ -427,8 +430,8 @@ thinking off, read at the first token of the reply as vLLM's and Flide's
 `/v1/systemone` read a chat model. The questions share the state: it is
 computed once (or found in the prompt cache) and forked into the questions.
 Errors are Flide's: 422 with `{"detail": [{"loc", "msg", "type"}]}` for a
-request that cannot be served as written, 404 for a model that is not served,
-429 with `Retry-After` when the line is full, else `{"detail": "..."}`. The
+request that cannot be served as written, 404 for a model that is not served
+(with several models served), 429 with `Retry-After` when the line is full, else `{"detail": "..."}`. The
 query takes `debias` and `debug`, which a chat model has no use for. Images
 are refused (422); there is no streaming. Every answer carries
 `x-typesafe-request-id` (the client's, or one of the server's).

@@ -67,13 +67,14 @@ async fn describe(app: &App, asked: Option<String>) -> Result<Json, ApiError> {
         return Ok(router_body());
     }
     let name = wanted(app, asked)?;
-    let slots = slots_of(app, &name);
     let lease = match app.models.loaded(&name).await {
         Ok(lease) => lease,
         Err(AcquireError::NotLoaded { model }) => return unloaded(app, &model, router).await,
         Err(error) => return Err(error.into()),
     };
+    // The model's own id: the request may have named it otherwise.
     let id = lease.id().to_owned();
+    let slots = slots_of(app, &id);
     let engine = lease.engine();
     let card = engine.models().into_iter().find(|card| card.id == id);
     let format = engine.chat_format(&id);

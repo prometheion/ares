@@ -421,7 +421,8 @@ story saves and multiplayer; tunnels (kobold, tgi) and usage statistics sent hom
 2. **The `model` of a request.** Must name a served id (Ares answers 404 `model_not_found`; routers route by it),
    is ignored (strata: one server, one model, because clients send names of their own), or matches an alias
    (llama `--alias`, tfold, strata `aliases`). Ares: the id of a preset or one of its `aliases`; anything else
-   is the 404, and the answer names the model by its id.
+   is the 404 with several models, and the one model with a server that serves one alone (#284); the answer
+   names the model by its id.
 3. **Order of the filters.** `min_p` after top-k and top-p (sglang, tfold) or before them (vllm, trt). llama's
    default chain is penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature, and it is
    configurable; tabby has `temperature_last` as an option. Ares: llama's default order, configurable through

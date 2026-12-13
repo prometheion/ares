@@ -433,16 +433,26 @@ async fn the_model_is_named_or_is_the_one_served() {
     );
     assert!(engine.decided().is_empty());
 
-    // A model that is not served.
+    // One model: it serves whatever name the request gives it (#284), and the answer says its id.
     let engine = deciding();
+    let (status, value) =
+        json(post(&app(&engine).await, SYSTEMONE, &decision_body(json!({"model": "nope"}))).await)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["model"], "mock");
+    assert_eq!(engine.decided()[0].model, "mock");
+
+    // Two models, and a model that is not served: Flide's 404, which lists what is.
+    let engine = MockEngine::with_models(two.clone(), refuses(), decides());
     let (status, value) =
         json(post(&app(&engine).await, SYSTEMONE, &decision_body(json!({"model": "nope"}))).await)
             .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
         value["detail"],
-        "model 'nope' is not served; available: mock plus aliases ['jev-latest']"
+        "model 'nope' is not served; available: mock, mock-2 plus aliases ['jev-latest']"
     );
+    assert!(engine.decided().is_empty());
 }
 
 // --- several requests in one body -------------------------------------------------
@@ -483,8 +493,50 @@ async fn several_requests_in_one_body_are_answered_together_in_their_order() {
 }
 
 #[tokio::test]
-async fn a_batch_is_checked_whole_before_any_of_it_runs() {
+async fn a_batch_whose_requests_all_name_their_model_is_answered_with_the_body_s_model() {
+    let item = |model: &str| json!({"model": model, "questions": {"q": {"type": "noul"}}});
+    // One model: every name in the body is its own, and the answer says its id.
     let engine = deciding();
+    let body = json!({"model": "gpt-4", "requests": [item("nope"), item("mock")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["model"], "mock");
+    assert!(engine.decided().iter().all(|request| request.model == "mock"));
+
+    // Two models: the body's name is nobody's, and nothing of the batch runs.
+    let two = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 2 },
+    ];
+    let engine = MockEngine::with_models(
+        two,
+        Plan::Reject(EngineError::Unsupported("no generation".into())),
+        DecisionPlan::Script(vec![deliver_with(favour_the_first)]),
+    );
+    let body = json!({"model": "nope", "requests": [item("mock"), item("mock-2")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert!(engine.decided().is_empty(), "nothing of a refused batch runs");
+    // Without a model in the body, the answer names the first request's.
+    let body = json!({"requests": [item("mock-2"), item("mock")]});
+    let (status, value) = json(post(&app(&engine).await, SYSTEMONE, &body.to_string()).await).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["model"], "mock-2");
+}
+
+#[tokio::test]
+async fn a_batch_is_checked_whole_before_any_of_it_runs() {
+    // Two models, so that the name no model has in the last case is refused: one model alone
+    // serves every name (#284).
+    let two = vec![
+        ModelCard { id: "mock".into(), context_length: 4096, created: 1 },
+        ModelCard { id: "mock-2".into(), context_length: 8192, created: 2 },
+    ];
+    let engine = MockEngine::with_models(
+        two,
+        Plan::Reject(EngineError::Unsupported("no generation".into())),
+        DecisionPlan::Script(vec![deliver_with(favour_the_first)]),
+    );
     let app = app(&engine).await;
     let good = json!({"questions": {"q": {"type": "noul"}}});
     let cases: Vec<(Value, StatusCode, Value, &str)> = vec![
@@ -525,7 +577,10 @@ async fn a_batch_is_checked_whole_before_any_of_it_runs() {
         let (got_loc, got_msg, _) = problem(&value);
         assert_eq!((got_loc, got_msg.as_str()), (loc, msg));
     }
-    let body = json!({"requests": [good, {"model": "nope", "questions": {"q": {"type": "noul"}}}]});
+    let body = json!({
+        "model": "mock",
+        "requests": [good, {"model": "nope", "questions": {"q": {"type": "noul"}}}]
+    });
     let (status, value) = json(post(&app, SYSTEMONE, &body.to_string()).await).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
     assert!(engine.decided().is_empty(), "nothing of a refused batch runs");

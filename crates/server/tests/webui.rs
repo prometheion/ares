@@ -370,11 +370,11 @@ async fn a_request_that_fails_leaves_no_stream_behind() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let missing = send(&app, Method::GET, "/v1/stream?conv_id=conv-4", &[], None).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    // A model that is not there fails after the request was read.
-    let body = chat("hi", json!({"model": "nowhere"}));
+    // A prompt that does not fit fails after the request was read.
+    let body = chat(&"word ".repeat(5000), json!({}));
     let response =
         send(&app, Method::POST, CHAT, &[("x-conversation-id", "conv-4")], Some(&body)).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let missing = send(&app, Method::GET, "/v1/stream?conv_id=conv-4", &[], None).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     // An id that is no id is refused, not dropped.

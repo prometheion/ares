@@ -818,8 +818,11 @@ async fn a_count_generates_nothing_and_needs_an_engine_that_counts() {
     assert!(counted["input_tokens"].as_u64().unwrap() > 0);
     assert!(engine.submitted().is_empty(), "nothing is generated for a count");
 
+    // The one model counts for whatever name the request gives it (#284).
     let unknown = body(json!({"model": "nope"}));
-    refused(&app, COUNT, &unknown, StatusCode::NOT_FOUND, "not_found_error").await;
+    let (status, again) = json(post(&app, COUNT, &unknown).await).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(again["input_tokens"].as_u64().unwrap() > 0);
 
     // The scripted engine alone does not count.
     let plain = common::app(&instant()).await;
