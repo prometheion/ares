@@ -266,7 +266,18 @@ impl Layout {
     pub(super) fn ram_wanted(&self, placement: &Placement, vram: &[u64], block: u64) -> u64 {
         let all = self.expert_bytes + self.mtp.map_or(0, |(_, bytes)| bytes);
         let held = self.vram_held(placement, vram);
-        (all + (all >> 4)).saturating_sub(held).max(self.ram_floor(block))
+        let want = (all + (all >> 4)).saturating_sub(held);
+        // Those are bytes of slots in VRAM; a slot in RAM rounds each matrix up to blocks of the
+        // file and adds one ([`ram_matrix_bytes`]), which for small experts is several times the
+        // expert: they are counted in slots in RAM, at the largest ratio of the store's layers.
+        // (Until the floor was the store's own, a floor of 64 MiB hid this for small models.)
+        let ratio = self
+            .specs
+            .iter()
+            .zip(&self.shapes)
+            .map(|(spec, shape)| ram_slot(shape, block) as f64 / spec.slot_bytes.max(1) as f64)
+            .fold(1.0, f64::max);
+        ((want as f64 * ratio).ceil() as u64).max(self.ram_floor(block))
     }
 
     /// The least a tier in host memory is planned with, the files read in blocks of `block`
@@ -1350,7 +1361,11 @@ mod tests {
         // Room for less than each share: the slots hold what the rooms hold.
         let vram = layout.slot_vram(&placement, &[4 * GIB, 3 * GIB]);
         assert_eq!(layout.vram_held(&placement, &vram), 7 * GIB);
-        assert_eq!(layout.ram_wanted(&placement, &vram, block), all + (all >> 4) - 7 * GIB);
+        // The rest of the experts with their margin, in slots in RAM: blocks of 4 KiB add a
+        // few per cent to experts of these sizes.
+        let want = layout.ram_wanted(&placement, &vram, block);
+        let bytes = all + (all >> 4) - 7 * GIB;
+        assert!(want >= bytes && want <= bytes + bytes / 20, "{want} for {bytes}");
     }
 
     /// The floor of the tier is the store's: a tensor split of a small model, read from its
@@ -1392,6 +1407,16 @@ mod tests {
         assert!(plan(config(2 * round - 1)).is_err());
         assert!(layout.ram_floor(block) >= 2 * round);
         assert!(layout.ram_wanted(&placement, &vram, block) >= layout.ram_floor(block));
+        // Without slots in VRAM the tier wants a slot in RAM for every expert, whose blocks
+        // make it far more than an expert of this small model and its sixteenth (it wanted
+        // those, and the tests that read every miss from RAM read some from disk).
+        let none = layout.slot_vram(&placement, &[0, 0]);
+        let experts = layout.expert_bytes / layout.specs[layout.base].slot_bytes;
+        let slot = layout.ram_slots(block)[layout.base];
+        let bytes = layout.specs[layout.base].slot_bytes;
+        assert!(slot > bytes + bytes / 16, "{slot} for {bytes}");
+        let want = layout.ram_wanted(&placement, &none, block);
+        assert!(want >= experts * slot, "{want} for {experts} slots of {slot}");
 
         // A slot of staging is as large as a RAM slot, larger than the slot in VRAM that staging
         // was once counted in (with a tier of the two rounds the store needs counted in those).

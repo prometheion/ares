@@ -331,8 +331,11 @@ plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
 available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor of two checkpoints; `plan::KvRam::new`)
 than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
-the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
-the devices' room holds of the experts each device owns, every expert counted once when the
+the experts and the MTP block's with a sixteenth, less the slots the devices' room holds of
+the experts each device owns, counted in slots in RAM, which round each matrix up to blocks of
+the file and add one (for the small experts of the test models half as much again: until
+2026-12-13 they were counted as slots in VRAM, and a tier of such a model missed experts that
+the tests read from RAM), every expert counted once when the
 devices share every layer, and never less than the store's floor below: until 2026-12-13 a
 tensor split counted every device as able to hold every expert, two devices with room past their
 shares wanted nothing, and the store refused the 64 MiB that was left), and at least half of
