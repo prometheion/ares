@@ -636,7 +636,9 @@ image tower. The
 MTP block's kept rows of the embedding table lie in host-visible memory of the device that the
 host maps and the kernels read over the bus at its device address (`MixtureGpu::mapped_pinned`,
 `PinnedBuffer::for_device` and `PinnedBuffer::device_ptr`, chunk F2); a link leaves out a pick
-without a slot as on CUDA, so it needs no handoff of misses. Not built: the host gate on
+without a slot as on CUDA, so it needs no handoff of misses. Held to the reference's chain
+link by link on one device (`qwen4exp_runtime`'s
+`the_mtp_block_drafts_what_the_reference_drafts_on_vulkan`). Not built: the host gate on
 unified memory (#214).
 
 *The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):

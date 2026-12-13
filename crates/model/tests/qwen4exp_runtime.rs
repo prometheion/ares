@@ -3,7 +3,9 @@
 //! of the conductor and the expert store, against the model's own session.
 //!
 //! The tests open GPUs and are skipped unless `ARES_TEST_CUDA=1` is set; the
-//! placements over two devices need two. Every placement is run: the layers
+//! placements over two devices need two. The twins on Vulkan (`_on_vulkan`)
+//! run on one device with `ARES_TEST_VULKAN=1` (`ARES_TEST_DEVICE` names it).
+//! Every placement is run: the layers
 //! on one device, a range of layers on each of two, and both devices on every
 //! layer. The model's vocabulary is a placeholder, so the tests give prompts
 //! as the text `t5 t9 ...` and read the answers back the same way.
@@ -20,9 +22,10 @@ use ares_api::{
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
+use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    ModelOptions, MtpDrafted, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread, Wanted,
-    WorkerLag,
+    MixtureGpu, ModelOptions, MtpDrafted, Options, Qwen4Exp, Rows, Session, SessionOptions, Spread,
+    Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
@@ -165,7 +168,7 @@ fn options(
 
 /// The model of the runtime with the made-up words (a prompt is `t5 t9 ...`, a token
 /// prints as `t5 `), with its prefix cache or without.
-fn made(inner: &Arc<Qwen4Exp>, cache: Cache) -> Wrapped {
+fn made<B: MixtureGpu>(inner: &Arc<Qwen4Exp<B>>, cache: Cache) -> Wrapped {
     Wrapped::new(inner.clone()).words().cache(cache == Cache::On)
 }
 
@@ -300,7 +303,24 @@ fn start_with(
     rows: u32,
     cache: Cache,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_on(open_devices(placement), path, draft, placement, pages, config, rows, cache)
+}
+
+/// [`start_with`] on `devices` of any backend, the ones `placement` names.
+#[allow(clippy::too_many_arguments)]
+fn start_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    draft: Option<&std::path::Path>,
+    placement: Placement,
+    pages: u32,
+    config: RuntimeConfig,
+    rows: u32,
+    cache: Cache,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(placement, n_layer, pages, MAX_ROWS, rows);
@@ -464,7 +484,7 @@ fn submit_sampled(
 /// device's: a made-up model has near ties that the difference flips. What a
 /// test compares with the session's answer, whose experts all have slots, is
 /// therefore an answer from a store that was filled.
-fn warm(model: &Qwen4Exp) {
+fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
     let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
@@ -482,7 +502,7 @@ fn warm(model: &Qwen4Exp) {
 }
 
 /// No expert a step picked since `warm` was missing from its slot.
-fn assert_nothing_missed(model: &Qwen4Exp, what: &str) {
+fn assert_nothing_missed<B: MixtureGpu>(model: &Qwen4Exp<B>, what: &str) {
     let stats = model.take_store_stats().expect("the parts are open");
     assert!(stats.picks > 0 && stats.picks == stats.hits, "{what}: {stats:?}");
 }
@@ -2844,45 +2864,77 @@ fn the_mtp_block_drafts_what_the_reference_drafts_in_every_placement() {
     if !enabled() {
         return;
     }
-    let prompt = prompt(21, 3);
     for placement in placements() {
         let (runtime, model) = start_drafting_unpriced(1, placement, 16);
-        warm(&model);
-        model.take_mtp_chains();
-        let answer = ask(&runtime, 1, &prompt, 40);
-        assert_nothing_missed(&model, "an answer with drafts and filled tiers");
-        let chains = model.take_mtp_chains();
-        let counters = runtime.snapshot().expect("the runtime is running").counters;
-        let report = model.mtp_report().expect("the model has an MTP block");
-        let times = model.mtp_times();
-        runtime.shutdown();
-        let Judged { compared, agreed, tied, far, flipped, wrong } =
-            chains_against_the_reference(1, &chains, &prompt, &answer);
-        eprintln!(
-            "RES {placement:?}: {} chains of {} links in all; against the reference per link \
-             {agreed:?} of {compared:?}, {tied:?} near ties and {far:?} \
-             farther ({flipped} first links read another block at a near tie); draft rows {}, \
-             accepted {}, \
-             rejected {}; the block on \
-             part {}: weights {} B, pools {} B, buffers {} B; {:.2} ms a link",
-            chains.len(),
-            counters.model_draft_links,
-            counters.draft_rows,
-            counters.drafts_accepted,
-            counters.drafts_rejected,
-            report.index,
-            report.weights,
-            report.pools,
-            report.buffers,
-            times.chain_ms / times.links.max(1) as f64,
-        );
-        assert!(counters.model_draft_links > 0, "{placement:?}: the block drafted nothing");
-        // A made-up block is never right, and how often the policy asks it all the same
-        // depends on the prices the steps measure on the day (one chain in most runs, 21 in
-        // one): each link is judged where it parts from the reference, whatever the count.
-        assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
-        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
+        drafts_what_the_reference_drafts(&format!("{placement:?}"), runtime, &model);
     }
+}
+
+/// [`the_mtp_block_drafts_what_the_reference_drafts_in_every_placement`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`): the block's kept rows of the embedding table in imported host memory
+/// (`MixtureGpu::mapped_pinned`, `PinnedBuffer::for_device`), its keys and values, its experts
+/// through the store, link after link against the reference's chain. The 35B's server test on
+/// Vulkan holds only by the drafts it accepts, which a block that drafts wrongly for part of
+/// its links passes (review of chunk F2).
+#[test]
+fn the_mtp_block_drafts_what_the_reference_drafts_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let config = RuntimeConfig { window_rows: 8, warm_up: false, ..RuntimeConfig::default() };
+    let (runtime, model) = start_on(
+        vec![device.clone()],
+        &gguf_path(1),
+        Some(&draft_path(1)),
+        Placement::One,
+        16,
+        config,
+        MAX_ROWS,
+        Cache::On,
+    );
+    drafts_what_the_reference_drafts("Vulkan", runtime, &model);
+}
+
+/// The model of `runtime` answers a prompt drafting with its MTP block from a filled store, and
+/// each link of the block's chains drafts what the reference's chain drafts from the same cells
+/// (a near tie excepted). Shuts the runtime down.
+fn drafts_what_the_reference_drafts<B: MixtureGpu>(
+    what: &str,
+    runtime: Runtime,
+    model: &Qwen4Exp<B>,
+) {
+    let prompt = prompt(21, 3);
+    warm(model);
+    model.take_mtp_chains();
+    let answer = ask(&runtime, 1, &prompt, 40);
+    assert_nothing_missed(model, "an answer with drafts and filled tiers");
+    let chains = model.take_mtp_chains();
+    let counters = runtime.snapshot().expect("the runtime is running").counters;
+    let report = model.mtp_report().expect("the model has an MTP block");
+    let times = model.mtp_times();
+    runtime.shutdown();
+    let Judged { compared, agreed, tied, far, flipped, wrong } =
+        chains_against_the_reference(1, &chains, &prompt, &answer);
+    eprintln!(
+        "RES {what}: {} chains of {} links in all; against the reference per link {agreed:?} of \
+         {compared:?}, {tied:?} near ties and {far:?} farther ({flipped} first links read \
+         another block at a near tie); draft rows {}, accepted {}, rejected {}; the block on \
+         part {}: weights {} B, pools {} B, buffers {} B; {:.2} ms a link",
+        chains.len(),
+        counters.model_draft_links,
+        counters.draft_rows,
+        counters.drafts_accepted,
+        counters.drafts_rejected,
+        report.index,
+        report.weights,
+        report.pools,
+        report.buffers,
+        times.chain_ms / times.links.max(1) as f64,
+    );
+    assert!(counters.model_draft_links > 0, "{what}: the block drafted nothing");
+    // A made-up block is never right, and how often the policy asks it all the same depends on
+    // the prices the steps measure on the day (one chain in most runs, 21 in one): each link is
+    // judged where it parts from the reference, whatever the count.
+    assert!(compared[0] >= 1, "{what}: no chain to compare");
+    assert!(wrong.is_empty(), "{what}: first links that are no near tie: {wrong:#?}");
 }
 
 /// The block from a file of the fork's names (as the model's own MTP files on Hugging Face hold

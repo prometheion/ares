@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ares_api::{ChatFormat, EngineError, ExpertStats, ModelCard, Prompt};
 use ares_gguf::{Gguf, GgufBuilder};
+use ares_gpu::Vulkan;
 use ares_runtime::{
     ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, EncodedPrompt, LinkSpec, Model,
     ModelError, PrefixCache, RecordView, Split, Vision,
@@ -217,6 +218,15 @@ impl Model for Wrapped {
         match &self.open {
             Some(open) => open(cx),
             None => self.inner.open(cx),
+        }
+    }
+    fn open_vulkan(
+        &self,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        match &self.open {
+            Some(_) => Err(ModelError::Invalid("the test opens its device parts on CUDA".into())),
+            None => self.inner.open_vulkan(cx),
         }
     }
 }
