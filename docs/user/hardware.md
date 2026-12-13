@@ -57,13 +57,37 @@ included ([#25](https://github.com/prometheion/ares/issues/25)).
 
 | Option | What it does |
 | --- | --- |
-| `--devices 0,1` | the CUDA devices to use, by the driver's index; default all |
+| `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
 | `--shares 0.625,0.375` | each device's share of the weights under a split (27B only); default by the memory bandwidth each device reports |
 
 The defaults are in [options.md](options.md#where-the-model-goes). On
 Flash-Next, `--split tensor` takes exactly two devices, and how the two share a
 layer is measured at load. The start log says what each device holds.
+
+## The roles of the cards
+
+The devices of a load are in an order, and the order gives their roles:
+
+- **The main device** is the first. A model on one device of several (`--split single`) goes
+  there (the 27B to the first that holds it). Under a tensor split of a mixture (Flash-Next,
+  Qwen4 35B-A3B) one device is the mixer, which holds the streams, the attention, the head and
+  the MTP block: the first device `--devices` names when `--split tensor` is asked, otherwise
+  the device that reads a stream mixer fastest, measured when the model opens.
+- **A split by layers** follows the order: the first device holds the first layers and the
+  embedding, the last one the output head (and a mixture's MTP block with it).
+
+`--devices` gives the order as it names the devices (`--devices CUDA1,CUDA0` makes the second
+card the main device). Without it the devices are ordered by a measurement at load: each copies
+64 MiB inside its own memory a few times, and the fastest goes first, since a step reads its
+weights and its K and V at about that rate. Two cards within 5 % of each other keep the
+driver's order. The load log names the order, each device's measured rate and why:
+
+```
+device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate measured at load first); CUDA0 is the main device (...
+```
+
+`ares --list-devices` prints the devices with the names `--devices` takes.
 
 ## VRAM
 

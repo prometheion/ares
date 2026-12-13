@@ -89,7 +89,7 @@ impl Machine {
     /// loaded. `dir` is where the models are.
     pub(crate) fn survey(options: &LoadOptions, dir: Option<&Path>) -> Self {
         let named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
-        let found = match options.backend {
+        let found = match options.backend.or(options.device_backend) {
             Some(backend) => Ok((backend, String::new())),
             None => crate::load::default_backend(ares_cuda::devices(), named),
         };

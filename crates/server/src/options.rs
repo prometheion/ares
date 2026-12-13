@@ -209,6 +209,14 @@ pub const OPTIONS: &[Opt] = &[
     )
     .short("-V")
     .switch(None),
+    Opt::command(
+        "--list-devices",
+        "",
+        "Print the devices of this machine and exit: the name --devices takes (CUDA0, \
+         Vulkan0), the backend, the GPU, its memory, whether it is its own or the system's \
+         (unified) and the displays it drives",
+    )
+    .switch(None),
     Opt::model(
         "--model",
         "<PATH or NAME>",
@@ -1120,7 +1128,17 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.models_dir = Some(PathBuf::from(value));
         }
         "--devices" => {
-            load.devices = Some(list("--devices", value, "a list of device numbers (0,1)")?);
+            let (ordinals, backend) = crate::plan::device_names(value).map_err(|_| {
+                invalid(
+                    "--devices",
+                    value,
+                    "a list of devices by the driver's numbers (0,1) or by name (CUDA0,CUDA1 or \
+                     Vulkan0,Vulkan1: devices of one backend, either names or numbers; `ares \
+                     --list-devices` names them)",
+                )
+            })?;
+            load.devices = Some(ordinals);
+            load.device_backend = backend;
         }
         "--backend" => {
             load.backend = Some(match value {

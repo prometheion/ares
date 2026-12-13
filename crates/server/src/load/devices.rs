@@ -39,6 +39,15 @@ impl Opened {
         }
     }
 
+    /// Its name across backends, as `--devices` takes it and llama.cpp names devices: `CUDA0`,
+    /// `Vulkan1`.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Opened::Cuda(_) => Backend::Cuda.device_name(self.ordinal()),
+            Opened::Vulkan(..) => Backend::Vulkan.device_name(self.ordinal()),
+        }
+    }
+
     /// Its memory free and in total now.
     pub(crate) fn mem_info(&self) -> Result<MemInfo, ares_gpu::Error> {
         Ok(match self {
@@ -85,6 +94,82 @@ impl Opened {
     }
 }
 
+/// The devices of this machine as `ares --list-devices` prints them, one line each: the name
+/// `--devices` and `--draft-device` take (`CUDA0`, `Vulkan1`, as llama.cpp names devices), the
+/// backend, the GPU's name, its memory (and what is free where NVML says, on NVIDIA cards),
+/// whether it has memory of its own or shares the system's (unified), and the displays it
+/// drives. A backend whose driver fails or reports nothing says so in its line.
+pub fn list_devices() -> String {
+    let mut out = String::new();
+    let free_of = |pci: Option<(u32, u32, u32)>| -> String {
+        let Some((domain, bus, device)) = pci else { return String::new() };
+        let pci = ares_cuda::PciAddress { domain, bus, device };
+        match ares_cuda::device_use(pci) {
+            Ok(usage) => format!(", {} free", Bytes(usage.free)),
+            Err(_) => String::new(),
+        }
+    };
+    let displays_of = |pci: Option<(u32, u32, u32)>| -> String {
+        let Some((domain, bus, device)) = pci else { return String::new() };
+        let pci = ares_cuda::PciAddress { domain, bus, device };
+        let displays = ares_cuda::vram::displays(pci);
+        if displays.is_empty() {
+            return String::new();
+        }
+        format!(
+            ", drives a display ({})",
+            join(displays.iter().map(|d| d.connector.as_str()), ", ")
+        )
+    };
+    match ares_cuda::devices() {
+        Ok(known) if known.is_empty() => out.push_str("CUDA: the driver reports no device\n"),
+        Ok(known) => {
+            for info in &known {
+                let pci = Some((info.pci.domain, info.pci.bus, info.pci.device));
+                let runs = match info.check_class() {
+                    Ok(()) => String::new(),
+                    Err(error) => format!(" (not run by this build: {error})"),
+                };
+                out.push_str(&format!(
+                    "{:<9} CUDA    {}, compute capability {}.{}: {}{}, own memory{}{runs}\n",
+                    Backend::Cuda.device_name(info.ordinal),
+                    info.name,
+                    info.compute_capability.0,
+                    info.compute_capability.1,
+                    Bytes(info.total_memory),
+                    free_of(pci),
+                    displays_of(pci),
+                ));
+            }
+        }
+        Err(error) => out.push_str(&format!("CUDA: {error}\n")),
+    }
+    match ares_vulkan::devices() {
+        Ok(known) if known.is_empty() => out.push_str("Vulkan: the loader reports no device\n"),
+        Ok(known) => {
+            for info in &known {
+                let pci = info.pci.map(|p| (p.domain, p.bus, p.device));
+                let nvidia = info.vendor_id == 0x10de;
+                let memory = match info.device_type {
+                    ares_vulkan::DeviceType::Integrated => "unified (the system's memory)",
+                    _ => "own memory",
+                };
+                out.push_str(&format!(
+                    "{:<9} Vulkan  {} ({:?}): {}{}, {memory}{}\n",
+                    Backend::Vulkan.device_name(info.ordinal),
+                    info.name,
+                    info.device_type,
+                    Bytes(info.total_memory),
+                    if nvidia { free_of(pci) } else { String::new() },
+                    displays_of(pci),
+                ));
+            }
+        }
+        Err(error) => out.push_str(&format!("Vulkan: {error}\n")),
+    }
+    out
+}
+
 /// The devices of `held` as one backend's, for the runtime: all CUDA or all Vulkan (a load
 /// opens the devices of one backend).
 pub(crate) enum Devices {
@@ -126,6 +211,13 @@ pub(crate) struct Held {
     /// What was held of the device's heap when it was opened, by other programs and by this
     /// process, where the driver says ([`Elsewhere`]).
     pub(crate) others: Option<Elsewhere>,
+}
+
+impl Held {
+    /// The device's name across backends ([`Opened::name`]).
+    pub(crate) fn name(&self) -> String {
+        self.device.name()
+    }
 }
 
 /// What was held of a device's heap when it was opened, by the driver's count (#133).
@@ -196,8 +288,23 @@ pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
 
 /// [`backend`], and why.
 pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), LoadError> {
-    if let Some(backend) = options.backend {
-        return Ok((backend, "as --backend names".to_owned()));
+    match (options.backend, options.device_backend) {
+        (Some(asked), Some(named)) if asked != named => {
+            return Err(refuse(format!(
+                "--devices names {} devices and --backend {}: a model's devices run on one \
+                 backend",
+                named.device_prefix(),
+                backend_name(asked).to_lowercase()
+            )));
+        }
+        (Some(backend), _) => return Ok((backend, "as --backend names".to_owned())),
+        (None, Some(backend)) => {
+            return Ok((
+                backend,
+                format!("as --devices names ({} devices)", backend.device_prefix()),
+            ));
+        }
+        (None, None) => {}
     }
     let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
     let (backend, why) = default_backend(ares_cuda::devices(), library_named).map_err(refuse)?;
@@ -284,9 +391,127 @@ pub(crate) fn hold_devices_on(
     options: &LoadOptions,
     backend: Backend,
 ) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    match backend {
-        Backend::Cuda => hold_cuda_devices(options),
-        Backend::Vulkan => hold_vulkan_devices(options),
+    let (mut ordinals, mut held) = match backend {
+        Backend::Cuda => hold_cuda_devices(options)?,
+        Backend::Vulkan => hold_vulkan_devices(options)?,
+    };
+    order_by_role(options.devices.is_some(), &mut ordinals, &mut held);
+    Ok((ordinals, held))
+}
+
+/// Bytes a device copies inside its memory a second (read and written), measured at load: the
+/// fastest of three copies of 64 MiB after one to warm up. A step of a model reads its weights
+/// and its K and V at about this rate, so it is what makes one card faster than another for
+/// the dense parts.
+fn copy_rate<B: ares_gpu::Gpu>(device: &B::Device) -> Result<f64, ares_gpu::Error> {
+    use ares_gpu::{DeviceBuffer as _, Event as _, Stream as _};
+    const BYTES: u64 = 64 << 20;
+    let src = B::DeviceBuffer::new(device, BYTES)?;
+    let dst = B::DeviceBuffer::new(device, BYTES)?;
+    let stream = B::Stream::new(device)?;
+    let (start, end) = (B::Event::timed(device)?, B::Event::timed(device)?);
+    let best = ares_core::timing::fastest(1, 1, 3, |_| {
+        start.record(&stream)?;
+        // SAFETY: two buffers of `BYTES` bytes of this device; what they hold does not matter.
+        unsafe { stream.copy(dst.ptr(), src.ptr(), BYTES as usize)? };
+        end.record(&stream)?;
+        end.synchronize()?;
+        end.elapsed_ms_since(&start)
+    })?;
+    let ms = f64::from(best[0]);
+    Ok(if ms > 0.0 { 2.0 * BYTES as f64 / (ms / 1e3) } else { 0.0 })
+}
+
+/// [`copy_rate`] of a held device; `None` where the measurement fails (the log says why).
+fn measured_rate(held: &Held) -> Option<f64> {
+    let rate = match &held.device {
+        Opened::Cuda(device) => copy_rate::<ares_gpu::Cuda>(device),
+        Opened::Vulkan(device, _) => copy_rate::<ares_gpu::Vulkan>(device),
+    };
+    match rate {
+        Ok(rate) if rate > 0.0 => Some(rate),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!("{}: its copy rate was not measured: {error}", held.name());
+            None
+        }
+    }
+}
+
+/// The order of the held devices, which gives their roles: the first is the main device (a
+/// model on one device of several goes there; with `--split tensor` and `--devices` a mixture's
+/// mixer), and a split by layers follows the order. `--devices` gives the order as it names the devices; without it the devices are ordered
+/// by their copy rate measured at load ([`copy_rate`]), the fastest first, where one is faster by
+/// more than [`RATE_TIE`] (a tie keeps the driver's order). The log names each device's place and
+/// why.
+fn order_by_role(named: bool, ordinals: &mut [u32], held: &mut [Held]) {
+    if held.len() < 2 {
+        return;
+    }
+    let rates: Vec<Option<f64>> = held.iter().map(measured_rate).collect();
+    let order = if named { (0..held.len()).collect() } else { by_rate(&rates) };
+    let why = if named {
+        "as --devices names them".to_owned()
+    } else if order.iter().enumerate().all(|(i, at)| i == *at) {
+        "the fastest by the copy rate measured at load first; the driver's order is that order"
+            .to_owned()
+    } else {
+        "the fastest by the copy rate measured at load first".to_owned()
+    };
+    apply_order(&order, ordinals);
+    apply_order(&order, held);
+    let rates: Vec<Option<f64>> = order.iter().map(|&i| rates[i]).collect();
+    tracing::info!(
+        "device order: {} ({why}); {} is the main device (a model on one device goes there, a \
+         split by layers follows the order)",
+        join(
+            held.iter().zip(&rates).map(|(h, rate)| match rate {
+                Some(rate) => format!("{} ({:.0} GB/s)", h.name(), rate / 1e9),
+                None => format!("{} (not measured)", h.name()),
+            }),
+            ", "
+        ),
+        held[0].name()
+    );
+}
+
+/// Two devices whose copy rates differ by less than this share of the faster one's are a tie.
+const RATE_TIE: f64 = 0.05;
+
+/// The order of devices by `rates` (the fastest first, a device not measured last), a tie
+/// ([`RATE_TIE`]) keeping the order given: indices into `rates`.
+fn by_rate(rates: &[Option<f64>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rates.len()).collect();
+    // Insertion: a device goes ahead of one before it only when it is faster by more than a tie.
+    for i in 1..order.len() {
+        let mut j = i;
+        while j > 0 {
+            let (a, b) = (rates[order[j - 1]], rates[order[j]]);
+            let ahead = match (a, b) {
+                (None, Some(_)) => true,
+                (Some(a), Some(b)) => b > a * (1.0 + RATE_TIE),
+                _ => false,
+            };
+            if !ahead {
+                break;
+            }
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    order
+}
+
+/// Puts `items` in `order`: item `i` becomes the one at `order[i]` before.
+fn apply_order<T>(order: &[usize], items: &mut [T]) {
+    for i in 0..order.len() {
+        // The item that belongs at `i` was swapped away from `order[i]` if that is before `i`:
+        // follow it to where it is now.
+        let mut from = order[i];
+        while from < i {
+            from = order[from];
+        }
+        items.swap(i, from);
     }
 }
 
@@ -905,6 +1130,24 @@ mod tests {
 
     /// Without `--devices`, an integrated or virtual GPU next to a discrete one is left out;
     /// with no discrete one, or named, it is taken.
+    #[test]
+    fn devices_are_ordered_by_their_rate_and_a_tie_keeps_the_drivers_order() {
+        let gb = |r: f64| Some(r * 1e9);
+        // The second is faster by more than a tie: it goes first.
+        assert_eq!(by_rate(&[gb(360.0), gb(500.0)]), [1, 0]);
+        // Within 5 % the driver's order stays.
+        assert_eq!(by_rate(&[gb(480.0), gb(500.0)]), [0, 1]);
+        // A device not measured goes last; three devices sort as a whole.
+        assert_eq!(by_rate(&[None, gb(100.0), gb(900.0)]), [2, 1, 0]);
+        assert_eq!(by_rate(&[gb(300.0), gb(900.0), gb(600.0)]), [1, 2, 0]);
+        let mut items = ['a', 'b', 'c', 'd'];
+        apply_order(&[2, 0, 3, 1], &mut items);
+        assert_eq!(items, ['c', 'a', 'd', 'b']);
+        let mut items = ['a', 'b', 'c'];
+        apply_order(&[1, 2, 0], &mut items);
+        assert_eq!(items, ['b', 'c', 'a']);
+    }
+
     #[test]
     fn a_vulkan_load_prefers_the_discrete_gpus() {
         use ares_vulkan::DeviceType::{Discrete, Integrated, Virtual};

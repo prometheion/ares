@@ -48,6 +48,64 @@ pub enum Backend {
     Vulkan,
 }
 
+impl Backend {
+    /// The backend's name in a device's name, as llama.cpp names devices: `CUDA0`, `Vulkan1`.
+    pub fn device_prefix(self) -> &'static str {
+        match self {
+            Backend::Cuda => "CUDA",
+            Backend::Vulkan => "Vulkan",
+        }
+    }
+
+    /// The name of the device `ordinal` of this backend (its driver's number): `CUDA0`.
+    pub fn device_name(self, ordinal: u32) -> String {
+        format!("{}{ordinal}", self.device_prefix())
+    }
+}
+
+/// The devices of a list as `--devices` names them: by the driver's number on the backend of
+/// the load (`0,1`), or by name across backends as llama.cpp names them (`CUDA0,CUDA1`,
+/// `Vulkan0`; the case of the backend's name does not matter). Gives the numbers in the order
+/// named and the backend the names give. One list names devices of one backend (a model's parts
+/// run on one), and either names or numbers.
+pub fn device_names(value: &str) -> Result<(Vec<u32>, Option<Backend>), String> {
+    let mut ordinals = Vec::new();
+    let mut backend: Option<Option<Backend>> = None;
+    for item in value.split(',').map(str::trim) {
+        let digits = item.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let prefix = &item[..item.len() - digits.len()];
+        let this = match prefix.to_ascii_lowercase().as_str() {
+            "" => None,
+            "cuda" => Some(Backend::Cuda),
+            "vulkan" => Some(Backend::Vulkan),
+            _ => {
+                return Err(format!(
+                    "{item:?} is no device: a number (0) or a name (CUDA0, Vulkan0)"
+                ));
+            }
+        };
+        let ordinal: u32 = digits.parse().map_err(|_| {
+            format!("{item:?} is no device: a number (0) or a name (CUDA0, Vulkan0)")
+        })?;
+        match backend {
+            Some(seen) if seen != this => {
+                return Err(match (seen, this) {
+                    (Some(a), Some(b)) => format!(
+                        "it names devices of two backends ({} and {}); a model's parts run on one \
+                         backend",
+                        a.device_prefix(),
+                        b.device_prefix()
+                    ),
+                    _ => "it mixes names (CUDA0) and numbers (0): use one or the other".to_owned(),
+                });
+            }
+            _ => backend = Some(this),
+        }
+        ordinals.push(ordinal);
+    }
+    Ok((ordinals, backend.flatten()))
+}
+
 /// How a model is spread over the devices, as an operator names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitKind {
@@ -119,8 +177,12 @@ pub struct LoadOptions {
     /// The device layer the model runs on; `None`: CUDA where its driver reports a device of
     /// a class this build runs, else Vulkan.
     pub backend: Option<Backend>,
-    /// The devices to use, by the driver's index (CUDA's, or the Vulkan loader's).
+    /// The devices to use, by the driver's index (CUDA's, or the Vulkan loader's), in the
+    /// order `--devices` names them: the first is the main device.
     pub devices: Option<Vec<u32>>,
+    /// The backend `--devices` named its devices on, when it named them by name (`CUDA0`,
+    /// `Vulkan1`, [`device_names`]); `None` for the driver's numbers alone.
+    pub device_backend: Option<Backend>,
     pub split: Option<SplitKind>,
     /// Each device's share of the weights under a split.
     pub shares: Option<Vec<f64>>,
@@ -221,6 +283,7 @@ impl LoadOptions {
             name: None,
             backend: None,
             devices: None,
+            device_backend: None,
             split: None,
             shares: None,
             attention: AttentionShares::ByContext,
@@ -1029,6 +1092,21 @@ mod tests {
             "--ram 0 B is less than the 1.0 KiB the engine needs to run (1024 bytes): 1.0 KiB \
              for its step buffers"
         );
+    }
+
+    #[test]
+    fn devices_are_named_by_number_or_as_llama_cpp_names_them() {
+        assert_eq!(device_names("1,0"), Ok((vec![1, 0], None)));
+        assert_eq!(device_names("CUDA1, cuda0"), Ok((vec![1, 0], Some(Backend::Cuda))));
+        assert_eq!(device_names("Vulkan0"), Ok((vec![0], Some(Backend::Vulkan))));
+        assert_eq!(Backend::Vulkan.device_name(2), "Vulkan2");
+        let two = device_names("CUDA0,Vulkan0").unwrap_err();
+        assert!(two.contains("two backends"), "{two}");
+        let mixed = device_names("CUDA0,1").unwrap_err();
+        assert!(mixed.contains("mixes names"), "{mixed}");
+        for bad in ["", "gpu0", "CUDA", "CUDA-1", "0,,1"] {
+            assert!(device_names(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
