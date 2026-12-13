@@ -168,10 +168,11 @@ impl MixtureGpu for Cuda {
     }
 
     fn plan_config(
-        _attention: &ares_cuda::AttentionKernels,
+        attention: &ares_cuda::AttentionKernels,
         sized: ares_cuda::PlanConfig,
     ) -> ares_cuda::PlanConfig {
-        sized
+        // With the shapes the device's kernels hold (fewer on Turing).
+        ares_cuda::PlanConfig { held_vecs: attention.plan_config().held_vecs, ..sized }
     }
 
     fn frame_plan(device: &ares_cuda::Device) -> Result<ares_cuda::PlanConfig, ModelError> {

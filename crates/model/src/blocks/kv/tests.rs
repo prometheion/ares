@@ -479,11 +479,11 @@ impl<'a> Rig<'a> {
         let out = zeroed(self.device, (q_total * d * 4) as u64);
         let table = seq.slot * self.stride;
         let entries = &self.pages.entries(&self.page_tab)[table as usize..];
-        let mut planner = Planner::new(
-            geo,
-            PlanConfig::for_multiprocessors(self.device.info().multiprocessors),
-            1,
-        );
+        let config = PlanConfig {
+            held_vecs: self.kernels.plan_config().held_vecs,
+            ..PlanConfig::for_multiprocessors(self.device.info().multiprocessors)
+        };
+        let mut planner = Planner::new(geo, config, 1);
         plan(&mut planner, table, entries);
         let plan = planner.finish();
         let scratch = zeroed(self.device, plan.state_bytes(&geo));
