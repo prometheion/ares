@@ -453,7 +453,7 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     mtp: Option<mtp::Mtp<B>>,
     /// A DFlash drafter from a file of its own, on the device of the draft
     /// plan.
-    dflash: Option<crate::dflash::Drafter<B>>,
+    dflash: crate::pipeline::dflash::Hooks<B>,
     /// The blocks of steps of few rows, recorded as CUDA graphs in pieces (by the piece's
     /// first block), and whether steps use them.
     graphs: StepGraphs<usize>,
@@ -892,7 +892,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             batched: std::cell::Cell::new(false),
             page_bytes,
             mtp,
-            dflash,
+            dflash: crate::pipeline::dflash::Hooks::new(dflash),
             graphs: StepGraphs::default(),
             // The pending write and the residual's buffer of several streams are the host's
             // state between the halves, which a recorded step would not move.

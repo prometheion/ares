@@ -24,6 +24,7 @@ use crate::dense::Shape;
 use crate::dense::Tensors;
 use crate::dense::placement::Placement;
 use crate::dflash::{Drafter, DrafterSetup, PassSeq};
+use crate::pipeline::dflash::TapAt;
 
 /// Opens the drafter of `opts` on device `index` when that is the device of
 /// the draft plan; `None` on any other device or without a drafter.
@@ -72,41 +73,40 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     /// The drafter of this part, for its report and its tests.
     pub fn dflash(&self) -> Option<&Drafter<B>> {
-        self.dflash.as_ref()
+        self.dflash.get()
     }
 
     /// Tells the drafter that the step enqueued next has no pass.
     pub fn dflash_no_pass(&mut self) {
-        if let Some(d) = &mut self.dflash {
-            d.no_pass();
-        }
+        self.dflash.no_pass();
     }
 
     /// The start of a step: the drafter is told its rows, whose taps the
     /// blocks give it and which it injects at the end.
     pub(super) fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        d.begin_segments(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments)
     }
 
     /// Before block `i` (of the model, this part holds every block on the
     /// drafter's device): the residual stream of the step's rows (of the
     /// group being enqueued) when block `i` is a target layer.
     pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        let Some(tap) = d.config().target_layers.iter().position(|l| *l as usize == i) else {
-            return Ok(());
-        };
         let x =
             self.scratch.ptr().offset(self.s.x + u64::from(self.row_base) * u64::from(self.d) * 4);
-        let rows = env.dims.n_rows;
-        d.tap(&self.kernels, env.stream, tap, x, 1, 0, self.d, self.row_base, rows)
+        let at = TapAt {
+            src: x,
+            streams: 1,
+            stream_pitch: 0,
+            row_pitch: self.d,
+            first: self.row_base,
+            rows: env.dims.n_rows,
+        };
+        self.dflash.tap(&self.kernels, env.stream, i, || at)
     }
 
     /// After the model's blocks: the step's rows into the drafter's ring.
     pub(super) fn dflash_inject(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        d.inject(&self.kernels, env.stream)
+        self.dflash.inject(&self.kernels, env.stream)
     }
 
     /// The drafter's pass for the windows `seqs` of a step that only drafts:
@@ -119,7 +119,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         seqs: &[PassSeq],
         list: DevicePtr,
     ) -> Result<(), ModelError> {
-        let Some(mut d) = self.dflash.take() else { return Err(invalid("no DFlash drafter")) };
+        if !self.dflash.is_some() {
+            return Err(invalid("no DFlash drafter"));
+        }
+        // The draft head is the part's own products, which need the part while the drafter
+        // runs: the hooks are out of it for the pass.
+        let mut hooks = std::mem::take(&mut self.dflash);
         let result = (|| {
             let embed = self.embed.as_ref().ok_or_else(|| {
                 invalid("the DFlash drafter needs the embedding table in host memory")
@@ -134,18 +139,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 }
                 out
             };
-            let (h, rows) = d.pass_layers(&self.kernels, stream, seqs, &decode)?;
+            let (h, rows) = hooks.pass_layers(&self.kernels, stream, seqs, &decode)?;
             let head = self.w.draft_head.ok_or_else(|| invalid("no draft head on this device"))?;
             // SAFETY: `h` holds `rows` rows of `d` values and the drafter's
             // logits `rows` rows of the draft head; the part's activation
             // scratch holds a step of `max_rows` rows, more than `rows`.
             unsafe {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
-                self.product(stream, &head, rows, d.logits())?;
+                self.product(stream, &head, rows, hooks.logits())?;
             }
-            d.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, list)
+            hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
-        self.dflash = Some(d);
+        self.dflash = hooks;
         result
     }
 }

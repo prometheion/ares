@@ -624,7 +624,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// MTP block's chains and the DFlash drafter's pass (0 when it drafted
     /// nothing). The step must have ended.
     pub fn draft_ms(&mut self) -> f64 {
-        step::draft_ms(self.mtp.as_mut().map(|m| &mut m.driver), self.dflash.as_mut())
+        step::draft_ms(self.mtp.as_mut().map(|m| &mut m.driver), self.dflash.get_mut())
     }
 
     /// Tells the part what its MTP block drafts in the step that is enqueued
@@ -638,7 +638,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// block's and the DFlash drafter's in one list, the MTP block's when the
     /// part has one.
     pub(crate) fn drafters(&self) -> Drafters<'_, B> {
-        Drafters { mtp: self.mtp.as_ref().map(|m| &m.driver), dflash: self.dflash.as_ref() }
+        Drafters { mtp: self.mtp.as_ref().map(|m| &m.driver), dflash: self.dflash.get() }
     }
 
     /// Where the step enqueued last left its drafts, the MTP block's and

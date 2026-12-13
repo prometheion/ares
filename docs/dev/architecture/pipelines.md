@@ -65,7 +65,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | --- | --- | --- | --- |
 | The `Model` impl: what the runtime is told (rows, drafters, prefix cache, durable, page layout, links), the state fingerprint, the reports | `runtime.rs` (`Dense<A>`; `qwen35::device::Qwen35` names `Dense<qwen35::Architecture>`) | `runtime.rs` (`Qwen4Exp`) | Twice. Only the fingerprint's tag and the facts it lists are the model's |
 | `OpenError`, `PartReport`, `with_projector`, `with_chat_options`, `reports` | `runtime.rs` | `runtime.rs`, `open.rs` | Twice |
-| The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | Twice in its first half (commits, table updates, copies, `StepInputs`, drafter ids); the mixture adds waits for experts and passes |
+| The `DeviceModel` impl: the record read, commits, copies, drafts, the call into the part | `runtime.rs` (`DenseDevice<B, A>`) | `runtime/device.rs` (`Qwen4ExpDevice`) | The start of a step is one since step 9 (`pipeline/step.rs`: `settle` over each part's `Settle`: the commit of the step before, the pages freed, the tables, the MTP block's following, the prefix cache's copies, in that order); `StepInputs` and the drafter ids are `blocks/step.rs`'s; the mixture adds waits for experts and passes |
 | Placement: which device holds what | `placement.rs`: single, tensor split by heads and FFN units, layer split by bytes | `placement.rs`: layers per device or every device on every layer (one mixer, its workers), with room left for expert slots | Pipeline in a model. The cuts by shares (`cuts`, `check_shares`, `fit_shares`) are generic |
 | The estimate before a device is opened | `plan.rs` (`Estimate`, `Footprint`) | `runtime/plan.rs` (`step_rows_for`, `place_for`, `page_parts_for`) | Pipeline in a model |
 | Weights on a device: the arena layout, `Mat`, `DeviceWeights`, gathered rows and columns | `load.rs` (`Layout`, `DeviceWeights<B>`) | `load.rs` (`Layout`, `DeviceWeights`) | One arena and `Mat` since step 9 (`pipeline/weights.rs`: `Arena::{push, floats, matrix, whole, rows, columns}`); each pipeline's `Layout` wraps it (the dense one with its chooser). Which tensor goes where is the architecture's |
@@ -78,7 +78,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | K and V placement | `blocks/kv.rs`, all in VRAM | `blocks/kv.rs`, near pages in VRAM, far pages in RAM (`blocks/far.rs`), the indexer's keys | Shared block; the policy (near and far) is the mixture's alone today |
 | The RAM books | `Model::pinned_ram`: the embedding table, the text; checkpoints | the expert tier, far pages, the n-gram table, checkpoints (`runtime/parts.rs`, `feed.rs`) | Pipeline in a model |
 | Drafting: MTP | `mtp.rs` (`Mtp`, `PartLayer` for `blocks/mtp.rs`) | `mtp.rs` (`MtpBlock`, `BlockLayer` for `blocks/mtp.rs`), `part/mtp.rs` | Shared driver, two adapters. The adapter is the architecture's layer; where the block lives and what it costs is the pipeline's |
-| Drafting: DFlash | `part/dflash.rs` | `part/dflash.rs` | Twice (tap, inject, pass, no pass) |
+| Drafting: DFlash | `part/dflash.rs` | `part/dflash.rs` | The hooks are one since step 9 (`pipeline/dflash.rs`: `Hooks`, begin, tap, inject, no pass, the pass's two halves); each part says where its residual is, how a token's row is decoded and its draft head |
 | The prompt cache: checkpoints, page copies, transfers | `part/resume.rs` | `resume.rs`, `part/resume.rs` | Shared block (`blocks/slots.rs`), two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` in `Part::enqueue_blocks` | none | Pipeline in a model. The mixture lacks it |
 | How far a long step has got (#86): the share the conductor reads about once a second (`StepContext::share`) | `part/progress.rs`: the part that holds the output head records an event behind each block of a prompt step that launches block by block (more than 16 rows; under a layer split behind each block of each group, under a tensor split on every part, the most of them counting), and its wait (`DeviceModel::wait_sharing`) goes through them | `runtime/pass.rs`: a pass raises the share as it goes through the micro-batches of its layers; a step wider than the decode kernels that is not a pass (on lent VRAM or not) raises it as the host goes through its layers (`runtime/device.rs`: the host is through a layer once the device has routed it and its experts are brought, so no events are needed) | Twice, over the runtime's one share and `share_of` |
@@ -305,10 +305,12 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `DeviceModel` impls both write (the `Model` half done: `pipeline/model.rs`, the text half
    written once by `text_half!` over the impl's `ModelText`, the page entries, what the prefix
    cache and the SSD tier are told, the files' part of the state fingerprint; the
-   `DeviceModel` halves enqueue the commits, the MTP block's following, the tables and the
-   copies in another order in each pipeline, so they wait for step 10, where the mixture's
-   order can be the dense one's without moving launches between two moves); DFlash's hooks
-   (with step 11: the mixture's `Part` is CUDA's until then); one exchange between devices
+   `DeviceModel` half done in chunk G: `pipeline/step.rs`, the start of every step in one
+   order for both, the commit of the step before, the pages freed, the tables, the MTP block's
+   following in the tables of this step, the prefix cache's copies; the dense pipeline enqueues
+   the same launches as before, the mixture's MTP block now follows after the tables as the
+   dense one did); DFlash's hooks (done in chunk G: `pipeline/dflash.rs`, both parts hold their
+   drafter in its `Hooks`); one exchange between devices
    (done: one route rule, `ares_cuda::Route::between`, for the dense mesh and the mixture's
    exchange of the devices on every layer; without peer access the mixture's kernels write
    into a mailbox in page-locked host memory and the receiving part relays it in front of the
@@ -333,8 +335,7 @@ green; a step that moves code changes no arithmetic and no order of launches.
    `blocks/mixer.rs`'s, with the mixture's exchanges with a peer around them. Same bits: the
    `qwen4exp` and dense suites, Flash-Next's logits on one card and split by layers. *Left*: the
    mixture's own shape table (it reads its `Config`; `Config::shape` fills `dense::Shape` for
-   both, with a feed-forward width of 0 where a layer has experts) and the `DeviceModel` halves
-   of step 9.
+   both, with a feed-forward width of 0 where a layer has experts).
 11. **The mixture on `ares-gpu`**: the expert, indexer and stream-mixer kernels behind traits,
     `Cuda` forwarding. *The kernel half: done* (`ExpertKernels`, `ExpertRowKernels`,
     `MixerKernels`, `ExchangeKernels` beside `IndexerKernels` and `NgramKernels`; `Vulkan`

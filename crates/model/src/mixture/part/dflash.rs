@@ -22,6 +22,7 @@ use ares_runtime::ModelError;
 use super::{Part, Role, StepEnv, invalid};
 use crate::dflash::{Drafter, DrafterSetup, File, PassSeq};
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::dflash::{Hooks, TapAt};
 
 impl<B: MixtureGpu> Part<B> {
     /// Opens the drafter of `file` on this part, which must hold the streams
@@ -60,31 +61,29 @@ impl<B: MixtureGpu> Part<B> {
             head_rows,
         };
         let n = self.n as usize;
-        self.dflash =
-            Some(file.open_drafter(n, n_layer, n_vocab, device, ledger, setup, mask_row)?);
+        self.dflash = Hooks::new(Some(
+            file.open_drafter(n, n_layer, n_vocab, device, ledger, setup, mask_row)?,
+        ));
         Ok(())
     }
 
     /// The drafter of this part, for its report and its tests.
     pub fn dflash(&self) -> Option<&Drafter<B>> {
-        self.dflash.as_ref()
+        self.dflash.get()
     }
 
     pub(crate) fn dflash_mut(&mut self) -> Option<&mut Drafter<B>> {
-        self.dflash.as_mut()
+        self.dflash.get_mut()
     }
 
     /// Tells the drafter that the step enqueued next has no pass.
     pub fn dflash_no_pass(&mut self) {
-        if let Some(d) = &mut self.dflash {
-            d.no_pass();
-        }
+        self.dflash.no_pass();
     }
 
     /// The start of a step: the drafter is told its rows.
     pub fn dflash_begin(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        d.begin_segments(env.stream, env.segments)
+        self.dflash.begin(env.stream, env.segments)
     }
 
     /// After the read of the first mixer of model layer `layer`: its tap, when
@@ -94,19 +93,21 @@ impl<B: MixtureGpu> Part<B> {
         env: &StepEnv<'_, B>,
         layer: usize,
     ) -> Result<(), ModelError> {
-        let r = self.r();
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        let Some(tap) = d.config().target_layers.iter().position(|l| *l as usize == layer) else {
-            return Ok(());
-        };
         let rows = env.record.dims().n_rows;
-        d.tap(&self.kernels, env.stream, tap, r, self.hc, u64::from(self.n), self.wide, 0, rows)
+        let at = TapAt {
+            src: self.r(),
+            streams: self.hc,
+            stream_pitch: u64::from(self.n),
+            row_pitch: self.wide,
+            first: 0,
+            rows,
+        };
+        self.dflash.tap(&self.kernels, env.stream, layer, || at)
     }
 
     /// After the model's layers: the step's rows into the drafter's ring.
     pub fn dflash_inject(&mut self, stream: &B::Stream) -> Result<(), ModelError> {
-        let Some(d) = &mut self.dflash else { return Ok(()) };
-        d.inject(&self.kernels, stream)
+        self.dflash.inject(&self.kernels, stream)
     }
 
     /// The drafter's pass for the windows `seqs` of a step that only drafts:
@@ -125,11 +126,11 @@ impl<B: MixtureGpu> Part<B> {
         let head = self.w.head.ok_or_else(|| invalid("no head on this part"))?;
         let output = self.w.mat(&head.output);
         let tokens = self.head_tokens();
-        let Some(d) = &mut self.dflash else { return Err(invalid("no DFlash drafter")) };
-        let (h, rows) = d.pass_layers(&self.kernels, stream, seqs, embed)?;
+        let (h, rows) = self.dflash.pass_layers(&self.kernels, stream, seqs, embed)?;
         let (ty, range) = (head.output.ty, head.output.range);
-        d.head_product(&self.kernels, stream, ty, range, output, h, rows)?;
-        let list = list.unwrap_or_else(|| d.own_list());
-        d.pass_select(&self.kernels, stream, tokens, record_tokens, list)
+        if let Some(d) = self.dflash.get() {
+            d.head_product(&self.kernels, stream, ty, range, output, h, rows)?;
+        }
+        self.dflash.pass_select(&self.kernels, stream, tokens, record_tokens, list)
     }
 }
