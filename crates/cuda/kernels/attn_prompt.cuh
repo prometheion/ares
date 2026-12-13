@@ -514,7 +514,7 @@ static __device__ void attn_prompt_body(
     // (I8) the dot products of the warp's vectors with the K mean of the mean tile, into mdA and
     // mdB: the mean's rows (high and low codes) are the columns 0 and 1 of a tile of 8 cells
     // whose other six read the zero row
-    auto mean_dots = [&]() {
+    auto mean_dots = [&](uint32_t ent) {
         if constexpr (I8) {
             float md0 = 0.0f, md1 = 0.0f;  // rows gq and gq + 8, at the lanes of tq 0
             const int mrow = min(lane & 7, 2);
@@ -538,13 +538,34 @@ static __device__ void attn_prompt_body(
             // from the lane of tq 0 of the quad, times the query's scale
             mdA = __shfl_sync(0xffffffffu, md0, lane & ~3) * qsA;
             mdB = __shfl_sync(0xffffffffu, md1, lane & ~3) * qsB;
+        } else {
+#if ARES_TURING
+            // On Turing at a head size of 256 the integer kernel does not fit a block's shared
+            // memory and this one takes K in q7 to q4: the dot products of the f16 queries with
+            // the tile's K mean in f32, a quarter of the values in each lane of the quad.
+            const __half* mk = reinterpret_cast<const __half*>(
+                conv_entry(conv_pool, far_pool, ent & ~ATTN_CONVERTED_BIT, g.entry_c) + head_c);
+            float md0 = 0.0f, md1 = 0.0f;
+            for (int j = tq; j < D; j += 4) {
+                const float m = __half2float(mk[j]);
+                md0 = fmaf(__half2float(Qs[swz<D>(vA, j)]), m, md0);
+                md1 = fmaf(__half2float(Qs[swz<D>(vB, j)]), m, md1);
+            }
+            md0 += __shfl_xor_sync(0xffffffffu, md0, 1);
+            md0 += __shfl_xor_sync(0xffffffffu, md0, 2);
+            md1 += __shfl_xor_sync(0xffffffffu, md1, 1);
+            md1 += __shfl_xor_sync(0xffffffffu, md1, 2);
+            mdA = md0;
+            mdB = md1;
+#endif
         }
     };
     // a new tile: the V mean of the one before, the K mean's dot products of this one (a K mean
-    // means K in q7 to q4, so the integer kernel; its mean tile was built before the barrier)
+    // means K in q7 to q4, so the integer kernel, whose mean tile was built before the barrier,
+    // except on Turing at a head size of 256)
     auto new_tile = [&](uint32_t ent) {
         if (v_mean && cur_ent != 0xffffffffu) flush_mean(cur_ent);
-        if (k_mean && warp_active) mean_dots();
+        if (k_mean && warp_active) mean_dots(ent);
         cur_ent = ent;
     };
     // S = Q K^T for 16 vectors x 32 cells (four tiles of 8), from K tile `kbuf`; with I8 still
