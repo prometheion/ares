@@ -604,6 +604,16 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
     Some(speed * width)
 }
 
+/// What the load log says of the kernels a CUDA device runs besides its class: the Turing paths
+/// on a Turing card (untested there) and in a test build of them on any card.
+fn kernel_paths(info: &DeviceInfo) -> &'static str {
+    match (info.turing_paths(), ares_cuda::TURING_PATHS) {
+        (false, _) => "",
+        (true, false) => ", the kernels' Turing paths (untested on a Turing card)",
+        (true, true) => ", the kernels' Turing paths (a test build of them)",
+    }
+}
+
 /// The link of a device to its slot, as Linux reports it.
 fn pci_link(info: &DeviceInfo) -> Option<String> {
     let base = format!("/sys/bus/pci/devices/{}", info.pci);
@@ -650,13 +660,13 @@ pub(crate) fn describe(held: &Held) {
         return;
     }
     tracing::info!(
-        "device {}: {} on {}, compute capability {}.{}, {} of {} free, memory interface {} bit \
-         at {} MHz, PCI {}{}; {}: a plan may take {}",
+        "device {}: {} on {}, {}{}, {} of {} free, memory interface {} bit at {} MHz, PCI {}{}; \
+         {}: a plan may take {}",
         info.ordinal,
         info.name,
         held.device.backend(),
-        info.compute_capability.0,
-        info.compute_capability.1,
+        info.class_name(),
+        kernel_paths(info),
         Bytes(held.free),
         Bytes(info.total_memory),
         info.memory_bus_width_bits,
@@ -833,14 +843,14 @@ mod tests {
         // The devices the driver reports.
         let (backend, why) = default_backend(Ok(Vec::new()), false).unwrap();
         assert_eq!((backend, why.as_str()), (Backend::Vulkan, "the CUDA driver reports no device"));
-        let (backend, why) = default_backend(Ok(vec![cuda_card(0, (7, 5))]), false).unwrap();
+        let (backend, why) = default_backend(Ok(vec![cuda_card(0, (7, 0))]), false).unwrap();
         assert_eq!(backend, Backend::Vulkan);
         if ares_cuda::BUILT_CLASSES.is_empty() {
             assert!(why.contains("without the CUDA toolkit"), "{why}");
         } else {
-            assert!(why.contains("device 0 (Card 0, compute capability 7.5)"), "{why}");
+            assert!(why.contains("device 0 (Card 0, compute capability 7.0)"), "{why}");
             let runs = ares_cuda::BUILT_CLASSES[0];
-            let both = vec![cuda_card(0, (7, 5)), cuda_card(1, runs)];
+            let both = vec![cuda_card(0, (7, 0)), cuda_card(1, runs)];
             assert_eq!(default_backend(Ok(both), true).unwrap().0, Backend::Cuda);
         }
     }
@@ -927,24 +937,36 @@ mod tests {
         assert_eq!(survivors(tried).unwrap_err().to_string(), "device 0: no\ndevice 1: neither");
     }
 
+    /// The load log names a Turing card's kernels as its Turing paths, untested there, and
+    /// every card's in a test build of those paths.
+    #[test]
+    fn the_log_names_the_turing_paths() {
+        assert!(kernel_paths(&cuda_card(0, (7, 5))).contains("Turing paths"));
+        assert_eq!(
+            kernel_paths(&cuda_card(0, (8, 9))).contains("a test build"),
+            ares_cuda::TURING_PATHS
+        );
+        assert_eq!(cuda_card(0, (7, 5)).class_name(), "Turing (7.5, RTX 20, GTX 16)");
+    }
+
     /// A device of a class this build does not run is skipped while another
     /// remains and refused when none does, for every device and for `--devices`.
     #[test]
     fn devices_of_a_class_this_build_does_not_run_are_skipped() {
-        // No build has code for 7.5 or 6.1: `build.rs` builds nothing below 8.0.
+        // No build has code for 7.0 or 6.1: `build.rs` builds nothing below 7.5.
         let runs = ares_cuda::BUILT_CLASSES[0];
         let known =
-            [cuda_card(0, (7, 5)), cuda_card(1, runs), cuda_card(2, (6, 1)), cuda_card(3, runs)];
+            [cuda_card(0, (7, 0)), cuda_card(1, runs), cuda_card(2, (6, 1)), cuda_card(3, runs)];
         assert_eq!(runnable(&known, &[0, 1, 2, 3]).unwrap(), [1, 3]);
         assert_eq!(runnable(&known, &[2, 3]).unwrap(), [3]);
         assert_eq!(runnable(&known, &[1]).unwrap(), [1]);
         let refused = runnable(&known, &[0]).unwrap_err().to_string();
-        assert!(refused.starts_with("device 0 (Card 0) has compute capability 7.5"), "{refused}");
+        assert!(refused.starts_with("device 0 (Card 0) has compute capability 7.0"), "{refused}");
         assert!(refused.contains("through the Vulkan backend"), "{refused}");
         let refused = runnable(&known, &[2, 0]).unwrap_err().to_string();
         let lines: Vec<&str> = refused.lines().collect();
         assert_eq!(lines.len(), 2, "{refused}");
         assert!(lines[0].starts_with("device 2 (Card 2) has compute capability 6.1"), "{refused}");
-        assert!(lines[1].starts_with("device 0 (Card 0) has compute capability 7.5"), "{refused}");
+        assert!(lines[1].starts_with("device 0 (Card 0) has compute capability 7.0"), "{refused}");
     }
 }
