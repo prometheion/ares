@@ -227,6 +227,9 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
   they cost, and nothing else drafts. Prices are aged afterwards.
 - Eight fixed questions (German and English, prose, code, JSON; half of them thought about first), two at once,
   192 tokens each, the most probable token, no prompt cache; until 500 chains are tested or 45 s are over.
+  A question not thought about takes the level of `--reasoning-effort` out of its prompt, as a client's request
+  that turns thinking off does (`reasoning::thinking_variables`): Qwen4's template refuses `enable_thinking`
+  false beside a level, and until 2026-12-13 every measurement of a preset with `reasoning-effort = high` failed.
   The text does not depend on the drafter, so the candidates are compared on the same texts: those the baseline
   was measured on.
 - A row of a window that the model left (an expert that is on the drive) tests no draft: with Flash-Next and little RAM

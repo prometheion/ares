@@ -350,6 +350,25 @@ pub(crate) fn effort_levels(thinking: &ThinkingFormat) -> Vec<&'static str> {
         .collect()
 }
 
+/// The chat variables of a prompt of the server's own that thinks or not as `on` says (the
+/// drafter's measurement at load), by the rule of a client's request that asks only that
+/// ([`apply`]): one that does not think takes the level of `--reasoning-effort` out of its
+/// prompt, which Qwen4's template refuses beside `enable_thinking` false.
+pub(crate) fn thinking_variables(
+    on: bool,
+    thinking: Option<&ThinkingFormat>,
+) -> Vec<(String, Json)> {
+    let asked = Asked {
+        variables: vec![("enable_thinking".to_owned(), Json::Bool(on))],
+        ..Asked::default()
+    };
+    match plan(&asked, thinking, ReasoningFormat::default()) {
+        Ok(plan) => plan.variables,
+        // A request of `enable_thinking` alone names nothing a template can refuse.
+        Err(_) => asked.variables,
+    }
+}
+
 /// What a request comes to once the template's thinking is known.
 #[derive(Debug)]
 struct Plan {
