@@ -1916,6 +1916,71 @@ fn the_selection_breaks_ties_by_index_and_splits_lists_by_entry_kind() {
 /// `ITEM_CONVERTED` of the attention plan: the item reads converted entries.
 const ITEM_CONVERTED: u32 = 1;
 
+/// The selection at the lengths where it changes how a thread holds its scores (8, 16 and 32 a
+/// thread in registers, then read again on every pass), with blocks of 1024 threads (rows up to
+/// the multiprocessors) and of 256 (more rows), on scores with many ties and spread ones: the
+/// cells are the reference's under both rules.
+#[test]
+fn the_selection_holds_where_its_paths_change() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_0014);
+        let sms = device.info().multiprocessors as usize;
+        let shape = indexer_shape(2048);
+        let block = shape.block as usize;
+        for (threads, n_rows) in [(1024usize, 3usize), (256, sms + 1)] {
+            let mut lengths = Vec::new();
+            for per in [8usize, 16, 32] {
+                for blocks in [per * threads, per * threads + 1] {
+                    lengths.extend([blocks * block, blocks * block + 3]);
+                }
+            }
+            for cells in lengths {
+                let n_blocks = cells / block;
+                let positions: Vec<usize> = (0..n_rows).map(|i| cells - 1 - (i % 4)).collect();
+                let attn_rows: Vec<AttnRow> = positions
+                    .iter()
+                    .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
+                    .collect();
+                let mut scores = vec![0.0f32; n_rows * n_blocks];
+                for (row, chunk) in scores.chunks_exact_mut(n_blocks).enumerate() {
+                    let levels = [0u64, 2, 3, 700][row % 4];
+                    for s in chunk.iter_mut() {
+                        *s = match levels {
+                            0 => rng.unit().abs(),
+                            _ => rng.below(levels) as f32 * 0.25,
+                        };
+                    }
+                }
+                let scores_b = gpu.floats(&scores);
+                for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                    let cap = shape.max_ranges(0);
+                    let selected = run_select(
+                        &gpu,
+                        shape,
+                        rule,
+                        &attn_rows,
+                        &scores_b,
+                        n_blocks as u32,
+                        None,
+                        cap,
+                    );
+                    for (row, &p) in positions.iter().enumerate() {
+                        let row_scores = &scores[row * n_blocks..][..(p + 1) / block];
+                        let want = select_cells(rule, &shape, p + 1, row_scores);
+                        assert_eq!(
+                            selected.cells[row][0], want,
+                            "{n_rows} rows, row at cell {p}, {rule:?}"
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("  {}: the selection holds at the edges of its paths", gpu.name());
+    }
+}
+
 #[test]
 fn selected_lists_reach_the_attention_kernels() {
     let Some(gpus) = gpus() else { return };

@@ -64,10 +64,14 @@ SOFTWARE.
 
 Strata
 ------
-https://github.com/Niko1221/Strata (commit 504b143342a9fe1aa8320a7b31e11f5c0ac265c3)
+https://github.com/Niko1221/Strata (commits 504b143342a9fe1aa8320a7b31e11f5c0ac265c3 and
+117c554a849ee34b46be7055de552d32fb1aa2b1)
 
 Used in: crates/quant/src/encode.rs (the encoder of Q2_0 with its search for the scale, the function
-`q2_0` of tools/mtp_pack.py).
+`q2_0` of tools/mtp_pack.py, at 504b1433); crates/cuda/kernels/q4_select.cuh (the selection of the
+indexer: a block of 1024 threads per row, 8-bit digits, the scores in registers, after
+`block_topk_reg_kernel` and `block_topk_wide_kernel` of engine/src/kernels/cuda/qsa_select.cu, at
+117c554a).
 
 MIT License
 

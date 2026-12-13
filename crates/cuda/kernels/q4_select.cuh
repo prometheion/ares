@@ -21,16 +21,25 @@
 #include "common.cuh"
 #include "q4_indexer.cuh"
 
-// The threads of a block of the select kernel. A constant: with it the compiler unrolls the
-// passes over the scores, which keeps several loads in flight; the same passes with the block
-// size read at run time took twice as long.
-#define Q4_SEL_THREADS 256u
-#define Q4_SEL_WARPS (Q4_SEL_THREADS / 32u)
-// The words of 32 blocks a thread owns in a window of the pass that writes the picks.
-#define Q4_SEL_WORDS_PER_THREAD 4u
-#define Q4_SEL_WINDOW (Q4_SEL_WORDS_PER_THREAD * Q4_SEL_THREADS)
-// The picks of a row are a list of block numbers in dynamic shared memory, of top_k / B + 2
-// words (the budget's blocks, the block that gives only part of its cells and the tail; at most
+// The select kernels: one thread block per row, a radix select over 8-bit digits (four passes
+// over the scores), and the scores of a row in registers while they fit (32 a thread): the
+// design of Strata's block_topk_reg_kernel and block_topk_wide_kernel
+// (https://github.com/Niko1221/Strata, engine/src/kernels/cuda/qsa_select.cu at
+// 117c554a849ee34b46be7055de552d32fb1aa2b1, MIT; THIRD-PARTY-NOTICES), fitted to the rule above
+// and to the lists of ranges. Until 2026-12-13 the kernel took 256 threads and eight passes of 4
+// bits, each over the scores in memory: 0.44 ms for one row of 786 432 cells on an RTX 4070
+// (docs/dev/experiments/qwen4-35b.md, "The indexer's kernels").
+// ares_q4_select takes a block of 1024 threads per row, for a few long rows (a decode step's);
+// ares_q4_select_many 256, so that several rows share a multiprocessor (a prompt's).
+#define Q4_SEL_THREADS 1024u
+#define Q4_SEL_MANY_THREADS 256u
+#define Q4_SEL_BINS 256u
+// The histograms of a radix pass are one per warp, 256 words each. The dynamic shared memory of
+// the kernel holds them during the passes and the picks after them.
+// The most scores of a row a thread keeps in registers.
+#define Q4_SEL_REG_PER 32u
+// The picks of a row are a list of block numbers in that shared memory, of top_k / B + 2 words
+// (the budget's blocks, the block that gives only part of its cells and the tail; at most
 // 4096 + 2, IndexerShape::check), as SGLang's top-k keeps its indices (sgl-kernel's
 // legacy_radix_topk.cuh): nothing in shared memory grows with the length of the sequence. Until
 // 2026-12-07 the picks were a bitmap of every block of the row, 2^16 blocks at most, and a row past
@@ -67,21 +76,169 @@ static __device__ __forceinline__ uint32_t q4_block_scan(uint32_t v, uint32_t* w
     return before + inclusive - v;
 }
 
-// The order of scores as unsigned integers. Scores are sums of rectified
-// values, so they are not negative; anything with the sign bit ranks lowest.
+// The order of scores as unsigned integers from 1 up. Scores are sums of rectified values, so
+// they are not negative; anything with the sign bit ranks lowest. 0 is no score: a place past the
+// end of the row.
 static __device__ __forceinline__ uint32_t q4_score_key(float score) {
     const uint32_t bits = __float_as_uint(score);
-    return (bits >> 31) != 0 ? 0u : bits;
+    return (bits >> 31) != 0 ? 1u : bits + 1u;
 }
 
-// The lowest `want` set bits of `x` (want <= popc(x)).
-static __device__ __forceinline__ uint32_t q4_lowest_bits(uint32_t x, uint32_t want) {
-    return want >= static_cast<uint32_t>(__popc(x)) ? x : x & ((1u << __fns(x, 0, static_cast<int>(want) + 1)) - 1u);
+static __device__ __forceinline__ uint32_t q4_warp_sum_u32(uint32_t v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+// The picks of a row of nb blocks past the dense limit: the k_rem blocks of the highest scores,
+// equal scores by the lower block first, written ascending into picks[0 .. max_picks). Returns
+// how many are taken (k_rem). With `want_part`, shared[2] gets the last of them in rank order:
+// the block that gives only part of its cells.
+//
+// Warp w owns the blocks w * 32 * per .. (w + 1) * 32 * per - 1, per = ceil(nb / 1024), and at
+// its step j lane l holds block w * 32 * per + 32 j + l: a warp reads 32 consecutive scores at a
+// time, and the warps' runs are in the order of the blocks. With PER > 0 (per <= PER) a thread
+// reads its scores once into registers; with PER = 0 every pass reads them again.
+//
+// The K-th largest score is found digit by digit from the top, 8 bits a pass: each warp counts
+// the digits of the scores that match the digits found so far into a histogram of its own, the
+// first 256 threads sum the warps' histograms from the highest digit down, and the digit at which
+// the count from the top reaches the blocks still wanted is the next one. Blocks above the K-th
+// score are taken, and of the blocks equal to it the lowest: one more pass counts both per warp,
+// and each warp then writes its picks in order, each lane at the place a ballot over the lanes
+// below gives it.
+template <uint32_t THREADS, uint32_t PER>
+static __device__ __forceinline__ uint32_t q4_select_picks(const float* s, uint32_t nb, uint32_t k_rem, bool want_part,
+                                                           uint32_t* smem, uint32_t* warp_totals,
+                                                           uint32_t (*warp_counts)[THREADS / 32], uint32_t* shared,
+                                                           uint32_t max_picks) {
+    constexpr uint32_t WARPS = THREADS / 32;
+    const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint32_t per = (nb + THREADS - 1) / THREADS;
+    const uint32_t base = warp * 32 * per + lane;  // the block of step 0
+    constexpr uint32_t HELD = PER == 0 ? 1 : PER;
+    uint32_t key[HELD];
+    if constexpr (PER > 0) {
+#pragma unroll
+        for (uint32_t j = 0; j < PER; j++) {
+            const uint32_t b = base + 32 * j;
+            key[j] = (j < per && b < nb) ? q4_score_key(s[b]) : 0u;
+        }
+    }
+    // f(step, key) for each step of the thread's run, the same steps in every lane of a warp;
+    // key 0 is a place past the end of the row. Without registers the scores are read in chunks
+    // of 8 steps, so that a chunk's loads are in flight together.
+    auto steps = [&](auto&& f) {
+        if constexpr (PER > 0) {
+#pragma unroll
+            for (uint32_t j = 0; j < PER; j++) {
+                if (j < per) {
+                    f(j, key[j]);
+                }
+            }
+        } else {
+            for (uint32_t j0 = 0; j0 < per; j0 += 8) {
+                uint32_t k[8];
+#pragma unroll
+                for (uint32_t i = 0; i < 8; i++) {
+                    const uint32_t b = base + 32 * (j0 + i);
+                    k[i] = (j0 + i < per && b < nb) ? q4_score_key(s[b]) : 0u;
+                }
+#pragma unroll
+                for (uint32_t i = 0; i < 8; i++) {
+                    if (j0 + i < per) {
+                        f(j0 + i, k[i]);
+                    }
+                }
+            }
+        }
+    };
+
+    uint32_t* hist = smem + warp * Q4_SEL_BINS;
+    uint32_t prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint32_t i = lane; i < Q4_SEL_BINS; i += 32) {
+            hist[i] = 0;
+        }
+        __syncwarp();
+        steps([&](uint32_t, uint32_t k) {
+            if (k != 0 && (k & mask) == prefix) {
+                atomicAdd(&hist[(k >> shift) & (Q4_SEL_BINS - 1)], 1u);
+            }
+        });
+        __syncthreads();
+        // Thread t < 256 sums digit 255 - t over the warps; the prefix sum over the threads is the
+        // count of the digits above. The digit is the first from the top at which the count
+        // reaches k_rem (digit 0 when none does, as a walk down from the top ends).
+        uint32_t v = 0;
+        if (tid < Q4_SEL_BINS) {
+            for (uint32_t w = 0; w < WARPS; w++) {
+                v += smem[w * Q4_SEL_BINS + (Q4_SEL_BINS - 1 - tid)];
+            }
+        }
+        uint32_t total;
+        const uint32_t above = q4_block_scan(v, warp_totals, &total);
+        if (tid < Q4_SEL_BINS && above < k_rem && (above + v >= k_rem || tid == Q4_SEL_BINS - 1)) {
+            shared[0] = prefix | ((Q4_SEL_BINS - 1 - tid) << shift);
+            shared[1] = k_rem - above;
+        }
+        __syncthreads();
+        prefix = shared[0];
+        k_rem = shared[1];
+        mask |= (Q4_SEL_BINS - 1) << shift;
+    }
+
+    // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it.
+    uint32_t n_over = 0, n_ties = 0;
+    steps([&](uint32_t, uint32_t k) {
+        n_over += k > prefix ? 1u : 0u;
+        n_ties += k == prefix ? 1u : 0u;
+    });
+    n_over = q4_warp_sum_u32(n_over);
+    n_ties = q4_warp_sum_u32(n_ties);
+    if (lane == 0) {
+        warp_counts[0][warp] = n_over;
+        warp_counts[1][warp] = n_ties;
+    }
+    __syncthreads();  // also: the histograms are read, the picks may overwrite them
+    uint32_t over_before = 0, ties_before = 0, all_over = 0, all_ties = 0;
+    for (uint32_t w = 0; w < WARPS; w++) {
+        const uint32_t o = warp_counts[0][w], t = warp_counts[1][w];
+        over_before += w < warp ? o : 0;
+        ties_before += w < warp ? t : 0;
+        all_over += o;
+        all_ties += t;
+    }
+    uint32_t* picks = smem;
+    uint32_t at = over_before + min(ties_before, k_rem);  // where the warp's next pick goes
+    uint32_t rank = ties_before;                          // the ties in the blocks before
+    const uint32_t below = (1u << lane) - 1u;
+    steps([&](uint32_t j, uint32_t k) {
+        const bool tie = k == prefix;
+        const uint32_t ties = __ballot_sync(0xffffffffu, tie);
+        const uint32_t my_rank = rank + static_cast<uint32_t>(__popc(ties & below));
+        const bool take = k > prefix || (tie && my_rank < k_rem);
+        const uint32_t chosen = __ballot_sync(0xffffffffu, take);
+        if (take) {
+            const uint32_t b = base + 32 * j;
+            const uint32_t to = at + static_cast<uint32_t>(__popc(chosen & below));
+            if (to < max_picks) {
+                picks[to] = b;
+            }
+            if (want_part && tie && my_rank + 1 == k_rem) {
+                shared[2] = b;  // the last block in rank order gives `rem` cells
+            }
+        }
+        rank += static_cast<uint32_t>(__popc(ties));
+        at += static_cast<uint32_t>(__popc(chosen));
+    });
+    return all_over + min(all_ties, k_rem);
 }
 
 // Selection for the rows row0 .. row0 + grid.x - 1 of the step, one thread
-// block of 256 threads per row. Every pass over the scores waits for memory:
-// a row is bound by how many loads its block keeps in flight.
+// block per row (THREADS of them).
 //
 //   scores   [row of the launch][score_stride] f32 from ares_q4_block_scores
 //            (not read for a row within the dense limit)
@@ -93,30 +250,21 @@ static __device__ __forceinline__ uint32_t q4_lowest_bits(uint32_t x, uint32_t w
 //            ranges and cells of the exact list. A row whose lists need more
 //            than `cap` triples gets the counts and only the first `cap` triples.
 //
-// The K-th largest score is found by a radix select over the bits of the
-// scores (eight rounds of 4 bits; the threads count digits in registers, so
-// no round waits on shared counters whatever the scores are); blocks above it
-// are taken, and of the blocks equal to it the lowest indices. One more pass
-// writes the numbers of the picked blocks in ascending order into a list in
-// shared memory, in windows of 1024 words of 32 blocks: a prefix count over
-// the words of a window gives the rank of a word's first tie and where its
-// picks go. Every pass over the scores reads 32 consecutive ones per warp. Every
-// thread then writes the ranges of its run of picks at offsets given by
-// prefix sums.
+// The picks are the blocks of q4_select_picks, ascending, then the tail. Every thread then
+// writes the ranges of its run of picks at offsets given by prefix sums.
 // B is 1, 2 or 4, so that an entry of 128 cells is whole words of 32 blocks.
-ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, const uint32_t* tables,
-                           uint32_t* lists, uint32_t* counts, uint64_t cfg, uint32_t row0, uint32_t score_stride,
-                           uint32_t top_k, uint32_t rule, uint32_t cap) {
-    extern __shared__ uint32_t picks[];  // top_k / B + 2 words
-    __shared__ uint32_t hist[16];
-    __shared__ uint32_t over_words[Q4_SEL_WINDOW];
-    __shared__ uint32_t tie_words[Q4_SEL_WINDOW];
-    __shared__ uint32_t warp_totals[Q4_SEL_WARPS];
+template <uint32_t THREADS>
+static __device__ __forceinline__ void q4_select(const Q4AttnRow* attn_rows, const float* scores,
+                                                 const uint32_t* tables, uint32_t* lists, uint32_t* counts,
+                                                 uint64_t cfg, uint32_t row0, uint32_t score_stride, uint32_t top_k,
+                                                 uint32_t rule, uint32_t cap) {
+    extern __shared__ uint32_t smem[];  // max(THREADS / 32 * 256, top_k / B + 2) words
+    __shared__ uint32_t warp_totals[THREADS / 32];
+    __shared__ uint32_t warp_counts[2][THREADS / 32];
     __shared__ uint32_t shared[4];
 
     const Q4Geo g = q4_geo(cfg);
-    const uint32_t tid = threadIdx.x, threads = Q4_SEL_THREADS;
-    const uint32_t lane = tid & 31, warp = tid >> 5;
+    const uint32_t tid = threadIdx.x, threads = THREADS;
     const Q4AttnRow r = attn_rows[row0 + blockIdx.x];
     const uint32_t n = r.pos + 1;
     const uint32_t B = g.block;
@@ -125,6 +273,7 @@ ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, cons
     const uint32_t dense_limit = top_k + B - 1;
     const bool dense = n <= dense_limit;
     const uint32_t max_picks = top_k / B + 2;
+    uint32_t* picks = smem;
 
     if (tid == 0) {
         shared[2] = Q4_SEL_NONE;
@@ -140,126 +289,20 @@ ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, cons
         const uint32_t budget = rule == 0 ? dense_limit - tail : top_k;
         rem = budget % B;
         // The row sees more blocks than it takes (n > top_k + B - 1), so the K-th exists.
-        uint32_t k_rem = budget / B + (rem != 0 ? 1 : 0);
-        uint32_t prefix = 0, mask = 0;
-        for (int shift = 28; shift >= 0; shift -= 4) {
-            if (tid < 16) {
-                hist[tid] = 0;
-            }
-            __syncthreads();
-            // A thread counts the 16 digits of its scores (every 256th, so a warp reads 32
-            // consecutive ones) in registers, 16 bits per digit: at most 65 535 scores each.
-            uint64_t count[4] = {0, 0, 0, 0};
-            for (uint32_t j = tid; j < nb; j += threads) {
-                const uint32_t key = q4_score_key(s[j]);
-                if ((key & mask) == prefix) {
-                    const uint32_t digit = (key >> shift) & 15u;
-                    const uint64_t one = 1ull << ((digit & 3u) * 16);
-#pragma unroll
-                    for (uint32_t word = 0; word < 4; word++) {
-                        count[word] += (digit >> 2) == word ? one : 0ull;
-                    }
-                }
-            }
-            // The sums of four lanes still fit 16 bits (SELECT_MAX_BLOCKS); the rest of the warp
-            // is added in 32 bits per digit, the even digits of a word apart from the odd ones.
-#pragma unroll
-            for (uint32_t word = 0; word < 4; word++) {
-#pragma unroll
-                for (int offset = 1; offset < 4; offset <<= 1) {
-                    count[word] += __shfl_xor_sync(0xffffffffu, count[word], offset);
-                }
-            }
-            uint64_t sums[8];
-#pragma unroll
-            for (uint32_t word = 0; word < 4; word++) {
-                sums[2 * word] = count[word] & 0x0000ffff0000ffffull;
-                sums[2 * word + 1] = (count[word] >> 16) & 0x0000ffff0000ffffull;
-#pragma unroll
-                for (int offset = 4; offset < 32; offset <<= 1) {
-                    sums[2 * word] += __shfl_xor_sync(0xffffffffu, sums[2 * word], offset);
-                    sums[2 * word + 1] += __shfl_xor_sync(0xffffffffu, sums[2 * word + 1], offset);
-                }
-            }
-            if (lane == 0) {
-#pragma unroll
-                for (uint32_t digit = 0; digit < 16; digit++) {
-                    // Digit d: field d % 4 of word d / 4; fields 0 and 2 are in the even sum, 1
-                    // and 3 in the odd one, the higher of each pair in the upper 32 bits.
-                    const uint64_t v = sums[2 * (digit >> 2) + (digit & 1u)];
-                    atomicAdd(&hist[digit], static_cast<uint32_t>(v >> (32 * ((digit >> 1) & 1u))));
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t above = 0;
-                int bin = 15;
-                for (; bin > 0; bin--) {
-                    if (above + hist[bin] >= k_rem) {
-                        break;
-                    }
-                    above += hist[bin];
-                }
-                shared[0] = prefix | (static_cast<uint32_t>(bin) << shift);
-                shared[1] = k_rem - above;
-            }
-            __syncthreads();
-            prefix = shared[0];
-            k_rem = shared[1];
-            mask |= 15u << shift;
-        }
-        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it, in
-        // windows of 1024 words of 32 blocks: per window one pass writes, per word, which blocks
-        // are above and which are equal; a thread owns four consecutive words, and one prefix
-        // sum over the threads says the rank of its first tie and where its picks go.
-        const uint32_t words = (nb + 31) / 32;
-        uint32_t ties_seen = 0;  // ties in the windows before
-        for (uint32_t w0 = 0; w0 < words; w0 += Q4_SEL_WINDOW) {
-            const uint32_t in_window = min(Q4_SEL_WINDOW, words - w0);
-            for (uint32_t i = warp; i < in_window; i += Q4_SEL_WARPS) {
-                const uint32_t j = 32 * (w0 + i) + lane;
-                const uint32_t key = j < nb ? q4_score_key(s[j]) : 0u;
-                const uint32_t above = __ballot_sync(0xffffffffu, j < nb && key > prefix);
-                const uint32_t equal = __ballot_sync(0xffffffffu, j < nb && key == prefix);
-                if (lane == 0) {
-                    over_words[i] = above;
-                    tie_words[i] = equal;
-                }
-            }
-            __syncthreads();
-            const uint32_t i_lo = min(tid * Q4_SEL_WORDS_PER_THREAD, in_window);
-            const uint32_t i_hi = min(i_lo + Q4_SEL_WORDS_PER_THREAD, in_window);
-            uint32_t mine = 0;
-            for (uint32_t i = i_lo; i < i_hi; i++) {
-                mine += static_cast<uint32_t>(__popc(over_words[i])) | static_cast<uint32_t>(__popc(tie_words[i])) << 16;
-            }
-            // Both counts of the words before in one sum, 16 bits each (at most 32 768).
-            uint32_t total;
-            const uint32_t before = q4_block_scan(mine, warp_totals, &total);
-            const uint32_t left = k_rem > ties_seen ? k_rem - ties_seen : 0u;  // ties still to take
-            uint32_t rank = ties_seen + (before >> 16);
-            uint32_t at = taken + (before & 0xffffu) + min(before >> 16, left);
-            for (uint32_t i = i_lo; i < i_hi; i++) {
-                const uint32_t ties = tie_words[i];
-                uint32_t take = 0;
-                if (rank < k_rem && ties != 0) {
-                    const uint32_t want = min(k_rem - rank, static_cast<uint32_t>(__popc(ties)));
-                    take = q4_lowest_bits(ties, want);
-                    if (rem != 0 && rank + want == k_rem) {
-                        shared[2] = 32 * (w0 + i) + (31 - __clz(take));  // the last block in rank order gives `rem` cells
-                    }
-                }
-                rank += __popc(ties);
-                for (uint32_t chosen = over_words[i] | take; chosen != 0; chosen &= chosen - 1) {
-                    if (at < max_picks) {
-                        picks[at] = 32 * (w0 + i) + (__ffs(chosen) - 1);
-                    }
-                    at++;
-                }
-            }
-            taken += (total & 0xffffu) + min(total >> 16, left);
-            ties_seen += total >> 16;
-            __syncthreads();  // the words are read before the next window writes them
+        const uint32_t k_rem = budget / B + (rem != 0 ? 1 : 0);
+        const uint32_t per = (nb + THREADS - 1) / THREADS;
+        if (per <= 8) {
+            taken = q4_select_picks<THREADS, 8>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
+                                                max_picks);
+        } else if (per <= 16) {
+            taken = q4_select_picks<THREADS, 16>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
+                                                 max_picks);
+        } else if (per <= Q4_SEL_REG_PER) {
+            taken = q4_select_picks<THREADS, Q4_SEL_REG_PER>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts,
+                                                             shared, max_picks);
+        } else {
+            taken = q4_select_picks<THREADS, 0>(s, nb, k_rem, rem != 0, smem, warp_totals, warp_counts, shared,
+                                                max_picks);
         }
     }
     const uint32_t m = min(taken + (tail != 0 ? 1u : 0u), max_picks);
@@ -337,6 +380,21 @@ ARES_KERNEL ares_q4_select(const Q4AttnRow* attn_rows, const float* scores, cons
         count[2] = all_starts >> 16;
         count[3] = all_cells >> 16;
     }
+}
+
+ARES_KERNEL __launch_bounds__(Q4_SEL_THREADS) ares_q4_select(const Q4AttnRow* attn_rows, const float* scores,
+                                                             const uint32_t* tables, uint32_t* lists, uint32_t* counts,
+                                                             uint64_t cfg, uint32_t row0, uint32_t score_stride,
+                                                             uint32_t top_k, uint32_t rule, uint32_t cap) {
+    q4_select<Q4_SEL_THREADS>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule, cap);
+}
+
+ARES_KERNEL __launch_bounds__(Q4_SEL_MANY_THREADS, 4)
+    ares_q4_select_many(const Q4AttnRow* attn_rows, const float* scores, const uint32_t* tables, uint32_t* lists,
+                        uint32_t* counts, uint64_t cfg, uint32_t row0, uint32_t score_stride, uint32_t top_k,
+                        uint32_t rule, uint32_t cap) {
+    q4_select<Q4_SEL_MANY_THREADS>(attn_rows, scores, tables, lists, counts, cfg, row0, score_stride, top_k, rule,
+                                   cap);
 }
 
 // What the attention plan reserved for a row whose lists are made on the

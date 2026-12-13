@@ -112,15 +112,20 @@ const _: () = {
     assert!(std::mem::offset_of!(AttnItem, total) == 24);
 };
 
-/// The most blocks of a sequence the selection handles (8 388 608 cells of 4): the selection
-/// counts the digits of the scores of four threads in 16 bits (`kernels/q4_select.cuh`), and
-/// nothing else of it grows with the length. Until 2026-12-07 it was 65 536 blocks (262 144
+/// The most blocks of a sequence the selection handles (8 388 608 cells of 4), a limit both
+/// backends share (`crates/gpu/tests/q4_twins.rs` holds them equal). Until 2026-12-13 CUDA's
+/// selection counted the digits of the scores of four threads in 16 bits, which set it; nothing
+/// of either kernel grows with the length now. Until 2026-12-07 it was 65 536 blocks (262 144
 /// cells), which nothing checked, and a longer sequence wrote past the kernel's shared memory
 /// (#236).
 pub const SELECT_MAX_BLOCKS: u32 = 1 << 21;
 /// The most blocks a row takes ([`IndexerShape::top_k`] / [`IndexerShape::block`]): the picks of a
 /// row are a list in the selection's shared memory.
 pub const SELECT_MAX_PICKS: u32 = 4096;
+/// The threads of a block of the selection for a few rows, one block per row (`Q4_SEL_THREADS`).
+const SELECT_THREADS: u32 = 1024;
+/// The same for many rows (`Q4_SEL_MANY_THREADS`).
+const SELECT_MANY_THREADS: u32 = 256;
 /// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
 /// by the window.
 pub const INDEXER_MAX_KEY_DIM: u32 = 256;
@@ -399,6 +404,7 @@ pub struct Q4Kernels {
     block_scores: Function,
     block_scores_wide: Function,
     select: Function,
+    select_many: Function,
     hand_over: Function,
     ngram_decode: Function,
     ngram_gate: Function,
@@ -448,6 +454,7 @@ impl Q4Kernels {
             block_scores: module.function("ares_q4_block_scores")?,
             block_scores_wide: module.function("ares_q4_block_scores_wide")?,
             select: module.function("ares_q4_select")?,
+            select_many: module.function("ares_q4_select_many")?,
             hand_over: module.function("ares_q4_hand_over")?,
             ngram_decode: module.function("ares_q4_ngram_decode")?,
             ngram_gate: module.function("ares_q4_ngram_gate")?,
@@ -981,10 +988,18 @@ impl Q4Kernels {
             .u32(shape.top_k)
             .u32(rule as u32)
             .u32(cap);
-        // The list of a row's picks in shared memory.
-        let shared = (shape.top_k / shape.block + 2) * 4;
-        // SAFETY: the argument list matches ares_q4_select.
-        unsafe { self.select.launch(stream, [n_rows, 1, 1], [256, 1, 1], shared, args) }
+        // A block of 1024 threads per row while the rows fit on the multiprocessors at one row
+        // each (a decode step); past that blocks of 256, of which several share one.
+        let (function, threads) = if n_rows <= self.device.info().multiprocessors {
+            (&self.select, SELECT_THREADS)
+        } else {
+            (&self.select_many, SELECT_MANY_THREADS)
+        };
+        // The histograms of the radix passes, 256 words per warp, and after them the list of a
+        // row's picks, in the same shared memory: at most 32 KiB.
+        let shared = (threads / 32 * 256).max(shape.top_k / shape.block + 2) * 4;
+        // SAFETY: the argument list matches ares_q4_select and _many.
+        unsafe { function.launch(stream, [n_rows, 1, 1], [threads, 1, 1], shared, args) }
     }
 
     /// Hands the lists of [`Q4Kernels::select`] to the attention kernels. The
