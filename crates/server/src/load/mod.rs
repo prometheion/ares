@@ -55,6 +55,7 @@ use ares_gguf::Gguf;
 use ares_hub::Hub;
 use ares_runtime::{DropWatch, Runtime};
 
+pub use devices::list_devices;
 pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, default_backend, usable_cuda, usable_vulkan,
 };

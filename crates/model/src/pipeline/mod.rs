@@ -6,9 +6,14 @@
 //! - `meeting`: the rendezvous of the parts of a model that open together.
 //! - `weights`: the arena of a device's weights and a matrix in it.
 //! - `model`: the half of a `Model` impl both pipelines write the same.
+//! - `step`: the start of every step (commit, pages, tables, the MTP block's following, the
+//!   prefix cache's copies) in one order for both pipelines' device models.
+//! - `dflash`: the DFlash drafter's hooks in a part, over what a pipeline gives it.
 
+pub(crate) mod dflash;
 pub(crate) mod halves;
 pub(crate) mod meeting;
 pub(crate) mod model;
 pub mod profile;
+pub(crate) mod step;
 pub(crate) mod weights;

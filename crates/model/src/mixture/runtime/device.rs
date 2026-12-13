@@ -23,6 +23,7 @@ use crate::blocks::mtp::MtpStep;
 use crate::blocks::rows::{self, HostTable};
 use crate::blocks::step::{self, DrafterIds, Drafters, StepInputs};
 use crate::mixture::backend::prelude::*;
+use crate::pipeline::{self, step::Settle};
 use crate::qwen3vl::TowerAt;
 use ares_gpu::Cuda;
 
@@ -216,56 +217,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let resumes = self.resumes(pass.as_ref());
         self.part.set_lent(self.flow.lent(self.index));
 
-        // The draft windows of the step before: how many rows count.
-        if self.part.has_deferred() {
-            self.accepted.clear();
-            for &(slot, row0) in &self.windows {
-                let accepted = step::accepted(record, slot, row0)
-                    .ok_or_else(|| invalid(format!("no outcome for the window of slot {slot}")))?;
-                self.accepted.push(accepted);
-            }
-            self.part.enqueue_commit(stream, &self.accepted)?;
-            if self.drives_ngram {
-                self.flow.lock_ngram().settle(&self.accepted)?;
-            }
-        }
-
-        // The MTP block follows the rows of the last step that count, in
-        // the tables of that step.
-        if let (Some(block), Some(residual)) = (&mut self.mtp, self.residual.take()) {
-            let outcome = |slot: u32, row0: u32| step::accepted(record, slot, row0);
-            block.follow(stream, &outcome, residual)?;
-        }
-
-        // The pages the pool freed give back what the K/V groups keep for them.
-        let freed: Vec<u32> = (0..record.freed()).map(|i| record.freed_page(i)).collect();
-        self.part.release_pages(freed.iter().copied());
-        if let Some(block) = &mut self.mtp {
-            block.release_pages(&freed);
-        }
-
-        // The page tables as the conductor made them.
-        for (slot, first, entries) in step::table_updates(record) {
-            if self.part.has_attention() {
-                let entries = entries.clone().map(|k| record.entry(k));
-                self.part.update_table(stream, slot, first, entries)?;
-            }
-            if let Some(block) = &mut self.mtp {
-                block.update_table(stream, slot, first, entries.map(|k| record.entry(k)))?;
-            }
-        }
-
-        // The copies of the prefix cache, behind the commit of the step before
-        // and the MTP block's following of it: the saves, the page copies,
-        // the restores.
-        self.resume.copies(
-            stream,
-            step.pages,
-            record,
-            &mut self.part,
-            self.mtp.as_mut(),
-            &self.flow,
-        )?;
+        // The commit of the step before, the pages, the tables, the MTP block's following
+        // and the copies of the prefix cache (`pipeline::step`).
+        pipeline::step::settle(self, record, step)?;
         // The places of the saves inside a pass are locked here, where a step's saves lock
         // theirs: not between the pass's micro-batches (`Resume::hold`).
         for i in 0..record.inner_saves() {
@@ -445,60 +399,23 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 
     /// A record without rows (the saves that wait for a record when the engine
-    /// ends, #81): the commit of the step before, the MTP block's following of
-    /// it, the pages freed, the tables and the copies of the prefix cache, in
-    /// the order of a step, and nothing of the model. It is no step of the
-    /// store.
+    /// ends, #81): the start of a step (`pipeline::step`: the commit of the step
+    /// before, the pages freed, the tables, the MTP block's following and the
+    /// copies of the prefix cache) and nothing of the model. It is no step of
+    /// the store.
     fn enqueue_copies_alone(
         &mut self,
         step: &StepContext<'_, B>,
     ) -> Result<Option<Logits>, ModelError> {
-        let (record, stream) = (&step.record, step.stream);
+        let record = &step.record;
         self.paused = false;
         // The sequence of a paused pass is gone: whichever record comes next gives its pass
         // up, with rows or without.
         if record.gives_up_paused() {
             self.give_up_pass();
         }
-        if self.part.has_deferred() {
-            self.accepted.clear();
-            for &(slot, row0) in &self.windows {
-                let accepted = step::accepted(record, slot, row0)
-                    .ok_or_else(|| invalid(format!("no outcome for the window of slot {slot}")))?;
-                self.accepted.push(accepted);
-            }
-            self.part.enqueue_commit(stream, &self.accepted)?;
-            if self.drives_ngram {
-                self.flow.lock_ngram().settle(&self.accepted)?;
-            }
-        }
+        pipeline::step::settle(self, record, step)?;
         self.windows.clear();
-        if let (Some(block), Some(residual)) = (&mut self.mtp, self.residual.take()) {
-            let outcome = |slot: u32, row0: u32| step::accepted(record, slot, row0);
-            block.follow(stream, &outcome, residual)?;
-        }
-        let freed: Vec<u32> = (0..record.freed()).map(|i| record.freed_page(i)).collect();
-        self.part.release_pages(freed.iter().copied());
-        if let Some(block) = &mut self.mtp {
-            block.release_pages(&freed);
-        }
-        for (slot, first, entries) in step::table_updates(record) {
-            if self.part.has_attention() {
-                let entries = entries.clone().map(|k| record.entry(k));
-                self.part.update_table(stream, slot, first, entries)?;
-            }
-            if let Some(block) = &mut self.mtp {
-                block.update_table(stream, slot, first, entries.map(|k| record.entry(k)))?;
-            }
-        }
-        self.resume.copies(
-            stream,
-            step.pages,
-            record,
-            &mut self.part,
-            self.mtp.as_mut(),
-            &self.flow,
-        )?;
         Ok(None)
     }
 
@@ -524,6 +441,69 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             let _ = flow.lock_ngram().expect(&next);
         }
         flow.finish(!self.only_drafts)
+    }
+}
+
+impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
+    fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        // The draft windows of the step before: how many rows count.
+        if !self.part.has_deferred() {
+            return Ok(());
+        }
+        self.accepted.clear();
+        for &(slot, row0) in &self.windows {
+            let accepted = step::accepted(&step.record, slot, row0)
+                .ok_or_else(|| invalid(format!("no outcome for the window of slot {slot}")))?;
+            self.accepted.push(accepted);
+        }
+        self.part.enqueue_commit(step.stream, &self.accepted)?;
+        if self.drives_ngram {
+            self.flow.lock_ngram().settle(&self.accepted)?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, pages: &[u32]) {
+        self.part.release_pages(pages.iter().copied());
+        if let Some(block) = &mut self.mtp {
+            block.release_pages(pages);
+        }
+    }
+
+    fn update_table(
+        &mut self,
+        step: &StepContext<'_, B>,
+        slot: u32,
+        first: u32,
+        entries: &[u32],
+    ) -> Result<(), ModelError> {
+        if self.part.has_attention() {
+            self.part.update_table(step.stream, slot, first, entries.iter().copied())?;
+        }
+        if let Some(block) = &mut self.mtp {
+            block.update_table(step.stream, slot, first, entries.iter().copied())?;
+        }
+        Ok(())
+    }
+
+    fn follow(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        if let (Some(block), Some(residual)) = (&mut self.mtp, self.residual.take()) {
+            let record = &step.record;
+            let outcome = |slot: u32, row0: u32| step::accepted(record, slot, row0);
+            block.follow(step.stream, &outcome, residual)?;
+        }
+        Ok(())
+    }
+
+    fn copies(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        self.resume.copies(
+            step.stream,
+            step.pages,
+            &step.record,
+            &mut self.part,
+            self.mtp.as_mut(),
+            &self.flow,
+        )
     }
 }
 

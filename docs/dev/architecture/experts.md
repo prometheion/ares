@@ -57,7 +57,10 @@ model, as Strata's `expert_profile_save` and Run My AI's table of usage do
   group as it lies in the layer's tensors, 32 at a time as demand reads (three reads
   of about 0.5 MiB each), each into its RAM slot and the ones for VRAM from there into
   their VRAM slot, the table entry behind the bytes, after which the copy in RAM is the
-  first to give way. A filled expert is a member worth its heat, not a guess that
+  first to give way. One that waits in RAM for its upload (the device has 64 on their way)
+  keeps its slot: the reads behind it wait instead. Until the fix round of chunk G they took
+  it as worth nothing, and with a tier of a few slots a layer (a small model since #292) the
+  fill dropped experts it had listed for VRAM. A filled expert is a member worth its heat, not a guess that
   nobody used. The store's lock is let go between the turns, so the watch of the
   machine's memory can shrink the tier meanwhile. Without a profile the start reads
   the warm-up text as before, writes the profile at once and fills the tiers from

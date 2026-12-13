@@ -558,14 +558,17 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         _ => {}
     }
     if options.split == Some(SplitKind::Single) && held.len() > 1 {
-        // The device with the most room: that is what holds experts.
-        let most = (0..held.len()).max_by_key(|i| held[*i].room).unwrap_or(0);
-        let keep = held.swap_remove(most);
-        held = vec![keep];
+        // The main device: the first of the devices' order (`devices::order_by_role`, the
+        // fastest by the copy rate measured at load), which the dense parts go to first.
+        held.truncate(1);
+        tracing::info!("one device, as --split single asks: {}, the main device", held[0].name());
     }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
-            (Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None }, "as asked")
+            // Devices `--devices` names in an order make the first the mixer (the main device);
+            // else the fastest at a read of a stream mixer, measured at open.
+            let mixer = options.devices.is_some().then_some(0);
+            (Spread::Tensor { mixer, core_share: None, shared_on_mixer: None }, "as asked")
         }
         Some(SplitKind::Layer) => (Spread::Layers, "as asked"),
         Some(SplitKind::Single) => (Spread::Layers, "as asked"),

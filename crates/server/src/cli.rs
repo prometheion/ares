@@ -260,6 +260,8 @@ pub enum Command {
     Help,
     /// `--version`: print [`ares_server::BUILD_INFO`].
     Version,
+    /// `--list-devices`: print the devices ([`ares_server::load::list_devices`]).
+    ListDevices,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -470,6 +472,7 @@ pub fn parse_with(
         match flag {
             "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
+            "--list-devices" => return Ok(Command::ListDevices),
             "--config" => {
                 if config.is_some() {
                     return Err(CliError::Repeated("--config"));
@@ -638,6 +641,16 @@ pub fn parse_with(
         return Ok(Command::Setup(Box::new(Setup { setup, vram, log })));
     }
     if let Some(mode) = self_check {
+        // The self-check names CUDA devices by their numbers, and checks Vulkan's beside them.
+        if model.load.device_backend == Some(ares_server::plan::Backend::Vulkan) {
+            return Err(CliError::Refused {
+                flag: "--devices",
+                value: "Vulkan devices".to_owned(),
+                why: "the self-check takes the CUDA devices' numbers (or CUDA0, CUDA1) and checks \
+                      the Vulkan devices of those cards beside them"
+                    .to_owned(),
+            });
+        }
         let check = ares_server::selfcheck::Options {
             mode,
             places: check_places.unwrap_or_else(|| vec![PathBuf::from(".")]),

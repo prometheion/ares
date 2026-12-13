@@ -29,6 +29,7 @@ use crate::chat::ModelText;
 use crate::dense::Shape;
 use crate::dense::{DenseArchitecture, Tensors};
 use crate::pipeline::model::{self, text_half};
+use crate::pipeline::{self, step::Settle};
 use crate::qwen3vl::{Projector, TowerAt};
 
 /// How to spread the model over the devices.
@@ -567,6 +568,45 @@ struct DenseDevice<B: Gpu, A: DenseArchitecture> {
     n_vocab: u32,
 }
 
+impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B, A> {
+    fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        let record = &step.record;
+        // The draft windows of the step before settle the cells they accepted (in the tables
+        // of that step, which this record's updates may replace), and are committed to
+        // recurrent state.
+        self.part.commit_windows((0..record.commits()).map(|i| {
+            let commit = record.commit(i);
+            (commit.slot, commit.accepted)
+        }));
+        if let Some((offset, dims)) = record.commit_record() {
+            self.part.enqueue_commit(step.stream, step.record_on_device.offset(offset), dims)?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, pages: &[u32]) {
+        self.part.release_pages(pages.iter().copied());
+    }
+
+    fn update_table(
+        &mut self,
+        _: &StepContext<'_, B>,
+        slot: u32,
+        first: u32,
+        entries: &[u32],
+    ) -> Result<(), ModelError> {
+        self.part.update_table(slot, first, entries.iter().copied())
+    }
+
+    fn follow(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        self.part.mtp_follow(step.stream, step.tables, step.pages)
+    }
+
+    fn copies(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        self.part.enqueue_copies(step.stream, step.pages, &step.record)
+    }
+}
+
 impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
     fn logits_per_row(&self) -> u32 {
         self.part.logits_per_row()
@@ -582,28 +622,9 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
 
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         let record = &step.record;
-        // The draft windows of the step before settle the cells they accepted
-        // (in the tables of that step, which this record's updates may replace),
-        // and the pages the pool freed give back what the part keeps for them.
-        self.part.commit_windows((0..record.commits()).map(|i| {
-            let commit = record.commit(i);
-            (commit.slot, commit.accepted)
-        }));
-        self.part.release_pages((0..record.freed()).map(|i| record.freed_page(i)));
-        // The page tables as the device copy will be when the step runs.
-        for (slot, first, entries) in step::table_updates(record) {
-            self.part.update_table(slot, first, entries.map(|k| record.entry(k)))?;
-        }
-        // Those windows are committed to recurrent state, and the copies of the
-        // prefix cache follow (saves, page copies, restores: the record's
-        // documentation has the order and the reasons); then this step.
-        if let Some((offset, dims)) = record.commit_record() {
-            self.part.enqueue_commit(step.stream, step.record_on_device.offset(offset), dims)?;
-        }
-        // The MTP block follows the rows of the last step that count, before
-        // the copies take its cells.
-        self.part.mtp_follow(step.stream, step.tables, step.pages)?;
-        self.part.enqueue_copies(step.stream, step.pages, record)?;
+        // The commit of the step before, the pages, the tables, the MTP block's following
+        // and the copies of the prefix cache (`pipeline::step`); then this step.
+        pipeline::step::settle(self, record, step)?;
         // A record without rows carries the commit and the copies alone (the
         // saves that wait for a record when the engine ends): nothing of the
         // model runs.

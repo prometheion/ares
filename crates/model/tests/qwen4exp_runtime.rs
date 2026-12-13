@@ -201,17 +201,17 @@ fn start_rows(
     start_at(&gguf_path(seed), placement, pages, config, rows)
 }
 
-/// [`start`] for an engine whose tier of experts in RAM follows `machine`, in
-/// pieces of `piece` bytes.
+/// [`start`] for the model file at `path`, an engine whose tier of experts in RAM follows
+/// `machine`, in pieces of `piece` bytes.
 fn start_following(
-    seed: u64,
+    path: &std::path::Path,
     placement: Placement,
     pages: u32,
     machine: &Arc<Machine>,
     piece: usize,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
-    let gguf = Gguf::open(gguf_path(seed)).unwrap();
+    let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
     opts.ram_piece = Some(piece);
@@ -4079,7 +4079,10 @@ fn flash_next_writes_with_dflash_drafts_what_it_writes_without() {
 /// when the machine runs short the tier gives its pieces back, the process's resident memory
 /// falls by what was given (the kernel's count: page-locked memory really went back), the
 /// engine answers as before, and when memory has been free for a while the tier takes its
-/// pieces again.
+/// pieces again. The model's experts are BF16: every expert VRAM holds keeps a slot in the
+/// tier too (a wide step reads one beyond f16 there), so the tier is far above its floor and
+/// the experts' VRAM slots, which give the answers, stay as they are. With experts the
+/// tier wants no copy of, a small model's tier is its floor and has nothing to give.
 #[test]
 fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4111,7 +4114,8 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
         machine.look().expect("the machine says what it has")
     };
     let prompt = prompt(21, 3);
-    let (runtime, model) = start_following(1, Placement::One, 16, &machine, PIECE);
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::BF16);
+    let (runtime, model) = start_following(&path, Placement::One, 16, &machine, PIECE);
     ask(&runtime, 1, &prompt, 24);
     warm(&model);
     let want = ask(&runtime, 2, &prompt, 24);

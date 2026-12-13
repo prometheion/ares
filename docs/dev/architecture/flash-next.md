@@ -331,8 +331,11 @@ plan with no tier of experts. Without `--context` the K and V of the model's
 own context take no more of the free RAM (`--ram`, or what the machine has
 available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor of two checkpoints; `plan::KvRam::new`)
 than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
-the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
-the devices' room holds of the experts each device owns, every expert counted once when the
+the experts and the MTP block's with a sixteenth, less the slots the devices' room holds of
+the experts each device owns, counted in slots in RAM, which round each matrix up to blocks of
+the file and add one (for the small experts of the test models half as much again: until
+2026-12-13 they were counted as slots in VRAM, and a tier of such a model missed experts that
+the tests read from RAM), every expert counted once when the
 devices share every layer, and never less than the store's floor below: until 2026-12-13 a
 tensor split counted every device as able to hold every expert, two devices with room past their
 shares wanted nothing, and the store refused the 64 MiB that was left), and at least half of
@@ -571,8 +574,11 @@ product with them decodes each weight as ggml does and sums in f32
   `feed.rs`). A wide step gives such an expert to the CPU's share, which computes it as
   stored, where the store has a CPU half and the expert lies in the RAM tier (the store's
   `wide_split` keeps it there, #166: a step of 20 rows with every expert of layer 0 beyond f16
-  gave the reference's logits within 5.2e-4). Where it cannot (every miss streamed, or the
-  expert only on the drive), a wide step whose rows pick it fails with an error
+  gave the reference's logits within 5.2e-4). So the tier wants a slot for every expert of
+  a layer of such types, also for those VRAM holds, and the staging beside them
+  (`Layout::ram_wanted`); the floor of 64 MiB hid this for small models until #292 made the
+  floor the store's own. Where it cannot (every miss streamed, or the expert only on the
+  drive), a wide step whose rows pick it fails with an error
   that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
   where it computed infinities before (#76). The refusal takes the engine down, not only the
   request: the picks are known only on the device in the middle of the step, and the runtime

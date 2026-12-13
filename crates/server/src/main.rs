@@ -40,6 +40,10 @@ async fn main() -> ExitCode {
             println!("{}", ares_server::BUILD_INFO);
             return ExitCode::SUCCESS;
         }
+        Ok(cli::Command::ListDevices) => {
+            print!("{}", ares_server::load::list_devices());
+            return ExitCode::SUCCESS;
+        }
         Err(error) => {
             eprintln!("error: {error}\nrun 'ares --help' for the options");
             return ExitCode::from(2);
