@@ -844,8 +844,6 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(())
     }
 
-    /// Layers of part `index` up to `followed` have been handled by [`Misses`], which found
-    /// `stats`.
     /// Whether the store has handed over every expert the record of layer `i` of part `index`
     /// misses ([`ExpertStore::misses_handed`]); when it has, work enqueued on `stream` from now
     /// on waits for those copies ([`Slots::hand_over`]). The record must have been followed.
@@ -864,6 +862,8 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(true)
     }
 
+    /// Layers of part `index` up to `followed` have been handled by [`Misses`], which found
+    /// `stats`.
     pub(super) fn layer_done(
         &mut self,
         index: usize,
