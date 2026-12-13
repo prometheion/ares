@@ -2114,7 +2114,12 @@ fn the_selection_holds_where_its_paths_change() {
         let sms = device.info().multiprocessors as usize;
         let shape = indexer_shape(2048);
         let block = shape.block as usize;
-        for (threads, n_rows) in [(1024usize, 3usize), (256, sms + 1)] {
+        // Blocks of 1024 threads take a few rows when the stride is past what 256 hold in
+        // registers (8192 blocks): a longer stride than the rows' brings shorter rows to them.
+        // Blocks of 256 take many rows, or a few rows within that stride.
+        for (threads, n_rows, long) in
+            [(1024usize, 3usize, true), (256, sms + 1, false), (256, 3, false)]
+        {
             let mut lengths = Vec::new();
             for per in [8usize, 16, 32] {
                 for blocks in [per * threads, per * threads + 1] {
@@ -2123,13 +2128,14 @@ fn the_selection_holds_where_its_paths_change() {
             }
             for cells in lengths {
                 let n_blocks = cells / block;
+                let stride = if long { n_blocks.max(256 * 32 + 1) } else { n_blocks };
                 let positions: Vec<usize> = (0..n_rows).map(|i| cells - 1 - (i % 4)).collect();
                 let attn_rows: Vec<AttnRow> = positions
                     .iter()
                     .map(|&p| AttnRow { table: 0, pos: p as u32, slot_base: 0, n_slots: 0 })
                     .collect();
-                let mut scores = vec![0.0f32; n_rows * n_blocks];
-                for (row, chunk) in scores.chunks_exact_mut(n_blocks).enumerate() {
+                let mut scores = vec![0.0f32; n_rows * stride];
+                for (row, chunk) in scores.chunks_exact_mut(stride).enumerate() {
                     let levels = [0u64, 2, 3, 700][row % 4];
                     for s in chunk.iter_mut() {
                         *s = match levels {
@@ -2147,12 +2153,12 @@ fn the_selection_holds_where_its_paths_change() {
                         rule,
                         &attn_rows,
                         &scores_b,
-                        n_blocks as u32,
+                        stride as u32,
                         None,
                         cap,
                     );
                     for (row, &p) in positions.iter().enumerate() {
-                        let row_scores = &scores[row * n_blocks..][..(p + 1) / block];
+                        let row_scores = &scores[row * stride..][..(p + 1) / block];
                         let want = select_cells(rule, &shape, p + 1, row_scores);
                         assert_eq!(
                             selected.cells[row][0], want,

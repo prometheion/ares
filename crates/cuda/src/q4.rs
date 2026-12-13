@@ -128,8 +128,11 @@ const SCORE_ROWS: u32 = 4;
 const SCORE_WIDE_SHARED: u32 = 32 << 10;
 /// The threads of a block of the selection for a few rows, one block per row (`Q4_SEL_THREADS`).
 const SELECT_THREADS: u32 = 1024;
-/// The same for many rows (`Q4_SEL_MANY_THREADS`).
+/// The same for many rows (`Q4_SEL_MANY_THREADS`), or for rows short enough that its threads
+/// hold their scores in registers.
 const SELECT_MANY_THREADS: u32 = 256;
+/// The scores a thread of the selection holds in registers at most (`Q4_SEL_REG_PER`).
+const SELECT_REG_PER: u32 = 32;
 /// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
 /// by the window.
 pub const INDEXER_MAX_KEY_DIM: u32 = 256;
@@ -963,7 +966,8 @@ impl Q4Kernels {
     /// of an attention item's ranges; no range crosses between entries of
     /// different kinds.
     ///
-    /// - `scores`: from [`Q4Kernels::block_scores`] for the same rows, `score_stride` apart.
+    /// - `scores`: from [`Q4Kernels::block_scores`] for the same rows, `score_stride` apart, which
+    ///   is at least the blocks of the longest row.
     /// - `tables`: the attention tables, or `None` when every entry is of one
     ///   kind: then all cells are in the first list.
     /// - `lists`: `cap` triples per row of the launch, the converted list
@@ -1015,8 +1019,12 @@ impl Q4Kernels {
             .u32(rule as u32)
             .u32(cap);
         // A block of 1024 threads per row while the rows fit on the multiprocessors at one row
-        // each (a decode step); past that blocks of 256, of which several share one.
-        let (function, threads) = if n_rows <= self.device.info().multiprocessors {
+        // each (a decode step); past that blocks of 256, of which several share one. Rows that
+        // a block of 256 holds in registers (up to 8192 blocks, the longest no longer than the
+        // stride) take it as well: a block of 1024 threads has a floor of about 15 us however
+        // short the row, where one of 256 takes 6.5 us at 1024 blocks and 11 at 8192 (RTX 4070).
+        let long = score_stride > SELECT_MANY_THREADS * SELECT_REG_PER;
+        let (function, threads) = if long && n_rows <= self.device.info().multiprocessors {
             (&self.select, SELECT_THREADS)
         } else {
             (&self.select_many, SELECT_MANY_THREADS)
