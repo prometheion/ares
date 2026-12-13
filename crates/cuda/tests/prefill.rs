@@ -942,23 +942,29 @@ fn tiny_float_weights_are_off_by_at_most_the_spacing_of_f16_subnormals() {
 
 /// The shapes are described as they sit on the device: every one holds at least a
 /// block of an SM, the shared memory fits the opt-in limit, and the rows they take
-/// grow from the small shape to the large.
+/// grow from the small shape to the large, the largest taking all above the next. Only the
+/// large shape may be missing, where the device does not give a block its shared memory
+/// (the f16 paths on Turing, and in a test build of its paths).
 #[test]
 fn the_shapes_fit_the_device() {
     let Some(gpus) = gpus() else { return };
     for device in gpus {
         let kernels = Kernels::load(device).unwrap();
+        let limit = device.info().max_shared_per_block_optin;
         for ty in all_types() {
             for path in paths_of(&kernels, ty) {
                 let shapes = kernels.prefill_shapes(ty, path).unwrap();
-                assert_eq!(shapes.len(), 3);
+                let large = shapes.len() == 3;
+                assert!(large || shapes.len() == 2, "{ty} {path:?} {shapes:?}");
+                let turing = limit <= ares_cuda::TURING_SHARED_PER_BLOCK;
+                assert!(large || turing, "{ty} {path:?}: the large shape is missing");
                 for shape in &shapes {
                     assert!(shape.blocks_per_sm >= 1, "{ty} {path:?} {shape:?}");
-                    assert!(shape.shared_bytes <= device.info().max_shared_per_block_optin);
+                    assert!(shape.shared_bytes <= limit);
                     assert!(shape.registers * shape.threads <= 65536, "{ty} {path:?} {shape:?}");
                 }
-                assert!(shapes[0].up_to_rows > shapes[1].up_to_rows);
-                assert!(shapes[1].up_to_rows > shapes[2].up_to_rows);
+                assert_eq!(shapes[0].up_to_rows, u32::MAX);
+                assert!(shapes.windows(2).all(|w| w[0].up_to_rows > w[1].up_to_rows));
             }
         }
     }
