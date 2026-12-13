@@ -607,17 +607,27 @@ cards and APUs, other integrated GPUs).
 device with the kernels above. What holds on Vulkan today: one device; steps of up to eight
 rows (`Options::max_rows` is `MAX_BATCH` by default; a wider step loads `ExpertRowKernels`,
 which Vulkan refuses by name), so a prompt goes through the decode kernels eight rows at a
-time; every expert in a slot in VRAM (`feed::check_resident` refuses by name a store with
-fewer slots than experts on a device whose handoff is not `Device`); the partial states of the
+time; experts beyond VRAM, handed over by a split of the step at each layer's experts (chunk
+F2, #214): the part enqueues a decode layer up to the launch of its routed experts (the router,
+the copies of its record and rows to the host, the shared expert: `Part::enqueue_layer_held`),
+submits it, and the host serves the store until the record is followed and every expert it
+misses is handed over (`ExpertStore::misses_handed`: uploaded with its table entry enqueued, or
+computed on the CPU and its sums sent); the part's stream then waits for the store's upload
+stream and its stream of replies (`Slots::hand_over`) and the experts are enqueued
+(`Flow::enqueue_layer`), so the kernels' one poll finds every pick in a slot or claimed and
+summed. The CPU's share of the misses takes part as on CUDA (the cost model's split). A device
+whose handoff is `Gate` (unified memory) splits too for now; the gate (the host writing the
+misses into memory the device reads) is not built. Held to a run with every expert in a slot
+by `experts_uploaded_for_a_step_change_nothing_on_vulkan` (the same bits) and
+`experts_computed_on_the_cpu_change_nothing_on_vulkan`; the partial states of the
 attention plans sized for Vulkan's planner, measured once per device and process
 (`MixtureGpu::frame_plan`), so the placement, the runtime's declared sizes and the part count
 the same. Refused by name: the exchange of devices on every layer (a tensor split; two devices
 by default split by layers), the split by layers over Vulkan devices (with the RTX 4070 before
 the RTX 3060 the second device's attention layers differ from the reference once a step's rows
 select among blocks; the other order holds to it), mapped page-locked memory (the MTP block's
-kept rows, the mailbox), K and V beyond VRAM, the image tower. Not built: the handoff of missing experts (split at the
-layer on discrete cards, host gate on unified memory, #214) and the server's load of a mixture
-on Vulkan. Held to the reference by `qwen4exp_device`'s
+kept rows, the mailbox), K and V beyond VRAM, the image tower. Not built: the host gate on
+unified memory (#214) and the server's load of a mixture on Vulkan. Held to the reference by `qwen4exp_device`'s
 `every_layer_matches_the_reference_on_vulkan`.
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,

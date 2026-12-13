@@ -31,8 +31,9 @@ changes the same files.
 - `qwen4exp/device/` (about 19 500 lines; `mixture/` since step 10 below): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. Generic over the backend since step 11 (`B: mixture::MixtureGpu`, an
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
-  on CUDA, and on one Vulkan device when every expert fits in VRAM (steps of up to eight
-  rows; the handoff of missing experts and the server's load on Vulkan are next, [vulkan.md](vulkan.md)).
+  on CUDA, and on one Vulkan device with its experts beyond VRAM handed over by a split of the
+  step at each layer's experts (steps of up to eight rows; the server's load on Vulkan is next,
+  [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
@@ -80,7 +81,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The prompt cache: checkpoints, page copies, transfers | `part/resume.rs` | `resume.rs`, `part/resume.rs` | Shared block (`blocks/slots.rs`), two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` in `Part::enqueue_blocks` | none | Pipeline in a model. The mixture lacks it |
 | How far a long step has got (#86): the share the conductor reads about once a second (`StepContext::share`) | `part/progress.rs`: the part that holds the output head records an event behind each block of a prompt step that launches block by block (more than 16 rows; under a layer split behind each block of each group, under a tensor split on every part, the most of them counting), and its wait (`DeviceModel::wait_sharing`) goes through them | `runtime/pass.rs`: a pass raises the share as it goes through the micro-batches of its layers; a step wider than the decode kernels that is not a pass (on lent VRAM or not) raises it as the host goes through its layers (`runtime/device.rs`: the host is through a layer once the device has routed it and its experts are brought, so no events are needed) | Twice, over the runtime's one share and `share_of` |
-| The backend | generic over `B: Gpu` | generic over `B: MixtureGpu` (`ares-gpu`'s traits and `mixture/backend.rs`), monomorphized | Both on `ares-gpu`; the mixture on Vulkan is one device with every expert in VRAM so far |
+| The backend | generic over `B: Gpu` | generic over `B: MixtureGpu` (`ares-gpu`'s traits and `mixture/backend.rs`), monomorphized | Both on `ares-gpu`; the mixture on Vulkan is one device so far, its misses handed over by a split of the step |
 | Sessions for tests and tools | `session.rs`, `harness.rs` | `session.rs` | Twice in part; a harness per pipeline is right |
 | Configuration and tensors from the file | `config.rs`, `weights.rs` | `config.rs`, `weights.rs` | Architecture |
 | The CPU reference | `reference/` | `reference/` | Architecture (shared pieces in `crate::reference`) |
@@ -347,8 +348,10 @@ green; a step that moves code changes no arithmetic and no order of launches.
     between devices and peer access; mapped page-locked memory; the escape of waiting
     kernels; the planner's configuration), with Vulkan refusing by name what it lacks. *On
     Vulkan*: a session on one device steps against the reference (`qwen4exp_device`'s
-    `every_layer_matches_the_reference_on_vulkan`, RTX 4070 and 3060); *left*: the handoff of
-    missing experts (#214, split at the layer or host gate), many-row expert kernels, the MTP
+    `every_layer_matches_the_reference_on_vulkan`, RTX 4070 and 3060), its misses handed over
+    by a split of the step at each layer's experts (#214, chunk F2; uploads and the CPU's share,
+    `experts_*_change_nothing_on_vulkan`); *left*: the host gate on unified memory, many-row
+    expert kernels, the MTP
     block's mapped memory, K and V beyond VRAM, the split by layers over Vulkan devices (refused
     by name: with the RTX 4070 before the RTX 3060 the second device's attention layers differ
     from the reference once a step selects among blocks), the server's load.

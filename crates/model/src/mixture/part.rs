@@ -583,6 +583,9 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// The output of the last half block, not yet written to the residual
     /// (or, on a worker, not yet sent).
     pending: Option<Pending>,
+    /// The routed experts of a decode layer, enqueued up to their launch and held there
+    /// ([`Part::enqueue_layer_held`]): the layer's index and its weights.
+    held: Option<(usize, MoeW)>,
     /// The step being enqueued only writes keys ([`Part::begin_keys`]).
     keys_step: bool,
     /// The flags and the partial output a peer writes here.
@@ -1051,6 +1054,7 @@ impl<B: MixtureGpu> Part<B> {
             expert_at: Vec::new(),
             plan: None,
             pending: None,
+            held: None,
             keys_step: false,
             exchange,
             mailbox: None,
@@ -2479,12 +2483,49 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Enqueues layer `i` of the part for the rows of the step.
     pub fn enqueue_layer(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
+        self.layer(env, i, false).map(|_| ())
+    }
+
+    /// [`Part::enqueue_layer`] up to the launch of the routed experts of a decode layer: the
+    /// router, the copies of its record and rows to the host and the shared expert are
+    /// enqueued, the experts are held until [`Part::enqueue_held_experts`]. Returns whether
+    /// they are held; a wide layer and a worker's are enqueued whole. A device whose kernels
+    /// cannot wait for a missing expert inside a step (`ares_gpu::ExpertHandoff::Split`, #214)
+    /// enqueues its layers so: the host sees to the record's misses in between
+    /// (`Flow::enqueue_layer`).
+    pub(super) fn enqueue_layer_held(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        i: usize,
+    ) -> Result<bool, ModelError> {
+        self.layer(env, i, true)
+    }
+
+    /// Whether the part holds back the experts of its decode layers until the host has seen to
+    /// their misses ([`Part::enqueue_layer_held`]): on a device whose expert kernels cannot
+    /// wait for a missing expert inside a step (`ares_gpu::Device::expert_handoff` other than
+    /// `Device`, #214). A device whose handoff is `Gate` (unified memory) splits too until the
+    /// gate is built.
+    pub(super) fn splits_at_experts(&self) -> bool {
+        self.device.expert_handoff() != ares_gpu::ExpertHandoff::Device
+    }
+
+    /// The routed experts [`Part::enqueue_layer_held`] held, now.
+    pub(super) fn enqueue_held_experts(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
+        let (i, w) = self.held.take().ok_or_else(|| invalid("no experts were held"))?;
+        self.routed_experts(env, i, &w)
+    }
+
+    fn layer(&mut self, env: &StepEnv<'_, B>, i: usize, hold: bool) -> Result<bool, ModelError> {
+        if self.held.is_some() {
+            return Err(invalid("a layer enqueued while the experts of another are held"));
+        }
         let layer: LayerW =
             *self.w.layers.get(i).ok_or_else(|| {
                 invalid(format!("layer {i} of a part of {}", self.w.layers.len()))
             })?;
         if self.role == Role::Worker {
-            return self.worker_layer(env, i, &layer);
+            return self.worker_layer(env, i, &layer).map(|_| false);
         }
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
@@ -2541,7 +2582,7 @@ impl<B: MixtureGpu> Part<B> {
             token: self.exchange_no(env, i, X_MOE_INPUT),
         });
         self.read(stream, &ffn_mixer, write, Some(self.at(s.inj_f)), m, push, rows)?;
-        self.moe(env, i, &layer.moe)?;
+        self.moe(env, i, &layer.moe, hold)?;
         self.pending = Some(Pending::Moe {
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
@@ -2549,7 +2590,7 @@ impl<B: MixtureGpu> Part<B> {
             }),
             shared: layer.moe.shared.is_some(),
         });
-        Ok(())
+        Ok(self.held.is_some())
     }
 
     /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
@@ -2611,7 +2652,7 @@ impl<B: MixtureGpu> Part<B> {
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
         self.prepare_arrival(env.stream, rows)?;
-        self.moe(env, i, &layer.moe)?;
+        self.moe(env, i, &layer.moe, false)?;
         // In a pass the shared expert's gated output is in the experts' output already.
         let in_pass = self.pass_record().is_some();
         self.pending = Some(Pending::Moe {
@@ -2706,7 +2747,13 @@ impl<B: MixtureGpu> Part<B> {
         self.mark(stream, Phase::Other)
     }
 
-    fn moe(&mut self, env: &StepEnv<'_, B>, i: usize, w: &MoeW) -> Result<(), ModelError> {
+    fn moe(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        i: usize,
+        w: &MoeW,
+        hold: bool,
+    ) -> Result<(), ModelError> {
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
         if Self::is_wide(rows) {
@@ -2808,6 +2855,28 @@ impl<B: MixtureGpu> Part<B> {
                 self.shared_gated(stream, shared, m, rows)?;
                 self.mark(stream, Phase::Dense)?;
             }
+        }
+        if hold && self.role != Role::Worker {
+            self.held = Some((i, *w));
+            return Ok(());
+        }
+        self.routed_experts(env, i, w)
+    }
+
+    /// The routed experts of decode layer `i` through the slot table, behind its router.
+    fn routed_experts(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        i: usize,
+        w: &MoeW,
+    ) -> Result<(), ModelError> {
+        let (stream, rows, s) = (env.stream, env.record.dims().n_rows, self.f.s);
+        let at = self.expert_at[i];
+        let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
+        let record = self.records.ptr().offset(i as u64 * self.f.record_stride);
+        // SAFETY: as in `moe`: scratch of this part, the store's slot table and pool, the
+        // record and the rows of this layer, written by its router.
+        unsafe {
             self.experts.experts(
                 stream,
                 &w.shape,

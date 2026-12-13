@@ -497,6 +497,28 @@ impl<B: SlotMemory> Slots<B> {
         Ok(())
     }
 
+    /// Makes work enqueued on `stream` after this call wait until the device has run every
+    /// upload, table entry, claim and sum enqueued so far on the upload stream and the stream
+    /// of replies: what a step waits for before it enqueues the experts of a layer whose
+    /// misses the store has handed over ([`ExpertStore::misses_handed`](super::ExpertStore::misses_handed)),
+    /// on a device whose kernels cannot wait for them (#214). Copies down are not waited for.
+    pub fn hand_over(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
+        let uploads = self.event()?;
+        uploads.record(&self.stream)?;
+        stream.wait_event(&uploads)?;
+        self.spare.push(uploads);
+        if let Some(shares) = &self.shares {
+            let replies = match self.spare.pop() {
+                Some(event) => event,
+                None => B::Event::new(self.stream.device())?,
+            };
+            replies.record(&shares.reply)?;
+            stream.wait_event(&replies)?;
+            self.spare.push(replies);
+        }
+        Ok(())
+    }
+
     fn slot_ptr(&self, pool: usize, slot: u32, offset: u64) -> DevicePtr {
         let (base, stride) = self.pool(pool);
         base.offset(u64::from(slot) * stride + offset)

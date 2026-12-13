@@ -922,25 +922,31 @@ fn windows_and_commits_give_what_certain_rows_give() {
 /// (what a step of eight rows can need at most), with misses served as
 /// `serve` says, and returns the largest relative RMS difference of a row's
 /// logits from a run with every expert in its slot.
-fn run_with_misses(devices: &[Device], serve: Serve) -> f64 {
+fn run_with_misses<D: GpuDevice + Clone>(devices: &[D], serve: Serve) -> f64
+where
+    D::Gpu: MixtureGpu,
+{
     run_with_misses_tuned(devices, serve, "", |_, _| {}).0
 }
 
 /// [`run_with_misses`] with the options of the run with misses as `tune` makes them (from
 /// the model's configuration), and what its store counted.
-fn run_with_misses_tuned(
-    devices: &[Device],
+fn run_with_misses_tuned<D: GpuDevice + Clone>(
+    devices: &[D],
     serve: Serve,
     tag: &str,
     tune: impl Fn(&Config, &mut SessionOptions),
-) -> (f64, StoreStats) {
+) -> (f64, StoreStats)
+where
+    D::Gpu: MixtureGpu,
+{
     let synthetic = model(31);
     let name = format!("misses-{serve:?}{tag}");
     let gguf = open(&name, &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
     let text = synthetic.shape.tokens(56, 29);
-    let run = |session: &mut Session<'_>| -> Vec<Vec<f32>> {
+    let run = |session: &mut Session<'_, D::Gpu>| -> Vec<Vec<f32>> {
         let mut logits = Vec::new();
         for tokens in text[..40].chunks(8) {
             session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }]).unwrap();
@@ -1010,6 +1016,17 @@ fn run_with_misses_tuned(
 fn experts_uploaded_for_a_step_change_nothing() {
     let Some(devices) = devices() else { return };
     let worst = run_with_misses(&devices, Serve::Stream);
+    assert_eq!(worst, 0.0);
+}
+
+/// [`experts_uploaded_for_a_step_change_nothing`] on one Vulkan device (`ARES_TEST_VULKAN`),
+/// whose kernels cannot wait for a missing expert: the step is split at each layer's experts
+/// and the host hands them the layer's misses first (#214). The same bits as a run with every
+/// expert in its slot.
+#[test]
+fn experts_uploaded_for_a_step_change_nothing_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let worst = run_with_misses(&[device.clone()], Serve::Stream);
     assert_eq!(worst, 0.0);
 }
 
@@ -1218,18 +1235,24 @@ impl Probe for Fed<'_> {
 /// before that layer. Returns the largest relative RMS difference of a row
 /// of a layer between the two: of the experts' output, of the core's output
 /// and of the residual after the layer.
-fn layers_with_misses(devices: &[Device], serve: Serve) -> [f64; 3] {
+fn layers_with_misses<D: GpuDevice + Clone>(devices: &[D], serve: Serve) -> [f64; 3]
+where
+    D::Gpu: MixtureGpu,
+{
     layers_with_misses_of(devices, serve, GgmlType::IQ2_S, GgmlType::Q2_0)
 }
 
 /// [`layers_with_misses`] for a model whose experts have gate and up of `gate_ty` and down
 /// of `down_ty`.
-fn layers_with_misses_of(
-    devices: &[Device],
+fn layers_with_misses_of<D: GpuDevice + Clone>(
+    devices: &[D],
     serve: Serve,
     gate_ty: GgmlType,
     down_ty: GgmlType,
-) -> [f64; 3] {
+) -> [f64; 3]
+where
+    D::Gpu: MixtureGpu,
+{
     let synthetic = model_of(31, down_ty);
     let name = format!("fed-{serve:?}-{gate_ty}-{down_ty}");
     let gguf = open(&name, &synthetic.bytes_with_experts(gate_ty, down_ty));
@@ -1332,6 +1355,20 @@ fn experts_computed_on_the_cpu_change_nothing() {
         // The core reads the same residual and the same state: no bit differs.
         assert_eq!(core, 0.0, "{serve:?}");
         // An expert left out or added twice is some tenths of a layer's rows.
+        assert!(experts < 1e-2, "{serve:?}: experts {experts:.2e}");
+        assert!(residual < 1e-2, "{serve:?}: residual {residual:.2e}");
+    }
+}
+
+/// [`experts_computed_on_the_cpu_change_nothing`] on one Vulkan device (`ARES_TEST_VULKAN`):
+/// the host hands a split step the CPU's sums of a layer's misses before its experts run
+/// (#214).
+#[test]
+fn experts_computed_on_the_cpu_change_nothing_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    for serve in [Serve::Cpu, Serve::Measured] {
+        let [experts, core, residual] = layers_with_misses(&[device.clone()], serve);
+        assert_eq!(core, 0.0, "{serve:?}");
         assert!(experts < 1e-2, "{serve:?}: experts {experts:.2e}");
         assert!(residual < 1e-2, "{serve:?}: residual {residual:.2e}");
     }

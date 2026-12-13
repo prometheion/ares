@@ -993,6 +993,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         Ok(())
     }
 
+    /// Whether a promotion of `expert` of `layer` is on its way: its table entry is written
+    /// only once its bytes have landed.
+    pub(super) fn promotion_on_its_way(&self, layer: usize, expert: u32) -> bool {
+        self.hybrid.as_ref().is_some_and(|h| h.promoting.contains(&(layer, expert)))
+    }
+
     /// Whether the running step claimed `expert` of `layer` for the CPU and is still at the
     /// layer: then no slot and no record in RAM may name it (`kernels/expert_layout.cuh`).
     pub(super) fn claimed_in_step(&self, layer: usize, expert: u32) -> bool {

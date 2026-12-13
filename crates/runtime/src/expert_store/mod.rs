@@ -1176,6 +1176,28 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.wants.len() + self.cpu_waiting()
     }
 
+    /// Whether every expert the running step's record of `layer` misses has been handed to
+    /// the device: its upload and its table entry are enqueued on the device's upload stream
+    /// (or have run), or the CPU has computed it and its sums are enqueued on the stream of
+    /// replies. Work that waits for both streams from now on
+    /// ([`Slots::hand_over`](device::Slots::hand_over)) finds every pick of the layer in a slot
+    /// or claimed and summed. This is what a device that cannot wait for an expert inside a
+    /// step waits for before it enqueues the layer's experts (`ares_gpu::ExpertHandoff::Split`,
+    /// #214). A promotion on its way has no entry before it lands; an expert read where it lies
+    /// in RAM is not the device's until its record is published.
+    pub fn misses_handed(&self, layer: usize) -> bool {
+        if self.cpu_is_open(layer) {
+            return false;
+        }
+        let vram = &self.vram.sets[layer];
+        let promoting = |expert: u32| self.promotion_on_its_way(layer, expert);
+        self.wants.iter().filter(|w| w.layer == layer).all(|w| {
+            !w.cpu
+                && !w.far
+                && (vram.contains(w.expert) || (vram.is_loading(w.expert) && !promoting(w.expert)))
+        })
+    }
+
     /// Whether nothing is on its way: no read, no copy, nothing wanted.
     pub fn is_settled(&self) -> bool {
         self.wants.is_empty()

@@ -977,9 +977,58 @@ impl<B: MixtureGpu> Flow<B> {
     ) -> Result<(), ModelError> {
         self.throttle(index)?;
         let began = Instant::now();
-        part.enqueue_layer(env, i)?;
+        let held = if part.splits_at_experts() {
+            part.enqueue_layer_held(env, i)?
+        } else {
+            part.enqueue_layer(env, i)?;
+            false
+        };
         HostClock::add(&self.host.launch, began);
         self.mark_enqueued(index, i + 1);
+        if held {
+            self.hand_over(part, index, env, i)?;
+        }
+        Ok(())
+    }
+
+    /// The experts of layer `i` of `part` (the `index`-th), which it holds back on a device
+    /// whose kernels cannot wait for a missing expert (`ares_gpu::ExpertHandoff::Split`,
+    /// #214): what was enqueued goes to the device, the host serves the store until the
+    /// layer's record is with it and every expert the record misses is handed over (uploaded
+    /// with its table entry, or computed on the CPU and its sums sent,
+    /// [`ExpertStore::misses_handed`](ares_runtime::expert_store::ExpertStore::misses_handed)),
+    /// and the experts are enqueued behind those copies. The router's record and the shared
+    /// expert run while the host waits.
+    fn hand_over(
+        &self,
+        part: &mut Part<B>,
+        index: usize,
+        env: &StepEnv<'_, B>,
+        i: usize,
+    ) -> Result<(), ModelError> {
+        env.stream.flush()?;
+        let began = Instant::now();
+        let mut served = Duration::ZERO;
+        let (mut started, mut seen) = (began, self.progress());
+        loop {
+            served += self.pump_timed()?;
+            if self.followed[index].load(Ordering::Acquire) > i
+                && self.lock_feed().hand_over(index, i, env.stream)?
+            {
+                break;
+            }
+            let progress = self.progress();
+            if progress != seen {
+                (started, seen) = (Instant::now(), progress);
+            }
+            self.check(started, "the experts a layer misses were handed to its device")?;
+            std::hint::spin_loop();
+        }
+        let waited = began.elapsed().saturating_sub(served);
+        self.host.lead.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+        let began = Instant::now();
+        part.enqueue_held_experts(env)?;
+        HostClock::add(&self.host.launch, began);
         Ok(())
     }
 

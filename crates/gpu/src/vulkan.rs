@@ -134,6 +134,9 @@ impl crate::Stream<Vulkan> for ares_vulkan::Stream {
     fn is_idle(&self) -> Result<bool> {
         Ok(ares_vulkan::Stream::is_idle(self)?)
     }
+    fn flush(&self) -> Result<()> {
+        Ok(ares_vulkan::Stream::flush(self)?)
+    }
 
     fn wait_event(&self, event: &ares_vulkan::Event) -> Result<()> {
         Ok(ares_vulkan::Stream::wait_event(self, event)?)

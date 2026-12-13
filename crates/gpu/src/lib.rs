@@ -335,6 +335,12 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     fn synchronize(&self) -> Result<()>;
     /// Whether everything enqueued so far has run.
     fn is_idle(&self) -> Result<bool>;
+    /// Sends what was enqueued so far to the device without waiting for it, where a stream
+    /// records its work before it submits it (Vulkan); a CUDA stream runs its work as it is
+    /// enqueued, and nothing changes there.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
     /// The work enqueued after this waits for `event` (on the device).
     fn wait_event(&self, event: &B::Event) -> Result<()>;
     /// A copy from page-locked host memory to the device.

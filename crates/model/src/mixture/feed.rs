@@ -35,7 +35,6 @@ use crate::mixture::backend::prelude::*;
 use crate::qwen4exp::Config;
 use crate::qwen4exp::weights::{Moe, MtpWeights, Weights};
 use ares_gpu::Cuda;
-use ares_gpu::ExpertHandoff;
 
 /// Where the experts' tensors are in the file, for a store with `per_layer`
 /// entries for each layer of the model. With `draft`, the experts of the
@@ -847,6 +846,24 @@ impl<B: MixtureGpu> Feed<B> {
 
     /// Layers of part `index` up to `followed` have been handled by [`Misses`], which found
     /// `stats`.
+    /// Whether the store has handed over every expert the record of layer `i` of part `index`
+    /// misses ([`ExpertStore::misses_handed`]); when it has, work enqueued on `stream` from now
+    /// on waits for those copies ([`Slots::hand_over`]). The record must have been followed.
+    pub(super) fn hand_over(
+        &mut self,
+        index: usize,
+        i: usize,
+        stream: &B::Stream,
+    ) -> Result<bool, Error> {
+        let at = self.layout.store_layer(index, self.firsts[index] + i);
+        if !self.store.misses_handed(at) {
+            return Ok(false);
+        }
+        let (device, _) = self.store.place(at);
+        self.store.device_mut(device).hand_over(stream)?;
+        Ok(true)
+    }
+
     pub(super) fn layer_done(
         &mut self,
         index: usize,
@@ -898,32 +915,6 @@ impl<B: MixtureGpu> Feed<B> {
 }
 
 /// Builds the store of a placement from the slots of its devices.
-/// Refuses by name a store whose experts do not all have a slot in VRAM on a device that cannot
-/// wait for a missing one inside a step (`ares_gpu::Device::expert_handoff` other than
-/// `Device`: Vulkan's, #214). Such a device hands the misses over by a split of the step at the
-/// layer or a host gate, which the mixture does not do yet.
-pub(super) fn check_resident<B: MixtureGpu>(
-    store: &ExpertStore<Slots<B>>,
-    devices: &[B::Device],
-    n: usize,
-) -> Result<(), Error> {
-    let Some(device) = devices.iter().find(|d| d.expert_handoff() != ExpertHandoff::Device) else {
-        return Ok(());
-    };
-    if let Some(layer) = (0..store.n_layers()).find(|&layer| store.slots(layer).0 < n) {
-        return Err(Error::invalid(format!(
-            "{}{}: the experts of the store's layer {layer} do not all fit in VRAM ({} slots for \
-             {n}); a step on this device hands missing experts over by {:?} (#214), which the \
-             mixture does not do yet: a smaller model, more devices or a CUDA device",
-            B::NAME,
-            device.ordinal(),
-            store.slots(layer).0,
-            device.expert_handoff(),
-        )));
-    }
-    Ok(())
-}
-
 pub(super) fn build_store<B: MixtureGpu>(
     plan: StorePlan,
     layout: &Layout,
