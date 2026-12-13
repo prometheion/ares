@@ -145,6 +145,28 @@ fn what_goes_up_passes_through_ram_before_what_stays_there_takes_its_slots() {
     assert_eq!((stats.vram, stats.ram, stats.reads, stats.dropped), (5, 2, 7, 0));
 }
 
+/// An expert read into RAM for VRAM waits there for its upload while the device is busy. The
+/// reads behind it must not take its RAM slot meanwhile: with two RAM slots a layer and one
+/// upload at a time, the fill dropped every second expert of the layer it listed whole
+/// (a small model's tier of experts since #292: one missed expert of 48 in its last layer).
+#[test]
+fn an_expert_that_waits_for_its_upload_keeps_its_ram_slot() {
+    let mut rig = rig(8, 2, None);
+    let all: Vec<u32> = (0..7).collect();
+    let mut fill = rig.store.plan_listed_fill(&[(0, all.clone())], FillOrder::File);
+    let pace = FillPace { reads: 4, uploads: 1, demand: true };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(fill.is_done() && rig.store.is_quiet()) {
+        rig.store.advance_fill(&mut fill, pace).unwrap();
+        // The device copies one thing at a time, slower than the reads come in.
+        rig.store.device_mut(0).run(1);
+        assert!(Instant::now() < deadline, "the fill does not end: {fill:?}");
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    assert_eq!(rig.held(0).0, set(&all), "{:?}", fill.stats());
+    assert_eq!(fill.stats().dropped, 0, "{:?}", fill.stats());
+}
+
 #[test]
 fn a_step_stops_the_idle_fill_at_once() {
     let mut rig = rig(4, 4, None);

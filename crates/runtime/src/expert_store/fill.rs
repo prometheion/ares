@@ -443,8 +443,14 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.refresh_worth(layer);
             let worth = self.ram_worth.layer(layer);
             let ram = &self.ram.sets[layer];
+            // An expert that waits in RAM for its upload is worth nothing there by its heat,
+            // but its slot is not room: taken, the expert would be dropped from VRAM too.
+            let waits = |victim: u32| {
+                fill.ready.iter().any(|item| item.layer == layer && item.expert == victim)
+            };
             let room = ram.n_free() > 0
-                || matches!(ram.victim(self.step, worth), Some((_, w, false)) if w <= EMPTY_WORTH);
+                || matches!(ram.victim(self.step, worth),
+                    Some((victim, w, false)) if w <= EMPTY_WORTH && !waits(victim));
             if !room {
                 if fill.reading.is_empty() && fill.ready.is_empty() && self.is_quiet() {
                     // Nothing of the fill will make room in this layer.
