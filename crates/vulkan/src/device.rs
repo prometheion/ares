@@ -71,6 +71,14 @@ pub struct DeviceInfo {
     /// UUID that CUDA reports for the same GPU, which is how the engine knows
     /// that a Vulkan device and a CUDA device are one.
     pub uuid: [u8; 16],
+    /// `VkPhysicalDeviceIDProperties::deviceLUID`, where the driver says it is valid (Windows).
+    pub luid: Option<[u8; 8]>,
+    /// The driver, as `VkDriverId` numbers it (`VK_DRIVER_ID_MESA_RADV` is 3); 0 where the
+    /// device implements no Vulkan 1.2, which reports it.
+    pub driver_id: i32,
+    /// Whether shaders read and write 16-bit values in storage buffers
+    /// (`storageBuffer16BitAccess`); false below Vulkan 1.2, where the engine does not ask.
+    pub storage_16bit: bool,
     /// Invocations per subgroup (warp). The kernels' reductions use subgroup
     /// operations and need at least 8.
     pub subgroup_size: u32,

@@ -529,6 +529,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     };
     let mut coop_supported = false;
     let mut full_subgroups = false;
+    let mut storage_16bit = false;
     // The width the kernels see, and the one their pipelines require when it is not the
     // device's own.
     let mut lanes = subgroup.subgroup_size;
@@ -573,6 +574,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         let int64 = features.features.shader_int64 == vk::TRUE;
         shader_float64 = features.features.shader_float64 == vk::TRUE;
         let int16 = features.features.shader_int16 == vk::TRUE;
+        storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
         let size_controlled = size_features.subgroup_size_control == vk::TRUE
             && size_control.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
@@ -747,6 +749,13 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             function: pci.pci_function,
         }),
         uuid: id.device_uuid,
+        luid: (id.device_luid_valid == vk::TRUE).then_some(id.device_luid),
+        driver_id: if props.api_version >= REQUIRED_API {
+            v12_properties.driver_id.as_raw()
+        } else {
+            0
+        },
+        storage_16bit,
         subgroup_size: lanes,
         cooperative_matrix,
         integer_dot_product: has_dot_product

@@ -81,13 +81,20 @@ The devices of a load are in an order, and the order gives their roles:
 card the main device). Without it the devices are ordered by a measurement at load: each copies
 64 MiB inside its own memory a few times, and the fastest goes first, since a step reads its
 weights and its K and V at about that rate. Two cards within 5 % of each other keep the
-driver's order. The load log names the order, each device's measured rate and why:
+driver's order. `--shares` without `--devices` keeps the driver's order too, since each share
+belongs to the device at its place in that order (as llama.cpp's `-ts`): name the order with
+`--devices` to have both. The load log names the order, each device's measured rate and why:
 
 ```
 device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate measured at load first); CUDA0 is the main device (...
 ```
 
-`ares --list-devices` prints the devices with the names `--devices` takes.
+`ares --list-devices` prints the devices with the names `--devices` takes. The names are
+llama.cpp's, so a `--devices` list copied from a llama.cpp command line picks the same cards:
+`CUDAn` is CUDA's device `n`, and `VulkanN` counts the discrete and integrated GPUs that
+llama.cpp's Vulkan backend lists, one device per GPU where two drivers expose it (RADV before
+AMDVLK, NVIDIA's driver before NVK). A Vulkan device it leaves out has no name; the list says
+why, and `--devices` takes it by the loader's number with `--backend vulkan`.
 
 ## VRAM
 
