@@ -1478,13 +1478,14 @@ mod tests {
         assert!(layout.ram_floor(block) >= 2 * round);
         assert!(layout.ram_wanted(&placement, &vram, block) >= layout.ram_floor(block));
         // Without slots in VRAM the tier wants a slot in RAM for every expert, whose blocks
-        // make it far more than an expert of this small model and its sixteenth (it wanted
-        // those, and the tests that read every miss from RAM read some from disk).
+        // make it at least an expert of this small model and its sixteenth (it wanted those,
+        // and the tests that read every miss from RAM read some from disk). With 4 KiB blocks
+        // it is far more; with 512-byte blocks (CI's drive) exactly that.
         let none = layout.slot_vram(&placement, &[0, 0]);
         let experts = layout.expert_bytes / layout.specs[layout.base].slot_bytes;
         let slot = layout.ram_slots(block)[layout.base];
         let bytes = layout.specs[layout.base].slot_bytes;
-        assert!(slot > bytes + bytes / 16, "{slot} for {bytes}");
+        assert!(slot >= bytes + bytes / 16, "{slot} for {bytes}");
         let want = layout.ram_wanted(&placement, &none, block);
         assert!(want >= experts * slot, "{want} for {experts} slots of {slot}");
 
