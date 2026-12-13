@@ -332,7 +332,10 @@ own context take no more of the free RAM (`--ram`, or what the machine has
 available less its headroom, less `plan::RUN_RAM` and the prompt cache's floor of two checkpoints; `plan::KvRam::new`)
 than the tier of experts leaves (its want as the store books it, `tier_want` in `ares-model`:
 the experts and the MTP block's with a sixteenth for the blocks of the file, less the slots
-the devices' room holds), and at least half of
+the devices' room holds of the experts each device owns, every expert counted once when the
+devices share every layer, and never less than the store's floor below: until 2026-12-13 a
+tensor split counted every device as able to hold every expert, two devices with room past their
+shares wanted nothing, and the store refused the 64 MiB that was left), and at least half of
 it (`plan::KV_RAM_SHARE`): of the 35B's own 1 048 576 tokens, the RTX 4070 at
 `--ram 8G` holds 385 024 (3.90 GiB of K and V in half of the 7.81 GiB the engine
 may lock), at `--ram 4G` 187 392 (2026-12-06). A dense model has

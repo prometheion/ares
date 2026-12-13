@@ -96,7 +96,12 @@ width (`device/part/wide.rs`, `device/misses.rs`):
   of the experts of a layer that the device computes and that have no slot in VRAM (56 to 58
   slots per device on this machine with both cards on every layer, 1.44 MiB each, taken
   from the bytes for slots: a slot less for every layer), staging twice the experts of a layer that no tier holds (165 to 250
-  slots here, by the RAM the tier got), at most an eighth of each tier. A tier that has only the slots a decode step needs has no
+  slots here, by the RAM the tier got), at most an eighth of each tier. What VRAM holds counts each expert once, on the
+  device that owns it (`Layout::vram_held`; until 2026-12-13 a tensor split summed budgets that may each reach all
+  experts, and staging was cut to its minimum where VRAM missed experts), and staging never takes the two rounds of RAM
+  slots the store plans the tier with (laid out in the reader's blocks, the MTP block's once for each device; counted
+  at the model's slot in VRAM, staging could take part of them at the tier's floor and the store refused it). A tier
+  that has only the slots a decode step needs has no
   transit: its misses come into the layer's slots in batches, each giving way to the next
   (`ExpertStore::routed`), as all misses did before transit. A device with room for a slot
   for every expert it owns has bytes for slots cut to its experts and a 64th; its transit
@@ -304,8 +309,18 @@ wider than the parts' own scratch runs as a **pass**:
 - *The loan* is sized for the step's rows (`Flow::lend_pass`, a piece of each pool as the lent
   steps' scratch), so a prompt of 17 000 rows lends about 0.9 GiB where a lent step of 4096 rows
   took 2 GiB, and a short prompt little. A pass that follows one that has read its rows takes
-  its loan over when its rows fit in it; any other step gives it back before it begins. The
-  last micro-batch's residual is copied to the own scratch, where the MTP block's following
+  its loan over when its rows fit in it; any other step gives it back before it begins. A pass
+  that has not read its rows keeps its loan against everything: a pass of other rows is refused
+  (`Flow::lend_pass`), and a step of the own rows that would run as a pass of one micro-batch
+  for the copy of the far slots runs on the own scratch while one is paused
+  (`Qwen4ExpDevice::pass_of`, `Flow::pass_waiting`). Until 2026-12-09 such a step took the loan
+  of a paused pass, which then began again from its first layer with its sequence's state in
+  the middle of its rows and the n-gram feed past them: production's 35B went down three times
+  in one evening with "the rows of slot 1 start at cell 8851 and its sequence is at cell 10572".
+  A paused pass of one micro-batch goes on as a pass by its loan alone, not by the pages beyond
+  VRAM, which can all be freed between its pieces (the review of 2026-12-13: it then ran as no
+  pass and failed the same way).
+  The last micro-batch's residual is copied to the own scratch, where the MTP block's following
   at the next step's start reads it, so no step after the pass reads the loan. The widest pass
   is what every device's slots can lend for (`pass_span`, the model's `max_rows`), at most
   `--batch-size` (32 768 by default).
@@ -359,7 +374,8 @@ buffer for them (#72: they crossed there, and the MTP block followed a mix); the
   those after it: a pass that holds a prompt's last row leaves its sequence with every cell,
   and until 2026-12-04 `first_prompt` took it for one that generates and left it out, so that
   a prompt that came beside it while nothing generated was the first and was read in pieces. No other wide step runs while one is paused (the model
-  keeps one paused pass and its loan), and a piece of a long prompt brings about as many
+  keeps one paused pass and its loan, which the step of a short request between its pieces
+  leaves it), and a piece of a long prompt brings about as many
   experts as its pass brings for all its rows, on the few slots the loan leaves: until
   2026-12-04 a long prompt that came while another's pass was paused was read in pieces of the
   own rows, and two prompts of 8000 rows read at once ran at 37 tokens a second each on an RTX

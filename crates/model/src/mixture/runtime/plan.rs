@@ -8,7 +8,7 @@ use ares_gpu::MAX_BATCH;
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::StoreConfig;
 
-use super::super::feed::Layout;
+use super::super::feed::{Layout, read_block};
 use super::super::options::ModelOptions;
 use super::super::part::{Frame, Options, PartShape};
 use super::super::placement::{
@@ -99,11 +99,12 @@ pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -
 /// plan of the context ([`tier_want`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TierWant {
-    /// The most it can use: what the store books as its want.
+    /// The most it can use: what the store books as its want, never less than `floor`.
     pub want: u64,
     /// The least it keeps however short the RAM is: its staging slots and two slots of every
-    /// layer, as the store has them where VRAM holds a step's picks of a layer; a little more
-    /// where it does not (a small card), so this is the least of it.
+    /// layer, as the store has them where VRAM holds a step's picks of a layer
+    /// (`Layout::ram_floor`); a little more where it does not (a small card), so this is the
+    /// least of it.
     pub floor: u64,
 }
 
@@ -112,8 +113,8 @@ pub struct TierWant {
 /// its want as the store books it (`Layout::ram_wanted` over the slots each device's room
 /// holds, as the store plans them), and its floor ([`TierWant::floor`]): the staging slots of
 /// the reads the drives take at once (`plan_transit`, with one drive) and two slots of every
-/// layer, the MTP block's included. What the server plans the K and V in RAM with, so that it says what the tier gets as
-/// the books will give it.
+/// layer, the MTP block's included. What the server plans the K and V in RAM with, so that it
+/// says what the tier gets as the books will give it.
 pub fn tier_want(
     gguf: &Gguf,
     mtp: Option<&Gguf>,
@@ -130,17 +131,10 @@ pub fn tier_want(
         device,
     });
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, experts.as_ref())?;
-    let want = layout.ram_wanted(layout.slot_vram(placement, room).iter().sum());
-    // Every layer has its two slots in the tier, a drafter's too (its experts are in the tiers
-    // by their heat); a drafter's layer never misses, so its slots size no staging
-    // (`plan_transit`).
-    let stride = layout.specs.iter().filter(|spec| !spec.drafter).map(|spec| spec.slot_bytes).max();
-    let stride = stride.unwrap_or(0);
-    let stage = stride + (stride >> 4);
-    let at_once = ares_io::Config::default().queue_depth.div_ceil(3) as u64;
-    let floor =
-        2 * at_once * stage + 2 * layout.specs.iter().map(|spec| spec.slot_bytes).sum::<u64>();
-    Ok(TierWant { want, floor: floor.min(want) })
+    // The store lays its RAM slots out in the blocks its reader reads the files in.
+    let block = read_block(gguf, mtp)?;
+    let want = layout.ram_wanted(placement, &layout.slot_vram(placement, room), block);
+    Ok(TierWant { want, floor: layout.ram_floor(block) })
 }
 
 /// The bytes of expert slots each device of `placement` cannot do without: a

@@ -455,6 +455,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     ) -> Result<Option<Logits>, ModelError> {
         let (record, stream) = (&step.record, step.stream);
         self.paused = false;
+        // The sequence of a paused pass is gone: whichever record comes next gives its pass
+        // up, with rows or without.
+        if record.gives_up_paused() {
+            self.give_up_pass();
+        }
         if self.part.has_deferred() {
             self.accepted.clear();
             for &(slot, row0) in &self.windows {

@@ -73,6 +73,8 @@ fn files_are_opened_with_o_direct_exactly_when_the_reader_says_direct() {
         let flags = open_flags_of(&path).expect("the reader keeps the file open");
         let has_o_direct = flags & libc::O_DIRECT != 0;
         assert_eq!(has_o_direct, info.mode == IoMode::Direct, "{}: flags {flags:#o}", setup.name());
+        // The block is known without a reader, as the reader finds it.
+        assert_eq!(Reader::block_of(&path, &setup.config()).unwrap(), info.block);
         if info.mode == IoMode::Direct {
             assert!(info.block.is_power_of_two() && info.block >= 512, "block {}", info.block);
             assert_eq!(reader.buffer_alignment() as u64, info.block);

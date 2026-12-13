@@ -14,7 +14,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ares_api::{
-    Engine, Event, EventSink, GenerateRequest, Json, Message, Prompt, RequestId, Role, Sampling,
+    ChatFormat, Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role,
+    Sampling,
 };
 use ares_model::drafters::Kind;
 use ares_runtime::DrafterKind;
@@ -189,6 +190,23 @@ fn written(
     Ok((!stop.load(Ordering::Acquire)).then_some(measured))
 }
 
+/// The prompt of `question` to a model whose chat format is `format`, thinking or not as
+/// `thinking` says, with the variables a client's request of that would get
+/// ([`crate::reasoning::thinking_variables`]): one that does not think takes a level of
+/// `--reasoning-effort` out, which Qwen4's template refuses beside it. A model without a chat
+/// template gets the question as it is.
+fn prompt(format: Option<&ChatFormat>, question: &str, thinking: bool) -> Prompt {
+    match format {
+        Some(format) => Prompt::Chat {
+            messages: vec![Message::new(Role::User, question)],
+            tools: Vec::new(),
+            variables: crate::reasoning::thinking_variables(thinking, format.thinking.as_ref()),
+            continue_final: false,
+        },
+        None => Prompt::Text(question.to_owned()),
+    }
+}
+
 /// Has the model answer `questions[which]`, all at once; `false` when `stop` ended them.
 fn answers(
     loaded: &Loaded,
@@ -199,20 +217,9 @@ fn answers(
     let runtime = &loaded.runtime;
     let (done, wait) = mpsc::channel();
     let ids: Vec<RequestId> = which.clone().map(|at| RequestId(at as u64 + 1)).collect();
+    let format = runtime.chat_format(loaded.name());
     for (at, id) in which.zip(&ids) {
-        let question = questions[at];
-        let prompt = match runtime.chat_format(loaded.name()) {
-            Some(_) => Prompt::Chat {
-                messages: vec![Message::new(Role::User, question)],
-                tools: Vec::new(),
-                variables: vec![(
-                    "enable_thinking".to_owned(),
-                    Json::Bool(at >= questions.len() / 2),
-                )],
-                continue_final: false,
-            },
-            None => Prompt::Text(question.to_owned()),
-        };
+        let prompt = prompt(format.as_ref(), questions[at], at >= questions.len() / 2);
         let request = GenerateRequest {
             model: loaded.name().to_owned(),
             prompt,
@@ -355,15 +362,7 @@ fn one(
     stop: &AtomicBool,
 ) -> Result<Option<(ares_api::Usage, Duration)>, LoadError> {
     let runtime = &loaded.runtime;
-    let prompt = match runtime.chat_format(loaded.name()) {
-        Some(_) => Prompt::Chat {
-            messages: vec![Message::new(Role::User, question)],
-            tools: Vec::new(),
-            variables: vec![("enable_thinking".to_owned(), Json::Bool(thinking))],
-            continue_final: false,
-        },
-        None => Prompt::Text(question.to_owned()),
-    };
+    let prompt = prompt(runtime.chat_format(loaded.name()).as_ref(), question, thinking);
     let id = RequestId(100);
     let request = GenerateRequest {
         model: loaded.name().to_owned(),
@@ -487,6 +486,8 @@ impl Speed {
 
 #[cfg(test)]
 mod tests {
+    use ares_api::Json;
+
     use super::*;
 
     fn of(tested: [u64; 3], accepted: [u64; 3]) -> Measured {
@@ -598,5 +599,74 @@ mod tests {
         // Answers no faster: no cost is paid for nothing.
         assert!(!pays(1.0, 0.99, 1.0).0);
         assert_eq!(t95(100), 1.645);
+    }
+
+    /// The variables of the measurement's prompt that thinks or not.
+    fn variables_of(format: &ChatFormat, thinking: bool) -> Vec<(String, Json)> {
+        match prompt(Some(format), "What is 2 + 2?", thinking) {
+            Prompt::Chat { variables, .. } => variables,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A tester's preset with `reasoning-effort = high` (2026-12-09): the drafter's measurement
+    /// failed on every load, "Jinja: enable_thinking=false with reasoning_effort=high". Its
+    /// prompts that do not think take the level of the start out as a client's request does;
+    /// those that think, and a template that reads no level, leave it alone.
+    #[test]
+    fn a_measured_prompt_without_thinking_takes_the_level_of_the_start_out() {
+        let thinking = ares_api::ThinkingFormat {
+            start: "<think>".into(),
+            end: "</think>".into(),
+            prompt_on: "<think>".into(),
+            prompt_off: "<think></think>".into(),
+            on_by_default: true,
+            effort: true,
+            refused_efforts: Vec::new(),
+        };
+        let format =
+            ChatFormat { thinking: Some(thinking.clone()), tools: None, system_first: true };
+        let off = variables_of(&format, false);
+        assert!(off.contains(&("enable_thinking".to_owned(), Json::Bool(false))), "{off:?}");
+        assert!(off.contains(&("reasoning_effort".to_owned(), Json::Null)), "{off:?}");
+        let on = variables_of(&format, true);
+        assert_eq!(on, [("enable_thinking".to_owned(), Json::Bool(true))]);
+        let deaf = ares_api::ThinkingFormat { effort: false, ..thinking };
+        let format = ChatFormat { thinking: Some(deaf), ..format };
+        assert_eq!(
+            variables_of(&format, false),
+            [("enable_thinking".to_owned(), Json::Bool(false))]
+        );
+        let plain = ChatFormat { thinking: None, ..format };
+        assert_eq!(
+            variables_of(&plain, false),
+            [("enable_thinking".to_owned(), Json::Bool(false))]
+        );
+        assert!(matches!(prompt(None, "Hi", false), Prompt::Text(text) if text == "Hi"));
+    }
+
+    /// Qwen4's template (`ARES_TEST_QWEN4_35B`, the first part of Qwen4-35B-A3B; passes
+    /// without it) renders both prompts of the measurement over a start with a level of
+    /// effort, as `--reasoning-effort high` leaves it in the chat variables.
+    #[test]
+    fn qwen4_renders_the_measured_prompts_over_a_start_with_a_level() {
+        let Some(path) = std::env::var_os("ARES_TEST_QWEN4_35B") else {
+            eprintln!("skipped: set ARES_TEST_QWEN4_35B to the model file of Qwen4-35B-A3B");
+            return;
+        };
+        let tokenizer =
+            ares_tokenizer::Tokenizer::from_gguf(&ares_gguf::Gguf::open(path).unwrap()).unwrap();
+        let mut start = ares_tokenizer::ChatOptions::default();
+        start.variables.push(("reasoning_effort".into(), Json::String("high".into())));
+        let format = ares_model::chat::chat_format(&tokenizer, &start);
+        assert!(format.thinking.as_ref().is_some_and(|thinking| thinking.effort));
+        let question = [ares_tokenizer::Message::new("user", "What is 2 + 2?")];
+        for thinking in [false, true] {
+            let options =
+                ares_model::chat::with_variables(&start, &variables_of(&format, thinking));
+            let text = tokenizer.render_chat(&question, &[], &options);
+            let text = text.unwrap_or_else(|e| panic!("thinking {thinking}: {e}"));
+            assert_eq!(text.ends_with("<think></think>"), !thinking, "{text}");
+        }
     }
 }
