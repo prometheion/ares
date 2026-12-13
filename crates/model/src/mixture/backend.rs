@@ -49,9 +49,8 @@ pub trait MixtureGpu: SlotMemory {
     /// and V of every page lie in VRAM.
     const KV_IN_RAM: bool;
 
-    /// Whether the model's drafters (the MTP block, a DFlash drafter) run on devices of this
-    /// backend.
-    const DRAFTS: bool;
+    /// Whether a DFlash drafter runs on devices of this backend (the MTP block runs on both).
+    const DFLASH: bool;
 
     /// Whether the backend has the many-row expert kernels (`ExpertRowKernels`) a step of more
     /// than `MAX_BATCH` rows takes; where not, every step takes at most that many rows and a
@@ -145,7 +144,7 @@ impl MixtureGpu for Cuda {
     const PAGEABLE_COPIES: bool = true;
     const EXCHANGE: bool = true;
     const KV_IN_RAM: bool = true;
-    const DRAFTS: bool = true;
+    const DFLASH: bool = true;
     const EXPERT_ROWS: bool = true;
 
     fn open_cuda(
@@ -246,9 +245,8 @@ impl MixtureGpu for Vulkan {
     const EXCHANGE: bool = false;
     // Vulkan's attention has no far pool (`ares_vulkan` refuses one by name).
     const KV_IN_RAM: bool = false;
-    // The MTP block keeps rows in mapped page-locked memory ([`MixtureGpu::mapped_pinned`]);
     // DFlash's kernels are CUDA's.
-    const DRAFTS: bool = false;
+    const DFLASH: bool = false;
     // `ares_gpu::NoExpertRows`: refused by name at load.
     const EXPERT_ROWS: bool = false;
 
@@ -322,13 +320,14 @@ impl MixtureGpu for Vulkan {
     }
 
     fn mapped_pinned(
-        _device: &ares_vulkan::Device,
-        _len: usize,
+        device: &ares_vulkan::Device,
+        len: usize,
     ) -> Result<(ares_vulkan::PinnedBuffer, DevicePtr), ModelError> {
-        Err(invalid(
-            "page-locked memory that a Vulkan device writes in place is not built for the \
-             mixture (the exchange's mailbox, the MTP block's kept rows)",
-        ))
+        // Host-visible memory of the device that the host maps, read and written by the kernels
+        // over the bus at its device address.
+        let buffer = ares_vulkan::PinnedBuffer::for_device(device, len)?;
+        let at = DevicePtr::NULL.offset(buffer.device_ptr(device)?.as_raw());
+        Ok((buffer, at))
     }
 
     type Escape = ();

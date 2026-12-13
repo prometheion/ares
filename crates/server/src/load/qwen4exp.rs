@@ -156,18 +156,12 @@ where
     let Loading { gguf, options, site, stop, begun, config, asked } = loading;
     let OnDevices { held, spread, why_split, tower_at } = on;
     let parallel = asked.parallel;
-    let mut asked = asked;
-    if !<D::Gpu as MixtureGpu>::DRAFTS && asked.drafts() {
-        let why = format!(
-            "a mixture's drafters are not built on {} yet (the MTP block keeps rows in memory \
-             the device writes in place)",
+    if !<D::Gpu as MixtureGpu>::DFLASH && asked.dflash.is_some() {
+        return Err(refuse(format!(
+            "--drafters dflash: a mixture's DFlash drafter is not built on {} yet; load it \
+             with --drafters mtp or none",
             <D::Gpu as ares_gpu::Gpu>::NAME
-        );
-        if options.drafters.is_some() || options.draft_vocabulary.is_some() {
-            return Err(refuse(format!("--drafters: {why}; load it without drafters")));
-        }
-        tracing::info!("drafters: none: {why}");
-        (asked.mtp, asked.dflash, asked.drafter_bytes) = (None, None, 0);
+        )));
     }
     // How two devices share every layer is measured at load, and the state of
     // a sequence is laid out by it: the prompt cache on SSD keeps state that
@@ -1289,11 +1283,8 @@ pub(super) fn outlook(
         false => LoadError::Model(e.to_string()),
     };
     // On Vulkan as a load there: one device, the one with the most room; steps of at most
-    // `MAX_ROWS` rows; K and V in VRAM; no drafter.
+    // `MAX_ROWS` rows; K and V in VRAM.
     let vulkan = backend == Backend::Vulkan;
-    if vulkan && drafter_bytes > 0 {
-        return Err(refuse("a mixture's drafters are not built on Vulkan yet"));
-    }
     let most = (0..devices.len()).max_by_key(|d| devices[*d].room).unwrap_or(0);
     let (devices, peers) = match vulkan {
         true => (devices.get(most..=most).unwrap_or(devices), false),

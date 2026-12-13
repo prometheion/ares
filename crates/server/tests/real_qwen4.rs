@@ -193,6 +193,24 @@ fn qwen4_35b_answers_on_one_vulkan_device() {
     server.stop();
 }
 
+/// The MTP block the file carries on one Vulkan device: what
+/// [`qwen4_35b_drafts_with_the_block_its_file_carries`] holds on CUDA (its kept rows of the
+/// embedding table in host-visible memory the kernels read over the bus).
+#[test]
+fn qwen4_35b_drafts_with_its_block_on_one_vulkan_device() {
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
+        return;
+    }
+    let Some(model) = std::env::var_os("ARES_TEST_QWEN4_35B").map(PathBuf::from) else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_35B to the first part of Qwen4-35B-A3B");
+        return;
+    };
+    let device = common::test_device().to_string();
+    let on = ["--backend", "vulkan", "--devices", &device, "--context", "8192"];
+    drafts_change_no_token_on(&model, "mtp", "the model's MTP block", &on, port(10));
+}
+
 /// How far below the most likely token, in the log-probabilities of the reply without drafts, the
 /// token of the reply with drafts may be where the two part: a near tie that the rounding of other
 /// steps flips (`NEAR_TIE_NATS` of `qwen4exp_runtime`). With the CPU serving misses two runs
@@ -347,18 +365,21 @@ fn qwen4_35b_drafts_with_radixarks_dflash_drafter() {
 /// accepted, and the greedy reply with drafts is the one without up to a near tie.
 fn drafts_change_no_token(model: &std::path::Path, drafters: &str, plan: &str) {
     let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
+    drafts_change_no_token_on(model, drafters, plan, &["--devices", &devices], port(3));
+}
+
+/// [`drafts_change_no_token`] on the devices `on` names, listening on `port`.
+fn drafts_change_no_token_on(
+    model: &std::path::Path,
+    drafters: &str,
+    plan: &str,
+    on: &[&str],
+    port: u16,
+) {
     let ram = ram();
-    let flags = [
-        "--devices",
-        &devices,
-        "--ram",
-        &ram,
-        "--chat-var",
-        "enable_thinking=false",
-        "--drafters",
-        drafters,
-    ];
-    let mut server = serve_model(model, port(3), &flags, SLOW);
+    let mut flags = on.to_vec();
+    flags.extend(["--ram", &ram, "--chat-var", "enable_thinking=false", "--drafters", drafters]);
+    let mut server = serve_model(model, port, &flags, SLOW);
     let log = server.logged().join("\n");
     assert!(log.contains(plan), "the plan names it: {log}");
     let client: &Client = &server;

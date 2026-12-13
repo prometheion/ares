@@ -625,8 +625,11 @@ attention plans sized for Vulkan's planner, measured once per device and process
 the same. Refused by name: the exchange of devices on every layer (a tensor split; two devices
 by default split by layers), the split by layers over Vulkan devices (with the RTX 4070 before
 the RTX 3060 the second device's attention layers differ from the reference once a step's rows
-select among blocks; the other order holds to it), mapped page-locked memory (the MTP block's
-kept rows, the mailbox), K and V beyond VRAM, the image tower. Not built: the host gate on
+select among blocks; the other order holds to it), K and V beyond VRAM, the image tower. The
+MTP block's kept rows of the embedding table lie in host-visible memory of the device that the
+host maps and the kernels read over the bus at its device address (`MixtureGpu::mapped_pinned`,
+`PinnedBuffer::for_device` and `PinnedBuffer::device_ptr`, chunk F2); a link leaves out a pick
+without a slot as on CUDA, so it needs no handoff of misses. Not built: the host gate on
 unified memory (#214).
 
 *The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):
@@ -634,11 +637,12 @@ one Vulkan device (the one with the most room when `--devices` names none; sever
 tensor|layer`, refused by name), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
 false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V of every page in
 VRAM beside the indexer's keys (`MixtureGpu::KV_IN_RAM` false: the context plan fits them above
-the slots' floors, `Planning::context_in_vram`), and no drafter (`MixtureGpu::DRAFTS` false: a
-drafter the model would take by default is left out with a line in the log, one `--drafters`
-names is refused). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
-same. The 35B on the RTX 4070 through Vulkan: see the experiments file. Held to the reference by `qwen4exp_device`'s
-`every_layer_matches_the_reference_on_vulkan`.
+the slots' floors, `Planning::context_in_vram`), the MTP block as on CUDA, and no DFlash drafter
+(`MixtureGpu::DFLASH` false: `--drafters dflash` refused by name). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
+same. The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
+Held to the reference by `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`; the
+server by `real_qwen4`'s `qwen4_35b_answers_on_one_vulkan_device` and
+`qwen4_35b_drafts_with_its_block_on_one_vulkan_device`.
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer

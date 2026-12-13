@@ -195,6 +195,13 @@ impl PinnedBuffer {
         Ok(Self { ptr, len, imported: false, _imports: imports, _pages: None })
     }
 
+    /// The address of the buffer for the kernels of `device`, which read and write it over the
+    /// bus through it (as [`HostRegistration::mapped`] gives one; CUDA's mapped page-locked
+    /// memory). `device` must be one the buffer was allocated for.
+    pub fn device_ptr(&self, device: &Device) -> Result<DevicePtr> {
+        address(device, self.ptr.as_ptr() as usize, self.len)
+    }
+
     /// Whether the memory is host pages that the devices import, rather than one device's
     /// memory that the host maps.
     pub fn is_import(&self) -> bool {

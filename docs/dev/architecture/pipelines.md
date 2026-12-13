@@ -32,8 +32,8 @@ changes the same files.
   Qwen4-35B-A3B. Generic over the backend since step 11 (`B: mixture::MixtureGpu`, an
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
   on CUDA, and on one Vulkan device with its experts beyond VRAM handed over by a split of the
-  step at each layer's experts (steps of up to eight rows, K and V in VRAM, no drafter; the
-  server loads it there, [vulkan.md](vulkan.md)).
+  step at each layer's experts (steps of up to eight rows, K and V in VRAM, the MTP block but no
+  DFlash drafter; the server loads it there, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
