@@ -365,7 +365,11 @@ static __host__ __device__ constexpr uint32_t ares_mmf_smem_bytes(int bw, int nb
 // `cp.async` of 16 bytes that keeps them in L1: the warps of a block that compute different
 // tiles over the same parts of K copy the same activations.
 static __device__ __forceinline__ void ares_cp_async16_l1(void* dst, const void* src) {
+#if ARES_TURING
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(ares_smem_addr(dst)), "l"(src));
+#endif
 }
 
 template <class T, int BW, int NB>

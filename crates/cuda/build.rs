@@ -24,7 +24,13 @@
 //!   machine code for, for example `89` (default: `TESTED`). A
 //!   developer names a class here to build it on purpose: every named class is
 //!   built, the build says which of them are untested, and a class the toolkit
-//!   does not list, or one below Ampere (`AMPERE`), is an error.
+//!   does not list, or one below Turing (`TURING`), is an error. Turing (`75`)
+//!   builds its own paths of the kernels (`kernels/turing.cuh`) and is untested.
+//! - `ARES_CUDA_TURING_PATHS`: `1` builds every class with the Turing paths of
+//!   the kernels, the source and macros the sm_75 build takes, and the crate
+//!   makes the choices it makes for a Turing card (`ares_cuda::TURING_PATHS`):
+//!   a test build that runs the Turing paths on a newer card against the
+//!   reference. Unset or `0` builds each class with its own paths.
 //!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
@@ -44,10 +50,11 @@ use std::process::{Command, Stdio};
 /// which could run 8.6 code, is refused too.
 const TESTED: &[u32] = &[86, 89, 120];
 
-/// The lowest compute capability the kernels compile for: the tensor-core
-/// kernels use the integer and f16 `mma` shapes, `cp.async` and `ldmatrix` of
-/// Ampere.
-const AMPERE: u32 = 80;
+/// The lowest compute capability the kernels compile for: Turing, whose paths stand in
+/// for what the kernels use of Ampere (`cp.async`, the `mma` shapes m16n8k16 and
+/// m16n8k32, TF32, `mbarrier`; `kernels/turing.cuh`). Below it there is no `ldmatrix`
+/// and no `mma` of f16 with 16 rows.
+const TURING: u32 = 75;
 
 /// The kernels' modules: each source and the fat binary it becomes.
 const MODULES: &[(&str, &str)] = &[
@@ -78,19 +85,34 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=ARES_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=ARES_CUDA_TURING_PATHS");
+    println!("cargo:rustc-check-cfg=cfg(ares_turing_paths)");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let turing_paths = turing_paths();
     let Some(nvcc) = find_nvcc() else {
-        if env::var_os("ARES_CUDA_ARCHS").is_some() {
-            panic!(
-                "ARES_CUDA_ARCHS names GPU classes to build and nvcc was not found. The CUDA \
-                 toolkit (13.0 or newer) is needed to build the kernels; set NVCC to the \
-                 compiler or CUDA_PATH to the toolkit."
-            );
+        for (var, named) in [
+            ("ARES_CUDA_ARCHS", env::var_os("ARES_CUDA_ARCHS").is_some()),
+            ("ARES_CUDA_TURING_PATHS", turing_paths),
+        ] {
+            if named {
+                panic!(
+                    "{var} asks for CUDA kernels and nvcc was not found. The CUDA toolkit (13.0 \
+                     or newer) is needed to build the kernels; set NVCC to the compiler or \
+                     CUDA_PATH to the toolkit."
+                );
+            }
         }
         without_kernels(&out_dir);
         return;
     };
+    if turing_paths {
+        println!("cargo:rustc-cfg=ares_turing_paths");
+        println!(
+            "cargo:warning=ARES_CUDA_TURING_PATHS=1: every class is built with the Turing paths of \
+             the kernels, a test build"
+        );
+    }
 
     let archs = classes(&nvcc);
     // The classes the crate runs, for `ares_cuda::BUILT_CLASSES`.
@@ -108,6 +130,9 @@ fn main() {
             cmd.arg("-I").arg("kernels");
             for arch in &archs {
                 cmd.arg("-gencode").arg(format!("arch=compute_{arch},code=sm_{arch}"));
+            }
+            if turing_paths {
+                cmd.arg("-DARES_TURING_PATHS");
             }
             cmd.arg("-o").arg(out_dir.join(fatbin)).arg(Path::new("kernels").join(source));
             let child = cmd
@@ -131,8 +156,18 @@ fn main() {
     }
 }
 
+/// Whether `ARES_CUDA_TURING_PATHS` asks for the Turing paths on every class: `1`, or unset
+/// or `0` for each class's own.
+fn turing_paths() -> bool {
+    match env::var("ARES_CUDA_TURING_PATHS").ok().as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(other) => panic!("ARES_CUDA_TURING_PATHS: '{other}' is not 0 or 1"),
+    }
+}
+
 /// The compute capabilities to build: `TESTED`, or what `ARES_CUDA_ARCHS`
-/// names. Each must be one the toolkit lists and at least `AMPERE`; each
+/// names. Each must be one the toolkit lists and at least `TURING`; each
 /// named class that is not tested gets a build warning.
 fn classes(nvcc: &Path) -> Vec<u32> {
     let named = env::var("ARES_CUDA_ARCHS").ok();
@@ -155,9 +190,9 @@ fn classes(nvcc: &Path) -> Vec<u32> {
     let tested: Vec<String> = TESTED.iter().map(|arch| class_of(*arch)).collect();
     for arch in &archs {
         let class = class_of(*arch);
-        if *arch < AMPERE {
+        if *arch < TURING {
             panic!(
-                "ARES_CUDA_ARCHS names {arch}: the kernels need Ampere (8.0) or newer; compute \
+                "ARES_CUDA_ARCHS names {arch}: the kernels need Turing (7.5) or newer; compute \
                  capability {class} is to run through the Vulkan backend"
             );
         }

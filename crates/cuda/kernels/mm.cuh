@@ -150,13 +150,30 @@ static __device__ __forceinline__ uint32_t ares_smem_addr(const void* p) {
 // `cp.async` of 16 bytes, of which `bytes` (0 or 16) are read: the rest is
 // zero, which is how the tail of a row past n_in is filled.
 static __device__ __forceinline__ void ares_cp_async16(void* dst, const void* src, uint32_t bytes) {
+#if ARES_TURING
+    ares_turing_copy16(dst, src, bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ares_smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 
 static __device__ __forceinline__ void ares_cp_async8(void* dst, const void* src, uint32_t bytes) {
+#if ARES_TURING
+    ares_turing_copy8(dst, src, bytes);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(ares_smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 
+#if ARES_TURING
+// Turing: the copies above are done when they return (turing.cuh).
+static __device__ __forceinline__ void ares_cp_commit() {}
+
+static __device__ __forceinline__ void ares_cp_wait_all() {}
+
+template <int N>
+static __device__ __forceinline__ void ares_cp_wait_group() {}
+#else
 static __device__ __forceinline__ void ares_cp_commit() {
     asm volatile("cp.async.commit_group;");
 }
@@ -170,6 +187,7 @@ template <int N>
 static __device__ __forceinline__ void ares_cp_wait_group() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
+#endif
 
 // Four 8x8 matrices of 16-bit values (8 rows of 16 bytes each) from shared
 // memory into the fragment layout of `mma`: lane l supplies the address of row
@@ -183,22 +201,36 @@ static __device__ __forceinline__ void ares_ldmatrix_x4(uint32_t (&r)[4], const 
 // The integer products: 16x8 outputs, 32 (or 16) values of K, accumulated from
 // zero.
 static __device__ __forceinline__ void ares_mma_s8_k32(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, int init) {
+#if ARES_TURING
+    c[0] = c[1] = c[2] = c[3] = init;
+    ares_turing_mma_i8_k32<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(init));
+#endif
 }
 
 static __device__ __forceinline__ void ares_mma_s8_k16(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if ARES_TURING
+    c[0] = c[1] = c[2] = c[3] = 0;
+    ares_turing_mma_s8_k16(c[0], c[1], c[2], c[3], a0, a1, b0);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
                  : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+#endif
 }
 
 // 16x8 outputs, 16 values of K, f16 inputs, f32 accumulation (added to c).
 static __device__ __forceinline__ void ares_mma_f16_k16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_f16_f32(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // 16x8 outputs, 16 values of K, f16 inputs and f16 accumulation: the result is
@@ -206,6 +238,13 @@ static __device__ __forceinline__ void ares_mma_f16_k16(float (&c)[4], const uin
 // the GeForce cards run this at twice the rate of the f32 accumulation.
 template <bool ACCUM>
 static __device__ __forceinline__ void ares_mma_f16acc_k16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    // Turing rounds the sum of the first 8 values of K to f16 before it adds the other 8.
+    if (!ACCUM) {
+        d[0] = d[1] = 0;
+    }
+    ares_turing_mma_f16_f16(d[0], d[1], a[0], a[1], a[2], a[3], b0, b1);
+#else
     if (ACCUM) {
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                      : "+r"(d[0]), "+r"(d[1])
@@ -215,6 +254,7 @@ static __device__ __forceinline__ void ares_mma_f16acc_k16(uint32_t (&d)[2], con
                      : "=r"(d[0]), "=r"(d[1])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
     }
+#endif
 }
 
 // c += the four f16 values of d, in f32.

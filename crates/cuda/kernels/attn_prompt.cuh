@@ -33,19 +33,27 @@
 // c += a * b with f16 accumulators: a 16x16 (row), b 16x8 (col), c two half2.
 static __device__ __forceinline__ void mma_f16_f16(
     uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_f16_f16(c[0], c[1], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, "
         "{%0, %1};\n"
         : "+r"(c[0]), "+r"(c[1])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // c += a * b with f32 accumulators (not volatile: the compiler may schedule it).
 static __device__ __forceinline__ void mma_f32(
     float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_f16_f32(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
         "{%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // Halves offset of value `col` of row `row` in a swizzled tile of rows of D halves.
@@ -62,18 +70,26 @@ static __device__ __forceinline__ int swzb(int row, int col) {
 
 // c += a * b in integers: a 16x32 signed bytes (row), b 32x8 signed bytes (col).
 static __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_i8_k32<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
         "{%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // The same with a as unsigned bytes.
 static __device__ __forceinline__ void mma_u8s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_i8_k32<true>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
         "{%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 #define PROMPT_RAW_WORDS 9  // q8: 34 bytes, from 2 bytes before its start at most

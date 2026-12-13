@@ -37,8 +37,12 @@ static __device__ __forceinline__ void ares_tower_ldmatrix_x2_trans(uint32_t (&r
 // A copy of 16 bytes into shared memory that writes zeros when `valid` is false.
 static __device__ __forceinline__ void ares_tower_cp16(void* dst, const void* src, bool valid) {
     const uint32_t bytes = valid ? 16u : 0u;
+#if ARES_TURING
+    ares_turing_copy16(dst, src, bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes)
                  : "memory");
+#endif
 }
 
 // `rows` rows of PITCH halves from `src` (rows `first ..` of `n_valid`) into

@@ -158,6 +158,14 @@ static __device__ __forceinline__ void ares_probe_mma(float* out, uint32_t iters
     for (uint32_t i = 0; i < iters; i++) {
 #pragma unroll
         for (int j = 0; j < 8; j++) {
+#if ARES_TURING
+            // Turing: the products as the weight kernels run them there (turing.cuh).
+            if (F32_ACC) {
+                ares_turing_mma_f16_f32(acc32[j][0], acc32[j][1], acc32[j][2], acc32[j][3], one, one, one, one, one, one);
+            } else {
+                ares_turing_mma_f16_f16(acc16[j][0], acc16[j][1], one, one, one, one, one, one);
+            }
+#else
             if (F32_ACC) {
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%4,%4,%4}, {%4,%4}, {%0,%1,%2,%3};"
                              : "+f"(acc32[j][0]), "+f"(acc32[j][1]), "+f"(acc32[j][2]), "+f"(acc32[j][3])
@@ -167,6 +175,7 @@ static __device__ __forceinline__ void ares_probe_mma(float* out, uint32_t iters
                              : "+r"(acc16[j][0]), "+r"(acc16[j][1])
                              : "r"(one));
             }
+#endif
         }
     }
     float sum = 0.0f;

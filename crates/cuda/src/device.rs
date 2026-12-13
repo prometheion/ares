@@ -46,7 +46,9 @@ pub struct DeviceInfo {
     pub memory_clock_khz: u32,
     /// The most shared memory in bytes one thread block can ask for when the
     /// kernel opts in (`Function::allow_dynamic_shared`): 48 KiB is what a
-    /// launch gets without it. 99 KiB on an RTX 30, 40 or 50 card.
+    /// launch gets without it. 99 KiB on an RTX 30, 40 or 50 card, 64 KiB on an
+    /// RTX 20 or GTX 16 card (Turing) and in a test build of Turing's paths
+    /// ([`TURING_PATHS`]).
     pub max_shared_per_block_optin: u32,
     /// Size of the L2 cache in bytes: 36 MiB on an RTX 4070, 3 MiB on an RTX 3060.
     pub l2_cache_bytes: u32,
@@ -60,6 +62,15 @@ pub struct DeviceInfo {
 /// ([`DeviceInfo::check_class`]).
 pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/classes.rs"));
 
+/// Whether this is a test build of the Turing paths (`ARES_CUDA_TURING_PATHS=1`, see
+/// `build.rs`): every class's machine code takes the paths the kernels have for Turing (7.5),
+/// and the crate makes the choices it makes on a Turing card ([`DeviceInfo::turing_paths`]),
+/// so that a newer card runs them against the reference.
+pub const TURING_PATHS: bool = cfg!(ares_turing_paths);
+
+/// The most shared memory a block of a Turing card (7.5) may ask for: 64 KiB.
+pub const TURING_SHARED_PER_BLOCK: u32 = 64 << 10;
+
 impl DeviceInfo {
     /// Whether this build runs the device: its compute capability is one of
     /// [`BUILT_CLASSES`] exactly. A device of another class is refused with
@@ -67,6 +78,20 @@ impl DeviceInfo {
     /// would run (8.6 code on an 8.7 Jetson Orin): nobody ran it there.
     pub fn check_class(&self) -> Result<()> {
         check_class(self, BUILT_CLASSES)
+    }
+
+    /// Whether the kernels take their Turing paths on this device: a Turing card (7.5), or
+    /// any card in a test build of those paths ([`TURING_PATHS`]). Where the host chooses for
+    /// the kernels (the shapes of the attention, the tiles of the weight kernels), it chooses
+    /// what fits Turing then.
+    pub fn turing_paths(&self) -> bool {
+        self.compute_capability == (7, 5) || TURING_PATHS
+    }
+
+    /// The device's class in words: its generation, compute capability and cards, "Ada (8.9,
+    /// RTX 40)".
+    pub fn class_name(&self) -> String {
+        class_name(self.compute_capability)
     }
 }
 
@@ -93,6 +118,7 @@ fn check_class(info: &DeviceInfo, built: &[(u32, u32)]) -> Result<()> {
 /// the classes the engine was or is to be tested on: "Ada (8.9, RTX 40)".
 fn class_name((major, minor): (u32, u32)) -> String {
     let (generation, cards) = match (major, minor) {
+        (7, 5) => ("Turing", ", RTX 20, GTX 16"),
         (8, 6) => ("Ampere", ", RTX 30"),
         (8, 9) => ("Ada", ", RTX 40"),
         (12, 0) => ("Blackwell", ", RTX 50"),
@@ -184,9 +210,12 @@ fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
         multiprocessors: attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
         memory_bus_width_bits: attribute(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?,
         memory_clock_khz: attribute(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?,
+        // A test build of the Turing paths holds every card to Turing's limit, so that each
+        // choice made from it is the one a Turing card gets.
         max_shared_per_block_optin: attribute(
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-        )?,
+        )?
+        .min(if TURING_PATHS { TURING_SHARED_PER_BLOCK } else { u32::MAX }),
         l2_cache_bytes: attribute(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?,
     };
     Ok((handle, info))
@@ -419,9 +448,9 @@ mod tests {
         for runs in [(8, 6), (8, 9)] {
             assert!(check_class(&card(runs), &built).is_ok(), "{runs:?}");
         }
-        // 8.7 could run the 8.6 machine code, 8.0 and 12.0 are classes CUDA 13 builds for,
-        // 7.5 and 6.1 are below what the kernels compile for: none of them was tested.
-        for refused in [(8, 7), (8, 0), (8, 8), (12, 0), (12, 1), (9, 0), (7, 5), (6, 1)] {
+        // 8.7 could run the 8.6 machine code, 8.0, 12.0 and 7.5 are classes CUDA 13 builds
+        // for, 7.0 and 6.1 are below what the kernels compile for: none of them was built.
+        for refused in [(8, 7), (8, 0), (8, 8), (12, 0), (12, 1), (9, 0), (7, 5), (7, 0), (6, 1)] {
             let error = check_class(&card(refused), &built).unwrap_err();
             assert!(matches!(error, Error::UntestedClass { .. }), "{refused:?}: {error:?}");
         }
@@ -453,6 +482,36 @@ mod tests {
             message.contains("machine code for Ampere (8.0), Hopper (9.0) and Blackwell (10.3)."),
             "{message}"
         );
+        // Turing is built when ARES_CUDA_ARCHS names 75, and then runs.
+        let built = [(7, 5), (8, 9)];
+        assert!(check_class(&card((7, 5)), &built).is_ok());
+        let message = check_class(&card((7, 0)), &built).unwrap_err().to_string();
+        assert!(
+            message
+                .contains("machine code for Turing (7.5, RTX 20, GTX 16) and Ada (8.9, RTX 40)."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_turing_card_takes_the_turing_paths() {
+        assert!(card((7, 5)).turing_paths());
+        assert_eq!(card((7, 5)).class_name(), "Turing (7.5, RTX 20, GTX 16)");
+        // Newer cards take them only in a test build of those paths.
+        for newer in [(8, 6), (8, 9), (12, 0)] {
+            assert_eq!(card(newer).turing_paths(), TURING_PATHS, "{newer:?}");
+        }
+    }
+
+    /// A test build of the Turing paths holds the device to Turing's shared memory per block.
+    #[test]
+    fn a_test_build_of_the_turing_paths_has_turings_shared_memory() {
+        if !TURING_PATHS || std::env::var_os("ARES_TEST_CUDA").is_none() {
+            return;
+        }
+        for info in devices().unwrap() {
+            assert!(info.max_shared_per_block_optin <= TURING_SHARED_PER_BLOCK, "{info:?}");
+        }
     }
 
     #[test]
@@ -465,7 +524,7 @@ mod tests {
         for class in BUILT_CLASSES {
             assert!(card(*class).check_class().is_ok(), "{class:?}");
         }
-        // Below Ampere nothing is built (`build.rs` refuses it).
-        assert!(card((7, 5)).check_class().is_err());
+        // Below Turing nothing is built (`build.rs` refuses it).
+        assert!(card((7, 0)).check_class().is_err() && card((6, 1)).check_class().is_err());
     }
 }

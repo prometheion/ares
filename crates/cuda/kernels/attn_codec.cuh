@@ -135,7 +135,11 @@ static __device__ void encode_group(float r, int bits, uint8_t* out, int lane) {
             c = fminf(fmaxf(c, -qmax - 1.0f), qmax);
             const int ci = (int)c;
             const float product = __fmul_rn(r, c);
+#if ARES_TURING
+            const int squares = ares_turing_warp_add(ci * ci);
+#else
             const int squares = __reduce_add_sync(0xffffffffu, ci * ci);
+#endif
             unsigned s_bits;
             if (squares == 0) {
                 s_bits = base;

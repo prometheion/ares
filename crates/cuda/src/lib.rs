@@ -7,7 +7,8 @@
 //! - [`devices`] and [`peer_access`] describe the hardware without touching
 //!   device memory.
 //! - [`Device`] opens a device of a class this build runs ([`BUILT_CLASSES`]:
-//!   the tested ones; other GPUs are for the Vulkan backend);
+//!   the tested ones, and Turing when a build names it; other GPUs are for the
+//!   Vulkan backend);
 //!   [`Device::room`] is what the engine may take of it ([`vram`]: a cap or a
 //!   reserve), and [`device_use`] what NVML says of its memory and displays.
 //!   [`DeviceBuffer`] and [`DeviceRegion`] (memory that gives back pieces)
@@ -54,8 +55,8 @@ pub use attention::{
     PlanLayout, Planner,
 };
 pub use device::{
-    BUILT_CLASSES, Device, DeviceInfo, MemInfo, PciAddress, Wait, device_count, devices,
-    peer_access,
+    BUILT_CLASSES, Device, DeviceInfo, MemInfo, PciAddress, TURING_PATHS, TURING_SHARED_PER_BLOCK,
+    Wait, device_count, devices, peer_access,
 };
 pub use dflash::{
     DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashKernels,

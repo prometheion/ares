@@ -115,11 +115,17 @@ static __device__ __forceinline__ bool ares_dc_takes(const AresSeg& seg, uint32_
            seg.n_rows >= ARES_DELTA_CHUNK_ROWS;
 }
 
+#if ARES_TURING
+// Turing has no TF32: its products of the solve run in f32 (ares_dc_mma_tf32), and the operands
+// keep their f32 values.
+static __device__ __forceinline__ float ares_dc_tf32(float x) { return x; }
+#else
 static __device__ __forceinline__ float ares_dc_tf32(float x) {
     uint32_t y;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(y) : "f"(x));
     return __uint_as_float(y);
 }
+#endif
 
 // ---------------------------------------------------------------- the preparation
 
@@ -136,11 +142,15 @@ static __device__ __forceinline__ void ares_dc_ldsm_x4(unsigned (&r)[4], unsigne
 }
 static __device__ __forceinline__ void ares_dc_mma_f16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
                                                        unsigned b1) {
+#if ARES_TURING
+    ares_turing_mma_f16_f32(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
         "{%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 static __device__ __forceinline__ void ares_dc_load_a(const __half* p, int k, int lane, unsigned (&a)[4]) {
     ares_dc_ldsm_x4(a, ares_dc_smem(p + ares_dc_vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
@@ -282,6 +292,53 @@ static __device__ __forceinline__ void ares_dc_ldsm_x4_t(unsigned (&r)[4], unsig
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
 }
+#if ARES_TURING
+// Turing has no TF32 products: the same product m16n8k8 in f32 on the cores, each lane taking
+// its rows of a and columns of b from the lanes that hold them. The fragments are TF32's: a0
+// (row g, column t), a1 (g + 8, t), a2 (g, t + 4), a3 (g + 8, t + 4); b0 (row t, column g), b1
+// (t + 4, g); c0 c1 (g, 2t and 2t + 1), c2 c3 (g + 8, 2t and 2t + 1).
+static __device__ __forceinline__ void ares_dc_mma_tf32(float (&c)[4], uint4 a, unsigned b0, unsigned b1) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int from = k & 3;
+        const unsigned row = k < 4 ? a.x : a.z, row8 = k < 4 ? a.y : a.w, col = k < 4 ? b0 : b1;
+        const float x0 = __uint_as_float(__shfl_sync(0xffffffffu, row, g * 4 + from));
+        const float x1 = __uint_as_float(__shfl_sync(0xffffffffu, row8, g * 4 + from));
+        const float y0 = __uint_as_float(__shfl_sync(0xffffffffu, col, 8 * t + from));
+        const float y1 = __uint_as_float(__shfl_sync(0xffffffffu, col, 8 * t + 4 + from));
+        c[0] = fmaf(x0, y0, c[0]);
+        c[1] = fmaf(x0, y1, c[1]);
+        c[2] = fmaf(x1, y0, c[2]);
+        c[3] = fmaf(x1, y1, c[3]);
+    }
+}
+static __device__ __forceinline__ void ares_dc_cp16(void* dst, const void* src) {
+    ares_turing_copy16(dst, src, 16);
+}
+// Turing has no mbarrier: a barrier is a word of shared memory, the count of arrivals it
+// expects in the high half and the arrivals so far in the low half. The phases it has
+// completed are the arrivals over the count; a wait for the phase of a parity spins until the
+// completed phases have the other parity, as mbarrier.test_wait.parity does. An arrival fences
+// the thread's writes to shared memory first, and a wait fences after it, so that what the
+// producer stored before its arrival is seen by the consumers after their wait.
+static __device__ __forceinline__ void ares_dc_mbar_init(uint64_t* b, unsigned count) {
+    *b = static_cast<uint64_t>(count) << 32;
+}
+static __device__ __forceinline__ void ares_dc_mbar_wait(uint64_t* b, unsigned parity) {
+    const volatile unsigned* word = reinterpret_cast<const volatile unsigned*>(b);
+    const unsigned count = word[1];
+    while ((word[0] / count & 1u) == parity) {
+    }
+    __threadfence_block();
+}
+static __device__ __forceinline__ void ares_dc_mbar_arrive(uint64_t* b) {
+    __threadfence_block();
+    atomicAdd(reinterpret_cast<unsigned*>(b), 1u);
+}
+// The producer's copies are done when they return: its lanes arrive as the other threads do.
+static __device__ __forceinline__ void ares_dc_mbar_arrive_cp_async(uint64_t* b) { ares_dc_mbar_arrive(b); }
+#else
 static __device__ __forceinline__ void ares_dc_mma_tf32(float (&c)[4], uint4 a, unsigned b0, unsigned b1) {
     asm volatile(
         "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -315,6 +372,7 @@ static __device__ __forceinline__ void ares_dc_mbar_arrive(uint64_t* b) {
 static __device__ __forceinline__ void ares_dc_mbar_arrive_cp_async(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(ares_dc_smem(b)) : "memory");
 }
+#endif
 static __device__ __forceinline__ unsigned ares_dc_movmatrix_t(unsigned pair) {
     unsigned v;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));

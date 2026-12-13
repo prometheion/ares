@@ -115,6 +115,17 @@ static __device__ __forceinline__ uint32_t ares_er_smem_addr(const void* p) {
 
 // 16 bytes from global to shared memory, of which `bytes` (16 or 0) are read; the
 // rest is zero.
+#if ARES_TURING
+// Turing: the copy is done when it returns (turing.cuh).
+static __device__ __forceinline__ void ares_er_cp16(void* dst, const void* src, uint32_t bytes) {
+    ares_turing_copy16(dst, src, bytes);
+}
+
+static __device__ __forceinline__ void ares_er_cp_commit() {}
+
+template <int N>
+static __device__ __forceinline__ void ares_er_cp_wait() {}
+#else
 static __device__ __forceinline__ void ares_er_cp16(void* dst, const void* src, uint32_t bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ares_er_smem_addr(dst)), "l"(src), "r"(bytes));
 }
@@ -127,6 +138,7 @@ template <int N>
 static __device__ __forceinline__ void ares_er_cp_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
+#endif
 
 static __device__ __forceinline__ uint4 ares_er_lds128(const void* p) {
     uint4 v;
@@ -136,16 +148,25 @@ static __device__ __forceinline__ uint4 ares_er_lds128(const void* p) {
 
 // 16 x 8 outputs, 16 values of K: f16 inputs, f32 accumulation added to c.
 static __device__ __forceinline__ void ares_er_mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    ares_turing_mma_f16_f32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 // The same starting from zero.
 static __device__ __forceinline__ void ares_er_mma0(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if ARES_TURING
+    c[0] = c[1] = c[2] = c[3] = 0.0f;
+    ares_turing_mma_f16_f32(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
         : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0f));
+#endif
 }
 
 static __device__ __forceinline__ uint32_t ares_er_h2_fma(uint32_t a, uint32_t b, uint32_t c) {

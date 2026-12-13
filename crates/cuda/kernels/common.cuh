@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 
+#include "turing.cuh"
+
 #define ARES_KERNEL extern "C" __global__ void
 
 // The most rows of activations one launch of a weight kernel handles.

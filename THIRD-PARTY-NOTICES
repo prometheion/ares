@@ -34,6 +34,10 @@ From its Vulkan backend (ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp at comm
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86): the register tiling of the matrix
 product without cooperative matrices, in the prompt kernels of devices without
 them (crates/vulkan/shaders/mm_tile_core.glsl).
+From its CUDA backend (ggml/src/ggml-cuda/mma.cuh at commit
+d92ea9bb126ab957849dd0c0f1f881a64de7dc86, the Turing branches of `mma`): the
+tensor-core products of Turing, m16n8k16 as two m16n8k8 and m16n8k32 as four
+m8n8k16 over the same fragment registers (crates/cuda/kernels/turing.cuh).
 
 MIT License
 
