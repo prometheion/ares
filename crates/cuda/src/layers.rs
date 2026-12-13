@@ -507,7 +507,9 @@ const DELTA_CHUNK_BLOCK_COLUMNS: u32 = 8;
 /// the RTX 4070), 2026-12-09. On any other class [`LayerKernels::delta_window`] keeps the row
 /// walk until both have run there: a class joins this list with its measurement
 /// (`docs/dev/architecture/kernels.md`). Blackwell (12.0) is owed; ptxas spills 16 bytes in
-/// the stripes of 32 and 64 there and on 10.0.
+/// the stripes of 32 and 64 there and on 10.0. Turing (7.5) is owed too: its paths of the
+/// chunked kernels (f32 products in place of TF32, a shared word in place of `mbarrier`) were
+/// held to the row walk in a test build of them on 8.6 and 8.9, not timed.
 const DELTA_CHUNK_CLASSES: [(u32, u32); 2] = [(8, 6), (8, 9)];
 
 /// Whether prompts take the chunked delta rule by default on a device of compute capability
@@ -2017,7 +2019,7 @@ mod tests {
     fn the_chunked_delta_rule_is_on_by_default_only_where_it_was_measured() {
         assert!(chunks_by_default((8, 6)));
         assert!(chunks_by_default((8, 9)));
-        for class in [(8, 0), (8, 7), (9, 0), (10, 0), (12, 0), (12, 1)] {
+        for class in [(7, 5), (8, 0), (8, 7), (9, 0), (10, 0), (12, 0), (12, 1)] {
             assert!(!chunks_by_default(class), "{class:?}");
         }
     }
