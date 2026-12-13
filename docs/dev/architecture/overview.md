@@ -264,12 +264,14 @@ The blocks so far:
   commit of the raw keys of the rows that count (a draft window's at the next
   step), and the selection of the cells a row past the dense limit reads
   (block scores and lists a few hundred rows at a time, handed over to the
-  attention's plan). On CUDA the selection takes a block of 1024 threads per
-  row while the rows fit on the multiprocessors (256 past that), 8-bit digits,
-  and a row's scores in registers up to 32 a thread (Strata's kernels, since
-  2026-12-13; before, 256 threads, 4-bit digits and every pass over the scores
-  in memory). Over the backend's `IndexerKernels`; the mixture's attention
-  layers run on it, and the one Qwen4 builder will.
+  attention's plan). On CUDA the block scores read each key once for up to
+  four rows of one sequence (a draft window's, a prompt's), and the selection
+  takes a block of 1024 threads per row while the rows fit on the
+  multiprocessors (256 past that), 8-bit digits, and a row's scores in
+  registers up to 32 a thread (Strata's kernels, since 2026-12-13; before, 256
+  threads, 4-bit digits and every pass over the scores in memory). Over the
+  backend's `IndexerKernels`; the mixture's attention layers run on it, and
+  the one Qwen4 builder will.
 - **The stream mixer** (`blocks/mixer.rs`): the read of a residual of several
   streams into a half block: the pending write of the half before, the norm,
   the mixer's low-rank gate and the mix into the half's input with its inject,

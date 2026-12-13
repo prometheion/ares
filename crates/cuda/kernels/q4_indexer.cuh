@@ -233,135 +233,206 @@ ARES_KERNEL ares_q4_indexer_commit(const AresStep* step, const Q4AttnRow* attn_r
 
 // The scores of the blocks the rows of a launch see:
 //   score[row][j] = sum_e max(0, u[row][e] . P[j])       for j < floor(n / B), n = pos + 1
-// for the rows row0 .. row0 + grid.y - 1 of the step that see more than
-// `dense_limit` cells (the others attend to everything and score nothing).
-// Keys are read from the key pool in its format. `scores` gets `score_stride`
-// f32 per row of the launch.
+// for the rows row0 .. row0 + n_rows - 1 of the step that see more than `dense_limit` cells (the
+// others attend to everything and score nothing). Keys are read from the key pool in its format.
+// `scores` gets `score_stride` f32 per row of the launch.
 //
-// A warp computes one block at a time: lane l holds the values l, l + 32, ...
-// of the key and of the IH query heads, so a key is one coalesced read per 32
-// values. A thread block takes `span` consecutive blocks. IH <= 4, ID <= 128:
-// the queries of the row are in registers. Wider shapes take
-// ares_q4_block_scores_wide, which computes the same sums in the same order.
+// A thread block takes `span` consecutive blocks of a group of up to `group` consecutive rows
+// (grid.y is the group). The rows of a group that share a sequence (the same table: a draft
+// window's rows, a prompt's) are scored together, so that each key is read once for all of
+// them and not once per row: the idea of Strata's block_scores_multi_kernel
+// (https://github.com/Niko1221/Strata, engine/src/kernels/cuda/qsa_select.cu at
+// 117c554a849ee34b46be7055de552d32fb1aa2b1, MIT; THIRD-PARTY-NOTICES), in Ares's grid of spans.
+// Until 2026-12-13 a grid row was one query row, and a window of R rows read the keys R times.
+//
+// A warp computes one block at a time: lane l holds the values l, l + 32, ... of the key and of
+// the query heads, so a key is one coalesced read per 32 values. Each head's dot product is the
+// lane's chain of fused multiply-adds over its values, then the sum over the lanes in the order of
+// ares_warp_sum, then the rectified sums over the heads in head order: the bits of the kernel
+// before, which summed one row at a time.
 #define Q4_SCORE_MAX_IH 4
 #define Q4_SCORE_LANE_VALUES 4
+// The rows of a group of ares_q4_block_scores: their queries are in registers (4 x 4 x 4 a lane).
+// ares_q4_block_scores_row takes one row a thread block, for a step of one row.
+#define Q4_SCORE_ROWS 4
 
-ARES_KERNEL ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u, const uint32_t* key_table,
-                                 const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0,
-                                 uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+// The group of rows of a thread block: the tables and the blocks to score of its rows (0 for a row
+// within the dense limit or past the launch), in shared memory, and how many rows it has.
+static __device__ __forceinline__ uint32_t q4_score_group(const Q4AttnRow* attn_rows, uint32_t row0, uint32_t n_rows,
+                                                          uint32_t group, uint32_t block, uint32_t dense_limit,
+                                                          uint32_t* tables, uint32_t* blocks) {
+    const uint32_t first = blockIdx.y * group;
+    const uint32_t count = min(group, n_rows - first);
+    if (threadIdx.x < group) {
+        uint32_t table = 0, nb = 0;
+        if (threadIdx.x < count) {
+            const Q4AttnRow r = attn_rows[row0 + first + threadIdx.x];
+            const uint32_t n = r.pos + 1;
+            table = r.table;
+            nb = n > dense_limit ? n / block : 0;
+        }
+        tables[threadIdx.x] = table;
+        blocks[threadIdx.x] = nb;
+    }
+    __syncthreads();
+    return count;
+}
+
+template <int ROWS>
+static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_rows, const float* u,
+                                                       const uint32_t* key_table, const uint8_t* key_pool,
+                                                       float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                                                       uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    __shared__ uint32_t tables[ROWS], blocks[ROWS];
     const Q4Geo g = q4_geo(cfg);
-    const uint32_t row = row0 + blockIdx.y;
-    const Q4AttnRow r = attn_rows[row];
-    const uint32_t n = r.pos + 1;
-    if (n <= dense_limit) {
-        return;
-    }
-    const uint32_t nb = n / g.block;
+    const uint32_t count = q4_score_group(attn_rows, row0, n_rows, ROWS, g.block, dense_limit, tables, blocks);
+    const uint32_t first = blockIdx.y * ROWS;
     const uint32_t j0 = blockIdx.x * span;
-    if (j0 >= nb) {
-        return;
-    }
-    const uint32_t j1 = min(j0 + span, nb);
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
     const uint32_t lane_values = g.id >> 5;
 
-    float uu[Q4_SCORE_MAX_IH][Q4_SCORE_LANE_VALUES];
-    const float* ur = u + static_cast<size_t>(row) * g.ih * g.id;
+    float uu[ROWS][Q4_SCORE_MAX_IH][Q4_SCORE_LANE_VALUES];
 #pragma unroll
-    for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
-#pragma unroll
-        for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
-            uu[e][k] = (e < g.ih && k < lane_values) ? ur[static_cast<size_t>(e) * g.id + k * 32 + lane] : 0.0f;
-        }
-    }
-    float* out = scores + static_cast<size_t>(blockIdx.y) * score_stride;
-    for (uint32_t j = j0 + warp; j < j1; j += warps) {
-        const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), r.table, j);
-        float p[Q4_SCORE_LANE_VALUES];
-#pragma unroll
-        for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
-            p[k] = 0.0f;
-            if (k < lane_values) {
-                p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
-                                           : reinterpret_cast<const float*>(key)[k * 32 + lane];
-            }
-        }
-        float score = 0.0f;
+    for (int q = 0; q < ROWS; q++) {
+        const float* ur = u + (static_cast<size_t>(row0) + first + q) * g.ih * g.id;
 #pragma unroll
         for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
-            if (e < g.ih) {
-                float dot = 0.0f;
 #pragma unroll
-                for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
-                    dot = fmaf(uu[e][k], p[k], dot);
-                }
-                score += fmaxf(ares_warp_sum(dot), 0.0f);
+            for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                uu[q][e][k] = (q < count && e < g.ih && k < lane_values)
+                                  ? ur[static_cast<size_t>(e) * g.id + k * 32 + lane]
+                                  : 0.0f;
             }
         }
-        if (lane == 0) {
-            out[j] = score;
+    }
+    // The runs of rows of one table, in order.
+    for (uint32_t r0 = 0; r0 < count;) {
+        uint32_t r1 = r0 + 1, run_blocks = blocks[r0];
+        while (r1 < count && tables[r1] == tables[r0]) {
+            run_blocks = max(run_blocks, blocks[r1]);
+            r1++;
         }
+        const uint32_t table = tables[r0];
+        const uint32_t j1 = min(j0 + span, run_blocks);
+        for (uint32_t j = j0 + warp; j < j1; j += warps) {
+            const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), table, j);
+            float p[Q4_SCORE_LANE_VALUES];
+#pragma unroll
+            for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                p[k] = 0.0f;
+                if (k < lane_values) {
+                    p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
+                                               : reinterpret_cast<const float*>(key)[k * 32 + lane];
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < ROWS; q++) {
+                float score = 0.0f;
+#pragma unroll
+                for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
+                    if (e < g.ih) {
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                            dot = fmaf(uu[q][e][k], p[k], dot);
+                        }
+                        score += fmaxf(ares_warp_sum(dot), 0.0f);
+                    }
+                }
+                if (lane == 0 && q >= static_cast<int>(r0) && q < static_cast<int>(r1) && j < blocks[q]) {
+                    scores[(static_cast<size_t>(first) + q) * score_stride + j] = score;
+                }
+            }
+        }
+        r0 = r1;
     }
 }
 
-// ares_q4_block_scores for wider shapes (more than 4 query heads, or keys of
-// more than 128 values; ID <= 256): the row's queries are staged in dynamic
-// shared memory (IH * ID f32, which the launch sizes), and a lane holds its
-// values of the key. Each head's dot product and the sum over the heads are
-// those of the register kernel, in the same order.
-#define Q4_WIDE_LANE_VALUES (Q4_MAX_ID / 32)
+ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u,
+                                                        const uint32_t* key_table, const uint8_t* key_pool,
+                                                        float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                                                        uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<Q4_SCORE_ROWS>(attn_rows, u, key_table, key_pool, scores, cfg, row0, n_rows, score_stride, span,
+                                   dense_limit);
+}
 
-ARES_KERNEL ares_q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u, const uint32_t* key_table,
-                                      const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0,
-                                      uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_row(const Q4AttnRow* attn_rows, const float* u,
+                                                            const uint32_t* key_table, const uint8_t* key_pool,
+                                                            float* scores, uint64_t cfg, uint32_t row0,
+                                                            uint32_t n_rows, uint32_t score_stride, uint32_t span,
+                                                            uint32_t dense_limit) {
+    q4_block_scores<1>(attn_rows, u, key_table, key_pool, scores, cfg, row0, n_rows, score_stride, span, dense_limit);
+}
+
+// ares_q4_block_scores for wider shapes (more than 4 query heads, or keys of more than 128
+// values; ID <= 256): the queries of a group's rows are staged in dynamic shared memory (`group`
+// rows of IH * ID f32, which the launch sizes), a lane holds its values of the key, and each row
+// is scored in turn from it. Each head's dot product and the sum over the heads are those of the
+// register kernel, in the same order.
+#define Q4_WIDE_LANE_VALUES (Q4_MAX_ID / 32)
+#define Q4_WIDE_MAX_ROWS 4
+
+ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u,
+                                                             const uint32_t* key_table, const uint8_t* key_pool,
+                                                             float* scores, uint64_t cfg, uint32_t row0,
+                                                             uint32_t n_rows, uint32_t score_stride, uint32_t span,
+                                                             uint32_t dense_limit, uint32_t group) {
     extern __shared__ float uu[];
+    __shared__ uint32_t tables[Q4_WIDE_MAX_ROWS], blocks[Q4_WIDE_MAX_ROWS];
     const Q4Geo g = q4_geo(cfg);
-    const uint32_t row = row0 + blockIdx.y;
-    const Q4AttnRow r = attn_rows[row];
-    const uint32_t n = r.pos + 1;
-    if (n <= dense_limit) {
-        return;
-    }
-    const uint32_t nb = n / g.block;
+    const uint32_t count = q4_score_group(attn_rows, row0, n_rows, group, g.block, dense_limit, tables, blocks);
+    const uint32_t first = blockIdx.y * group;
     const uint32_t j0 = blockIdx.x * span;
-    if (j0 >= nb) {
-        return;
-    }
-    const uint32_t j1 = min(j0 + span, nb);
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
     const uint32_t lane_values = g.id >> 5;
+    const uint32_t row_values = g.ih * g.id;
 
-    const float* ur = u + static_cast<size_t>(row) * g.ih * g.id;
-    for (uint32_t i = threadIdx.x; i < g.ih * g.id; i += blockDim.x) {
+    const float* ur = u + (static_cast<size_t>(row0) + first) * row_values;
+    for (uint32_t i = threadIdx.x; i < count * row_values; i += blockDim.x) {
         uu[i] = ur[i];
     }
     __syncthreads();
-    float* out = scores + static_cast<size_t>(blockIdx.y) * score_stride;
-    for (uint32_t j = j0 + warp; j < j1; j += warps) {
-        const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), r.table, j);
-        float p[Q4_WIDE_LANE_VALUES];
-#pragma unroll
-        for (int k = 0; k < Q4_WIDE_LANE_VALUES; k++) {
-            p[k] = 0.0f;
-            if (k < lane_values) {
-                p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
-                                           : reinterpret_cast<const float*>(key)[k * 32 + lane];
-            }
+    for (uint32_t r0 = 0; r0 < count;) {
+        uint32_t r1 = r0 + 1, run_blocks = blocks[r0];
+        while (r1 < count && tables[r1] == tables[r0]) {
+            run_blocks = max(run_blocks, blocks[r1]);
+            r1++;
         }
-        float score = 0.0f;
-        for (uint32_t e = 0; e < g.ih; e++) {
-            const float* ue = uu + static_cast<size_t>(e) * g.id + lane;
-            float dot = 0.0f;
+        const uint32_t table = tables[r0];
+        const uint32_t j1 = min(j0 + span, run_blocks);
+        for (uint32_t j = j0 + warp; j < j1; j += warps) {
+            const uint8_t* key = q4_key_at(g, key_table, const_cast<uint8_t*>(key_pool), table, j);
+            float p[Q4_WIDE_LANE_VALUES];
 #pragma unroll
             for (int k = 0; k < Q4_WIDE_LANE_VALUES; k++) {
+                p[k] = 0.0f;
                 if (k < lane_values) {
-                    dot = fmaf(ue[k * 32], p[k], dot);
+                    p[k] = g.fmt == Q4_KEY_F16 ? __half2float(reinterpret_cast<const __half*>(key)[k * 32 + lane])
+                                               : reinterpret_cast<const float*>(key)[k * 32 + lane];
                 }
             }
-            score += fmaxf(ares_warp_sum(dot), 0.0f);
+            for (uint32_t q = r0; q < r1; q++) {
+                if (j >= blocks[q]) {
+                    continue;
+                }
+                const float* uq = uu + static_cast<size_t>(q) * row_values + lane;
+                float score = 0.0f;
+                for (uint32_t e = 0; e < g.ih; e++) {
+                    const float* ue = uq + static_cast<size_t>(e) * g.id;
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < Q4_WIDE_LANE_VALUES; k++) {
+                        if (k < lane_values) {
+                            dot = fmaf(ue[k * 32], p[k], dot);
+                        }
+                    }
+                    score += fmaxf(ares_warp_sum(dot), 0.0f);
+                }
+                if (lane == 0) {
+                    scores[(static_cast<size_t>(first) + q) * score_stride + j] = score;
+                }
+            }
         }
-        if (lane == 0) {
-            out[j] = score;
-        }
+        r0 = r1;
     }
 }

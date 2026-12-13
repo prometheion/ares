@@ -1916,6 +1916,191 @@ fn the_selection_breaks_ties_by_index_and_splits_lists_by_entry_kind() {
 /// `ITEM_CONVERTED` of the attention plan: the item reads converted entries.
 const ITEM_CONVERTED: u32 = 1;
 
+/// The score of a block as the kernels sum it: each lane's chain of fused multiply-adds over its
+/// values (`l`, `l + 32`, ...), the sum over the 32 lanes in the order of `ares_warp_sum`, and the
+/// rectified sums over the heads in head order. The kernel of 4 heads of 128 at most runs its
+/// chain over 4 values a lane whatever the key's width (zeros past it), the wider one over the
+/// key's.
+fn kernel_score(u: &[f32], key: &[f32], (ih, id): (usize, usize)) -> f32 {
+    let lane_values = id / 32;
+    let chain = if ih <= 4 && id <= 128 { 4 } else { lane_values };
+    let mut score = 0.0f32;
+    for e in 0..ih {
+        let mut x = [0.0f32; 32];
+        for (lane, x) in x.iter_mut().enumerate() {
+            let mut dot = 0.0f32;
+            for k in 0..chain {
+                let (a, b) = match k < lane_values {
+                    true => (u[e * id + k * 32 + lane], key[k * 32 + lane]),
+                    false => (0.0, 0.0),
+                };
+                dot = a.mul_add(b, dot);
+            }
+            *x = dot;
+        }
+        for offset in [16, 8, 4, 2, 1] {
+            let before = x;
+            for (lane, x) in x.iter_mut().enumerate() {
+                *x = before[lane] + before[lane ^ offset];
+            }
+        }
+        score += x[0].max(0.0);
+    }
+    score
+}
+
+/// Windows of 1 to 8 rows of one sequence, and a step of rows of two sequences between rows
+/// within the dense limit, at the 35B's shape (4 heads of 128) and transformers' default for a
+/// dense Qwen4 (16 of 256), from 4096 cells to the 35B's 1 048 576: every score is the bits of
+/// `kernel_score` (the sums of the kernels before 2026-12-13, which scored one row per grid row
+/// and read the keys once per row), and the selection of the device's scores is the reference's
+/// under both rules, with a block of 1024 threads per row and, for more rows than the device
+/// has multiprocessors, of 256.
+#[test]
+fn windows_score_and_select_as_one_row_at_a_time() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        eprintln!("  {}", gpu.name());
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_0013);
+        let sms = device.info().multiprocessors as usize;
+        for (width, cells, format) in [
+            (NARROW, 4096usize, KeyFormat::F32),
+            (NARROW, 131_072, KeyFormat::F32),
+            (NARROW, 393_216, KeyFormat::F16),
+            (NARROW, 1 << 20, KeyFormat::F32),
+            (WIDE, 4096, KeyFormat::F32),
+            (WIDE, 131_072, KeyFormat::F16),
+            (WIDE, 1 << 20, KeyFormat::F32),
+        ] {
+            let shape = indexer_shape_of(width, 2048);
+            let (ih, id, block) =
+                (shape.n_head as usize, shape.key_dim as usize, shape.block as usize);
+            let n_blocks = cells / block;
+            let entries = cells.div_ceil(128);
+            // One pool; the first sequence's entries in reverse order, the second's in order, so
+            // that the same block of the two has another key.
+            let keys: Vec<f32> = (0..n_blocks)
+                .flat_map(|_| {
+                    let scale = 0.2 + rng.unit().abs() * 2.0;
+                    (0..id).map(|_| rng.unit() * scale).collect::<Vec<f32>>()
+                })
+                .collect();
+            let stored: Vec<f32> = match format {
+                KeyFormat::F32 => keys,
+                KeyFormat::F16 => half_to_f32(&f32_to_half_bytes(&keys)),
+            };
+            let slot_bytes = shape.key_slot_bytes(format) as usize;
+            let mut pool = vec![0u8; entries * slot_bytes];
+            for slot in 0..entries {
+                for b in 0..128 / block {
+                    let j = slot * (128 / block) + b;
+                    if j >= n_blocks {
+                        break;
+                    }
+                    let key = &stored[j * id..(j + 1) * id];
+                    let bytes = match format {
+                        KeyFormat::F32 => {
+                            key.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()
+                        }
+                        KeyFormat::F16 => f32_to_half_bytes(key),
+                    };
+                    let at = slot * slot_bytes + b * bytes.len();
+                    pool[at..at + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+            // Sequence 0 at table 0 (slots reversed), sequence 1 at table `entries` (in order).
+            let mut table: Vec<u32> = (0..entries as u32).rev().collect();
+            table.extend(0..entries as u32);
+            let (pool_b, table_b) = (gpu.bytes(&pool), gpu.words(&table));
+            let key_of = |seq: usize, j: usize| -> &[f32] {
+                let slot = table[seq * entries + j / (128 / block)] as usize;
+                let at = slot * (128 / block) + j % (128 / block);
+                &stored[at * id..(at + 1) * id]
+            };
+
+            let limit = shape.dense_limit() as usize;
+            let mut launches: Vec<Vec<(usize, usize)>> =
+                (1..=8).map(|w| (cells - w..cells).map(|p| (0, p)).collect()).collect();
+            let mixed = [(0, cells - 3), (0, cells - 2), (1, cells - 9), (1, cells - 8)];
+            let mut step = vec![(0, 5), (1, limit - 1)];
+            step.extend(mixed);
+            step.extend([(0, cells - 1), (1, limit), (1, cells - 1)]);
+            launches.push(step);
+            if cells <= 131_072 {
+                // More rows than multiprocessors: the selection's blocks of 256 threads.
+                launches.push((cells - sms - 5..cells).map(|p| (p % 2, p)).collect());
+            }
+            for rows in &launches {
+                let attn_rows: Vec<AttnRow> = rows
+                    .iter()
+                    .map(|&(seq, p)| AttnRow {
+                        table: (seq * entries) as u32,
+                        pos: p as u32,
+                        slot_base: 0,
+                        n_slots: 0,
+                    })
+                    .collect();
+                let n = attn_rows.len();
+                let u = rng.floats(n * ih * id, 1.0);
+                let (u_b, rows_b) = (gpu.floats(&u), gpu.bytes(&AttnRow::to_bytes(&attn_rows)));
+                let stride = n_blocks as u32 + 1;
+                let scores_b = gpu.empty(n as u64 * u64::from(stride) * 4);
+                unsafe {
+                    gpu.q4
+                        .block_scores(
+                            &gpu.stream,
+                            shape,
+                            format,
+                            rows_b.ptr(),
+                            u_b.ptr(),
+                            table_b.ptr(),
+                            pool_b.ptr(),
+                            scores_b.ptr(),
+                            0,
+                            n as u32,
+                            stride,
+                        )
+                        .unwrap();
+                }
+                let scores = gpu.read(&scores_b, n * stride as usize);
+                for (row, &(seq, p)) in rows.iter().enumerate() {
+                    if p < limit {
+                        continue;
+                    }
+                    let visible = (p + 1) / block;
+                    // The first and last blocks and a sample between them.
+                    let mut sample: Vec<usize> = (0..64.min(visible)).collect();
+                    sample.extend(visible.saturating_sub(64)..visible);
+                    sample.extend((0..256).map(|_| rng.below(visible as u64) as usize));
+                    let ur = &u[row * ih * id..(row + 1) * ih * id];
+                    for j in sample {
+                        let want = kernel_score(ur, key_of(seq, j), (ih, id));
+                        let got = scores[row * stride as usize + j];
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{ih} x {id}, {cells} cells, row {row} of {n} (cell {p}), block {j}: \
+                             {got} against {want}"
+                        );
+                    }
+                }
+                for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                    let cap = shape.max_ranges(0);
+                    let selected =
+                        run_select(&gpu, shape, rule, &attn_rows, &scores_b, stride, None, cap);
+                    for (row, &(_, p)) in rows.iter().enumerate() {
+                        let row_scores = &scores[row * stride as usize..][..(p + 1) / block];
+                        let want = select_cells(rule, &shape, p + 1, row_scores);
+                        assert_eq!(selected.cells[row][0], want, "row at cell {p}, {rule:?}");
+                    }
+                }
+            }
+            eprintln!("    {ih} x {id}, {cells} cells, {format:?}: {} launches", launches.len());
+        }
+    }
+}
+
 /// The selection at the lengths where it changes how a thread holds its scores (8, 16 and 32 a
 /// thread in registers, then read again on every pass), with blocks of 1024 threads (rows up to
 /// the multiprocessors) and of 256 (more rows), on scores with many ties and spread ones: the
