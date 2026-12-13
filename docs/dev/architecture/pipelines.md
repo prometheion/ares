@@ -27,13 +27,14 @@ changes the same files.
 `ares-model` holds two architectures on the devices, each with all of its own machinery:
 
 - `qwen35/device/` (about 9 500 lines; `dense/` since step 2 below): the dense models, Qwen3.5-0.8B and Qwen3.8-27B. Generic
-  over the backend (`B: ares_gpu::Gpu`), so it runs on CUDA and on one Vulkan device.
+  over the backend (`B: ares_gpu::Gpu`), so it runs on CUDA and on one Vulkan device (the
+  server refuses a split over several Vulkan devices for it by name).
 - `qwen4exp/device/` (about 19 500 lines; `mixture/` since step 10 below): the mixtures, Qwen3.8-Flash-Next and
   Qwen4-35B-A3B. Generic over the backend since step 11 (`B: mixture::MixtureGpu`, an
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
-  on CUDA, and on one Vulkan device with its experts beyond VRAM handed over by a split of the
-  step at each layer's experts (steps of up to eight rows, K and V in VRAM, the MTP block but no
-  DFlash drafter; the server loads it there, [vulkan.md](vulkan.md)).
+  on CUDA, and on one Vulkan device or several split by layers, with its experts beyond VRAM
+  handed over by a split of the step at each layer's experts (steps of up to eight rows, K and V
+  in VRAM, the MTP block but no DFlash drafter; the server loads it there, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
@@ -81,7 +82,7 @@ model**: logic of a pipeline that lives inside one model and is named after it.
 | The prompt cache: checkpoints, page copies, transfers | `part/resume.rs` | `resume.rs`, `part/resume.rs` | Shared block (`blocks/slots.rs`), two adapters (`Copies`) |
 | Step recording | `blocks/graphs.rs` in `Part::enqueue_blocks` | none | Pipeline in a model. The mixture lacks it |
 | How far a long step has got (#86): the share the conductor reads about once a second (`StepContext::share`) | `part/progress.rs`: the part that holds the output head records an event behind each block of a prompt step that launches block by block (more than 16 rows; under a layer split behind each block of each group, under a tensor split on every part, the most of them counting), and its wait (`DeviceModel::wait_sharing`) goes through them | `runtime/pass.rs`: a pass raises the share as it goes through the micro-batches of its layers; a step wider than the decode kernels that is not a pass (on lent VRAM or not) raises it as the host goes through its layers (`runtime/device.rs`: the host is through a layer once the device has routed it and its experts are brought, so no events are needed) | Twice, over the runtime's one share and `share_of` |
-| The backend | generic over `B: Gpu` | generic over `B: MixtureGpu` (`ares-gpu`'s traits and `mixture/backend.rs`), monomorphized | Both on `ares-gpu`; the mixture on Vulkan is one device so far, its misses handed over by a split of the step |
+| The backend | generic over `B: Gpu` | generic over `B: MixtureGpu` (`ares-gpu`'s traits and `mixture/backend.rs`), monomorphized | Both on `ares-gpu`; the mixture on Vulkan runs on one device or several split by layers (no tensor split), its misses handed over by a split of the step |
 | Sessions for tests and tools | `session.rs`, `harness.rs` | `session.rs` | Twice in part; a harness per pipeline is right |
 | Configuration and tensors from the file | `config.rs`, `weights.rs` | `config.rs`, `weights.rs` | Architecture |
 | The CPU reference | `reference/` | `reference/` | Architecture (shared pieces in `crate::reference`) |
@@ -96,10 +97,9 @@ What the table says:
    and the step's inputs are one code already. What is left twice is the frame around them:
    the `Model` and `DeviceModel` impls, the weight arena's layout, the profile, the
    rendezvous, DFlash's hooks, the reports.
-3. **Each pipeline has something the other lacks.** The dense has measured layouts, CUDA
-   graphs and a server load on Vulkan; the mixture has K and V beyond VRAM, the expert tiers,
-   passes layer by layer and lent VRAM. Where a feature is not about experts, it belongs to
-   both.
+3. **Each pipeline has something the other lacks.** The dense has measured layouts and CUDA
+   graphs; the mixture has K and V beyond VRAM, the expert tiers, passes layer by layer and
+   lent VRAM. Where a feature is not about experts, it belongs to both.
 
 ## The target
 
