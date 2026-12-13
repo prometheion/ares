@@ -46,7 +46,7 @@ server's load plans, how fast it reads a prompt and answers, and whether the ans
 
 ## Correctness
 
-- `real_qwen4`'s `qwen4_35b_answers_on_one_vulkan_device` on Vulkan0 (`--ram 14G --context
+- `real_qwen4`'s `qwen4_35b_answers_on_vulkan_devices` (then named `qwen4_35b_answers_on_one_vulkan_device`) on Vulkan0 (`--ram 14G --context
   8192`): German and English answers on topic, the hash table's answer begins as the CPU
   reference's ("A hash table is a data structure that stores key-value pairs by using a hash
   function"), every pick of an expert a hit or a miss. 124.8 s.

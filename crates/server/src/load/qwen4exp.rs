@@ -525,17 +525,14 @@ struct OnDevices {
 /// is planned (the expert slots take less).
 fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, LoadError> {
     let backend = backend(options)?;
-    // Refused before a device is opened: several Vulkan devices are no split of a mixture
-    // that is held to the reference yet, and the image tower is CUDA's.
+    // Refused before a device is opened: the exchange of devices that share every layer and
+    // the image tower are CUDA's. Several Vulkan devices split the model by layers.
     if backend == Backend::Vulkan {
-        if matches!(options.split, Some(SplitKind::Tensor | SplitKind::Layer))
-            || (options.devices.as_ref().is_some_and(|d| d.len() > 1)
-                && options.split != Some(SplitKind::Single))
-        {
+        if options.split == Some(SplitKind::Tensor) {
             return Err(refuse(
-                "a mixture over several Vulkan devices is not built yet (its split by layers is \
-                 not held to the reference there): name one device with --devices, or \
-                 --split single",
+                "--split tensor: devices that share every layer of a mixture exchange its \
+                 values in each other's memory, which is not built on Vulkan; --split layer \
+                 gives each device a range of layers",
             ));
         }
         if asked.projector.is_some() {
@@ -566,17 +563,6 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         let keep = held.swap_remove(most);
         held = vec![keep];
     }
-    if backend == Backend::Vulkan && held.len() > 1 {
-        // Every Vulkan device the backend found, with --devices naming none: the one with the
-        // most room holds the model.
-        let most = (0..held.len()).max_by_key(|i| held[*i].room).unwrap_or(0);
-        tracing::info!(
-            "plan: one Vulkan device of {}, the one with the most room (a mixture over several \
-             Vulkan devices is not built yet)",
-            held.len()
-        );
-        held = vec![held.swap_remove(most)];
-    }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
             (Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None }, "as asked")
@@ -584,6 +570,9 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         Some(SplitKind::Layer) => (Spread::Layers, "as asked"),
         Some(SplitKind::Single) => (Spread::Layers, "as asked"),
         None if held.len() == 1 => (Spread::Layers, "one device to place it on"),
+        None if backend == Backend::Vulkan => {
+            (Spread::Layers, "a range of layers each (Vulkan devices share no layer)")
+        }
         None => (
             Spread::Auto,
             "both on every layer when each can write the other's memory, otherwise a range of \
@@ -1282,14 +1271,13 @@ pub(super) fn outlook(
         true => LoadError::NoRoom(e.to_string()),
         false => LoadError::Model(e.to_string()),
     };
-    // On Vulkan as a load there: one device, the one with the most room; steps of at most
-    // `MAX_ROWS` rows; K and V in VRAM.
+    // On Vulkan as a load there: a range of layers on each device (no device reaches
+    // another's memory); steps of at most `MAX_ROWS` rows; K and V in VRAM.
     let vulkan = backend == Backend::Vulkan;
-    let most = (0..devices.len()).max_by_key(|d| devices[*d].room).unwrap_or(0);
-    let (devices, peers) = match vulkan {
-        true => (devices.get(most..=most).unwrap_or(devices), false),
-        false => (devices, peers),
-    };
+    if vulkan && options.split == Some(SplitKind::Tensor) {
+        return Err(refuse("--split tensor: a mixture's tensor split is not built on Vulkan"));
+    }
+    let peers = peers && !vulkan;
     let config = mixture_config(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
     let model_context = config.n_ctx as u32;

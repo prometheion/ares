@@ -5,8 +5,9 @@
 //! reference is judged in `ares-model` (`qwen4exp_runtime`, `qwen4exp_35b`).
 //!
 //! Needs `ARES_TEST_CUDA=1` and `ARES_TEST_QWEN4_35B` (the first part of its split file); the
-//! placements of two devices need two (`ARES_TEST_DEVICES`, default `0,1`). The test on one
-//! Vulkan device needs `ARES_TEST_VULKAN=1` instead (`ARES_TEST_DEVICE`, default 0).
+//! placements of two devices need two (`ARES_TEST_DEVICES`, default `0,1`). The tests on Vulkan
+//! devices need `ARES_TEST_VULKAN=1` instead (`ARES_TEST_DEVICE`, default 0, and the split by
+//! layers over the two `ARES_TEST_DEVICES` names).
 //! `ARES_TEST_DFLASH_QWEN4_35B` names RadixArk's DFlash2 drafter (converted by
 //! `tools/dflash-gguf.py`) for its test of drafts. `ARES_TEST_QWEN4_35B_MMPROJ` names its projector (`mmproj-F16.gguf`) for the image test, and
 //! `ARES_TEST_QWEN4_35B_UNCENSORED` AtomicChat's uncensored edit in one file
@@ -136,12 +137,14 @@ fn qwen4_35b_answers_in_every_placement() {
     }
 }
 
-/// One Vulkan device (`ARES_TEST_VULKAN=1`, `ARES_TEST_DEVICE`): the model loads with its experts
-/// beyond VRAM handed over by a split of the step at each layer's experts (#214), in steps of up
-/// to eight rows, its K and V in VRAM and no drafter, and answers in German and in English, with
-/// every pick of an expert a hit or a miss.
+/// Vulkan devices (`ARES_TEST_VULKAN=1`): one (`ARES_TEST_DEVICE`), and the devices
+/// `ARES_TEST_DEVICES` names split by layers when it names two. The model loads with its
+/// experts beyond VRAM handed over by a split of the step at each layer's experts (#214), in
+/// steps of up to eight rows, its K and V in VRAM, and answers in German and in English and
+/// begins the hash table's answer as the reference does, with every pick of an expert a hit or a
+/// miss.
 #[test]
-fn qwen4_35b_answers_on_one_vulkan_device() {
+fn qwen4_35b_answers_on_vulkan_devices() {
     if std::env::var_os("ARES_TEST_VULKAN").is_none() {
         eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open Vulkan devices");
         return;
@@ -150,47 +153,60 @@ fn qwen4_35b_answers_on_one_vulkan_device() {
         eprintln!("skipped: set ARES_TEST_QWEN4_35B to the first part of Qwen4-35B-A3B");
         return;
     };
-    let device = common::test_device().to_string();
+    let mut placements = vec![common::test_device().to_string()];
+    if let Ok(devices) = std::env::var("ARES_TEST_DEVICES")
+        && devices.contains(',')
+    {
+        placements.push(devices);
+    }
     let ram = ram();
-    let flags = [
-        "--backend",
-        "vulkan",
-        "--devices",
-        &device,
-        "--ram",
-        &ram,
-        "--context",
-        "8192",
-        "--chat-var",
-        "enable_thinking=false",
-    ];
-    let mut server = serve_model(&model, port(9), &flags, SLOW);
-    let log = server.logged().join("\n");
-    assert!(log.contains("40 layers of width 2048"), "{log}");
-    assert!(log.contains("handed over by a split at the layer"), "{log}");
-    assert!(log.contains("steps of up to 8 rows"), "{log}");
-    assert!(log.contains("all in VRAM"), "{log}");
-    let client: &Client = &server;
-    let ask = |question: &str| {
-        let body = client.chat(question, json!({"max_tokens": 80, "temperature": 0}));
-        client.post("/v1/chat/completions", &body)
-    };
-    let text = answer(&ask(GERMAN));
-    eprintln!("RES Vulkan {device}: German answer {text:?}");
-    assert!(mentions(&text, GERMAN_WORDS), "{text:?}");
-    let text = answer(&ask(ENGLISH));
-    eprintln!("RES Vulkan {device}: English answer {text:?}");
-    assert!(mentions(&text, ENGLISH_WORDS), "{text:?}");
-    let text = answer(&ask(HASH_TABLE));
-    eprintln!("RES Vulkan {device}: hash table {text:?}");
-    assert!(text.starts_with(HASH_TABLE_START), "{text:?}");
-    let (picks, hits) = (client.metric("expert_picks_total"), client.metric("expert_hits_total"));
-    let misses = client.metric("expert_misses_ram_total")
-        + client.metric("expert_misses_disk_total")
-        + client.metric("expert_misses_on_their_way_total");
-    assert!(picks > 1000 && hits > 0 && misses > 0, "{picks} picks, {hits} hits, {misses} misses");
-    assert_eq!(picks, hits + misses, "every pick was a hit or a miss");
-    server.stop();
+    for (offset, devices) in placements.into_iter().enumerate() {
+        let flags = [
+            "--backend",
+            "vulkan",
+            "--devices",
+            &devices,
+            "--ram",
+            &ram,
+            "--context",
+            "8192",
+            "--drafters",
+            "none",
+            "--chat-var",
+            "enable_thinking=false",
+        ];
+        let mut server = serve_model(&model, port(8 + offset as u16), &flags, SLOW);
+        let log = server.logged().join("\n");
+        assert!(log.contains("40 layers of width 2048"), "{devices}: {log}");
+        assert!(log.contains("handed over by a split at the layer"), "{devices}: {log}");
+        assert!(log.contains("steps of up to 8 rows"), "{devices}: {log}");
+        assert!(log.contains("all in VRAM"), "{devices}: {log}");
+        if devices.contains(',') {
+            assert!(log.contains("Vulkan devices share no layer"), "{devices}: {log}");
+        }
+        let client: &Client = &server;
+        let ask = |question: &str| {
+            let body = client.chat(question, json!({"max_tokens": 80, "temperature": 0}));
+            client.post("/v1/chat/completions", &body)
+        };
+        let text = answer(&ask(GERMAN));
+        eprintln!("RES Vulkan {devices}: German answer {text:?}");
+        assert!(mentions(&text, GERMAN_WORDS), "{devices}: {text:?}");
+        let text = answer(&ask(ENGLISH));
+        eprintln!("RES Vulkan {devices}: English answer {text:?}");
+        assert!(mentions(&text, ENGLISH_WORDS), "{devices}: {text:?}");
+        let text = answer(&ask(HASH_TABLE));
+        eprintln!("RES Vulkan {devices}: hash table {text:?}");
+        assert!(text.starts_with(HASH_TABLE_START), "{devices}: {text:?}");
+        let (picks, hits) =
+            (client.metric("expert_picks_total"), client.metric("expert_hits_total"));
+        let misses = client.metric("expert_misses_ram_total")
+            + client.metric("expert_misses_disk_total")
+            + client.metric("expert_misses_on_their_way_total");
+        assert!(picks > 1000 && hits > 0, "{devices}: {picks} picks, {hits} hits");
+        assert_eq!(picks, hits + misses, "{devices}: every pick was a hit or a miss");
+        server.stop();
+    }
 }
 
 /// The MTP block the file carries on one Vulkan device: what

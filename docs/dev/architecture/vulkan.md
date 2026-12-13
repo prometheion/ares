@@ -640,17 +640,16 @@ without a slot as on CUDA, so it needs no handoff of misses. Not built: the host
 unified memory (#214).
 
 *The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):
-one Vulkan device (the one with the most room when `--devices` names none; several, or `--split
-tensor|layer`, refused by name: the plan of a load split by layers over Vulkan devices is not
-built), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
+one Vulkan device, or several split by layers (the default where several are held; `--split
+tensor` refused by name; the plan by numbers splits by layers too, with no peer route), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
 false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V of every page in
 VRAM beside the indexer's keys (`MixtureGpu::KV_IN_RAM` false: the context plan fits them above
 the slots' floors, `Planning::context_in_vram`), the MTP block as on CUDA, and no DFlash drafter
 (`MixtureGpu::DFLASH` false: `--drafters dflash` refused by name). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
 same. The 35B on the RTX 4070 through Vulkan: [qwen4-35b-vulkan.md](../experiments/qwen4-35b-vulkan.md).
 Held to the reference by `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`; the
-server by `real_qwen4`'s `qwen4_35b_answers_on_one_vulkan_device` and
-`qwen4_35b_drafts_with_its_block_on_one_vulkan_device`.
+server by `real_qwen4`'s `qwen4_35b_answers_on_vulkan_devices` (one device and two split by
+layers) and `qwen4_35b_drafts_with_its_block_on_one_vulkan_device`.
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,
 `q4_read_up.comp`): CUDA's two launches with their arguments, less the exchange with a peer
