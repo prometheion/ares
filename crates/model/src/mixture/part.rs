@@ -828,6 +828,9 @@ impl<B: MixtureGpu> Part<B> {
             return Ok((f, None));
         }
         let kernels = B::AttentionKernels::load(device)?;
+        // Refused here where the device's kernels cannot attend for the geometry (Turing at a
+        // head size of 256 and more than 16 query heads a KV head), not at the first step.
+        kernels.check(&f.geo)?;
         let config = B::plan_config(&kernels, f.plan_config);
         Ok((Frame::new_for(c, opts, shape, mp, &[], config)?, Some(kernels)))
     }

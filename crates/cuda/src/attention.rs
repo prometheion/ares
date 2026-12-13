@@ -771,6 +771,34 @@ impl AttentionKernels {
         }
     }
 
+    /// Refuses a geometry some of whose rows no kernel of this device holds
+    /// ([`PlanConfig::unheld`]: on Turing at a head size of 256, more than 16 query heads a KV
+    /// head), so that a model the device cannot attend for is refused when its attention opens,
+    /// with the shape and the device named, and not by `attend` at its first step.
+    pub fn check(&self, geo: &CacheGeometry) -> Result<()> {
+        let Some(shape) = self.plan_config().unheld(geo.head_dim, geo.q_per_kv) else {
+            return Ok(());
+        };
+        Err(Error::Invalid {
+            what: "attention",
+            detail: format!(
+                "{} cannot attend for {} query heads a KV head at a head size of {}: their rows \
+                 go to the shape {shape:?}, which holds {} vectors on this device{}, and no \
+                 smaller shape holds a row",
+                self.device.info().name,
+                geo.q_per_kv,
+                geo.head_dim,
+                self.held_vecs[usize::from(geo.head_dim != 256)]
+                    [AttnShape::ALL.iter().position(|s| *s == shape).unwrap_or(0)],
+                if self.turing {
+                    " (the Turing paths' 64 KiB of shared memory per block)"
+                } else {
+                    ""
+                },
+            ),
+        })
+    }
+
     /// Appends the K and V rows of a step. `rows[i]` says where row `i` goes;
     /// `k` and `v` are `[row][kv_total][head_dim]` f32; `tables` is the u32
     /// entry array the rows' `table` fields index; `far_pool` holds the slots

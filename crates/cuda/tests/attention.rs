@@ -940,6 +940,39 @@ fn attention_with_a_head_size_of_128_equals_the_reference() {
     }
 }
 
+/// The geometries whose rows no kernel of the device holds are refused when a model's attention
+/// opens (`check`), with the shape and the device named: on the Turing paths (a Turing card or
+/// `ARES_CUDA_TURING_PATHS=1`) more than 16 query heads a KV head at a head size of 256; on the
+/// other classes none up to 128.
+#[test]
+fn check_refuses_the_geometries_no_kernel_of_the_device_holds() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let turing = device.info().turing_paths();
+        for d in [256usize, 128] {
+            for g in [1, 4, 6, 8, 12, 16, 17, 24, 48, 49, 64, 65, 128] {
+                let geo = CacheGeometry {
+                    q_per_kv: g,
+                    ..test_geometry(KvFormat::ALL[0], KvFormat::ALL[0], d)
+                };
+                let refused = turing && d == 256 && g > 16;
+                match kernels.check(&geo) {
+                    Ok(()) => assert!(!refused, "{}: {g} at {d} let through", device.info().name),
+                    Err(e) => {
+                        let e = e.to_string();
+                        assert!(refused, "{}: {g} at {d} refused: {e}", device.info().name);
+                        assert!(e.contains(&device.info().name), "{e}");
+                        let shape =
+                            format!("{:?}", config(&kernels, 1).unheld(d as u32, g).unwrap());
+                        assert!(e.contains(&shape), "{e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One case from the environment, for investigations:
 /// `ARES_ATTN_CASE=k,v,hist,rows[,d]`.
 #[test]

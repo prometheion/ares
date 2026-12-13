@@ -323,6 +323,25 @@ impl PlanConfig {
         self.held_vecs[usize::from(head_dim != 256)]
     }
 
+    /// The shape whose items of rows of `q_per_kv` vectors this device's kernels hold in no
+    /// shape the planner cuts them into (`target_of`), at a head size of `head_dim`: None where
+    /// every item the planner makes has a kernel. On Turing at a head size of 256, rows of more
+    /// than 16 query heads a KV head (Decode48 and Wide64 do not run there, the prompt kernel
+    /// holds 64 vectors and no smaller shape a row). The pipelines refuse such a model when its
+    /// attention opens (`AttentionKernels::check`), not at its first step.
+    pub fn unheld(&self, head_dim: u32, q_per_kv: u32) -> Option<AttnShape> {
+        let (g, held) = (q_per_kv.max(1), self.held(head_dim));
+        let last = AttnShape::ALL.len() - 1;
+        if g > AttnShape::ALL[last].max_vecs() {
+            return Some(AttnShape::ALL[last]);
+        }
+        // A row goes to every shape that holds its vectors, alone or with others.
+        (0..AttnShape::ALL.len())
+            .filter(|s| AttnShape::ALL[*s].max_vecs() >= g)
+            .find(|s| target_of(*s, g, held).is_none())
+            .map(|s| AttnShape::ALL[s])
+    }
+
     /// The most items one item of the planner becomes when `fit_items` cuts it to
     /// [`PlanConfig::held_vecs`], for `q_per_kv` vectors a row: 1 where every shape holds its
     /// own vectors.
@@ -1627,6 +1646,36 @@ mod tests {
     fn turing_vecs() -> [[u32; 5]; 2] {
         [256, 128]
             .map(|d| AttnShape::ALL.map(|s| s.vecs_held(d, true, crate::TURING_SHARED_PER_BLOCK)))
+    }
+
+    /// The rows a device's kernels hold in no shape the planner cuts them into: on Turing at a
+    /// head size of 256 those of more than 16 query heads a KV head, refused at load; elsewhere
+    /// every row of up to 128.
+    #[test]
+    fn unheld_names_the_rows_no_kernel_holds() {
+        let turing = PlanConfig { held_vecs: turing_vecs(), ..PlanConfig::for_multiprocessors(28) };
+        let other = PlanConfig::for_multiprocessors(28);
+        for g in 1..=128 {
+            let expect = match g {
+                ..=16 => None,
+                17..=48 => Some(AttnShape::Decode48),
+                49..=64 => Some(AttnShape::Wide64),
+                _ => Some(AttnShape::Prompt128),
+            };
+            assert_eq!(turing.unheld(256, g), expect, "Turing, 256, {g}");
+            assert_eq!(turing.unheld(128, g), None, "Turing, 128, {g}");
+            assert_eq!(other.unheld(256, g), None, "other, 256, {g}");
+        }
+        assert_eq!(other.unheld(128, 129), Some(AttnShape::Prompt128));
+        // Every geometry it lets through has a kernel for each item `fit_items` makes.
+        for g in [1, 4, 6, 8, 12, 16] {
+            for shape in 0..AttnShape::ALL.len() {
+                if AttnShape::ALL[shape].max_vecs() >= g {
+                    let target = target_of(shape, g, turing_vecs()[0]).unwrap();
+                    assert!(turing_vecs()[0][target] >= g, "{g} {shape}");
+                }
+            }
+        }
     }
 
     /// Turing's 64 KiB of shared memory per block: at a head size of 256 the prompt kernel

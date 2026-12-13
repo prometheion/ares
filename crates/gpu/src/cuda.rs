@@ -925,6 +925,10 @@ impl crate::AttentionKernels<Cuda> for ares_cuda::AttentionKernels {
         }
     }
 
+    fn check(&self, geo: &CacheGeometry) -> Result<()> {
+        Ok(ares_cuda::AttentionKernels::check(self, geo)?)
+    }
+
     unsafe fn attend(
         &self,
         stream: &Stream,

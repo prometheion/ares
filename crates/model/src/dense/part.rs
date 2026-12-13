@@ -691,6 +691,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // How the planner cuts a step on this device (for its multiprocessors on CUDA, for
         // what it was measured to run at once on Vulkan).
         let attention_kernels = B::AttentionKernels::load(device)?;
+        // A geometry the device's kernels cannot attend for (Turing at a head size of 256 and
+        // more than 16 query heads a KV head) is refused here, not at the first step.
+        attention_kernels.check(&geometry(c, opts.kv, c.attention.n_head_kv as u32))?;
         let plan_config = attention_kernels.plan_config();
         let indexer = c.attention_indexer().map(|ix| Indexer {
             shape: IndexerShape {

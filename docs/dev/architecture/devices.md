@@ -37,7 +37,9 @@ kernel) while Decode48 and Wide64 do not run: the planner cuts their items by ro
 of Decode16 (`PlanConfig::held_vecs`, which the pipelines' planners take from the device's
 attention kernels; `attend` refuses an item its shape does not hold there). The plans of
 device-made lists put one row in an item, which the shapes Turing holds take up to 16 query
-heads a KV head (Qwen4 35B-A3B has 8, Flash-Next 12). The chunked delta rule stays off there by default, as on
+heads a KV head (Qwen4 35B-A3B has 8, Flash-Next 12); a model with more at a head size of 256
+is refused when its attention opens (`AttentionKernels::check`, `PlanConfig::unheld`), with the
+shape and the device named. The chunked delta rule stays off there by default, as on
 every class it was not timed on. A test build, `ARES_CUDA_TURING_PATHS=1`, compiles every class
 with the Turing paths and holds the device to Turing's 64 KiB (`ares_cuda::TURING_PATHS`), so
 the Turing paths and choices run against the reference on the cards a developer has; the load

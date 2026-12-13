@@ -20,6 +20,13 @@ pub trait AttentionKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
     fn device(&self) -> &B::Device;
     /// How the planner cuts a step on this device: for the workgroups it runs at once.
     fn plan_config(&self) -> B::PlanConfig;
+    /// Refuses, when a model's attention opens, a geometry whose rows this device's kernels
+    /// cannot attend for (`ares_cuda::AttentionKernels::check`: on Turing at a head size of
+    /// 256, more than 16 query heads a KV head). A backend that refuses none keeps this.
+    fn check(&self, geo: &CacheGeometry) -> Result<()> {
+        let _ = geo;
+        Ok(())
+    }
     unsafe fn attend(
         &self,
         stream: &B::Stream,
