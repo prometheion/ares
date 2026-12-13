@@ -96,7 +96,12 @@ width (`device/part/wide.rs`, `device/misses.rs`):
   of the experts of a layer that the device computes and that have no slot in VRAM (56 to 58
   slots per device on this machine with both cards on every layer, 1.44 MiB each, taken
   from the bytes for slots: a slot less for every layer), staging twice the experts of a layer that no tier holds (165 to 250
-  slots here, by the RAM the tier got), at most an eighth of each tier. A tier that has only the slots a decode step needs has no
+  slots here, by the RAM the tier got), at most an eighth of each tier. What VRAM holds counts each expert once, on the
+  device that owns it (`Layout::vram_held`; until 2026-12-13 a tensor split summed budgets that may each reach all
+  experts, and staging was cut to its minimum where VRAM missed experts), and staging never takes the two rounds of RAM
+  slots the store plans the tier with (laid out in the reader's blocks, the MTP block's once for each device; counted
+  at the model's slot in VRAM, staging could take part of them at the tier's floor and the store refused it). A tier
+  that has only the slots a decode step needs has no
   transit: its misses come into the layer's slots in batches, each giving way to the next
   (`ExpertStore::routed`), as all misses did before transit. A device with room for a slot
   for every expert it owns has bytes for slots cut to its experts and a 64th; its transit

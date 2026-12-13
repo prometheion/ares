@@ -289,11 +289,13 @@ impl Layout {
     /// model's layers. The store's tier holds at least two rounds.
     fn ram_round(&self, block: u64) -> u64 {
         let weight = |spec: &LayerSpec| if spec.drafter { self.per_layer as u64 } else { 1 };
-        self.specs
-            .iter()
-            .zip(&self.shapes)
-            .map(|(spec, shape)| weight(spec) * ram_slot(shape, block))
-            .sum()
+        self.specs.iter().zip(self.ram_slots(block)).map(|(spec, bytes)| weight(spec) * bytes).sum()
+    }
+
+    /// The bytes a slot of each layer of the store takes in its tier in RAM, the files read in
+    /// blocks of `block` bytes ([`ram_matrix_bytes`]).
+    pub(super) fn ram_slots(&self, block: u64) -> Vec<u64> {
+        self.shapes.iter().map(|shape| ram_slot(shape, block)).collect()
     }
 
     /// The store layer of layer `layer` on device `part`.
@@ -318,13 +320,32 @@ fn ram_slot(shape: &ExpertShape, block: u64) -> u64 {
 
 /// Gives `config` the transit slots of every device and the staging slots in host memory
 /// for the experts that wide steps miss, from what the budgets of the tiers leave outside
-/// them (the store's sizing, `StoreConfig::plan_transit`, from this layout). `slots` sets the
-/// transit slots of every device instead (0: none, and the misses go into the tier's slots);
-/// `room[d]` is all that device `d` can give the store.
+/// them (the store's sizing, `StoreConfig::plan_transit`, from this layout placed as
+/// `placement`, read by `reader`). `slots` sets the transit slots of every device instead (0:
+/// none, and the misses go into the tier's slots); `room[d]` is all that device `d` can give
+/// the store.
 pub(super) fn plan_transit(
     config: &mut StoreConfig,
     layout: &Layout,
+    placement: &Placement,
     reader: &Reader,
+    slots: Option<u32>,
+    room: &[u64],
+) {
+    let (block, drives) = (reader_block(reader), reader.drives().len());
+    size_transit(config, layout, placement, block, drives, slots, room);
+}
+
+/// [`plan_transit`] for files read in blocks of `block` bytes from `drives` drives: what VRAM
+/// holds counts each expert once ([`Layout::vram_held`]), and the slots of the tier in RAM
+/// are laid out as the store lays them out ([`Layout::ram_slots`]), so that staging never
+/// takes the two rounds the store plans the tier with.
+fn size_transit(
+    config: &mut StoreConfig,
+    layout: &Layout,
+    placement: &Placement,
+    block: u64,
+    drives: usize,
     slots: Option<u32>,
     room: &[u64],
 ) {
@@ -332,10 +353,12 @@ pub(super) fn plan_transit(
     let mtp = layout.mtp.map_or(0, |(_, bytes)| bytes);
     config.plan_transit(&TransitSizing {
         layers: &layout.specs,
+        ram_slots: &layout.ram_slots(block),
         expert_bytes: layout.expert_bytes + mtp,
+        vram_held: layout.vram_held(placement, &config.vram_bytes),
         n_experts: layout.shapes[0].n_experts,
         per_layer: layout.per_layer,
-        drives: reader.drives().len(),
+        drives,
         slots,
         room,
     });
@@ -1341,7 +1364,9 @@ mod tests {
 
     /// The floor of the tier is the store's: a tensor split of a small model, read from its
     /// file, plans its store with a tier of two rounds of slots in RAM and refuses one of a
-    /// byte less; the tier wants at least that whatever VRAM holds.
+    /// byte less; the tier wants at least that whatever VRAM holds. Wide steps take their
+    /// staging out of the tier, but never what the store needs: it plans a tier of its floor
+    /// read from one drive or two, and one of two rounds and two slots of staging.
     #[test]
     fn the_tiers_floor_is_what_the_store_plans_with() {
         let dir = std::env::temp_dir().join(format!("tierfloor-{}", std::process::id()));
@@ -1364,16 +1389,36 @@ mod tests {
         let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
         let (layout, map) = Layout::new(&gguf, &c, &w, &placement, None).unwrap();
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
-        let plan = |ram| {
+        let config = |ram| {
             let mut config = StoreConfig::new(1, c.experts().used as u32, vram.clone(), ram);
             config.cpu_serves = true;
             config.drafter_rounds = layout.per_layer;
-            StorePlan::new(config, &map, &reader, &layout.specs, None)
+            config
         };
+        let plan = |config| StorePlan::new(config, &map, &reader, &layout.specs, None);
         let round = layout.ram_round(block);
-        assert!(plan(2 * round).is_ok());
-        assert!(plan(2 * round - 1).is_err());
+        assert!(plan(config(2 * round)).is_ok());
+        assert!(plan(config(2 * round - 1)).is_err());
         assert!(layout.ram_floor(block) >= 2 * round);
         assert!(layout.ram_wanted(&placement, &vram, block) >= layout.ram_floor(block));
+
+        // A slot of staging is as large as a RAM slot, larger than the slot in VRAM that staging
+        // was once counted in (with a tier of the two rounds the store needs counted in those).
+        let stage = layout.ram_slots(block).into_iter().max().unwrap();
+        assert!(stage > layout.specs[0].slot_bytes, "{stage} {:?}", layout.specs[0]);
+        for (ram, drives) in [(layout.ram_floor(block), 1), (layout.ram_floor(block), 2)]
+            .into_iter()
+            .chain([(2 * round + 2 * stage, 1)])
+        {
+            let mut wide = config(ram);
+            size_transit(&mut wide, &layout, &placement, block, drives, None, &[GIB, GIB]);
+            let staging = wide.staging_slots;
+            assert!(staging >= 2, "{ram} bytes, {drives} drives: {staging} slots of staging");
+            let refused = plan(wide).err().map(|e| e.to_string());
+            assert!(
+                refused.is_none(),
+                "{ram} bytes, {drives} drives, {staging} slots: {refused:?}"
+            );
+        }
     }
 }

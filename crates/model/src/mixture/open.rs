@@ -72,15 +72,17 @@ pub(super) fn slot_room(free: u64, layout: &Layout, c: &Config, opts: &ModelOpti
     free.saturating_sub(MARGIN + tables + shares).min(opts.slot_bytes.unwrap_or(u64::MAX))
 }
 
-/// The plan of the store for `vram` bytes of slots on each device and `ram`
-/// bytes of the tier in host memory: the rows of a decode step, the experts a
+/// The plan of the store of `layout`, placed as `placement`, for `vram` bytes
+/// of slots on each device and `ram` bytes of the tier in host memory: the rows of a decode step, the experts a
 /// row picks, the free slots kept per layer, whether the CPU computes what no
 /// slot holds, and, for parts that run wide steps, the transit slots and the
 /// staging that `room` (each device's [`slot_room`]) has space for.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn store_config(
     c: &Config,
     opts: &ModelOptions,
     layout: &Layout,
+    placement: &Placement,
     reader: &Reader,
     vram: Vec<u64>,
     ram: u64,
@@ -96,7 +98,7 @@ pub(super) fn store_config(
     // layers is shared by `per_layer` devices.
     config.drafter_rounds = layout.per_layer;
     if opts.part.max_rows > MAX_BATCH {
-        plan_transit(&mut config, layout, reader, opts.transit, room);
+        plan_transit(&mut config, layout, placement, reader, opts.transit, room);
     }
     config
 }

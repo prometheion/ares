@@ -438,8 +438,16 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let reach = ram.obtainable_experts().min(layout.ram_wanted(&self.placement, &vram, block));
         ram.want_experts(reach, 0);
         let ram_start = ram.experts_allowance().min(reach);
-        let mut config =
-            open::store_config(c, &self.opts, layout, &reader, vram, ram_start, &build.room);
+        let mut config = open::store_config(
+            c,
+            &self.opts,
+            layout,
+            &self.placement,
+            &reader,
+            vram,
+            ram_start,
+            &build.room,
+        );
         config.ram_bytes = reach;
         config.ram_piece = self.opts.ram_piece.unwrap_or(PIECE) as u64;
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None).map_err(|e| {
