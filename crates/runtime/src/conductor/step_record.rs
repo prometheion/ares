@@ -24,6 +24,8 @@ impl Conductor {
             self.stats.record(Phase::Turnaround, meta.conductor_ns);
         }
         self.after_idle = false;
+        // An executor that knows nothing of faults leaves none behind from a step before.
+        self.output.faults.clear();
         self.heartbeat.begin();
         let dispatched = self.exec.dispatch(&meta);
         // A test holds the step as a device that does not come back would.
@@ -106,6 +108,9 @@ impl Conductor {
             Ok(ms) => ms,
             Err(error) => return self.fail(error.to_string()),
         };
+        // The sequences a check found wrong in the step: their requests end after the step's
+        // bookkeeping, the others go on.
+        let faulted = self.faulted();
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
         if observe && !self.output.paused {
@@ -149,6 +154,8 @@ impl Conductor {
             self.paused_inner = std::mem::take(&mut self.inner);
             self.paused_due = self.inner_due.iter().filter(|d| d.0 == part.slot).copied().collect();
             self.commits.clear();
+            // A paused step whose sequence is wrong is given up with its request.
+            self.end_faulted(&faulted);
             self.stats.counters.steps_paused += 1;
             self.stats.record(Phase::Step, began.elapsed().as_nanos() as u64);
             self.stats.counters.steps += 1;
@@ -160,7 +167,8 @@ impl Conductor {
             self.paused_images.clear();
         }
         let t_commit = Instant::now();
-        self.commit();
+        self.commit(&faulted);
+        self.end_faulted(&faulted);
         self.stats.record(Phase::Commit, t_commit.elapsed().as_nanos() as u64);
         if turn == Turn::Round {
             // What the round gave each generating sequence teaches the share

@@ -5,8 +5,9 @@ use super::*;
 
 impl Conductor {
     /// Accepts or rejects what the devices brought back, sequence by
-    /// sequence.
-    pub(super) fn commit(&mut self) {
+    /// sequence. The picks of a sequence in `faulted` are passed over: its
+    /// request ends after the commit ([`Conductor::end_faulted`]).
+    pub(super) fn commit(&mut self, faulted: &[SequenceFault]) {
         let mut cursor = 0usize;
         // The scores of the step, in the order the record named them: the
         // labels of the forks whose last row ran.
@@ -19,6 +20,33 @@ impl Conductor {
             let first_row = row0;
             row0 += part.rows;
             let a = self.slots[part.slot as usize].as_mut().expect("running");
+            if faulted.iter().any(|f| f.slot == part.slot) {
+                // Its picks are passed over, and nothing of it goes into the cache. A window
+                // with drafts is committed with its newest token's row alone: the devices
+                // expect an outcome for every such window of the step before.
+                match part.kind {
+                    PartKind::Prefill { completes: true } => {
+                        cursor += 1;
+                        if let Role::Fork { labels, .. } = &a.role {
+                            score_at += labels.len();
+                        }
+                    }
+                    PartKind::Prefill { completes: false } => {}
+                    PartKind::Window => {
+                        cursor += part.rows as usize;
+                        if part.rows > 1 {
+                            let commit = Commit {
+                                row0: first_row,
+                                rows: part.rows,
+                                slot: part.slot,
+                                accepted: 1,
+                            };
+                            self.commits.push(commit);
+                        }
+                    }
+                }
+                continue;
+            }
             let before = a.completion;
             // Where the recurrent state is after the rows.
             let mut reached = part.from + u64::from(part.rows);

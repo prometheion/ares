@@ -318,6 +318,12 @@ pub(crate) struct Cache {
     ran: Vec<u32>,
     /// The copies for the next record.
     saves: Vec<StateCopy>,
+    /// Whose state each save of `saves` copies, by its place.
+    save_owners: HashMap<u32, Owner>,
+    /// The saves the record written last carried, as (slot, place, owner, the
+    /// page or tail named): the checkpoints a fault of that slot's sequence in
+    /// the record's step gives up ([`Cache::forget_slot`]).
+    written: Vec<(u32, u32, Owner, ChainHash)>,
     /// The places taken for saves inside a step ([`Cache::reserve`]) until the commit names
     /// or frees them: their memory is locked when the step begins, as a save's.
     reserved: Vec<u32>,
@@ -465,6 +471,8 @@ impl Cache {
             settling: Vec::new(),
             ran: Vec::new(),
             saves: Vec::new(),
+            save_owners: HashMap::new(),
+            written: Vec::new(),
             reserved: Vec::new(),
             restores: Vec::new(),
             page_copies: Vec::new(),
@@ -955,6 +963,15 @@ impl Cache {
         self.scratch.extend_from_slice(&self.saves);
         self.scratch.extend_from_slice(&self.restores);
         writer.copies(&self.scratch, &self.page_copies)?;
+        self.written.clear();
+        for copy in &self.saves {
+            if let (Some(owner), Some(hash)) =
+                (self.save_owners.get(&copy.place), self.placed.get(&copy.place))
+            {
+                self.written.push((copy.slot, copy.place, *owner, *hash));
+            }
+        }
+        self.save_owners.clear();
         self.saves.clear();
         self.restores.clear();
         self.page_copies.clear();

@@ -1791,3 +1791,56 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
     }
     e.consistent();
 }
+
+/// A check that finds a sequence's state wrong in a step ends its request alone (#291), and
+/// nothing of that state stays in the cache: the checkpoint at the end of its prompt, whose
+/// copy ran with the record of that step, is given up, so a later prompt that goes on from
+/// the same text replays its rows from the cached pages and answers as an engine without a
+/// cache does, and the oracle finds every page and place right.
+#[test]
+fn a_sequence_that_a_check_finds_wrong_leaves_no_checkpoint_of_that_state() {
+    let model = model(Some(CHECKPOINT), |_| {});
+    // Checkpoints at the ends of prompts only: the one at this prompt's end is the one the
+    // fault is to give up.
+    let config = RuntimeConfig {
+        checkpoint_prompt_interval: 1 << 20,
+        checkpoint_generation_interval: 1 << 20,
+        ..config(256, 16)
+    };
+    // The prompt's two steps, and the window after them, whose record carries the copy of
+    // the checkpoint at the prompt's end: the check fails there.
+    let e = engine_with(&model, config, |host| host.faulting_on(1, 2));
+    let prompt = format!("\u{1}{}", text_of(41, 100));
+    let request = request(&prompt, Some(20));
+    let failed = start(&e.rt, request).unwrap().failure();
+    assert!(failed.to_string().contains("hold token 1"), "{failed}");
+    let next = format!("{prompt}{}", text_of(42, 7));
+    let got = e.ask(&next, 1);
+    assert_eq!(got.run.text, fresh(&next, 1));
+    assert!(got.report.cached_tokens >= 96, "the pages of the prompt stay: {:?}", got.report);
+    assert!(got.report.replayed_rows > 0, "no checkpoint at the prompt's end: {:?}", got.report);
+    e.consistent();
+}
+
+/// A step that a model pauses between two of its pieces, whose sequence a check finds wrong,
+/// is given up with its request (#291): the next record says so, and a request beside it and
+/// the same prompt read afresh afterwards answer as without a cache.
+#[test]
+fn a_paused_step_whose_sequence_is_wrong_is_given_up_with_its_request() {
+    let shape = |c: &mut SyntheticConfig| c.own_rows = 16;
+    let model = model(Some(CHECKPOINT), shape);
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 4).faulting_on(1, 0).with_delay(Duration::from_millis(1))
+    });
+    let long = text_of(43, 200);
+    let doomed = start(&e.rt, request(&format!("\u{1}{long}"), Some(20))).unwrap();
+    let beside = start(&e.rt, request(&text_of(44, 30), Some(20))).unwrap();
+    let failed = doomed.failure();
+    assert!(failed.to_string().contains("hold token 1"), "{failed}");
+    assert_eq!(beside.finish().text, fresh_run(shape, &text_of(44, 30), 20).text);
+    let again = e.ask(&long, 20);
+    assert_eq!(again.run.text, fresh_run(shape, &long, 20).text);
+    let s = e.snapshot();
+    assert!(s.counters.steps_paused >= 1 && s.counters.requests_faulted == 1, "{s}");
+    e.consistent();
+}

@@ -5,10 +5,12 @@
 use ares_api::{EngineError, ModelCard, Prompt};
 use ares_state::PageLayout;
 
-use crate::exec::Pick;
+use super::FaultWatch;
+use crate::exec::{Pick, SequenceFault};
 use crate::model::{
-    ContextSpec, DeviceContext, DeviceModel, LinkSpec, Logits, Model, ModelDrafts, ModelError,
-    PrefixCache, Split, StepContext,
+    ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Durable, EncodedPrompt, FarPages,
+    GraphCounts, LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext,
+    TowerJob, TransferContext, Vision,
 };
 use crate::record::RecordView;
 
@@ -25,6 +27,11 @@ pub enum Failure {
     /// The part's `enqueue` panics, where panics unwind (not in the release
     /// profile, which aborts).
     Panic,
+    /// A check of the part finds the sequences wrong that
+    /// [`FaultWatch::new`](super::FaultWatch::new) with `token` and `after` names, in any
+    /// step: the part goes on with the step and reports a fault of each
+    /// ([`DeviceModel::sequence_faults`]), as a check that names one slot does.
+    Sequence { token: u32, after: u32 },
 }
 
 /// What fails, where and when.
@@ -34,7 +41,7 @@ pub struct Fault {
     pub device: usize,
     /// The step of that part that fails, counted from 1 by the calls of
     /// `enqueue` it has had (the runtime's own warm-up steps are the first).
-    /// Ignored for [`Failure::Open`].
+    /// Ignored for [`Failure::Open`] and [`Failure::Sequence`].
     pub step: u64,
     pub how: Failure,
 }
@@ -130,6 +137,58 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.before_step(record)
     }
 
+    fn chat_format(&self) -> Option<ares_api::ChatFormat> {
+        self.inner.chat_format()
+    }
+
+    fn durable(&self, cells_per_page: u32) -> Option<Durable> {
+        self.inner.durable(cells_per_page)
+    }
+
+    fn encode_with_boundaries(&self, prompt: &Prompt) -> Result<EncodedPrompt, EngineError> {
+        self.inner.encode_with_boundaries(prompt)
+    }
+
+    fn expert_stats(&self) -> Option<ares_api::ExpertStats> {
+        self.inner.expert_stats()
+    }
+
+    fn far_pages(&self) -> Option<FarPages> {
+        self.inner.far_pages()
+    }
+
+    fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
+        self.inner.make_room(live)
+    }
+
+    fn own_rows(&self) -> u32 {
+        self.inner.own_rows()
+    }
+
+    fn pauses_wide_steps(&self) -> bool {
+        self.inner.pauses_wide_steps()
+    }
+
+    fn pinned_ram(&self) -> u64 {
+        self.inner.pinned_ram()
+    }
+
+    fn prompt_rows(&self) -> u32 {
+        self.inner.prompt_rows()
+    }
+
+    fn saves_inside_steps(&self) -> u32 {
+        self.inner.saves_inside_steps()
+    }
+
+    fn steps_wait_for_fetches(&self) -> bool {
+        self.inner.steps_wait_for_fetches()
+    }
+
+    fn vision(&self) -> Option<Vision> {
+        self.inner.vision()
+    }
+
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {
         self.inner.page_layout(cells_per_page)
     }
@@ -154,7 +213,17 @@ impl<M: Model> Model for Faulty<M> {
             // it fails: its buffers are gone with this error.
             return Err(ModelError::Invalid("injected failure while opening the part".into()));
         }
-        Ok(Box::new(FaultyPart { inner, fault: fails.then_some(self.fault), steps: 0 }))
+        let watch = match self.fault.how {
+            Failure::Sequence { token, after } if fails => Some(FaultWatch::new(token, after)),
+            _ => None,
+        };
+        Ok(Box::new(FaultyPart {
+            inner,
+            fault: fails.then_some(self.fault),
+            steps: 0,
+            watch,
+            faults: Vec::new(),
+        }))
     }
 }
 
@@ -162,6 +231,9 @@ struct FaultyPart {
     inner: Box<dyn DeviceModel>,
     fault: Option<Fault>,
     steps: u64,
+    /// For [`Failure::Sequence`]: the sequences found wrong, and the faults of the step.
+    watch: Option<FaultWatch>,
+    faults: Vec<SequenceFault>,
 }
 
 impl DeviceModel for FaultyPart {
@@ -180,8 +252,12 @@ impl DeviceModel for FaultyPart {
                     )));
                 }
                 Failure::Panic => panic!("injected panic in step {}", self.steps),
-                Failure::Open => {}
+                Failure::Open | Failure::Sequence { .. } => {}
             }
+        }
+        self.faults.clear();
+        if let Some(watch) = &mut self.watch {
+            watch.step(&step.record, &mut self.faults);
         }
         self.inner.enqueue(step)
     }
@@ -202,6 +278,11 @@ impl DeviceModel for FaultyPart {
         self.inner.rows_not_exact(out);
     }
 
+    fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        self.inner.sequence_faults(out);
+        out.append(&mut self.faults);
+    }
+
     fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
         self.inner.model_draft_probs(out);
     }
@@ -220,5 +301,29 @@ impl DeviceModel for FaultyPart {
 
     fn step_failed(&mut self, stream: &ares_cuda::Stream) {
         self.inner.step_failed(stream);
+    }
+
+    fn graph_counts(&self) -> GraphCounts {
+        self.inner.graph_counts()
+    }
+
+    fn tower(&mut self, stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        self.inner.tower(stream, job)
+    }
+
+    fn transfer(
+        &mut self,
+        cx: &TransferContext<'_>,
+        item: &mut DeviceTransfer,
+    ) -> Result<(), ModelError> {
+        self.inner.transfer(cx, item)
+    }
+
+    fn wait_sharing(
+        &mut self,
+        end: &ares_cuda::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        self.inner.wait_sharing(end, share)
     }
 }

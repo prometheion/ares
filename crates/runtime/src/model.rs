@@ -198,6 +198,12 @@ pub enum ModelError {
     /// may make it.
     #[error("{0}")]
     NoRoom(String),
+    /// A check found one sequence's state wrong: the slot it names, and why.
+    /// The part that made the check goes on with the step and reports it
+    /// ([`DeviceModel::sequence_faults`]); one that returns it fails the step,
+    /// which takes the engine down as any failed step does.
+    #[error(transparent)]
+    Sequence(#[from] crate::exec::SequenceFault),
 }
 
 impl ModelError {
@@ -207,7 +213,7 @@ impl ModelError {
         match self {
             Self::NoRoom(_) | Self::Memory(_) => true,
             Self::Gpu(e) => e.is_out_of_memory(),
-            Self::Invalid(_) | Self::Aborted => false,
+            Self::Invalid(_) | Self::Aborted | Self::Sequence(_) => false,
         }
     }
 }
@@ -628,6 +634,14 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
     /// but the file) says so, and the conductor accepts no draft from that row
     /// on. Asked after the step has ended, on every device.
     fn rows_not_exact(&mut self, _out: &mut Vec<u32>) {}
+
+    /// The sequences whose state a check of this part found wrong in the step
+    /// that ran last, a [`SequenceFault`](crate::SequenceFault) each, appended
+    /// to `out`: the part went on with the step, and only those sequences'
+    /// rows have results that are not to be used. The conductor ends their
+    /// requests alone. Asked after the step has ended, on every device; a part
+    /// that wraps another must pass it on. The default finds none.
+    fn sequence_faults(&mut self, _out: &mut Vec<crate::SequenceFault>) {}
 
     /// Whether the step that ended last was paused between two of its pieces:
     /// the model runs some steps in pieces (a long prompt layer by layer) and may

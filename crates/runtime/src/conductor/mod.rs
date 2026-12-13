@@ -120,7 +120,7 @@ use ares_state::{
 
 use crate::cache::Cache;
 use crate::config::RuntimeConfig;
-use crate::exec::{Clock, ExecError, Executor, StepMeta, StepOutput};
+use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
 use crate::model::{ContextSpec, Drafter, DrafterKind, Model, TowerJob, Vision};
 use crate::record::{self, Commit, ImageRun, RecordWriter, Row, TableUpdate};
@@ -140,6 +140,7 @@ pub const HOLD_STEPS_WHILE: &str = "ARES_TEST_HOLD_STEPS_WHILE";
 mod commit;
 mod decisions;
 mod drafting;
+mod faults;
 mod images;
 mod lifecycle;
 mod measure;
@@ -965,6 +966,7 @@ impl Conductor {
                 inexact: Vec::new(),
                 devices: Vec::with_capacity(exec.devices()),
                 step_ms: None,
+                faults: Vec::new(),
             },
             samplers: Vec::with_capacity(max_rows as usize),
             step_rows: StepRows::default(),

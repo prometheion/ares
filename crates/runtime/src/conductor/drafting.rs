@@ -242,6 +242,7 @@ impl Conductor {
     pub(super) fn chains_first(&mut self) -> Result<f64, String> {
         let used = self.write_record(RecordKind::DraftsOnly)?;
         let step_ms = self.run_on_devices(used).map_err(|error| error.to_string())?;
+        let faulted = self.faulted();
 
         // The drafts of every chain, in the order of the windows: those of the
         // links that were made, and what the drafter said of them.
@@ -255,6 +256,10 @@ impl Conductor {
             };
             let asked = part.rows as usize - 1;
             let end = (at + asked).min(self.output.drafts.len());
+            if faulted.iter().any(|f| f.slot == part.slot) {
+                at = end;
+                continue;
+            }
             let drafts = &self.output.drafts[at..end];
             let made = drafts.iter().take_while(|draft| **draft != u32::MAX).count();
             a.draft.clear();
@@ -283,6 +288,7 @@ impl Conductor {
                 chain.observe(links as u32, step_ms);
             }
         }
+        self.drop_faulted_parts(&faulted);
         self.verify_lengths();
         Ok(step_ms)
     }

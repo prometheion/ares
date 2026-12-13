@@ -612,6 +612,63 @@ fn a_failing_device_ends_every_request_with_an_error_and_stops_taking_new_ones()
     assert!(said.contains("injected"), "{said}");
 }
 
+/// The token whose sequences a check finds wrong ([`HostExecutor::faulting_on`]): the byte of
+/// `\u{1}`, which no prompt of these tests holds but the one that is to fail.
+const POISON: u32 = 1;
+
+/// A check that finds one sequence's state wrong in a step ends that request alone, with an
+/// error: the others answer as alone, the engine takes the next request, and the counters
+/// say why it ended (#291). `after` is the step of the sequence the check fails in: 0 is
+/// its first, a prompt's; later ones are windows of its reply, with drafts.
+fn one_fault_ends_one_request(after: u32) {
+    let model = model(repeating);
+    let reference = runtime(&model, true);
+    // Steps that cost something, so that the model's drafter is measured and its chains run
+    // in steps of their own, which a fault may come in too.
+    let rt = runtime_with(&model, config(true, 4096), |e| {
+        e.faulting_on(POISON, after).with_delay(Duration::from_micros(200))
+    });
+    let prompts: Vec<String> =
+        (0..5).map(|i| format!("the sequence of request {i} is fine")).collect();
+    let expected: Vec<Run> = prompts.iter().map(|p| alone(&reference, p, Some(40))).collect();
+    let before = snapshot(&rt);
+    let mut handles: Vec<Handle> =
+        prompts.iter().map(|p| start(&rt, request(p, Some(40))).unwrap()).collect();
+    let doomed = start(&rt, request("this one is \u{1} wrong", Some(40))).unwrap();
+    handles.extend(prompts.iter().take(2).map(|p| start(&rt, request(p, Some(40))).unwrap()));
+    let error = doomed.failure();
+    assert!(
+        matches!(&error, EngineError::Internal(m) if m.contains("hold token 1")
+            && m.contains("the engine goes on")),
+        "{error}"
+    );
+    for (i, handle) in handles.into_iter().enumerate() {
+        let run = handle.finish();
+        assert_eq!(run.text, expected[i % 5].text, "request {i} beside the one that failed");
+    }
+    // The engine goes on: it answers the next request as before, and has no failure to tell.
+    assert_eq!(alone(&rt, &prompts[0], Some(40)).text, expected[0].text);
+    assert_eq!(rt.failure(), None);
+    let (now, before) = (snapshot(&rt).counters, before.counters);
+    assert_eq!(now.requests_faulted - before.requests_faulted, 1);
+    assert_eq!(now.requests_cancelled - before.requests_cancelled, 1);
+    assert_eq!(now.faults_passed_over, 0);
+}
+
+#[test]
+fn a_fault_of_one_sequence_in_its_prompt_ends_that_request_alone() {
+    one_fault_ends_one_request(0);
+}
+
+#[test]
+fn a_fault_of_one_sequence_in_its_reply_ends_that_request_alone() {
+    // The third step of the reply is a window without drafts, the sixth one with them, whose
+    // rows the next record commits all the same.
+    for after in [3, 6, 9, 12, 20] {
+        one_fault_ends_one_request(after);
+    }
+}
+
 #[test]
 fn a_failing_warm_up_step_reports_the_device_and_the_cause() {
     let model = model(|_| {});

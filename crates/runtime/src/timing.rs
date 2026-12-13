@@ -300,6 +300,13 @@ pub struct Counters {
     pub tokens: u64,
     pub requests_finished: u64,
     pub requests_cancelled: u64,
+    /// Of the cancelled requests, those that ended because a check of the
+    /// model found their sequence's state wrong in a step (#291): the step
+    /// went on for the others.
+    pub requests_faulted: u64,
+    /// Faults of a slot whose request has run no rows yet, or of an empty
+    /// slot: nobody reads the state they name, and nothing ended.
+    pub faults_passed_over: u64,
     /// Decisions answered: their parts (the shared start and the forks) are
     /// requests the conductor makes, which the counts of requests leave out
     /// when they end as they should.
@@ -613,8 +620,9 @@ impl fmt::Display for Snapshot {
         writeln!(
             f,
             "pages {}/{} free  active {}  in line {} ({} waited, {} gave way ({} to a better \
-             priority), {} refused for a better priority, {} ended by a full pool, \
-             {} draft rows cut)  conductor waits for devices: {} spun, {} parked  \
+             priority), {} refused for a better priority, {} ended by a full pool, {} ended \
+             by a fault of their sequence, {} draft rows cut)  conductor waits for devices: \
+             {} spun, {} parked  \
              device threads' waits for work: {} spun, {} parked",
             self.pages_free,
             self.pages_capacity,
@@ -625,6 +633,7 @@ impl fmt::Display for Snapshot {
             c.requests_outranked,
             c.requests_displaced,
             c.requests_exhausted,
+            c.requests_faulted,
             c.draft_rows_cut,
             c.conductor_wakes.spun,
             c.conductor_wakes.parked,

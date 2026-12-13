@@ -100,6 +100,41 @@ pub struct StepOutput {
     /// conductor decides from the prices does not depend on how busy the
     /// machine is.
     pub step_ms: Option<f64>,
+    /// The sequences a check found in a state the record does not expect, one
+    /// fault per slot ([`DeviceModel::sequence_faults`](crate::DeviceModel::sequence_faults)):
+    /// the step went on for every sequence, and only the rows of these are
+    /// not to be used. The conductor ends their requests alone.
+    pub faults: Vec<SequenceFault>,
+}
+
+/// A check of one sequence's state that failed inside a step: the sequence in
+/// `slot` is not where the step record says it is (the n-gram feed's position
+/// of its rows, the loan of its pass that has not read its rows). Only that
+/// sequence's results are wrong: the model goes on with the step for every
+/// sequence, and the conductor ends the request in the slot alone, keeping
+/// nothing of it in the prompt cache (see "When a sequence fails" in
+/// `docs/dev/architecture/overview.md`). An error that fails a step is the
+/// engine's: the devices have stopped in the middle of it, and nothing of it
+/// can be taken back.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("slot {slot}: {message}")]
+pub struct SequenceFault {
+    pub slot: u32,
+    pub message: String,
+}
+
+impl SequenceFault {
+    pub fn new(slot: u32, message: impl Into<String>) -> Self {
+        Self { slot, message: message.into() }
+    }
+
+    /// Adds `fault` to `faults` unless they hold one of its slot already: a
+    /// sequence ends once, for the first fault found in it.
+    pub fn add_to(faults: &mut Vec<SequenceFault>, fault: SequenceFault) {
+        if !faults.iter().any(|f| f.slot == fault.slot) {
+            faults.push(fault);
+        }
+    }
 }
 
 /// What a transfer moves, and which way.
@@ -180,7 +215,8 @@ pub struct Transfer {
     pub ok: bool,
 }
 
-/// Why a step could not be run.
+/// Why a step could not be run. Always the engine's: a check of one
+/// sequence's state does not fail the step ([`SequenceFault`]).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ExecError {
     #[error("device {device}: {message}")]

@@ -85,8 +85,8 @@ pub use config::RuntimeConfig;
 pub use engine::Runtime;
 pub use error::RuntimeError;
 pub use exec::{
-    Clock, ExecError, Executor, HostBytes, Pick, StepMeta, StepOutput, Transfer, TransferKind,
-    TransitPart,
+    Clock, ExecError, Executor, HostBytes, Pick, SequenceFault, StepMeta, StepOutput, Transfer,
+    TransferKind, TransitPart,
 };
 pub use gone::{DropLatch, DropWatch, Dropped};
 pub use gpu::{GpuConfig, GpuExecutor, required_ram};

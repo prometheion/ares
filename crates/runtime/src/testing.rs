@@ -201,6 +201,60 @@ pub struct HostExecutor {
     /// next record must say how many rows of each count, as a device that keeps them refuses
     /// any record that does not.
     windows: Vec<(u32, u32)>,
+    /// The sequences a check finds wrong ([`HostExecutor::faulting_on`]), and the faults of
+    /// the step that was dispatched.
+    fault_watch: Option<FaultWatch>,
+    faults: Vec<crate::SequenceFault>,
+}
+
+/// Which sequences a check of a model finds wrong, for a test of what a [`SequenceFault`]
+/// does: those whose first rows (computed from cell 0, not replayed) hold a token, in the
+/// `after`-th of their steps after that first one (0: that one).
+///
+/// [`SequenceFault`]: crate::SequenceFault
+#[derive(Clone, Debug)]
+pub struct FaultWatch {
+    token: u32,
+    after: u32,
+    /// The sequences that hold it, by slot, with the steps of theirs left until the fault.
+    left: std::collections::HashMap<u32, u32>,
+}
+
+impl FaultWatch {
+    pub fn new(token: u32, after: u32) -> Self {
+        Self { token, after, left: std::collections::HashMap::new() }
+    }
+
+    /// The faults of the step of `view`, appended to `faults`.
+    pub fn step(&mut self, view: &RecordView<'_>, faults: &mut Vec<crate::SequenceFault>) {
+        let mut seen: Vec<u32> = Vec::new();
+        for i in 0..view.segments() {
+            let segment = view.segment(i);
+            if seen.contains(&segment.slot) {
+                continue;
+            }
+            seen.push(segment.slot);
+            // A sequence starts at cell 0: it holds the token when its first rows do. Rows
+            // replayed from cached cells rebuild a state the cache had.
+            let mut rows = segment.row0..segment.row0 + segment.n_rows;
+            if segment.pos0 == 0 && !view.drafts_only() && !view.replay(i) {
+                match rows.any(|row| view.row(row).token == self.token) {
+                    true => self.left.insert(segment.slot, self.after),
+                    false => self.left.remove(&segment.slot),
+                };
+            }
+            match self.left.get_mut(&segment.slot) {
+                Some(0) => {
+                    self.left.remove(&segment.slot);
+                    let message =
+                        format!("the rows of slot {} hold token {}", segment.slot, self.token);
+                    faults.push(crate::SequenceFault::new(segment.slot, message));
+                }
+                Some(left) => *left -= 1,
+                None => {}
+            }
+        }
+    }
 }
 
 /// Which steps a model that reads long prompts in pieces pauses: a step of one prompt
@@ -322,6 +376,8 @@ impl HostExecutor {
             shares: None,
             piece: None,
             windows: Vec::new(),
+            fault_watch: None,
+            faults: Vec::new(),
         }
     }
 
@@ -480,6 +536,15 @@ impl HostExecutor {
         self
     }
 
+    /// Makes a check of the model find the sequences wrong that [`FaultWatch::new`] with
+    /// `token` and `after` names, as a check that names one slot does on a device (the n-gram
+    /// feed's position of its rows): the step goes on, and the executor reports a fault of
+    /// the sequence's slot ([`StepOutput::faults`]) with picks for its rows as for any other.
+    pub fn faulting_on(mut self, token: u32, after: u32) -> Self {
+        self.fault_watch = Some(FaultWatch::new(token, after));
+        self
+    }
+
     /// The page tables as the "device" holds them.
     pub fn tables(&self) -> TableMirror {
         self.tables.clone()
@@ -580,6 +645,10 @@ impl Executor for HostExecutor {
             );
         }
         self.failing = self.fail_at_step == Some(meta.step);
+        self.faults.clear();
+        if let Some(watch) = &mut self.fault_watch {
+            watch.step(&view, &mut self.faults);
+        }
         // A step that only drafts runs no row: it takes its chain.
         self.step_delay = draft_time
             + match (&self.step_cost, view.drafts_only()) {
@@ -794,6 +863,8 @@ impl Executor for HostExecutor {
         out.draft_ms = self.draft_ms;
         out.inexact.clear();
         out.inexact.extend_from_slice(&self.inexact);
+        out.faults.clear();
+        out.faults.extend_from_slice(&self.faults);
         out.paused = self.paused;
         // A step that was given a cost took exactly that, whatever the clock
         // says; one that was given none is the conductor's to measure.

@@ -227,6 +227,14 @@ impl Conductor {
         // The devices waited for the warm-up and not for the host between its steps.
         self.after_idle = true;
         let ms = self.run_on_devices(used)?;
+        // The steps that measure run made-up sequences of the engine's own: a check that
+        // finds one wrong is the engine's failure.
+        if let Some(fault) = self.output.faults.first() {
+            return Err(ExecError::Device {
+                device: 0,
+                message: format!("a step that measures found a sequence wrong: {fault}"),
+            });
+        }
         Ok((ms, self.output.draft_ms))
     }
 }

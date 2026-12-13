@@ -37,7 +37,7 @@ use ares_sampler::{LogprobOut, SamplePick, SampleRow};
 use crate::cache::Cache;
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
-use crate::exec::{Clock, ExecError, Executor, Pick, StepMeta, StepOutput};
+use crate::exec::{Clock, ExecError, Executor, Pick, SequenceFault, StepMeta, StepOutput};
 use crate::exec::{Transfer, TransferKind};
 use crate::links::Links;
 use crate::model::{
@@ -195,6 +195,8 @@ struct DeviceResult {
     draft_probs: Vec<f32>,
     draft_ms: f64,
     inexact: Vec<u32>,
+    /// The sequences a check of the model found wrong in the step.
+    faults: Vec<SequenceFault>,
     /// What this device made of the transfers of a batch, in their order: the
     /// bytes and the tag of its share, or `None` for one it could not carry
     /// out.
@@ -582,6 +584,7 @@ impl<B: Backend> Executor for GpuExecutor<B> {
         out.draft_probs.clear();
         out.draft_ms = 0.0;
         out.inexact.clear();
+        out.faults.clear();
         out.devices.clear();
         out.paused = false;
         let mut have_picks = false;
@@ -629,6 +632,10 @@ impl<B: Backend> Executor for GpuExecutor<B> {
             }
             out.draft_ms += result.draft_ms;
             out.inexact.extend_from_slice(&result.inexact);
+            // Each device names the faults its part found; a slot ends once.
+            for fault in &result.faults {
+                SequenceFault::add_to(&mut out.faults, fault.clone());
+            }
             out.paused |= result.paused;
         }
         out.inexact.sort_unstable();
@@ -826,6 +833,7 @@ struct Worker<B: Backend> {
     draft_probs: Vec<f32>,
     draft_ms: f64,
     inexact: Vec<u32>,
+    faults: Vec<SequenceFault>,
     /// The step profile, when the configuration asks for one.
     profile: Option<StepProfile>,
 }
@@ -934,6 +942,7 @@ fn worker_main<B: Backend>(init: Init<B>, ready: mpsc::Sender<Result<(), Runtime
                             std::mem::swap(&mut result.drafts, &mut worker.drafts);
                             std::mem::swap(&mut result.draft_probs, &mut worker.draft_probs);
                             std::mem::swap(&mut result.inexact, &mut worker.inexact);
+                            std::mem::swap(&mut result.faults, &mut worker.faults);
                             result.draft_ms = worker.draft_ms;
                         }
                         Err((cause, secondary)) => {
@@ -1136,6 +1145,7 @@ impl<B: Backend> Worker<B> {
             draft_probs: Vec::with_capacity(max_rows as usize),
             draft_ms: 0.0,
             inexact: Vec::with_capacity(max_rows as usize),
+            faults: Vec::new(),
             profile: config
                 .profile
                 .clone()
@@ -1450,6 +1460,8 @@ impl<B: Backend> Worker<B> {
         self.draft_ms = self.model.model_draft_ms();
         self.inexact.clear();
         self.model.rows_not_exact(&mut self.inexact);
+        self.faults.clear();
+        self.model.sequence_faults(&mut self.faults);
         times.pick_ns = sampler_ns + pick_begun.elapsed().as_nanos() as u64;
         times.graphs = self.model.graph_counts();
         times.finished_at_ns = self.clock.now_ns();
