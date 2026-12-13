@@ -622,6 +622,39 @@ block follows a pass's micro-batches). A thread that has not stopped ten seconds
 after it was told to is left behind and the shutdown ends. `ares_runtime::testing::Faulty` makes a model
 fail on purpose, and `qwen35_failure` runs it on two cards.
 
+**When a sequence fails.** A failure is the engine's or one sequence's, and
+only the engine's takes the engine down (#291). The engine's are a lost device,
+a fault of a kernel, a device that runs out of memory, and every error a step
+returns (`ExecError`): a step that failed cannot be undone across the devices,
+since its links are aborted and its waits released for good. A check that
+finds the state of one sequence wrong, and nothing else (the mixture's n-gram
+feed, whose sequence is not at the cell the step's rows start at; the pass loan,
+which a pass of other rows meets while the paused pass has not read its rows),
+does not fail the step. The part records a `SequenceFault` naming the slot,
+puts the sequence where the step says so that its rows are read (wrong, and
+nobody uses them) beside every other sequence's, which are right, and reports
+it after the step (`DeviceModel::sequence_faults`, gathered over the devices
+into `StepOutput::faults`). The conductor then ends that request alone
+(`conductor/faults.rs`): it commits nothing of the slot's rows (a draft window of
+it is committed with one row accepted, the outcome every device waits for),
+gives up its paused step if the step was one, drops its drafts, tells the cache
+to forget it (`Cache::forget_slot`: a restore it waited for, and every checkpoint
+of its state queued or written in the step that found it wrong), frees its
+pages and state, and sends that request an error ("a check found the state of
+request N's sequence wrong in a step, and the request ended (the engine goes
+on): ..."), a 500 to its client or an error object at the end of its stream.
+The counters say how many requests ended so (`requests_faulted`), and how many
+faults named a slot whose request had not run in the step (`faults_passed_over`).
+A check whose failure would leave other sequences' state wrong stays an error of
+the engine: the page tables (the dense pipeline's checks are of this kind) and
+anything shared. Until 2026-12-13 every check failed the step: one sequence whose
+rows were at the wrong cell took production's 35B down three times in one
+evening. The tests: `conductor.rs` and `cache/prefix.rs` with an executor that
+finds a sequence wrong (`HostExecutor::faulting_on`), `qwen4exp_runtime.rs` with
+a record that puts a sequence a cell off in One, Layers and Shared,
+`qwen35_failure.rs` with a fault one card of a tensor split reports, and the
+server's `request_fault.rs` over HTTP.
+
 Measured 2026-11-10 with that model (RTX 4070 and RTX 3060, 128 tokens per
 request, medians):
 
