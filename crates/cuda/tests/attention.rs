@@ -55,6 +55,13 @@ fn cache_format(f: KvFormat) -> CacheFormat {
     CacheFormat::ALL[KvFormat::ALL.iter().position(|x| *x == f).unwrap()]
 }
 
+/// The planner's configuration for `sm` multiprocessors with the shapes this device's kernels
+/// hold ([`PlanConfig::held_vecs`]: on Turing, and in a test build of its paths, some shapes
+/// hold fewer vectors at a head size of 256 or none).
+fn config(kernels: &AttentionKernels, sm: u32) -> PlanConfig {
+    PlanConfig { held_vecs: kernels.plan_config().held_vecs, ..PlanConfig::for_multiprocessors(sm) }
+}
+
 fn zeroed(device: &Device, len: u64) -> DeviceBuffer {
     let buffer = DeviceBuffer::new(device, len.max(16)).unwrap();
     buffer.write(0, &vec![0u8; len.max(16) as usize]).unwrap();
@@ -729,7 +736,7 @@ fn attend_many_q(
     let table_dev = upload(device, &u32_bytes(&table));
 
     let sm = device.info().multiprocessors;
-    let mut planner = Planner::new(*geo, PlanConfig::for_multiprocessors(sm), n as u32);
+    let mut planner = Planner::new(*geo, config(kernels, sm), n as u32);
     let mut row0 = 0usize;
     let mut checks: Vec<(usize, usize, usize, Option<std::ops::Range<usize>>)> = Vec::new(); // seq, row, pos, ranges
     for (i, look) in looks.iter().enumerate() {
@@ -1226,8 +1233,8 @@ fn a_row_of_a_window_has_the_bits_it_has_alone() {
                     // that begins at 1536, more rows than one tile of vectors.
                     for (pos0, rows) in [(1501usize, 2usize), (1505, 8), (1530, 8), (1520, 19)] {
                         for cfg in [
-                            PlanConfig::for_multiprocessors(sm),
-                            PlanConfig { target_blocks: 8, ..PlanConfig::for_multiprocessors(sm) },
+                            config(&kernels, sm),
+                            PlanConfig { target_blocks: 8, ..config(&kernels, sm) },
                         ] {
                             let q: Vec<f32> =
                                 (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
@@ -1377,11 +1384,11 @@ fn window_error(
 fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
     let Some(devices) = gpus() else { return };
     let mut rng = Rng(0x15);
-    let cfg = PlanConfig::for_multiprocessors(16);
-    // Without waves the prompt budget is the budget of the decode kernels' pieces.
-    let one_cfg = PlanConfig { prompt_waves: 0, ..cfg };
     for device in devices {
         let kernels = AttentionKernels::load(device).unwrap();
+        let cfg = config(&kernels, 16);
+        // Without waves the prompt budget is the budget of the decode kernels' pieces.
+        let one_cfg = PlanConfig { prompt_waves: 0, ..cfg };
         let stream = Stream::new(device, 0).unwrap();
         let sm = device.info().multiprocessors;
         assert_eq!(kernels.plan_config().prompt_blocks, sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR);
@@ -1481,7 +1488,7 @@ fn one_planned_case_from_the_environment() {
         let per_row = (geo.kv_total * geo.q_per_kv) as usize * d;
         let q: Vec<f32> = (0..rows * per_row).map(|_| rng.kv_value(0.0)).collect();
         let gate: Vec<f32> = (0..rows * per_row).map(|_| 2.0 * rng.gaussian()).collect();
-        let cfg = PlanConfig::for_multiprocessors(sms as u32);
+        let cfg = config(&kernels, sms as u32);
         let got = attend_planned(
             &kernels,
             &stream,
@@ -1539,7 +1546,7 @@ fn a_window_reads_a_swapped_tile_as_if_the_table_named_it() {
     for device in devices {
         let kernels = AttentionKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
-        let cfg = PlanConfig::for_multiprocessors(device.info().multiprocessors);
+        let cfg = config(&kernels, device.info().multiprocessors);
         for format in [KvFormat::Q7, KvFormat::Q4] {
             let (d, rows) = (256usize, 6usize);
             let geo = test_geometry(format, format, d);

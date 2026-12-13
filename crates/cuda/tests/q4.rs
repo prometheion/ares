@@ -925,7 +925,10 @@ fn the_read_in_one_launch_gives_the_bits_of_the_two() {
     for device in gpus {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x6b1d_93e4_27c0_a58f);
-        let ampere_ada = matches!(device.info().compute_capability, (8, 6) | (8, 9));
+        // A test build of the Turing paths holds the card to Turing's shared memory per block,
+        // which leaves the one launch fewer blocks than the two.
+        let ampere_ada =
+            matches!(device.info().compute_capability, (8, 6) | (8, 9)) && !ares_cuda::TURING_PATHS;
         eprintln!("  {}", gpu.name());
         let mut fused = 0;
         for &(ty, up_ty, (hc, n, rank)) in &cases {

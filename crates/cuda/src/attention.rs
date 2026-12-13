@@ -680,6 +680,21 @@ impl AttentionKernels {
                     geo.q_per_kv
                 ),
             })?;
+            // A plan made for other shapes than this device's (on Turing some hold fewer
+            // vectors) would leave the vectors past the kernel's out.
+            let held = self.held_vecs[usize::from(d != 256)]
+                [AttnShape::ALL.iter().position(|s| s == shape).unwrap_or(0)];
+            if vecs > held {
+                return Err(Error::Invalid {
+                    what: "attention plan",
+                    detail: format!(
+                        "an item of {vecs} query vectors in the shape {shape:?}, which holds \
+                         {held} at a head size of {d} on {}: a plan is to be made with \
+                         AttentionKernels::plan_config",
+                        self.device.info().name
+                    ),
+                });
+            }
             let args = Args::new()
                 .ptr(plan.items.offset(*first as u64 * 48))
                 .ptr(plan.ranges)
