@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 
 use ares_gpu::{DevicePtr, MAX_BATCH, StepRecord};
 use ares_runtime::{
-    DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, Pick, StepContext, TowerJob,
-    TransferContext,
+    DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, Pick, SequenceFault, StepContext,
+    TowerJob, TransferContext,
 };
 
 use super::super::flow::{Exit, Flow, Routing, Turn, wide_layer};
@@ -79,6 +79,9 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     pub(super) copies_only: bool,
     /// The checkpoints of the prefix cache on this device.
     pub(super) resume: Resume<B>,
+    /// The sequences a check of this part found wrong in the step being run
+    /// ([`DeviceModel::sequence_faults`]).
+    pub(super) faults: Vec<SequenceFault>,
 }
 
 impl<B: MixtureGpu> Qwen4ExpDevice<B> {
@@ -130,6 +133,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             windows: Vec::new(),
             shape: Vec::new(),
             resume,
+            faults: Vec::new(),
         }
     }
 
@@ -172,6 +176,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let stream = step.stream;
         let rows = record.rows();
         self.copies_only = rows == 0;
+        self.faults.clear();
         if rows == 0 {
             return self.enqueue_copies_alone(step);
         }
@@ -210,7 +215,11 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             self.give_up_pass();
         }
         let pass = self.pass_of(step)?;
-        self.flow.begin(number, rows, windows, self.index, stream, pass.as_ref())?;
+        if let Some(fault) =
+            self.flow.begin(number, rows, windows, self.index, stream, pass.as_ref())?
+        {
+            SequenceFault::add_to(&mut self.faults, fault);
+        }
         // What this part keeps of a pass that has ended, or that another pass of the same
         // rows has taken the loan of, goes; a paused pass goes on.
         self.forget_ended_pass();
@@ -291,7 +300,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             let mut ngram = self.flow.lock_ngram();
             let mut parts = Vec::with_capacity(self.inputs.segments.len());
             for s in &self.inputs.segments {
-                ngram.begin_sequence(s.slot, s.pos0 as u32)?;
+                if let Some(fault) = ngram.begin_sequence(s.slot, s.pos0 as u32)? {
+                    SequenceFault::add_to(&mut self.faults, fault);
+                }
                 let rows = s.row0 as usize..(s.row0 + s.n_rows) as usize;
                 parts.push((s.slot, &self.inputs.tokens[rows]));
             }
@@ -599,6 +610,10 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     fn step_failed(&mut self, stream: &B::Stream) {
         self.flow.fail();
         self.flow.drain(|| stream.is_idle().unwrap_or(true));
+    }
+
+    fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        out.append(&mut self.faults);
     }
 
     fn rows_not_exact(&mut self, out: &mut Vec<u32>) {

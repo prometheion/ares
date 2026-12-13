@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use ares_gpu::{Segment, StepRecord};
-use ares_runtime::{Logits, ModelError, StepContext};
+use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
 
 use super::super::feed::Feed;
 use super::super::flow::{Flow, Routing, Turn};
@@ -167,26 +167,28 @@ pub(super) fn pass_span(own: u32, asked: u32, fits: impl Fn(u32) -> bool) -> u32
 
 impl<B: MixtureGpu> Flow<B> {
     /// Before a step begins (by the first part to begin it): the loan of the pass the step
-    /// is (`pass`), or of none. A pass that is not done keeps its loan, against a step that
-    /// is no pass and against a pass of other rows, which is refused; a new pass takes the
-    /// loan of the one before when its rows fit in it, else that loan goes back and the
-    /// devices lend anew; a step that is no pass gives a done pass's loan back. A new pass's
-    /// loan holds a copy of `far_slots` far slots of a layer (the far slots the pages in use
-    /// reach) where a part keeps K and V in host memory.
+    /// is (`pass`), or of none. A pass that is not done keeps its loan against a step that
+    /// is no pass; a new pass takes the loan of the one before when its rows fit in it, else
+    /// that loan goes back and the devices lend anew; a step that is no pass gives a done
+    /// pass's loan back. A new pass's loan holds a copy of `far_slots` far slots of a layer
+    /// (the far slots the pages in use reach) where a part keeps K and V in host memory.
+    /// A pass of other rows while one that is not done holds the loan gives that one up, and
+    /// returns the fault of its sequence (#291).
     pub(in super::super) fn lend_pass(
         &self,
         feed: &mut Feed<B>,
         pass: Option<&PassKey>,
         far_slots: u32,
-    ) -> Result<(), ModelError> {
+    ) -> Result<Option<SequenceFault>, ModelError> {
         let mut current = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(loan), Some(key)) = (current.as_ref(), pass)
             && loan.key.same(key)
             && !loan.done
         {
-            return Ok(());
+            return Ok(None);
         }
-        if let (Some(loan), Some(key)) = (current.as_ref(), pass)
+        let mut fault = None;
+        if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && !loan.done
         {
             // Other rows than the pass that holds the loan (the check above returned
@@ -194,12 +196,21 @@ impl<B: MixtureGpu> Flow<B> {
             // sequence's state is in the middle of its rows, and the n-gram feed is
             // past them. Until 2026-12-09 the loan went to the new pass all the same
             // (a step of the own rows with a copy of the far slots, which the conductor
-            // does not know is a pass), and the paused pass began again when it went on.
-            return Err(invalid(format!(
-                "a pass of {} rows for slot {} began while the pass of {} rows for slot {} \
-                 has not read its rows",
-                key.rows, key.slot, loan.key.rows, loan.key.slot
-            )));
+            // does not know is a pass), and the paused pass began again when it went on;
+            // until 2026-12-13 the step failed and took the engine down. That sequence
+            // alone is wrong: its pass is given up here as a record that says so gives it
+            // up (each part forgets it once the step has begun), the new pass takes the
+            // loan as after a pass that is done, and the fault ends the paused pass's
+            // request.
+            fault = Some(SequenceFault::new(
+                loan.key.slot,
+                format!(
+                    "a pass of {} rows for slot {} began while the pass of {} rows for slot \
+                     {} has not read its rows",
+                    key.rows, key.slot, loan.key.rows, loan.key.slot
+                ),
+            ));
+            loan.done = true;
         }
         if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && loan.done
@@ -209,7 +220,7 @@ impl<B: MixtureGpu> Flow<B> {
             self.pass_sent.store(0, Ordering::Release);
             self.pass_released.store(0, Ordering::Release);
             self.pass_go.store(0, Ordering::Release);
-            return Ok(());
+            return Ok(fault);
         }
         if current.as_ref().is_some_and(|loan| loan.done || pass.is_some()) {
             for device in 0..self.pass_sizes.len() {
@@ -217,7 +228,7 @@ impl<B: MixtureGpu> Flow<B> {
             }
             *current = None;
         }
-        let Some(key) = pass else { return Ok(()) };
+        let Some(key) = pass else { return Ok(fault) };
         self.pass_sent.store(0, Ordering::Release);
         self.pass_released.store(0, Ordering::Release);
         self.pass_go.store(0, Ordering::Release);
@@ -236,7 +247,7 @@ impl<B: MixtureGpu> Flow<B> {
             .collect();
         let generation = self.pass_count.fetch_add(1, Ordering::AcqRel) + 1;
         *current = Some(PassLoan { key: key.clone(), generation, held, at, done: false });
-        Ok(())
+        Ok(fault)
     }
 
     /// Lays the rows of the pass `key` out in `pieces` (per device, the bytes of each piece

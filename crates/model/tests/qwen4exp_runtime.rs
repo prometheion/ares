@@ -33,10 +33,11 @@ use ares_model::qwen4exp::{
     Config, Inputs, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
 };
 use ares_runtime::expert_store::Serve;
+use ares_runtime::testing::FaultWatch;
 use ares_runtime::{
     DeviceModel, DeviceTransfer, DrafterKind, EncodedPrompt, GpuConfig, ImageInput, ImageSpan,
-    Logits, Machine, Model, ModelDrafts, ModelError, Pick, Rule, Runtime, RuntimeConfig, Spans,
-    StepContext, TowerJob, TransferContext, Vision,
+    Logits, Machine, Model, ModelDrafts, ModelError, Pick, RecordView, Rule, Runtime,
+    RuntimeConfig, SequenceFault, Spans, StepContext, TowerJob, TransferContext, Vision,
 };
 use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
@@ -4522,4 +4523,161 @@ fn qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_place
          {worst:.3} below it"
     );
     assert!(other as f64 <= QWEN4_OTHER * all_tokens as f64, "{other} of {all_tokens}");
+}
+
+/// The token that marks the sequence whose record [`Misplaced`] moves: no prompt of [`prompt`]
+/// holds it (they are 10 to 89).
+const MISPLACED: u32 = 7;
+
+/// A device part of the model's that is handed a record that puts one sequence a cell before
+/// where it is, as a conductor that lost track of the sequence would write it: the sequence
+/// whose first rows hold [`MISPLACED`], in the step of it that `watch` names. Every part is
+/// handed the same record, so the parts of a split agree; the model's own check of the n-gram
+/// feed finds the sequence wrong.
+struct Misplaced {
+    part: Box<dyn DeviceModel>,
+    watch: FaultWatch,
+    bytes: Vec<u8>,
+}
+
+impl DeviceModel for Misplaced {
+    fn logits_per_row(&self) -> u32 {
+        self.part.logits_per_row()
+    }
+    fn enqueue(&mut self, step: &StepContext<'_>) -> Result<Option<Logits>, ModelError> {
+        let mut due = Vec::new();
+        self.watch.step(&step.record, &mut due);
+        let Some(fault) = due.first() else { return self.part.enqueue(step) };
+        let record = &step.record;
+        let segment = (0..record.segments())
+            .find(|i| record.segment(*i).slot == fault.slot)
+            .expect("the watch names a sequence of the step");
+        let pos0 = record.segment(segment).pos0;
+        assert!(pos0 > 0, "a sequence moved a cell back starts after cell 0");
+        self.bytes.clear();
+        self.bytes.extend_from_slice(record.bytes());
+        RecordView::set_segment_start(&mut self.bytes, segment, pos0 - 1);
+        let moved = RecordView::new(&self.bytes).expect("the record is whole");
+        self.part.enqueue(&StepContext { record: moved, ..*step })
+    }
+    fn wait(&mut self, end: &ares_cuda::Event) -> Result<(), ModelError> {
+        self.part.wait(end)
+    }
+    fn wait_sharing(
+        &mut self,
+        end: &ares_cuda::Event,
+        share: &std::sync::atomic::AtomicU32,
+    ) -> Result<(), ModelError> {
+        self.part.wait_sharing(end, share)
+    }
+    fn picked(&mut self, picks: &[Pick]) {
+        self.part.picked(picks)
+    }
+    fn logit_tokens(&self) -> ares_cuda::DevicePtr {
+        self.part.logit_tokens()
+    }
+    fn model_drafts(&self) -> Option<ModelDrafts> {
+        self.part.model_drafts()
+    }
+    fn transfer(
+        &mut self,
+        cx: &TransferContext<'_>,
+        item: &mut DeviceTransfer,
+    ) -> Result<(), ModelError> {
+        self.part.transfer(cx, item)
+    }
+    fn tower(&mut self, stream: &ares_cuda::Stream, job: &mut TowerJob) -> Result<(), ModelError> {
+        self.part.tower(stream, job)
+    }
+    fn graph_counts(&self) -> ares_runtime::GraphCounts {
+        self.part.graph_counts()
+    }
+    fn model_draft_ms(&mut self) -> f64 {
+        self.part.model_draft_ms()
+    }
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        self.part.model_draft_probs(out)
+    }
+    fn rows_not_exact(&mut self, out: &mut Vec<u32>) {
+        self.part.rows_not_exact(out)
+    }
+    fn sequence_faults(&mut self, out: &mut Vec<SequenceFault>) {
+        self.part.sequence_faults(out)
+    }
+    fn paused(&self) -> bool {
+        self.part.paused()
+    }
+    fn step_failed(&mut self, stream: &ares_cuda::Stream) {
+        self.part.step_failed(stream)
+    }
+}
+
+/// A sequence that a record puts somewhere else than the model has it is found wrong by the
+/// n-gram feed's check, and only its request ends (#291): the requests beside it answer as the
+/// reference does (up to a near tie), the failed one gets an error, and the engine answers the
+/// next request, in every placement. Until 2026-12-13 the check failed the step and took the
+/// engine down. `after` 2 moves the sequence in its second window, the step after one with
+/// drafts or without, whose record commits its outcome.
+#[test]
+fn a_sequence_the_model_finds_misplaced_ends_its_request_alone() {
+    if !enabled() {
+        return;
+    }
+    let path = gguf_path(1);
+    let n_layer = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_layer;
+    let good = [prompt(12, 21), prompt(17, 22)];
+    let mut bad = vec![MISPLACED];
+    bad.extend(prompt(9, 23));
+    for placement in placements() {
+        let devices = open_devices(placement);
+        let mut opts = options(placement, n_layer, 16, MAX_ROWS, MAX_ROWS);
+        opts.part.max_slots = 3;
+        let gguf = Gguf::open(&path).unwrap();
+        let inner = Arc::new(
+            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+        );
+        let part = inner.clone();
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
+            let watch = FaultWatch::new(MISPLACED, 2);
+            Ok(Box::new(Misplaced { part: part.open(cx)?, watch, bytes: Vec::new() }))
+        }));
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: 3,
+            ..RuntimeConfig::default()
+        };
+        let mut gpu = GpuConfig::new(&config, &*model);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        let alone: Vec<Vec<u32>> =
+            good.iter().enumerate().map(|(i, p)| ask(&runtime, 1 + i as u64, p, 12)).collect();
+        warm(&inner);
+        let beside: Vec<_> =
+            good.iter().enumerate().map(|(i, p)| submit(&runtime, 10 + i as u64, p, 12)).collect();
+        let failed = submit(&runtime, 20, &bad, 12);
+        let failed = failed.recv_timeout(Duration::from_secs(300)).expect("an end in time");
+        let got: Vec<Vec<u32>> = beside
+            .into_iter()
+            .map(|rx| rx.recv_timeout(Duration::from_secs(300)).expect("an answer").unwrap())
+            .collect();
+        let next = ask(&runtime, 30, &good[0], 12);
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        assert_eq!(runtime.failure(), None, "{placement:?}: the engine failed");
+        runtime.shutdown();
+        eprintln!("MISPLACED {placement:?}: beside {got:?} (alone {alone:?}), next {next:?}");
+        let error = failed.expect_err("the misplaced request fails");
+        assert!(error.contains("start at cell"), "{placement:?}: {error}");
+        assert_eq!(counters.requests_faulted, 1, "{placement:?}");
+        for (i, answer) in got.iter().chain([&next]).enumerate() {
+            let prompt = &good[i % 2];
+            assert_near_the_reference(
+                &format!("{placement:?}, request {i}"),
+                &path,
+                prompt,
+                answer,
+            );
+        }
+    }
 }

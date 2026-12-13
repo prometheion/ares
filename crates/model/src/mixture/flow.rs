@@ -23,7 +23,7 @@ use ares_api::ExpertStats;
 use ares_core::units::Bytes;
 use ares_gpu::DevicePtr;
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView};
+use ares_runtime::{DropLatch, ModelError, PinnedRam, RecordView, SequenceFault};
 
 use super::feed::Feed;
 use super::invalid;
@@ -502,7 +502,9 @@ impl<B: MixtureGpu> Flow<B> {
     /// only drafts (`windows` is `None`) is no step of the store: its routing
     /// is the MTP block's, whose experts are resident, and the work between
     /// two steps of the store (the heat's decay, the slots that move, the RAM
-    /// tier that grows) is counted in the model's steps.
+    /// tier that grows) is counted in the model's steps. Returns, to the part
+    /// that began the step, the fault of a sequence whose paused pass the step
+    /// gave up ([`Flow::lend_pass`]).
     pub(super) fn begin(
         &self,
         step: u64,
@@ -511,8 +513,9 @@ impl<B: MixtureGpu> Flow<B> {
         index: usize,
         stream: &B::Stream,
         pass: Option<&PassKey>,
-    ) -> Result<(), ModelError> {
+    ) -> Result<Option<SequenceFault>, ModelError> {
         let mut feed = self.lock_feed();
+        let mut fault = None;
         if self.begun.load(Ordering::Acquire) != step {
             // The K and V beyond VRAM that the step names were locked before
             // the step was handed over ([`Flow::before_step`]); without that
@@ -531,7 +534,7 @@ impl<B: MixtureGpu> Flow<B> {
             // A prompt read layer by layer keeps its rows on a loan of its own; the loan of
             // one before goes back first, or serves it.
             if windows.is_some() {
-                self.lend_pass(&mut feed, pass, self.far_reach())?;
+                fault = self.lend_pass(&mut feed, pass, self.far_reach())?;
             }
             self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);
@@ -552,7 +555,8 @@ impl<B: MixtureGpu> Flow<B> {
             }
             self.begun.store(step, Ordering::Release);
         }
-        feed.store.device_mut(index).fence(stream).map_err(|e| invalid(e.to_string()))
+        feed.store.device_mut(index).fence(stream).map_err(|e| invalid(e.to_string()))?;
+        Ok(fault)
     }
 
     /// The far slots the pages in use reach (as the last step was prepared, [`Flow::lock_far`]):

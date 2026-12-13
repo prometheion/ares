@@ -890,6 +890,20 @@ impl<'a> RecordView<'a> {
         bytes[at_context..at_context + 4].copy_from_slice(&context.to_le_bytes());
     }
 
+    /// The bytes of the record.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Overwrites the first cell of segment `segment` in the bytes of a record. For a test
+    /// that hands a model a record whose sequence is not where the model has it, as a
+    /// conductor that lost track of the sequence would write it (#291).
+    pub fn set_segment_start(bytes: &mut [u8], segment: u32, pos0: i32) {
+        let segments = u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")) as usize;
+        let at = segments + segment as usize * SEG_BYTES + 16;
+        bytes[at..at + 4].copy_from_slice(&pos0.to_le_bytes());
+    }
+
     /// The low 32 bits of the step number.
     pub fn step(&self) -> u32 {
         self.header[H_STEP]
@@ -1306,6 +1320,19 @@ mod tests {
         assert_eq!(record.commit(0), Commit { row0: 4, rows: 3, slot: 3, accepted: 2 });
         let (_, dims) = record.commit_record().unwrap();
         assert_eq!((dims.n_segs, dims.max_seg_rows), (1, 3));
+    }
+
+    #[test]
+    fn a_segment_can_be_moved_to_another_first_cell_in_the_bytes() {
+        let (mut buf, used) = sample();
+        RecordView::set_segment_start(&mut buf[..used], 1, 9);
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(
+            record.segment(1),
+            Segment { row0: 2, n_rows: 1, slot: 5, pos0: 9, direct: true }
+        );
+        assert_eq!(record.segment(0).pos0, 10, "the other segment stays");
+        assert_eq!(record.bytes().len(), used);
     }
 
     #[test]

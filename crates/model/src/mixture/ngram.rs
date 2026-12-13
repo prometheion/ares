@@ -8,6 +8,7 @@
 
 use ares_gguf::Gguf;
 use ares_io::{Class, Completion, Reader, RowGather, RowReader, RowTable};
+use ares_runtime::SequenceFault;
 
 use super::Error;
 use crate::qwen4exp::Config;
@@ -112,19 +113,36 @@ impl NgramFeed {
     }
 
     /// The rows of `slot` start at cell `position`: a sequence that starts at
-    /// cell 0 starts over, any other must be where the sequence is.
-    pub(super) fn begin_sequence(&mut self, slot: u32, position: u32) -> Result<(), Error> {
+    /// cell 0 starts over, any other must be where the sequence is. One that is
+    /// somewhere else is wrong, and only it (#291): the feed moves it to
+    /// `position` without the tokens before, so that the step reads rows for it
+    /// (which are wrong) and the right ones for every other sequence, and
+    /// returns the fault, which ends its request alone.
+    pub(super) fn begin_sequence(
+        &mut self,
+        slot: u32,
+        position: u32,
+    ) -> Result<Option<SequenceFault>, Error> {
         if position == 0 {
-            return self.restart(slot);
+            return self.restart(slot).map(|()| None);
         }
-        match self.sequences.get(slot as usize) {
-            Some(sequence) if sequence.position == position => Ok(()),
-            Some(sequence) => Err(Error::invalid(format!(
+        let sequence = self
+            .sequences
+            .get_mut(slot as usize)
+            .ok_or_else(|| Error::invalid(format!("slot {slot} of the session")))?;
+        if sequence.position == position {
+            return Ok(None);
+        }
+        let fault = SequenceFault::new(
+            slot,
+            format!(
                 "the rows of slot {slot} start at cell {position} and its sequence is at cell {}",
                 sequence.position
-            ))),
-            None => Err(Error::invalid(format!("slot {slot} of the session"))),
-        }
+            ),
+        );
+        sequence.position = position;
+        sequence.recent.clear();
+        Ok(Some(fault))
     }
 
     /// The bytes of what the feed knows of one sequence, as a checkpoint
@@ -364,5 +382,49 @@ impl NgramFeed {
             self.advance(window.slot, &window.tokens[..*count as usize]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A feed of `slots` sequences without a table: what it knows of the sequences alone.
+    fn feed(slots: usize) -> NgramFeed {
+        NgramFeed {
+            ngram: None,
+            rows: None,
+            gather: RowGather::new(),
+            ahead: None,
+            stale: Vec::new(),
+            reads: 0,
+            completed: 0,
+            completions: Vec::new(),
+            sequences: (0..slots).map(|_| Sequence { position: 0, recent: Vec::new() }).collect(),
+            windows: Vec::new(),
+        }
+    }
+
+    /// Rows of a sequence that start somewhere else than the sequence is are a fault of that
+    /// sequence alone (#291): the feed names its slot and moves it to the rows, and the other
+    /// sequences go on where they are.
+    #[test]
+    fn rows_that_start_elsewhere_than_their_sequence_are_its_fault_alone() {
+        let mut feed = feed(3);
+        feed.advance(0, &[5, 6, 7]);
+        feed.advance(1, &[8, 9]);
+        assert_eq!(feed.begin_sequence(0, 3).unwrap(), None);
+        let fault = feed.begin_sequence(1, 7).unwrap().expect("slot 1 is at cell 2");
+        assert_eq!(fault.slot, 1);
+        assert_eq!(
+            fault.message,
+            "the rows of slot 1 start at cell 7 and its sequence is at cell 2"
+        );
+        assert_eq!((feed.position(0), feed.position(1)), (3, 7));
+        assert!(feed.sequences[1].recent.is_empty());
+        // A sequence that starts at cell 0 starts over, wherever it was.
+        assert_eq!(feed.begin_sequence(0, 0).unwrap(), None);
+        assert_eq!(feed.position(0), 0);
+        assert!(feed.begin_sequence(3, 1).is_err(), "no slot 3");
     }
 }
