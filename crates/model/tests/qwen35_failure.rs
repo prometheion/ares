@@ -68,6 +68,11 @@ fn model(path: &PathBuf, fault: Fault) -> Faulty<Qwen35> {
 /// Starts the runtime on a thread, so that a start that hangs is a failed
 /// test and not a test that never ends.
 fn start(path: &PathBuf, fault: Fault) -> Result<Runtime, RuntimeError> {
+    start_with(path, fault, 2)
+}
+
+/// [`start`] with `slots` sequences.
+fn start_with(path: &PathBuf, fault: Fault, slots: u32) -> Result<Runtime, RuntimeError> {
     let model = std::sync::Arc::new(model(path, fault));
     let (tx, rx) = mpsc::channel();
     let begun = Instant::now();
@@ -75,7 +80,7 @@ fn start(path: &PathBuf, fault: Fault) -> Result<Runtime, RuntimeError> {
         let config = RuntimeConfig {
             pages: 16,
             cells_per_page: 128,
-            max_slots: 2,
+            max_slots: slots,
             ..RuntimeConfig::default()
         };
         let gpu = GpuConfig::new(&config, &*model);
@@ -179,16 +184,19 @@ fn a_device_that_panics_in_a_step_is_named_and_the_start_ends() {
     names(&error, 1, "panicked in a step: injected panic in step 2");
 }
 
-/// The steps the warm-up of the runtime takes with this model. It measures the
-/// price of a step for every row count the model's windows and pieces of prompt
-/// can have, so the number depends on the model's limits; a failure meant for
-/// a request's own step has to come after them.
+/// The steps the warm-up of the runtime takes with this model: three of one row,
+/// then those that measure the price of a step for every row count the model's
+/// windows and pieces of prompt can have, so the number depends on the model's
+/// limits; a failure meant for a request's own step has to come after them.
+/// The calibration counts the measuring steps alone: until 2026-12-13 this
+/// left the three out, and the failure meant for the request's third step came
+/// in the warm-up's last.
 fn warm_up_steps(path: &PathBuf) -> u64 {
     let nothing = Fault { device: 99, step: 0, how: Failure::Error };
     let runtime = start(path, nothing).expect("a start without a failure");
     let calibration = runtime.snapshot().and_then(|snapshot| snapshot.calibration);
     runtime.shutdown();
-    u64::from(calibration.expect("the warm-up measured the price of a step").steps)
+    3 + u64::from(calibration.expect("the warm-up measured the price of a step").steps)
 }
 
 #[test]
@@ -213,5 +221,104 @@ fn a_device_that_fails_while_serving_ends_the_request_with_an_error_and_the_runt
             begun.elapsed()
         );
         eprintln!("RES device {device}: the shutdown took {:?}", begun.elapsed());
+    }
+}
+
+/// The answer of request `id` to the chat message `text`, of `max_tokens` greedy tokens, on a
+/// thread: the text, or the error that ended it.
+fn ask(
+    runtime: &Runtime,
+    id: u64,
+    text: &str,
+    max_tokens: u32,
+) -> mpsc::Receiver<Result<String, EngineError>> {
+    let (events, rx) = mpsc::channel();
+    let sink = EventSink::new(move |event| {
+        let _ = events.send(event);
+        true
+    });
+    let request = GenerateRequest {
+        model: "q".into(),
+        prompt: Prompt::Chat {
+            messages: vec![Message::new(Role::User, text)],
+            tools: Vec::new(),
+            variables: Vec::new(),
+            continue_final: false,
+        },
+        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        max_tokens: Some(max_tokens),
+        stop: Vec::new(),
+        draft: true,
+        // Each prompt is read from its first cell, where the fault arms.
+        cache: false,
+        structure: None,
+        priority: 0,
+        id: RequestId(id),
+    };
+    let (answer, out) = mpsc::channel();
+    if let Err(error) = runtime.submit(request, sink) {
+        let _ = answer.send(Err(error));
+        return out;
+    }
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let end = loop {
+            match rx.recv_timeout(PATIENCE) {
+                Ok(Event::Text(piece)) => text.push_str(&piece),
+                Ok(Event::Done { .. }) => break Ok(text),
+                Ok(Event::Error(error)) => break Err(error),
+                Ok(_) => {}
+                Err(_) => break Err(EngineError::Internal("no event in time: it hangs".into())),
+            }
+        };
+        let _ = answer.send(end);
+    });
+    out
+}
+
+/// A check that finds one sequence wrong in a step (here the second device's part, as the
+/// mixture's n-gram feed or pass loan would) ends that request alone (#291): on the tensor
+/// split the fault one device reports reaches the conductor, the failed request gets an
+/// error, the two beside it answer as they do alone, and the engine answers the next request.
+#[test]
+fn a_sequence_one_device_finds_wrong_ends_its_request_alone() {
+    let Some(path) = model_path() else { return };
+    let gguf = Gguf::open(&path).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let options = ares_tokenizer::EncodeOptions { add_special: false, parse_special: false };
+    let poison = *tokenizer.encode(" giraffe", options).last().unwrap();
+    let good = ["Count from one to ten in words.", "Name the days of the week, in order."];
+    for (text, after) in
+        [("Say something about a giraffe.", 0), ("Write a poem about the giraffe.", 5)]
+    {
+        let fault = Fault { device: 1, step: 0, how: Failure::Sequence { token: poison, after } };
+        let runtime = start_with(&path, fault, 3).expect("the warm-up steps hold no fault");
+        let alone: Vec<String> = good
+            .iter()
+            .enumerate()
+            .map(|(i, q)| ask(&runtime, 1 + i as u64, q, 40).recv().unwrap().expect("an answer"))
+            .collect();
+        let beside: Vec<_> =
+            good.iter().enumerate().map(|(i, q)| ask(&runtime, 10 + i as u64, q, 40)).collect();
+        let failed = ask(&runtime, 20, text, 40).recv().unwrap();
+        let got: Vec<String> =
+            beside.into_iter().map(|rx| rx.recv().unwrap().expect("an answer")).collect();
+        let next = ask(&runtime, 30, good[0], 40).recv().unwrap().expect("the next answer");
+        let counters = runtime.snapshot().expect("the runtime runs").counters;
+        assert!(runtime.failure().is_none(), "after {after}: the engine failed");
+        runtime.shutdown();
+        let error = failed.expect_err("the request whose sequence is wrong fails");
+        let EngineError::Internal(message) = &error else { panic!("{error:?}") };
+        assert!(message.contains(&format!("hold token {poison}")), "{message}");
+        assert_eq!(counters.requests_faulted, 1, "after {after}");
+        let pairs = [(&alone[0], &got[0]), (&alone[1], &got[1]), (&alone[0], &next)];
+        for (i, (alone, got)) in pairs.into_iter().enumerate() {
+            let same = alone.chars().zip(got.chars()).take_while(|(a, b)| a == b).count();
+            eprintln!(
+                "RES after {after}, request {i}: {same} of {} characters equal the text alone",
+                alone.chars().count()
+            );
+            assert!(same >= 30.min(alone.chars().count()), "{alone:?} alone, {got:?} beside");
+        }
     }
 }
