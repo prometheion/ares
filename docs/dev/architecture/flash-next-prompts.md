@@ -308,10 +308,13 @@ wider than the parts' own scratch runs as a **pass**:
   that has not read its rows keeps its loan against everything: a pass of other rows is refused
   (`Flow::lend_pass`), and a step of the own rows that would run as a pass of one micro-batch
   for the copy of the far slots runs on the own scratch while one is paused
-  (`Qwen4ExpDevice::stages_far`, `Flow::pass_waits`). Until 2026-12-09 such a step took the loan
+  (`Qwen4ExpDevice::pass_of`, `Flow::pass_waiting`). Until 2026-12-09 such a step took the loan
   of a paused pass, which then began again from its first layer with its sequence's state in
   the middle of its rows and the n-gram feed past them: production's 35B went down three times
   in one evening with "the rows of slot 1 start at cell 8851 and its sequence is at cell 10572".
+  A paused pass of one micro-batch goes on as a pass by its loan alone, not by the pages beyond
+  VRAM, which can all be freed between its pieces (the review of 2026-12-13: it then ran as no
+  pass and failed the same way).
   The last micro-batch's residual is copied to the own scratch, where the MTP block's following
   at the next step's start reads it, so no step after the pass reads the loan. The widest pass
   is what every device's slots can lend for (`pass_span`, the model's `max_rows`), at most

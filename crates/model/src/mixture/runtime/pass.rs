@@ -341,15 +341,16 @@ impl<B: MixtureGpu> Flow<B> {
         feed.store.transit_guess(at, &experts, Some(&named)).map_err(|e| invalid(e.to_string()))
     }
 
-    /// Whether a pass that has not read all its rows holds the loan, and it is not the
-    /// pass `key`: a step between the pieces of a paused pass must leave that pass its
-    /// loan ([`Flow::lend_pass`]).
-    pub(super) fn pass_waits(&self, key: &PassKey) -> bool {
+    /// Whether a pass that has not read all its rows holds the loan: `Some(true)` when it is
+    /// the pass of `key`'s rows, which goes on, `Some(false)` when it is another, which a step
+    /// between its pieces must leave its loan ([`Flow::lend_pass`]), `None` when none does.
+    pub(super) fn pass_waiting(&self, key: &PassKey) -> Option<bool> {
         self.pass
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|loan| !loan.done && !loan.key.same(key))
+            .filter(|loan| !loan.done)
+            .map(|loan| loan.key.same(key))
     }
 
     /// Whether the pass `key` holds its loan and has not read all its rows.
@@ -573,10 +574,17 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             return Ok(None);
         }
         if rows <= self.flow.own_rows {
-            return Ok(self.stages_far(step).then(|| {
-                let segment = record.segment(0);
-                PassKey { slot: segment.slot, pos0: segment.pos0, rows, cuts: Vec::new() }
-            }));
+            let segment = record.segment(0);
+            let key = PassKey { slot: segment.slot, pos0: segment.pos0, rows, cuts: Vec::new() };
+            // A paused pass of the own rows goes on as the pass it began as, whatever the
+            // pages beyond VRAM are now: they can all be freed between its pieces, and a step
+            // of its rows that is no pass would begin them again over a state in the middle of
+            // the pass. A step between the pieces of another pass leaves that pass its loan.
+            return Ok(match self.flow.pass_waiting(&key) {
+                Some(true) => Some(key),
+                Some(false) => None,
+                None => self.stages_far(step).then_some(key),
+            });
         }
         if record.segments() != 1 || record.drafter(0).is_some() {
             return Err(invalid(format!(
@@ -618,7 +626,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// saves checkpoints inside its rows, of several sequences or with a drafter's rows runs on
     /// its own scratch as before. So does a step that comes between the pieces of a paused
     /// pass: that pass keeps its loan, which this step's would take (2026-12-09: the paused
-    /// pass then began again, and the engine failed with the n-gram feed past its rows).
+    /// pass then began again, and the engine failed with the n-gram feed past its rows); and a
+    /// paused pass of the own rows goes on as a pass without asking this again
+    /// ([`Qwen4ExpDevice::pass_of`]).
     fn stages_far(&self, step: &StepContext<'_, B>) -> bool {
         let record = &step.record;
         if record.rows() < 2 * ares_gpu::MAX_BATCH
@@ -629,14 +639,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         {
             return false;
         }
-        let segment = record.segment(0);
-        let key = PassKey {
-            slot: segment.slot,
-            pos0: segment.pos0,
-            rows: record.rows(),
-            cuts: Vec::new(),
-        };
-        self.flow.far_reach() > 0 && !self.flow.pass_waits(&key)
+        self.flow.far_reach() > 0
     }
 
     /// Pauses the pass `run` (between two micro-batches, or before this part's first when the
