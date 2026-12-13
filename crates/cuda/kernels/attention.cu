@@ -18,8 +18,17 @@
 // 8 vectors per warp (0: the vectors are the 16 rows of the product).
 // The wide step has the vectors as the rows of the product; decode has the cells as the rows
 // and the vectors as columns in tiles of 8 (half the tensor-core work for one row of 6 heads).
+#if ARES_TURING
+// Turing's 64 KiB of shared memory per block (src/attention/plan.rs, `AttnShape::layout`): at
+// a head size of 256, s8 and s16 take chunks of 16 cells in one cell group, and s48 and w64 do
+// not fit at all (the planner cuts their items into items of s16); they are built as on the
+// other classes and never launched.
+ARES_ATTN_KERNEL(ares_attn_d256_s8, 256, 1, 1, 16, 6, 1)
+ARES_ATTN_KERNEL(ares_attn_d256_s16, 256, 1, 1, 16, 6, 2)
+#else
 ARES_ATTN_KERNEL(ares_attn_d256_s8, 256, 1, 2, 32, 6, 1)
 ARES_ATTN_KERNEL(ares_attn_d256_s16, 256, 1, 2, 32, 6, 2)
+#endif
 ARES_ATTN_KERNEL(ares_attn_d256_s48, 256, 3, 2, 32, 2, 2)
 ARES_ATTN_KERNEL(ares_attn_d256_w64, 256, 4, 1, 16, 4, 0)
 ARES_ATTN_KERNEL(ares_attn_d128_s8, 128, 1, 2, 32, 6, 1)
@@ -27,7 +36,8 @@ ARES_ATTN_KERNEL(ares_attn_d128_s16, 128, 1, 2, 32, 6, 2)
 ARES_ATTN_KERNEL(ares_attn_d128_s48, 128, 3, 2, 32, 2, 2)
 ARES_ATTN_KERNEL(ares_attn_d128_w64, 128, 4, 1, 16, 4, 0)
 // The prompt kernel (kernels/attn_prompt.cuh): items of up to 128 vectors over one range of
-// cells that starts at a multiple of 32, 8 warps. The `i` kernels take converted entries with
+// cells that starts at a multiple of 32, 8 warps (on Turing at a head size of 256, 64 vectors
+// and 4 warps, and the `i` kernel does not fit). The `i` kernels take converted entries with
 // K in q8 to q4 and compute the scores in integers; the others take every item.
 ARES_ATTN_PROMPT(ares_attn_d256_p128, 256, false)
 ARES_ATTN_PROMPT(ares_attn_d256_p128i, 256, true)

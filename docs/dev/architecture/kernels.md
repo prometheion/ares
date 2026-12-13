@@ -1272,6 +1272,10 @@ work on this one.
   warps of a scheduler overlap.
 - Exact entries and `f16` K run on the same kernel with f16 scores (`ares_attn_d*_p128`); the
   wide kernel (64 vectors) is left for items of a list of ranges.
+- On Turing (64 KiB of shared memory per block) at a head size of 256 the prompt kernel has 4
+  warps and items of up to 64 vectors, the integer kernel does not fit and the f16 kernel takes
+  converted entries too, and the planner cuts larger items by rows (`PlanConfig::held_vecs`; the
+  other shapes there: [devices.md](devices.md), "Turing").
 
 It costs nothing that was measured. 2026-11-15, the build before against the
 build after, back to back, without the profile, K and V in `q8`, the machine

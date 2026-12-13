@@ -298,8 +298,9 @@ pub enum Precision {
 }
 
 /// The tile kernels of one type, indexed `[path][shape]`; a type has none for a path it has no
-/// variant of.
-type PrefillKernels = [Option<[Function; 3]>; 3];
+/// variant of, and a device none of a shape whose shared memory it does not give a block
+/// (the large shape of the f16 paths on Turing, 64 KiB): the next smaller shape takes its rows.
+type PrefillKernels = [Option<[Option<Function>; 3]>; 3];
 
 /// The kernels of the prefill modules on one device.
 #[derive(Debug, Clone)]
@@ -399,20 +400,26 @@ impl Prefill {
                 let function = module.function(&format!("ares_mm_{variant}{part}_{}", t.ty))?;
                 let bytes = shape.shared_bytes(elem, t.tile.table);
                 if bytes > limit {
-                    return Err(Error::Invalid {
-                        what: "prefill kernel",
-                        detail: format!(
-                            "{} needs {bytes} bytes of shared memory per block, the device allows {limit}",
-                            t.ty
-                        ),
-                    });
+                    shapes.push(None);
+                    continue;
                 }
                 if bytes > DEFAULT_SHARED {
                     function.allow_dynamic_shared(bytes)?;
                 }
-                shapes.push(function);
+                shapes.push(Some(function));
             }
-            paths.push(Some(<[Function; 3]>::try_from(shapes).expect("three shapes")));
+            // The small shape takes the rows of every shape that does not fit.
+            if shapes[2].is_none() {
+                let bytes = SHAPES[2].shared_bytes(elem, t.tile.table);
+                return Err(Error::Invalid {
+                    what: "prefill kernel",
+                    detail: format!(
+                        "{} needs {bytes} bytes of shared memory per block, the device allows {limit}",
+                        t.ty
+                    ),
+                });
+            }
+            paths.push(Some(<[Option<Function>; 3]>::try_from(shapes).expect("three shapes")));
         }
         Ok(<PrefillKernels>::try_from(paths).expect("three paths"))
     }
@@ -977,9 +984,11 @@ impl Kernels {
         }
     }
 
-    /// The shapes the prefill kernels of `ty` come in for `path`, largest first: what
-    /// each needs and how it sits on this device, and up to how many activation rows
-    /// [`Kernels::matmul`] uses it.
+    /// The shapes the prefill kernels of `ty` come in for `path` on this device, largest
+    /// first: what each needs and how it sits on this device, and up to how many activation
+    /// rows [`Kernels::matmul`] uses it. A shape whose shared memory the device does not give
+    /// a block (the large shape of the f16 paths on Turing) is left out, and the next one
+    /// takes its rows.
     pub fn prefill_shapes(&self, ty: GgmlType, path: PrefillPath) -> Result<Vec<PrefillShape>> {
         let Some(index) = types::index(ty) else {
             return Err(Error::Invalid {
@@ -989,12 +998,14 @@ impl Kernels {
         };
         let (table, kernels) = (TYPES[index].tile.table, &self.prefill.types[index]);
         let (path_index, elem) = (path.index(), path.value_bytes());
+        let kernels = kernels[path_index].as_ref().ok_or_else(|| no_variant(ty, path))?;
+        // The largest shape the device holds takes all the rows above the next one's.
+        let largest = (0..3).find(|shape| kernels[*shape].is_some()).unwrap_or(2);
         let up_to = [u32::MAX, MM_MEDIUM_ROWS, MM_SMALL_ROWS];
-        (0..3)
-            .map(|shape| {
+        (largest..3)
+            .filter_map(|shape| Some((shape, kernels[shape].as_ref()?)))
+            .map(|(shape, function)| {
                 let info = SHAPES[shape];
-                let function =
-                    &kernels[path_index].as_ref().ok_or_else(|| no_variant(ty, path))?[shape];
                 let shared_bytes = info.shared_bytes(elem, table);
                 let (registers, _) = function.resources()?;
                 Ok(PrefillShape {
@@ -1005,7 +1016,7 @@ impl Kernels {
                     registers,
                     blocks_per_sm: function
                         .blocks_per_multiprocessor(info.threads, shared_bytes)?,
-                    up_to_rows: up_to[shape],
+                    up_to_rows: if shape == largest { u32::MAX } else { up_to[shape] },
                 })
             })
             .collect()
@@ -1173,8 +1184,11 @@ impl Kernels {
             PrefillPath::Int8 => u64::from(n_in) * 9 / 8,
             PrefillPath::F16 | PrefillPath::F16Flush => u64::from(n_in) * 2,
         };
-        let shape = shape_index(n_rows);
-        let function = &kernels[path_index].as_ref().ok_or_else(|| no_variant(ty, path))?[shape];
+        let kernels = kernels[path_index].as_ref().ok_or_else(|| no_variant(ty, path))?;
+        // The shape for the rows, or the next smaller one the device holds.
+        let (shape, function) = (shape_index(n_rows)..3)
+            .find_map(|shape| Some((shape, kernels[shape].as_ref()?)))
+            .expect("the small shape is held");
         let shape_info = SHAPES[shape];
         let Shape { weight_rows, batch_rows, threads } = shape_info;
         let shared = shape_info.shared_bytes(elem, tile.table);
@@ -1298,6 +1312,28 @@ mod tests {
         for (i, a) in all.into_iter().enumerate() {
             for (j, b) in all.into_iter().enumerate() {
                 assert_eq!(a.and(b), all[i.max(j)]);
+            }
+        }
+    }
+
+    /// On Turing (64 KiB of shared memory per block) every type loads: the medium and small
+    /// shapes of every path fit, and the large shape of the f16 paths, which does not, leaves
+    /// its rows to the medium one. On the other classes (99 KiB) every shape fits.
+    #[test]
+    fn every_type_has_tile_kernels_on_turing() {
+        use super::{SHAPES, TYPES};
+        for t in TYPES {
+            for elem in [1, 2] {
+                if elem == 1 && !t.tile.int8 {
+                    continue;
+                }
+                let bytes = SHAPES.map(|shape| shape.shared_bytes(elem, t.tile.table));
+                assert!(bytes[1] <= crate::TURING_SHARED_PER_BLOCK, "{} {elem}: {bytes:?}", t.ty);
+                assert!(bytes[2] <= bytes[1], "{} {elem}: {bytes:?}", t.ty);
+                assert!(bytes[0] <= 101_376, "{} {elem}: {bytes:?}", t.ty);
+                if elem == 2 {
+                    assert!(bytes[0] > crate::TURING_SHARED_PER_BLOCK, "{} {elem}", t.ty);
+                }
             }
         }
     }

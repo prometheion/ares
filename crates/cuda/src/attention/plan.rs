@@ -147,9 +147,18 @@ impl AttnShape {
     }
 
     /// (warps sharing the vectors, cell groups, cells per chunk, helper warps, tiles of 8
-    /// vectors per warp or 0 for the orientation with the vectors as rows).
-    pub const fn layout(self) -> (u32, u32, u32, u32, u32) {
+    /// vectors per warp or 0 for the orientation with the vectors as rows) of the shape's
+    /// kernel for heads of `head_dim` values, as `kernels/attention.cu` builds it; `turing`
+    /// for the kernels' Turing paths ([`DeviceInfo::turing_paths`](crate::DeviceInfo)), whose
+    /// 64 KiB of shared memory per block take, at a head size of 256, chunks of 16 cells in one
+    /// cell group in the two smallest shapes and 4 warps (64 vectors) in the prompt kernel.
+    /// Decode48 and Wide64 do not fit there at all ([`AttnShape::vecs_held`]).
+    pub const fn layout(self, head_dim: u32, turing: bool) -> (u32, u32, u32, u32, u32) {
+        let small = turing && head_dim == 256;
         match self {
+            AttnShape::Decode8 if small => (1, 1, 16, 6, 1),
+            AttnShape::Decode16 if small => (1, 1, 16, 6, 2),
+            AttnShape::Prompt128 if small => (4, 1, 32, 0, 0),
             AttnShape::Decode8 => (1, 2, 32, 6, 1),
             AttnShape::Decode16 => (1, 2, 32, 6, 2),
             AttnShape::Decode48 => (3, 2, 32, 2, 2),
@@ -158,9 +167,32 @@ impl AttnShape {
         }
     }
 
-    pub const fn threads(self) -> u32 {
-        let (mt, cg, _, xw, _) = self.layout();
+    pub const fn threads(self, head_dim: u32, turing: bool) -> u32 {
+        let (mt, cg, _, xw, _) = self.layout(head_dim, turing);
         32 * (mt * cg + xw)
+    }
+
+    /// The vectors an item of this shape may have on a device whose blocks may ask for
+    /// `shared_limit` bytes of shared memory: [`AttnShape::max_vecs`] (fewer for the prompt
+    /// kernel with fewer warps), or 0 where the kernel does not fit (Decode48 and Wide64 on
+    /// Turing at a head size of 256). The planner cuts the items of more vectors by rows
+    /// ([`PlanConfig::held_vecs`]).
+    pub const fn vecs_held(self, head_dim: u32, turing: bool, shared_limit: u32) -> u32 {
+        if self.smem_bytes(head_dim, turing) > shared_limit {
+            return 0;
+        }
+        match self {
+            AttnShape::Prompt128 => 16 * self.layout(head_dim, turing).0,
+            _ => self.max_vecs(),
+        }
+    }
+
+    /// Whether the prompt kernel that computes the scores in integers (`ares_attn_d*_p128i`)
+    /// fits a device whose blocks may ask for `shared_limit` bytes: its queries take twice the
+    /// bytes of the f16 kernel's tiles. Where it does not (Turing at a head size of 256), the
+    /// f16 prompt kernel takes the converted items too.
+    pub const fn integer_prompt_fits(head_dim: u32, turing: bool, shared_limit: u32) -> bool {
+        Self::prompt_smem_bytes(head_dim, turing, true) <= shared_limit
     }
 
     pub fn kernel_name(self, head_dim: u32) -> String {
@@ -176,28 +208,21 @@ impl AttnShape {
 
     /// Bytes of shared memory per raw stage and side: the larger of a chunk of
     /// q8 rows and 16 rows of f16.
-    pub const fn rawcap(self, head_dim: u32) -> u32 {
-        let (_, _, chunk, _, _) = self.layout();
+    pub const fn rawcap(self, head_dim: u32, turing: bool) -> u32 {
+        let (_, _, chunk, _, _) = self.layout(head_dim, turing);
         let q8 = chunk * (head_dim / 32 * 34);
         let f16 = 16 * 2 * head_dim;
         (if q8 > f16 { q8 } else { f16 }).div_ceil(16) * 16
     }
 
     /// Dynamic shared memory of a launch: the layout of `attn_body` in
-    /// `kernels/attn_kernel.cuh`.
-    pub const fn smem_bytes(self, head_dim: u32) -> u32 {
-        let (mt, cg, chunk, _, nvw) = self.layout();
+    /// `kernels/attn_kernel.cuh`. For the prompt kernel that of its kernel with integer
+    /// scores, the larger of its two, except on Turing at a head size of 256, where that one
+    /// does not fit ([`AttnShape::integer_prompt_fits`]): there that of the f16 kernel.
+    pub const fn smem_bytes(self, head_dim: u32, turing: bool) -> u32 {
+        let (mt, cg, chunk, _, nvw) = self.layout(head_dim, turing);
         if let AttnShape::Prompt128 = self {
-            // `prompt_smem_bytes` of `kernels/attn_prompt.cuh`, the larger of its two kernels:
-            // the queries as integers (two bytes a value), two K tiles of codes, a V tile of
-            // f16, the scales of K of both tiles, and the tile mean of K as three rows of codes
-            // with a scale per group
-            return 128 * head_dim * 2
-                + 2 * chunk * head_dim
-                + chunk * head_dim * 2
-                + 2 * (head_dim / 32) * chunk * 4
-                + 3 * head_dim
-                + (head_dim / 32) * 4;
+            return Self::prompt_smem_bytes(head_dim, turing, !(turing && head_dim == 256));
         }
         let rows = if nvw > 0 {
             let r = mt * nvw * 8;
@@ -207,7 +232,7 @@ impl AttnShape {
         };
         let me = if rows <= 16 { 32 } else { 4 };
         (rows + 2 * chunk) * (head_dim + 8) * 2
-            + 4 * self.rawcap(head_dim)
+            + 4 * self.rawcap(head_dim, turing)
             + 3 * chunk * 3 * 4
             + 3 * (me + 1) * 4
             + rows * 4
@@ -215,6 +240,25 @@ impl AttnShape {
             + 16
             + mt * cg * nvw * 8 * 24 * 2
             + 64
+    }
+
+    /// `prompt_smem_bytes` of `kernels/attn_prompt.cuh`: with `integer` the queries as
+    /// integers (two bytes a value), two K tiles of codes, a V tile of f16, the scales of K of
+    /// both tiles, and the tile mean of K as three rows of codes with a scale per group;
+    /// otherwise the queries and a K and a V tile in f16.
+    pub const fn prompt_smem_bytes(head_dim: u32, turing: bool, integer: bool) -> u32 {
+        let (mt, _, chunk, _, _) = AttnShape::Prompt128.layout(head_dim, turing);
+        let queries = 16 * mt * head_dim * 2;
+        if integer {
+            queries
+                + 2 * chunk * head_dim
+                + chunk * head_dim * 2
+                + 2 * (head_dim / 32) * chunk * 4
+                + 3 * head_dim
+                + (head_dim / 32) * 4
+        } else {
+            queries + 2 * chunk * head_dim * 2
+        }
     }
 }
 
@@ -241,7 +285,25 @@ pub struct PlanConfig {
     /// after few cells (Flash-Next's), where more pieces than the budget's are not worth the
     /// partial states they reserve.
     pub prompt_waves: u32,
+    /// The vectors an item of each shape ([`AttnShape::ALL`]) may have on this device, at a
+    /// head size of 256 and of 128 ([`AttnShape::vecs_held`]): each shape's own
+    /// ([`AttnShape::max_vecs`]), except on Turing at 256, whose 64 KiB of shared memory per
+    /// block hold 64 vectors in the prompt kernel and none in Decode48 and Wide64. The planner
+    /// cuts an item of more vectors by rows (`fit_items`).
+    pub held_vecs: [[u32; 5]; 2],
 }
+
+/// Each shape's own vectors ([`AttnShape::max_vecs`]), at both head sizes.
+const ALL_VECS: [[u32; 5]; 2] = {
+    let own = [
+        AttnShape::ALL[0].max_vecs(),
+        AttnShape::ALL[1].max_vecs(),
+        AttnShape::ALL[2].max_vecs(),
+        AttnShape::ALL[3].max_vecs(),
+        AttnShape::ALL[4].max_vecs(),
+    ];
+    [own, own]
+};
 
 impl PlanConfig {
     pub fn for_multiprocessors(sm: u32) -> Self {
@@ -252,7 +314,35 @@ impl PlanConfig {
             min_shared_cells: 512,
             prompt_blocks: sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR,
             prompt_waves: PROMPT_WAVES,
+            held_vecs: ALL_VECS,
         }
+    }
+
+    /// [`PlanConfig::held_vecs`] for heads of `head_dim` values.
+    fn held(&self, head_dim: u32) -> [u32; 5] {
+        self.held_vecs[usize::from(head_dim != 256)]
+    }
+
+    /// The most items one item of the planner becomes when `fit_items` cuts it to
+    /// [`PlanConfig::held_vecs`], for `q_per_kv` vectors a row: 1 where every shape holds its
+    /// own vectors.
+    fn cut_items_bound(&self, q_per_kv: u32) -> u64 {
+        let g = q_per_kv.max(1);
+        let mut most = 1;
+        for held in self.held_vecs {
+            for (shape, own) in AttnShape::ALL.into_iter().enumerate() {
+                if held[shape] >= own.max_vecs() {
+                    continue;
+                }
+                let rows = (own.max_vecs() / g).max(1);
+                let per = match target_of(shape, g, held) {
+                    Some(target) => held[target] / g,
+                    None => continue,
+                };
+                most = most.max(u64::from(rows.div_ceil(per.max(1))));
+            }
+        }
+        most
     }
 
     /// The pieces the tiles of a prompt's rows ([`AttnShape::Prompt128`]) of a step may take
@@ -352,7 +442,8 @@ impl PlanConfig {
         let alone_pieces = budget.min(u64::from(self.max_pieces)) + runs;
         let pieces =
             self.prompt_budget(kv_heads) + tiles * (1 + runs) + u64::from(alone) * alone_pieces;
-        pieces * (48 * u64::from(kv_heads.max(1)) + 12) + rows * (16 + 8) + 4 * 16
+        let items = 48 * u64::from(kv_heads.max(1)) * self.cut_items_bound(q_per_kv);
+        pieces * (items + 12) + rows * (16 + 8) + 4 * 16
     }
 }
 
@@ -840,6 +931,7 @@ impl Planner {
             b.tile(s.table, s.row, 1, s.pos, pieces, false, 0, None);
         }
         let Builder { mut plan, groups, next_slot, .. } = b;
+        let groups = fit_items(groups, g, self.cfg.held(geo.head_dim));
         for (shape, mut items) in AttnShape::ALL.into_iter().zip(groups) {
             if items.is_empty() {
                 continue;
@@ -1070,6 +1162,48 @@ fn prompt_pieces(step: PromptTiles, budget: u32, most: u32, overhead: u64) -> u3
     let margin = if fewest < first { FEWER_PIECES_MARGIN } else { PIECE_MARGIN };
     let cheaper = step.cost(fewest, overhead) * margin <= step.cost(first, overhead) * (margin - 1);
     if cheaper { fewest } else { first }
+}
+
+/// The shape (index in [`AttnShape::ALL`]) that takes the items of shape `shape` whose vectors
+/// its kernel on this device does not hold (`held`, [`PlanConfig::held_vecs`]), `g` vectors a
+/// row: the shape itself where its kernel holds a row (the prompt kernel with fewer warps),
+/// else the largest smaller one that does. None where no shape holds a row.
+fn target_of(shape: usize, g: u32, held: [u32; 5]) -> Option<usize> {
+    if held[shape] >= g {
+        return Some(shape);
+    }
+    (0..shape).rev().find(|t| held[*t] >= g)
+}
+
+/// The items of `groups` cut to what this device's kernels of their shapes hold (`held`,
+/// [`PlanConfig::held_vecs`]; `g` vectors a row): an item of more vectors becomes items of as
+/// many of its rows as the kernel of its shape holds (`target_of`), the last one with the rest.
+/// The pieces, slots and flags stay, so each state slot of a row is still written by one item;
+/// the kernels read an item's rows from `row0` on. Where no shape holds a row the item stays,
+/// and its launch is refused (`AttentionKernels::attend`).
+fn fit_items(groups: [Vec<AttnItem>; 5], g: u32, held: [u32; 5]) -> [Vec<AttnItem>; 5] {
+    if held == ALL_VECS[0] {
+        return groups;
+    }
+    let mut out: [Vec<AttnItem>; 5] = Default::default();
+    for (shape, items) in groups.into_iter().enumerate() {
+        for item in items {
+            let target = target_of(shape, g, held);
+            match target {
+                Some(target) if item.n_rows * g > held[shape] => {
+                    let per = held[target] / g;
+                    let mut r = 0;
+                    while r < item.n_rows {
+                        let n = per.min(item.n_rows - r);
+                        out[target].push(AttnItem { row0: item.row0 + r, n_rows: n, ..item });
+                        r += n;
+                    }
+                }
+                _ => out[shape].push(item),
+            }
+        }
+    }
+    out
 }
 
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
@@ -1488,6 +1622,95 @@ mod tests {
         assert_eq!(cells, 240);
         assert_eq!(plan.rows[8].pos, 2500);
     }
+
+    /// [`PlanConfig::held_vecs`] of a Turing card (or a test build of its paths).
+    fn turing_vecs() -> [[u32; 5]; 2] {
+        [256, 128]
+            .map(|d| AttnShape::ALL.map(|s| s.vecs_held(d, true, crate::TURING_SHARED_PER_BLOCK)))
+    }
+
+    /// Turing's 64 KiB of shared memory per block: at a head size of 256 the prompt kernel
+    /// takes 64 vectors and Decode48 and Wide64 none; at 128 every shape holds its own; and
+    /// every kernel the host launches there fits. The other classes hold every shape.
+    #[test]
+    fn turing_holds_the_shapes_that_fit_its_shared_memory() {
+        assert_eq!(turing_vecs(), [[8, 16, 0, 0, 64], [8, 16, 48, 64, 128]]);
+        for d in [256, 128] {
+            for shape in AttnShape::ALL {
+                if shape.vecs_held(d, true, crate::TURING_SHARED_PER_BLOCK) > 0 {
+                    assert!(shape.smem_bytes(d, true) <= crate::TURING_SHARED_PER_BLOCK);
+                }
+                // 99 KiB, an RTX 30, 40 or 50 card
+                assert_eq!(shape.vecs_held(d, false, 101_376), shape.max_vecs(), "{shape:?} {d}");
+                assert_eq!(shape.layout(d, false), shape.layout(128, false));
+            }
+        }
+        assert!(!AttnShape::integer_prompt_fits(256, true, crate::TURING_SHARED_PER_BLOCK));
+        assert!(AttnShape::integer_prompt_fits(128, true, crate::TURING_SHARED_PER_BLOCK));
+        assert!(AttnShape::integer_prompt_fits(256, false, 101_376));
+        // The prompt kernel's queries at 256 fill Turing's limit exactly.
+        assert_eq!(AttnShape::Prompt128.smem_bytes(256, true), crate::TURING_SHARED_PER_BLOCK);
+        assert_eq!(AttnShape::Prompt128.threads(256, true), 128);
+        assert_eq!(AttnShape::Prompt128.threads(256, false), 256);
+    }
+
+    /// On Turing at a head size of 256 the items of a prompt, of a window and of a list of
+    /// ranges are cut by rows to the vectors the kernels there hold, with every cell and
+    /// state slot of a row as before; the plan of the other classes does not change.
+    #[test]
+    fn items_are_cut_to_the_vectors_turing_holds() {
+        for (q_per_kv, rows) in [(6u32, 64u32), (8, 40), (5, 50), (9, 30), (16, 20)] {
+            let geo = CacheGeometry { q_per_kv, ..geometry() };
+            let mut plans = Vec::new();
+            for held_vecs in [PlanConfig::for_multiprocessors(28).held_vecs, turing_vecs()] {
+                let cfg = PlanConfig { held_vecs, ..PlanConfig::for_multiprocessors(28) };
+                let mut tables = Vec::new();
+                let mut want = Vec::new();
+                let mut planner = Planner::new(geo, cfg, rows + 8 + 1);
+                // a prompt of `rows` rows from cell 4096 on (32-aligned: the prompt kernel)
+                let entries: Vec<u32> = (0..80u32)
+                    .map(|e| if e == 0 || e >= 70 { 500 + e } else { e | CONVERTED_BIT })
+                    .collect();
+                planner.dense(0, &entries, 0, rows, 4096);
+                want.extend((0..rows).map(|i| window(0, 4096 + i)));
+                tables.extend(&entries);
+                // a window of 8 rows alone (Decode48 and Wide64 where they run)
+                let other: Vec<u32> = (0..40u32).map(|e| (3000 + e) | CONVERTED_BIT).collect();
+                planner.window(80, &other, rows, 8, 3000, None);
+                want.extend((0..8).map(|i| window(80, 3000 + i)));
+                tables.extend(&other);
+                // one row that sees a list of ranges
+                let third: Vec<u32> = (0..20u32).map(|e| (6000 + e) | CONVERTED_BIT).collect();
+                let ranges: Vec<Range<u32>> = (0..60u32).map(|i| i * 40..i * 40 + 4).collect();
+                planner.sparse(120, &third, rows + 8, 2500, &ranges);
+                want.push((120, 2500, ranges));
+                tables.extend(&third);
+                let plan = planner.finish();
+                check(&plan, &geo, &tables, &want);
+                let held = held_vecs[0];
+                for (shape, range) in &plan.groups {
+                    let index = AttnShape::ALL.iter().position(|s| s == shape).unwrap();
+                    for item in &plan.items[range.clone()] {
+                        assert!(
+                            item.n_rows * q_per_kv <= held[index],
+                            "G {q_per_kv}: {shape:?} with {} rows",
+                            item.n_rows
+                        );
+                    }
+                }
+                let items = plan.items.len() as u64;
+                plans.push((plan.state_slots, plan.rows.clone(), items));
+            }
+            // The same rows and slots, in as many more items as the bound allows.
+            let (slots, rows_of, items) = &plans[0];
+            let (turing_slots, turing_rows, turing_items) = &plans[1];
+            assert_eq!((slots, rows_of), (turing_slots, turing_rows), "G {q_per_kv}");
+            let cfg =
+                PlanConfig { held_vecs: turing_vecs(), ..PlanConfig::for_multiprocessors(28) };
+            assert!(*turing_items <= items * cfg.cut_items_bound(q_per_kv), "G {q_per_kv}");
+            assert!(turing_items > items, "G {q_per_kv}: nothing was cut");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1533,7 +1756,7 @@ mod bound_tests {
             for (kv_heads, q_per_kv, sms) in
                 [(1, 6, 28), (3, 6, 28), (4, 6, 46), (2, 8, 34), (1, 4, 46)]
             {
-                for mean in [false, true] {
+                for (mean, turing) in [(false, false), (true, false), (false, true), (true, true)] {
                     let format = if mean { CacheFormat::Q5 } else { CacheFormat::Q8 };
                     let geo = CacheGeometry {
                         k: format,
@@ -1544,7 +1767,16 @@ mod bound_tests {
                         first_kv_head: 0,
                         q_per_kv,
                     };
-                    let cfg = PlanConfig::for_multiprocessors(sms);
+                    // Turing's kernels at 256 hold fewer vectors: the planner cuts more items.
+                    let held_vecs = if turing {
+                        [256, 128].map(|d| {
+                            AttnShape::ALL
+                                .map(|s| s.vecs_held(d, true, crate::TURING_SHARED_PER_BLOCK))
+                        })
+                    } else {
+                        ALL_VECS
+                    };
+                    let cfg = PlanConfig { held_vecs, ..PlanConfig::for_multiprocessors(sms) };
                     let bound = cfg.state_slots_bound(
                         kv_heads, q_per_kv, max_rows, alone_rows, sequences, mean,
                     );
