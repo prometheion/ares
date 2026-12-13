@@ -242,12 +242,19 @@ impl Rig {
             self.store.poll().unwrap();
             self.store.device_mut(0).run(usize::MAX);
             self.store.poll().unwrap();
-            if self.store.is_settled() {
+            if self.settled() {
                 return;
             }
             assert!(Instant::now() < deadline, "the store does not settle: {:?}", self.store);
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// Whether nothing is wanted and the device has run what the store gave it. The store is
+    /// settled once it has enqueued its last operation, which a poll may do (a record it
+    /// publishes for a read that has just finished), so the device's queue counts too (#296).
+    pub fn settled(&self) -> bool {
+        self.store.is_settled() && self.store.device(0).waiting() == 0
     }
 
     /// Lets reads finish and the device run until nothing is on its way
@@ -258,7 +265,7 @@ impl Rig {
             self.store.poll().unwrap();
             self.store.device_mut(0).run(usize::MAX);
             self.store.poll().unwrap();
-            if self.store.is_quiet() {
+            if self.store.is_quiet() && self.store.device(0).waiting() == 0 {
                 return;
             }
             assert!(Instant::now() < deadline, "the store does not settle: {:?}", self.store);

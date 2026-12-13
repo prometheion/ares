@@ -100,6 +100,31 @@ fn a_miss_is_read_where_it_lies_in_ram_and_is_not_uploaded() {
 }
 
 #[test]
+fn the_rig_is_settled_only_once_the_device_has_the_records_a_poll_published() {
+    // #296: a read that finished between the device's run and the last poll of a round of
+    // `Rig::settle` had its record published by that poll; the store was settled, the device
+    // had not run the record yet, and the test read no record. Polling alone, with the device
+    // standing still, forces that order.
+    let mut rig = rig_in_ram(3, 4, None, |_| {});
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 1, &[5]), LAYERS);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !rig.store.is_settled() {
+        assert!(Instant::now() < deadline, "the reads do not finish: {:?}", rig.store);
+        rig.store.poll().unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let on_device = (0..LAYERS).all(|l| rig.store.device(0).far_record(l, 5).is_some());
+    assert!(on_device || !rig.settled(), "settled with records the device has not run");
+    rig.settle();
+    for layer in 0..LAYERS {
+        assert_read_in_ram(&rig, layer, 5);
+    }
+    rig.store.end_step().unwrap();
+    rig.settle();
+}
+
+#[test]
 fn published_experts_keep_their_slots_and_the_coldest_give_way_to_reads() {
     // Four RAM slots a layer; one of them is kept free of records between steps.
     let mut rig = rig_in_ram(3, 4, None, recent_first);
