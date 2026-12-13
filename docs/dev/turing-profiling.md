@@ -14,7 +14,8 @@ such a card.
 ```sh
 export ARES_CUDA_ARCHS=75          # or 75,86,89,120 beside the other classes
 cargo build --release -p ares-server
-cuobjdump -lelf target/release/build/ares-cuda-*/out/*.fatbin   # sm_75 code in every module
+# sm_75 code in every module (the build script writes them to target/release/build/ares-cuda/<hash>/out/)
+find target/release/build -path '*ares-cuda*' -name '*.fatbin' -exec cuobjdump -lelf {} +
 ```
 
 The build warns that 7.5 is untested. The load log names the device as
@@ -34,9 +35,13 @@ Run the tests one card at a time, each with `--test-threads=1` (the variables ar
    --test mesh_merge`: the attention in every shape Turing holds (at a head size of 256 the
    planner cuts the items of Decode48 and Wide64 into Decode16's and the prompt kernel takes 64
    vectors), the experts, the qwen4exp kernels, the sampler and the image tower.
-3. With `ARES_TEST_QWEN35_0_8B` named: `cargo test -p ares-model --test qwen35_device --test
-   qwen35_device_runtime` (a dense model end to end against the reference), and with
-   `ARES_TEST_QWEN4_35B` (and `ARES_TEST_FLASH_NEXT` where it fits): `--test qwen4exp_device
+3. With `ARES_TEST_QWEN35_0_8B` and `ARES_TEST_QWEN35_CAPTURE` named: `cargo test -p
+   ares-model --test qwen35_device --test qwen35_device_runtime` (a dense model end to end
+   against the reference). The capture is what llama.cpp computes for the 0.8B, block by block,
+   made on the CPU by `crates/model/tools/capture` ([its README](../../crates/model/tools/capture/README.md), about 0.8 GB). Without it every
+   test of `qwen35_device` and four of `qwen35_device_runtime` return at once and report `ok`
+   with nothing run: with `-- --nocapture`, no line may say `skipped: set ... to run this
+   test`. Then, with `ARES_TEST_QWEN4_35B` (and `ARES_TEST_FLASH_NEXT` where it fits): `--test qwen4exp_device
    --test qwen4exp_gpu --test qwen4exp_real`.
 4. `ares --self-check quick` with a models directory: the 0.8B against the CPU reference on the
    card, and a summary to send.
