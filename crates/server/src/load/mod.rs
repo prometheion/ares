@@ -509,8 +509,9 @@ pub(crate) mod outlook {
         devices: &[DeviceFacts],
         peers: bool,
         drafter_bytes: u64,
+        backend: crate::plan::Backend,
     ) -> Result<Experts, LoadError> {
-        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes)
+        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes, backend)
     }
 
     /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.

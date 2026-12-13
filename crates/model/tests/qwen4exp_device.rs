@@ -1026,7 +1026,7 @@ fn experts_uploaded_for_a_step_change_nothing() {
 #[test]
 fn experts_uploaded_for_a_step_change_nothing_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
-    let worst = run_with_misses(&[device.clone()], Serve::Stream);
+    let worst = run_with_misses(std::slice::from_ref(device), Serve::Stream);
     assert_eq!(worst, 0.0);
 }
 
@@ -1367,7 +1367,7 @@ fn experts_computed_on_the_cpu_change_nothing() {
 fn experts_computed_on_the_cpu_change_nothing_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
     for serve in [Serve::Cpu, Serve::Measured] {
-        let [experts, core, residual] = layers_with_misses(&[device.clone()], serve);
+        let [experts, core, residual] = layers_with_misses(std::slice::from_ref(device), serve);
         assert_eq!(core, 0.0, "{serve:?}");
         assert!(experts < 1e-2, "{serve:?}: experts {experts:.2e}");
         assert!(residual < 1e-2, "{serve:?}: residual {residual:.2e}");

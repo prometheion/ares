@@ -44,6 +44,20 @@ pub trait MixtureGpu: SlotMemory {
     /// ([`MixtureGpu::route_between`]).
     const EXCHANGE: bool;
 
+    /// Whether the attention reads K and V where they lie in page-locked RAM (the far pool,
+    /// `blocks/far.rs`, [`Options::near_pages`](super::Options::near_pages)); where not, the K
+    /// and V of every page lie in VRAM.
+    const KV_IN_RAM: bool;
+
+    /// Whether the model's drafters (the MTP block, a DFlash drafter) run on devices of this
+    /// backend.
+    const DRAFTS: bool;
+
+    /// Whether the backend has the many-row expert kernels (`ExpertRowKernels`) a step of more
+    /// than `MAX_BATCH` rows takes; where not, every step takes at most that many rows and a
+    /// prompt goes through the decode kernels a step at a time.
+    const EXPERT_ROWS: bool;
+
     /// The kernels of [`Q4`] on `device`.
     #[doc(hidden)]
     fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
@@ -130,6 +144,9 @@ impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
     const PAGEABLE_COPIES: bool = true;
     const EXCHANGE: bool = true;
+    const KV_IN_RAM: bool = true;
+    const DRAFTS: bool = true;
+    const EXPERT_ROWS: bool = true;
 
     fn open_cuda(
         model: &Qwen4Exp<Self>,
@@ -227,6 +244,13 @@ impl MixtureGpu for Vulkan {
     const PAGEABLE_COPIES: bool = false;
     // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
     const EXCHANGE: bool = false;
+    // Vulkan's attention has no far pool (`ares_vulkan` refuses one by name).
+    const KV_IN_RAM: bool = false;
+    // The MTP block keeps rows in mapped page-locked memory ([`MixtureGpu::mapped_pinned`]);
+    // DFlash's kernels are CUDA's.
+    const DRAFTS: bool = false;
+    // `ares_gpu::NoExpertRows`: refused by name at load.
+    const EXPERT_ROWS: bool = false;
 
     fn open_cuda(
         _model: &Qwen4Exp<Self>,

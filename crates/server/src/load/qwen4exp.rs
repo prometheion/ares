@@ -23,15 +23,15 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, Device};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
-use ares_gpu::Cuda;
+use ares_gpu::GpuDevice;
 use ares_model::qwen3vl::Projector;
 use ares_model::qwen4exp::device::{
-    DeviceMemory, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp, RoleMemory,
-    Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes, near_price,
-    page_parts, page_parts_for, place, place_for, profile_key, reads_layer_by_layer, slot_floors,
-    step_rows, step_rows_for, tier_want,
+    DeviceMemory, MixtureGpu, ModelOptions, OpenError, Options, Placement, PruneSetup, Qwen4Exp,
+    RoleMemory, Spread, TensorChoice, batch_rows, drafter_bytes, memory_of, mtp_page_bytes,
+    near_price, page_parts, page_parts_for, place, place_for, profile_key, reads_layer_by_layer,
+    slot_floors, step_rows, step_rows_for, tier_want,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_runtime::Model;
@@ -39,7 +39,7 @@ use ares_runtime::expert_store::ExpertNeighbours;
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
-    DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
+    DeviceFacts, Devices, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
 use super::files::{MtpFiles, chat_options, drafter_files, open_projector, read_vocabulary};
 use super::products::{experts_line, mixer_reads_line, products_line};
@@ -123,22 +123,59 @@ pub(super) fn load(
         config.n_ctx,
     );
     let asked = Asked::read(&gguf, &config, options, false)?;
-    let parallel = asked.parallel;
 
     // The devices, and how the model is spread over them.
-    let OnDevices { held, spread, why_split, tower_at } = hold_and_spread(options, &asked)?;
-    let devices: Vec<Device> = held
-        .iter()
-        .map(|h| h.device.cuda().cloned())
-        .collect::<Option<_>>()
-        .ok_or_else(|| refuse("a qwen4exp model does not run on Vulkan yet: --backend cuda"))?;
+    let on = hold_and_spread(options, &asked)?;
+    let loading = Loading { gguf, options, site, stop, begun, config, asked };
+    match Devices::of(&on.held) {
+        Devices::Cuda(devices) => load_on::<ares_cuda::Device>(loading, on, devices),
+        Devices::Vulkan(devices) => load_on::<ares_vulkan::Device>(loading, on, devices),
+    }
+}
+
+/// What a load has before its devices are known: the file, the options, and what was asked.
+struct Loading<'a> {
+    gguf: Gguf,
+    options: &'a LoadOptions,
+    site: &'a Site,
+    stop: &'a Arc<AtomicBool>,
+    begun: Instant,
+    config: Config,
+    asked: Asked,
+}
+
+/// The load of [`load`] on `devices` of one backend.
+fn load_on<D: GpuDevice>(
+    loading: Loading<'_>,
+    on: OnDevices,
+    devices: Vec<D>,
+) -> Result<Loaded, LoadError>
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let Loading { gguf, options, site, stop, begun, config, asked } = loading;
+    let OnDevices { held, spread, why_split, tower_at } = on;
+    let parallel = asked.parallel;
+    let mut asked = asked;
+    if !<D::Gpu as MixtureGpu>::DRAFTS && asked.drafts() {
+        let why = format!(
+            "a mixture's drafters are not built on {} yet (the MTP block keeps rows in memory \
+             the device writes in place)",
+            <D::Gpu as ares_gpu::Gpu>::NAME
+        );
+        if options.drafters.is_some() || options.draft_vocabulary.is_some() {
+            return Err(refuse(format!("--drafters: {why}; load it without drafters")));
+        }
+        tracing::info!("drafters: none: {why}");
+        (asked.mtp, asked.dflash, asked.drafter_bytes) = (None, None, 0);
+    }
     // How two devices share every layer is measured at load, and the state of
     // a sequence is laid out by it: the prompt cache on SSD keeps state that
     // another load reads only with the same split. With `--cache` the split
     // measured once for this model on these devices is kept next to the
     // stores and taken again; every placement of one load takes one split.
     let saved = options.cache.as_ref().and_then(|dir| {
-        let saved = SavedSpread::read(dir, &options.model, &devices)?;
+        let saved = SavedSpread::read::<D::Gpu>(dir, &options.model, &devices)?;
         tracing::info!(
             "plan: the split of the two devices is the one measured before for the prompt \
              cache's state on SSD ({})",
@@ -152,9 +189,20 @@ pub(super) fn load(
     };
     // The rows of a step in the memory the parts keep: the devices decide, by
     // the memory a step's scratch may take, unless --ubatch-size says.
+    let wide = <D::Gpu as MixtureGpu>::EXPERT_ROWS;
+    for (rows, option) in [(options.ubatch, "--ubatch-size"), (options.batch, "--batch-size")] {
+        if let Some(rows) = rows.filter(|rows| !wide && *rows > MAX_ROWS) {
+            return Err(refuse(format!(
+                "{option} {rows}: a mixture's steps on {} take {MAX_ROWS} rows at most (its \
+                 many-row expert kernels are not built there)",
+                <D::Gpu as ares_gpu::Gpu>::NAME
+            )));
+        }
+    }
     let own_rows = match options.ubatch {
         Some(rows) => rows,
-        None => step_rows::<Cuda>(
+        None if !wide => MAX_ROWS,
+        None => step_rows::<D::Gpu>(
             &Gguf::open(&options.model)?,
             &devices,
             &Options {
@@ -167,7 +215,7 @@ pub(super) fn load(
         )
         .map_err(model_error)?,
     };
-    let planning = Planning {
+    let planning = Planning::<D::Gpu> {
         options,
         site,
         asked: &asked,
@@ -188,7 +236,7 @@ pub(super) fn load(
     let opts =
         ModelOptions { pass_rows, ..planning.session(longest, pages, near, spread, max_rows) };
     if let (Some(dir), None, Some(tensor)) = (&options.cache, &saved, &placement.tensor) {
-        SavedSpread::write(dir, &options.model, &devices, &tensor.choice);
+        SavedSpread::write::<D::Gpu>(dir, &options.model, &devices, &tensor.choice);
     }
     log_split(&held, &placement, why_split);
     log_context(options, context.tokens, &context.why, pages, longest, parallel);
@@ -426,13 +474,13 @@ impl Asked {
     /// `model` with what was asked of it besides its options: the usage
     /// profile of its experts, the draft vocabulary, the drafters and the
     /// projector, whose tower runs on device `tower_at` of `held`.
-    fn attach(
+    fn attach<B: MixtureGpu>(
         self,
-        mut model: Qwen4Exp,
+        mut model: Qwen4Exp<B>,
         options: &LoadOptions,
         held: &[Held],
         tower_at: Option<usize>,
-    ) -> Result<Qwen4Exp, LoadError> {
+    ) -> Result<Qwen4Exp<B>, LoadError> {
         if let Some(dir) = profile_dir(options) {
             model = model.with_usage_profile(&dir, Arc::new(|line| tracing::warn!("{line}")));
         }
@@ -482,14 +530,25 @@ struct OnDevices {
 /// device the image tower runs on, whose VRAM is held back before anything
 /// is planned (the expert slots take less).
 fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, LoadError> {
-    // Refused before a device is opened: the hold of Vulkan devices would measure their
-    // attention kernels, and the links of several would be asked of the CUDA driver.
     let backend = backend(options)?;
+    // Refused before a device is opened: several Vulkan devices are no split of a mixture
+    // that is held to the reference yet, and the image tower is CUDA's.
     if backend == Backend::Vulkan {
-        return Err(refuse(
-            "a qwen4exp model (Qwen3.8-Flash-Next, Qwen4-35B-A3B) does not run on Vulkan yet: it \
-             runs on CUDA devices (--backend cuda)",
-        ));
+        if matches!(options.split, Some(SplitKind::Tensor | SplitKind::Layer))
+            || (options.devices.as_ref().is_some_and(|d| d.len() > 1)
+                && options.split != Some(SplitKind::Single))
+        {
+            return Err(refuse(
+                "a mixture over several Vulkan devices is not built yet (its split by layers is \
+                 not held to the reference there): name one device with --devices, or \
+                 --split single",
+            ));
+        }
+        if asked.projector.is_some() {
+            return Err(refuse(
+                "the image tower is not built on Vulkan yet: load the model without --mmproj",
+            ));
+        }
     }
     let (_, mut held) = hold_devices_on(options, backend)?;
     match options.split {
@@ -513,6 +572,17 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         let keep = held.swap_remove(most);
         held = vec![keep];
     }
+    if backend == Backend::Vulkan && held.len() > 1 {
+        // Every Vulkan device the backend found, with --devices naming none: the one with the
+        // most room holds the model.
+        let most = (0..held.len()).max_by_key(|i| held[*i].room).unwrap_or(0);
+        tracing::info!(
+            "plan: one Vulkan device of {}, the one with the most room (a mixture over several \
+             Vulkan devices is not built yet)",
+            held.len()
+        );
+        held = vec![held.swap_remove(most)];
+    }
     let (spread, why_split) = match options.split {
         Some(SplitKind::Tensor) => {
             (Spread::Tensor { mixer: None, core_share: None, shared_on_mixer: None }, "as asked")
@@ -530,7 +600,9 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
     if let (Some(t), Some(projector)) = (tower_at, &asked.projector) {
         held[t].room = held[t].room.saturating_sub(projector.vram_bytes());
     }
-    describe_links(&held)?;
+    if backend == Backend::Cuda {
+        describe_links(&held)?;
+    }
     Ok(OnDevices { held, spread, why_split, tower_at })
 }
 
@@ -553,17 +625,17 @@ struct Context {
 
 /// What a load plans with: what was asked, the devices, and the rows of a
 /// step in the parts' own memory.
-struct Planning<'a> {
+struct Planning<'a, B: MixtureGpu> {
     options: &'a LoadOptions,
     site: &'a Site,
     asked: &'a Asked,
     held: &'a [Held],
-    devices: &'a [Device],
+    devices: &'a [B::Device],
     own_rows: u32,
     model_context: u32,
 }
 
-impl Planning<'_> {
+impl<B: MixtureGpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
     /// them in VRAM), spread as `spread`, with steps of up to `max_rows` rows.
     fn session(
@@ -612,7 +684,7 @@ impl Planning<'_> {
     /// device ([`place`]).
     fn place(&self, opts: &ModelOptions) -> Result<(Placement, Vec<u64>), LoadError> {
         let gguf = Gguf::open(&self.options.model)?;
-        place::<Cuda>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
+        place::<B>(&gguf, self.devices, opts).map_err(|e| self.named_split(e))
     }
 
     /// The context: the operator's (`--context`, for all sequences together;
@@ -647,7 +719,7 @@ impl Planning<'_> {
         let trial_options =
             self.session(trial, plan::pool_pages(trial, parallel), None, spread, self.own_rows);
         let (placement, page_bytes) =
-            place::<Cuda>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
+            place::<B>(&gguf, self.devices, &trial_options).map_err(|e| self.named_split(e))?;
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
         // The pools of the trial are slots again.
@@ -659,8 +731,11 @@ impl Planning<'_> {
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
         let floors = slot_floors(config, &placement);
-        let parts = page_parts::<Cuda>(&gguf, self.devices, &trial_options, &placement)
+        let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
+        if !B::KV_IN_RAM {
+            return self.context_in_vram((&slots, &floors), &parts, spread);
+        }
         // The MTP block's K and V of a far page lie in host memory beside the model's.
         let block = match self.asked.mtp {
             Some(_) => mtp_page_bytes(config, &trial_options.part).map_err(model_error)?,
@@ -807,6 +882,89 @@ impl Planning<'_> {
         })
     }
 
+    /// [`Planning::context`] on devices whose attention reads no K and V in RAM
+    /// ([`MixtureGpu::KV_IN_RAM`]: Vulkan's has no far pool yet): the K and V of every page lie
+    /// in VRAM beside the indexer's keys, in the room above the slots' floors (`slots` and
+    /// `floors` per device of the trial placement, `parts` what a page takes there in K and V
+    /// and in keys), at the share the keys alone take elsewhere; the RAM holds none of them.
+    fn context_in_vram(
+        &self,
+        (slots, floors): (&[u64], &[u64]),
+        parts: &[(u64, u64)],
+        spread: Spread,
+    ) -> Result<Context, LoadError> {
+        let (parallel, model_context) = (self.asked.parallel, self.model_context);
+        let asked = self.options.context;
+        let wanted = plan::pool_pages(asked.unwrap_or(model_context), parallel);
+        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
+        let whole: Vec<(u64, u64)> = parts.iter().map(|(kv, keys)| (*kv, kv + keys)).collect();
+        let fit = plan::key_pages(slots, floors, &whole, share);
+        let plan = plan::ContextPlan::new(asked, model_context, fit, parallel, None);
+        let numbers = || {
+            join(
+                self.held.iter().zip(slots.iter().zip(floors)).zip(&whole).map(
+                    |((h, (room, floor)), (_, page))| {
+                        format!(
+                            "device {} has {} for expert slots, K, V and keys, of which the \
+                             fewest slots its layers need take {} and K, V and keys {}",
+                            h.device.ordinal(),
+                            Bytes(*room),
+                            Bytes(*floor),
+                            Bytes(page * u64::from(wanted))
+                        )
+                    },
+                ),
+                "; ",
+            )
+        };
+        if asked.is_some() && fit < wanted {
+            let error = refuse(format!(
+                "--context {}: the devices have no room for the K, V and keys of so many tokens \
+                 next to the experts' slots, all in VRAM on {} ({}); name a smaller context",
+                plan.wanted,
+                B::NAME,
+                numbers()
+            ));
+            return Err(short(self.site, error));
+        }
+        if let Some(least) = plan.too_short() {
+            let error = refuse(format!(
+                "the devices have room for the K, V and keys of {} tokens beside the experts' \
+                 slots, all in VRAM on {}, fewer than the {least} a model is served with; name a \
+                 smaller context with --context to take it all the same ({})",
+                plan.context(),
+                B::NAME,
+                numbers()
+            ));
+            return Err(short(self.site, error));
+        }
+        let all = plan::pool_pages(plan.context(), parallel);
+        tracing::info!(
+            "plan: the context takes {} of the bytes for expert slots (K, V and the indexer's \
+             keys of every page, all in VRAM: {} reads no K and V in RAM yet; at least {} stay \
+             for the fewest slots each layer needs)",
+            join(
+                whole.iter().zip(slots).map(|((_, page), room)| format!(
+                    "{} of {}",
+                    Bytes(page * u64::from(all)),
+                    Bytes(*room)
+                )),
+                " and "
+            ),
+            B::NAME,
+            join(floors.iter().map(|b| Bytes(*b).to_string()), " and "),
+        );
+        Ok(Context {
+            tokens: plan.context(),
+            pages: all,
+            near: None,
+            far_most: 0,
+            far_page: 0,
+            why: plan.why(),
+            spread,
+        })
+    }
+
     /// The first pages of K and V that stay in VRAM ([`plan::near_pages`]): measured on every
     /// device with attention layers of the trial `placement` (`slots` and `floors` per device,
     /// `parts` what a page takes there in K and V and in the indexer's keys), at most page 0 and
@@ -860,7 +1018,7 @@ impl Planning<'_> {
         let mut said = Vec::new();
         for (d, (kv, keys)) in parts.iter().enumerate().filter(|(_, (kv, _))| *kv > 0) {
             let ordinal = self.held[d].device.ordinal();
-            match near_price::<Cuda>(&self.devices[d], config, self.asked.kv, expert) {
+            match near_price::<B>(&self.devices[d], config, self.asked.kv, expert) {
                 Ok(price) => {
                     let layers = (*kv / price.layer_bytes.max(1)) as u32;
                     let miss = plan::miss_price(price.upload, expert, held, drive_rate);
@@ -983,12 +1141,20 @@ impl Planning<'_> {
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
         let own = self.session(longest, pages, near, spread, own_rows);
+        if !B::EXPERT_ROWS {
+            tracing::info!(
+                "steps of up to {own_rows} rows: the many-row expert kernels are not built on \
+                 {}, so a prompt goes through the decode kernels {own_rows} rows a step",
+                B::NAME
+            );
+            return Ok((spread, own_rows, 0));
+        }
         let passes = reads_layer_by_layer(&own.part, self.asked.dflash.is_some());
         let (max_rows, pass_rows) = if passes {
             (own_rows, batch.unwrap_or(DEFAULT_PASS).max(own_rows))
         } else {
             let asked = batch.unwrap_or(DEFAULT_BATCH).max(own_rows);
-            let max_rows = batch_rows::<Cuda>(
+            let max_rows = batch_rows::<B>(
                 &Gguf::open(&self.options.model)?,
                 self.devices,
                 &own,
@@ -1116,10 +1282,22 @@ pub(super) fn outlook(
     devices: &[DeviceFacts],
     peers: bool,
     drafter_bytes: u64,
+    backend: Backend,
 ) -> Result<Outlook, LoadError> {
     let failed = |e: OpenError| match e.is_no_room() {
         true => LoadError::NoRoom(e.to_string()),
         false => LoadError::Model(e.to_string()),
+    };
+    // On Vulkan as a load there: one device, the one with the most room; steps of at most
+    // `MAX_ROWS` rows; K and V in VRAM; no drafter.
+    let vulkan = backend == Backend::Vulkan;
+    if vulkan && drafter_bytes > 0 {
+        return Err(refuse("a mixture's drafters are not built on Vulkan yet"));
+    }
+    let most = (0..devices.len()).max_by_key(|d| devices[*d].room).unwrap_or(0);
+    let (devices, peers) = match vulkan {
+        true => (devices.get(most..=most).unwrap_or(devices), false),
+        false => (devices, peers),
     };
     let config = mixture_config(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
@@ -1149,6 +1327,7 @@ pub(super) fn outlook(
         .collect();
     let rows = match options.ubatch {
         Some(rows) => rows,
+        None if vulkan => MAX_ROWS,
         None => step_rows_for(&config, &total, &base).map_err(failed)?,
     };
     let base = Options { max_rows: rows, own_rows: rows, ..base };
@@ -1177,10 +1356,12 @@ pub(super) fn outlook(
         .collect();
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
-    let fit = plan::key_pages(&slots, &floors, &parts, share);
+    // On Vulkan a page's K and V lie in VRAM with its keys.
+    let in_vram: Vec<(u64, u64)> = parts.iter().map(|(kv, keys)| (*kv, kv + keys)).collect();
+    let fit = plan::key_pages(&slots, &floors, if vulkan { &in_vram } else { &parts }, share);
     // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
     // VRAM alone bound its context.
-    let ram = options.ram.map(|_| {
+    let ram = options.ram.filter(|_| !vulkan).map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
         let context = options.context.unwrap_or(model_context);
         // The drafters' files are not open here: the MTP block's experts count in
@@ -1203,7 +1384,7 @@ pub(super) fn outlook(
         return Err(LoadError::NoRoom(why));
     }
     let kv_ram = ram.map_or(0, |ram| ram.bytes(all));
-    let near = 1.min(all);
+    let near = if vulkan { all } else { 1.min(all) };
     let opts = Options {
         cells: context.context().min(model_context),
         pool_pages: all,
@@ -1323,7 +1504,12 @@ fn log_drafting(asked: &Asked) {
 /// planned (`own_rows` in the parts' own memory, `max_rows` on lent VRAM,
 /// `pass_rows` of a pass, 0 for none). Nothing when it is what the plan's
 /// line said.
-fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u32) {
+fn log_steps_taken<B: MixtureGpu>(
+    model: &Qwen4Exp<B>,
+    own_rows: u32,
+    max_rows: u32,
+    pass_rows: u32,
+) {
     let planned = if pass_rows > own_rows { pass_rows } else { max_rows };
     if model.max_rows() == planned {
         return;
@@ -1355,8 +1541,8 @@ fn log_steps_taken(model: &Qwen4Exp, own_rows: u32, max_rows: u32, pass_rows: u3
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
-fn log_taken(
-    model: &Arc<Qwen4Exp>,
+fn log_taken<B: MixtureGpu>(
+    model: &Arc<Qwen4Exp<B>>,
     config: &Config,
     held: &[Held],
     asked_ram: Option<u64>,
@@ -1594,18 +1780,18 @@ impl SavedSpread {
         dir.join(format!("{stem}.split"))
     }
 
-    fn devices(devices: &[Device]) -> String {
-        join(devices.iter().map(|d| d.info().name.clone()), ", ")
+    fn devices<B: MixtureGpu>(devices: &[B::Device]) -> String {
+        join(devices.iter().map(|d| B::identity(d).0), ", ")
     }
 
     /// The split kept for `model` on `devices`, if there is one for them.
-    fn read(dir: &Path, model: &Path, devices: &[Device]) -> Option<Self> {
+    fn read<B: MixtureGpu>(dir: &Path, model: &Path, devices: &[B::Device]) -> Option<Self> {
         let file = Self::file(dir, model);
         let text = std::fs::read_to_string(&file).ok()?;
         let value = |key: &str| {
             text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' ').map(str::trim))
         };
-        if devices.len() < 2 || value("devices")? != Self::devices(devices) {
+        if devices.len() < 2 || value("devices")? != Self::devices::<B>(devices) {
             return None;
         }
         let choice = TensorChoice {
@@ -1619,11 +1805,16 @@ impl SavedSpread {
 
     /// Keeps `choice` for `model` on `devices`; a file that cannot be written
     /// costs the next load the measurement, which the log says.
-    fn write(dir: &Path, model: &Path, devices: &[Device], choice: &TensorChoice) {
+    fn write<B: MixtureGpu>(
+        dir: &Path,
+        model: &Path,
+        devices: &[B::Device],
+        choice: &TensorChoice,
+    ) {
         let file = Self::file(dir, model);
         let text = format!(
             "devices {}\nmixer {}\ncore_share {}\nshared_on_mixer {}\n",
-            Self::devices(devices),
+            Self::devices::<B>(devices),
             choice.mixer,
             choice.core_share,
             choice.shared_on_mixer

@@ -627,7 +627,17 @@ by default split by layers), the split by layers over Vulkan devices (with the R
 the RTX 3060 the second device's attention layers differ from the reference once a step's rows
 select among blocks; the other order holds to it), mapped page-locked memory (the MTP block's
 kept rows, the mailbox), K and V beyond VRAM, the image tower. Not built: the host gate on
-unified memory (#214) and the server's load of a mixture on Vulkan. Held to the reference by `qwen4exp_device`'s
+unified memory (#214).
+
+*The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):
+one Vulkan device (the one with the most room when `--devices` names none; several, or `--split
+tensor|layer`, refused by name), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
+false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V of every page in
+VRAM beside the indexer's keys (`MixtureGpu::KV_IN_RAM` false: the context plan fits them above
+the slots' floors, `Planning::context_in_vram`), and no drafter (`MixtureGpu::DRAFTS` false: a
+drafter the model would take by default is left out with a line in the log, one `--drafters`
+names is refused). The plan by numbers (`outlook`, `ares setup`'s recommendation) plans the
+same. The 35B on the RTX 4070 through Vulkan: see the experiments file. Held to the reference by `qwen4exp_device`'s
 `every_layer_matches_the_reference_on_vulkan`.
 
 **The fused read of a stream mixer** (`Q4Kernels::read_down`, `read_up`, `shaders/q4_read_down.comp`,

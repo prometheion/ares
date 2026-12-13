@@ -1028,6 +1028,8 @@ impl<B: MixtureGpu> Flow<B> {
         self.host.lead.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
         let began = Instant::now();
         part.enqueue_held_experts(env)?;
+        // The experts run while the host enqueues the next layer.
+        env.stream.flush()?;
         HostClock::add(&self.host.launch, began);
         Ok(())
     }

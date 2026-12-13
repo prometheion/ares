@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ares_api::{Engine, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling};
 use ares_core::units::Bytes;
-use ares_model::qwen4exp::device::{ProfileFound, ProfileReport, Qwen4Exp};
+use ares_model::qwen4exp::device::{MixtureGpu, ProfileFound, ProfileReport, Qwen4Exp};
 use ares_runtime::Runtime;
 
 use crate::load::LoadError;
@@ -49,9 +49,9 @@ pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
 /// stops; the model was given it, [`Qwen4Exp::with_stop`]) the fill ends at
 /// its next turn and the warm-up is cancelled: the model is loaded with what
 /// its tiers hold, for the stop to unload it.
-pub(super) fn fill_tiers(
+pub(super) fn fill_tiers<B: MixtureGpu>(
     runtime: &Runtime,
-    model: &Qwen4Exp,
+    model: &Qwen4Exp<B>,
     name: &str,
     stop: &AtomicBool,
 ) -> Result<(), LoadError> {
@@ -124,7 +124,7 @@ pub(super) fn fill_tiers(
 
 /// Logs what serving a miss costs on this machine, as the expert store
 /// measured it: a CPU job by the types of the experts, an upload by device.
-pub(super) fn log_expert_costs(model: &Qwen4Exp) {
+pub(super) fn log_expert_costs<B: MixtureGpu>(model: &Qwen4Exp<B>) {
     let Some(costs) = model.expert_costs() else { return };
     let us = |t: Option<f64>| t.map_or("-".to_owned(), |t| format!("{:.0}", t * 1e6));
     let cpu = costs

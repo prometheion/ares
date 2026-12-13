@@ -6,7 +6,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use ares_core::units::Bytes;
-use ares_model::qwen4exp::device::Qwen4Exp;
+use ares_model::qwen4exp::device::{MixtureGpu, Qwen4Exp};
 
 use crate::load::join;
 
@@ -17,7 +17,7 @@ const DRAFT_WATCH: Duration = Duration::from_secs(20);
 /// that has changed: the links it made and what one cost, how the drafts of
 /// each link fared with the rows that verified them, and what following the
 /// model's rows took. Ends with the model.
-pub(super) fn watch_drafts(model: Weak<Qwen4Exp>) {
+pub(super) fn watch_drafts<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
     let watch = move || {
         let (mut links, mut key_rows) = (0, 0);
         loop {
@@ -57,7 +57,7 @@ pub(super) fn watch_drafts(model: Weak<Qwen4Exp>) {
 /// Logs, whenever it has changed, what the reads of experts from the model file took since
 /// the engine started (the reader's counters, the latencies of the newest reads) and what the
 /// layers of wide steps waited for. Ends with the model.
-pub(super) fn watch_reads(model: Weak<Qwen4Exp>) {
+pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
     let watch = move || {
         let (mut requests, mut layers) = (0, 0);
         loop {

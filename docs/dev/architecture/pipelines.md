@@ -32,8 +32,8 @@ changes the same files.
   Qwen4-35B-A3B. Generic over the backend since step 11 (`B: mixture::MixtureGpu`, an
   `ares_gpu::Gpu` with the few things the traits do not cover, `mixture/backend.rs`); it runs
   on CUDA, and on one Vulkan device with its experts beyond VRAM handed over by a split of the
-  step at each layer's experts (steps of up to eight rows; the server's load on Vulkan is next,
-  [vulkan.md](vulkan.md)).
+  step at each layer's experts (steps of up to eight rows, K and V in VRAM, no drafter; the
+  server loads it there, [vulkan.md](vulkan.md)).
 
 Beside them, what both already share:
 
@@ -354,7 +354,8 @@ green; a step that moves code changes no arithmetic and no order of launches.
     expert kernels, the MTP
     block's mapped memory, K and V beyond VRAM, the split by layers over Vulkan devices (refused
     by name: with the RTX 4070 before the RTX 3060 the second device's attention layers differ
-    from the reference once a step selects among blocks), the server's load.
+    from the reference once a step selects among blocks). The server's load runs it on one Vulkan
+    device (chunk F2).
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
