@@ -285,12 +285,18 @@ impl Handoff {
         matches!((vendor_id, unified_memory), (0x8086, true) | (0x10de, false))
     }
 
-    /// The handoff of a device and why, for the log at load.
+    /// The handoff of a device and why, for the log at load. The mixture does not build the
+    /// gate yet and splits on unified memory too (`Part::splits_at_experts` in `ares-model`),
+    /// so the note of a [`Handoff::Gate`] device names the split it gets and the gate its
+    /// memory takes once built.
     pub fn note(vendor_id: u32, unified_memory: bool) -> String {
         let handoff = Self::of(unified_memory);
         let (how, memory) = match handoff {
-            Self::Gate => ("a host gate", "unified memory"),
-            Self::Split => ("a split at the layer", "memory of its own"),
+            Self::Gate => (
+                "a split at the layer until the host gate its unified memory takes is built",
+                "unified memory",
+            ),
+            Self::Split => ("a split at the layer, by its memory of its own", "memory of its own"),
         };
         let measured = if Self::measured_on(vendor_id, unified_memory) {
             "measured on devices of its class".to_owned()
@@ -300,7 +306,7 @@ impl Handoff {
                  vk_handoff_bench decides (#214)"
             )
         };
-        format!("the experts' misses are handed over by {how}, by its {memory}; {measured}")
+        format!("the experts' misses are handed over by {how}; {measured}")
     }
 }
 
@@ -327,10 +333,20 @@ mod tests {
         }
         assert_eq!(
             Handoff::note(amd, true),
-            "the experts' misses are handed over by a host gate, by its unified memory; not \
-             measured on devices of its class (vendor 0x1002, unified memory): \
-             vk_handoff_bench decides (#214)"
+            "the experts' misses are handed over by a split at the layer until the host gate \
+             its unified memory takes is built; not measured on devices of its class (vendor \
+             0x1002, unified memory): vk_handoff_bench decides (#214)"
         );
         assert!(Handoff::note(nvidia, false).ends_with("; measured on devices of its class"));
+    }
+
+    /// Review of chunk F2: the mixture splits on unified memory too until the gate is built,
+    /// so the log at load names the split there, as the server's tests read it.
+    #[test]
+    fn the_log_names_the_split_the_mixture_does_on_unified_memory() {
+        for (vendor, unified) in [(0x8086, true), (0x1002, true), (0x10de, false)] {
+            let note = Handoff::note(vendor, unified);
+            assert!(note.contains("handed over by a split at the layer"), "{note}");
+        }
     }
 }
