@@ -574,8 +574,11 @@ product with them decodes each weight as ggml does and sums in f32
   `feed.rs`). A wide step gives such an expert to the CPU's share, which computes it as
   stored, where the store has a CPU half and the expert lies in the RAM tier (the store's
   `wide_split` keeps it there, #166: a step of 20 rows with every expert of layer 0 beyond f16
-  gave the reference's logits within 5.2e-4). Where it cannot (every miss streamed, or the
-  expert only on the drive), a wide step whose rows pick it fails with an error
+  gave the reference's logits within 5.2e-4). So the tier wants a slot for every expert of
+  a layer of such types, also for those VRAM holds, and the staging beside them
+  (`Layout::ram_wanted`); the floor of 64 MiB hid this for small models until #292 made the
+  floor the store's own. Where it cannot (every miss streamed, or the expert only on the
+  drive), a wide step whose rows pick it fails with an error
   that names the expert, its layer and its largest weight (`misses.rs`, `refuse_beyond`),
   where it computed infinities before (#76). The refusal takes the engine down, not only the
   request: the picks are known only on the device in the middle of the step, and the runtime

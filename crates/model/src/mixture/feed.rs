@@ -262,7 +262,10 @@ impl Layout {
     /// `vram[d]` bytes for slots ([`Layout::slot_vram`]) and the files are read in blocks of
     /// `block` bytes: one slot per expert that has none in VRAM is all it ever holds
     /// ([`Layout::vram_held`]), and a slot is the expert and a few blocks of the file; never
-    /// less than the store plans the tier with ([`Layout::ram_floor`]).
+    /// less than the store plans the tier with ([`Layout::ram_floor`]). An expert of a float
+    /// type the store checks ([`checked_float`]) may lie beyond the range of f16, and a wide
+    /// step then gives it to the CPU's share, which reads it from this tier whether or not it
+    /// has a slot in VRAM (#76, #166): every expert of such a layer has a slot here too.
     pub(super) fn ram_wanted(&self, placement: &Placement, vram: &[u64], block: u64) -> u64 {
         let all = self.expert_bytes + self.mtp.map_or(0, |(_, bytes)| bytes);
         let held = self.vram_held(placement, vram);
@@ -277,7 +280,16 @@ impl Layout {
             .zip(&self.shapes)
             .map(|(spec, shape)| ram_slot(shape, block) as f64 / spec.slot_bytes.max(1) as f64)
             .fold(1.0, f64::max);
-        ((want as f64 * ratio).ceil() as u64).max(self.ram_floor(block))
+        let n_layer = self.model_layers().len() / self.per_layer.max(1);
+        let floats: u64 = (0..n_layer)
+            .map(|layer| &self.shapes[self.store_layer(0, layer)])
+            .filter(|shape| checked_float(shape.gate_ty) || checked_float(shape.down_ty))
+            .map(|shape| shape.n_experts as u64 * ram_slot(shape, block))
+            .sum();
+        // Staging comes out of the tier too: beside slots for every float expert it is more
+        // than the sixteenth above leaves.
+        let staging = if floats > 0 { self.ram_staging(block) } else { 0 };
+        ((want as f64 * ratio).ceil() as u64 + floats + staging).max(self.ram_floor(block))
     }
 
     /// The least a tier in host memory is planned with, the files read in blocks of `block`
@@ -287,11 +299,18 @@ impl Layout {
     /// at once ([`StoreConfig::plan_transit`]). Where VRAM does not hold a step's picks of a
     /// layer the store keeps more of it in RAM, but then the tier wants far more than this.
     pub(super) fn ram_floor(&self, block: u64) -> u64 {
+        self.ram_staging(block) + 2 * self.ram_round(block)
+    }
+
+    /// The staging of the reads one drive takes at once, which the store takes out of the tier
+    /// in RAM ([`StoreConfig::plan_transit`]): two of them in slots of the largest layer that
+    /// can miss, the files read in blocks of `block` bytes.
+    fn ram_staging(&self, block: u64) -> u64 {
         let layers = || self.specs.iter().zip(&self.shapes);
         let stage =
             layers().filter(|(spec, _)| !spec.drafter).map(|(_, shape)| ram_slot(shape, block));
         let at_once = ares_io::Config::default().queue_depth.div_ceil(3) as u64;
-        2 * at_once * stage.max().unwrap_or(0) + 2 * self.ram_round(block)
+        2 * at_once * stage.max().unwrap_or(0)
     }
 
     /// The bytes of a round of slots in RAM, the files read in blocks of `block` bytes: one
@@ -317,6 +336,12 @@ impl Layout {
     pub(super) fn model_layers(&self) -> std::ops::Range<usize> {
         self.base..self.specs.len()
     }
+}
+
+/// Whether experts of type `ty` are checked for weights beyond the range of f16 when they are
+/// read (#76): the float types wider than f16.
+fn checked_float(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::F32 | GgmlType::BF16)
 }
 
 /// The bytes of a slot of an expert of `shape` in the store's tier in RAM, the files read in
@@ -1054,7 +1079,7 @@ pub(super) fn build_store<B: MixtureGpu>(
     // beyond its range is found when it is read (#76), and a wide step refuses it by name
     // (`misses.rs`). The decode kernels and the CPU compute it as stored.
     let shapes: Vec<ExpertShape> = layout.shapes.clone();
-    let floats = |ty: GgmlType| matches!(ty, GgmlType::F32 | GgmlType::BF16);
+    let floats = checked_float;
     if shapes.iter().any(|s| floats(s.gate_ty) || floats(s.down_ty)) {
         store.check_values(Box::new(move |layer: usize, bytes: [&[u8]; 3]| {
             let shape = shapes.get(layer)?;
@@ -1366,6 +1391,51 @@ mod tests {
         let want = layout.ram_wanted(&placement, &vram, block);
         let bytes = all + (all >> 4) - 7 * GIB;
         assert!(want >= bytes && want <= bytes + bytes / 20, "{want} for {bytes}");
+    }
+
+    /// Float experts the store checks for weights beyond f16 (BF16 here) have a slot in RAM
+    /// each, also where VRAM holds every one: a wide step gives such an expert to the CPU's
+    /// share, which reads it from RAM. Since the floor became the store's own the tier of a
+    /// small BF16 model held a few of them, and a wide step refused the rest (#76, #166).
+    #[test]
+    fn float_experts_have_a_slot_in_ram_wherever_vram_holds_them() {
+        let dir = std::env::temp_dir().join(format!("tierfloat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("float.gguf");
+        let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
+        (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
+        std::fs::write(&path, synthetic.bytes_with_experts(GgmlType::BF16, GgmlType::BF16))
+            .unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let reader = Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let block = read_block(&gguf, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
+        let choice = TensorChoice { mixer: 0, core_share: 0.5, shared_on_mixer: false };
+        let memory = [GIB, GIB].map(|budget| DeviceMemory::cuda(budget, 46));
+        let placement = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer).unwrap();
+        let (layout, map) = Layout::new(&gguf, &c, &w, &placement, None).unwrap();
+        let vram = layout.slot_vram(&placement, &[GIB, GIB]);
+        assert!(layout.vram_held(&placement, &vram) >= layout.expert_bytes, "VRAM holds all");
+        let slot = layout.ram_slots(block)[layout.base];
+        let experts = (c.n_layer * c.experts().count) as u64;
+        let want = layout.ram_wanted(&placement, &vram, block);
+        let staging = layout.ram_staging(block);
+        assert!(want >= experts * slot + staging, "{want} for {experts} slots of {slot}");
+        // The store plans a tier of that want with a RAM slot for every expert of each layer,
+        // staging taken out.
+        let mut config = StoreConfig::new(1, c.experts().used as u32, vram.clone(), want);
+        config.cpu_serves = true;
+        config.drafter_rounds = layout.per_layer;
+        size_transit(&mut config, &layout, &placement, block, 1, None, &[GIB, GIB]);
+        let plan = StorePlan::new(config, &map, &reader, &layout.specs, None).unwrap();
+        for layer in 0..c.n_layer {
+            let ram: usize =
+                (0..layout.per_layer).map(|d| plan.slots(layout.store_layer(d, layer)).1).sum();
+            assert!(ram >= c.experts().count, "layer {layer}: {ram} slots in RAM");
+        }
     }
 
     /// The floor of the tier is the store's: a tensor split of a small model, read from its
