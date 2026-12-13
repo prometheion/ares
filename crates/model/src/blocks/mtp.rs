@@ -533,6 +533,11 @@ impl<B: Gpu> Driver<B> {
         self.setup.head_rows
     }
 
+    /// The values of the hidden state a pair starts from.
+    pub fn width(&self) -> u32 {
+        self.setup.width
+    }
+
     /// The hidden states kept per sequence slot (`width` f32 each), which a
     /// checkpoint keeps of the block.
     pub fn carry(&self) -> &B::DeviceBuffer {

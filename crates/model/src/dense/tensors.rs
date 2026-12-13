@@ -7,6 +7,8 @@
 //! Matrices stay as the stored blocks, borrowed from the file; the small vectors (norms, the
 //! convolution, the decay's parameters) are `f32`.
 
+use std::ops::Range;
+
 use crate::files::Matrix;
 
 /// Every tensor of a dense model that the pipeline reads.
@@ -22,10 +24,13 @@ pub struct Tensors<'g> {
     /// The layers, [`super::Shape::n_layer`] of them.
     pub layers: Vec<LayerTensors<'g>>,
     /// The MTP layer (the model's next-token-prediction block), when it has one.
-    pub mtp: Option<MtpTensors<'g>>,
+    pub mtp: Option<DraftBlock<'g>>,
     /// The stream mixer in front of the head, for a residual of several streams
     /// ([`super::Shape::n_stream`]); its read norms the streams, and `output_norm` is empty.
     pub head_mixer: Option<StreamMixerTensors<'g>>,
+    /// What the rows start from in place of the embedding, for a part of one layer that is a
+    /// draft block of the model's own kind (`part/block.rs`); `None` for a model.
+    pub inbound: Option<InboundTensors<'g>>,
 }
 
 impl<'g> Tensors<'g> {
@@ -180,4 +185,69 @@ pub struct MtpTensors<'g> {
     pub embedding: Option<Matrix<'g>>,
     /// An output head of its own, when it has one; the model's otherwise.
     pub head: Option<Matrix<'g>>,
+}
+
+/// The MTP block of a model in the form its builder gives it.
+#[derive(Clone, Debug)]
+pub enum DraftBlock<'g> {
+    /// A layer of its own kind, which the dense part's MTP layer computes (`part/mtp.rs`):
+    /// the 27B's.
+    Layer(Box<MtpTensors<'g>>),
+    /// A layer of the model's own kind behind an input of its own, which the part opens as a
+    /// part of one layer (`part/block.rs`): the dense Qwen4's, of a residual of several streams.
+    Streams(Box<StreamsBlockTensors<'g>>),
+}
+
+impl<'g> DraftBlock<'g> {
+    /// The block as a layer of its own kind, `None` for a block of the model's kind.
+    pub fn layer(&self) -> Option<&MtpTensors<'g>> {
+        match self {
+            Self::Layer(m) => Some(m),
+            Self::Streams(_) => None,
+        }
+    }
+}
+
+/// The MTP block of a residual of several streams (the dense Qwen4's): its input, one attention
+/// layer of the model's kind with its stream mixers, and its own mixer in front of the model's
+/// output head. A row starts from the trunk's residual after its last layer, or the block's own
+/// of the link before, and the embedding of the token it is paired with:
+///
+/// ```text
+/// e     = fc_embedding (rms(embedding) * norm_embedding)
+/// hn[c] = rms(residual[c]) * norm_hidden[c]
+/// R[c]  = fc_hidden hn[c] + e
+/// ```
+#[derive(Clone, Debug)]
+pub struct StreamsBlockTensors<'g> {
+    /// What the layer's rows start from.
+    pub inbound: InboundTensors<'g>,
+    /// The layer: attention with its indexer and a dense feed-forward part.
+    pub layer: LayerTensors<'g>,
+    /// The block's mixer in front of the model's head, without inject.
+    pub output_mixer: StreamMixerTensors<'g>,
+}
+
+/// What a part of one layer reads its rows from in place of the embedding: the projected
+/// streams of a residual and the projected embedding of a token
+/// ([`StreamsBlockTensors`]).
+#[derive(Clone, Debug)]
+pub struct InboundTensors<'g> {
+    /// The weight of the embedding's norm, `n_embd` values.
+    pub norm_embedding: Vec<f32>,
+    /// The weights of the norms of the residual's streams, stream `c` at
+    /// `[c * n_embd, (c + 1) * n_embd)`.
+    pub norm_hidden: Vec<f32>,
+    /// The projection of the normed embedding, `n_embd` to `n_embd`.
+    pub fc_embedding: Columns<'g>,
+    /// The projection of each normed stream, `n_embd` to `n_embd`.
+    pub fc_hidden: Columns<'g>,
+}
+
+/// Columns of every row of a stored matrix: a matrix of its own, or one of the two that a file
+/// stores side by side as one.
+#[derive(Clone, Debug)]
+pub struct Columns<'g> {
+    pub matrix: Matrix<'g>,
+    pub columns: Range<usize>,
 }

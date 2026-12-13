@@ -11,7 +11,8 @@
 use ares_gguf::Gguf;
 
 use crate::dense::tensors::{
-    AttentionTensors, FfnTensors, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, Tensors,
+    AttentionTensors, DraftBlock, FfnTensors, LayerTensors, MixerTensors, MtpTensors,
+    RecurrentTensors, Tensors,
 };
 pub use crate::files::Matrix;
 use crate::files::Table;
@@ -267,8 +268,9 @@ impl<'g> From<Weights<'g>> for Tensors<'g> {
             output_norm: w.output_norm,
             output: w.output,
             layers: w.layers.into_iter().map(LayerTensors::from).collect(),
-            mtp: w.nextn.map(MtpTensors::from),
+            mtp: w.nextn.map(|n| DraftBlock::Layer(Box::new(n.into()))),
             head_mixer: None,
+            inbound: None,
         }
     }
 }

@@ -210,7 +210,7 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
         Some(list) => list.clone(),
         None if (options.named.is_some_and(|named| named.mtp_by_default)
             && older_by_default(options, gguf).is_none())
-            || (block && !mixture(gguf) && super::block_drafts(gguf)) =>
+            || (block && !mixture(gguf)) =>
         {
             vec![Drafter::Mtp]
         }

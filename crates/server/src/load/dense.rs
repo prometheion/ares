@@ -54,6 +54,8 @@ pub(super) struct Kind {
     /// The files of its MTP block, where the builder drafts with the block; `None` where it does
     /// not yet, with why.
     pub(super) mtp: Result<MtpFiles, &'static str>,
+    /// Why the builder does not draft with a DFlash drafter, where it does not.
+    pub(super) no_dflash: Option<&'static str>,
     /// Whether the builder takes an image tower's embeddings.
     pub(super) images: bool,
 }
@@ -65,14 +67,22 @@ pub(super) const QWEN35: Kind = Kind {
         is_block: ares_model::qwen35::is_mtp_file,
         described: "a file of architecture 'qwen35-mtp', or of 'qwen35' that holds the block alone",
     }),
+    no_dflash: None,
     images: true,
 };
 
 /// A `qwen4exp` file without experts (Q7 of `docs/dev/architecture/pipelines.md`).
 pub(super) const QWEN4_DENSE: Kind = Kind {
     name: "a dense qwen4exp model",
-    mtp: Err("the MTP block of a dense qwen4exp model is not built for a residual of several \
-              streams on the dense pipeline yet"),
+    mtp: Ok(MtpFiles {
+        is_block: ares_model::qwen4exp::weights::MtpWeights::is_block_file,
+        described: "a file of architecture 'qwen4exp-mtp', or of 'qwen4exp' that holds the block \
+                    alone (nextn_predict_layers 1, its tensors blk.<n>.*)",
+    }),
+    no_dflash: Some(
+        "a DFlash drafter does not read a residual of several streams on the dense \
+                     pipeline yet",
+    ),
     images: false,
 };
 
@@ -385,6 +395,9 @@ impl Asked {
         // layer split does not give.
         let dflash = files.dflash;
         if let Some(file) = &dflash {
+            if let Some(why) = kind.no_dflash {
+                return Err(refuse(format!("--drafters: {why} ({})", kind.name)));
+            }
             if options.split == Some(SplitKind::Layer) {
                 return Err(refuse(
                     "--drafters: the DFlash drafter is not built for a layer split; use a single \

@@ -175,7 +175,11 @@ pub(super) fn matrix_bytes(m: &Matrix<'_>) -> u64 {
 /// The stored bytes of block `layer`: of its mixer and of its feed-forward
 /// part.
 pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
-    let l = &w.layers[layer];
+    layer_parts(&w.layers[layer])
+}
+
+/// The stored bytes of layer `l`: of its mixer and of its feed-forward part.
+pub(super) fn layer_parts(l: &crate::dense::LayerTensors<'_>) -> (u64, u64) {
     // A residual of several streams reads and writes each half through a stream mixer of its
     // own, which goes with the half.
     let (mixer_streams, ffn_streams) = l
@@ -222,6 +226,20 @@ pub(super) fn block_whole_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
         MixerTensors::Recurrent(_) => 0,
     };
     (mixer_streams + indexer, ffn_streams)
+}
+
+/// The stored bytes of a draft block of the model's own kind: its layer, its input's
+/// projections (columns of a stored matrix) and its final mixer.
+pub(super) fn streams_block_bytes(b: &crate::dense::StreamsBlockTensors<'_>) -> u64 {
+    let (mixer, ffn) = layer_parts(&b.layer);
+    let columns = |c: &crate::dense::Columns<'_>| {
+        (matrix_bytes(&c.matrix) * c.columns.len() as u64).div_ceil(c.matrix.cols().max(1) as u64)
+    };
+    mixer
+        + ffn
+        + columns(&b.inbound.fc_embedding)
+        + columns(&b.inbound.fc_hidden)
+        + stream_mixer_bytes(&b.output_mixer)
 }
 
 /// The stored bytes of a stream mixer's matrices.

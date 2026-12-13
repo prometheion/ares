@@ -982,77 +982,11 @@ impl<'g> Weights<'g> {
     /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them
     /// yet: its adapter for the dense pipeline is still to come (pipelines.md, Q7).
     pub fn dense_tensors(self) -> Result<crate::dense::Tensors<'g>> {
-        use crate::dense::{
-            AttentionTensors, FfnTensors, IndexerTensors, LayerStreams, LayerTensors, MixerTensors,
-            RecurrentTensors, Tensors,
-        };
+        use crate::dense::Tensors;
         if self.ngram_table.is_some() || self.layers.iter().any(|l| l.ngram.is_some()) {
             return Err(Error::NotDense { what: "the n-gram block (ple.*)" });
         }
-        let layers = self
-            .layers
-            .into_iter()
-            .map(|l| {
-                let ffn = match l.ffn {
-                    FeedForwardWeights::Dense(d) => {
-                        FfnTensors { gate: d.gate, up: d.up, down: d.down }
-                    }
-                    FeedForwardWeights::Experts(_) => {
-                        return Err(Error::NotDense { what: "experts" });
-                    }
-                };
-                let mixer = match l.mixer {
-                    Mixer::Recurrent(r) => {
-                        let RecurrentWeights {
-                            qkv,
-                            gate,
-                            conv,
-                            dt_bias,
-                            a,
-                            beta,
-                            alpha,
-                            norm,
-                            out,
-                        } = r;
-                        MixerTensors::Recurrent(RecurrentTensors {
-                            qkv,
-                            gate,
-                            conv,
-                            dt_bias,
-                            a,
-                            beta,
-                            alpha,
-                            norm,
-                            out,
-                        })
-                    }
-                    Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
-                        q: a.q,
-                        k: a.k,
-                        v: a.v,
-                        out: a.out,
-                        q_norm: a.q_norm,
-                        k_norm: a.k_norm,
-                        indexer: Some(IndexerTensors {
-                            q: a.indexer_q,
-                            k: a.indexer_k,
-                            q_norm: a.indexer_q_norm,
-                            k_norm: a.indexer_k_norm,
-                        }),
-                    }),
-                };
-                Ok(LayerTensors {
-                    mixer_norm: Vec::new(),
-                    ffn_norm: Vec::new(),
-                    mixer,
-                    ffn,
-                    streams: Some(LayerStreams {
-                        mixer: l.attn_mixer.into(),
-                        ffn: l.ffn_mixer.into(),
-                    }),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let layers = self.layers.into_iter().map(dense_layer).collect::<Result<Vec<_>>>()?;
         Ok(Tensors {
             embedding: self.token_embd,
             output_norm: Vec::new(),
@@ -1060,6 +994,82 @@ impl<'g> Weights<'g> {
             layers,
             mtp: None,
             head_mixer: Some(self.output_mixer.into()),
+            inbound: None,
+        })
+    }
+}
+
+/// A layer of a dense model as the dense pipeline reads it: its feed-forward part dense, its
+/// attention with its indexer, both halves behind their stream mixers.
+fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
+    use crate::dense::{
+        AttentionTensors, FfnTensors, IndexerTensors, LayerStreams, LayerTensors, MixerTensors,
+        RecurrentTensors,
+    };
+    let ffn = match l.ffn {
+        FeedForwardWeights::Dense(d) => FfnTensors { gate: d.gate, up: d.up, down: d.down },
+        FeedForwardWeights::Experts(_) => {
+            return Err(Error::NotDense { what: "experts" });
+        }
+    };
+    let mixer = match l.mixer {
+        Mixer::Recurrent(r) => {
+            let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
+            MixerTensors::Recurrent(RecurrentTensors {
+                qkv,
+                gate,
+                conv,
+                dt_bias,
+                a,
+                beta,
+                alpha,
+                norm,
+                out,
+            })
+        }
+        Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
+            q: a.q,
+            k: a.k,
+            v: a.v,
+            out: a.out,
+            q_norm: a.q_norm,
+            k_norm: a.k_norm,
+            indexer: Some(IndexerTensors {
+                q: a.indexer_q,
+                k: a.indexer_k,
+                q_norm: a.indexer_q_norm,
+                k_norm: a.indexer_k_norm,
+            }),
+        }),
+    };
+    Ok(LayerTensors {
+        mixer_norm: Vec::new(),
+        ffn_norm: Vec::new(),
+        mixer,
+        ffn,
+        streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),
+    })
+}
+
+impl<'g> MtpWeights<'g> {
+    /// The block of a dense model as the dense pipeline opens it: a part of one layer of the
+    /// model's kind behind its input (`dense/part/block.rs`). A block with experts is the
+    /// mixture pipeline's.
+    pub fn dense_block(self) -> Result<crate::dense::StreamsBlockTensors<'g>> {
+        use crate::dense::{Columns, InboundTensors, StreamsBlockTensors};
+        if self.expert_tensors.is_some() {
+            return Err(Error::NotDense { what: "experts in its MTP block" });
+        }
+        let columns = |p: Projection<'g>| Columns { matrix: p.matrix, columns: p.columns };
+        Ok(StreamsBlockTensors {
+            inbound: InboundTensors {
+                norm_embedding: self.norm_embedding,
+                norm_hidden: self.norm_hidden,
+                fc_embedding: columns(self.fc_embedding),
+                fc_hidden: columns(self.fc_hidden),
+            },
+            layer: dense_layer(self.layer)?,
+            output_mixer: self.output_mixer.into(),
         })
     }
 }

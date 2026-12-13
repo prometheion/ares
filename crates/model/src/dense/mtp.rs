@@ -36,8 +36,7 @@ use std::sync::Arc;
 use ares_core::Ledger;
 use ares_cuda::{Kernels, Segment};
 use ares_gpu::{
-    AttendBuffers, AttentionShape, AttnRow, Cuda, DevicePtr, ENTRY_CELLS, Gpu, KeptRows,
-    PrefillPath,
+    AttendBuffers, AttentionShape, AttnRow, DevicePtr, ENTRY_CELLS, Gpu, KeptRows, PrefillPath,
 };
 use ares_gpu::{
     AttentionKernels as _, DeviceBuffer as _, Kernels as _, LayerKernels as _, Plan as _,
@@ -48,14 +47,15 @@ use ares_runtime::{ModelDrafts, ModelError};
 use super::super::load::{DeviceWeights, Mat, MixerW, MtpW};
 use super::kv;
 use super::{
-    AttentionAt, MTP_KV, Options, Part, Phase, Prepared, StepEnv, TAILS_PER_SLOT, geometry, invalid,
+    AttentionAt, MTP_KV, Options, Part, PartSetup, Phase, Prepared, StepEnv, TAILS_PER_SLOT, block,
+    geometry, invalid,
 };
 use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
-use crate::dense::DenseArchitecture;
-use crate::dense::Shape;
+use crate::dense::{DenseArchitecture, Shape, StreamsBlockTensors};
+use crate::files::Matrix;
 
 /// What the MTP block takes on its device, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,12 +185,123 @@ impl<B: Gpu> Layer<B> {
 
 /// The driver and the layer of a part's MTP block.
 #[derive(Debug)]
-pub(super) struct Mtp<B: Gpu = Cuda> {
+pub(super) struct Mtp<B: Gpu, A: DenseArchitecture> {
     pub(super) driver: Driver<B>,
-    pub(super) layer: Layer<B>,
+    pub(super) layer: Draft<B, A>,
 }
 
-impl<B: Gpu> Mtp<B> {
+/// The block itself: a layer of its own kind (the 27B's), or a part of one layer of the
+/// model's own kind (the dense Qwen4's, `part/block.rs`).
+#[derive(Debug)]
+pub(super) enum Draft<B: Gpu, A: DenseArchitecture> {
+    Layer(Box<Layer<B>>),
+    Block(Box<Part<B, A>>),
+}
+
+impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
+    /// The block's part, for a block of the model's own kind.
+    pub(super) fn block(&self) -> Option<&Part<B, A>> {
+        match &self.layer {
+            Draft::Block(block) => Some(block),
+            Draft::Layer(_) => None,
+        }
+    }
+
+    /// The block's K/V group and the page table it reads.
+    pub(super) fn kv_mut<'a>(
+        &'a mut self,
+        model_table: &'a [u32],
+    ) -> (&'a mut kv::Group<B>, &'a [u32]) {
+        match &mut self.layer {
+            Draft::Layer(layer) => (&mut layer.kv, model_table),
+            Draft::Block(block) => {
+                let block = &mut **block;
+                (&mut block.kv, &block.page_tab)
+            }
+        }
+    }
+
+    /// The draft block of the model's own kind: a part of one layer beside the part that holds
+    /// the model's head (`w`, opened with `opts`), whose draft head and kept rows of the
+    /// embedding table the chains read; `table` is the embedding table on the host.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_block(
+        c: &Shape,
+        tensors: &StreamsBlockTensors<'_>,
+        embedding: &Matrix<'_>,
+        w: &DeviceWeights<B>,
+        opts: &Options,
+        setup: PartSetup<'_, B>,
+        mtp: Setup,
+        at: block::BlockSetup,
+        table: Option<Arc<HostTable>>,
+    ) -> Result<Self, ModelError> {
+        let Some((shape, kept)) = w.embedding.and_then(|e| Some((e.table, e.kept?))) else {
+            return Err(invalid("the MTP block's device keeps no rows of the embedding table"));
+        };
+        if kept.rows.n_out < shape.n_vocab && table.is_none() {
+            return Err(invalid("the MTP block's device has no embedding table on the host"));
+        }
+        let head =
+            w.draft_head.ok_or_else(|| invalid("the MTP block's device has no draft head"))?;
+        let PartSetup {
+            index,
+            device,
+            kernels,
+            ledger,
+            max_slots,
+            pages,
+            table_stride,
+            checkpoints,
+            ram,
+            table: _,
+        } = setup;
+        let block = Part::open_block(
+            c,
+            tensors,
+            embedding,
+            opts,
+            PartSetup {
+                index,
+                device,
+                kernels,
+                ledger: &mut *ledger,
+                max_slots,
+                pages,
+                table_stride,
+                checkpoints,
+                ram,
+                table: None,
+            },
+            at,
+        )?;
+        let kept_rows = KeptRows {
+            rows: w.mat(&kept.rows),
+            tokens: kept.tokens.map_or(DevicePtr::NULL, |at| w.at(at)),
+            count: kept.rows.n_out,
+        };
+        let driver = Driver::open(
+            device,
+            ledger,
+            DriverSetup {
+                label: mtp.label,
+                width: c.wide() as u32,
+                max_slots: mtp.max_slots,
+                max_rows: opts.max_rows,
+                window_rows: opts.window_rows,
+                head_rows: head.n_out,
+                head_tokens: w.head_tokens.map_or(DevicePtr::NULL, |at| w.at(at)),
+                table: shape,
+                kept: kept_rows,
+                host: table,
+            },
+            block.opts.max_rows,
+            false,
+            |_, _| 0,
+        )?;
+        Ok(Self { driver, layer: Draft::Block(Box::new(block)) })
+    }
+
     /// Reserves and allocates what the block needs besides its weights and
     /// its pool; `table` is the embedding table on the host, for the tokens
     /// whose rows the device does not keep.
@@ -289,7 +400,7 @@ impl<B: Gpu> Mtp<B> {
         )?;
         Ok(Some(Self {
             driver,
-            layer: Layer {
+            layer: Draft::Layer(Box::new(Layer {
                 at: sizes.at,
                 kv: group,
                 w: mtp.clone(),
@@ -297,7 +408,7 @@ impl<B: Gpu> Mtp<B> {
                 s,
                 plans: VecDeque::new(),
                 step_scratch,
-            },
+            })),
         }))
     }
 }
@@ -560,22 +671,129 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
     }
 }
 
+/// A block of the model's own kind (`part/block.rs`) with the part that holds the model's head
+/// beside it, as the driver drives it: the block's part runs the layer and its final mixer, the
+/// head's part the draft head.
+struct BlockLayer<'a, B: Gpu, A: DenseArchitecture> {
+    part: &'a mut Part<B, A>,
+    block: &'a mut Part<B, A>,
+}
+
+impl<B: Gpu, A: DenseArchitecture> BlockLayer<'_, B, A> {
+    /// Begins a launch of the block for `rows` and enqueues their input.
+    fn begin<'r>(
+        &mut self,
+        rows: &'r Rows<'r, B>,
+        tokens: &'r [u32],
+    ) -> Result<StepEnv<'r, B>, ModelError> {
+        let env = StepEnv {
+            stream: rows.stream,
+            step: rows.step,
+            dims: rows.record.dims(),
+            tokens,
+            segments: rows.segments,
+            tables: rows.tables,
+            pages: rows.pages,
+            exchange: None,
+            replay: rows.replay,
+        };
+        self.block.begin_launch(&env)?;
+        // SAFETY: the driver's rows hold the launch's hidden states and embeddings on this
+        // device until the launch has run.
+        unsafe { self.block.block_input(rows.stream, rows.h, rows.e, env.dims.n_rows)? };
+        Ok(env)
+    }
+}
+
+impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for BlockLayer<'_, B, A> {
+    fn lag(&self) -> u32 {
+        // Cell `i` pairs the residual of cell `i` with the token of cell `i + 1`.
+        1
+    }
+
+    fn keys_inputs(&self) -> Option<(DevicePtr, DevicePtr)> {
+        None
+    }
+
+    fn bytes(&mut self, _: &[Segment], _: bool, _: &mut [u8]) -> Result<usize, ModelError> {
+        // The block plans its launches itself, into its ring.
+        Ok(0)
+    }
+
+    fn keys(&mut self, rows: &Rows<'_, B>) -> Result<(), ModelError> {
+        let tokens = vec![0; rows.record.dims().n_rows as usize];
+        let env = self.begin(rows, &tokens)?;
+        self.block.enqueue_keys(&env)
+    }
+
+    fn link(
+        &mut self,
+        rows: &Rows<'_, B>,
+        out: DevicePtr,
+        logits: DevicePtr,
+    ) -> Result<LinkLogits, ModelError> {
+        let n = rows.record.dims().n_rows;
+        let tokens = vec![0; n as usize];
+        let env = self.begin(rows, &tokens)?;
+        self.block.enqueue_block(&env, 0)?;
+        let (residual, mixed) = self.block.block_final(&env)?;
+        let head = self.part.w.draft_head.ok_or_else(|| invalid("no draft head"))?;
+        let (stream, d) = (rows.stream, self.part.d);
+        // SAFETY: the block's residual holds the link's rows of every stream, `out` the
+        // driver's room for them; `mixed` the final mix, `d` values a row; `logits` has room
+        // for a row of the draft head per row; the head's part prepares its own activations,
+        // which nothing else uses before the model's blocks.
+        unsafe {
+            let bytes = u64::from(n) * u64::from(self.block.residual_width()) * 4;
+            stream.copy(out, residual, bytes as usize)?;
+            self.part.prepare(stream, mixed, d, n, &[&head], Prepared::default())?;
+            self.part.product(stream, &head, n, logits)?;
+        }
+        Ok(LinkLogits { ptr: logits, stride: head.n_out })
+    }
+
+    fn forget_links(&mut self) {
+        // Nothing is kept: the block plans a link when it runs it.
+    }
+
+    fn save(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError> {
+        slots.iter().try_for_each(|&slot| self.block.save_slot(stream, slot))
+    }
+
+    fn restore(&mut self, stream: &B::Stream, slots: &[u32]) -> Result<(), ModelError> {
+        slots.iter().try_for_each(|&slot| self.block.restore_slot(stream, slot))
+    }
+
+    fn writes_converted(&self, slot: u32, cell: u32) -> bool {
+        self.block.block_writes_converted(slot, cell)
+    }
+
+    fn settle(&mut self, slot: u32, cells: u32) {
+        self.block.block_settle(slot, cells);
+    }
+}
+
 /// What a closure over the MTP block gets: the driver, the layer with the
 /// part around it, and the part's layer kernels.
-type WithMtp<'a, 'b, B, A> =
-    (&'a mut Driver<B>, &'a mut PartLayer<'b, B, A>, &'a <B as Gpu>::LayerKernels);
+type WithMtp<'a, B> = (&'a mut Driver<B>, &'a mut dyn MtpLayer<B>, &'a <B as Gpu>::LayerKernels);
 
 impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// Runs `f` with the MTP driver and the layer with the part around it;
     /// `None` without the block.
     fn with_mtp<T>(
         &mut self,
-        f: impl FnOnce(WithMtp<'_, '_, B, A>) -> Result<T, ModelError>,
+        f: impl FnOnce(WithMtp<'_, B>) -> Result<T, ModelError>,
     ) -> Result<Option<T>, ModelError> {
         let Some(mut m) = self.mtp.take() else { return Ok(None) };
         let layers = self.layers.clone();
-        let result =
-            f((&mut m.driver, &mut PartLayer { part: self, layer: &mut m.layer }, &layers));
+        let result = match &mut m.layer {
+            Draft::Layer(layer) => {
+                f((&mut m.driver, &mut PartLayer { part: self, layer }, &layers))
+            }
+            Draft::Block(block) => {
+                f((&mut m.driver, &mut BlockLayer { part: self, block }, &layers))
+            }
+        };
         self.mtp = Some(m);
         result.map(Some)
     }
@@ -593,7 +811,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// What the block takes on this device.
     pub fn mtp_bytes(&self) -> Option<MtpBytes> {
         let m = self.mtp.as_ref()?;
-        let w = &m.layer.w;
+        let (carry, scratch, records) = m.driver.bytes();
+        let layer = match &m.layer {
+            Draft::Layer(layer) => layer,
+            Draft::Block(block) => {
+                let input = block.inbound.as_ref().map_or(0, |i| i.bytes());
+                return Some(MtpBytes {
+                    weights: block.weight_bytes(),
+                    page: block.page_bytes(),
+                    exact: block.kv.bytes(),
+                    carry: carry + block.state.slot_bytes() * u64::from(block.max_slots),
+                    scratch: scratch + block.scratch.len() + input,
+                    records: records + block.plan_device.len(),
+                    step_scratch: 0,
+                });
+            }
+        };
+        let w = &layer.w;
         let MixerW::Attention(a) = &w.block.mixer else { return None };
         let ffn = w.block.ffn.as_ref()?;
         let weights =
@@ -602,15 +836,14 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 .map(|x| Mat::bytes(x))
                 .sum::<u64>()
                 + 5 * u64::from(self.d) * 4;
-        let (carry, scratch, records) = m.driver.bytes();
         Some(MtpBytes {
             weights,
-            page: m.layer.at.geo.converted_entry_bytes(),
-            exact: m.layer.kv.bytes(),
+            page: layer.at.geo.converted_entry_bytes(),
+            exact: layer.kv.bytes(),
             carry,
-            scratch: scratch + m.layer.scratch.len(),
+            scratch: scratch + layer.scratch.len(),
             records,
-            step_scratch: m.layer.step_scratch,
+            step_scratch: layer.step_scratch,
         })
     }
 
@@ -656,13 +889,54 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The block's exact K/V entries (its cells are in them while their tile is
     /// exact: see [`MTP_KV`]), for tests that read the cells it wrote.
     pub fn mtp_exact_entries(&self) -> Option<&B::DeviceBuffer> {
-        self.mtp.as_ref().and_then(|m| m.layer.kv.exact_buffer())
+        self.mtp.as_ref().and_then(|m| match &m.layer {
+            Draft::Layer(layer) => layer.kv.exact_buffer(),
+            Draft::Block(block) => block.kv.exact_buffer(),
+        })
     }
 
     /// The hidden states kept per sequence slot (`d` f32 each, and a row of
     /// zeros behind them), for tests that put a hidden state on the device.
     pub fn mtp_carry(&self) -> Option<&B::DeviceBuffer> {
         self.mtp.as_ref().map(|m| m.driver.carry())
+    }
+
+    /// For tests of a draft block of the model's kind alone: the rows of `env` (direct, of
+    /// one slot) through the block from `hidden` (a row of the residual, every stream, per
+    /// row) and `embeddings` (the paired tokens' rows of the table), on this part's device.
+    /// Returns the block's input, its residual after the layer and its final mix.
+    ///
+    /// # Safety
+    ///
+    /// `hidden` and `embeddings` must address their rows on this part's device.
+    pub unsafe fn mtp_block_probe(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        hidden: DevicePtr,
+        embeddings: DevicePtr,
+    ) -> Result<[Vec<f32>; 3], ModelError> {
+        let Some(Mtp { layer: Draft::Block(block), .. }) = self.mtp.as_mut() else {
+            return Err(invalid("no draft block of the model's kind"));
+        };
+        let n = env.dims.n_rows as usize;
+        let (wide, d) = (block.residual_width() as usize, block.d as usize);
+        let read = |block: &Part<B, A>, at: DevicePtr, values: usize| {
+            let mut bytes = vec![0u8; values * 4];
+            let offset = at.as_raw() - block.scratch.ptr().as_raw();
+            block
+                .scratch
+                .read(offset, &mut bytes)
+                .map(|()| bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        };
+        block.begin_launch(env)?;
+        // SAFETY: the caller's guarantee.
+        unsafe { block.block_input(env.stream, hidden, embeddings, env.dims.n_rows)? };
+        env.stream.synchronize()?;
+        let input = read(block, block.residual().0, n * wide)?;
+        block.enqueue_block(env, 0)?;
+        let (residual, mixed) = block.block_final(env)?;
+        env.stream.synchronize()?;
+        Ok([input, read(block, residual, n * wide)?, read(block, mixed, n * d)?])
     }
 
     /// The chain's scratch and, in it, the offsets of the block's output of
@@ -696,7 +970,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         tables: DevicePtr,
         pages: DevicePtr,
     ) -> Result<(), ModelError> {
-        let tap = self.at(self.s.xn);
+        // A residual of several streams is the tap itself, where the last step left it
+        // (`mtp_after`); a residual of one stream is normed for the block into `xn`.
+        let tap = if self.streams.is_some() { self.residual().0 } else { self.at(self.s.xn) };
         let outcomes = std::mem::take(&mut self.outcomes);
         let accepted = |slot: u32, _row0: u32| {
             outcomes.iter().find(|(s, _)| *s == slot).map(|(_, accepted)| *accepted)
@@ -743,6 +1019,12 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if self.mtp.is_none() {
             return Ok(());
         }
+        if self.streams.is_some() {
+            // The block reads every stream of the residual after the last layer: the write of
+            // the last half goes in now where the head did not take it in.
+            self.streams_hand_over(env)?;
+            return self.mark(env.stream, Phase::Other);
+        }
         let (x, xn) = (self.at(self.s.x), self.at(self.s.xn));
         // SAFETY: `x` holds the residual stream of the step's rows after
         // the last block, `xn` has room for as many rows.
@@ -773,7 +1055,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if self.mtp.is_none() {
             return Err(invalid("no MTP block"));
         }
-        if hidden.len() != env.dims.n_rows as usize * self.d as usize {
+        let width = self.residual_width();
+        if hidden.len() != env.dims.n_rows as usize * width as usize {
             return Err(invalid("one hidden state per row of the step"));
         }
         // The exact entries and the table of the block's layer are made ready
@@ -782,7 +1065,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.mtp_before(env, false)?;
         let bytes: Vec<u8> = hidden.iter().flat_map(|v| v.to_le_bytes()).collect();
         env.stream.synchronize()?;
-        self.scratch.write(self.s.xn, &bytes)?;
+        // A residual of several streams is followed where it is: in `x` now.
+        let at = if self.streams.is_some() { self.s.x } else { self.s.xn };
+        self.streams_begin();
+        self.scratch.write(at, &bytes)?;
         Ok(())
     }
 

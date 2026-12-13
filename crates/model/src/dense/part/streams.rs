@@ -8,7 +8,8 @@
 //! The reads are fused (two launches that stage the mixer's matrices), in pieces of
 //! [`READ_ROWS`] rows; a device that cannot run them for the model's mixers reads through the
 //! chain of separate kernels in place (`blocks/mixer.rs`), its products exact
-//! (`ares_gpu::Kernels::matvec_exact`), in pieces as well. A tensor split and the drafters are
+//! (`ares_gpu::Kernels::matvec_exact`), in pieces as well. The MTP block reads every stream of
+//! the residual after the last layer, where the step leaves it (`part/block.rs`); DFlash is
 //! refused by name (not built for several streams yet). Split by layers, a device hands its
 //! rows over with the write of its last half taken in, and every group of a step's rows starts
 //! in `x`. Within the indexer's dense limit every row reads all its cells, which is what the
@@ -71,13 +72,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// The values of a row of the residual: every stream's.
-    pub(super) fn residual_width(&self) -> u32 {
+    pub(crate) fn residual_width(&self) -> u32 {
         self.streams.as_ref().map_or(self.d, |st| st.mixer.hc * self.d)
     }
 
     /// The rows being enqueued of the residual, where the reads so far left them, and of the
     /// other buffer.
-    fn residual(&self) -> (DevicePtr, DevicePtr) {
+    pub(super) fn residual(&self) -> (DevicePtr, DevicePtr) {
         let width = self.residual_width();
         let (x, x2) = (self.rows(self.s.x, width), self.rows(self.s.x2, width));
         match self.streams.as_ref().is_some_and(|s| s.flipped) {
@@ -270,6 +271,20 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             )?;
         }
         self.mark(stream, Phase::Layers)
+    }
+
+    /// The final mix of a draft block of the model's kind (`part/block.rs`): every row read
+    /// through the block's mixer in front of the model's head, with the write of the last half.
+    /// Returns where the residual of the rows is then (every stream) and the mix (`d` values a
+    /// row, in `xn`).
+    pub(super) fn block_final(
+        &mut self,
+        env: &StepEnv<'_, B>,
+    ) -> Result<(DevicePtr, DevicePtr), ModelError> {
+        let mixers = self.w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
+        let head = mixers.head.ok_or_else(|| invalid("no final mixer of the draft block"))?;
+        self.read_streams(env, &head, None)?;
+        Ok((self.residual().0, self.at(self.s.xn)))
     }
 
     /// The read of `mixer` for every row of the step, in pieces of [`READ_ROWS`] rows, with

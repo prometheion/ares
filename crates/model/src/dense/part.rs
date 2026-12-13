@@ -33,9 +33,10 @@ use super::placement::Placement;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
-use crate::dense::Tensors;
 use crate::dense::arch::check_split;
+use crate::dense::{DraftBlock, Tensors};
 
+mod block;
 mod dflash;
 mod graph;
 mod index;
@@ -65,6 +66,7 @@ use crate::blocks::slots::{Arena, Checkpoint, Extent, Places};
 use crate::blocks::step;
 
 pub use crate::blocks::slots::CopyTimes;
+pub use block::{block_input_bytes, block_rows};
 pub use mtp::{MtpBytes, MtpChain, MtpStep, MtpTimes};
 pub(crate) use resume::declared;
 pub use resume::{checkpoint_bytes, state_slot_bytes};
@@ -450,7 +452,10 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     batched: std::cell::Cell<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
-    mtp: Option<mtp::Mtp<B>>,
+    mtp: Option<mtp::Mtp<B, A>>,
+    /// What a part that is a draft block of the model's own kind keeps besides
+    /// (`part/block.rs`); `None` for a part of the model.
+    inbound: Option<block::Inbound<B>>,
     /// A DFlash drafter from a file of its own, on the device of the draft
     /// plan.
     dflash: crate::pipeline::dflash::Hooks<B>,
@@ -628,6 +633,25 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         setup: PartSetup<'_, B>,
         balance: Option<&Balance>,
     ) -> Result<Self, ModelError> {
+        Self::open_with(c, weights, placement, opts, setup, balance, None)
+    }
+
+    /// [`Part::open_balanced`], for a draft block of the model's own kind with `block`
+    /// (`part/block.rs`).
+    fn open_with(
+        c: &Shape,
+        weights: &Tensors<'_>,
+        placement: &Placement,
+        opts: &Options,
+        setup: PartSetup<'_, B>,
+        balance: Option<&Balance>,
+        block: Option<block::BlockSetup>,
+    ) -> Result<Self, ModelError> {
+        // A draft block of the model's kind reserves in the same ledger under its own name.
+        let name = match &block {
+            Some(_) => format!("{} MTP block", A::NAME),
+            None => A::NAME.to_owned(),
+        };
         let PartSetup {
             index,
             device,
@@ -668,7 +692,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             kernels,
             &layers,
             ledger,
-            A::NAME,
+            &name,
             c,
             weights,
             plan,
@@ -711,19 +735,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let cells = table_stride.saturating_mul(ENTRY_CELLS);
         let mut survey =
             Survey::of(c, &w, opts, pages, exact_slots, max_slots, cells, indexer, plan_config);
+        if let Some(block) = &block {
+            block.place(&mut survey)?;
+        }
         // The K/V group of the attention blocks, with the exact pool when their
         // formats have a tile mean.
         let kv = kv::Group::new(
             device,
             ledger,
-            &format!("{} attention blocks", A::NAME),
+            &format!("{name} attention blocks"),
             survey.attention_at.iter().flatten().map(|at| at.kv).collect(),
             opts.kv,
             exact_slots,
             pages,
             max_slots,
             table_stride,
-            false,
+            // A draft block keeps a table of its own where the model's names exact entries.
+            block.is_some_and(|b| b.main_exact || exact_slots > 0),
         )?;
         // The MTP block: its pool after the blocks', and room in the step's
         // buffers for the rows it computes there (`mtp.rs`).
@@ -736,6 +764,19 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             survey.hkv = survey.hkv.max(sizes.kv_values);
             survey.state_slots = survey.state_slots.max(sizes.attn_state);
         }
+        // A draft block of the model's kind on this device lies in the pages behind the rest.
+        let streams_block = match (&weights.mtp, placement.mtp()) {
+            (Some(DraftBlock::Streams(b)), Some(d)) if d.device == index && block.is_none() => {
+                let setup = block::BlockSetup {
+                    pool_base: survey.pool,
+                    pool_bytes: u64::from(pages) * block::block_page_bytes(c),
+                    main_exact: exact_slots > 0,
+                };
+                survey.pool += setup.pool_bytes;
+                Some((b, setup))
+            }
+            _ => None,
+        };
         let page_bytes = survey.pool / u64::from(pages.max(1));
 
         // The rows of the embedding table the host staged (`blocks/rows.rs`).
@@ -763,17 +804,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let stage_bytes = embed.as_ref().map(|host| rows * host.row_bytes() as u64);
         let s = Scratch::lay_out::<B>(c, opts, &survey, &w, stage_bytes, mtp_sizes.as_ref());
 
-        ledger.reserve(format!("{} step scratch", A::NAME), s.len)?;
+        ledger.reserve(format!("{name} step scratch"), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
-        let state_label = format!("{} recurrent state", A::NAME);
+        let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, A::NAME, &survey.rec_layout)?;
+        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
-        ledger.reserve(format!("{} group records", A::NAME), group_bytes)?;
+        ledger.reserve(format!("{name} group records"), group_bytes)?;
         let plan_bytes = plan_bytes::<B>(&survey, placement, opts, plan_config, max_slots);
-        ledger.reserve(format!("{} attention plans", A::NAME), plan_bytes)?;
+        ledger.reserve(format!("{name} attention plans"), plan_bytes)?;
         let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
         let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
@@ -782,25 +823,42 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let mtp_growth =
             rows * 4 * (2 * (survey.hkv - without_mtp.1) + 5 * (survey.hq - without_mtp.0))
                 + (survey.state_slots - without_mtp.2);
-        let mtp = mtp::Mtp::open(
-            c,
-            device,
-            ledger,
-            &w,
-            opts,
-            mtp::Setup {
-                label: A::MTP_LABEL,
-                max_slots,
-                pages,
-                table_stride,
-                main_exact: exact_slots > 0,
-            },
-            mtp_sizes,
-            mtp_growth,
-            table,
-        )?;
+        let mtp_setup = mtp::Setup {
+            label: A::MTP_LABEL,
+            max_slots,
+            pages,
+            table_stride,
+            main_exact: exact_slots > 0,
+        };
+        let mtp = match streams_block {
+            Some((tensors, at)) => Some(mtp::Mtp::open_block(
+                c,
+                tensors,
+                &weights.embedding,
+                &w,
+                opts,
+                PartSetup {
+                    index: 0,
+                    device,
+                    kernels,
+                    ledger: &mut *ledger,
+                    max_slots,
+                    pages,
+                    table_stride,
+                    checkpoints: 0,
+                    ram,
+                    table: None,
+                },
+                mtp_setup,
+                at,
+                table,
+            )?),
+            None => mtp::Mtp::open(
+                c, device, ledger, &w, opts, mtp_setup, mtp_sizes, mtp_growth, table,
+            )?,
+        };
         let dflash = dflash::open(c, weights, placement, opts, index, device, ledger, max_slots)?;
-        let streams = streams_of(c, &w, mtp.is_some() || dflash.is_some(), device)?;
+        let streams = streams_of(c, &w, dflash.is_some(), device)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
@@ -820,7 +878,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 Some(index::Index::open(
                     device,
                     ledger,
-                    A::NAME,
+                    &name,
                     ix,
                     max_slots,
                     table_stride,
@@ -834,7 +892,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let mut checkpoint = Checkpoint { extents: vec![state.extent()], host: 0 };
         if let Some(m) = &mtp {
             let base = m.driver.carry().ptr();
-            checkpoint.extents.push(Extent { base, stride: d * 4, bytes: d * 4 });
+            let row = u64::from(m.driver.width()) * 4;
+            checkpoint.extents.push(Extent { base, stride: row, bytes: row });
+            // A draft block of the model's kind carries its indexer's keys in its own slots.
+            checkpoint.extents.extend(m.block().map(|b| b.state.extent()));
         }
         let places =
             Places::new(device, ram, checkpoint.bytes(), checkpoints, opts.profile.is_some())?;
@@ -895,6 +956,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             batched: std::cell::Cell::new(false),
             page_bytes,
             mtp,
+            inbound: None,
             dflash: crate::pipeline::dflash::Hooks::new(dflash),
             graphs: StepGraphs::default(),
             // The pending write and the residual's buffer of several streams are the host's
@@ -962,7 +1024,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The exact slots of the attention blocks and of the MTP block: how many
     /// there are and how many hold a page now.
     pub fn exact_slots(&self) -> [(u32, u32); 2] {
-        [self.kv.slots(), self.mtp.as_ref().map_or((0, 0), |m| m.layer.kv.slots())]
+        let mtp = self.mtp.as_ref().map_or((0, 0), |m| match &m.layer {
+            mtp::Draft::Layer(layer) => layer.kv.slots(),
+            mtp::Draft::Block(block) => block.kv.slots(),
+        });
+        [self.kv.slots(), mtp]
     }
 
     /// Logits per row this part produces: its slice of the vocabulary.
@@ -1027,6 +1093,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             *dst = entry;
         }
         self.kv.written(at, &self.page_tab[at..at + count]);
+        // A draft block of the model's kind keeps the same table.
+        if let Some(mtp::Draft::Block(block)) = self.mtp.as_mut().map(|m| &mut m.layer) {
+            block.update_table(slot, first, self.page_tab[at..at + count].iter().copied())?;
+        }
         Ok(())
     }
 
@@ -1092,12 +1162,22 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.progress.arm(!self.generating && env.dims.n_rows > GRAPH_ROWS);
         self.prepare_kv(env)?;
         self.plan_groups(env)?;
+        self.plan_step(env)?;
+        self.mark(env.stream, Phase::Other)
+    }
+
+    /// The attention plans of the step's groups (or of the whole step) and the indexer's key
+    /// rows, staged and sent with one copy in front of the step's kernels. A draft block of the
+    /// model's kind (`part/block.rs`) launches several steps back to back without the host: its
+    /// plans go one behind the other into the room, a ring.
+    pub(super) fn plan_step(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.plans.clear();
         if let Some(index) = &mut self.indexer {
             index.listed.clear();
             index.put_keys(env.stream, env.segments, &self.page_tab)?;
         }
-        let mut planned = 0usize;
+        let first = self.ring_start(env.stream)?;
+        let mut planned = first;
         let whole =
             [Group { first_row: 0, dims: env.dims, segments: env.segments.to_vec(), record: 0 }];
         // (A copy: a group past the dense limit is planned by a method of the part.)
@@ -1141,19 +1221,21 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.plans.push((g, heads, buffers));
             }
         }
-        if planned > 0 {
+        if planned > first {
             // SAFETY: both buffers hold `planned` bytes (the plans were
             // written inside the pinned one), and the pinned one is not
-            // written again before the next step, when this step has run.
+            // written again before the next step, when this step has run (a ring's
+            // bytes not before the device has passed them, `ring_start`).
             unsafe {
                 env.stream.copy_from_host(
-                    self.plan_device.ptr(),
-                    self.plan_host.as_ptr(),
-                    planned,
+                    self.plan_device.ptr().offset(first as u64),
+                    self.plan_host.as_ptr().add(first),
+                    planned - first,
                 )?;
             }
         }
-        self.mark(env.stream, Phase::Other)
+        self.ring_end(planned);
+        Ok(())
     }
 
     /// The plan of group `g` of the step, whose longest sequence reaches `last` cells, past the
@@ -1269,8 +1351,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
         if let Some(m) = &mut self.mtp {
             // The MTP block attends a link at a time: no window reads its tiles.
-            let kv = &mut m.layer.kv;
-            kv.prepare(kernels, stream, reaches, &self.page_tab, tables, pages, status, false)?;
+            let (kv, page_tab) = m.kv_mut(&self.page_tab);
+            kv.prepare(kernels, stream, reaches, page_tab, tables, pages, status, false)?;
         }
         Ok(())
     }
@@ -1298,7 +1380,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     pub fn release_pages(&mut self, pages: impl IntoIterator<Item = u32> + Clone) {
         self.kv.release(pages.clone());
         if let Some(m) = &mut self.mtp {
-            m.layer.kv.release(pages);
+            m.kv_mut(&self.page_tab).0.release(pages);
         }
     }
 
@@ -1309,7 +1391,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let accepted: Vec<(u32, u32)> = accepted.into_iter().collect();
         self.kv.commit_windows(&accepted, &self.page_tab);
         if let Some(m) = &mut self.mtp {
-            m.layer.kv.commit_windows(&accepted, &self.page_tab);
+            let (kv, page_tab) = m.kv_mut(&self.page_tab);
+            kv.commit_windows(&accepted, page_tab);
         }
         self.outcomes = accepted;
     }
@@ -1892,7 +1975,8 @@ fn streams_of<B: Gpu>(
     }
     if drafter {
         return Err(invalid(
-            "a model of several residual streams drafts in the dense pipeline only once its drafters read the streams",
+            "a model of several residual streams drafts with DFlash in the dense pipeline only \
+             once DFlash reads the streams",
         ));
     }
     let mixer = crate::blocks::mixer::Mixer {

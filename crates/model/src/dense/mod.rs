@@ -58,8 +58,9 @@ pub use runtime::{Dense, OpenError, PartReport, Spread};
 pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};
 pub use shape::{LayerKind, Shape};
 pub use tensors::{
-    AttentionTensors, FfnTensors, IndexerTensors, LayerStreams, LayerTensors, MixerTensors,
-    MtpTensors, RecurrentTensors, StreamMixerTensors, Tensors,
+    AttentionTensors, Columns, DraftBlock, FfnTensors, InboundTensors, IndexerTensors,
+    LayerStreams, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, StreamMixerTensors,
+    StreamsBlockTensors, Tensors,
 };
 
 // What an architecture's layer graph names of the pipeline (`qwen35/arch.rs`).

@@ -14,8 +14,9 @@
 //! its layers (`mixture/part.rs`), between its reads and writes, which exchange the streams with
 //! a peer where two devices share a layer.
 //!
-//! What is not on the dense pipeline yet is refused by name: a file with experts (the mixture
-//! pipeline's), the n-gram block, an MTP block and a tensor split (the split by layers runs).
+//! What is not on the dense pipeline is refused by name: a file with experts (the mixture
+//! pipeline's) and the n-gram block. The MTP block is a layer of the model's kind behind an
+//! input of its own, which the dense part opens as a part of one layer (`dense/part/block.rs`).
 //! Within the indexer's dense limit a row reads all its cells, which is the attention without
 //! the indexer; past it, the cells the indexer selects (`dense/part/index.rs`).
 
@@ -24,9 +25,10 @@ use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, MtpTensors, Part, Shape, StepEnv, Tensors, halves};
+use crate::dense::{DenseArchitecture, DraftBlock, Part, Shape, StepEnv, Tensors, halves};
 use crate::pipeline::halves::{self as shared, Ops};
 use crate::pipeline::weights::{AttentionW, RecurrentW};
+use crate::qwen4exp::weights::MtpWeights;
 use crate::qwen4exp::{Config, Error, Weights};
 
 /// The recurrent or attention half of a layer on a part of either pipeline, with where its
@@ -90,11 +92,16 @@ impl DenseArchitecture for Architecture {
     }
 
     fn tensors<'g>(gguf: &'g Gguf, config: &Config) -> Result<Tensors<'g>, Error> {
-        Weights::load(gguf, config)?.dense_tensors()
+        let mut tensors = Weights::load(gguf, config)?.dense_tensors()?;
+        // A file that carries its block as the layer after its own drafts with it.
+        if config.n_nextn == 1 {
+            tensors.mtp = Some(Self::mtp_file(gguf, config)?);
+        }
+        Ok(tensors)
     }
 
-    fn mtp_file<'g>(_file: &'g Gguf, _config: &Config) -> Result<MtpTensors<'g>, Error> {
-        Err(Error::NotDense { what: "its MTP block (not built for several streams yet)" })
+    fn mtp_file<'g>(file: &'g Gguf, config: &Config) -> Result<DraftBlock<'g>, Error> {
+        Ok(DraftBlock::Streams(Box::new(MtpWeights::load(file, config)?.dense_block()?)))
     }
 
     fn read_half<B: Gpu>(
@@ -118,6 +125,17 @@ impl DenseArchitecture for Architecture {
                 core(part, env, Core::Attention(weights, state))
             }
             HalfKind::Ffn { weights, .. } => halves::ffn(part, env, weights),
+        }
+    }
+
+    fn follow_half<B: Gpu>(
+        part: &mut Part<B, Self>,
+        env: &StepEnv<'_, B>,
+        half: LayerHalf<'_>,
+    ) -> Result<(), ModelError> {
+        match half.kind {
+            HalfKind::Attention { weights, state, .. } => follow(part, env, weights, state),
+            _ => Err(ModelError::Invalid("only an attention half follows the model".into())),
         }
     }
 

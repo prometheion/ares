@@ -41,7 +41,9 @@ use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gath
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
-use crate::dense::tensors::{MixerTensors, StreamMixerTensors, Tensors};
+use crate::dense::tensors::{
+    Columns, DraftBlock, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors, Tensors,
+};
 use crate::files::Matrix;
 use crate::pipeline::weights::{self, Arena, Item};
 
@@ -75,6 +77,16 @@ pub(crate) struct BlockW {
 pub(crate) struct StreamsW {
     pub blocks: Vec<[StreamMixerW; 2]>,
     pub head: Option<StreamMixerW>,
+}
+
+/// The input of a part of one layer that is a draft block of the model's own kind
+/// (`dense::InboundTensors`): offsets of the norms' weights and the two projections.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InboundW {
+    pub norm_embedding: u64,
+    pub norm_hidden: u64,
+    pub fc_embedding: Mat,
+    pub fc_hidden: Mat,
 }
 
 /// The model's MTP block (its next-token-prediction block) on the device
@@ -253,6 +265,7 @@ struct Tables {
     head_tokens: Option<u64>,
     mtp: Option<MtpW>,
     draft_head: Option<Mat>,
+    inbound: Option<InboundW>,
 }
 
 /// The weights of one device.
@@ -277,6 +290,9 @@ pub(crate) struct DeviceWeights<B: Gpu = Cuda> {
     pub draft_head: Option<Mat>,
     /// The stream mixers of a model of several residual streams.
     pub streams: Option<StreamsW>,
+    /// What a part of one layer reads its rows from in place of the embedding: the input of
+    /// a draft block of the model's own kind (`part/block.rs`).
+    pub inbound: Option<InboundW>,
     /// How long the upload took, the rearranging of the matrices in their
     /// device layout included.
     pub upload: Duration,
@@ -346,7 +362,8 @@ impl<B: Gpu> DeviceWeights<B> {
         limit: u64,
     ) -> Result<Self, ModelError> {
         let Laid { items, len, tables, layouts, streams } = laid;
-        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head } = tables;
+        let Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head, inbound } =
+            tables;
 
         let bytes = len.next_multiple_of(ALIGN).max(ALIGN);
         ledger.reserve(format!("{name} weights"), bytes)?;
@@ -416,6 +433,7 @@ impl<B: Gpu> DeviceWeights<B> {
             mtp,
             draft_head,
             streams,
+            inbound,
             upload: begun.elapsed(),
             layouts,
         })
@@ -573,7 +591,9 @@ fn tables<'g, B: Gpu>(
                 .push([stream_mixer(layout, &mixers.mixer), stream_mixer(layout, &mixers.ffn)]);
         }
     }
-    if let (Some(streams), Some(_)) = (&mut streams, &head) {
+    // A draft block of the model's kind reads its final mix for the model's head, which it holds
+    // no row of (`part/block.rs`).
+    if let Some(streams) = streams.as_mut().filter(|_| head.is_some() || w.inbound.is_some()) {
         let mixer = w.head_mixer.as_ref().ok_or_else(|| {
             ModelError::Invalid("a model of several streams without the mixer of its head".into())
         })?;
@@ -584,11 +604,39 @@ fn tables<'g, B: Gpu>(
         (Some(plan), Some(head)) => Some(draft_head_of(plan, head)?),
         _ => None,
     };
-    let mtp = match (own_mtp, &head) {
-        (Some(plan), Some(head)) => Some(mtp(layout, c, w, plan, head)?),
+    // A block of the model's own kind is a part of its own (`part/block.rs`): only the draft head
+    // and the kept rows of the embedding table are here.
+    let layer = w.mtp.as_ref().and_then(DraftBlock::layer);
+    let mtp = match (own_mtp, &head, layer) {
+        (Some(plan), Some(head), Some(n)) => Some(mtp(layout, c, n, &w.output_norm, plan, head)?),
         _ => None,
     };
-    Ok((Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head }, streams))
+    let inbound = w.inbound.as_ref().map(|i| inbound(layout, i)).transpose()?;
+    let tables =
+        Tables { blocks, embedding, output_norm, head, head_tokens, mtp, draft_head, inbound };
+    Ok((tables, streams))
+}
+
+/// Lays out the input of a draft block of the model's own kind: the norms' weights and the two
+/// projections, which read every row a launch of the block has.
+fn inbound<'g, B: Gpu>(
+    layout: &mut Layout<'g, '_, B>,
+    i: &InboundTensors<'g>,
+) -> Result<InboundW, ModelError> {
+    let usage = Usage { decode_rows: 1, prompt: true };
+    let mut projection = |p: &Columns<'g>| -> Result<Mat, ModelError> {
+        let columns = one(p.columns.clone());
+        let chosen =
+            layout.choose(&[columns_shape(&p.matrix, &columns)?], usage, Prep::Launch, None)?;
+        Ok(layout.columns(&p.matrix, columns, chosen[0]))
+    };
+    let (fc_embedding, fc_hidden) = (projection(&i.fc_embedding)?, projection(&i.fc_hidden)?);
+    Ok(InboundW {
+        norm_embedding: layout.floats(&i.norm_embedding),
+        norm_hidden: layout.floats(&i.norm_hidden),
+        fc_embedding,
+        fc_hidden,
+    })
 }
 
 /// Lays out a stream mixer: its norm's weights and its matrices in the file's layout, which the
@@ -678,13 +726,11 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
 fn mtp<'g, B: Gpu>(
     layout: &mut Layout<'g, '_, B>,
     c: &Shape,
-    w: &Tensors<'g>,
+    n: &MtpTensors<'g>,
+    output_norm: &[f32],
     plan: &DraftPlan,
     head: &HeadW,
 ) -> Result<MtpW, ModelError> {
-    let n = w.mtp.as_ref().ok_or_else(|| {
-        ModelError::Invalid("the model has no next-token-prediction block".into())
-    })?;
     if n.embedding.is_some() || n.head.is_some() {
         return Err(ModelError::Invalid(
             "a next-token-prediction block with an embedding table or a head of its own is not \
@@ -750,7 +796,7 @@ fn mtp<'g, B: Gpu>(
         proj_h: layout.columns(&n.projection, one(d..2 * d), proj_h[0]),
         enorm: layout.floats(&n.embedding_norm),
         hnorm: layout.floats(&n.hidden_norm),
-        head_norm: layout.floats(n.head_norm.as_deref().unwrap_or(&w.output_norm)),
+        head_norm: layout.floats(n.head_norm.as_deref().unwrap_or(output_norm)),
         block: BlockW {
             layer: c.n_layer(),
             attn_norm: layout.floats(&n.mixer_norm),

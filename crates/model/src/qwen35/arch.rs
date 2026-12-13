@@ -10,7 +10,7 @@ use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, MtpTensors, Part, Shape, StepEnv, Tensors, halves};
+use crate::dense::{DenseArchitecture, DraftBlock, Part, Shape, StepEnv, Tensors, halves};
 use crate::qwen35::weights::mtp_of_file;
 use crate::qwen35::{Config, Error, Weights};
 
@@ -36,8 +36,8 @@ impl DenseArchitecture for Architecture {
         Ok(Weights::load(gguf, config)?.into())
     }
 
-    fn mtp_file<'g>(file: &'g Gguf, config: &Config) -> Result<MtpTensors<'g>, Error> {
-        Ok(mtp_of_file(file, config)?.into())
+    fn mtp_file<'g>(file: &'g Gguf, config: &Config) -> Result<DraftBlock<'g>, Error> {
+        Ok(DraftBlock::Layer(Box::new(mtp_of_file(file, config)?.into())))
     }
 
     fn enqueue_half<B: Gpu>(

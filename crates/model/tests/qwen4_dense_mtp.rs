@@ -1,0 +1,423 @@
+//! The dense Qwen4's MTP block on the dense pipeline (`dense/part/block.rs`): a part of one
+//! layer of the model's kind beside the part that holds the head, which drafts what the
+//! reference's block drafts (`qwen4exp::reference`, `Reference::draft_chain`), on made-up files
+//! (T1 at the sizes the kernels take, its block after its layers) within the indexer's dense
+//! limit and past it, where the block's rows read the cells its own indexer selects. The GPU
+//! tests run with `ARES_TEST_CUDA=1` and on Vulkan with `ARES_TEST_VULKAN=1`.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use ares_api::{Engine as _, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling};
+use ares_cuda::{Device, Wait};
+use ares_gguf::Gguf;
+use ares_model::dense::{
+    Dense, DenseArchitecture, DraftBlock, Harness, Options, Placement, Spread,
+};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
+use ares_model::qwen4exp::{
+    Architecture, Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
+};
+use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
+
+mod common;
+
+/// Writes `bytes` as a model file of its own and opens it.
+fn open(name: &str, bytes: &[u8]) -> Gguf {
+    let dir = std::env::temp_dir().join("ares-qwen4-dense-mtp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path: PathBuf = dir.join(format!("{name}.gguf"));
+    std::fs::write(&path, bytes).unwrap();
+    Gguf::open(&path).unwrap()
+}
+
+/// T1 at the kernels' sizes with its block after its layers.
+fn model(seed: u64) -> Synthetic {
+    Synthetic { shape: Shape::small_dense_kernels(), ..Synthetic::small(seed) }
+}
+
+/// A dense file that carries its block gives it to the dense pipeline as a layer of the model's
+/// kind, and a file of the block alone does too; a file without a block gives none.
+#[test]
+fn a_dense_file_gives_its_block_to_the_dense_pipeline_as_a_layer_of_its_own_kind() {
+    let model = model(3);
+    let with = open("with-block", &model.bytes_merged(None, true));
+    let config = Architecture::config(&with).unwrap();
+    assert_eq!(config.n_nextn, 1);
+    let tensors = Architecture::tensors(&with, &config).unwrap();
+    let Some(DraftBlock::Streams(block)) = &tensors.mtp else {
+        panic!("the model file's block is a layer of the model's kind");
+    };
+    assert!(block.layer.streams.is_some(), "the block's halves read the streams");
+    assert_eq!(block.inbound.norm_hidden.len(), config.wide());
+    assert_eq!(block.inbound.norm_embedding.len(), config.n_embd);
+    assert!(block.output_mixer.inject.is_none(), "the final mixer writes nothing back");
+    let shape = Architecture::shape(&config);
+    let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
+    assert_eq!(placement.mtp().map(|d| d.device), Some(0));
+
+    let without = open("without-block", &model.bytes());
+    let plain = Architecture::config(&without).unwrap();
+    assert_eq!(plain.n_nextn, 0);
+    assert!(Architecture::tensors(&without, &plain).unwrap().mtp.is_none());
+    for (form, bytes) in
+        [("named", model.draft_bytes_named(None, false)), ("packed", model.draft_bytes(None))]
+    {
+        let file = open(&format!("block-{form}"), &bytes);
+        let block = Architecture::mtp_file(&file, &config).expect(form);
+        assert!(matches!(block, DraftBlock::Streams(_)), "{form}");
+    }
+}
+
+/// The block on one device drafts the reference's tokens: from the trunk's residuals of a
+/// prompt (put on the device as the model's last hidden states), a chain of four links from the
+/// next token, for prompts of 1, 2, 9 and 40 tokens within the indexer's dense limit and one past
+/// it; every link's draft is the reference's best or a near tie of it (`DRAFT_ERROR`), the
+/// reference going on from the device's draft. The block's input, its attention over its own
+/// cells (in K and V of its own formats, whose newest tiles its own table names; the cells its
+/// indexer selects past the limit), its feed-forward part, its final mixer and the draft head
+/// (the first rows of the model's head on the head's part) are the device's.
+#[test]
+fn the_dense_pipelines_block_drafts_what_the_reference_drafts() {
+    let model = model(5);
+    let gguf = open("drafts", &model.bytes_merged(None, true));
+    let limit = Architecture::config(&gguf).unwrap().indexer.dense_limit();
+    let tokens = |n, seed| model.shape.tokens(n, seed);
+    if let Some(device) = common::gpu::gpu() {
+        block_on(device, "T1", &gguf, &tokens, &[1, 2, 9, 40, limit + 60]);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        block_on(device, "T1", &gguf, &tokens, &[1, 2, 9, 40, limit + 60]);
+    }
+}
+
+/// The pieces of the block on one device against the reference's from a state that holds
+/// nothing (cell 0, which attends to itself alone): its input from a residual row and a token,
+/// its residual after its layer, its final mix.
+#[test]
+fn the_dense_pipelines_block_computes_the_references_pieces() {
+    let model = model(5);
+    let gguf = open("pieces", &model.bytes_merged(None, true));
+    if let Some(device) = common::gpu::gpu() {
+        pieces_on(device, &gguf);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        pieces_on(device, &gguf);
+    }
+}
+
+fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let config: Config = Architecture::config(gguf).unwrap();
+    let weights = Weights::load(gguf, &config).unwrap();
+    let head = MtpWeights::load(gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights).keep_residual(true);
+    let tensors = Architecture::tensors(gguf, &config).unwrap();
+    let shape = Architecture::shape(&config);
+    let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
+    let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
+    let tokens = model_tokens(&config);
+    let window =
+        reference.window(&SequenceState::new(&config), &tokens[..7], LogitRows::Last).unwrap();
+    let wide = config.wide();
+    let rt = &window.trunk_out[5 * wide..6 * wide];
+    let token = tokens[6];
+    let mut embedding = vec![0f32; config.n_embd];
+    weights.token_embd.decode_row(token as usize, &mut embedding);
+    let want =
+        reference.draft_window(&head, &MtpState::new(), rt, &[token], LogitRows::All).unwrap();
+    let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
+        device, &shape, &tensors, &placement, &opts, 1, 512,
+    )
+    .unwrap();
+    let [input, out, mix] = harness.mtp_block_probe(0, rt, &embedding).unwrap();
+    let off = |a: &[f32], b: &[f32]| {
+        let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let scale = b.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        (worst, scale)
+    };
+    let (i, o, m) = (off(&input, &want.input), off(&out, &want.out), off(&mix, &want.final_mix));
+    eprintln!(
+        "RES {backend} block pieces at cell 0 (worst difference, largest value): input {i:.3?}, \
+         residual after the layer {o:.3?}, final mix {m:.3?}"
+    );
+    // A second row at cell 1, which reads cell 0 as well.
+    let rt1 = &window.trunk_out[6 * wide..7 * wide];
+    let token1 = tokens[7];
+    let mut embedding1 = vec![0f32; config.n_embd];
+    weights.token_embd.decode_row(token1 as usize, &mut embedding1);
+    let two_rows = [rt, rt1].concat();
+    let both = reference
+        .draft_window(&head, &MtpState::new(), &two_rows, &[token, token1], LogitRows::All)
+        .unwrap();
+    let [_, out1, _] = harness.mtp_block_probe(1, rt1, &embedding1).unwrap();
+    let o1 = off(&out1, &both.out[wide..]);
+    eprintln!(
+        "RES {backend} block pieces at cell 1 after cell 0: residual after the layer {o1:.3?}"
+    );
+    assert!(o1.0 <= 3e-2 * o1.1.max(1.0), "{backend}: the residual of cell 1 {o1:?}");
+    assert!(i.0 <= 1e-2 * i.1.max(1.0), "{backend}: the input {i:?}");
+    assert!(o.0 <= 3e-2 * o.1.max(1.0), "{backend}: the residual after the layer {o:?}");
+    assert!(m.0 <= 3e-2 * m.1.max(1.0), "{backend}: the final mix {m:?}");
+}
+
+/// Tokens of the made-up vocabulary for the pieces' test.
+fn model_tokens(config: &Config) -> Vec<u32> {
+    (0..8u32).map(|i| (i * 37 + 11) % config.n_vocab as u32).collect()
+}
+
+/// [`the_dense_pipelines_block_drafts_what_the_reference_drafts`] for T2 (`Shape::dense_35b`,
+/// written in Q4_K by `q4synth OUT dense-35b q4_k` with its block) on CUDA, when
+/// `ARES_TEST_QWEN4_T2` names its file: a prompt of 24 tokens (its reference takes minutes).
+#[test]
+fn t2s_block_drafts_what_the_reference_drafts() {
+    let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2") else {
+        eprintln!("skipped: set ARES_TEST_QWEN4_T2 to T2's file");
+        return;
+    };
+    let Some(device) = common::gpu::gpu() else { return };
+    let gguf = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let shape = Shape::dense_35b();
+    block_on(device, "T2", &gguf, &|n, seed| shape.tokens(n, seed), &[24]);
+}
+
+/// The block of the model of `gguf` on `device` against the reference's chains, from prompts of
+/// the lengths `prompts` (`tokens` writes `n` tokens from a seed).
+fn block_on<D: ares_gpu::GpuDevice>(
+    device: &D,
+    label: &str,
+    gguf: &Gguf,
+    tokens: &dyn Fn(usize, u64) -> Vec<u32>,
+    prompts: &[usize],
+) {
+    const LINKS: usize = 4;
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let config: Config = Architecture::config(gguf).unwrap();
+    let weights = Weights::load(gguf, &config).unwrap();
+    let head = MtpWeights::load(gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights).keep_residual(true);
+    let tensors = Architecture::tensors(gguf, &config).unwrap();
+    let shape = Architecture::shape(&config);
+    let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
+    let (wide, limit) = (config.wide(), config.indexer.dense_limit());
+    let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
+    let mut wrong = Vec::new();
+    for &prompt in prompts {
+        let tokens = tokens(prompt + 1, 3 + prompt as u64);
+        let window = reference
+            .window(&SequenceState::new(&config), &tokens[..prompt], LogitRows::Last)
+            .unwrap();
+        let rt = &window.trunk_out;
+        // The block's cell `i` pairs the residual of cell `i` with the token of cell `i + 1`.
+        let mut state = MtpState::new();
+        if prompt > 1 {
+            let rows = reference
+                .draft_window(
+                    &head,
+                    &state,
+                    &rt[..(prompt - 1) * wide],
+                    &tokens[1..prompt],
+                    LogitRows::None,
+                )
+                .unwrap();
+            reference.mtp_commit(&mut state, &rows, prompt - 1).unwrap();
+        }
+        let last = &rt[(prompt - 1) * wide..prompt * wide];
+        let want = reference.draft_chain(&head, &state, last, tokens[prompt], LINKS).unwrap();
+
+        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
+            device, &shape, &tensors, &placement, &opts, 1, 512,
+        )
+        .unwrap();
+        let bytes = harness.part().mtp_bytes().expect("the part holds the block");
+        let mut at = 0;
+        while at < prompt {
+            let n = (prompt - at).min(opts.max_rows as usize);
+            let hidden = &rt[at * wide..(at + n) * wide];
+            harness.mtp_follow_hidden(at as u32, &tokens[at..at + n], hidden).unwrap();
+            at += n;
+        }
+        let got = harness.mtp_chain(prompt as u32, tokens[prompt], LINKS).unwrap();
+        let first = reference.draft_window(&head, &state, last, &[tokens[prompt]], LogitRows::All);
+        let first = first.unwrap();
+        let (out, _) = harness.mtp_link(0).unwrap();
+        let worst = out.iter().zip(&first.out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let scale = first.out.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        eprintln!(
+            "RES {backend} {label}: the first link's residual within {worst:.3e} of the \
+             reference's (largest {scale:.3e}; {} against {} values)",
+            out.len(),
+            first.out.len()
+        );
+        eprintln!(
+            "RES {backend} {label} block, prompt {prompt} (dense limit {limit}): device \
+             {got:?}, reference {want:?}; block weights {:.2} MiB, K/V and keys {} B a page",
+            bytes.weights as f64 / 1048576.0,
+            bytes.page,
+        );
+        // Link by link, the device's draft is the reference's most likely token or a near tie
+        // of it (the block's K and V are in Q4), and the reference goes on from the device's
+        // draft.
+        let (mut state, mut rt, mut token) = (state.clone(), last.to_vec(), tokens[prompt]);
+        for (link, &draft) in got.iter().enumerate() {
+            let window =
+                reference.draft_window(&head, &state, &rt, &[token], LogitRows::All).unwrap();
+            let logits = window.logits_of(0).expect("logits");
+            let behind = common::helpers::behind_the_best(logits, draft);
+            if !common::helpers::is_near_best(draft, logits, DRAFT_ERROR) {
+                wrong.push(format!(
+                    "{backend} {label}: prompt {prompt}, link {link}: the device drafts {draft}, \
+                     {behind:.3} of the RMS behind the reference's best ({got:?} against \
+                     {want:?})"
+                ));
+            }
+            reference.mtp_commit(&mut state, &window, 1).unwrap();
+            (rt, token) = (window.out, draft);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How far a draft of the block may fall behind the reference's most likely token, as a
+/// relative error of the logits ([`common::helpers::is_near_best`]: 0.1 of the RMS of the row):
+/// the block's K and V are in Q4 (`MTP_KV`), its input is the reference's residual.
+const DRAFT_ERROR: f64 = 3e-2;
+
+/// The greedy tokens the engine writes after `prompt` (a prompt of made-up words, `t5 t9 ...`),
+/// with the request's drafts or without.
+fn ask(runtime: &Runtime, id: u64, prompt: &[u32], max_tokens: u32, draft: bool) -> Vec<u32> {
+    let (tx, rx) = mpsc::channel();
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = {
+        let text = text.clone();
+        EventSink::new(move |event| {
+            match event {
+                Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+                Event::Done { .. } => {
+                    let _ = tx.send(Ok(text.lock().unwrap().clone()));
+                }
+                Event::Error(error) => {
+                    let _ = tx.send(Err(error.to_string()));
+                }
+                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+            }
+            true
+        })
+    };
+    let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
+    runtime
+        .submit(
+            GenerateRequest {
+                model: "made".into(),
+                prompt: Prompt::Text(words.join(" ")),
+                sampling: Sampling::default(),
+                max_tokens: Some(max_tokens),
+                stop: Vec::new(),
+                draft,
+                cache: true,
+                structure: None,
+                priority: 0,
+                id: RequestId(id),
+            },
+            sink,
+        )
+        .unwrap();
+    let text = rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap();
+    text.split_whitespace().map(|w| w[1..].parse().unwrap()).collect()
+}
+
+/// Through the runtime (`dense::Dense`), the dense Qwen4 with its block on one device, split by
+/// layers and by tensors over two: the block drafts, and the greedy answer
+/// with the drafts is the answer without them or parts from it only at a near tie of the
+/// reference's logits (a window's rows and a row alone round apart). The prompt runs past the
+/// indexer's dense limit.
+#[test]
+fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
+    if !common::gpu::enabled() {
+        return;
+    }
+    let model = model(7);
+    let dir = std::env::temp_dir().join("ares-qwen4-dense-mtp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("runtime.gguf");
+    std::fs::write(&path, model.bytes_merged(None, true)).unwrap();
+    let limit = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().indexer.dense_limit();
+    let prompt = model.shape.tokens(limit + 20, 17);
+    let mut placements = vec![("one device", Spread::Single, vec![0])];
+    if ares_cuda::device_count().unwrap_or(0) >= 2 {
+        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
+        placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1]));
+    }
+    for (name, spread, ordinals) in placements {
+        let options = Options {
+            max_rows: 64,
+            logit_rows: 8,
+            window_rows: 4,
+            mtp: true,
+            ..Options::default()
+        };
+        let dense = Dense::<Architecture>::new(
+            Gguf::open(&path).unwrap(),
+            common::model::byte_tokenizer(None),
+            "made",
+            &spread,
+            options,
+            1024,
+        )
+        .unwrap();
+        assert!(dense.placement().mtp().is_some(), "{name}: the block drafts");
+        let model: Arc<dyn Model> =
+            Arc::new(common::model::Wrapped::new(Arc::new(dense)).words().cache(false));
+        let mut config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: 1,
+            window_rows: 4,
+            warm_up: false,
+            ..RuntimeConfig::default()
+        };
+        // The made-up model's answers repeat, which the n-gram drafter would draft alone; the
+        // made-up block's drafts are seldom the model's tokens, so the engine is told to expect
+        // much of them for long.
+        config.ngram.min_match = 1 << 20;
+        config.draft_prior = 0.95;
+        let gpu = GpuConfig::new(&config, &*model);
+        let devices: Vec<Device> =
+            ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).unwrap();
+        let plain = ask(&runtime, 1, &prompt, 40, false);
+        let drafted = ask(&runtime, 2, &prompt, 40, true);
+        let counters = runtime.snapshot().expect("the engine runs").counters;
+        runtime.shutdown();
+        let accepted: u64 = counters.drafts_accepted_at.iter().flatten().sum();
+        let tested: u64 = counters.drafts_tested_at.iter().flatten().sum();
+        eprintln!(
+            "RES dense Qwen4 with its block, {name}: {} links in {} steps, {accepted} of {tested} \
+             drafts accepted; {} tokens in {} steps",
+            counters.model_draft_links, counters.model_draft_steps, counters.tokens, counters.steps,
+        );
+        assert!(counters.model_draft_links > 0, "{name}: the block drafted");
+        assert_eq!(plain.len(), drafted.len(), "{name}: the answers' lengths");
+        if let Some(at) = plain.iter().zip(&drafted).position(|(a, b)| a != b) {
+            let gguf = Gguf::open(&path).unwrap();
+            let config = Config::from_gguf(&gguf).unwrap();
+            let weights = Weights::load(&gguf, &config).unwrap();
+            let shared: Vec<u32> = prompt.iter().chain(&plain[..at]).copied().collect();
+            let window = Reference::new(&config, &weights)
+                .window(&SequenceState::new(&config), &shared, LogitRows::Last)
+                .unwrap();
+            let logits = window.logits_of(shared.len() - 1).unwrap();
+            let behind = common::helpers::behind_the_best(logits, drafted[at]);
+            eprintln!(
+                "TIE {name}: the answers part at token {at}: {} without drafts, {} with them, \
+                 {behind:.4} of the RMS behind the reference's best",
+                plain[at], drafted[at]
+            );
+            assert!(
+                common::helpers::is_near_best(drafted[at], logits, 3e-3),
+                "{name}: the drafts changed token {at} ({plain:?} against {drafted:?})"
+            );
+        }
+    }
+}

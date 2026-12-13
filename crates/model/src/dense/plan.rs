@@ -19,14 +19,17 @@ use ares_core::units::MIB;
 use ares_gguf::Gguf;
 use ares_runtime::Split;
 
-use super::part::{Options, attention_state_bytes, exact_bytes, page_bytes};
+use super::part::{
+    Options, attention_state_bytes, block_input_bytes, block_rows, exact_bytes, page_bytes,
+};
 use super::placement::{
     Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes, stream_mixer_bytes,
+    streams_block_bytes,
 };
 use super::runtime::Spread;
 use crate::blocks::indexer::SCORE_ROWS;
 use crate::dense::arch::check_split;
-use crate::dense::{DenseArchitecture, Shape, Tensors};
+use crate::dense::{DenseArchitecture, DraftBlock, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -254,22 +257,31 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                 if !plan.head.is_empty() {
                     weights += w.head_mixer.as_ref().map_or(0, stream_mixer_bytes);
                 }
-                if let (Some(_), Some(mtp)) =
-                    (placement.mtp().filter(|draft| draft.device == index), &w.mtp)
-                {
-                    let at = &mtp.attention;
-                    weights += matrix_bytes(&mtp.ffn.gate)
-                        + matrix_bytes(&mtp.ffn.up)
-                        + matrix_bytes(&mtp.ffn.down)
-                        + matrix_bytes(&at.q)
-                        + matrix_bytes(&at.k)
-                        + matrix_bytes(&at.v)
-                        + matrix_bytes(&at.out)
-                        + matrix_bytes(&mtp.projection);
+                let mut step_extra = 0u64;
+                match (placement.mtp().filter(|draft| draft.device == index), &w.mtp) {
+                    (Some(_), Some(DraftBlock::Layer(mtp))) => {
+                        let at = &mtp.attention;
+                        weights += matrix_bytes(&mtp.ffn.gate)
+                            + matrix_bytes(&mtp.ffn.up)
+                            + matrix_bytes(&mtp.ffn.down)
+                            + matrix_bytes(&at.q)
+                            + matrix_bytes(&at.k)
+                            + matrix_bytes(&at.v)
+                            + matrix_bytes(&at.out)
+                            + matrix_bytes(&mtp.projection);
+                    }
+                    // A block of the model's kind is a part of one layer beside this one
+                    // (`part/block.rs`): its weights, and its step's scratch for the rows of
+                    // its launches.
+                    (Some(_), Some(DraftBlock::Streams(block))) => {
+                        weights += streams_block_bytes(block);
+                        let rows = block_rows(options, parallel);
+                        step_extra += u64::from(rows) * per_row + block_input_bytes(c, rows);
+                    }
+                    _ => {}
                 }
                 // A DFlash drafter on the device of the draft plan: its
                 // weights, its ring per sequence, its scratch.
-                let mut step_extra = 0u64;
                 if let (Some(file), Some(draft)) =
                     (&options.dflash, placement.draft.as_ref().filter(|d| d.device == index))
                     && let Ok(fw) = file.weights()

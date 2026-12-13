@@ -132,7 +132,8 @@ fn the_tensors_by_role_are_the_files_tensors() {
                     _ => panic!("a layer changed its kind"),
                 }
             }
-            let (mtp, nextn) = (t.mtp.as_ref().unwrap(), w.nextn.as_ref().unwrap());
+            let (mtp, nextn) =
+                (t.mtp.as_ref().and_then(|b| b.layer()).unwrap(), w.nextn.as_ref().unwrap());
             assert!(same(&mtp.projection, &nextn.eh_proj));
             assert!(same(&mtp.attention.q, &nextn.attention.q));
             assert!(same(&mtp.ffn.down, &nextn.block.ffn_down));

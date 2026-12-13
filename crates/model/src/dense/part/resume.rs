@@ -105,7 +105,13 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
         })
         .filter_map(|(layer, _)| c.indexer(layer))
         .map(|ix| ix.page_bytes())
-        .sum();
+        .sum::<u64>()
+        // The pooled keys of the MTP block's indexer, where the block has one.
+        + placement
+            .mtp()
+            .filter(|draft| draft.device == index)
+            .and_then(|_| c.attention_indexer())
+            .map_or(0, |ix| ix.page_bytes());
     Declared { checkpoint: checkpoint_bytes(c, placement, index, opts.state), groups, arrays }
 }
 
@@ -148,26 +154,39 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// blocks and the MTP block's, both in the engine's pool of pages, and the
     /// pooled keys of the blocks with an indexer, an array per block.
     fn pages(&mut self, pages: DevicePtr) -> Result<Pages<'_, B>, ModelError> {
-        let arrays = match &self.indexer {
-            Some(ix) => {
-                let bytes = ix.indexer.key_slot_bytes();
-                self.attention_at
-                    .iter()
-                    .flatten()
-                    .filter_map(|at| at.index)
-                    .map(|at| PageArray { base: pages.offset(at.key_pool), bytes })
-                    .collect()
-            }
-            None => Vec::new(),
-        };
+        let mut arrays = self.page_arrays(pages);
+        // A draft block of the model's kind keeps its pooled keys in the same pages.
+        arrays.extend(
+            self.mtp
+                .as_ref()
+                .and_then(|m| m.block())
+                .map_or_else(Vec::new, |b| b.page_arrays(pages)),
+        );
         let kernels = self.attention.as_ref().ok_or_else(|| invalid("attention kernels"))?;
         let status = self.scratch.ptr().offset(self.s.status);
         let mut groups =
             vec![PageGroup { group: &mut self.kv, pages, kernels, status, lags: false }];
         if let Some(m) = &mut self.mtp {
-            groups.push(PageGroup { group: &mut m.layer.kv, pages, kernels, status, lags: false });
+            let group = match &mut m.layer {
+                super::mtp::Draft::Layer(layer) => &mut layer.kv,
+                super::mtp::Draft::Block(block) => &mut block.kv,
+            };
+            groups.push(PageGroup { group, pages, kernels, status, lags: false });
         }
         Ok(Pages { groups, arrays, count: self.n_pages })
+    }
+
+    /// The pooled keys of the attention blocks with an indexer in the pages at `pages`: an
+    /// array per block, a slot per page.
+    fn page_arrays(&self, pages: DevicePtr) -> Vec<PageArray> {
+        let Some(ix) = &self.indexer else { return Vec::new() };
+        let bytes = ix.indexer.key_slot_bytes();
+        self.attention_at
+            .iter()
+            .flatten()
+            .filter_map(|at| at.index)
+            .map(|at| PageArray { base: pages.offset(at.key_pool), bytes })
+            .collect()
     }
 
     /// Carries out this part's share of a transfer of the prefix cache's level

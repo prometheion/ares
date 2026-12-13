@@ -464,8 +464,8 @@ parentheses where an agent runs now):
   `blocks/mixer.rs` (the part's `part/streams.rs`: the residual in two buffers, the pending write,
   fused reads in pieces of eight rows) and computed by the halves `qwen35` computes
   (`pipeline/halves.rs`), on one device or split by layers (whole steps and groups) within the
-  indexer's dense limit; an MTP block and DFlash are refused by name (a row past the limit
-  was until chunk C, a tensor split until Q10); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
+  indexer's dense limit; DFlash is refused by name (a row past the limit was until chunk C, a
+  tensor split until Q10, the MTP block until chunk G2); a made-up T1 at the kernels' sizes gives the reference's logits within 1.0e-3
   (K/V f16) and 4.2e-3 (q8) in steps of 1 to 12 rows and through a draft window, and through the
   executor every pick within 0.003 of the RMS of the reference's best on one card and split by
   layers. Since chunk B the mixture computes its halves with the same builder (step 10), a
@@ -493,7 +493,20 @@ parentheses where an agent runs now):
   reference, every pick its best or within 0.02 of the RMS of it; through the executor on one
   card and split by layers (whole and in groups) every pick within 0.003. The server's cap at
   the dense limit is gone. A dense prompt step says how far it has got while the host waits
-  (#86, `dense/part/progress.rs`, the map's row). *Left*: the MTP adapter. Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  (#86, `dense/part/progress.rs`, the map's row). Since chunk G2 the MTP block drafts
+  (`dense/part/block.rs`): `qwen4exp::Architecture::mtp_file` and a file that carries its block
+  give it as `dense::DraftBlock::Streams` (its input's projections, an attention layer of the
+  model's kind with its indexer and a dense feed-forward part, its final mixer), and the part
+  that holds the head opens it as a part of one layer beside it, as the mixture's block is: its
+  steps are the dense part's own (`DenseArchitecture::follow_half` for the rows that only write
+  keys, `qwen4exp::arch::follow`), its cells and its indexer's pooled keys lie in the model's
+  pages behind the model's layers (the prefix cache copies them with the page), its indexer's
+  carry in its slots (which the model's checkpoints keep, saved and put back around a chain's
+  provisional links), its plans in a ring since the driver launches it back to back; the draft
+  head and the kept rows of the embedding table are the head's part's, and the tap is the
+  residual's streams after the last layer (`Part::mtp_after` takes the last write in). T1 with
+  its block drafts the reference's chains within and past the dense limit
+  (`tests/qwen4_dense_mtp.rs`). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual
@@ -510,7 +523,8 @@ parentheses where an agent runs now):
   `--ram`. Test: the dispatch and the refusals on the host. *Done but K and V in `--ram`*: the
   server's dense load is one for every dense architecture (`load/dense.rs`, generic over
   `DenseArchitecture`, planned with `dense::Shape`; what a builder does not run is its `Kind`'s
-  and refused by name: a dense Qwen4's MTP block and image tower); the dispatch sends a
+  and refused by name: a dense Qwen4's image tower; its MTP block drafts since chunk G2); the
+  dispatch sends a
   `qwen4exp` file without experts there by the file (`load::dense_qwen4`), with its streams and
   its indexer in the log (its whole context since chunk C, Q7); `ares setup`'s rule
   plans it with the dense outlook (the indexer's keys are in the dense estimate since Q4). Where

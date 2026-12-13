@@ -30,7 +30,7 @@ use ares_runtime::{ModelError, Split};
 
 use super::load::{AttentionW, BlockW, FfnW, RecurrentW};
 use super::part::{AttentionAt, Part, RecurrentAt, StepEnv};
-use super::{MtpTensors, Shape, Tensors};
+use super::{DraftBlock, Shape, Tensors};
 
 /// A dense architecture: what the pipeline asks of it.
 pub trait DenseArchitecture: Sized + Send + Sync + 'static {
@@ -68,8 +68,8 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// The tensors of `gguf` by role, checked against the configuration.
     fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error>;
 
-    /// The MTP layer of `file`, a file of the block alone, for a model of `config`.
-    fn mtp_file<'g>(file: &'g Gguf, config: &Self::Config) -> Result<MtpTensors<'g>, Self::Error>;
+    /// The MTP block of `file`, a file of the block alone, for a model of `config`.
+    fn mtp_file<'g>(file: &'g Gguf, config: &Self::Config) -> Result<DraftBlock<'g>, Self::Error>;
 
     /// Reads the input of `half` from the residual stream and prepares it for the half's
     /// products: by default its RMS norm, which under a tensor split the merge in front of
@@ -90,6 +90,22 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
         env: &StepEnv<'_, B>,
         half: LayerHalf<'_>,
     ) -> Result<(), ModelError>;
+
+    /// Enqueues what rows that only follow the model compute of the attention `half` of a draft
+    /// block of the model's own kind (`part/block.rs`), from what
+    /// [`DenseArchitecture::read_half`] prepared: the keys and values of its cells and what the
+    /// attention keeps beside them, nothing read. An architecture whose MTP block is a layer
+    /// of its own kind (`part/mtp.rs`) has none.
+    fn follow_half<B: Gpu>(
+        _part: &mut Part<B, Self>,
+        _env: &StepEnv<'_, B>,
+        _half: LayerHalf<'_>,
+    ) -> Result<(), ModelError> {
+        Err(ModelError::Invalid(format!(
+            "a {} model has no draft block of its own kind",
+            Self::NAME
+        )))
+    }
 
     /// Writes the result of a half into the residual stream when the part holds the whole
     /// half (no tensor split): by default the sum.
@@ -169,7 +185,7 @@ mod tests {
         fn mtp_file<'g>(
             file: &'g Gguf,
             config: &Self::Config,
-        ) -> Result<MtpTensors<'g>, Self::Error> {
+        ) -> Result<DraftBlock<'g>, Self::Error> {
             qwen35::Architecture::mtp_file(file, config)
         }
 

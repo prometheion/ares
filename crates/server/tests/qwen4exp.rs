@@ -80,7 +80,8 @@ fn the_file_is_recognised_as_a_model_the_build_runs() {
 
 /// A dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) goes to the
 /// dense pipeline's load, by the file (Q8 of `docs/dev/architecture/pipelines.md`), which
-/// refuses by name what its builder does not run yet before a device is touched.
+/// refuses by name what its builder does not run before a device is touched (its MTP block
+/// drafts since chunk G2).
 #[test]
 fn a_dense_file_of_the_architecture_goes_to_the_dense_load_which_refuses_by_name() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4exp-binary");
@@ -102,9 +103,11 @@ fn a_dense_file_of_the_architecture_goes_to_the_dense_load_which_refuses_by_name
         assert!(!stderr.contains("dense pipeline does not run it"), "{stderr}");
         stderr
     };
-    let stderr = refused(&["--drafters", "mtp"], "--drafters: no drafter runs here yet");
+    let stderr = refused(
+        &["--mmproj", "tower.gguf"],
+        "--mmproj: a dense qwen4exp model takes no image tower",
+    );
     assert!(stderr.contains("on the dense pipeline"), "the dispatch says where: {stderr}");
-    refused(&["--mmproj", "tower.gguf"], "--mmproj: a dense qwen4exp model takes no image tower");
     refused(&["--expert-prune", "similar:8"], "it has no mixture of experts");
 }
 
