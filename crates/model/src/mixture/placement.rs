@@ -777,9 +777,6 @@ pub(super) fn choose<B: MixtureGpu>(
     let fused = || reads_fused(c, w);
     let route = || B::route_between(devices).map_err(Error::from);
     let shared = sharing(&opts.spread, B::EXCHANGE, bounds.is_some(), devices.len(), fused, route)?;
-    if shared.is_none() {
-        B::split_by_layers(devices.len())?;
-    }
     // What is measured of devices that share the layers: the time of a read of a stream
     // mixer on each, and the mixer among them.
     let mut speeds: Option<(Vec<f64>, usize)> = None;
@@ -858,9 +855,8 @@ type Shared = (Route, Option<usize>, Option<f64>, Option<bool>);
 /// memory and the mixers run as fused reads (`fused`); asked for, also through page-locked
 /// host memory, which is slower (docs/dev/experiments/pipelines.md). The `route` between the
 /// devices is asked for only where they may share every layer: on a backend without the
-/// exchange (`exchange`, [`MixtureGpu::EXCHANGE`]: Vulkan) they split by layers (where the
-/// backend holds that to the reference, [`MixtureGpu::split_by_layers`]), and a tensor split
-/// is refused by name by the route ([`MixtureGpu::route_between`]).
+/// exchange (`exchange`, [`MixtureGpu::EXCHANGE`]: Vulkan) they split by layers, and a tensor
+/// split is refused by name by the route ([`MixtureGpu::route_between`]).
 fn sharing(
     spread: &Spread,
     exchange: bool,

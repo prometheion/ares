@@ -283,9 +283,17 @@ impl Shared {
     }
 
     /// `bytes` of `devices[owner]`'s video memory, zeroed, exported and
-    /// imported by the other devices. Fails unless a write through every
-    /// import reaches the owner's memory: some drivers accept the import and
-    /// give the importer memory of its own.
+    /// imported by the other devices. Fails unless every import reads what the
+    /// owner wrote: some drivers accept the import and give the importer memory
+    /// of its own.
+    ///
+    /// The owner writes and the importer reads, never the other way round: on
+    /// the NVIDIA driver (615.78, the RTX 3060 importing the RTX 4070's memory)
+    /// the import is such memory of the importer's own, and it was memory the
+    /// importer already held for something else. A probe the importer wrote
+    /// through it landed in a mixture's dense weights on the importer (256 bytes
+    /// of layer 5 under a split by layers, which then differed from the
+    /// reference); a read leaves that memory as it is.
     fn exported(devices: &[Device], owner: usize, bytes: u64, kind: ShareKind) -> Result<Self> {
         let own = DeviceBuffer::new_exportable(&devices[owner], bytes, kind)?;
         zero(&own)?;
@@ -294,22 +302,22 @@ impl Shared {
         let mut buffers = Vec::new();
         for (d, device) in devices.iter().enumerate().filter(|(d, _)| *d != owner) {
             let view = DeviceBuffer::import(device, own.export()?)?;
-            // The importer writes; the owner reads what it wrote.
-            let probe: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
-            view.write(0, &probe)?;
+            // The owner writes; the importer reads what it wrote.
+            let probe: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3 + d as u32) as u8).collect();
+            own.write(0, &probe)?;
             let mut got = vec![0u8; probe.len()];
-            own.read(0, &mut got)?;
+            view.read(0, &mut got)?;
+            own.write(0, &vec![0u8; probe.len()])?;
             if got != probe {
                 return Err(Error::Unsupported {
                     device: device.info().name.clone(),
                     reason: format!(
                         "memory of {} imported as {kind:?} is accepted but is not that memory: \
-                         what this device writes through the import never reaches the owner",
+                         what the owner writes never reaches this device through the import",
                         devices[owner].info().name
                     ),
                 });
             }
-            view.write(0, &vec![0u8; probe.len()])?;
             views[d] = view.ptr();
             buffers.push(view);
         }

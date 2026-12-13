@@ -528,7 +528,12 @@ GPU that CUDA 13 does not run on.
   a machine without `nvcc` builds the server for Vulkan.
 - No direct route between the two cards works on this driver: an exported
   allocation is imported by the other card without an error and carries no
-  data. Sums go through host pages that both cards import, at the speed of
+  data. The import is memory the importer already holds for something else:
+  the probe that tells such an import apart (`Shared::exported`) wrote through
+  it until chunk F2 and so wrote 256 bytes into whatever lay there (a
+  mixture's dense weights under a split by layers, which then differed from
+  the reference); the owner writes and the importer reads now. Sums go
+  through host pages that both cards import, at the speed of
   CUDA's host route (55 against 47 µs for 10240 values; CUDA's peer route
   takes 18). Direct routes are built and untested for lack of hardware.
 - The NVIDIA driver (615.78) has crashed at process exit in both
@@ -622,10 +627,12 @@ by `experts_uploaded_for_a_step_change_nothing_on_vulkan` (the same bits) and
 `experts_computed_on_the_cpu_change_nothing_on_vulkan`; the partial states of the
 attention plans sized for Vulkan's planner, measured once per device and process
 (`MixtureGpu::frame_plan`), so the placement, the runtime's declared sizes and the part count
-the same. Refused by name: the exchange of devices on every layer (a tensor split; two devices
-by default split by layers), the split by layers over Vulkan devices (with the RTX 4070 before
-the RTX 3060 the second device's attention layers differ from the reference once a step's rows
-select among blocks; the other order holds to it), K and V beyond VRAM, the image tower. The
+the same. The split by layers over Vulkan devices holds to the reference in both orders of the
+RTX 4070 and RTX 3060 and with the bounds at every layer from 1 to 4
+(`every_layer_matches_the_reference_on_vulkan_devices_split_by_layers`; the difference of
+chunk F was the mesh's probe, see the mesh above). Refused by name: the exchange of devices on
+every layer (a tensor split; two devices by default split by layers), K and V beyond VRAM, the
+image tower. The
 MTP block's kept rows of the embedding table lie in host-visible memory of the device that the
 host maps and the kernels read over the bus at its device address (`MixtureGpu::mapped_pinned`,
 `PinnedBuffer::for_device` and `PinnedBuffer::device_ptr`, chunk F2); a link leaves out a pick
@@ -634,7 +641,8 @@ unified memory (#214).
 
 *The server's load* (`load/qwen4exp.rs`, chunk F2) is generic over the backend (`load_on`):
 one Vulkan device (the one with the most room when `--devices` names none; several, or `--split
-tensor|layer`, refused by name), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
+tensor|layer`, refused by name: the plan of a load split by layers over Vulkan devices is not
+built), steps of up to `MAX_BATCH` rows (`MixtureGpu::EXPERT_ROWS`
 false: `--ubatch-size` or `--batch-size` above it refused by name), the K and V of every page in
 VRAM beside the indexer's keys (`MixtureGpu::KV_IN_RAM` false: the context plan fits them above
 the slots' floors, `Planning::context_in_vram`), the MTP block as on CUDA, and no DFlash drafter

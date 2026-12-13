@@ -77,10 +77,6 @@ pub trait MixtureGpu: SlotMemory {
     /// How the devices of `devices` reach each other's memory.
     fn route_between(devices: &[Self::Device]) -> Result<Route, ModelError>;
 
-    /// Whether `n` devices of this backend may split the model by layers; refused by name
-    /// where that is not held to the reference.
-    fn split_by_layers(n: usize) -> Result<(), ModelError>;
-
     /// Lets `device` write into `peer`'s memory.
     fn enable_peer_access(device: &Self::Device, peer: &Self::Device) -> Result<(), ModelError>;
 
@@ -184,10 +180,6 @@ impl MixtureGpu for Cuda {
 
     fn route_between(devices: &[ares_cuda::Device]) -> Result<Route, ModelError> {
         Ok(Route::between(devices)?)
-    }
-
-    fn split_by_layers(_n: usize) -> Result<(), ModelError> {
-        Ok(())
     }
 
     fn enable_peer_access(
@@ -296,19 +288,6 @@ impl MixtureGpu for Vulkan {
         Err(invalid(
             "the mixture's exchange of devices on every layer is not built on Vulkan \
              (no route into a peer's memory)",
-        ))
-    }
-
-    fn split_by_layers(n: usize) -> Result<(), ModelError> {
-        if n < 2 {
-            return Ok(());
-        }
-        // With the RTX 4070 before the RTX 3060 the second device's attention layers differ
-        // from the reference once a step's rows select among blocks (`qwen4exp_device`,
-        // chunk F's hand-back); the other order holds to it.
-        Err(invalid(
-            "the mixture's split by layers over Vulkan devices is not held to the reference \
-             yet: open the model on one Vulkan device",
         ))
     }
 

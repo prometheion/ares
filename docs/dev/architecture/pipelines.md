@@ -350,12 +350,11 @@ green; a step that moves code changes no arithmetic and no order of launches.
     Vulkan*: a session on one device steps against the reference (`qwen4exp_device`'s
     `every_layer_matches_the_reference_on_vulkan`, RTX 4070 and 3060), its misses handed over
     by a split of the step at each layer's experts (#214, chunk F2; uploads and the CPU's share,
-    `experts_*_change_nothing_on_vulkan`); *left*: the host gate on unified memory, many-row
-    expert kernels, the MTP
-    block's mapped memory, K and V beyond VRAM, the split by layers over Vulkan devices (refused
-    by name: with the RTX 4070 before the RTX 3060 the second device's attention layers differ
-    from the reference once a step selects among blocks). The server's load runs it on one Vulkan
-    device (chunk F2).
+    `experts_*_change_nothing_on_vulkan`), split by layers over Vulkan devices
+    (`every_layer_matches_the_reference_on_vulkan_devices_split_by_layers`), with the MTP block;
+    *left*: the host gate on unified memory, many-row expert kernels, K and V beyond VRAM, the
+    server's load over several Vulkan devices. The server's load runs it on one Vulkan device
+    (chunk F2).
 12. **What one pipeline has, the other gets**: measured layouts and step recording for the
     mixture; K and V beyond VRAM for the dense (by measurement at load); the tensor split for
     the mixture's dense parts, if a measurement says it pays.
