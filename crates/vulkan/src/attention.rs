@@ -13,7 +13,9 @@
 //!
 //! A sequence is a **table of entries**, one `u32` per [`ENTRY_CELLS`] (128) cells, which is
 //! one tile of the formats with a mean. Bit 31 of an entry says which pool it is in (set: the
-//! converted pool), the low 31 bits are the slot in that pool. The table is the same for every
+//! converted pool), the low 31 bits are the slot in that pool. A converted entry with bit 30 too
+//! ([`FAR_ENTRY`]) lies in the far pool, page-locked host memory the device reads over its link
+//! ([`AttendBuffers::far_pool`], [`FarTable`]), at the slot in the bits below. The table is the same for every
 //! attention layer; each layer and device has its own pair of pools, indexed by the slot,
 //! holding only the KV heads of that device.
 //!

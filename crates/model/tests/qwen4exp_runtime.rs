@@ -909,10 +909,12 @@ fn start_near_serving(
     near: Option<u32>,
     serve: Serve,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    start_near_on(open_devices(placement), path, placement, rows, kv, near, serve)
+    start_near_on(open_devices(placement), path, placement, rows, kv, near, serve, CELLS)
 }
 
-/// [`start_near_serving`] on `devices` of any backend, the ones `placement` names.
+/// [`start_near_serving`] on `devices` of any backend, the ones `placement` names, with
+/// sequences of up to `cells` cells.
+#[allow(clippy::too_many_arguments)]
 fn start_near_on<D: GpuDevice>(
     devices: Vec<D>,
     path: &std::path::Path,
@@ -921,6 +923,7 @@ fn start_near_on<D: GpuDevice>(
     kv: CacheFormat,
     near: Option<u32>,
     serve: Serve,
+    cells: u32,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -932,9 +935,10 @@ where
     opts.part.own_rows = own;
     opts.part.near_pages = near;
     opts.part.kv = (kv, kv);
+    opts.part.cells = cells;
     opts.serve = serve;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
@@ -1085,41 +1089,48 @@ fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
 /// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels
 /// (Vulkan has no many-row expert kernels), with K and V in `q8` (rows written straight into the
 /// far pool) and `q6` (tiles converted into it), and every expert in a slot, a prompt of three
-/// pages answers token for token as with every page in VRAM, as CUDA's far pool does.
+/// pages answers token for token as with every page in VRAM, as CUDA's far pool does; and so
+/// does a prompt of twelve pages, whose far pages lie in several pieces of the pool.
 #[test]
 fn k_and_v_beyond_vram_change_no_token_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
-    let prompt = prompt(300, 7);
-    let reference = reference_answer_at(&gguf_path(1), &prompt, 16);
     let leading = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    for kv in [CacheFormat::Q8, CacheFormat::Q6] {
-        let mut answers = Vec::new();
-        for near in [None, Some(1)] {
-            let (runtime, model) = start_near_on(
-                vec![device.clone()],
-                &gguf_path(1),
-                Placement::One,
-                (MAX_ROWS, 0),
-                kv,
-                near,
-                Serve::Measured,
+    for (tokens, cells) in [(300, CELLS), (1500, 2048)] {
+        let prompt = prompt(tokens, 7);
+        let reference = (tokens == 300).then(|| reference_answer_at(&gguf_path(1), &prompt, 16));
+        for kv in [CacheFormat::Q8, CacheFormat::Q6] {
+            let mut answers = Vec::new();
+            for near in [None, Some(1)] {
+                let (runtime, model) = start_near_on(
+                    vec![device.clone()],
+                    &gguf_path(1),
+                    Placement::One,
+                    (MAX_ROWS, 0),
+                    kv,
+                    near,
+                    Serve::Measured,
+                    cells,
+                );
+                let _ = ask(&runtime, 1, &prompt, 24);
+                assert!(fill_every_slot(&model), "every expert has a slot on one device");
+                let got = ask(&runtime, 2, &prompt, 24);
+                assert_nothing_missed(&model, "the answer with filled tiers");
+                runtime.shutdown();
+                answers.push(got);
+            }
+            eprintln!(
+                "FAR on Vulkan, a prompt of {tokens}, K and V {kv:?}: {} of {} tokens as with \
+                 every page in VRAM{}",
+                leading(&answers[0], &answers[1]),
+                answers[0].len(),
+                reference.as_ref().map_or(String::new(), |r| format!(
+                    ", {} of {} as the reference",
+                    leading(&answers[1], r),
+                    r.len()
+                ))
             );
-            let _ = ask(&runtime, 1, &prompt, 24);
-            assert!(fill_every_slot(&model), "every expert has a slot on one device");
-            let got = ask(&runtime, 2, &prompt, 24);
-            assert_nothing_missed(&model, "the answer with filled tiers");
-            runtime.shutdown();
-            answers.push(got);
+            assert_eq!(answers[1], answers[0], "Vulkan, a prompt of {tokens}, K and V {kv:?}");
         }
-        eprintln!(
-            "FAR on Vulkan, K and V {kv:?}: {} of {} tokens as with every page in VRAM, {} of \
-             {} as the reference",
-            leading(&answers[0], &answers[1]),
-            answers[0].len(),
-            leading(&answers[1], &reference),
-            reference.len()
-        );
-        assert_eq!(answers[1], answers[0], "Vulkan, K and V {kv:?}");
     }
 }
 
