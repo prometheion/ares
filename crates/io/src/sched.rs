@@ -175,8 +175,9 @@ impl Drive {
 enum KeyState {
     /// In the slab at this index.
     Active(u32),
-    /// Finished; the completion waits in `done`.
-    Done,
+    /// Finished; the completion waits in `done`. `cancelled`: it was cancelled and its
+    /// completion is [`Error::Cancelled`].
+    Done { cancelled: bool },
 }
 
 struct Req {
@@ -413,7 +414,7 @@ impl Sched {
     fn active(&self, key: Key) -> Result<Option<u32>, Error> {
         match self.keys.get(&key) {
             None => Err(Error::UnknownKey(key)),
-            Some(KeyState::Done) => Ok(None),
+            Some(KeyState::Done { .. }) => Ok(None),
             Some(KeyState::Active(idx)) => Ok(Some(*idx)),
         }
     }
@@ -441,7 +442,12 @@ impl Sched {
     }
 
     pub(crate) fn cancel(&mut self, key: Key, now: Instant) -> Result<Cancel, Error> {
-        let Some(idx) = self.active(key)? else { return Ok(Cancel::TooLate) };
+        let Some(idx) = self.active(key)? else {
+            // A read that was cancelled and has finished since completes cancelled: a second
+            // cancel says the same as the first, not "too late" (#267).
+            let cancelled = matches!(self.keys.get(&key), Some(KeyState::Done { cancelled: true }));
+            return Ok(if cancelled { Cancel::Cancelled } else { Cancel::TooLate });
+        };
         if self.req(idx).cancelled {
             return Ok(Cancel::Cancelled);
         }
@@ -671,7 +677,7 @@ impl Sched {
         }
         let order = self.order;
         self.order += 1;
-        self.keys.insert(req.key, KeyState::Done);
+        self.keys.insert(req.key, KeyState::Done { cancelled: req.cancelled });
         self.done.push_back(Completion {
             key: req.key,
             class,
@@ -731,7 +737,7 @@ impl Sched {
     }
 
     pub(crate) fn is_done(&self, key: Key) -> bool {
-        matches!(self.keys.get(&key), Some(KeyState::Done))
+        matches!(self.keys.get(&key), Some(KeyState::Done { .. }))
     }
 
     /// Takes the completion of `key` out of the queue of finished reads.
@@ -997,6 +1003,20 @@ mod tests {
         let c = s.take_done(7).unwrap();
         assert!(matches!(c.result, Err(Error::Cancelled)));
         assert_eq!(s.trace(), [(7, 0), (7, 1)]);
+    }
+
+    /// #267: a second cancel of a read that the first cancel finished answered `TooLate`, yet
+    /// the read's completion is `Cancelled`: a caller told "too late" waits for data that never
+    /// comes. The answer stays the same.
+    #[test]
+    fn a_cancelled_read_that_has_finished_is_cancelled_when_asked_again() {
+        let mut s = sched(1, 1);
+        s.submit(read(1, Class::Prefetch, 0, 512), Instant::now()).unwrap();
+        assert_eq!(s.cancel(1, Instant::now()).unwrap(), Cancel::Cancelled);
+        assert!(s.is_done(1), "nothing was at the device: it finished at once");
+        assert_eq!(s.cancel(1, Instant::now()).unwrap(), Cancel::Cancelled);
+        assert_eq!(s.promote(1).unwrap(), Promote::TooLate);
+        assert!(matches!(s.take_done(1).unwrap().result, Err(Error::Cancelled)));
     }
 
     #[test]
