@@ -874,6 +874,14 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Drafters { mtp: self.mtp.as_ref().map(|m| &m.driver), dflash: self.dflash.get() }
     }
 
+    /// The drafts of the MTP block's chains of the step that ran last, at their places in
+    /// `out` (`u32::MAX` stays where a link was not made). The step has ended.
+    pub(crate) fn mtp_picked(&self, out: &mut [u32]) {
+        if let Some(m) = &self.mtp {
+            m.driver.picked(out);
+        }
+    }
+
     /// Where the step enqueued last left its drafts, the MTP block's and
     /// the DFlash drafter's in one list; `None` when it drafted nothing.
     pub fn drafted(&self) -> Option<ModelDrafts> {

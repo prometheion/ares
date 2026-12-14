@@ -506,7 +506,10 @@ parentheses where an agent runs now):
   head and the kept rows of the embedding table are the head's part's, and the tap is the
   residual's streams after the last layer (`Part::mtp_after` takes the last write in). T1 with
   its block drafts the reference's chains within and past the dense limit
-  (`tests/qwen4_dense_mtp.rs`). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
+  (`tests/qwen4_dense_mtp.rs`): from residuals put on the device, after the model's own steps
+  and windows with outcomes the test picks (one device, CUDA and Vulkan), and every chain the
+  runtime made on one card, in a layer split (whole and in groups) and in a tensor split
+  (`Dense::take_mtp_chains`). Earlier pieces: the recurrent output gate is the shape's, `dense::Recurrent::gate`,
   SiLU for `qwen35`, the sigmoid for `qwen4exp`, which the dense part's gated norm reads in place
   of a SiLU it hard-coded; `qwen4exp::Config::shape` fills the dense shape of a dense Qwen4,
   and `qwen4exp::Weights::dense_tensors` its tensors by role, with the new roles of a residual

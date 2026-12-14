@@ -100,6 +100,21 @@ pub struct MtpChain {
     pub place: u32,
 }
 
+/// A chain the block made: for tests and measurements that compare its
+/// drafts with the reference's (the mixture's and the dense pipeline's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MtpDrafted {
+    /// The sequence slot.
+    pub slot: u32,
+    /// The cell of the model the chain's first draft is a guess for: one
+    /// behind the newest token's.
+    pub position: u32,
+    /// The newest token, which link 0 is paired with.
+    pub token: u32,
+    /// The drafts, link after link.
+    pub drafts: Vec<u32>,
+}
+
 /// What the block drafts in the coming step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MtpStep {

@@ -27,8 +27,9 @@ pub struct Harness<B: Gpu, A: DenseArchitecture> {
     ledger: Ledger,
     d: usize,
     state: StateFormat,
-    /// The record of the last step, for its commit.
+    /// The record of the last step and its segments, for its commit.
     last: Option<StepRecord>,
+    last_segments: Vec<Segment>,
     /// The event behind a step, and the share of it done the part's wait said
     /// (`part/progress.rs`).
     end: B::Event,
@@ -115,6 +116,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
             d: c.n_embd,
             state: opts.state,
             last: None,
+            last_segments: Vec::new(),
             end: B::Event::new(device)?,
             share: std::sync::atomic::AtomicU32::new(0),
             stream,
@@ -224,6 +226,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         self.part.wait_sharing(&self.end, &self.share)?;
         drop(staged);
         self.last = Some(record);
+        self.last_segments = segments.to_vec();
         let Some(logits) = logits else { return Ok(Vec::new()) };
         let mut bytes = vec![0u8; out_rows.len() * logits.stride as usize * 4];
         self.part.scratch().read(self.part.logits_offset(), &mut bytes)?;
@@ -364,10 +367,21 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
     }
 
     /// Commits the draft windows of the last step: `accepted[i]` rows of its
-    /// segment `i` (segments that were direct are skipped by the kernels).
+    /// segment `i` (segments that were direct are skipped by the kernels). The
+    /// part learns the outcome of each window first, as the runtime's commit
+    /// tells it ([`Part::commit_windows`]): the MTP block follows the accepted
+    /// rows of the window at the start of the next step.
     pub fn commit(&mut self, accepted: &[u32]) -> Result<(), ModelError> {
         let mut record =
             self.last.take().ok_or_else(|| ModelError::Invalid("no step to commit".into()))?;
+        let windows = std::mem::take(&mut self.last_segments);
+        self.part.commit_windows(
+            windows
+                .iter()
+                .zip(accepted)
+                .filter(|(s, _)| !s.direct)
+                .map(|(s, rows)| (s.slot, *rows)),
+        );
         for (segment, rows) in accepted.iter().enumerate() {
             record.set_accepted(segment, *rows)?;
         }

@@ -2,6 +2,7 @@
 //! what it is and builds a [`Part`] on each device's thread, and the
 //! [`DeviceModel`] that turns the runtime's step into the part's.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use super::part::{
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
+use crate::blocks::mtp::MtpDrafted;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::blocks::slots::Declared;
 use crate::blocks::step::{self, DrafterIds, StepInputs};
@@ -138,6 +140,9 @@ pub struct Dense<A: DenseArchitecture> {
     /// that embeds and the part of the MTP block share; read by the first
     /// of them to open.
     table: Mutex<Option<Arc<HostTable>>>,
+    /// The newest chains the MTP block made, oldest first, for tests that compare them with
+    /// the reference's ([`Dense::take_mtp_chains`]).
+    mtp_chains: Arc<Mutex<VecDeque<MtpDrafted>>>,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
@@ -205,6 +210,7 @@ impl<A: DenseArchitecture> Dense<A> {
             balance,
             pinned,
             table: Mutex::new(None),
+            mtp_chains: Arc::default(),
         })
     }
 
@@ -258,6 +264,12 @@ impl<A: DenseArchitecture> Dense<A> {
         let mut reports = self.reports.lock().unwrap_or_else(|e| e.into_inner()).clone();
         reports.sort_by_key(|r| r.index);
         reports
+    }
+
+    /// The newest chains the MTP block made, oldest first (the last [`KEPT_CHAINS`]), which
+    /// this call takes: what a test compares with the reference's chains.
+    pub fn take_mtp_chains(&self) -> Vec<MtpDrafted> {
+        self.mtp_chains.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
     }
 
     /// The drafts of one pass of the DFlash drafter, when it drafts: a block's
@@ -551,6 +563,8 @@ impl<A: DenseArchitecture> Dense<A> {
             inputs: StepInputs::default(),
             ids,
             n_vocab: self.shape.n_vocab as u32,
+            asked: Vec::new(),
+            chains: self.mtp_chains.clone(),
         }))
     }
 }
@@ -566,7 +580,36 @@ struct DenseDevice<B: Gpu, A: DenseArchitecture> {
     inputs: StepInputs,
     ids: DrafterIds,
     n_vocab: u32,
+    /// The MTP block's chains of the step enqueued last, until the step has ended and their
+    /// drafts go to the model's watchers (`chains`).
+    asked: Vec<MtpDrafted>,
+    chains: Arc<Mutex<VecDeque<MtpDrafted>>>,
 }
+
+impl<B: Gpu, A: DenseArchitecture> DenseDevice<B, A> {
+    /// The drafts of the MTP block's chains of the step that has ended, to the model's
+    /// watchers: the links a chain did not make are left out.
+    fn watch_chains(&mut self) {
+        let asked = std::mem::take(&mut self.asked);
+        let Some(end) = asked.iter().filter_map(|a| a.drafts.last()).max() else { return };
+        let mut drafts = vec![u32::MAX; *end as usize + 1];
+        self.part.mtp_picked(&mut drafts);
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        for mut chain in asked {
+            chain.drafts = (chain.drafts.iter())
+                .map(|place| drafts[*place as usize])
+                .take_while(|t| *t != u32::MAX)
+                .collect();
+            if chains.len() == KEPT_CHAINS {
+                chains.pop_front();
+            }
+            chains.push_back(chain);
+        }
+    }
+}
+
+/// How many of the MTP block's newest chains a model keeps for its watchers.
+const KEPT_CHAINS: usize = 1024;
 
 impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B, A> {
     fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
@@ -636,6 +679,20 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // block's take them.
         self.part.set_rotary(self.inputs.rotary.clone());
         if self.part.has_mtp() {
+            // The chain of a sequence starts from its segment's first row, the newest token.
+            let segments = &self.inputs.segments;
+            self.asked = (self.inputs.chains.iter())
+                .filter_map(|chain| {
+                    let s = segments.get(chain.segment as usize)?;
+                    Some(MtpDrafted {
+                        slot: s.slot,
+                        position: s.pos0.max(0) as u32 + 1,
+                        token: chain.token,
+                        // The places of its drafts, until the drafts are read.
+                        drafts: (chain.place..chain.place + chain.rows.len() as u32).collect(),
+                    })
+                })
+                .collect();
             self.part.mtp_step(MtpStep {
                 tokens: step.record_on_device.offset(record.tokens_offset()),
                 chains: std::mem::take(&mut self.inputs.chains),
@@ -715,6 +772,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
     }
 
     fn model_draft_ms(&mut self) -> f64 {
+        self.watch_chains();
         self.part.draft_ms()
     }
 

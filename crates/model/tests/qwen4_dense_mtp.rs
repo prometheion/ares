@@ -237,20 +237,7 @@ fn block_on<D: ares_gpu::GpuDevice>(
             .window(&SequenceState::new(&config), &tokens[..prompt], LogitRows::Last)
             .unwrap();
         let rt = &window.trunk_out;
-        // The block's cell `i` pairs the residual of cell `i` with the token of cell `i + 1`.
-        let mut state = MtpState::new();
-        if prompt > 1 {
-            let rows = reference
-                .draft_window(
-                    &head,
-                    &state,
-                    &rt[..(prompt - 1) * wide],
-                    &tokens[1..prompt],
-                    LogitRows::None,
-                )
-                .unwrap();
-            reference.mtp_commit(&mut state, &rows, prompt - 1).unwrap();
-        }
+        let state = state_before(&reference, &head, (rt, wide), &tokens, prompt);
         let last = &rt[(prompt - 1) * wide..prompt * wide];
         let want = reference.draft_chain(&head, &state, last, tokens[prompt], LINKS).unwrap();
 
@@ -284,24 +271,199 @@ fn block_on<D: ares_gpu::GpuDevice>(
             bytes.weights as f64 / 1048576.0,
             bytes.page,
         );
-        // Link by link, the device's draft is the reference's most likely token or a near tie
-        // of it (the block's K and V are in Q4), and the reference goes on from the device's
-        // draft.
-        let (mut state, mut rt, mut token) = (state.clone(), last.to_vec(), tokens[prompt]);
-        for (link, &draft) in got.iter().enumerate() {
-            let window =
-                reference.draft_window(&head, &state, &rt, &[token], LogitRows::All).unwrap();
-            let logits = window.logits_of(0).expect("logits");
-            let behind = common::helpers::behind_the_best(logits, draft);
-            if !common::helpers::is_near_best(draft, logits, DRAFT_ERROR) {
-                wrong.push(format!(
-                    "{backend} {label}: prompt {prompt}, link {link}: the device drafts {draft}, \
-                     {behind:.3} of the RMS behind the reference's best ({got:?} against \
-                     {want:?})"
-                ));
-            }
+        let what = format!("{backend} {label}: prompt {prompt}");
+        wrong.extend(links_against_the_reference(
+            &reference,
+            &head,
+            &state,
+            last,
+            tokens[prompt],
+            &got,
+            None,
+            &what,
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The reference block's state after the cells before `at` of `text`, from the reference's
+/// residuals `rt` of those cells (`wide` values each): the block's cell `i` pairs the residual of cell `i` with the
+/// token of cell `i + 1`, so it holds the cells up to `at - 2`.
+fn state_before(
+    reference: &Reference<'_, '_>,
+    head: &MtpWeights,
+    (rt, wide): (&[f32], usize),
+    text: &[u32],
+    at: usize,
+) -> MtpState {
+    let mut state = MtpState::new();
+    if at > 1 {
+        let rows = reference
+            .draft_window(head, &state, &rt[..(at - 1) * wide], &text[1..at], LogitRows::None)
+            .unwrap();
+        reference.mtp_commit(&mut state, &rows, at - 1).unwrap();
+    }
+    state
+}
+
+/// Link by link, the device's drafts `got` of a chain from `token` against the reference's
+/// block from `state`, its link 0 reading the residual row `last`: each draft is the
+/// reference's most likely token of the block's vocabulary (`vocabulary`, the tokens whose rows
+/// of the head are on the block's device; `None`: all of them) or a near tie of it
+/// ([`DRAFT_ERROR`]: the block's K and V are in Q4), and the reference goes on from the
+/// device's draft. Returns what is wrong.
+#[allow(clippy::too_many_arguments)]
+fn links_against_the_reference(
+    reference: &Reference<'_, '_>,
+    head: &MtpWeights,
+    state: &MtpState,
+    last: &[f32],
+    token: u32,
+    got: &[u32],
+    vocabulary: Option<&[u32]>,
+    what: &str,
+) -> Vec<String> {
+    let want = reference.draft_chain(head, state, last, token, got.len()).unwrap();
+    let mut wrong = Vec::new();
+    let (mut state, mut rt, mut token) = (state.clone(), last.to_vec(), token);
+    for (link, &draft) in got.iter().enumerate() {
+        let window = reference.draft_window(head, &state, &rt, &[token], LogitRows::All).unwrap();
+        let all = window.logits_of(0).expect("logits");
+        // The logits of the block's vocabulary, and the draft's column among them.
+        let (logits, column) = match vocabulary {
+            None => (all.to_vec(), Some(draft)),
+            Some(v) => (
+                v.iter().map(|t| all[*t as usize]).collect(),
+                v.iter().position(|t| *t == draft).map(|c| c as u32),
+            ),
+        };
+        let Some(column) = column else {
+            wrong.push(format!(
+                "{what}, link {link}: the device drafts {draft}, not a token of its vocabulary"
+            ));
             reference.mtp_commit(&mut state, &window, 1).unwrap();
             (rt, token) = (window.out, draft);
+            continue;
+        };
+        let behind = common::helpers::behind_the_best(&logits, column);
+        if !common::helpers::is_near_best(column, &logits, DRAFT_ERROR) {
+            wrong.push(format!(
+                "{what}, link {link}: the device drafts {draft}, {behind:.3} of the RMS behind \
+                 the reference's best ({got:?} against {want:?})"
+            ));
+        }
+        reference.mtp_commit(&mut state, &window, 1).unwrap();
+        (rt, token) = (window.out, draft);
+    }
+    wrong
+}
+
+/// The block after the model's own steps on one device, as the runtime drives it: the prompt
+/// in steps of the model (`Harness::step`; the last runs the head, the others end without it),
+/// then rounds of a step that only drafts (`Harness::mtp_chain`), the window that verifies its
+/// drafts (`Harness::step`, not direct) and the window's outcome (`Harness::commit`: two links
+/// accepted, all four, none, one). Every chain drafts what the reference's block drafts from
+/// the reference's residuals of the same text, link by link ([`links_against_the_reference`]).
+/// The block reads its input where the model's step left every stream (the tap of
+/// `Part::mtp_follow` after `mtp_after`, which the other chain tests put there by hand) and
+/// writes its cells from the rows of a window as far as its outcome says
+/// (`Part::commit_windows`), with the prompt within the indexer's dense limit and past it.
+#[test]
+fn the_dense_pipelines_block_drafts_what_the_reference_drafts_after_the_models_steps() {
+    let model = model(5);
+    let gguf = open("steps", &model.bytes_merged(None, true));
+    let limit = Architecture::config(&gguf).unwrap().indexer.dense_limit();
+    let tokens = |n, seed| model.shape.tokens(n, seed);
+    if let Some(device) = common::gpu::gpu() {
+        steps_on(device, &gguf, &tokens, &[9, limit + 60]);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        steps_on(device, &gguf, &tokens, &[9, limit + 60]);
+    }
+}
+
+/// [`the_dense_pipelines_block_drafts_what_the_reference_drafts_after_the_models_steps`] on
+/// `device`, for prompts of the lengths `prompts`.
+fn steps_on<D: ares_gpu::GpuDevice>(
+    device: &D,
+    gguf: &Gguf,
+    tokens: &dyn Fn(usize, u64) -> Vec<u32>,
+    prompts: &[usize],
+) {
+    use ares_cuda::Segment;
+    const LINKS: usize = 4;
+    // The rows of each round's window that count: the newest token and the drafts accepted.
+    const COUNTED: [u32; 4] = [3, LINKS as u32 + 1, 1, 2];
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let config: Config = Architecture::config(gguf).unwrap();
+    let weights = Weights::load(gguf, &config).unwrap();
+    let head = MtpWeights::load(gguf, &config).unwrap();
+    let reference = Reference::new(&config, &weights).keep_residual(true);
+    let tensors = Architecture::tensors(gguf, &config).unwrap();
+    let shape = Architecture::shape(&config);
+    let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
+    let (wide, n_vocab) = (config.wide(), config.n_vocab);
+    let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
+    let mut wrong = Vec::new();
+    for &prompt in prompts {
+        let mut text = tokens(prompt + 1, 3 + prompt as u64);
+        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
+            device, &shape, &tensors, &placement, &opts, 1, 512,
+        )
+        .unwrap();
+        let mut at = 0;
+        while at < prompt {
+            let n = (prompt - at).min(opts.max_rows as usize);
+            let segment =
+                [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: true }];
+            let wanted: &[u32] = if at + n == prompt { &[n as u32 - 1] } else { &[] };
+            harness.step(&segment, &text[at..at + n], wanted).unwrap();
+            at += n;
+        }
+        let mut chains = Vec::new();
+        for counted in COUNTED {
+            let drafts = harness.mtp_chain(at as u32, text[at], LINKS).unwrap();
+            assert_eq!(drafts.len(), LINKS, "{backend}: prompt {prompt}, cell {at}: a whole chain");
+            let mut window = vec![text[at]];
+            window.extend(&drafts);
+            chains.push((at, drafts));
+            let n = window.len();
+            let segment =
+                [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: at as i32, direct: false }];
+            let rows: Vec<u32> = (0..n as u32).collect();
+            let logits = harness.step(&segment, &window, &rows).unwrap();
+            harness.commit(&[counted]).unwrap();
+            // The window's first rows count; the model's pick behind the last of them is the
+            // next token.
+            let (counted, stride) = (counted as usize, logits.len() / n);
+            let row = &logits[(counted - 1) * stride..][..n_vocab];
+            text.truncate(at);
+            text.extend(&window[..counted]);
+            text.push(common::helpers::argmax(row));
+            at += counted;
+        }
+        let window =
+            reference.window(&SequenceState::new(&config), &text[..at], LogitRows::Last).unwrap();
+        let rt = &window.trunk_out;
+        for (cell, drafts) in &chains {
+            let state = state_before(&reference, &head, (rt, wide), &text, *cell);
+            let last = &rt[(cell - 1) * wide..cell * wide];
+            let what = format!("{backend} after the model's steps: prompt {prompt}, cell {cell}");
+            let wrongs = links_against_the_reference(
+                &reference,
+                &head,
+                &state,
+                last,
+                text[*cell],
+                drafts,
+                None,
+                &what,
+            );
+            eprintln!(
+                "RES {what}: device {drafts:?}, {} of {LINKS} links off the reference",
+                wrongs.len()
+            );
+            wrong.extend(wrongs);
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -356,10 +518,14 @@ fn ask(runtime: &Runtime, id: u64, prompt: &[u32], max_tokens: u32, draft: bool)
 }
 
 /// Through the runtime (`dense::Dense`), the dense Qwen4 with its block on one device, split by
-/// layers and by tensors over two: the block drafts, and the greedy answer
-/// with the drafts is the answer without them or parts from it only at a near tie of the
-/// reference's logits (a window's rows and a row alone round apart). The prompt runs past the
-/// indexer's dense limit.
+/// layers (whole steps and in groups of rows) and by tensors over two: the block drafts, every
+/// chain it made drafts what the reference's block drafts from the reference's residuals of
+/// the same text, link by link ([`links_against_the_reference`], `Dense::take_mtp_chains`: the
+/// tap where the model's step left every stream, read on the block's device under each split;
+/// under the tensor split among the tokens whose rows of the head are on the block's device,
+/// which are all it proposes), and the greedy answer with the drafts is the answer without them or
+/// parts from it only at a near tie of the reference's logits (a window's rows and a row alone
+/// round apart). The prompt runs past the indexer's dense limit.
 #[test]
 fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
     if !common::gpu::enabled() {
@@ -372,16 +538,24 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
     std::fs::write(&path, model.bytes_merged(None, true)).unwrap();
     let limit = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().indexer.dense_limit();
     let prompt = model.shape.tokens(limit + 20, 17);
-    let mut placements = vec![("one device", Spread::Single, vec![0])];
+    let gguf = Gguf::open(&path).unwrap();
+    let model_config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &model_config).unwrap();
+    let head = MtpWeights::load(&gguf, &model_config).unwrap();
+    let reference = Reference::new(&model_config, &weights).keep_residual(true);
+    let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
     if ares_cuda::device_count().unwrap_or(0) >= 2 {
-        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
-        placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1]));
+        placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
+        placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+        placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 0));
     }
-    for (name, spread, ordinals) in placements {
+    let mut wrong = Vec::new();
+    for (name, spread, ordinals, pipeline_rows) in placements {
         let options = Options {
             max_rows: 64,
             logit_rows: 8,
             window_rows: 4,
+            pipeline_rows,
             mtp: true,
             ..Options::default()
         };
@@ -394,9 +568,17 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
             1024,
         )
         .unwrap();
-        assert!(dense.placement().mtp().is_some(), "{name}: the block drafts");
+        let view = dense.placement().mtp().expect("the block drafts");
+        // A tensor split cuts the head: the block proposes the tokens whose rows of the head are
+        // on its device (`Placement::with_mtp`).
+        let vocabulary: Option<Vec<u32>> =
+            (view.head_rows < model_config.n_vocab as u32).then(|| match &view.head_order {
+                Some(order) => order[..view.head_rows as usize].to_vec(),
+                None => (0..view.head_rows).collect(),
+            });
+        let dense = Arc::new(dense);
         let model: Arc<dyn Model> =
-            Arc::new(common::model::Wrapped::new(Arc::new(dense)).words().cache(false));
+            Arc::new(common::model::Wrapped::new(dense.clone()).words().cache(false));
         let mut config = RuntimeConfig {
             pages: 16,
             cells_per_page: 128,
@@ -415,9 +597,44 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
             ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect();
         let runtime = Runtime::start_gpu(model, devices, config, gpu).unwrap();
         let plain = ask(&runtime, 1, &prompt, 40, false);
+        assert!(dense.take_mtp_chains().is_empty(), "{name}: no chains without drafts");
         let drafted = ask(&runtime, 2, &prompt, 40, true);
+        let chains = dense.take_mtp_chains();
         let counters = runtime.snapshot().expect("the engine runs").counters;
         runtime.shutdown();
+        // Every chain against the reference's from the same cells of the text written.
+        let text: Vec<u32> = prompt.iter().chain(&drafted).copied().collect();
+        let window =
+            reference.window(&SequenceState::new(&model_config), &text, LogitRows::None).unwrap();
+        let (rt, wide) = (&window.trunk_out, model_config.wide());
+        let mut links = 0;
+        for chain in &chains {
+            // The chain's newest token is at the cell before its first draft's.
+            let at = chain.position as usize - 1;
+            assert_eq!(text.get(at), Some(&chain.token), "{name}: the chain's newest token");
+            let state = state_before(&reference, &head, (rt, wide), &text, at);
+            let last = &rt[(at - 1) * wide..at * wide];
+            let what = format!("{name}: the chain at cell {at}");
+            let got = &chain.drafts;
+            wrong.extend(links_against_the_reference(
+                &reference,
+                &head,
+                &state,
+                last,
+                chain.token,
+                got,
+                vocabulary.as_deref(),
+                &what,
+            ));
+            links += got.len();
+        }
+        eprintln!(
+            "RES dense Qwen4 with its block, {name}: {} chains of {links} links against the \
+             reference's ({:?})",
+            chains.len(),
+            chains.iter().map(|c| (c.position, c.drafts.clone())).collect::<Vec<_>>()
+        );
+        assert!(links > 0, "{name}: the block's chains were watched");
         let accepted: u64 = counters.drafts_accepted_at.iter().flatten().sum();
         let tested: u64 = counters.drafts_tested_at.iter().flatten().sum();
         eprintln!(
@@ -428,13 +645,10 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
         assert!(counters.model_draft_links > 0, "{name}: the block drafted");
         assert_eq!(plain.len(), drafted.len(), "{name}: the answers' lengths");
         if let Some(at) = plain.iter().zip(&drafted).position(|(a, b)| a != b) {
-            let gguf = Gguf::open(&path).unwrap();
-            let config = Config::from_gguf(&gguf).unwrap();
-            let weights = Weights::load(&gguf, &config).unwrap();
             let shared: Vec<u32> = prompt.iter().chain(&plain[..at]).copied().collect();
-            let window = Reference::new(&config, &weights)
-                .window(&SequenceState::new(&config), &shared, LogitRows::Last)
-                .unwrap();
+            let window =
+                reference.window(&SequenceState::new(&model_config), &shared, LogitRows::Last);
+            let window = window.unwrap();
             let logits = window.logits_of(shared.len() - 1).unwrap();
             let behind = common::helpers::behind_the_best(logits, drafted[at]);
             eprintln!(
@@ -448,4 +662,5 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
             );
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

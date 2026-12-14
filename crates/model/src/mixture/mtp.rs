@@ -128,20 +128,7 @@ pub struct MtpReport {
     pub kept_bytes: u64,
 }
 
-/// A chain the block made: for tests and measurements that compare its
-/// drafts with the reference's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MtpDrafted {
-    /// The sequence slot.
-    pub slot: u32,
-    /// The cell of the model the chain's first draft is a guess for: one
-    /// behind the newest token's.
-    pub position: u32,
-    /// The newest token, which link 0 is paired with.
-    pub token: u32,
-    /// The drafts, link after link.
-    pub drafts: Vec<u32>,
-}
+pub use crate::blocks::mtp::MtpDrafted;
 
 /// What an MTP block tells whoever watches it.
 #[derive(Debug, Default)]
