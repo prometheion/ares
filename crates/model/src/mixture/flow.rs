@@ -601,7 +601,7 @@ impl<B: MixtureGpu> Flow<B> {
         // What holds no page in use goes back first; what the pages need is
         // locked in every pool.
         for (pool, wanted) in pools.iter_mut().zip(&wanted) {
-            pool.release_unwanted(wanted);
+            pool.release_unwanted(wanted)?;
         }
         let bytes: u64 = pools.iter().zip(&wanted).map(|(p, w)| p.bytes_of(w)).sum();
         let locked: u64 = pools.iter().map(|p| p.locked()).sum();

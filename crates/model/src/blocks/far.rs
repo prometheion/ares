@@ -14,11 +14,18 @@
 //! The pool is one range of address space per device part, an array of slots
 //! per layer one after the other, of which pieces are locked, mapped for the
 //! device and booked in the engine's RAM limit as the far pages come into use
-//! ([`FarPool::ensure`]), and given back when the pages above them are freed
-//! ([`FarPool::shrink`]). Both happen between steps: a lock is the driver's
-//! and an unlock waits for the device.
+//! ([`FarPool::lock_wanted`]), and given back when no page in use lies in them
+//! ([`FarPool::release_unwanted`]). Both happen between steps: a lock is the
+//! driver's and an unlock waits for the device. The kernels and the copies
+//! find the slots through an [`ares_gpu::FarTable`]: on CUDA the layer's
+//! range, which the device reads at its host addresses; on Vulkan a table of
+//! the pieces' addresses, each locked piece being an import at an address of
+//! its own (`docs/dev/architecture/vulkan.md`, "The far pool").
+
+use std::sync::Arc;
 
 use ares_cuda::{DevicePtr, FAR_ENTRY};
+use ares_gpu::FarTable;
 use ares_runtime::{ContextLock, ContextRegion, ContextShort, ModelError, PinnedRam};
 
 use super::{PAGE_ENTRY, invalid};
@@ -40,15 +47,31 @@ pub(crate) fn converted_entry(near: Option<u32>, page: u32) -> u32 {
     }
 }
 
-/// What a group needs of its far pool: where the pages begin to be far, where
-/// each of its layers keeps their slots on the device, and the slots of a
-/// piece: a copy of the driver's must not cross from one piece to the next
-/// (each is a registration of its own), a kernel's read may.
+/// What a group needs of its far pool: where the pages begin to be far, and
+/// the table of its layers' slots (what the kernels take, where a slot lies for
+/// a copy, and the slots of a piece: a copy of the driver's must not cross from
+/// one piece to the next, each being a registration of its own).
 #[derive(Clone, Debug)]
 pub(crate) struct FarLayers {
     pub near: u32,
-    pub layers: Vec<DevicePtr>,
-    pub piece_slots: u32,
+    pub table: Arc<FarTable>,
+}
+
+impl FarLayers {
+    /// What the kernels take as the far pool of the group's `layer`-th layer.
+    pub fn kernels(&self, layer: usize) -> Result<DevicePtr, ModelError> {
+        Ok(self.table.kernels(layer)?)
+    }
+
+    /// Where far slot `slot` of the group's `layer`-th layer lies for a copy.
+    pub fn slot(&self, layer: usize, slot: u32) -> DevicePtr {
+        self.table.slot(layer, slot)
+    }
+
+    /// The slots of a piece.
+    pub fn piece_slots(&self) -> u32 {
+        self.table.piece_slots()
+    }
 }
 
 /// The far pool of one device part.
@@ -66,6 +89,8 @@ pub struct FarPool {
     /// layer.
     piece_slots: u32,
     pieces: Vec<Option<Vec<ContextLock>>>,
+    /// Where the device finds the slots.
+    table: Arc<FarTable>,
 }
 
 impl FarPool {
@@ -101,8 +126,11 @@ impl FarPool {
             offsets.push(at);
             at += (u64::from(capacity) * entry).next_multiple_of(4096) as usize;
         }
-        let region = ram.context_region(device, at)?;
-        let n_pieces = capacity.div_ceil(piece_slots) as usize;
+        let n_pieces = capacity.div_ceil(piece_slots);
+        let region = ram.context_region(device.clone(), at)?;
+        let base = region.base();
+        let starts: Vec<DevicePtr> = offsets.iter().map(|at| base.offset(*at as u64)).collect();
+        let table = Arc::new(device.far_table(&starts, entries, n_pieces, piece_slots)?);
         Ok(Self {
             region,
             near,
@@ -111,6 +139,7 @@ impl FarPool {
             offsets,
             piece_slots,
             pieces: (0..n_pieces).map(|_| None).collect(),
+            table,
         })
     }
 
@@ -132,12 +161,7 @@ impl FarPool {
 
     /// What the group needs to address the pool.
     pub(crate) fn layers(&self) -> FarLayers {
-        let base = self.region.base();
-        FarLayers {
-            near: self.near,
-            layers: self.offsets.iter().map(|at| base.offset(*at as u64)).collect(),
-            piece_slots: self.piece_slots,
-        }
+        FarLayers { near: self.near, table: self.table.clone() }
     }
 
     /// The bytes of piece `piece` in layer `layer`, and where they start in
@@ -196,18 +220,28 @@ impl FarPool {
 
     /// Gives back the pieces that are not `wanted`, between steps: their
     /// pages are free, and the memory goes back to the system and the books.
-    pub fn release_unwanted(&mut self, wanted: &[bool]) {
+    pub fn release_unwanted(&mut self, wanted: &[bool]) -> Result<(), ModelError> {
         for (piece, lock) in self.pieces.iter_mut().enumerate() {
-            if wanted.get(piece) != Some(&true) {
-                drop(lock.take());
+            if wanted.get(piece) != Some(&true) && lock.take().is_some() {
+                for layer in 0..self.entries.len() {
+                    self.table.set(layer, piece as u32, None)?;
+                }
             }
         }
+        Ok(self.table.publish()?)
     }
 
     /// Locks the pieces `wanted`, between steps. `Err(Ok(short))` when the
     /// RAM limit has no room for a piece now: the owner makes room (the tier
     /// of experts gives pieces up) and asks again.
     pub fn lock_wanted(&mut self, wanted: &[bool]) -> Result<(), Result<ContextShort, ModelError>> {
+        let locked = self.lock_pieces(wanted);
+        // What was locked before a piece failed is in the table too.
+        let published = self.table.publish().map_err(|e| Err(e.into()));
+        locked.and(published)
+    }
+
+    fn lock_pieces(&mut self, wanted: &[bool]) -> Result<(), Result<ContextShort, ModelError>> {
         for piece in 0..self.pieces.len() {
             if wanted.get(piece) != Some(&true) || self.pieces[piece].is_some() {
                 continue;
@@ -217,6 +251,11 @@ impl FarPool {
                 let (at, len) = self.span(piece, layer);
                 // A lock that fails gives back the layers before it as they drop.
                 locks.push(self.region.lock(at, len)?);
+            }
+            for (layer, lock) in locks.iter().enumerate() {
+                self.table
+                    .set(layer, piece as u32, Some(lock.device_ptr()))
+                    .map_err(|e| Err(e.into()))?;
             }
             self.pieces[piece] = Some(locks);
         }

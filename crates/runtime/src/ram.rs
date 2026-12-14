@@ -1070,8 +1070,10 @@ impl ContextRegion {
     /// Books, locks and maps `len` bytes at `at` (whole pages of the
     /// region). `Err(Ok(short))` when the limit has no room for them now
     /// (the tier of experts may give it up), `Err(Err(_))` when the
-    /// device cannot take them or reads them at another address than the
-    /// host's.
+    /// device cannot take them, or is a CUDA device that reads them at
+    /// another address than the host's (CUDA's kernels read the region as
+    /// one range; a Vulkan device reads each piece at an address of its own,
+    /// [`ContextLock::device_ptr`], through a table: `ares_gpu::FarTable`).
     pub fn lock(
         &self,
         at: usize,
@@ -1092,7 +1094,7 @@ impl ContextRegion {
         // SAFETY: as above.
         let (registration, device) =
             unsafe { self.device.mapped(ptr, len) }.map_err(|e| Err(e.into()))?;
-        if device.as_raw() != ptr as u64 {
+        if matches!(self.device, HostDevice::Cuda(_)) && device.as_raw() != ptr as u64 {
             return Err(Err(ModelError::Invalid(format!(
                 "{} reads page-locked host memory at another address than the host's: \
                  K/V beyond VRAM is not built for it",
@@ -1104,6 +1106,7 @@ impl ContextRegion {
             booking: Some(booking),
             map: self.map.clone(),
             ptr,
+            device,
             len,
         })
     }
@@ -1117,6 +1120,8 @@ pub struct ContextLock {
     booking: Option<Booking>,
     map: Arc<Mapping>,
     ptr: *mut u8,
+    /// Where the device reads and writes the piece.
+    device: DevicePtr,
     len: usize,
 }
 
@@ -1132,6 +1137,12 @@ impl std::fmt::Debug for ContextLock {
 impl ContextLock {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Where the device reads and writes the piece: its host address on CUDA, the address of
+    /// its import on Vulkan.
+    pub fn device_ptr(&self) -> DevicePtr {
+        self.device
     }
 
     pub fn is_empty(&self) -> bool {

@@ -58,8 +58,9 @@ mod vulkan {
         converted: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
+        let far = DevicePtr::NULL;
         // SAFETY: the caller's contract.
-        unsafe { kernels.append(stream, geo, rows, n, k, v, tables, exact, converted, status) }
+        unsafe { kernels.append(stream, geo, rows, n, k, v, tables, exact, converted, far, status) }
     }
 
     /// The conversion of the backend.
@@ -74,8 +75,9 @@ mod vulkan {
         converted: DevicePtr,
         status: DevicePtr,
     ) -> Result<()> {
+        let far = DevicePtr::NULL;
         // SAFETY: the caller's contract.
-        unsafe { kernels.convert(stream, geo, jobs, n, exact, converted, status) }
+        unsafe { kernels.convert(stream, geo, jobs, n, exact, converted, far, status) }
     }
 
     fn attend_buffers(
@@ -86,7 +88,8 @@ mod vulkan {
         out: DevicePtr,
         scratch: DevicePtr,
     ) -> AttendBuffers {
-        AttendBuffers { tables, exact_pool, converted_pool, q, gate: None, out, scratch }
+        let far_pool = DevicePtr::NULL;
+        AttendBuffers { tables, exact_pool, converted_pool, far_pool, q, gate: None, out, scratch }
     }
 
     include!("core.rs");

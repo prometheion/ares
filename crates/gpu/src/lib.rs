@@ -38,7 +38,7 @@ pub use ares_vulkan::HostGate;
 pub use attention::{AttentionKernels, ListedRow, Plan, PlanBuffers, PlanConfig, Planner};
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
-pub use host::{HostDevice, HostLock, HostPinned};
+pub use host::{FarTable, HostDevice, HostLock, HostPinned};
 pub use indexer::IndexerKernels;
 pub use kernels::Kernels;
 pub use layers::LayerKernels;
@@ -368,6 +368,22 @@ pub trait Stream<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     ///
     /// As `ares_cuda::Stream::copy_any`.
     unsafe fn copy_any(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+    /// A copy from any address the device reaches (its memory, or page-locked host memory
+    /// mapped for it: a slot of a far pool, [`FarTable::slot`]) into page-locked host memory.
+    /// CUDA reads mapped memory at its host address and copies as [`Stream::copy_any`]; a
+    /// Vulkan device reaches it at an address of its own and copies as
+    /// [`Stream::copy_to_host`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Stream::copy_any`]: both ranges live until the copy has run.
+    unsafe fn copy_any_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()>;
+    /// [`Stream::copy_any_to_host`] the other way.
+    ///
+    /// # Safety
+    ///
+    /// As [`Stream::copy_any`].
+    unsafe fn copy_any_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()>;
     /// Fills `len` bytes at `dst` with `value` (Vulkan: 4-byte aligned, whole words).
     ///
     /// # Safety

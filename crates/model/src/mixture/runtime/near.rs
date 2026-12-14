@@ -73,10 +73,14 @@ pub fn near_price<B: MixtureGpu>(
     let pool = B::DeviceBuffer::new(device, bytes).map_err(cuda)?;
     // SAFETY: the pool holds `bytes`; zeros are valid entries (scales of 0).
     unsafe { stream.fill(pool.ptr(), 0, bytes as usize) }.map_err(cuda)?;
-    let mut host = B::PinnedBuffer::new(device, bytes as usize).map_err(cuda)?;
+    let (mut host, at) = B::mapped_pinned(device, bytes as usize)?;
     // SAFETY: both hold `bytes`, and the copy has run when `synchronize` returns.
     unsafe { stream.copy_to_host(host.as_mut_ptr(), pool.ptr(), bytes as usize) }.map_err(cuda)?;
     stream.synchronize().map_err(cuda)?;
+    // The kernels find the host copy as they find a far pool's slots: on Vulkan through the
+    // table of its pieces, here one (`ares_gpu::FarTable`).
+    let far_table = device.host().far_table(&[at], &[entry], 1, pages).map_err(cuda)?;
+    let far_pool = far_table.kernels(0).map_err(cuda)?;
     let table = |far: bool| -> Vec<u32> {
         (0..pages).map(|page| converted_entry(far.then_some(0), page)).collect()
     };
@@ -130,7 +134,7 @@ pub fn near_price<B: MixtureGpu>(
             tables: if far { far_dev.ptr() } else { near_dev.ptr() },
             exact_pool: DevicePtr::NULL,
             converted_pool: pool.ptr(),
-            far_pool: DevicePtr::NULL.offset(host.as_ptr() as u64),
+            far_pool,
             q: q.ptr(),
             gate: None,
             out: out.ptr(),
