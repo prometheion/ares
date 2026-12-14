@@ -749,6 +749,27 @@ of 128 steps, so this matters for windows
 **Open.** Over long contexts the quantized formats are bound by decoding work, not memory, so
 `q4` is not yet faster than `f16` although it reads a quarter of the bytes.
 
+### Copies of far blocks
+
+`AttentionKernels::far_resolve`, `ares_attn_far_resolve` and `ares_attn_far_copy`
+(`kernels/attn_far.cuh`, after Strata's `kv_stream_resolve`, MIT): what a layer keeps in VRAM of
+the far pool's blocks of 4 cells that the rows of a step read
+([flash-next.md](flash-next.md), "How the far pool works"). The resolve is one block of 1024
+threads: each takes ranges of the rows' converted lists (null lists: every block of the cells a
+row sees, for rows within the dense limit) and, per block of a far entry, keeps a
+copy the map names (its stamp and reference bit) or claims the block for this call (-1 to -2 by
+compare and swap); a clock sweep from the hand then gives each miss a slot, 1024 consecutive
+slots at a time with a block-wide prefix sum, never one the call uses; evictions clear the map
+only where it still names the slot, and the new places are written after them. The copy kernel
+moves each miss's K and V rows of every head in 16-byte words, a block per miss
+(2 x multiprocessors blocks of 128 threads). Why at least 1024 slots (`FAR_MIN_SLOTS`): the sweep
+looks at 1024 slots at once, and with fewer one thread would see a slot twice. `ares_attn_append`
+and `ares_attn_convert` take the map and forget what they write; `ares_attn_far_forget` the far
+slots the host fills, and `ares_attn_far_reset` empties a layer's copies. The prompt kernels take
+the map and ignore it (their rows read in place). Each resolve leaves the layer's counters
+(lookups, copies, calls, calls short of slots) in four words of host memory mapped for the device
+(`FarBlocks::totals`), which the host reads without a synchronization.
+
 ## The tensor-core cap of GeForce cards
 
 GeForce cards run FP16, BF16 and TF32 tensor-core math with FP32 sums at half rate; professional

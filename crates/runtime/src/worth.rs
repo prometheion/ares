@@ -374,9 +374,11 @@ pub fn near_pages(devices: &[NearDevice], most: u32) -> NearChoice {
 }
 
 /// The share of the far blocks a decode row reads that copies holding twice a row's picks had
-/// from the steps before (#318): measured with the 35B on the RTX 4070, see
-/// `docs/dev/experiments/qwen4-35b.md` ("Copies of the far blocks in VRAM").
-pub const FAR_KEPT: f64 = 0.9;
+/// from the steps before (#318). Measured with the 35B on the RTX 4070, 1 024 copies a layer:
+/// 77 to 79 % of a row's picks at 124 000 tokens, 62 to 64 % at 384 000 (the picks move more
+/// between steps in a longer context); the longer contexts are where the copies are weighed, so
+/// the lower value. See `docs/dev/experiments/qwen4-35b.md` ("Copies of the far blocks in VRAM").
+pub const FAR_KEPT: f64 = 0.62;
 
 /// The copies in VRAM of the far blocks a decode step reads (#318, `ares_cuda::FarBlocks`): each
 /// attention layer keeps a number of blocks of the far pages that its indexer picked, from step

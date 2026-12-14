@@ -385,6 +385,34 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   (`Part::pass_stage`). A prompt of 80 507 tokens on the two local cards (`--ram 8G`, 146 pages
   near) took 97.0 s with the copy and 202.4 s reading in place. Steps on the parts' own scratch
   (pieces beside a waiting request, decode) read in place.
+- *Copies of the far blocks in VRAM* (#318, after Strata's KV streaming, `kv_stream.cu` at
+  117c554a, MIT). Past the dense limit a decode row reads the 512 blocks of 4 cells its indexer
+  picks, and consecutive steps pick mostly the same blocks; in place, every row of every step
+  reads them over the link again. Each attention layer of a part keeps copies of such blocks in
+  VRAM (`blocks/far/copies.rs`, `ares_cuda::FarBlocks`, `kernels/attn_far.cuh`): a map of an
+  int per block of every far slot (the copy's slot or -1), a slot's bookkeeping, and the copies,
+  `[head][4 K rows][4 V rows]` each. A step on the part's own scratch whose sequences have a far
+  page resolves them before its attention (`Part::attend` in `mixture/part/halves.rs`,
+  `kv::Group::resolve_far`, `StepPlan::far`): one thread block walks the rows' converted lists
+  (or, for rows within the dense limit, every block they see: a short request whose pages lie
+  beyond the near ones, #245), marks the blocks the map names, claims a slot for each that it
+  does not by a clock sweep with a second chance that never takes a slot the step uses, and a
+  copy kernel brings those over the link; the direct and tensor-core attention
+  kernels then read a far cell from its copy where the map names one and in place where it does
+  not (`conv_rows` in `attn_layout.cuh`): the same bytes, the same output. The map is a cache,
+  not a page table: a step with more misses than slots reads the rest in place. Writers forget:
+  the append clears the map entry of the block it writes, the conversion those of the slot it
+  fills, and the host the far slots it fills by a copy of its own (`copy_page`, `page_in`,
+  `ares_attn_far_forget`). Steps on a loan read their staged copy (`far_stage`), prompt rows of
+  the prompt kernel read in place, and the MTP block's far pool keeps no copies. The resolve
+  leaves its counters in host memory mapped for the device, which `/metrics` reads without
+  waiting for a step (`ares_far_block_{reads,hits,copies,short}_total`). The number a layer
+  keeps is decided at load with the near pages (`worth::far_copies`): twice the blocks a row
+  reads for every sequence of `--parallel` (1 024 for the 35B and one), where what they spare a
+  decode row at the longest sequence the context names beats what their VRAM spares as expert
+  slots; with them a near page spares only
+  the reads the copies miss (`worth::FarCopies::near_pages`), so fewer pages stay near. CUDA
+  only so far: the Vulkan backend refuses a map.
 - *Scratch.* With the model's own context a row's block scores take 256 KiB (4 bytes per block of
   262 144 cells). A step scores and selects its rows 256 at a time (`SCORE_ROWS`) into one buffer,
   so the scratch does not grow with the widest step.

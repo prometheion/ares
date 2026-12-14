@@ -16,8 +16,7 @@ use std::ops::Range;
 
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttnRow, CacheFormat, CacheGeometry, Device, DeviceBuffer,
-    DevicePtr, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PinnedBuffer, PlanConfig, Planner,
-    Stream,
+    DevicePtr, FAR_ENTRY, FAR_MIN_SLOTS, FarBlocks, FarCounters, PinnedBuffer, Planner, Stream,
 };
 use common::{Rng, download, f32_bytes, gpus, u32_bytes, upload};
 
@@ -225,15 +224,19 @@ struct Step {
 }
 
 impl Step {
-    fn new(device: &Device, geo: &CacheGeometry, rows: u32, per_row: usize, seed: u64) -> Self {
+    fn new(
+        kernels: &AttentionKernels,
+        geo: &CacheGeometry,
+        rows: u32,
+        per_row: usize,
+        seed: u64,
+    ) -> Self {
+        let device = kernels.device();
         let pos = TILES * TILE - 1;
         let mut rng = Rng(seed);
         let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
-        let mut planner = Planner::new(
-            *geo,
-            PlanConfig::for_multiprocessors(device.info().multiprocessors),
-            rows,
-        );
+        // The device's plan: on the Turing paths the shapes hold fewer vectors.
+        let mut planner = Planner::new(*geo, kernels.plan_config(), rows);
         let all: Vec<Vec<Range<u32>>> = (0..rows).map(|_| picks(pos, per_row, &mut rng)).collect();
         let cap = all.iter().map(Vec::len).max().unwrap() as u32;
         let (mut lists, mut counts) = (Vec::new(), Vec::new());
@@ -268,14 +271,17 @@ impl Step {
 
     /// `rows` consecutive rows of the sequence that end at cell `last` and read every cell they
     /// see: a dense plan, which has no lists.
-    fn dense(device: &Device, geo: &CacheGeometry, rows: u32, last: u32, seed: u64) -> Self {
+    fn dense(
+        kernels: &AttentionKernels,
+        geo: &CacheGeometry,
+        rows: u32,
+        last: u32,
+        seed: u64,
+    ) -> Self {
+        let device = kernels.device();
         let mut rng = Rng(seed);
         let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
-        let mut planner = Planner::new(
-            *geo,
-            PlanConfig::for_multiprocessors(device.info().multiprocessors),
-            rows,
-        );
+        let mut planner = Planner::new(*geo, kernels.plan_config(), rows);
         let pos0 = last + 1 - rows;
         planner.dense(0, &entries, 0, rows, pos0);
         let plan = planner.finish();
@@ -382,7 +388,7 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
             let copies = Copies::new(device, &geo, 4096);
             // SAFETY: the copies' buffers have their sizes.
             unsafe { kernels.far_reset(&stream, &copies.far).unwrap() };
-            let step = Step::new(device, &geo, 2, 300, 7);
+            let step = Step::new(&kernels, &geo, 2, 300, 7);
             let in_place = step.attend(&kernels, &stream, &seq, None);
             // Every block a miss, then every block a hit.
             assert_eq!(
@@ -410,7 +416,7 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
             assert_eq!(second.copied, first.copied, "{what}: the second resolve copies nothing");
             assert_eq!(second.lookups, 2 * first.lookups, "{what}");
             // Another step: some blocks there, the others taken in.
-            let other = Step::new(device, &geo, 1, 300, 8);
+            let other = Step::new(&kernels, &geo, 1, 300, 8);
             let other_place = other.attend(&kernels, &stream, &seq, None);
             assert_eq!(
                 other.attend(&kernels, &stream, &seq, Some(&copies)),
@@ -425,7 +431,7 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
             // rows of a window and a row alone, near the sequence's start (the tensor cores
             // take the window where its vectors are many).
             for (rows, last) in [(3, 1500), (1, 2000)] {
-                let dense = Step::dense(device, &geo, rows, last, 11);
+                let dense = Step::dense(&kernels, &geo, rows, last, 11);
                 let in_place = dense.attend(&kernels, &stream, &seq, None);
                 let before = copies.counters();
                 assert_eq!(
@@ -458,7 +464,7 @@ fn a_block_written_after_its_copy_is_read_anew() {
         let copies = Copies::new(device, &geo, 4096);
         // SAFETY: the copies' buffers have their sizes.
         unsafe { kernels.far_reset(&stream, &copies.far).unwrap() };
-        let step = Step::new(device, &geo, 1, 400, 9);
+        let step = Step::new(&kernels, &geo, 1, 400, 9);
         let before = step.attend(&kernels, &stream, &seq, Some(&copies));
         let block = *step.blocks[0].iter().next().unwrap();
         let (tile, cell) = (4 * block / TILE, 4 * block);
@@ -507,7 +513,7 @@ fn a_step_with_more_misses_than_slots_reads_the_rest_in_place() {
         let copies = Copies::new(device, &geo, FAR_MIN_SLOTS);
         // SAFETY: the copies' buffers have their sizes.
         unsafe { kernels.far_reset(&stream, &copies.far).unwrap() };
-        let step = Step::new(device, &geo, 4, 500, 10);
+        let step = Step::new(&kernels, &geo, 4, 500, 10);
         assert!(step.distinct() > u64::from(FAR_MIN_SLOTS), "{what}: {}", step.distinct());
         let in_place = step.attend(&kernels, &stream, &seq, None);
         assert_eq!(step.attend(&kernels, &stream, &seq, Some(&copies)), in_place, "{what}");

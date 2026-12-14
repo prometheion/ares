@@ -1485,3 +1485,41 @@ a step at 124K, 1.49 at 384K, 3.3 ms for a window of four rows at 384K. Decode a
 store computes on the CPU (the window medians of main differ by 3.9 ms between its two runs),
 the device times do not. The reads of the contexts (342 to 427 s for 124K) move the same way and
 say nothing about the kernels.
+
+## Copies of the far blocks in VRAM (2026-12-14, branch `model/decode-speed`, #318)
+
+A decode row past the dense limit reads the 512 blocks of 4 cells its indexer picks; where they lie
+in the far pool it read them over the link at every step. Each attention layer now keeps copies of
+such blocks in VRAM (`ares_cuda::FarBlocks`, after Strata's `kv_stream_resolve`; how it works:
+"Copies of the far blocks in VRAM" in [`../architecture/flash-next.md`](../architecture/flash-next.md)).
+
+**Same bits.** The CUDA tests read the same output with copies as in place (`far_blocks`: picked
+lists, rows within the dense limit, the map's forgetting, both cards, the Turing paths);
+`qwen4exp_runtime`'s `copies_of_far_blocks_change_no_token` gives the same tokens with 1 024 copies
+as with none in every placement of the made-up model, most blocks read from copies.
+
+**The tool, A B A B** (`qwen4exp_run --devices 0 --cells 393216 --ram-gib 10 --rows 512
+--near-pages 1 --far-copies 0|1024 --decode-at 124000,384000 --decode-steps 64 --breakdown --windows
+1,4 --text-file corpus.md`, 2.2 MB of the repository's sources; the 35B UD-Q4_K_XL on the RTX 4070
+alone, every page far but page 0; release build of the branch at cd883de7; `quiet.sh exclusive`,
+18:25 to 19:41, loads 0.9, 8.0, 8.3 and 6.3 at the starts from other agents' builds).
+Milliseconds a step: the median and the fastest of 64 decode steps, the device time of the
+attention (indexer included) in the steps timed by kind, and the median of 64 windows of 4 rows
+with its attention; the share of the far blocks read from copies after the reading of the context:
+
+| Run | 124K: step | fastest | attention | window of 4 | attention | from copies (1 / 4 rows) | 384K: step | fastest | attention | window of 4 | attention | from copies (1 / 4 rows) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| none | 16.33 | 13.27 | 2.50 | 50.25 | 6.47 | | 18.68 | 15.70 | 3.91 | 37.15 | 7.85 | |
+| 1 024 | 14.41 | 12.25 | 1.70 | 26.81 | 2.78 | 77 % / 83 % | 18.22 | 14.86 | 3.10 | 33.57 | 4.80 | 64 % / 77 % |
+| none | 14.40 | 12.96 | 2.49 | 33.00 | 6.45 | | 18.38 | 15.69 | 3.92 | 38.42 | 7.96 | |
+| 1 024 | 14.91 | 12.68 | 1.69 | 27.59 | 2.76 | 74 % / 82 % | 18.45 | 14.98 | 3.13 | 38.09 | 4.92 | 61 % / 77 % |
+
+The attention of a decode step takes 0.8 ms less at both depths in every run (2.50 to 1.70 ms at
+124K, 3.91 to 3.11 at 384K), that of a window of four rows 3.7 and 3.0 ms less; the fastest steps
+fall by 0.3 to 1.0 ms. The medians move with the experts instead: at `--ram-gib 10` the CPU
+computes a share of the misses, and the experts' device time of the same configuration differs by
+up to 2 ms a step between runs (5.0 to 6.9 ms at 124K, 7.1 to 10.1 at 384K), more than the copies
+save. The copies hold 74 to 80 % of a row's far picks at 124K and 60 to 65 % at 384K (the picks move
+more from step to step in a longer context), which is `worth::FAR_KEPT` (0.62, the lower). A window of
+four rows reads 2 000 picks and more a layer: with 1 024 copies 75 to 98 % of its resolves had
+more misses than slots (the rest read in place), and still 77 to 83 % came from copies.
