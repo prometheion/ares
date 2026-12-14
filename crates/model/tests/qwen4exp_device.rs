@@ -1703,6 +1703,11 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
     let n_expert = c.experts().count as u32;
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.part.max_rows = 64;
+    // The tier in RAM as a load plans it (`Layout::ram_wanted`): a slot for every expert of a
+    // float layer in each device's share of it, where the CPU's share reads it (#166). The
+    // 64 MiB of the other tests hold a copy of only some of the experts VRAM holds under a
+    // tensor split.
+    opts.ram_tier = None;
     let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     {

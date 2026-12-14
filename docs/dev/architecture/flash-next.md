@@ -575,8 +575,10 @@ product with them decodes each weight as ggml does and sums in f32
   stored, where the store has a CPU half and the expert lies in the RAM tier (the store's
   `wide_split` keeps it there, #166: a step of 20 rows with every expert of layer 0 beyond f16
   gave the reference's logits within 5.2e-4). So the tier wants a slot for every expert of
-  a layer of such types, also for those VRAM holds, and the staging beside them
-  (`Layout::ram_wanted`); the floor of 64 MiB hid this for small models until #292 made the
+  a layer of such types, also for those VRAM holds, in each device's share of the layer
+  under a tensor split (each share has its own CPU share), and the staging beside them
+  (`Layout::ram_wanted`); the copy a fill's read leaves in RAM of such an expert that VRAM
+  holds is kept there (`refresh_worth` gives it its heat, not the worth of a copy); the floor of 64 MiB hid this for small models until #292 made the
   floor the store's own. Where it cannot (every miss streamed, or the expert only on the
   drive), no round of the wide step computes the expert, and the sequences whose rows picked
   it end with an error that names the expert, its layer and its largest weight (`misses.rs`,
