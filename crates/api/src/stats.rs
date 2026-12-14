@@ -53,6 +53,9 @@ pub struct ExpertStats {
     /// VRAM holds among them), over the model's layers.
     pub vram_experts: u64,
     pub ram_experts: u64,
+    /// The experts the model has over its layers (layers times experts of a layer), what
+    /// `vram_experts` and `ram_experts` are shares of; 0 for a model without experts.
+    pub total_experts: u64,
     /// Experts a wide step read from the file that were kept in the RAM tier afterwards
     /// (each a copy out of staging), and experts that took a VRAM slot from their transit
     /// slot.
@@ -160,6 +163,8 @@ pub struct EngineStats {
     pub page_copies: u64,
     /// Sequences running when the copy was made.
     pub sequences: u32,
+    /// Requests in line for a sequence when the copy was made.
+    pub waiting: u32,
     /// Pages of sequence state that are free.
     pub pages_free: u32,
     /// All pages of sequence state.

@@ -232,7 +232,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         // The places of the saves inside a pass are locked here, where a step's saves lock
         // theirs: not between the pass's micro-batches (`Resume::hold`).
         for i in 0..record.inner_saves() {
-            self.resume.hold(record.inner_save(i).place)?;
+            let save = record.inner_save(i);
+            self.resume.hold(save.slot, save.place)?;
         }
 
         // A step that only drafts: the chains, and nothing of the model. It
@@ -618,6 +619,8 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
         for fault in self.flow.lock_feed().take_faults() {
             SequenceFault::add_to(&mut self.faults, fault);
         }
+        // The places the RAM limit had no room for: those requests end for lack of memory.
+        self.resume.take_refused(&mut self.faults);
         out.append(&mut self.faults);
     }
 

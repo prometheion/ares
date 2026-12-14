@@ -26,6 +26,7 @@ use ares_api::{ChatFormat, GenerateRequest, Message, Progress, Prompt, Role, Tok
 
 use crate::ReasoningFormat;
 use crate::bridge::{Item, Run, Timings};
+use crate::chat_body::Purpose;
 use crate::error::ApiError;
 use crate::models::Lease;
 use crate::openai::request::Parsed;
@@ -44,12 +45,15 @@ use crate::tools;
 /// template, the rule of the reply), and returns what sorts the text of its
 /// reply with the hold on the model. `format` is how the reasoning is
 /// returned when the request does not say; `None`: as the model's own
-/// options say. `api` names the API the body was written for, in the log.
+/// options say. `api` names the API the body was written for, in the log;
+/// `purpose` says whether the request is to run or only to be counted, which the log says too
+/// (a count is no request that waits for the engine: `request … counted`, not `taken`).
 pub(crate) async fn prepare(
     app: &App,
     parsed: &mut Parsed,
     format: Option<ReasoningFormat>,
     api: &'static str,
+    purpose: Purpose,
 ) -> Result<(Sorter, Lease), ApiError> {
     let lease = model_of(app, &mut parsed.request.model).await?;
     let chat = lease.engine().chat_format(&parsed.request.model);
@@ -62,7 +66,7 @@ pub(crate) async fn prepare(
     let format = format.unwrap_or(lease.reasoning_format());
     let thinking = reasoning::apply(parsed, &**lease.engine(), format)?;
     let calls = tools::apply(parsed, &**lease.engine(), &thinking)?;
-    log_request(app, parsed, api);
+    log_request(app, parsed, api, purpose);
     Ok((Sorter::new(thinking.splitter, calls), lease))
 }
 
@@ -103,14 +107,38 @@ pub(crate) fn place_system_messages(messages: &mut Vec<Message>) {
 
 /// The line of the log for a request that is taken: its API, its parameters
 /// as the engine gets them, and its prompt with `--log-text`.
-fn log_request(app: &App, parsed: &Parsed, api: &'static str) {
+fn log_request(app: &App, parsed: &Parsed, api: &'static str, purpose: Purpose) {
     let request = &parsed.request;
+    // A count runs nothing in the engine and has no `started` or `finished` line: it is
+    // told as what it is, so that a reader of the log does not take it for a request that waits.
+    if purpose == Purpose::Count {
+        tracing::info!(
+            event = "request_counted",
+            request = %request.id,
+            model = %request.model,
+            api,
+            "request {} counted: {api}, model {}; the tokens of its prompt are counted and \
+             nothing is generated",
+            request.id,
+            request.model,
+        );
+        return;
+    }
     let sampling = &request.sampling;
     let (tools, continues) = match &request.prompt {
         ares_api::Prompt::Chat { tools, continue_final, .. } => (tools.len(), *continue_final),
         ares_api::Prompt::Text(_) => (0, false),
     };
-    tracing::info!("request {} taken: {}", request.id, said(parsed, api, tools, continues));
+    tracing::info!(
+        event = "request_taken",
+        request = %request.id,
+        model = %request.model,
+        api,
+        stream = parsed.stream,
+        "request {} taken: {}",
+        request.id,
+        said(parsed, api, tools, continues)
+    );
     tracing::debug!(
         id = %request.id,
         model = %request.model,

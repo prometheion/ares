@@ -7,7 +7,8 @@ mod common;
 use std::sync::Arc;
 
 use ares_api::{
-    ChatFormat, EngineError, FinishReason, GenerateRequest, Json, Prompt, Role, Shape, Start,
+    ChatFormat, EngineError, Event, FinishReason, GenerateRequest, Json, Prompt, Role, Shape,
+    Start, Usage,
 };
 use axum::Router;
 use axum::body::Body;
@@ -895,6 +896,38 @@ async fn a_failure_inside_a_stream_is_an_error_event_and_the_stream_ends() {
             "param": null,
         })
     );
+}
+
+/// #287: the usage of a response tells the context limit and what is left, whole and in the
+/// last event of a stream.
+#[tokio::test]
+async fn the_usage_of_a_response_tells_the_context_limit_and_what_is_left() {
+    let steps = || {
+        vec![
+            text("Hi"),
+            Step::Send(Event::Done {
+                finish: FinishReason::Length,
+                usage: Usage {
+                    prompt_tokens: 30,
+                    completion_tokens: 2,
+                    context_limit: 40,
+                    context_remaining: 8,
+                    ..Usage::default()
+                },
+            }),
+        ]
+    };
+    let (_, app) = serve(steps()).await;
+    let (_, whole) = json(post(&app, RESPONSES, &body(no_thinking())).await).await;
+    assert_eq!(whole["usage"]["context_limit"], 40, "{whole}");
+    assert_eq!(whole["usage"]["context_remaining"], 8, "{whole}");
+    let (_, app) = serve(steps()).await;
+    let mut extra = no_thinking();
+    extra["stream"] = json!(true);
+    let events = events(&body_text(post(&app, RESPONSES, &body(extra)).await).await);
+    let last = events.last().unwrap();
+    assert_eq!(last.1["response"]["usage"]["context_limit"], 40, "{last:?}");
+    assert_eq!(last.1["response"]["usage"]["context_remaining"], 8, "{last:?}");
 }
 
 #[tokio::test]

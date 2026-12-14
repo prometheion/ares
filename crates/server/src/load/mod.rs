@@ -632,6 +632,34 @@ pub(crate) fn read_described(options: &LoadOptions) -> Result<Described, LoadErr
     Ok(Described { chat_template, format, context_length: options.context.or(file) })
 }
 
+/// What `ares --check-preset` asks of one model: everything a load refuses before it touches a
+/// device and reads a tensor, from the file's metadata and the options alone. The file opens, its
+/// architecture is one that runs, its configuration is read strictly (a key this build does not
+/// know is refused), its tokenizer and chat template are read, and the options hold together
+/// with what the file has: its drafters, the projector, the draft vocabulary, the split and the
+/// formats of K and V. Nothing is loaded, no device is opened and nothing is fetched: a model by
+/// name that is not downloaded yet is the load's to fetch, and has nothing here to check.
+pub fn check_model(options: &LoadOptions) -> Result<(), LoadError> {
+    if crate::names::missing(options).is_some() {
+        return Ok(());
+    }
+    let options = &crate::names::resolve(options)?;
+    let gguf = open(options)?;
+    let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?.to_owned();
+    if architecture == host::ARCHITECTURE {
+        return Ok(());
+    }
+    if ![ares_model::qwen35::config::ARCHITECTURE, ares_model::qwen4exp::config::ARCHITECTURE]
+        .contains(&architecture.as_str())
+    {
+        return Err(LoadError::Architecture(architecture));
+    }
+    let tokenizer =
+        ares_tokenizer::Tokenizer::from_gguf(&gguf).map_err(|e| LoadError::Model(e.to_string()))?;
+    chat_options(options, &tokenizer)?;
+    drafters::check(&gguf, options)
+}
+
 /// [`load`] at `site`: next to other models of this server, a model that
 /// finds too little room is not loaded with what there is but refused with
 /// [`LoadError::NoRoom`], before its weights are read, so that one of the
@@ -651,6 +679,7 @@ fn load_until(
     let options = &crate::names::resolve(options)?;
     let gguf = open(options)?;
     debug_assert!(!gguf.is_hollow(), "a model opened from its file");
+    crate::progress::total(gguf.file_size());
     let architecture = gguf.architecture().map(str::to_owned);
     tracing::info!(
         path = %options.model.display(),

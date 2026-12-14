@@ -219,13 +219,27 @@ pub struct FaultWatch {
     /// The fault comes in the round after a step that only drafted whose record carried a
     /// checkpoint of the sequence ([`FaultWatch::after_drafted_save`]).
     drafted_save: bool,
+    /// The fault is a lack of memory ([`SequenceFault::no_memory`](crate::SequenceFault)).
+    no_memory: bool,
     /// The sequences that hold it, by slot, with the steps of theirs left until the fault.
     left: std::collections::HashMap<u32, u32>,
 }
 
 impl FaultWatch {
     pub fn new(token: u32, after: u32) -> Self {
-        Self { token, after, drafted_save: false, left: std::collections::HashMap::new() }
+        Self {
+            token,
+            after,
+            drafted_save: false,
+            no_memory: false,
+            left: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The faults are a lack of memory, as a checkpoint place that finds no room in the RAM
+    /// limit is.
+    pub fn for_lack_of_memory(self) -> Self {
+        Self { no_memory: true, ..self }
     }
 
     /// Finds the sequences whose first rows hold `token` wrong in the first round after a
@@ -269,7 +283,10 @@ impl FaultWatch {
                     self.left.remove(&segment.slot);
                     let message =
                         format!("the rows of slot {} hold token {}", segment.slot, self.token);
-                    faults.push(crate::SequenceFault::new(segment.slot, message));
+                    faults.push(match self.no_memory {
+                        true => crate::SequenceFault::no_memory(segment.slot, message),
+                        false => crate::SequenceFault::new(segment.slot, message),
+                    });
                 }
                 Some(left) => *left -= 1,
                 None => {}
@@ -563,6 +580,12 @@ impl HostExecutor {
     /// the sequence's slot ([`StepOutput::faults`]) with picks for its rows as for any other.
     pub fn faulting_on(mut self, token: u32, after: u32) -> Self {
         self.fault_watch = Some(FaultWatch::new(token, after));
+        self
+    }
+
+    /// As [`HostExecutor::faulting_on`], with faults that are a lack of memory.
+    pub fn faulting_for_memory_on(mut self, token: u32, after: u32) -> Self {
+        self.fault_watch = Some(FaultWatch::new(token, after).for_lack_of_memory());
         self
     }
 

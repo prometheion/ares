@@ -93,6 +93,9 @@ pub(crate) struct Setting {
     pub field: &'static str,
     /// What the option takes, for the error of a value it does not take.
     pub expected: &'static str,
+    /// The kind of its value (`number`, `count`, `version`, `seed`, `strings`, `text`,
+    /// `order`): the module that reads it.
+    pub kind: &'static str,
     /// Reads the value of the option into the field; `false` for a text that
     /// is not a value of its kind.
     pub read: fn(&mut Sampling, &str) -> bool,
@@ -208,6 +211,7 @@ macro_rules! field {
             $crate::defaults::Setting {
                 field: stringify!($field),
                 expected: $expected,
+                kind: stringify!($kind),
                 read: |sampling, text| match $crate::defaults::$kind::read(text) {
                     Some(value) => {
                         sampling.$field = Some(value);

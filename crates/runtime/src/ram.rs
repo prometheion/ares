@@ -752,7 +752,9 @@ impl PinnedRam {
     }
 
     pub(crate) fn book_checkpoints(&self, bytes: u64) -> Result<(), ModelError> {
-        self.book_cache(bytes, "checkpoints").map_err(ModelError::Invalid)
+        // A lack of room, not an invalid request: the request that needs the place ends with
+        // its memory named, and the model stays up (#305).
+        self.book_cache(bytes, "checkpoints").map_err(ModelError::NoRoom)
     }
 
     /// Locks `bytes` of RAM for `device` on behalf of the checkpoint cache,
@@ -1653,6 +1655,15 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_without_room_are_a_lack_of_memory_and_not_an_invalid_request() {
+        let ram = PinnedRam::new(100 * MIB);
+        ram.book_checkpoints(80 * MIB).unwrap();
+        let error = ram.book_checkpoints(40 * MIB).unwrap_err();
+        assert!(error.is_no_room(), "{error:?}");
+        assert!(error.to_string().contains("has no room for"), "{error}");
+    }
+
+    #[test]
     fn a_measurement_books_its_memory_for_a_moment_under_the_limit() {
         let ram = PinnedRam::new(100 * MIB);
         ram.require(10 * MIB).unwrap();
@@ -1715,6 +1726,24 @@ mod tests {
         // Its next copy books the chunk again, where the limit has room.
         assert!(places.pointer(0).unwrap().1);
         assert_eq!(ram.checkpoints(), 5 * MIB);
+    }
+
+    /// #305: a place whose chunk the limit has no room for is a lack of room that the part
+    /// (`Places::pointer`) turns into the refusal of that slot's request, not an invalid call; the
+    /// places that fit are not touched, and the refused one locks once room is there.
+    #[test]
+    fn a_place_the_limit_has_no_room_for_is_refused_as_a_lack_of_room() {
+        let ram = PinnedRam::new(10 * MIB);
+        // A place a chunk, 4 MiB each: two fit, the third does not.
+        let places = ram.place_chunks(None, 4 * MIB, 4, 4 * MIB as usize);
+        assert!(places.pointer(0).is_ok());
+        assert!(places.pointer(1).is_ok());
+        let error = places.pointer(2).unwrap_err();
+        assert!(error.is_no_room(), "{error:?}");
+        assert!(places.pointer(1).is_ok(), "a place that is locked stays usable");
+        assert_eq!(ram.checkpoints(), 8 * MIB);
+        // A place that does not exist is the conductor's mistake, not a lack of room.
+        assert!(!places.pointer(9).unwrap_err().is_no_room());
     }
 
     #[test]

@@ -239,6 +239,9 @@ pub struct LoadOptions {
     /// The longest one step may take, in seconds (`RuntimeConfig::watchdog`;
     /// 0: no watch). `None`: the runtime's default.
     pub watchdog: Option<u64>,
+    /// The most context one request may hold, prompt and reply together
+    /// (`RuntimeConfig::max_request_context`). `None`: what the model and the pool hold.
+    pub max_request_context: Option<u32>,
     /// Log a profile of the steps every this many steps of a device
     /// (`ares_runtime::ProfileLog`; on Vulkan with the device's timestamps). `None`: none.
     pub step_profile: Option<u32>,
@@ -303,6 +306,7 @@ impl LoadOptions {
             queue: None,
             generation_floor: None,
             watchdog: None,
+            max_request_context: None,
             step_profile: None,
             expert_prune: None,
             mmproj: None,

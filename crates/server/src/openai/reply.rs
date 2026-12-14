@@ -529,6 +529,12 @@ struct UsageBody {
     /// The tokens of the thinking, for a model that thinks.
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_tokens_details: Option<CompletionDetails>,
+    /// The most context the request could hold and what it had left when it ended (#287); left
+    /// out by an engine that does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_remaining: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -551,8 +557,19 @@ impl From<Usage> for UsageBody {
             completion_tokens_details: usage
                 .reasoning_tokens
                 .map(|reasoning_tokens| CompletionDetails { reasoning_tokens }),
+            context_limit: (usage.context_limit > 0).then_some(usage.context_limit),
+            context_remaining: (usage.context_limit > 0).then_some(usage.context_remaining),
         }
     }
+}
+
+/// How far a load has got: `{"phase", "bytes_done", "bytes_total"}`.
+pub(crate) fn load_json(load: &crate::progress::Load) -> Json {
+    Json::object([
+        ("phase", load.phase.into()),
+        ("bytes_done", load.bytes_done.into()),
+        ("bytes_total", load.bytes_total.into()),
+    ])
 }
 
 /// The model list for `GET /v1/models`.
@@ -577,7 +594,14 @@ pub(crate) fn model_list(models: &[crate::models::Listed]) -> Json {
             if let Some(reason) = &m.status.reason {
                 status.insert("reason", reason.as_str().into());
             }
+            // Where a load is (#312): its phase, and the weights uploaded of the model's files.
+            if let Some(load) = &m.load {
+                status.insert("load", load_json(load));
+            }
             model.insert("status", status);
+            if let Some(seconds) = m.last_load_seconds {
+                model.insert("last_load_seconds", seconds.into());
+            }
             model
         })
         .collect();

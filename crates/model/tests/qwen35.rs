@@ -204,6 +204,47 @@ fn a_key_of_the_architecture_that_is_not_known_is_refused() {
     );
 }
 
+/// The configuration of a file with `attention.recurrent_layers` as `recurrent` says (and
+/// without `full_attention_interval` when `interval` is false), metadata only.
+fn config_with_layers(recurrent: &[bool], interval: bool) -> Result<Config, Error> {
+    let synth = Synth::new(Spec::default());
+    let mut b = synth
+        .metadata(if interval { None } else { Some("full_attention_interval") })
+        .bool_array("qwen35.attention.recurrent_layers", recurrent);
+    for t in &synth.tensors {
+        b = b.tensor_f32(&t.name, &t.dims, &t.values);
+    }
+    let dir = TempDir::new("layers");
+    let gguf = Gguf::open(dir.file("m.gguf", &b.build())).unwrap();
+    Config::from_gguf(&gguf)
+}
+
+#[test]
+fn the_array_of_recurrent_layers_is_the_layout_and_must_agree_with_the_interval() {
+    // The layout the interval 4 gives, written as the array: both keys, one layout.
+    let regular = [true, true, true, false, true, true, true, false];
+    let c = config_with_layers(&regular, true).unwrap();
+    assert_eq!(c.attention_layers, regular.map(|r| !r));
+    // The array alone is the layout, whatever it is.
+    let odd = [true, false, true, true, false, true, true, false];
+    let c = config_with_layers(&odd, false).unwrap();
+    let kinds: Vec<bool> = (0..8).map(|l| c.is_attention(l)).collect();
+    assert_eq!(kinds, odd.map(|r| !r));
+    assert_eq!(c.n_attention_layers(), 3);
+    // Both keys, two layouts: refused, naming both.
+    let e = config_with_layers(&odd, true).unwrap_err();
+    assert!(matches!(e, Error::Inconsistent { .. }), "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("qwen35.attention.recurrent_layers")
+            && text.contains("qwen35.full_attention_interval"),
+        "{text}"
+    );
+    // One entry per block.
+    let e = config_with_layers(&regular[..7], true).unwrap_err();
+    assert!(e.to_string().contains("has 7 entries for 8 blocks"), "{e}");
+}
+
 #[test]
 fn values_that_do_not_describe_a_model_are_refused() {
     // Each case changes the spec so that one relation of the architecture breaks.

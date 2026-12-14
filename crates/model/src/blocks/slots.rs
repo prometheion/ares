@@ -218,6 +218,18 @@ pub(crate) struct Places<B: Gpu = Cuda> {
     /// Chunks that had to be locked for a place, since the part was opened.
     fresh: u32,
     clock: Option<CopyClock<B>>,
+    /// The places of this step whose memory the RAM limit had no room for: the copies
+    /// into and out of them are not made, and the requests of their slots end
+    /// ([`Places::take_refused`]).
+    refused: Vec<Refused>,
+}
+
+/// A place whose chunk could not be locked for lack of room in the RAM limit.
+#[derive(Debug)]
+struct Refused {
+    slot: u32,
+    place: u32,
+    message: String,
 }
 
 impl<B: Gpu> Places<B> {
@@ -249,6 +261,7 @@ impl<B: Gpu> Places<B> {
             chunks: ram.place_chunks(Some(&device.host()), bytes, capacity, CHUNK_BYTES),
             fresh: 0,
             clock,
+            refused: Vec::new(),
         })
     }
 
@@ -258,20 +271,47 @@ impl<B: Gpu> Places<B> {
     }
 
     /// Where place `place` is, locking the chunk it lies in when it is not
-    /// locked: the first time, and after the chunk was given back.
-    fn pointer(&mut self, place: u32) -> Result<*mut u8, ModelError> {
-        let (pointer, fresh) = self.chunks.pointer(place)?;
-        self.fresh += u32::from(fresh);
-        Ok(pointer)
+    /// locked: the first time, and after the chunk was given back. `None` when the RAM limit
+    /// has no room for the chunk: the place is refused for `slot`, whose request ends for it
+    /// ([`Places::take_refused`]), and the copy is not made. Another failure is an error.
+    fn pointer(&mut self, slot: u32, place: u32) -> Result<Option<*mut u8>, ModelError> {
+        if self.refused.iter().any(|r| r.place == place) {
+            return Ok(None);
+        }
+        match self.chunks.pointer(place) {
+            Ok((pointer, fresh)) => {
+                self.fresh += u32::from(fresh);
+                Ok(Some(pointer))
+            }
+            Err(ModelError::NoRoom(message)) => {
+                self.refused.push(Refused { slot, place, message });
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The places that found no room since the last call, as one fault each for the
+    /// slot's request: it ends with the lack of memory named, and the step goes on for the
+    /// others. The places are tried again the next time a copy names them.
+    pub(crate) fn take_refused(&mut self, out: &mut Vec<ares_runtime::SequenceFault>) {
+        for refused in std::mem::take(&mut self.refused) {
+            let message = format!("checkpoint place {}: {}", refused.place, refused.message);
+            ares_runtime::SequenceFault::add_to(
+                out,
+                ares_runtime::SequenceFault::no_memory(refused.slot, message),
+            );
+        }
     }
 
     /// Locks the chunk place `place` lies in, if it is not locked, so that the
-    /// place's later copies (the saves inside a pass) take no new memory.
-    pub(crate) fn hold(&mut self, place: u32) -> Result<(), ModelError> {
+    /// place's later copies (the saves inside a pass) take no new memory. The save is
+    /// `slot`'s.
+    pub(crate) fn hold(&mut self, slot: u32, place: u32) -> Result<(), ModelError> {
         if self.bytes == 0 {
             return Ok(());
         }
-        self.pointer(place).map(drop)
+        self.pointer(slot, place).map(drop)
     }
 
     /// Where place `place` is when it holds memory: `None` after its chunk
@@ -301,7 +341,7 @@ impl<B: Gpu> Places<B> {
         if self.bytes == 0 {
             return Ok(());
         }
-        let at = self.pointer(place)?;
+        let Some(at) = self.pointer(slot, place)? else { return Ok(()) };
         let mut offset = 0usize;
         for e in &checkpoint.extents {
             let bytes = e.bytes as usize;
@@ -359,7 +399,7 @@ impl<B: Gpu> Places<B> {
             return Err(invalid(format!("bytes {range:?} of an extent of {}", e.bytes)));
         }
         let offset: u64 = checkpoint.extents[..extent].iter().map(|e| e.bytes).sum();
-        let at = self.pointer(place)?;
+        let Some(at) = self.pointer(slot, place)? else { return Ok(()) };
         // SAFETY: as in `save`; the range lies in the extent and in the place.
         unsafe {
             stream.copy_to_host(
@@ -375,6 +415,7 @@ impl<B: Gpu> Places<B> {
     pub(crate) fn save_host(
         &mut self,
         checkpoint: &Checkpoint,
+        slot: u32,
         place: u32,
         host: &[u8],
     ) -> Result<(), ModelError> {
@@ -388,7 +429,7 @@ impl<B: Gpu> Places<B> {
                 checkpoint.host
             )));
         }
-        let at = self.pointer(place)?;
+        let Some(at) = self.pointer(slot, place)? else { return Ok(()) };
         // SAFETY: the place holds the host's bytes behind the extents; no copy writes them.
         unsafe {
             std::ptr::copy_nonoverlapping(host.as_ptr(), at.add(checkpoint.host_at()), host.len())
@@ -409,7 +450,7 @@ impl<B: Gpu> Places<B> {
         if self.bytes == 0 {
             return Ok(());
         }
-        let at = self.pointer(place)?;
+        let Some(at) = self.pointer(slot, place)? else { return Ok(()) };
         let mut offset = 0usize;
         for e in &checkpoint.extents {
             let bytes = e.bytes as usize;
@@ -461,7 +502,11 @@ impl<B: Gpu> Places<B> {
                         item.object
                     ))
                 })?,
-                false => self.pointer(item.object)?,
+                false => {
+                    let (pointer, fresh) = self.chunks.pointer(item.object)?;
+                    self.fresh += u32::from(fresh);
+                    pointer
+                }
             };
             // SAFETY: the place and the transfer's memory hold `bytes` bytes
             // each and are different allocations; no copy of a step reads or
@@ -483,7 +528,8 @@ impl<B: Gpu> Places<B> {
         let locking = std::time::Instant::now();
         let before = self.fresh;
         for i in 0..record.state_copies() {
-            self.pointer(record.state_copy(i).place)?;
+            let copy = record.state_copy(i);
+            self.pointer(copy.slot, copy.place)?;
         }
         Ok((self.fresh - before, locking.elapsed().as_secs_f64() * 1e3))
     }
