@@ -50,6 +50,21 @@ mod common;
 #[path = "common/kv_env.rs"]
 mod kv_env;
 
+/// What the checkpoints' places lock at the prompt cache's floor ([`ares_runtime::FLOOR_PLACES`]:
+/// the newest checkpoint and the one its request resumed from), as the devices lock them: on
+/// each part place 0, which lies alone, and the chunks of the other places (chunks of 32 MiB, or
+/// one place where a place is larger). It is what `PrefixCache::floor_bytes` names.
+fn floor_locks(parts: &[u64]) -> u64 {
+    let others = u64::from(ares_runtime::FLOOR_PLACES - 1);
+    parts
+        .iter()
+        .map(|bytes| {
+            let per_chunk = ((32 << 20) / bytes).clamp(1, 16);
+            bytes + others.div_ceil(per_chunk) * per_chunk * bytes
+        })
+        .sum()
+}
+
 const PAGE: u32 = 128;
 
 fn model_path() -> Option<PathBuf> {
@@ -754,7 +769,7 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
         out
     };
     let base = run(128, 0);
-    for chunk in [32, 64, 1, 7, 100] {
+    for chunk in [32, 64, 96, 1, 7, 100] {
         let got = run(chunk, 1);
         let different_logits =
             got.iter().zip(&base).filter(|(a, b)| a.logit.to_bits() != b.logit.to_bits()).count();
@@ -772,7 +787,14 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
         );
         assert!(widest < 5e-3, "steps of {chunk} rows: {widest:.1e}");
         assert!(different_tokens * 100 <= ids.len(), "steps of {chunk} rows: {different_tokens}");
-        if chunk % 32 == 0 {
+        // Steps of whole tiles of 32 rows give the same rows where every step, the last partial
+        // one too, takes the same way through the delta rule as the steps of 128: from
+        // `DELTA_CHUNK_MIN_ROWS` rows a step takes the chunked delta rule (#280), which rounds
+        // differently from the sequential one that smaller steps take (those differ by rounding
+        // only, bounded above).
+        let min = ares_cuda::DELTA_CHUNK_MIN_ROWS as usize;
+        let last = ids.len() % chunk;
+        if chunk % 32 == 0 && chunk >= min && (last == 0 || last >= min) {
             assert_eq!(different_logits, 0, "steps of whole tiles of 32 rows give the same rows");
         }
     }
@@ -820,10 +842,8 @@ fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
         machine.look().expect("the machine says what it has")
     };
     let cached = rig_following(&path, layout, true, &|_, _| {}, Some(machine.clone()));
-    // What one place locks: the chunk it lies in on every device (chunks of
-    // 32 MiB, or one place where a place is larger).
-    let place: u64 =
-        cached.parts.iter().map(|bytes| ((32 << 20) / bytes).clamp(1, 16) * bytes).sum();
+    // What the floor's places lock: the chunks they lie in on every device.
+    let place = floor_locks(&cached.parts);
     let first = cached.ask(&prompt, 40);
     cached.ask(&[user(copy(passage(2, 60)))], 40);
     assert_same("the first answer", &cold, &first);
@@ -852,15 +872,15 @@ fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
     assert!(cached.snapshot().checkpoint_ram <= place, "the chunks but the place's went back");
     assert!(dropped >= 1);
 
-    // The same prompt again is answered alike, and checkpoints take the one
-    // place alone while there is no room for more.
+    // The same prompt again is answered alike, and checkpoints take the floor's
+    // places alone while there is no room for more.
     let again = cached.ask(&prompt, 40);
     eprintln!(
         "RES {layout:?}: after the same prompt again the checkpoints hold {} bytes",
         cached.snapshot().checkpoint_ram
     );
     assert_same("the answer after the checkpoints went", &cold, &again);
-    assert!(cached.snapshot().checkpoint_ram <= place, "the place alone while memory is short");
+    assert!(cached.snapshot().checkpoint_ram <= place, "the floor's places alone while memory is short");
 
     // Memory is free again, and after a while checkpoints are kept again.
     available.store(64 << 30, Ordering::SeqCst);
@@ -942,14 +962,12 @@ fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
         drop(writer);
 
         // Another engine, on a machine that has nothing to spare from the
-        // start: the checkpoints may hold the one place of the cache's floor.
+        // start: the checkpoints may hold the places of the cache's floor.
         let (machine, ms) = machine_with(0);
         let short = rig_following(&path, layout, true, &on_ssd, Some(machine.clone()));
         assert_eq!(short.snapshot().checkpoint_ram, 0);
-        // What one place locks: the chunk it lies in on every device (chunks
-        // of 32 MiB, or one place where a place is larger).
-        let chunk: u64 =
-            short.parts.iter().map(|bytes| ((32 << 20) / bytes).clamp(1, 16) * bytes).sum();
+        // What the floor's places lock: the chunks they lie in on every device.
+        let chunk = floor_locks(&short.parts);
         let again = short.ask(&first, 40);
         assert_same("the answer from SSD without room for checkpoints", &cold, &again);
         let s = short.snapshot();
@@ -968,8 +986,8 @@ fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
         // writer holds three at once, and one that cannot leave its place
         // within 250 ms is given up and counted); at least one is written.
         let ssd = written(&short, before + 1);
-        assert!(short.snapshot().checkpoint_ram <= 2 * chunk);
-        // The machine is looked at again: what is not the one place goes
+        assert!(short.snapshot().checkpoint_ram <= chunk, "two places at most");
+        // The machine is looked at again: what is not the floor's places goes
         // back, and the machine waits for nothing more.
         let mut owed = u64::MAX;
         for _ in 0..40 {
@@ -991,7 +1009,7 @@ fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
             ssd.states_skipped,
             s.counters.ssd.pages_read
         );
-        assert!(held <= chunk, "{layout:?}: {held} bytes are more than the one place");
+        assert!(held <= chunk, "{layout:?}: {held} bytes are more than the floor's places");
         assert_eq!(owed, 0, "{layout:?}: the floor is not memory the machine waits for");
         drop(short);
 
