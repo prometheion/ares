@@ -1655,10 +1655,17 @@ impl<D: SlotDevice> ExpertStore<D> {
             return;
         }
         let vram = &self.vram.sets[layer];
+        let beyond = &self.beyond;
         let worth = self.ram_worth.layer_mut(layer);
         worth.copy_from_slice(self.heat.layer(layer));
         for (expert, worth) in worth.iter_mut().enumerate() {
-            if vram.contains(expert as u32) {
+            if beyond.contains_key(&(layer, expert as u32)) {
+                // An expert beyond the range of f16: a wide step gives it to the CPU's share,
+                // which reads it from here whether or not VRAM holds it (#166). Its copy is
+                // worth more than any copy of an expert that VRAM holds, and than an expert
+                // without heat.
+                *worth = worth.max(2.0 * fill::EMPTY_WORTH);
+            } else if vram.contains(expert as u32) {
                 // Below everything VRAM does not hold, and among the copies
                 // the hottest first: VRAM will keep that expert longest, so
                 // its copy here is needed last.
@@ -1710,6 +1717,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             [0, 1, 2].map(|part| unsafe { std::slice::from_raw_parts(parts[part], lens[part]) });
         if let Some(largest) = check(layer, bytes) {
             self.beyond.insert((layer, expert), largest);
+            self.worth_stale[layer] = true;
         }
     }
 

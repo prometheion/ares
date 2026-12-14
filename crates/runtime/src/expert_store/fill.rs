@@ -42,7 +42,7 @@ use super::{ExpertStore, Serve, SlotDevice, StoreError};
 /// What a member of the RAM tier is worth at most and still counts as room:
 /// a copy of an expert that VRAM holds is worth less than a millionth there
 /// (`refresh_worth`), one that nobody used or that has no heat nothing.
-const EMPTY_WORTH: f32 = 1e-6;
+pub(super) const EMPTY_WORTH: f32 = 1e-6;
 
 /// The order in which a fill brings its experts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

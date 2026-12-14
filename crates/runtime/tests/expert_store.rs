@@ -3245,6 +3245,23 @@ fn a_store_in_the_pool_tells_its_slot_classes_its_steps_and_its_hot_set() {
     drop(b);
 }
 
+/// An expert beyond the range the store checks (a float weight beyond f16) keeps its copy in
+/// RAM where VRAM holds it too: a wide step gives it to the CPU's share, which reads it from
+/// RAM (#166). The reads of the fill pass through RAM and leave such copies; a copy of an
+/// expert that VRAM holds is room for the next read, but not this one: where RAM is too small
+/// for them all, the fill leaves the rest of VRAM to the steps rather than drop a copy.
+#[test]
+fn a_copy_in_ram_of_an_expert_beyond_the_checked_range_is_kept() {
+    let mut rig = rig(8, 6, |c| c.rebalance_every = 0);
+    rig.store.check_values(Box::new(|layer, _| (layer == 0).then_some(70144.0)));
+    rig.fill(0, &(0..EXPERTS).collect::<Vec<_>>());
+    let in_vram: Vec<u32> = (0..EXPERTS).filter(|e| rig.store.in_vram(0, *e)).collect();
+    assert!(!in_vram.is_empty());
+    assert!(in_vram.iter().all(|e| rig.store.beyond_range(0, *e) == Some(70144.0)));
+    let copies: Vec<u32> = in_vram.iter().copied().filter(|e| rig.store.in_ram(0, *e)).collect();
+    assert_eq!(copies, in_vram, "every expert VRAM holds has its copy in RAM");
+}
+
 #[test]
 fn a_squeezed_vram_tier_keeps_its_hot_set_there_as_its_floor() {
     use ares_runtime::expert_store::{ExpertPool, Place};
