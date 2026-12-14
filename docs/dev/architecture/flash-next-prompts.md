@@ -308,20 +308,6 @@ every other request waiting for seconds.
   mixed input to the host where they lie among the pass's rows, the misses are split between the CPU
   and the link from the pass's picks as a wide step's are, and the CPU's sums go into their chunks'
   rows (`a_prompt_read_layer_by_layer_has_the_cpu_compute_its_misses`).
-- *Streaming* (#304; `mixture/runtime/stream.rs`). A pass of many rows picks nearly every expert of
-  a layer, so it need not wait for the record to know what to bring. At the start of each layer
-  the pass asks, for the next layer (and for this one, when nothing asked yet), whether the link
-  brings the experts it computes that the RAM tier holds and VRAM does not in the time a layer of
-  the pass's rows computes: those experts times an upload as the store timed them, against the
-  rows times what a row's micro-batches and a pair of its first round of experts took on the
-  device (`PassClock`: timed events around the micro-batches and the first round, which waits for
-  no upload, each layer moving the rate a quarter of the way). Where it does, they go up into
-  transit at once (`ExpertStore::transit_stream`), in the queue of named experts, and the record
-  finds them there; the CPU takes no share of that layer (it would compute what the link brings
-  anyway). What the record does not name leaves with the layer. Experts only the file holds keep
-  the record's path. Streamed experts and guesses hold at most half of the transit slots between
-  them, so the layer whose record came always finds slots. The first layer a process times
-  streams nothing; every pass after it decides from its first layer on.
 - *Guesses.* A pass guesses the whole next layer while a layer's micro-batches run ("Guesses in wide
   steps and passes" in [`experts.md`](experts.md)); it does not run the wide step's next-layer
   router.

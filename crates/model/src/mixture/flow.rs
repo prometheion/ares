@@ -430,14 +430,6 @@ impl<B: MixtureGpu> Flow<B> {
     /// before a step that only drafts). Page-locked memory changes here and
     /// not inside the step (see "Host memory" in `docs/dev/architecture/host-memory.md`).
     pub(super) fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
-        // EXPERIMENT: timings of a pass's start.
-        let t = Instant::now();
-        let _log = Finally(|| {
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            if ms > 20.0 {
-                eprintln!("SPROMPT before a step: {ms:.1} ms");
-            }
-        });
         let mut feed = self.lock_feed();
         if let Some(near) =
             self.far.first().map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).near())
@@ -554,15 +546,7 @@ impl<B: MixtureGpu> Flow<B> {
             // A prompt read layer by layer keeps its rows on a loan of its own; the loan of
             // one before goes back first, or serves it.
             if windows.is_some() {
-                let t = Instant::now();
                 fault = self.lend_pass(&mut feed, pass, self.far_reach())?;
-                if pass.is_some() {
-                    // EXPERIMENT: timings of a pass's start.
-                    eprintln!(
-                        "SPROMPT the loan of a pass took {:.1} ms",
-                        t.elapsed().as_secs_f64() * 1e3
-                    );
-                }
             }
             self.pass_completed.store(0, Ordering::Release);
             self.pass_paused.store(false, Ordering::Release);

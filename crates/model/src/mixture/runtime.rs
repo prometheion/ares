@@ -64,7 +64,6 @@ mod near;
 mod parts;
 mod pass;
 mod plan;
-mod stream;
 
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::meeting::Meeting;
@@ -894,10 +893,6 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     }
 
     fn prompt_ahead(&self, slot: u32, position: u64, tokens: &[u32]) {
-        // EXPERIMENT: off with ARES_SP_NOHINT.
-        if std::env::var_os("ARES_SP_NOHINT").is_some() {
-            return;
-        }
         if let Some(flow) = self.flow.get() {
             let position = u32::try_from(position).unwrap_or(u32::MAX);
             flow.lock_ngram().hint(slot, position, tokens.to_vec());

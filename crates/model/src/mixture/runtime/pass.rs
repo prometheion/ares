@@ -37,7 +37,6 @@ use super::super::part::{
     micro_batches_at,
 };
 use super::device::Qwen4ExpDevice;
-use super::stream::{LayerRate, PassClock, streams};
 use crate::blocks::rows;
 use crate::mixture::backend::prelude::*;
 use ares_gpu::Cuda;
@@ -353,39 +352,6 @@ impl<B: MixtureGpu> Flow<B> {
         feed.store.transit_guess(at, &experts, Some(&named)).map_err(|e| invalid(e.to_string()))
     }
 
-    /// Layer `layer` of the model, on part `index`, in a pass of `rows` rows (#304): when the
-    /// link brings every expert the part computes that the RAM tier holds and VRAM does not in
-    /// the time a layer of the pass computes on the part's device (`rate`, timed by the pass,
-    /// [`super::stream`]), they go up into transit now, ahead of the layer's record, which will
-    /// name nearly all of them. Returns whether they do.
-    pub(super) fn stream_layer(
-        &self,
-        index: usize,
-        layer: usize,
-        rows: u32,
-        rate: Option<LayerRate>,
-        routing: &Routing,
-    ) -> Result<bool, ModelError> {
-        // EXPERIMENT: off with ARES_SP_NOSTREAM.
-        if std::env::var_os("ARES_SP_NOSTREAM").is_some() {
-            return Ok(false);
-        }
-        let mut feed = self.lock_feed();
-        let at = feed.layout().store_layer(index, layer);
-        if !feed.has_transit(at) {
-            return Ok(false);
-        }
-        let n = feed.layout().shapes[at].n_experts;
-        let experts: Vec<u32> = (0..n).filter(|e| routing.owns(layer, *e)).collect();
-        let missing = feed.store.streamable(at, &experts);
-        let upload = feed.store.upload_time(feed.store.place(at).0);
-        if !streams(rate, upload, missing, rows, self.top_k) {
-            return Ok(false);
-        }
-        feed.store.transit_stream(at, &experts).map_err(|e| invalid(e.to_string()))?;
-        Ok(true)
-    }
-
     /// Whether a pass that has not read all its rows holds the loan: `Some(true)` when it is
     /// the pass of `key`'s rows, which goes on, `Some(false)` when it is another, which a step
     /// between its pieces must leave its loan ([`Flow::lend_pass`]), `None` when none does.
@@ -599,8 +565,6 @@ pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     sent: usize,
     /// This part's share of the pass is done (a part before the last waits for the others).
     done: bool,
-    /// Per layer of the part: its experts are streamed from RAM ahead of its record (#304).
-    streamed: Vec<bool>,
 }
 
 impl<B: MixtureGpu> PassRun<B> {
@@ -693,31 +657,15 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// device before paused it): it goes on where it stopped in a later step.
     /// The rows of the n-gram table of every row of the pass, once: they must be here before
     /// a step between the pieces asks for its own.
-    fn fetch_rows(&mut self, run: &mut PassRun<B>, key: &PassKey) -> Result<(), ModelError> {
-        if run.fetched.is_some() || self.part.ngram_layer().is_none() {
-            return Ok(());
+    fn fetch_rows(&mut self, run: &mut PassRun<B>) -> Result<(), ModelError> {
+        if run.fetched.is_none() && self.part.ngram_layer().is_some() {
+            run.fetched = Some(self.flow.await_rows()?);
         }
-        let started = Instant::now();
-        run.fetched = Some(self.flow.await_rows()?);
-        // EXPERIMENT: timings of a pass's start.
-        let (table_rows, reads) = self.flow.lock_ngram().gather_size();
-        eprintln!(
-            "SPROMPT pass of {} rows on part {}: waited {:.1} ms for the n-gram rows at layer \
-             {} ({table_rows} rows, {reads} reads)",
-            key.rows,
-            self.index,
-            started.elapsed().as_secs_f64() * 1e3,
-            run.layer
-        );
         Ok(())
     }
 
     fn pause_pass(&mut self, mut run: PassRun<B>) -> Result<Option<Logits>, ModelError> {
-        let key = run.key.clone();
-        self.fetch_rows(&mut run, &key)?;
-        if let Some(clock) = &mut self.pass_clock {
-            clock.drop_layer();
-        }
+        self.fetch_rows(&mut run)?;
         self.part.pass_pause();
         self.pass_run = Some(run);
         self.paused = true;
@@ -831,32 +779,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             let i = run.layer;
             // The rows of the n-gram table arrive while the layers before theirs compute.
             if ngram_at == Some(i) && run.next == 0 {
-                self.fetch_rows(&mut run, &key)?;
+                self.fetch_rows(&mut run)?;
             }
-            // The experts of the next layer (and of this one, if nothing asked for them yet)
-            // cross the link while this layer computes, where the link keeps up with it.
-            if run.next == 0 {
-                if self.pass_clock.is_none() {
-                    self.pass_clock = Some(PassClock::new(self.part.device())?);
-                }
-                let clock = self.pass_clock.as_mut().expect("the clock was just made");
-                clock.begin(stream, key.rows)?;
-                let rate = clock.rate();
-                for j in i..(i + 2).min(n_layers) {
-                    if !run.streamed[j] {
-                        let layer = self.part.layer_range().start + j;
-                        run.streamed[j] = self.flow.stream_layer(
-                            self.index,
-                            layer,
-                            key.rows,
-                            rate,
-                            &self.routing,
-                        )?;
-                    }
-                }
-            }
-            // A layer whose experts stream gives the CPU none of them.
-            self.part.pass_streams(run.streamed[i]);
             while run.next < run.micro.len() {
                 let m = run.next;
                 let piece = i as u64 * micro_n + m as u64;
@@ -922,9 +846,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             }
             // Every micro-batch has routed: the picks of all rows go to the host, and the
             // layer's experts run for all of them.
-            if let Some(clock) = &mut self.pass_clock {
-                clock.routed(stream)?;
-            }
             self.part.pass_routed(stream, i)?;
             if !follows {
                 let (host, copied) = run.picks.target();
@@ -956,7 +877,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 i,
                 &self.routing,
                 &run.picks,
-                self.pass_clock.as_mut(),
             )?;
             // The rows of a pass pick nearly every expert of a layer (a row picks ten of 512),
             // and the next layer's picks reach the host only when all its micro-batches have
@@ -1191,7 +1111,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             received: 0,
             sent: 0,
             done: false,
-            streamed: vec![false; self.part.n_layers()],
         })
     }
 }
@@ -1199,7 +1118,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
 /// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
 /// they are computed.
-#[allow(clippy::too_many_arguments)]
 fn pass_experts<B: MixtureGpu>(
     part: &mut Part<B>,
     flow: &Flow<B>,
@@ -1208,30 +1126,19 @@ fn pass_experts<B: MixtureGpu>(
     layer: usize,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
-    mut clock: Option<&mut PassClock<B>>,
 ) -> Result<(), ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
         flow.hold_worker(lag, layer, part.n_layers(), picks)?;
     }
-    let mut misses = {
-        let mut feed = flow.lock_feed();
+    let misses = {
+        let feed = flow.lock_feed();
         let owned = |expert: u32| routing.owns(layer, expert);
-        Misses::begin_pass(part, env, &mut feed, index, layer, picks.clone(), relay, &owned)?
+        Misses::begin_pass(part, env, &feed, index, layer, picks.clone(), relay, &owned)?
     };
-    // The pass times its first round (the experts with a VRAM slot, which wait for nothing).
-    if let Some(mark) = clock.as_deref_mut().and_then(PassClock::first_round) {
-        misses.mark_first_round(env.stream, mark).map_err(|e| invalid(e.to_string()))?;
-    }
     let mut turns = [Turn { part, index, env, routing, pass: true }];
-    let mut misses = [misses];
-    let what = "the experts of a layer of a pass were brought";
-    flow.complete(layer, &mut turns, &mut misses, what)?;
-    if let Some(clock) = clock {
-        clock.first_pairs(misses[0].first_pairs());
-    }
-    Ok(())
+    flow.complete(layer, &mut turns, &mut [misses], "the experts of a layer of a pass were brought")
 }
 
 #[cfg(test)]

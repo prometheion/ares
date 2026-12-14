@@ -361,9 +361,6 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     /// The layer (of the part) whose far slots the copy in the loan holds, and up to which
     /// slot it is up to date ([`Part::pass_stage`]).
     staged: Option<(usize, u32)>,
-    /// The pass streams every expert of a layer from RAM ahead of its record (#304), and the
-    /// CPU computes none of its misses.
-    streams: bool,
 }
 
 impl<B: MixtureGpu> Part<B> {
@@ -459,7 +456,6 @@ impl<B: MixtureGpu> Part<B> {
             tiles,
             active: true,
             staged: None,
-            streams: false,
         });
         self.pending = None;
         self.flipped = false;
@@ -520,19 +516,6 @@ impl<B: MixtureGpu> Part<B> {
     /// save inside a pass copies as the pass goes past its position.
     pub fn layer_slot(&self, i: usize) -> Range<u64> {
         self.f.layer_slot.get(i).cloned().unwrap_or(0..0)
-    }
-
-    /// The open pass streams its layers' experts from RAM (#304): the CPU takes no part in
-    /// its experts.
-    pub fn pass_streams(&mut self, streams: bool) {
-        if let Some(state) = &mut self.pass {
-            state.streams = streams;
-        }
-    }
-
-    /// Whether the open pass streams its layers' experts ([`Part::pass_streams`]).
-    pub(super) fn streams(&self) -> bool {
-        self.pass.as_ref().is_some_and(|p| p.streams)
     }
 
     /// Whether a pass runs on the part (it is open and not paused).

@@ -91,11 +91,7 @@ impl NgramFeed {
                 let info = gguf
                     .tensor("per_layer_token_embd.weight")
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
-                // EXPERIMENT: the row reader's queue depth.
-                let queue_depth =
-                    std::env::var("ARES_SP_ROW_QD").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-                let config = ares_io::Config { queue_depth, ..ares_io::Config::default() };
-                let reader = Reader::open_gguf(gguf, config)?;
+                let reader = Reader::open_gguf(gguf, ares_io::Config::default())?;
                 reader.run_on(io_cpus)?;
                 let table = RowTable::for_reader(&reader, info)?;
                 let row_reader = RowReader::new(&reader, table, cache);
@@ -392,11 +388,6 @@ impl NgramFeed {
     /// Whether the rows of the step have arrived.
     pub(super) fn is_done(&self) -> bool {
         self.gather.is_done()
-    }
-
-    /// EXPERIMENT: rows and reads of the step's gather.
-    pub(super) fn gather_size(&self) -> (usize, usize) {
-        (self.gather.n_rows(), self.gather.keys().count())
     }
 
     /// The rows of the step, in head order, once they have arrived.

@@ -124,9 +124,6 @@ struct Entry {
     since: Instant,
     /// For a guess, the class of its odds ([`GuessOdds`]).
     class: usize,
-    /// Streamed ahead of its record by a pass ([`ExpertStore::transit_stream`]): uploaded as
-    /// a named expert is, and counted in no class of guesses.
-    streamed: bool,
 }
 
 /// The classes of the guesses of wide steps: what the step before missed at the layer (0),
@@ -192,8 +189,6 @@ pub(super) struct Transit {
     upload_guesses: VecDeque<(usize, u32)>,
     /// Transit slots that guesses hold (uploading or arrived, not named yet).
     slot_guessed: usize,
-    /// Per device: transit slots that streamed experts hold before their record names them.
-    slot_streamed: Vec<usize>,
     /// Reads of the file by their number.
     reads: HashMap<u64, (usize, u32)>,
     /// Per device: the uploads on their way, in the order of the stream.
@@ -231,7 +226,6 @@ impl Transit {
             guesses: VecDeque::new(),
             upload_guesses: VecDeque::new(),
             slot_guessed: 0,
-            slot_streamed: vec![0; plan.pools.len()],
             reads: HashMap::new(),
             uploads: plan.pools.iter().map(|_| VecDeque::new()).collect(),
             adoptions: plan.pools.iter().map(|_| VecDeque::new()).collect(),
@@ -304,20 +298,6 @@ impl<D: SlotDevice> ExpertStore<D> {
                         }
                     }
                 }
-                Some(entry) if entry.streamed => {
-                    // Streamed ahead of the record: its upload is on its way, done, or next
-                    // in the queue of named experts.
-                    entry.wanted = true;
-                    entry.dropped = false;
-                    if matches!(entry.state, State::Uploading { .. } | State::Ready { .. }) {
-                        let device = self.layers[layer].device;
-                        let held = &mut self.transit.slot_streamed[device];
-                        *held = held.saturating_sub(1);
-                    }
-                    self.stats.picks += 1;
-                    self.stats.miss_on_its_way += 1;
-                    self.stats.transit_streamed_used += 1;
-                }
                 Some(entry) => {
                     entry.wanted = true;
                     entry.dropped = false;
@@ -376,7 +356,6 @@ impl<D: SlotDevice> ExpertStore<D> {
                             dropped: false,
                             since: now,
                             class: 0,
-                            streamed: false,
                         },
                     );
                     self.transit.wanted.push_back(key);
@@ -415,14 +394,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             let class = guess_class(rows.and_then(|rows| rows.get(at).copied()));
             self.transit.entries.insert(
                 key,
-                Entry {
-                    state: State::Queued,
-                    wanted: false,
-                    dropped: false,
-                    since: now,
-                    class,
-                    streamed: false,
-                },
+                Entry { state: State::Queued, wanted: false, dropped: false, since: now, class },
             );
             if self.ram.sets[layer].contains(*expert) {
                 self.transit.upload_guesses.push_back(key);
@@ -431,61 +403,6 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         self.poll_transit()
-    }
-
-    /// Of `experts` of `layer`, those that a stream of the layer
-    /// ([`ExpertStore::transit_stream`]) takes over the link: the RAM tier holds them and VRAM
-    /// does not.
-    pub fn streamable(&self, layer: usize, experts: &[u32]) -> u32 {
-        let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
-        let n = experts.iter().filter(|e| !vram.contains(**e) && ram.contains(**e));
-        n.count() as u32
-    }
-
-    /// Seconds one expert takes on the upload stream of `device`, as the uploads were timed
-    /// (`None` before one was).
-    pub fn upload_time(&self, device: usize) -> Option<f64> {
-        self.cost_model()?.upload_time(device)
-    }
-
-    /// A pass reads so many rows that its record will name nearly every expert of `layer`:
-    /// `experts` that the RAM tier holds and that have no slot in VRAM go up into transit now,
-    /// in the queue of named experts and in its order, ahead of the record (#304). The record
-    /// then finds them on their way or arrived; what it does not name leaves with the layer
-    /// ([`ExpertStore::transit_forget`]). The others are left to the record, or to a guess.
-    /// Returns how many were queued.
-    pub fn transit_stream(&mut self, layer: usize, experts: &[u32]) -> Result<u32, StoreError> {
-        if self.transit_pool(layer).is_none() || self.transit.plan.stage_slots == 0 {
-            return Ok(0);
-        }
-        let now = Instant::now();
-        let mut queued = 0;
-        for expert in experts {
-            let key = (layer, *expert);
-            if self.transit.entries.contains_key(&key)
-                || self.vram.sets[layer].contains(*expert)
-                || self.vram.sets[layer].is_loading(*expert)
-                || !self.ram.sets[layer].contains(*expert)
-            {
-                continue;
-            }
-            self.transit.entries.insert(
-                key,
-                Entry {
-                    state: State::Queued,
-                    wanted: false,
-                    dropped: false,
-                    since: now,
-                    class: 0,
-                    streamed: true,
-                },
-            );
-            self.transit.wanted.push_back(key);
-            queued += 1;
-        }
-        self.stats.transit_streamed += u64::from(queued);
-        self.poll_transit()?;
-        Ok(queued)
     }
 
     /// The odds of the guesses of wide steps by class, as (named, picked) with the newer
@@ -509,30 +426,6 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         out[first..].sort_unstable();
-    }
-
-    /// Takes those of `experts` of `layer` that a pass streamed and that have arrived in
-    /// transit, before the layer's record names any: a round that runs before the record
-    /// computes them where they are, as it does the members of the VRAM tier. Returns them
-    /// with their slots; [`ExpertStore::transit_release`] gives them back.
-    pub fn transit_claim(&mut self, layer: usize, experts: &[u32]) -> Vec<(u32, u32)> {
-        let device = self.layers[layer].device;
-        let mut claimed = Vec::new();
-        for &expert in experts {
-            let Some(entry) = self.transit.entries.get_mut(&(layer, expert)) else { continue };
-            if let (true, false, State::Ready { slot, stage }) =
-                (entry.streamed, entry.wanted, entry.state)
-            {
-                entry.wanted = true;
-                entry.dropped = false;
-                entry.state = State::Taken { slot, stage };
-                self.transit.slot_streamed[device] =
-                    self.transit.slot_streamed[device].saturating_sub(1);
-                self.stats.transit_streamed_used += 1;
-                claimed.push((expert, slot));
-            }
-        }
-        claimed
     }
 
     /// Experts of `layer` a record named that have not arrived in transit yet.
@@ -743,15 +636,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.transit.entries.keys().filter(|key| key.0 == layer).copied().collect();
         for key in keys {
             let Some(entry) = self.transit.entries.get(&key).copied() else { continue };
-            let streamed = entry.streamed && !entry.wanted;
-            let guess = !entry.wanted && !entry.streamed;
+            let guess = !entry.wanted;
             if guess {
                 self.transit.odds.record(entry.class, false);
-            }
-            self.stats.transit_streamed_unused += u64::from(streamed);
-            if streamed && matches!(entry.state, State::Uploading { .. } | State::Ready { .. }) {
-                let held = &mut self.transit.slot_streamed[device];
-                *held = held.saturating_sub(1);
             }
             match entry.state {
                 State::Queued => {
@@ -829,14 +716,6 @@ impl<D: SlotDevice> ExpertStore<D> {
         // SAFETY: the offset is inside the region: the plan put staging behind
         // the RAM tier and `new` checked the region against both.
         unsafe { self.region.ptr().as_ptr().add(at) }
-    }
-
-    /// Whether one more expert that no record has named yet (a guess, or what a pass streamed)
-    /// may take a transit slot of `device`: they hold at most half of the slots, so the experts
-    /// of the layer whose record came always find some.
-    fn transit_room_ahead(&self, device: usize) -> bool {
-        let slots = self.transit.plan.pools[device].map_or(0, |pool| pool.2 as usize);
-        2 * (self.transit.slot_guessed + self.transit.slot_streamed[device] + 1) <= slots
     }
 
     /// Starts the read of an expert from the file into a staging slot, if one
@@ -1057,11 +936,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
 
         // What records named, in the order asked: an upload when its bytes are
-        // in host memory and a transit slot is free, else a read. What a pass streamed
-        // ahead of its record waits there too, but holds at most half of the slots with the
-        // guesses: its layer runs after the one whose record came, whose experts must find
-        // slots (one read from the file that found every slot held by the next layer's experts
-        // would wait for itself).
+        // in host memory and a transit slot is free, else a read.
         let mut at = 0;
         while at < self.transit.wanted.len() {
             let key = self.transit.wanted[at];
@@ -1070,23 +945,6 @@ impl<D: SlotDevice> ExpertStore<D> {
                 continue;
             };
             let (layer, expert) = key;
-            if entry.streamed
-                && !entry.wanted
-                && entry.state == State::Queued
-                && !self.ram.sets[layer].contains(expert)
-            {
-                // Streamed while the RAM tier held it, which has let it go since: the
-                // record reads it if it names it.
-                self.transit.entries.remove(&key);
-                self.transit.wanted.remove(at);
-                continue;
-            }
-            let device = self.layers[layer].device;
-            let streamed = entry.streamed && !entry.wanted;
-            if streamed && !self.transit_room_ahead(device) {
-                at += 1;
-                continue;
-            }
             let started = match entry.state {
                 State::Staged { stage } => self.transit_upload(key, Some(stage))?,
                 State::Queued if self.ram.sets[layer].contains(expert) => {
@@ -1105,9 +963,6 @@ impl<D: SlotDevice> ExpertStore<D> {
                 State::Uploading { .. } | State::Ready { .. } | State::Taken { .. } => true,
             };
             if started {
-                if streamed && entry.state == State::Queued {
-                    self.transit.slot_streamed[device] += 1;
-                }
                 self.transit.wanted.remove(at);
             } else {
                 at += 1;
@@ -1144,7 +999,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             })
         });
         while !named_waits && let Some(key) = self.transit.upload_guesses.front().copied() {
-            if !self.transit_room_ahead(self.layers[key.0].device) {
+            let slots = self.transit_pool(key.0).map_or(0, |(_, _, slots)| slots as usize);
+            if 2 * (self.transit.slot_guessed + 1) > slots {
                 break;
             }
             let waits = self.transit.entries.get(&key).is_some_and(|entry| {
@@ -1253,13 +1109,7 @@ impl StoreConfig {
                     .sum();
                 let most = (bytes / 8).min(bytes.saturating_sub(kept)) / stride_of(device).max(1);
                 let most = most.min(u64::from(u32::MAX)) as u32;
-                // EXPERIMENT: layers of misses transit holds.
-                let layers: f64 = std::env::var("ARES_SP_TRANSIT_LAYERS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0.5);
-                let wanted =
-                    (n_experts / plan.per_layer as f64 * outside_vram * layers).ceil() as u32;
+                let wanted = (n_experts / plan.per_layer as f64 * outside_vram / 2.0).ceil() as u32;
                 let slots = plan.slots.unwrap_or(wanted.max(floor)).min(most);
                 if slots < 2 { 0 } else { slots }
             })
