@@ -67,6 +67,7 @@ errors that name the key. `general.*`, `tokenizer.*` and `quantize.*` are not re
 | `qwen35.ssm.time_step_rank` | 16 | 48 | number of value heads `H_v`, one state matrix each |
 | `qwen35.ssm.inner_size` | 2048 | 6144 | `H_v * d_k`; checked |
 | `qwen35.full_attention_interval` | 4 | 4 | block `i` is attention when `(i + 1) % interval == 0` |
+| `qwen35.attention.recurrent_layers` | (absent) | (absent) | where a file has it, a boolean array of the blocks: `true` is a recurrent block. It is the layout; the interval is then optional, and a file where the two disagree is refused naming both keys (#307) |
 
 Block kinds follow from the interval alone (**read**: `llama_model_qwen35::load_arch_hparams`
 looks for an optional per-block array of recurrent blocks first; neither file has it, and

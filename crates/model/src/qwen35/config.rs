@@ -11,7 +11,7 @@
 use ares_gguf::Gguf;
 
 use crate::dense::shape::{LayerKind, Shape};
-use crate::files::{Keys, vocabulary};
+use crate::files::{FileError, Keys, vocabulary};
 use crate::qwen35::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -37,6 +37,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ssm.time_step_rank",
     "ssm.inner_size",
     "full_attention_interval",
+    "attention.recurrent_layers",
     "nextn_predict_layers",
 ];
 
@@ -61,9 +62,10 @@ pub struct Config {
     /// The epsilon of every RMS norm and of the normalisation of queries and
     /// keys in the recurrent blocks (`attention.layer_norm_rms_epsilon`).
     pub rms_eps: f32,
-    /// Block `i` is an attention block when `(i + 1) % full_attention_interval
-    /// == 0`, and a recurrent block otherwise.
-    pub full_attention_interval: usize,
+    /// Per block, whether it is an attention block (otherwise recurrent): from
+    /// `attention.recurrent_layers` when the file has it, else block `i` is one when
+    /// `(i + 1) % full_attention_interval == 0`. The file's two keys agree when it has both.
+    pub attention_layers: Vec<bool>,
     /// The number of next-token-prediction blocks stored after the model's
     /// blocks (`nextn_predict_layers`; 0 or 1).
     pub n_nextn: usize,
@@ -71,6 +73,61 @@ pub struct Config {
     pub attention: Attention,
     /// The recurrent blocks.
     pub recurrent: Recurrent,
+}
+
+/// Which blocks are attention blocks: the array `attention.recurrent_layers` (one entry per
+/// block, true for a recurrent one) is the layout when the file has it, and
+/// `full_attention_interval` gives it otherwise. A file with both must have them agree: it is
+/// refused, naming both, where they differ. The next-token block, if any, is an attention
+/// block.
+fn attention_layers(keys: &Keys<'_>, block_count: usize, n_layer: usize) -> Result<Vec<bool>> {
+    let from_array = keys.bools("attention.recurrent_layers")?;
+    let from_interval = match keys.get("full_attention_interval") {
+        Some(_) => {
+            let interval = keys.uint("full_attention_interval")?;
+            if interval == 0 {
+                return Err(keys.bad("full_attention_interval", "is 0").into());
+            }
+            Some((0..n_layer).map(|l| (l + 1).is_multiple_of(interval)).collect::<Vec<_>>())
+        }
+        None => None,
+    };
+    match (from_array, from_interval) {
+        (Some(recurrent), other) => {
+            if recurrent.len() != block_count {
+                return Err(keys
+                    .bad(
+                        "attention.recurrent_layers",
+                        format!("has {} entries for {block_count} blocks", recurrent.len()),
+                    )
+                    .into());
+            }
+            if recurrent[n_layer..].iter().any(|&r| r) {
+                return Err(Error::Inconsistent {
+                    what: "attention.recurrent_layers makes the next-token block a recurrent \
+                           block"
+                        .into(),
+                });
+            }
+            let attention: Vec<bool> = recurrent[..n_layer].iter().map(|r| !r).collect();
+            if let Some(other) = other
+                && other != attention
+            {
+                return Err(Error::Inconsistent {
+                    what: format!(
+                        "{} and {} name different attention blocks",
+                        keys.name("attention.recurrent_layers"),
+                        keys.name("full_attention_interval")
+                    ),
+                });
+            }
+            Ok(attention)
+        }
+        (None, Some(attention)) => Ok(attention),
+        (None, None) => {
+            Err(FileError::MissingKey { key: keys.name("full_attention_interval") }.into())
+        }
+    }
 }
 
 impl Config {
@@ -120,17 +177,18 @@ impl Config {
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
         let n_head = keys.uint("attention.head_count")?;
         let n_head_kv = keys.uint("attention.head_count_kv")?;
-        let full_attention_interval = keys.uint("full_attention_interval")?;
+        let n_layer = block_count - n_nextn;
+        let attention_layers = attention_layers(&keys, block_count, n_layer)?;
         let conv_kernel = keys.uint("ssm.conv_kernel")?;
 
         let mut config = Config {
-            n_layer: block_count - n_nextn,
+            n_layer,
             n_embd,
             n_ff: keys.uint("feed_forward_length")?,
             n_vocab: 0,
             n_ctx: keys.uint("context_length")?,
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
-            full_attention_interval,
+            attention_layers,
             n_nextn,
             attention: Attention {
                 n_head,
@@ -211,7 +269,7 @@ impl Config {
 
     /// Whether block `layer` is an attention block (otherwise it is recurrent).
     pub fn is_attention(&self, layer: usize) -> bool {
-        (layer + 1).is_multiple_of(self.full_attention_interval)
+        self.attention_layers[layer]
     }
 
     /// The number of attention blocks of the model.
@@ -241,7 +299,7 @@ mod tests {
             n_vocab: 248_320,
             n_ctx: 262_144,
             rms_eps: 1e-6,
-            full_attention_interval: 4,
+            attention_layers: (0..64).map(|l| (l + 1) % 4 == 0).collect(),
             n_nextn: 1,
             attention: Attention {
                 n_head: 24,
