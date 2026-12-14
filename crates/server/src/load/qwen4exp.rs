@@ -764,7 +764,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
         let near = self.near(
-            config,
+            (config, &gguf),
             &placement,
             (&slots, &floors),
             &parts,
@@ -974,12 +974,15 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// above the slots' floors, the keys counted at the `share` they are fitted with
     /// ([`plan::near_room`]). A slot spares a pick from the tier in RAM, which holds `held` of
     /// what it wants ([`plan::KvRam::tier_held`]); where it holds less than all, the drive's rate
-    /// is measured too and the picks it pushes out to the drive count. The log names the split
-    /// of every device per layer and why. A device whose measurement fails keeps page 0 alone
-    /// near, and the log says why.
+    /// is measured too and the picks it pushes out to the drive count. A slot of a layer takes
+    /// that layer's expert size in the file ([`value::layer_experts`]), and a layer keeps a
+    /// row's picks. The log says why per device, with what the last slot of a layer spares in
+    /// this model of the slots; the store's own split per layer follows the load
+    /// (`log_taken`). A device whose measurement fails keeps page 0 alone near, and the log
+    /// says why.
     fn near(
         &self,
-        config: &Config,
+        (config, gguf): (&Config, &Gguf),
         placement: &Placement,
         (slots, floors): (&[u64], &[u64]),
         parts: &[(u64, u64)],
@@ -988,6 +991,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     ) -> u32 {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
         let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
+        let units = value::layer_experts(gguf, config, expert);
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
@@ -1048,7 +1052,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 price.upload * 1e6,
                 price.took.as_millis(),
             ));
-            let own = value::slot_asks(config, placement, d, heat, (prices, held), expert);
+            let own =
+                value::slot_asks(config, placement, d, heat, (prices, held), (expert, &units));
             let only: Vec<_> = own.iter().map(|(_, ask)| ask.clone()).collect();
             // The room of the slots beside page 0 and the keys of the context wanted.
             let room = slots[d].saturating_sub(kv + keys * u64::from(wanted));
@@ -1549,6 +1554,16 @@ fn log_taken<B: MixtureGpu>(
             Bytes(h.free.saturating_sub(free)),
             Bytes(free),
         );
+        if !report.layer_slots.is_empty() {
+            // The split the store planned (`Tier::plan`: by the usage profile's heat, value per
+            // byte where a pool's slots cost the same upload), not the plan's model of it.
+            tracing::info!(
+                "device {}: the expert store's VRAM slots per layer, layers {} on: [{}]",
+                h.device.ordinal(),
+                report.layers.start,
+                join(report.layer_slots.iter().map(|n| n.to_string()), " "),
+            );
+        }
         tracing::info!(
             "device {}: {}",
             h.device.ordinal(),

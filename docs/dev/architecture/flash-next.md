@@ -432,9 +432,12 @@ VRAM from the coldest of them; it stays near while what it spares in attention o
 number for the pool, since the page tables are shared by all layers and devices). With no profile
 yet every expert of a layer counts as picked as often as any: the coldest slot is then the
 average one and the pages near are those of the rule before. With a profile the coldest slots
-of peaked layers spare little, and more pages stay near. The load logs per device the pages near,
-the slots each layer gets beside them and what the last slot of a layer and the last page spare
-(`plan: near pages of K and V by value per byte: ...; per device: ...`). Near pages per layer
+of peaked layers spare little, and more pages stay near. A slot of a layer takes that layer's
+expert size in the file (`value::layer_experts`; the 35B's are of three sizes), and a layer keeps
+a row's picks, which the curve holds first. The load logs per device the pages near and what the
+last page and, in this model of the slots, the last slot of a layer spare (`plan: near pages of K
+and V by value per byte: ...; per device: ...`); the split the store planned per layer follows
+the load (`device N: the expert store's VRAM slots per layer, layers F on: [...]`). Near pages per layer
 would need the attention kernels to take a near per layer instead of the table's far bit: not
 built. The locality of the indexer's picks (page 0 and the system prompt read more than the
 rest, the picks a step repeats) is not measured yet: a page counts as read evenly with its

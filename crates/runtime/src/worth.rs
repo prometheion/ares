@@ -238,8 +238,9 @@ pub fn fill(room: u64, asks: &[Ask]) -> Option<Vec<usize>> {
 }
 
 /// What the best `bytes` of a place's asks spare a step, for any `bytes`: their units in the
-/// order [`fill`] gives them (floors not counted: they are held whatever), summed. It does not
-/// grow faster as bytes are added, so the loss of `n` bytes taken from it grows with `n`.
+/// order [`fill`] gives them, the floors first (they are held whatever), summed. Past the
+/// floors it does not grow faster as bytes are added, so the loss of `n` bytes taken from it
+/// grows with `n`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Curve {
     /// The bytes and the gain summed up to and with each unit.
@@ -249,13 +250,18 @@ pub struct Curve {
 impl Curve {
     /// The curve of `asks`.
     pub fn of(asks: &[Ask]) -> Self {
+        let floor = |a: &Ask| a.floor.min(a.gains.len());
         let mut heap: BinaryHeap<Offer> = asks
             .iter()
             .enumerate()
-            .filter_map(|(ask, a)| a.per_byte(0).map(|per_byte| Offer { per_byte, ask, unit: 0 }))
+            .filter_map(|(ask, a)| {
+                a.per_byte(floor(a)).map(|per_byte| Offer { per_byte, ask, unit: floor(a) })
+            })
             .collect();
-        let (mut bytes, mut gain) = (0u64, 0.0f64);
-        let mut steps = Vec::new();
+        let bytes: u64 = asks.iter().map(|a| a.unit * floor(a) as u64).sum();
+        let gain: f64 = asks.iter().map(|a| a.gains[..floor(a)].iter().sum::<f64>()).sum();
+        let mut steps = if bytes > 0 { vec![(bytes, gain)] } else { Vec::new() };
+        let (mut bytes, mut gain) = (bytes, gain);
         while let Some(offer) = heap.pop() {
             if offer.per_byte <= 0.0 {
                 break;
@@ -438,6 +444,23 @@ mod tests {
         assert_eq!(curve.bytes(), 40);
         assert!((curve.per_byte_at(40) - 0.1).abs() < 1e-12);
         assert!((curve.per_byte_at(25) - 0.2).abs() < 1e-12);
+    }
+
+    /// A floor is held whatever it spares, so the curve counts it first: the bytes past it are
+    /// what a near page takes from (review of #211: the curve ranked a cold layer's floor
+    /// slots below a hot layer's last, and priced a page's VRAM too low).
+    #[test]
+    fn the_curve_holds_the_floors_first() {
+        let asks = [
+            Ask { unit: 10, floor: 1, gains: vec![1.0, 0.5] },
+            Ask { unit: 10, floor: 0, gains: vec![5.0, 4.0] },
+        ];
+        let curve = Curve::of(&asks);
+        assert_eq!(curve.at(10), 1.0);
+        assert_eq!(curve.at(20), 6.0);
+        assert_eq!(curve.at(30), 10.0);
+        assert_eq!(curve.at(40), 10.5);
+        assert_eq!(curve.bytes(), 40);
     }
 
     /// One device of `layers` layers of `experts` experts with `heat` per layer, slots of `unit`

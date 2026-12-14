@@ -57,7 +57,7 @@ pub(super) struct Build<B: MixtureGpu = Cuda> {
     slots: Vec<Option<Slots<B>>>,
     places: Vec<Vec<ExpertAt>>,
     /// Per part: the expert slots it has in VRAM, and their bytes.
-    n_slots: Vec<usize>,
+    layer_slots: Vec<Vec<usize>>,
     slot_bytes: Vec<u64>,
     flow: Option<Arc<Flow<B>>>,
     /// Whether a part holds the MTP block, and where its experts are.
@@ -105,7 +105,7 @@ impl<B: MixtureGpu> Build<B> {
             plan: None,
             slots: (0..n).map(|_| None).collect(),
             places: vec![Vec::new(); n],
-            n_slots: vec![0; n],
+            layer_slots: vec![Vec::new(); n],
             slot_bytes: vec![0; n],
             flow: None,
             mtp: false,
@@ -242,7 +242,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         )?;
 
         // This part learns where its experts are, and its peers' ports.
-        let (flow, places, lendable, mask, peers, slots, n_slots) = {
+        let (flow, places, lendable, mask, peers, slots, layer_slots) = {
             let build = self.meeting.lock();
             let build = &build.value;
             if let Some(block) = &mut block {
@@ -268,7 +268,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 build.prune_mask.clone(),
                 peers,
                 build.slot_bytes[index],
-                build.n_slots[index],
+                build.layer_slots[index].clone(),
             )
         };
         part.set_experts(places)?;
@@ -288,7 +288,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(peers) = peers {
             open::connect(&mut part, &self.placement, c, index, &peers)?;
         }
-        let report = PartReport::of(&part, index, slots, n_slots, cx.ledger);
+        let report = PartReport::of(&part, index, slots, layer_slots, cx.ledger);
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).push(report);
         // The checkpoints of this device: what the model said it keeps of a
         // sequence here is what it copies.
@@ -538,7 +538,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
             let layers = first..first + shares.len();
             build.places[d] = places(&store, layers.clone(), layout, d);
-            build.n_slots[d] = layers.map(|l| store.slots(layout.store_layer(d, l)).0).sum();
+            build.layer_slots[d] =
+                layers.map(|l| store.slots(layout.store_layer(d, l)).0).collect();
         }
         let boards = build
             .boards
