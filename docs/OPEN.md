@@ -800,6 +800,11 @@ The audit, its reports and the plan: `/var/tmp/ares-audit/` (`PLAN.md`); what wa
       (The running means of the store are one `Mean` since 2026-12-14, `expert_store/mean.rs`;
       testing-owed: the first requests after a cold start against the three means before.) (The transit sizing is the store's since 2026-12-08:
       `StoreConfig::plan_transit`.)
+- [ ] Server: one load per pipeline with its phases written once (step 14 of
+      `dev/architecture/pipelines.md`): `load/dense.rs` and `load/qwen4exp.rs` share
+      `hold_devices`, `chat_options`, `Budget::of`, `start::start`, `log_context` and
+      `log_started`, but each writes its own sequence of phases (devices, plan, open, budget,
+      start, report); a common skeleton that both fill is not written.
 - [ ] Model: Flash-Next's embedding staging written twice (`part.rs`, `part/pass.rs`), the
       record's token offset read by hand (an
       `ares-cuda` accessor), the large functions left (`enqueue_pass` 233 lines, Flash-Next's

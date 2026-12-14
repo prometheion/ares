@@ -367,9 +367,13 @@ green; a step that moves code changes no arithmetic and no order of launches.
     hot set from the usage profile as each model's floor, the rest by the models' heat on one
     clock, what a model holds above an even share on loan from the others; one model gets what
     it got before),
-    the conductor's large functions.
+    the conductor's large functions (`step` in named parts: done; *left*: `write_record`, whose
+    `RecordWriter` borrows the executor's record for the whole loop, so a split moves the
+    record buffer out of `Exec` first; `docs/OPEN.md`).
 14. **The server's load**: one load per pipeline, the phases written once
-    (`server/src/load/`). A load planned against what the loaded models hold (done, #120's
+    (`server/src/load/`; *left*: the two loads, `load/dense.rs` and `load/qwen4exp.rs`, share
+    their pieces, `hold_devices`, `chat_options`, `Budget::of`, `start::start`, `log_started`,
+    but no common skeleton of phases is written; `docs/OPEN.md`). A load planned against what the loaded models hold (done, #120's
     first step: the loaded mixtures' tiers make room on the load's devices down to their hot
     sets before it plans, `VramWatch::make_room`; slots planned for more than is free map the
     rest as the other tiers give it up, `DeviceRegion::within`; models without a part of
