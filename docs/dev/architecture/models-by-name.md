@@ -261,7 +261,7 @@ and is the one that is loaded. None: the baseline is loaded again. The numbers:
   file it has not tried in this process (`RETRIED`) and measures as at a first load; the drafter that loads then
   removes it. One kept in this process counts as tried. Deleting a `.held` file tries again at once.
 - **What a load left out is said**: `Loaded::drafting` lists the drafters the model drafts with and those left
-  out with why; `/props` shows them (`drafters`), `/metrics` counts them (`ares_drafters_active`,
+  out with why (a dense file's block under a layer split, which the load takes as it is, among the first); `/props` shows them (`drafters`), `/metrics` counts them (`ares_drafters_active`,
   `ares_drafters_left_out` for those `--drafters` names), and every load that leaves out a named drafter warns.
 
 With `mtp` and `dflash` both open each is chosen by itself, and then both are loaded. The self-check and

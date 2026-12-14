@@ -473,10 +473,20 @@ fn a_model_the_table_does_not_know_has_no_official_drafter() {
     // Named by nobody, nothing drafts.
     let options = by_path(&root, &trunk(&model), None);
     assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
-    // What is no drafter is the load's to refuse.
+    // What is no drafter is the load's to refuse: it is loaded once, as the options name it.
     let itself = Drafter::File(root.join("model-by-path.gguf"));
-    let options = by_path(&root, &trunk(&model), Some(vec![itself]));
-    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none());
+    let options = by_path(&root, &trunk(&model), Some(vec![itself.clone()]));
+    let left = plan_of(&options, Mode::Decide);
+    assert!(left.as_is && left.settled == [itself] && left.open.is_empty(), "{left:?}");
+    let loads = std::cell::Cell::new(0);
+    let mut refusing = |_: &LoadOptions| -> Result<Loaded, LoadError> {
+        loads.set(loads.get() + 1);
+        Err(refuse("this file is no drafter"))
+    };
+    let error =
+        load(&options, Mode::Decide, &STOP, &|_| None, &mut refusing).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("no drafter"), "{error}");
+    assert_eq!(loads.get(), 1, "refused, not loaded without it");
 }
 
 #[test]
@@ -572,8 +582,24 @@ fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_blo
     assert_eq!(of(false, None, layer), Ok((0, vec![])));
     let error = of(false, mtp(), layer).unwrap_err();
     assert!(error.contains("none is fetched for a layer split"), "{error}");
+    // The load takes the block as it is, and says that the model drafts with it (`/props`).
     let options = LoadOptions { split: layer, ..by_path(&root, &dense(true), None) };
-    assert!(plan(&options, Mode::Decide, &STOP).unwrap().is_none(), "the load as it was");
+    let left = plan_of(&options, Mode::Decide);
+    assert_eq!((left.settled.as_slice(), left.open.len()), ([Drafter::Mtp].as_slice(), 0));
+    assert!(left.as_is && left.weigh.is_none() && left.left_out.is_empty(), "{left:?}");
+    let asked = std::cell::RefCell::new(Vec::new());
+    let mut one = |options: &LoadOptions| {
+        asked.borrow_mut().push(options.drafters.clone());
+        super::super::host::load(options, Instant::now())
+    };
+    let loaded = load(&options, Mode::Decide, &STOP, &|_| None, &mut one).unwrap();
+    let drafting = loaded.drafting().clone();
+    loaded.unload();
+    assert_eq!(*asked.borrow(), [None], "loaded once, as it was asked");
+    assert_eq!(drafting.active, ["mtp"], "{drafting:?}");
+    assert!(drafting.left_out.is_empty(), "{drafting:?}");
+    let without = LoadOptions { split: layer, ..by_path(&root, &dense(false), None) };
+    assert!(plan(&without, Mode::Decide, &STOP).unwrap().is_none(), "nothing drafts");
 }
 
 /// Loads a test scripts: what each candidate does, and what was done in which order.

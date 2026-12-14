@@ -969,6 +969,10 @@ struct Plan {
     retried: Vec<(Files, bool)>,
     /// What is left out of the load before it begins, and why.
     left_out: Vec<LeftOut>,
+    /// Nothing is chosen: the drafters (`settled`) are left to the load as the options name them
+    /// (the 27B's block under a layer split, a file of no kind known here), which loads once and
+    /// refuses what it refuses.
+    as_is: bool,
 }
 
 /// The way [`weigh_block`] measures and judges ([`acceptance::Speed::pays_against`]): a verdict
@@ -1004,7 +1008,7 @@ fn setup(options: &LoadOptions) -> String {
     )
 }
 
-/// The plan of a load with `options`, whose model file is there; `None` where they name no drafter.
+/// The plan of a load with `options`, whose model file is there; `None` where nothing drafts.
 fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<Plan>, LoadError> {
     let gguf = super::open(options)?;
     let implemented = gguf.architecture().is_some_and(|a| super::IMPLEMENTED.contains(&a));
@@ -1019,7 +1023,16 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
     }
     let (found, others) = wanted(options, &gguf)?;
     if found.is_empty() && older.is_none() {
-        return Ok(None);
+        // Nothing to choose: what is left to the load is loaded as it is, and drafts.
+        return Ok((!others.is_empty()).then(|| Plan {
+            options: options.clone(),
+            settled: others,
+            open: Vec::new(),
+            weigh: None,
+            retried: Vec::new(),
+            left_out: Vec::new(),
+            as_is: true,
+        }));
     }
     // Nothing drafts where the older block is left out: what the load is asked is checked by
     // the load, without the options of drafting.
@@ -1033,6 +1046,7 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
         weigh: None,
         retried: Vec::new(),
         left_out: Vec::new(),
+        as_is: false,
     };
     let named = options.drafters.is_some();
     if older.is_some() {
@@ -1124,11 +1138,15 @@ pub(super) fn load(
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
     let named = options.drafters.as_ref().is_some_and(|list| !list.is_empty());
-    let Some(Plan { options, mut settled, open, weigh, retried, mut left_out }) =
+    let Some(Plan { options, mut settled, open, weigh, retried, mut left_out, as_is }) =
         plan(options, mode, stop)?
     else {
         return one(options);
     };
+    if as_is {
+        let active = settled.iter().map(name_of).collect();
+        return Ok(one(&options)?.with_drafting(Drafting { active, left_out }));
+    }
     let drafts = !settled.is_empty() || !open.is_empty();
     let mut unloadable = Vec::new();
     let loaded = load_drafters(&options, &mut settled, open, stop, rooms, &mut unloadable, one)
