@@ -119,10 +119,10 @@ impl std::fmt::Debug for RoomHold {
 impl Drop for RoomHold {
     fn drop(&mut self) {
         let mut state = self.watch.state();
-        let Some(at) = state.holds.iter().position(|(id, _, _)| *id == self.id) else { return };
-        let (_, ordinal, _) = state.holds.remove(at);
+        let Some(at) = state.holds.iter().position(|h| h.id == self.id) else { return };
+        let hold = state.holds.remove(at);
         // What the users may hold is decided afresh from what the device has free now.
-        if let Some(device) = state.devices.iter_mut().find(|d| d.ordinal == ordinal) {
+        if let Some(device) = state.devices.iter_mut().find(|d| d.ordinal == hold.ordinal) {
             device.target = u64::MAX;
         }
     }
@@ -141,12 +141,29 @@ pub struct VramLook {
     pub target: u64,
 }
 
+/// A hold for a load beside the loaded models ([`VramWatch::make_room`]).
+struct Hold {
+    id: u64,
+    ordinal: u32,
+    /// The most `users` may hold of the device together while the hold stands.
+    most: u64,
+    /// The elastic users that were on the device when the hold began: the loaded models.
+    /// A model that loads while it stands, the one the room is for, is not held.
+    users: Vec<Weak<dyn VramUser>>,
+}
+
+impl Hold {
+    fn holds(&self, member: &Arc<dyn VramUser>) -> bool {
+        let member = Arc::downgrade(member);
+        self.users.iter().any(|u| Weak::ptr_eq(u, &member))
+    }
+}
+
 struct State {
     devices: Vec<Watched>,
     members: Vec<Weak<dyn VramUser>>,
-    /// Holds for loads beside the loaded models ([`VramWatch::make_room`]): per device, the
-    /// most its elastic users may hold together while the hold stands.
-    holds: Vec<(u64, u32, u64)>,
+    /// Holds for loads beside the loaded models ([`VramWatch::make_room`]).
+    holds: Vec<Hold>,
     next_hold: u64,
     log: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// The log said that the devices are not watched.
@@ -282,34 +299,35 @@ impl VramWatch {
     /// back to other programs: between their steps, the coldest experts first, at once where a
     /// model is idle. Waits up to `wait` for them to have given it, and returns the hold:
     /// while it stands they take nothing back, and once it is dropped they follow the device
-    /// again (what the load took of it is no longer free). The bytes they gave, as far as the
-    /// watch saw it.
+    /// again (what the load took of it is no longer free). The hold is on the users that are
+    /// on the device now: a model that loads while it stands, the one the room is for, gets
+    /// what the device's target leaves above them ([`divide_device`]), through its own fill.
+    /// The bytes they gave, as far as the watch saw it.
     pub fn make_room(self: &Arc<Self>, ordinal: u32, keep: u64, wait: Duration) -> (RoomHold, u64) {
-        let held = |watch: &Self| -> u64 {
-            let members: Vec<Arc<dyn VramUser>> =
-                watch.state().members.iter().filter_map(Weak::upgrade).collect();
-            members
-                .iter()
-                .flat_map(|m| m.vram())
-                .filter(|h| h.ordinal == ordinal)
-                .map(|h| h.held)
-                .sum()
+        let held_by = |users: &[Arc<dyn VramUser>]| -> Vec<VramHeld> {
+            users.iter().flat_map(|m| m.vram()).filter(|h| h.ordinal == ordinal).collect()
         };
-        let before = held(self);
+        let members: Vec<Arc<dyn VramUser>> =
+            self.state().members.iter().filter_map(Weak::upgrade).collect();
+        let users: Vec<Arc<dyn VramUser>> =
+            members.into_iter().filter(|m| m.vram().iter().any(|h| h.ordinal == ordinal)).collect();
+        let before: u64 = held_by(&users).iter().map(|h| h.held).sum();
         let id = {
             let mut state = self.state();
             let id = state.next_hold;
             state.next_hold += 1;
-            state.holds.push((id, ordinal, keep.min(before)));
+            state.holds.push(Hold {
+                id,
+                ordinal,
+                most: keep.min(before),
+                users: users.iter().map(Arc::downgrade).collect(),
+            });
             id
         };
         let begun = Instant::now();
         loop {
             self.look();
-            let members: Vec<Arc<dyn VramUser>> =
-                self.state().members.iter().filter_map(Weak::upgrade).collect();
-            let list: Vec<VramHeld> =
-                members.iter().flat_map(|m| m.vram()).filter(|h| h.ordinal == ordinal).collect();
+            let list = held_by(&users);
             let now: u64 = list.iter().map(|h| h.held).sum();
             let stuck = list.iter().all(|h| h.held == 0 || h.at_floor);
             if now <= keep || stuck || begun.elapsed() >= wait {
@@ -336,9 +354,14 @@ impl VramWatch {
                 state.members.iter().filter_map(Weak::upgrade).collect();
             state.members.retain(|m| m.strong_count() > 0);
             let held: Vec<Vec<VramHeld>> = members.iter().map(|m| m.vram()).collect();
+            // The holds of loads beside the loaded models, and who of the members each holds.
+            let holds: Vec<(u32, u64, Vec<bool>)> = state
+                .holds
+                .iter()
+                .map(|h| (h.ordinal, h.most, members.iter().map(|m| h.holds(m)).collect()))
+                .collect();
             let seats: Vec<Option<Arc<PoolSeat>>> = members.iter().map(|m| m.seat()).collect();
             let mut lines = Vec::new();
-            let holds = state.holds.clone();
             for device in &mut state.devices {
                 let Ok(seen) = ares_cuda::device_use(device.pci) else { continue };
                 let limit = vram_limit(device.ordinal);
@@ -379,11 +402,14 @@ impl VramWatch {
                 if let Some(VramLimit::Cap(cap)) = limit {
                     target = target.min(held_here + cap.saturating_sub(seen.own));
                 }
-                // A load beside the loaded models holds them to less while it plans.
-                for (_, _, most) in holds.iter().filter(|(_, o, _)| *o == device.ordinal) {
-                    target = target.min(*most);
-                }
                 device.target = target;
+                // A load beside the loaded models holds them to less until it ends; the
+                // model it loads is not held (`divide_device`).
+                let here: Vec<&(u32, u64, Vec<bool>)> =
+                    holds.iter().filter(|(o, _, _)| *o == device.ordinal).collect();
+                let most = here.iter().map(|(_, most, _)| *most).min();
+                let held_back: Vec<bool> =
+                    on_device.iter().map(|(m, _)| here.iter().any(|(_, _, by)| by[*m])).collect();
                 if let Verdict::Give(missing) = verdict {
                     let nothing = on_device.iter().all(|(_, h)| h.held == 0 || h.at_floor);
                     if nothing && !std::mem::replace(&mut device.short, true) {
@@ -424,8 +450,10 @@ impl VramWatch {
                         None => Claim { want: h.most, ..Claim::default() },
                     })
                     .collect();
-                for (((m, h), claim), bytes) in
-                    on_device.iter().zip(&claims).zip(divide(target, &claims))
+                for (((m, h), claim), bytes) in on_device
+                    .iter()
+                    .zip(&claims)
+                    .zip(divide_device(target, &claims, &held_back, most))
                 {
                     if let Some(seat) = &seats[*m] {
                         seat.saw(
@@ -457,6 +485,29 @@ impl VramWatch {
     }
 }
 
+/// Divides a device's `target` among its elastic users (`claims`) as the pool divides
+/// ([`divide`]), under the holds of loads beside the loaded models: the users marked in
+/// `held_back`, those that were on the device when a hold began, may hold at most `most`
+/// together, their hot sets first; the rest of `target` goes to the others, the model that
+/// loads beside them, so that its fill and its prices see the slots it was planned with. With
+/// no hold, the pool's division as it is.
+fn divide_device(target: u64, claims: &[Claim], held_back: &[bool], most: Option<u64>) -> Vec<u64> {
+    let Some(most) = most else { return divide(target, claims) };
+    let group = |back: bool| -> Vec<usize> {
+        (0..claims.len()).filter(|i| held_back.get(*i).copied().unwrap_or(false) == back).collect()
+    };
+    let (old, new) = (group(true), group(false));
+    let of = |list: &[usize]| -> Vec<Claim> { list.iter().map(|i| claims[*i]).collect() };
+    let old_bytes = divide(target.min(most), &of(&old));
+    let rest = target.saturating_sub(old_bytes.iter().sum());
+    let new_bytes = divide(rest, &of(&new));
+    let mut out = vec![0; claims.len()];
+    for (i, bytes) in old.iter().zip(old_bytes).chain(new.iter().zip(new_bytes)) {
+        out[*i] = bytes;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use ares_core::units::GIB;
@@ -483,5 +534,32 @@ mod tests {
         follow.look(Duration::ZERO, 8 * GIB, 2 * GIB);
         follow.look(1000 * ms, 7 * GIB, 3 * GIB);
         assert_eq!(follow.headroom(), 0);
+    }
+
+    #[test]
+    fn a_room_hold_holds_the_loaded_models_and_not_the_one_that_loads() {
+        // A loaded model with a hot set of 3 GiB and heat, and the model that loads beside
+        // it, with a floor of its own or none.
+        let loaded = Claim { want: 6 * GIB, floor: 3 * GIB, heat: 1.0 };
+        for floor in [0, 2 * GIB] {
+            let new = Claim { want: 4 * GIB, floor, heat: 0.0 };
+            let claims = [loaded, new];
+            // Held to its hot set, the loaded model keeps it, and the new one gets the rest of
+            // the device's target as far as it wants it.
+            assert_eq!(
+                divide_device(8 * GIB, &claims, &[true, false], Some(3 * GIB)),
+                vec![3 * GIB, 4 * GIB]
+            );
+            // A target below the hold: the loaded model first, to its hot set.
+            assert_eq!(
+                divide_device(5 * GIB, &claims, &[true, false], Some(3 * GIB)),
+                vec![3 * GIB, 2 * GIB]
+            );
+            // Without a hold, the pool's division.
+            assert_eq!(
+                divide_device(8 * GIB, &claims, &[true, false], None),
+                divide(8 * GIB, &claims)
+            );
+        }
     }
 }
