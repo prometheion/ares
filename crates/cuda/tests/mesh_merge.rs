@@ -115,7 +115,6 @@ fn merge(
                         side.p.ptr(),
                         side.x.ptr(),
                         target,
-                        rank == 0,
                         n,
                         D,
                         norm(side),
@@ -152,7 +151,7 @@ fn merge(
                     own[rank],
                     peers,
                     mesh.slot_bytes(),
-                    1,
+                    sides.len() as u32 - 1,
                     rank as u32,
                     n,
                     D,
@@ -337,7 +336,6 @@ fn a_merge_that_waits_for_a_device_that_never_comes_is_released() {
                     side.p.ptr(),
                     side.x.ptr(),
                     target,
-                    true,
                     3,
                     D,
                     MergeNorm::Rows { weight: side.weight.ptr(), out: side.xn.ptr() },
@@ -394,7 +392,6 @@ fn a_release_is_repeated_while_the_pushes_the_failed_device_queued_still_write_f
                         side.p.ptr(),
                         side.x.ptr(),
                         target,
-                        rank == 0,
                         3,
                         D,
                         MergeNorm::Rows { weight: side.weight.ptr(), out: side.xn.ptr() },
@@ -459,6 +456,72 @@ fn a_release_is_repeated_while_the_pushes_the_failed_device_queued_still_write_f
 /// each other on that card, which holds both (a few blocks each).
 fn three(gpus: &[Device]) -> Vec<Device> {
     vec![gpus[0].clone(), gpus[1].clone(), gpus[0].clone()]
+}
+
+/// Three devices merge pushed and through the slots, and every device holds
+/// the bitwise same sum, which is the partials added in device order: what
+/// the host computes for f32, and for f16 the same on both ways.
+#[test]
+fn three_devices_merge_the_same_sum_pushed_or_through_slots() {
+    let Some(gpus) = gpus() else { return };
+    let devices = three(&gpus);
+    let peers = peer_access(0, 1).unwrap().0 && peer_access(1, 0).unwrap().0;
+    let mut routes = vec![Route::Host];
+    if peers {
+        routes.push(Route::Peer);
+    }
+    const ROWS: u32 = 5;
+    let mut rng = Rng(11);
+    let weight: Vec<f32> = (0..D).map(|_| 1.0 + 0.5 * rng.next()).collect();
+    let count = (ROWS * D) as usize;
+    let x0 = rng.rows(ROWS, 4.0);
+    let partials = [rng.rows(ROWS, 1.0), rng.rows(ROWS, 3.0e3), rng.rows(ROWS, 0.5)];
+    for wire in [Wire::F32, Wire::F16] {
+        let mut sums: Vec<(String, Vec<f32>)> = Vec::new();
+        for route in &routes {
+            let mesh = Mesh::with_route(&devices, 16 * D, *route)
+                .unwrap()
+                .with_slots(2, partial_wire_bytes(wire, ROWS, D))
+                .unwrap();
+            assert_eq!(mesh.push_bytes() > 0, *route == Route::Peer, "{route:?}: the push path");
+            let sides: Vec<Side> =
+                devices.iter().map(|device| Side::new(device, ROWS, &weight)).collect();
+            let ways = if mesh.push_bytes() > 0 { vec![false, true] } else { vec![false] };
+            for (round, push) in ways.into_iter().cycle().take(4).enumerate() {
+                for (side, partial) in sides.iter().zip(&partials) {
+                    side.x.write(0, &f32_bytes(&x0)).unwrap();
+                    side.p.write(0, &f32_bytes(partial)).unwrap();
+                }
+                merge(&mesh, &sides, wire, ROWS, round as u32 % 2, push, |s| MergeNorm::Rows {
+                    weight: s.weight.ptr(),
+                    out: s.xn.ptr(),
+                });
+                sides.iter().for_each(|s| s.stream.synchronize().unwrap());
+                let what = format!("{route:?} {wire:?} round {round} (push {push})");
+                let mut got: Vec<Vec<f32>> = sides.iter().map(|s| read_f32(&s.x, count)).collect();
+                for (rank, values) in got.iter().enumerate().skip(1) {
+                    assert!(
+                        values.iter().zip(&got[0]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{what}: device {rank} holds another sum than device 0"
+                    );
+                }
+                if wire == Wire::F32 {
+                    for (i, value) in got[0].iter().enumerate() {
+                        let exact = x0[i] + ((partials[0][i] + partials[1][i]) + partials[2][i]);
+                        assert_eq!(value.to_bits(), exact.to_bits(), "{what}: value {i}");
+                    }
+                }
+                sums.push((what, got.swap_remove(0)));
+            }
+        }
+        for (what, sum) in &sums[1..] {
+            assert!(
+                sum.iter().zip(&sums[0].1).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{what}: another sum than {}",
+                sums[0].0
+            );
+        }
+    }
 }
 
 /// `Mesh::sum_f32` of three devices: every device gets the partials added in

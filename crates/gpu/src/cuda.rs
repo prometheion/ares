@@ -892,7 +892,6 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         p: DevicePtr,
         x: DevicePtr,
         slot: PushSlot,
-        own_first: bool,
         n_rows: u32,
         d: u32,
         norm: MergeNorm,
@@ -901,7 +900,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::merge_push(
-                self, stream, form, p, x, slot, own_first, n_rows, d, norm, eps,
+                self, stream, form, p, x, slot, n_rows, d, norm, eps,
             )
         }?)
     }

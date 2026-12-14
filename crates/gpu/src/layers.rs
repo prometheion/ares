@@ -239,7 +239,6 @@ pub trait LayerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         p: DevicePtr,
         x: DevicePtr,
         slot: PushSlot,
-        own_first: bool,
         n_rows: u32,
         d: u32,
         norm: MergeNorm,

@@ -32,10 +32,11 @@
 // - `ares_partial_to_wire` + a copy by the copy engine + `ares_merge_wire`:
 //   for many rows. The copy leaves the processors free, so the device can
 //   compute other rows while a partial travels.
-// - `ares_merge_push`: for a few rows, with peer access. The push of the
-//   llama.cpp fork (see sum_peer.cuh): the kernel writes its rows straight
-//   into the peer's memory, then a token, waits for the peer's token in its
-//   own memory, and merges. No copy and no event.
+// - `ares_merge_push`: for a few rows, with peer access between every two
+//   devices. The push of the llama.cpp fork (see sum_peer.cuh and
+//   push_peer.cuh): the kernel writes its rows straight into every other
+//   device's memory, then a token, waits for the others' tokens in its own
+//   memory, and merges. No copy and no event.
 //
 // All three run one block per row with a thread per four values, which the
 // row must be a multiple of 32 of (the groups of the quantized activations),
@@ -46,6 +47,7 @@
 #include "quantize_act.cuh"
 #include "layer_norm.cuh"
 #include "layer_act_f16.cuh"
+#include "push_peer.cuh"
 
 // float4 chunks a thread keeps in registers.
 #define ARES_MERGE_RESIDENT 6
@@ -309,26 +311,34 @@ ARES_KERNEL ares_merge_wire(float* x, const uint8_t* own, const uint8_t* peers, 
     ares_merge_norm(v, ssq, partial, chunks, chunk0, d, static_cast<size_t>(n_rows) * d, weight, xn, act, eps, mode);
 }
 
-// x += p + (the peer's p), both rounded through the wire form, and what
-// `mode` says: the merge of two devices with peer access, as one kernel per
-// device. One block per row; each block has its own flag.
+// x += the sum of every device's p, each rounded through the wire form, in
+// device order, and what `mode` says: the merge of devices with peer access to
+// each other, as one kernel per device (push_peer.cuh). One block per row; each
+// block has its own flag.
 //
 //   p            this device's partial, f32
-//   peer_recv    the peer's receive area for this call (peer memory)
-//   peer_flags   the peer's flags, n_flags of them (peer memory)
-//   own_recv     this device's receive area for this call
-//   own_flags    this device's flags
+//   peers        the other devices, in device order: where this device writes
+//                (n_peers entries, on this device)
+//   own_recv     this device's receive area for this call: the others'
+//                partials, n_peers regions `stride` bytes apart, in device order
+//   own_flags    this device's flags: n_peers groups of `n_flags`
+//   own_rank     this device's place in the device order
 //   token        the number of this call; it grows by one per call
-//   own_first    whether this device is the first in device order
 //
 // A flag counts as arrived when it holds this call's token or a later one, as
 // in ares_sum_peer_f32. The flags of rows this call does not have are set to
 // the token as well, so that no flag falls 2^31 calls behind and then looks
 // ahead. `blockDim.x >= n_flags`.
-ARES_KERNEL ares_merge_push(const float* p, float* x, uint8_t* peer_recv, uint32_t* peer_flags,
-                            const uint8_t* own_recv, const uint32_t* own_flags, uint32_t n_flags, uint32_t token,
-                            uint32_t own_first, uint32_t n_rows, uint32_t d, const float* weight, float* xn,
-                            int8_t* act, float eps, uint32_t mode) {
+//
+// `ares_merge_push2` is the same for two devices, its loops over the devices
+// unrolled.
+template <uint32_t MAX_DEVICES>
+static __device__ __forceinline__ void ares_merge_push_of(const float* p, float* x, const AresPushPeer* peers,
+                                                          const uint8_t* own_recv, const uint32_t* own_flags,
+                                                          uint64_t stride, uint32_t n_flags, uint32_t n_peers,
+                                                          uint32_t own_rank, uint32_t token, uint32_t n_rows,
+                                                          uint32_t d, const float* weight, float* xn, int8_t* act,
+                                                          float eps, uint32_t mode) {
     __shared__ float partial[32];
     __shared__ uint32_t arrived;
     const uint32_t row = blockIdx.x;
@@ -338,6 +348,7 @@ ARES_KERNEL ares_merge_push(const float* p, float* x, uint8_t* peer_recv, uint32
     mode &= ARES_MERGE_MODE;
     const size_t factors = ares_wire_factors(n_rows, d, wide);
     const float4* pr = reinterpret_cast<const float4*>(p) + chunk0;
+    const uint32_t n_devices = n_peers + 1 < MAX_DEVICES ? n_peers + 1 : MAX_DEVICES;
 
     float4 a[ARES_MERGE_RESIDENT];
     float m = 0.0f;
@@ -353,53 +364,75 @@ ARES_KERNEL ares_merge_push(const float* p, float* x, uint8_t* peer_recv, uint32
         ares_wire_scale(m, &down, &up);
     }
 #pragma unroll
-    for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
-        const uint32_t c = threadIdx.x + k * blockDim.x;
-        if (c < chunks) {
-            // This device adds what the peer will read, not what it computed.
-            a[k] = ares_wire_store(peer_recv, chunk0 + c, a[k], down, up, wide);
+    for (uint32_t q = 0; q + 1 < MAX_DEVICES; q++) {
+        if (q + 1 >= n_devices) {
+            break;
         }
-    }
-    if (threadIdx.x == 0) {
-        reinterpret_cast<float*>(peer_recv + factors)[row] = up;
-    }
-    if (row == 0 && threadIdx.x >= n_rows && threadIdx.x < n_flags) {
-        *reinterpret_cast<volatile uint32_t*>(&peer_flags[threadIdx.x]) = token;
+        uint8_t* peer_recv = peers[q].recv;
+#pragma unroll
+        for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
+            const uint32_t c = threadIdx.x + k * blockDim.x;
+            if (c < chunks) {
+                // This device adds what the peers will read, not what it computed: the same
+                // rounding for every peer.
+                const float4 sent = ares_wire_store(peer_recv, chunk0 + c, a[k], down, up, wide);
+                if (q + 2 == n_devices) {
+                    a[k] = sent;
+                }
+            }
+        }
+        if (threadIdx.x == 0) {
+            reinterpret_cast<float*>(peer_recv + factors)[row] = up;
+        }
+        if (row == 0 && threadIdx.x >= n_rows && threadIdx.x < n_flags) {
+            *reinterpret_cast<volatile uint32_t*>(&peers[q].flags[threadIdx.x]) = token;
+        }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        // The data must be on its way before the token that announces it.
+        // The data must be on its way before the tokens that announce it.
         __threadfence_system();
-        *reinterpret_cast<volatile uint32_t*>(&peer_flags[row]) = token;
-
-        uint32_t polls = 0;
-        uint32_t ok = 1;
-        while (*reinterpret_cast<const volatile uint32_t*>(&own_flags[row]) - token > 0x7fffffffu) {
-            if (++polls == ARES_MERGE_PUSH_MAX_POLLS) {
-                ok = 0;
-                break;
-            }
+        for (uint32_t q = 0; q + 1 < n_devices; q++) {
+            *reinterpret_cast<volatile uint32_t*>(&peers[q].flags[row]) = token;
         }
+        const bool ok = ares_push_wait(own_flags, n_flags, n_devices - 1, row, token, ARES_MERGE_PUSH_MAX_POLLS);
         __threadfence();
-        arrived = ok;
+        arrived = ok ? 1u : 0u;
     }
     __syncthreads();
 
     const bool ok = arrived != 0;
-    const float peer_up = reinterpret_cast<const float*>(own_recv + factors)[row];
+    float peer_up[MAX_DEVICES];
+#pragma unroll
+    for (uint32_t r = 0; r < MAX_DEVICES; r++) {
+        if (r >= n_devices) {
+            break;
+        }
+        peer_up[r] = r == own_rank
+                         ? 1.0f
+                         : reinterpret_cast<const float*>(own_recv + ares_push_region(r, own_rank) * stride + factors)[row];
+    }
     float4* xr = reinterpret_cast<float4*>(x) + chunk0;
     float ssq = 0.0f;
 #pragma unroll
     for (int k = 0; k < ARES_MERGE_RESIDENT; k++) {
         const uint32_t c = threadIdx.x + k * blockDim.x;
         if (c < chunks) {
-            const float4 b = ares_wire_load(own_recv, chunk0 + c, peer_up, wide);
-            const float4 lo = own_first ? a[k] : b;
-            const float4 hi = own_first ? b : a[k];
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (uint32_t r = 0; r < MAX_DEVICES; r++) {
+                if (r >= n_devices) {
+                    break;
+                }
+                const float4 t =
+                    r == own_rank
+                        ? a[k]
+                        : ares_wire_load(own_recv + ares_push_region(r, own_rank) * stride, chunk0 + c, peer_up[r], wide);
+                s = r == 0 ? t : make_float4(s.x + t.x, s.y + t.y, s.z + t.z, s.w + t.w);
+            }
             const float4 y0 = xr[c];
-            float4 y = make_float4(y0.x + (lo.x + hi.x), y0.y + (lo.y + hi.y), y0.z + (lo.z + hi.z),
-                                   y0.w + (lo.w + hi.w));
+            float4 y = make_float4(y0.x + s.x, y0.y + s.y, y0.z + s.z, y0.w + s.w);
             if (!ok) {
                 const float nan = __int_as_float(0x7fc00000);
                 y = make_float4(nan, nan, nan, nan);
@@ -413,4 +446,20 @@ ARES_KERNEL ares_merge_push(const float* p, float* x, uint8_t* peer_recv, uint32
         return;
     }
     ares_merge_norm(a, ssq, partial, chunks, chunk0, d, static_cast<size_t>(n_rows) * d, weight, xn, act, eps, mode);
+}
+
+ARES_KERNEL ares_merge_push(const float* p, float* x, const AresPushPeer* peers, const uint8_t* own_recv,
+                            const uint32_t* own_flags, uint64_t stride, uint32_t n_flags, uint32_t n_peers,
+                            uint32_t own_rank, uint32_t token, uint32_t n_rows, uint32_t d, const float* weight,
+                            float* xn, int8_t* act, float eps, uint32_t mode) {
+    ares_merge_push_of<ARES_PUSH_MAX_DEVICES>(p, x, peers, own_recv, own_flags, stride, n_flags, n_peers, own_rank,
+                                              token, n_rows, d, weight, xn, act, eps, mode);
+}
+
+ARES_KERNEL ares_merge_push2(const float* p, float* x, const AresPushPeer* peers, const uint8_t* own_recv,
+                             const uint32_t* own_flags, uint64_t stride, uint32_t n_flags, uint32_t n_peers,
+                             uint32_t own_rank, uint32_t token, uint32_t n_rows, uint32_t d, const float* weight,
+                             float* xn, int8_t* act, float eps, uint32_t mode) {
+    ares_merge_push_of<2>(p, x, peers, own_recv, own_flags, stride, n_flags, n_peers, own_rank, token, n_rows, d,
+                          weight, xn, act, eps, mode);
 }

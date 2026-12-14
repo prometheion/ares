@@ -159,15 +159,26 @@ Measured on RTX 4070 (PCIe x16) + RTX 3060 (PCIe 3.0 x4), `examples/linkbench`,
 | Sum of 40 960 values | 121 us | 60 us |
 | Sum of 163 840 values | 420 us | 264 us |
 
-On the peer route, sums of up to 131 072 values between two devices use the
-push kernel of Piggidragon's llama.cpp fork: one kernel per device writes its
-partial and a token straight into the other device's memory, waits for the
-other's token in its own memory, and adds. No copy and no event is involved,
-which is why a small sum costs 8 us instead of 31. (With the patched driver a
-kernel can write to the peer's memory but reads from it return garbage, so
-the data is pushed, never pulled.) Larger sums go to the copy engine, which is
-bound by the link (the 3060's PCIe 3.0 x4) and leaves the processors free.
-Every route gives every device the bitwise same f32 sum. The 27B's merges
+On the peer route, sums of up to 131 072 values use the push kernel of
+Piggidragon's llama.cpp fork: one kernel per device writes its partial and a
+token straight into every other device's memory, waits for the others' tokens
+in its own memory, and adds. No copy and no event is involved, which is why a
+small sum costs 8 us instead of 31. (With the patched driver a kernel can
+write to the peer's memory but reads from it return garbage, so the data is
+pushed, never pulled.) Larger sums go to the copy engine, which is bound by
+the link (the 3060's PCIe 3.0 x4) and leaves the processors free. Every route
+gives every device the bitwise same f32 sum: each adds the partials in device
+order, `((p0 + p1) + p2) + ...`, its own at its place.
+
+The push takes any number of devices with peer access between every two
+(since 2026-12-14; two before): a device has a receive region and a group of
+flags per other device, in device order (`kernels/push_peer.cuh`), and a
+table on the device of where it writes on each of the others. Two devices
+take a kernel whose loops over the devices are unrolled (`ares_sum_peer2_f32`,
+`ares_merge_push2`), with the bits and the work they had before. More than
+two are checked by tests whose mesh holds one card twice
+(`tests/mesh_merge.rs`); the speed of a push over three cards is not
+measured (two cards here). The 27B's merges
 send f16 (below); fewer bits were measured and not taken (#108,
 [`../experiments/merge-bits.md`](../experiments/merge-bits.md)).
 
